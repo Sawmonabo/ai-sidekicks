@@ -206,7 +206,7 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
         project_sessions: Vec::new(),
     };
     rules
-        .record(&resolved.request, &made)
+        .record(rules.hold_write().await, &resolved.request, &made)
         .await
         .expect("the provider kept the rule");
     let rule_id = rules

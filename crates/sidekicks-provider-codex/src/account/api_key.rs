@@ -6,19 +6,20 @@
 
 use std::sync::Arc;
 
+use futures::future::join_all;
 use secrecy::SecretString;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::{ProviderAccountFolders, ProviderAccountReader};
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::account::login::CodexLoginAccountParams;
 use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::service::home::CodexHomeKind;
-use crate::service::registry::{CodexServiceRegistry, switching_home};
-use crate::service::supervisor::{CodexService, CodexServiceDependencies};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -58,45 +59,37 @@ pub(crate) async fn log_in_with_api_key(
     Ok(())
 }
 
-/// Hands `api_key`, just sealed for `provider_account_id`'s account in place of its earlier key,
-/// to the services of `registry`, which share `dependencies`, running on that earlier key: the
-/// key service of the account's home in `folders`, and the switching service where it carries the
-/// account on its key. A service on its way back up is waited for, since its start may have read
-/// the earlier key; one stopped or ended is not started, its next start reading the sealed key,
-/// and neither is one whose connection closed under the login. Fails with Codex's refusal of the
-/// login, and as the switching service's hand fails.
+/// Hands a newly sealed key to this account's running services in every place. A stopped
+/// service reads it at its next start, and a refusal fails the hand after the others finish.
 pub(crate) async fn hand_resupplied_codex_key(
     registry: &CodexServiceRegistry,
-    dependencies: &CodexServiceDependencies,
     provider_account_id: &ProviderAccountId,
-    folders: &ProviderAccountFolders,
     api_key: &SecretString,
 ) -> Result<(), CodexError> {
-    let key_service = registry
-        .service_on(&folders.configuration_folder)
-        .filter(|service| {
-            matches!(
-                &service.home().kind,
-                CodexHomeKind::ApiKeyAccount(owner) if owner == provider_account_id
-            )
-        });
-    if let Some(service) = key_service
-        && let Some(connection) = connection_once_back(&service).await
-    {
-        settle_closed(log_in_with_api_key(&connection, api_key.clone()).await)?;
-    }
-    let switching = registry.service_on(&switching_home(&dependencies.data_folder));
-    if let Some(service) = switching
-        && connection_once_back(&service).await.is_some()
-    {
-        settle_closed(
-            dependencies
-                .switching
-                .hand_resupplied_key(&service, provider_account_id, api_key.clone())
-                .await,
-        )?;
-    }
-    Ok(())
+    let services = registry.account_services(provider_account_id);
+    join_all(services.iter().map(|service| async move {
+        match &service.home().kind {
+            CodexHomeKind::ApiKeyAccount(_) => {
+                if let Some(connection) = connection_once_back(service).await {
+                    settle_closed(log_in_with_api_key(&connection, api_key.clone()).await)?;
+                }
+            }
+            CodexHomeKind::Switching if connection_once_back(service).await.is_some() => {
+                settle_closed(
+                    service
+                        .dependencies()
+                        .switching
+                        .hand_resupplied_key(service, provider_account_id, api_key.clone())
+                        .await,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }))
+    .await
+    .into_iter()
+    .collect()
 }
 
 // The connection of `service` once it is no longer on its way back up; `None` where it is then not

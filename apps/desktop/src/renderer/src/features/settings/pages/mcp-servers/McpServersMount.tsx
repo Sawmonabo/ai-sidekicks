@@ -45,8 +45,7 @@ export function McpServersMount(): ReactNode {
 /**
  * The verbs the body drives, over one bridge. A refused reply rejects with the daemon's
  * refusal, which the body's read and its mutation outcome both carry verbatim; a registry search
- * answers its refusal instead, as the search's own state. A stream frame is a signal to read
- * again, so its payload is not read.
+ * answers its refusal instead, as the search's own state.
  */
 function mcpServerOperationsOver(bridge: PlatformBridge): McpServerOperations {
   return {
@@ -59,6 +58,9 @@ function mcpServerOperationsOver(bridge: PlatformBridge): McpServerOperations {
       unwrapDaemonReply(await callDaemon(bridge, "mcp.toolOverride.clear", request)),
     sendSignIn: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "mcp.server.signIn", request)),
+    sendSignOut: async (request) => {
+      unwrapDaemonReply(await callDaemon(bridge, "mcp.server.signOut", request));
+    },
     sendUpsert: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "mcp.server.upsert", request)),
     sendDelete: async (request) =>

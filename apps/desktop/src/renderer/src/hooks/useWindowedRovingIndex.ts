@@ -109,6 +109,8 @@ export interface WindowedRovingIndex {
    * roving row again once the window produces it.
    */
   readonly activeIndex: number;
+  /** Finish a keyboard move deferred until the requested page arrived. */
+  readonly move: (direction: WindowedRowMove) => void;
   readonly onKeyDown: (keyEvent: React.KeyboardEvent) => void;
 }
 
@@ -250,16 +252,12 @@ export function useWindowedRovingIndex(options: WindowedRovingIndexOptions): Win
     target.focus();
   }, [rovingIndex, containerRef, windowRevision, rowSetIdentity]);
 
-  const onKeyDown = useCallback(
-    (keyEvent: React.KeyboardEvent): void => {
-      const move = WINDOWED_ROW_MOVE_BY_KEY[keyEvent.key];
-      if (move === undefined || rowCount === 0) {
-        return;
-      }
-      keyEvent.preventDefault();
+  const move = useCallback(
+    (direction: WindowedRowMove): void => {
+      if (rowCount === 0) return;
       // Measured from the tab stop, where focus actually is: a move out of a stand-in row
       // starts from the row the reader can see.
-      const moved = movedRowIndex(move, activeIndex, rowCount, wrapsAround);
+      const moved = movedRowIndex(direction, activeIndex, rowCount, wrapsAround);
       // The sequence is captured with the move, and the claim is armed with that same value.
       const movedRow: MovedRow = { index: moved, rowSetIdentity, anchorIndex };
       if (moved !== activeIndex) {
@@ -283,7 +281,17 @@ export function useWindowedRovingIndex(options: WindowedRovingIndexOptions): Win
     [activeIndex, anchorIndex, revealIndex, rowCount, rowSetIdentity, wrapsAround, onRowMove],
   );
 
-  return { activeIndex, onKeyDown };
+  const onKeyDown = useCallback(
+    (keyEvent: React.KeyboardEvent): void => {
+      const direction = WINDOWED_ROW_MOVE_BY_KEY[keyEvent.key];
+      if (direction === undefined || rowCount === 0) return;
+      keyEvent.preventDefault();
+      move(direction);
+    },
+    [move, rowCount],
+  );
+
+  return { activeIndex, onKeyDown, move };
 }
 
 /**

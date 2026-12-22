@@ -186,7 +186,7 @@ impl CheckFixture {
             project_sessions: Vec::new(),
         };
         self.rules
-            .record(&resolved.request, &made)
+            .record(self.rules.hold_write().await, &resolved.request, &made)
             .await
             .expect("the rule is recorded");
     }

@@ -432,7 +432,7 @@ impl SignInService {
             // A provider's own client may listen on the same fixed port, so it is let go first.
             drop(listener.take());
             match self
-                .run_provider_flow(target, server, &digest, None, provider_accounts)
+                .run_provider_flow(target, server, &digest, None, provider_accounts, false)
                 .await?
             {
                 ProviderFlowStart::Opened(browser_url) => return Ok(browser_url),
@@ -603,6 +603,11 @@ impl SignInService {
     /// A keychain that refuses to list them, or an address key that cannot be read, is logged, and
     /// the servers are marked as each is next signed in or out.
     pub fn start_signed_in_seed(&self) {
+        super::commands::follow_sign_ins(
+            &self.custody,
+            Arc::clone(&self.providers),
+            self.revocations.token().clone(),
+        );
         let custody = Arc::clone(&self.custody);
         let stop = self.revocations.token().clone();
         tokio::spawn(async move {

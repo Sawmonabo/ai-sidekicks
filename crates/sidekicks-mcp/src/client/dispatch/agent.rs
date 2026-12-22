@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::McpClient;
 use crate::client::connection::standing::McpStandingConnection;
 use crate::client::dispatch::{McpDispatchedCall, McpToolDispatch, McpToolDispatchError};
-use crate::client::poll::CONTACT_LOST_AFTER;
+use crate::client::poll::{CONTACT_LOST_AFTER, PollError as _, PollFailure};
 use crate::client::requests::McpRequestError;
 use crate::client::tasks::recorder::McpTaskHandleRecordOutcome;
 use crate::client::tasks::{
@@ -62,11 +62,13 @@ pub trait AgentCalls: Send + Sync {
 /// A claimed receipt and the mark set once its remote handle is durably recorded.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaimedAgentCall {
+    /// The row claimed before the agent call could be handed off.
     pub(super) receipt_id: CommandReceiptId,
     can_resume: Arc<AtomicBool>,
 }
 
 impl ClaimedAgentCall {
+    /// Marks only a remote task whose receiver-generated handle was stored.
     pub(super) fn record_handle(&self, remote: bool, outcome: McpTaskHandleRecordOutcome) {
         if remote
             && matches!(
@@ -93,6 +95,15 @@ struct Receipt {
 }
 
 impl AgentCallReceipt {
+    /// Persists the agent's stop before signaling the running call, including during reconnect.
+    pub async fn request_stop(&self) -> Result<(), ErrorData> {
+        self.0
+            .store
+            .request_stop(self.0.claimed.receipt_id, false)
+            .await
+            .map_err(write_failed)
+    }
+
     /// Stable idempotency key for the call and its queued result.
     pub fn command_id(&self) -> &str {
         &self.0.command_id
@@ -209,9 +220,13 @@ fn write_failed(error: sidekicks_store::database::writer::WriteError) -> ErrorDa
 /// The provider row receiving this call's live progress and contact information.
 #[derive(Clone)]
 pub(crate) struct CallStatus {
+    /// The owning session.
     pub(crate) session_id: SessionId,
+    /// The row receiving notices for this call.
     pub(crate) tool_call_id: ToolCallId,
+    /// The session's live status channel.
     pub(crate) publisher: Option<Arc<dyn ToolCallStatusPublisher>>,
+    /// Only a still-connected caller has a progress stream.
     pub(crate) progress: Option<watch::Sender<Option<ProgressNotificationParam>>>,
 }
 
@@ -237,10 +252,7 @@ impl CallStatus {
             ));
         }
         if let Some(sender) = &self.progress {
-            sender.send_if_modified(|previous| {
-                *previous = Some(params);
-                true
-            });
+            sender.send_replace(Some(params));
         }
     }
 
@@ -309,16 +321,24 @@ fn lost_line(server: &str) -> String {
     )
 }
 
+/// The lifetime of one agent call, including the connection held while it runs in the background.
 pub(crate) struct AgentDispatch {
+    /// The daemon's shared receipt writer.
     pub(crate) dispatch: Arc<McpToolDispatch>,
+    /// Tracks shutdown and cancellation to their end.
     pub(crate) client: Arc<McpClient>,
+    /// This conversation's transport across reconnects.
     pub(crate) standing: McpStandingConnection,
+    /// The row that shows progress, including after a restart.
     pub(crate) status: CallStatus,
+    /// The calling run.
     pub(crate) run_id: RunId,
+    /// Keeps the original transport open until the call ends, even after a provider fork.
     pub(crate) server: Option<Arc<crate::client::proxy::ConfiguredServer>>,
 }
 
 impl AgentDispatch {
+    /// Claims the provider's call id before work starts, so a retry can never repeat a write.
     pub(crate) async fn start(
         self,
         server: String,
@@ -330,6 +350,7 @@ impl AgentDispatch {
         let tool = request.name.into_owned();
         let identity = serde_json::to_vec(&(self.run_id, &server, &tool_call_id))
             .expect("tool identities are JSON");
+        // A retried provider row and its message must derive the same UUID across restarts.
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&blake3::hash(&identity).as_bytes()[..16]);
         let command_id = uuid::Builder::from_custom_bytes(bytes)
@@ -371,13 +392,14 @@ impl AgentDispatch {
             .await
     }
 
-    pub(super) async fn resume(self, mut stored: InFlightReceipt, calls: &dyn AgentCalls) {
+    /// Restores the original notification key and follows only the stored handle.
+    pub(super) async fn resume(self, stored: InFlightReceipt, calls: &dyn AgentCalls) {
         let receipt = AgentCallReceipt(Arc::new(Receipt {
             store: self.dispatch.receipts.clone(),
             command_id: stored.command_id.clone(),
             call: stored
                 .background
-                .take()
+                .clone()
                 .expect("only a background call is resumed here"),
             claimed: ClaimedAgentCall {
                 receipt_id: stored.id,
@@ -415,26 +437,8 @@ impl AgentDispatch {
             let _guard = guard;
             let (send, receive) = oneshot::channel();
             // A provider disconnect drops the wait, but the server's cancel still has to run.
-            self.client.closings.spawn(async move {
-            let _server = self.server;
-            let contact = watch::Sender::new(McpTaskContact::Reached);
-            let response = async {
-                match execution {
-                    Execution::Call(call) => self.dispatch.call(&self.standing, call, &contact, &cancel).await,
-                    Execution::Resume(stored) => self.dispatch.resume(&self.standing, stored, &contact, &cancel).await,
-                }
-            };
-            let dispatched = tokio::select! {
-                biased;
-                dispatched = STATUS.scope(self.status.clone(), response) => dispatched,
-                () = self.status.follow(result.server_name(), contact.subscribe()) => unreachable!("the dispatch holds the sender"),
-            };
-            self.status.report(None);
-            if send.send(result.answer(dispatched)).is_err() && !result.0.background.load(Ordering::Acquire)
-                && let Err(error) = result.complete().await {
-                tracing::error!(%error, "a disconnected call could not be settled");
-            }
-        });
+            let tracker = self.client.closings.clone();
+            tracker.spawn(self.run(execution, cancel, result, send));
             receive.await.unwrap_or_else(|_| Err(canceled()))
         });
         AgentCall {
@@ -444,6 +448,59 @@ impl AgentDispatch {
             receipt,
             stop,
             work,
+        }
+    }
+
+    async fn run(
+        self,
+        execution: Execution,
+        cancel: CancellationToken,
+        receipt: AgentCallReceipt,
+        send: oneshot::Sender<AgentCallResult>,
+    ) {
+        let contact = watch::Sender::new(McpTaskContact::Reached);
+        let response = async {
+            match execution {
+                Execution::Call(call) => {
+                    self.dispatch
+                        .call(&self.standing, call, &contact, &cancel)
+                        .await
+                }
+                Execution::Resume(stored) => {
+                    self.dispatch
+                        .resume(&self.standing, stored, &contact, &cancel)
+                        .await
+                }
+            }
+        };
+        let dispatched = tokio::select! {
+            biased;
+            dispatched = STATUS.scope(self.status.clone(), response) => dispatched,
+            () = self.status.follow(receipt.server_name(), contact.subscribe()) => {
+                unreachable!("the dispatch holds the sender")
+            }
+        };
+        if let Some(server) = &self.server {
+            match &dispatched {
+                Ok(call) => match &call.end {
+                    Err(error) => server.report_failure(error.poll_failure()),
+                    Ok(McpToolCallEnd::ConnectionClosed) => {
+                        server.report_failure(PollFailure::ConnectionClosed);
+                    }
+                    Ok(_) => {}
+                },
+                Err(McpToolDispatchError::ToolsRead(error)) => {
+                    server.report_failure(error.poll_failure());
+                }
+                Err(_) => {}
+            }
+        }
+        self.status.report(None);
+        if send.send(receipt.answer(dispatched)).is_err()
+            && !receipt.0.background.load(Ordering::Acquire)
+            && let Err(error) = receipt.complete().await
+        {
+            tracing::error!(%error, "a disconnected call could not be settled");
         }
     }
 }

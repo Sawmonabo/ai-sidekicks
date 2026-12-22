@@ -255,7 +255,7 @@ impl ApprovalService {
             editable: false,
             action: None,
             tool_name: None,
-            tool_server_tool: None,
+            tool_server: None,
             prompt: Some(prompt),
         };
         let payload = ApprovalRequestedPayload {

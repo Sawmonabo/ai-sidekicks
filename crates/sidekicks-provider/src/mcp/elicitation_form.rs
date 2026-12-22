@@ -36,9 +36,8 @@ struct ElicitationField<'params> {
     is_required: bool,
 }
 
-/// The questions one `elicitation/create` asks: one per field of a `form` with fields, else its
-/// message alone, which takes typed text. Every field carries `header`, the asking server's name,
-/// and the message; `params` is untrusted tool-server output.
+/// Reads one question per form field or a single browser confirmation. Each question names
+/// the asking server in its header. The parameters come from untrusted tool-server output.
 pub fn read_elicitation_questions(
     params: &Value,
     header: Option<NonEmptyText>,
@@ -173,9 +172,8 @@ pub fn compose_elicitation_content(
     content
 }
 
-/// The elicitation's result for the person's `reply` to `params`: `accept` with the form's
-/// [`compose_elicitation_content`] for answers, or `decline` or `cancel` with no `content` for a
-/// form the person closed.
+/// Only an accepted form returns content. A browser confirmation, decline or cancellation
+/// returns just the selected action.
 pub fn compose_elicitation_result(params: &Value, reply: &QuestionReply) -> Value {
     match reply {
         QuestionReply::Answers(_) if !is_form_mode(params.get("mode")) => {
@@ -395,7 +393,6 @@ mod tests {
     use sidekicks_contracts::question::QuestionAnswer;
     use sidekicks_contracts::wire::list::BoundedVec;
     use sidekicks_contracts::wire::text::NonEmptyText;
-    use url::Url;
 
     use super::{compose_elicitation_content, read_elicitation_questions};
 

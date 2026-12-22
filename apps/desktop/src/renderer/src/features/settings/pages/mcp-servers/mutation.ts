@@ -19,12 +19,12 @@ import type {
   McpServerDeleteRequest,
   McpServerDeleteResponse,
   McpServerEnabledUpdateRequest,
-  McpServerLegStatus,
   McpServerMutationResponse,
   McpServerReconnectRequest,
   McpServerReconnectResponse,
   McpServerSignInRequest,
   McpServerSignInResponse,
+  McpServerSignOutRequest,
   McpServerUpsertRequest,
   McpToolOverrideClearRequest,
   McpToolOverrideMutationResponse,
@@ -32,8 +32,10 @@ import type {
 } from "@ai-sidekicks/contracts/mcp/server";
 import {
   MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE,
+  MCP_SERVER_SIGN_OUT_FAILED_CODE,
   type McpServerSignInUnsupportedReason,
 } from "@ai-sidekicks/contracts/mcp/governance";
+import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -44,16 +46,12 @@ import type { DaemonReply } from "#renderer/services/daemon/reply.js";
  * them and each once, and each live session it touched, absent where it touched none.
  */
 export interface McpChangeSettlement {
+  readonly reloadFailure?: string | undefined;
   readonly grades: readonly McpApplicationGrade[];
   readonly liveResults: readonly McpLiveApplicationResult[] | undefined;
 }
 
-/**
- * How a mutation this page sent has settled. `serverSent` is an added or changed server the
- * service took; `signInPageOpened` is a sign-in whose page the system browser was handed;
- * `reconnected` is a reconnect the service answered, `isUnchanged` where no session's reading
- * moved; `refused` is a send that rejected, carrying the service's own words.
- */
+/** Each control holds only its own latest request and settlement. */
 export type McpMutationOutcome =
   | { readonly kind: "idle" }
   | { readonly kind: "sending"; readonly binding: McpServerBindingRef }
@@ -64,9 +62,9 @@ export type McpMutationOutcome =
     }
   | { readonly kind: "signInPageOpened"; readonly binding: McpServerBindingRef }
   | {
-      readonly kind: "reconnected";
+      readonly kind: "browserUnavailable";
       readonly binding: McpServerBindingRef;
-      readonly isUnchanged: boolean;
+      readonly address: string;
     }
   | {
       readonly kind: "refused";
@@ -92,17 +90,17 @@ export type McpProjectScopedBindingRef = Extract<
   { readonly scope: "connector" | "managed" }
 >;
 
-/** The code a sign-in reads under when the system browser would not open its page. */
-export const SIGN_IN_PAGE_UNOPENED_CODE = "mcp-sign-in-page-unopened";
-
-/** What a sign-in whose page the system browser would not open reads. */
-export const SIGN_IN_UNFINISHED_WORDS = "Sign-in did not finish.";
-
-/** The code a refusal under `Sign in to this server` is drawn under, in the app's own words. */
-const SIGN_IN_REFUSED_CODE = "mcp-sign-in-refused";
-
-/** The reason a sign-in is refused for a sign-in address that is not `https:`. */
-const SIGN_IN_ADDRESS_NOT_HTTPS: McpServerSignInUnsupportedReason = "metadataAddressNotHttps";
+const SIGN_IN_CAUSES: Readonly<Record<McpServerSignInUnsupportedReason, string>> = {
+  metadataAddressNotHttps: "Sign-in address isn't https",
+  addressUnreadable: "Server address isn't a web address",
+  metadataAddressUnreadable: "Sign-in address isn't a web address",
+  noSignInRoute: "Server offers no sign-in",
+  unusableMetadata: "Sign-in type not supported",
+  noS256Challenge: "Server doesn't offer PKCE S256",
+  ownerCallbackUnserved: "Callback address can't be used here",
+  noProviderFlow: "Server doesn't accept this app",
+  notReachedAtAddress: "Not available for this server",
+};
 
 /** Mints the key one press carries. Injected so a test can drive a retry. */
 export type IdempotencyKeyMinter = () => string;
@@ -124,6 +122,9 @@ export type SendMcpClearToolOverride = (
 
 /** Starts the service's own sign-in for a binding's server, answering its sign-in page. */
 export type SendMcpSignIn = (request: McpServerSignInRequest) => Promise<McpServerSignInResponse>;
+
+/** Forget a binding's sign-in. A successful call returns no data. */
+export type SendMcpSignOut = (request: McpServerSignOutRequest) => Promise<void>;
 
 /** Adds a server, or changes the declaration of one at the same place and name. */
 export type SendMcpUpsert = (request: McpServerUpsertRequest) => Promise<McpServerMutationResponse>;
@@ -159,30 +160,35 @@ export type McpToolFacetChange =
     }
   | { readonly kind: "clear" };
 
-/**
- * Whether a sign-in was refused for a sign-in address that is not `https:`, which pressing again
- * cannot pass until the server's settings change.
- */
-export function isSignInAddressNotHttps(refusal: ExtendedRefusal): boolean {
-  return (
-    refusal.code === MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE &&
-    refusal.reason === SIGN_IN_ADDRESS_NOT_HTTPS
-  );
+/** A server with no supported flow needs a configuration change before another attempt. */
+export function isSignInUnsupported(refusal: ExtendedRefusal): boolean {
+  return refusal.code === MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE;
 }
 
-/**
- * The line a refused sign-in reads under its control: `Couldn't sign in`, with the cause after
- * ` · ` where it is known in plain words; a page the browser would not open keeps its own line.
- */
+/** Show a permanent sign-in issue by its specific cause, with no service identifiers. */
 export function signInRefusalLine(refusal: ExtendedRefusal): Pick<Refusal, "code" | "detail"> {
-  if (refusal.code === SIGN_IN_PAGE_UNOPENED_CODE) {
-    return refusal;
-  }
+  const cause =
+    isSignInUnsupported(refusal) && refusal.reason !== undefined
+      ? readFrozenRecord(SIGN_IN_CAUSES, refusal.reason)
+      : undefined;
   return {
-    code: SIGN_IN_REFUSED_CODE,
-    detail: isSignInAddressNotHttps(refusal)
-      ? "Couldn't sign in · Sign-in address isn't https"
-      : "Couldn't sign in",
+    code: "mcp-sign-in-refused",
+    detail:
+      cause === undefined ? refusedActWords("sign in", refusal) : `Couldn't sign in · ${cause}`,
+  };
+}
+
+/** A keychain refusal leaves the sign-in in place and can be retried. */
+export function signOutRefusalLine(refusal: ExtendedRefusal): Pick<Refusal, "code" | "detail"> {
+  const cause = refusal.code === MCP_SERVER_SIGN_OUT_FAILED_CODE ? refusal.cause : undefined;
+  return {
+    code: "mcp-sign-out-refused",
+    detail:
+      cause === "locked"
+        ? "Couldn't sign out · Keychain locked"
+        : cause === "unavailable"
+          ? "Couldn't sign out · Keychain unavailable"
+          : refusedActWords("sign out", refusal),
   };
 }
 
@@ -209,28 +215,11 @@ export function mintIdempotencyKey(): string {
 export function settlementOfMutation(
   result: McpServerMutationResponse | McpServerDeleteResponse,
 ): McpChangeSettlement {
-  return { grades: [result.applied], liveResults: result.liveResults };
-}
-
-/**
- * Whether a reconnect moved no session's reading: each session the service answered for reads as
- * it did before the press, and no session joined or left.
- */
-export function isReconnectUnchanged(
-  legsBefore: readonly McpServerLegStatus[],
-  legsAfter: readonly McpServerLegStatus[],
-): boolean {
-  return (
-    legsBefore.length === legsAfter.length &&
-    legsAfter.every((after) =>
-      legsBefore.some(
-        (before) =>
-          before.sessionId === after.sessionId &&
-          before.bindingId === after.bindingId &&
-          before.status === after.status,
-      ),
-    )
-  );
+  return {
+    grades: [result.applied],
+    liveResults: result.liveResults,
+    reloadFailure: result.reloadFailure,
+  };
 }
 
 /**

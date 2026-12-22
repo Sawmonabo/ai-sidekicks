@@ -19,6 +19,7 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
@@ -45,8 +46,8 @@ use crate::driver::contract::params_and_results::{
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
-    ProviderSignInTakeoverRequest,
+    McpNativeSignIn, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
+    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
@@ -57,7 +58,8 @@ use crate::driver::mcp_server::resources::{
 };
 use crate::driver::mcp_server::session_switch::SessionMcpServers;
 use crate::driver::mcp_server::write::{
-    McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
+    McpNativeToolSettings, McpSecretMembers, McpServerEntry, McpServerObserved, McpServerWrite,
+    McpServerWriteOutcome, McpServerWriteRefusal,
 };
 use crate::driver::message_handing::MessageHanding;
 use crate::driver::record_reading::{ReadRecordParams, RecordReading};
@@ -391,8 +393,9 @@ pub trait ProviderDriver:
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Takes a revoked rule out of force where its provider keeps it, before it resolves; a
-    /// session that is not live reads its rules again when it opens.
-    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<(), DriverError>>;
+    /// session that is not live reads its rules again when it opens. An inspection returns whether
+    /// the project file holds the rule, and all other operations return false.
+    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<bool, DriverError>>;
 
     /// Starts a session whose provider process ended and stayed down and resumes it as
     /// `resume_session` does; where one process serves several sessions, it restarts that process
@@ -490,6 +493,28 @@ pub trait ProviderDriver:
     fn reread_live_mcp_statuses(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+
+    /// Reopens one provider-owned server on the named live leg and publishes its status.
+    /// Refuses a retired leg or a server the provider no longer admits there.
+    fn reconnect_mcp_server(
+        &self,
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+        binding: McpServerBindingRef,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// How to write tool settings in a declaration, absent for daemon-enforced settings.
+    fn native_mcp_tool_settings(&self) -> Option<&'static dyn McpNativeToolSettings> {
+        None
+    }
+
+    /// A sign-in that stays with the provider account owning this binding.
+    fn native_mcp_sign_in(&self, _binding: &McpServerBindingRef) -> Option<&dyn McpNativeSignIn> {
+        None
+    }
+
+    /// The native field names a partial edit can retain without reading values into the client.
+    fn mcp_secret_members(&self) -> McpSecretMembers;
 
     /// Reads a server's config and version for a later write. Refuses unreadable config.
     fn observe_mcp_server(

@@ -13,9 +13,8 @@ use crate::client::test_server::{
     Reply, method_not_found, text_result, tracker_digest, v1_status_reply,
 };
 
-// Mutations: resume a `Damaged` receipt (the server is polled); pass a live token under `Stopped`
-// (it waits for a connection); stand a `Missing` receipt on an open standing connection (it
-// waits).
+// A disconnected server must receive the stop when it returns. A missing session has
+// nowhere to reconnect, and a damaged session must leave every receipt alone.
 #[rstest]
 #[case::no_task_in_a_session_that_continues(false, None, false, McpReceiptSession::Continues, true)]
 #[case::a_stdio_task_in_a_session_that_continues(
@@ -37,7 +36,7 @@ use crate::client::test_server::{
     Some(McpTaskGeneration::V1),
     false,
     McpReceiptSession::Stopped,
-    true
+    false
 )]
 #[case::a_task_at_an_address_in_a_damaged_session(
     true,
@@ -95,6 +94,28 @@ async fn a_receipt_ends_by_its_session(
         let [stored] = <[_; 1]>::try_from(fixture.receipts()).expect("one receipt");
         stored
     };
+    if matches!(session, McpReceiptSession::Stopped(_)) {
+        let marks: (bool, bool) = fixture
+            .database
+            .reader()
+            .query_row(
+                "SELECT session_stopped, cancel_requested FROM command_receipts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the sweep persists the stop before recovery can clear its own intent");
+        assert_eq!(marks, (true, true));
+        let (_standing, server) = fixture
+            .connect(task_server(|method, _| match method {
+                "tasks/cancel" => v1_status_reply("cancelled"),
+                _ => method_not_found(),
+            }))
+            .await;
+        let ended = ended_receipt(&fixture).await;
+        assert_eq!(ended.status, "failed");
+        assert_eq!(server.requests("tasks/cancel").len(), 1);
+        assert!(server.requests("tasks/get").is_empty());
+    }
     let expected = if is_written {
         ("unknown", true)
     } else {

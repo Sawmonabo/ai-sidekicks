@@ -11,6 +11,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { Clock } from "#renderer/lib/clock.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { RefreshScheduler } from "#renderer/lib/reads/refresh/scheduler.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import {
   NO_TRIGGERING_EVENT_KINDS,
@@ -34,7 +35,6 @@ export function useSessionMcpServers(
   sessionId: SessionId,
   clock: Clock,
 ): SessionMcpServersReading {
-  const [frame, setFrame] = useState<SessionMcpServerFrame | undefined>(undefined);
   // Bumped by a read-again, so the effect closes the lost stream and opens a fresh one.
   const [readCount, setReadCount] = useState(0);
   // One count per session's list, held in state so a read-again keeps it; another session, bridge
@@ -54,10 +54,13 @@ export function useSessionMcpServers(
     retries = new ReadRetries(clock);
     setHeldRetries({ bridge, sessionId, clock, retries });
   }
-  useEffect(() => {
-    setFrame(undefined);
-    return followSessionMcpServers(bridge, sessionId, retries, clock, setFrame);
-  }, [bridge, sessionId, retries, clock, readCount]);
+  const { value: frame, publish: setFrame } = useSubjectScopedState<
+    SessionMcpServerFrame | undefined
+  >(retries, String(readCount), () => undefined);
+  useEffect(
+    () => followSessionMcpServers(bridge, sessionId, retries, clock, setFrame),
+    [bridge, sessionId, retries, clock, setFrame],
+  );
   const readAgain = useCallback(() => {
     setReadCount((count) => count + 1);
   }, []);

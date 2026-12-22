@@ -5,10 +5,21 @@
 use std::error::Error;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 
-use crate::port::permission_ask::ProviderAskAction;
+use crate::port::permission_ask::{McpToolAsk, ProviderAskAction};
+
+/// A revoked rule as its ask recorded it. A tool's subject is its own name, and the current
+/// session resolves the recorded server again before asking about another call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedRule {
+    /// The rule that stopped applying.
+    pub rule: ProviderAskRule,
+    /// The recorded binding, absent for calls outside server governance.
+    pub tool_server: Option<McpServerBindingRef>,
+}
 
 /// The approval pipeline's read of the rules in force on a session, its own and its project's,
 /// registered through a `PortRegistration`; until it is, a session holds none. A revoked rule is
@@ -21,11 +32,12 @@ pub trait SessionRulePort: Send + Sync {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Vec<ProviderAskRule>, Box<dyn Error + Send + Sync>>>;
 
-    /// The revoked rule over `action`'s subject that no rule in force covers again, if any. An
-    /// error when the rules could not be read.
+    /// Finds a revoked rule with no replacement. Matches a known server tool by its binding and
+    /// name, or a hook by its exact recorded spelling. Fails when the rules cannot be read.
     fn find_revoked_rule(
         &self,
         session_id: SessionId,
         action: ProviderAskAction,
-    ) -> BoxFuture<'_, Result<Option<ProviderAskRule>, Box<dyn Error + Send + Sync>>>;
+        mcp_tool: Option<McpToolAsk>,
+    ) -> BoxFuture<'_, Result<Option<RevokedRule>, Box<dyn Error + Send + Sync>>>;
 }

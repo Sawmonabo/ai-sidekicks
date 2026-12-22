@@ -14,13 +14,12 @@ use rmcp::model::{
 };
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
-use tokio::sync::watch;
-
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::driver::callback_tool::CallbackToolDispatcher;
@@ -30,6 +29,7 @@ use crate::port::hook_tool_server::HookToolServer;
 
 /// One server the provider is allowed to reach on this conversation, after the driver's
 /// policy and sandbox have been applied. Only the daemon's client sees the actual transport.
+#[derive(Clone)]
 pub struct FrontedServer {
     /// The provider's name for this server, including a plugin namespace where present.
     pub provider_name: McpServerName,
@@ -190,6 +190,10 @@ impl OpenedToolServerRoute {
         guest: &crate::wsl::GuestHome,
     ) -> std::io::Result<()> {
         let Some(first) = self.entries.first() else {
+            if let Some((port, _)) = &self.registration {
+                self.listener =
+                    Some(crate::wsl::ProviderLoopback::open(spawner, &guest.place, *port).await?);
+            }
             return Ok(());
         };
         let invalid_route = || std::io::Error::other("the daemon's tool route is not on loopback");

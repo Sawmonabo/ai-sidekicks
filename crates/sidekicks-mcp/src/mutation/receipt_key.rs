@@ -11,7 +11,10 @@ use std::sync::Arc;
 use rusqlite::OptionalExtension as _;
 use rusqlite::types::Value as SqliteValue;
 use secrecy::SecretBox;
-use sidekicks_contracts::mcp::governance::{McpBindingStoreUnavailableCause, McpReceiptKeyCause};
+use sidekicks_contracts::mcp::governance::{
+    McpBindingStoreUnavailableCause, McpReceiptKeyCause, McpServerDelete,
+};
+use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -26,6 +29,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use crate::errors::McpRefusal;
 use crate::mutation::receipts::{McpMutationReceipts, McpReceiptKey, McpReceiptStoreError};
 use crate::mutation::saved_answer::McpSavedAnswer;
+use crate::mutation::service::McpMutationParts;
 
 /// The distinct statements the receipt key keeps prepared on each read connection.
 pub(crate) const MCP_RECEIPT_KEY_STATEMENT_CAPACITY: usize = 1;
@@ -53,11 +57,16 @@ pub(crate) enum McpReceiptKeyError {
     /// The pin or the receipts could not be read or written.
     #[error(transparent)]
     Store(#[from] McpReceiptStoreError),
+    /// An interrupted deletion's recovery could not finish before replacing the key.
+    #[error("a server removal could not be settled after losing the receipt key")]
+    Removal(#[source] DomainError),
 }
 
 /// The receipt key and what it is kept in; see the module doc. Every read, mint and settle runs
 /// under one lock, taken before any idempotency key's lock and released once the key is read.
 pub(crate) struct McpReceiptKeys {
+    /// Present when this service performs server removals.
+    removals: Option<Arc<McpMutationParts>>,
     /// The receipt key's keychain service.
     keychain: Arc<dyn SecretKeychain>,
     /// The receipts a lost key's settle commits.
@@ -78,8 +87,10 @@ impl McpReceiptKeys {
         receipts: McpMutationReceipts,
         reads: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
+        removals: Option<Arc<McpMutationParts>>,
     ) -> Self {
         Self {
+            removals,
             keychain,
             receipts,
             reads,
@@ -129,8 +140,8 @@ impl McpReceiptKeys {
         }
     }
 
-    // Makes a new key and, in one write, pins it and commits every pending receipt with the lost
-    // key's failure and no digests, each held under its idempotency key's lock until written.
+    // Each interrupted deletion commits the lost-key failure with its own approval events.
+    // Pin the replacement only once those are settled, together with all remaining receipts.
     async fn settle_lost(
         &self,
         key_locks: &KeyedLock<ClientUuid>,
@@ -139,7 +150,6 @@ impl McpReceiptKeys {
         let holds = key_locks
             .acquire_all(pending.iter().map(|intent| intent.idempotency_key.clone()))
             .await;
-        let seed = self.write_new_seed().await?;
         let lost = DomainError::from(McpRefusal::BindingStoreUnavailable {
             cause: Some(McpBindingStoreUnavailableCause::ReceiptKey(
                 McpReceiptKeyCause::ReceiptKeyLost,
@@ -149,10 +159,22 @@ impl McpReceiptKeys {
         let saved = serde_json::to_value(McpSavedAnswer::of_refusal(&lost))
             .expect("a saved answer writes as JSON");
         let mut statements = Vec::with_capacity(pending.len() + 1);
+        for intent in pending {
+            let refusal =
+                McpMutationReceipts::commit_key_lost_statement(&intent.idempotency_key, &saved);
+            if intent.operation == McpServerDelete::DESCRIPTOR.method
+                && let Some(parts) = &self.removals
+            {
+                parts
+                    .recover_lost_delete(&intent, refusal)
+                    .await
+                    .map_err(McpReceiptKeyError::Removal)?;
+            } else {
+                statements.push(refusal);
+            }
+        }
+        let seed = self.write_new_seed().await?;
         statements.push(pin_statement(&seed));
-        statements.extend(pending.iter().map(|intent| {
-            McpMutationReceipts::commit_key_lost_statement(&intent.idempotency_key, &saved)
-        }));
         self.write(statements).await?;
         drop(holds);
         Ok(key_of(&seed))
@@ -200,7 +222,9 @@ impl From<McpReceiptKeyError> for McpRefusal {
             McpReceiptKeyError::Keychain(refusal) => {
                 Some(McpBindingStoreUnavailableCause::Keychain(refusal.cause()))
             }
-            McpReceiptKeyError::Random(_) | McpReceiptKeyError::Store(_) => None,
+            McpReceiptKeyError::Random(_)
+            | McpReceiptKeyError::Store(_)
+            | McpReceiptKeyError::Removal(_) => None,
         };
         Self::BindingStoreUnavailable {
             cause,
@@ -287,8 +311,13 @@ mod tests {
             let (data_folder, platform_store, keychain) =
                 test_keychain(KeychainService::McpReceiptKey);
             let keychain = Arc::new(CountingKeychain::new(keychain));
-            let keys =
-                McpReceiptKeys::new(Arc::clone(&keychain) as _, receipts.clone(), reads, writer);
+            let keys = McpReceiptKeys::new(
+                Arc::clone(&keychain) as _,
+                receipts.clone(),
+                reads,
+                writer,
+                None,
+            );
             Self {
                 database,
                 receipts,
@@ -362,6 +391,8 @@ mod tests {
                     after_digest: Some(request_digest),
                     wanted_enabled: None,
                     project_root: None,
+                    tool_change: None,
+                    has_secret_args: None,
                 })
                 .await
                 .expect("the intent begins");

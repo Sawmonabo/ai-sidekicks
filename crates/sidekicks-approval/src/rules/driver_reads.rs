@@ -7,12 +7,13 @@ use std::sync::LazyLock;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
-use sidekicks_provider::port::session_rules::SessionRulePort;
+use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
+use sidekicks_provider::port::session_rules::{RevokedRule, SessionRulePort};
 
 use super::{
     ApprovalRuleError, ApprovalRules, NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL,
-    RuleRow, SELECT_RULES_IN_FORCE_SQL, provider_rule_of, query_rule_rows, rule_over,
+    RuleRow, SELECT_RULES_IN_FORCE_SQL, provider_rule_of, provider_subject, query_rule_rows,
+    rule_over, rule_with_subject,
 };
 use crate::ask_description::{derive_rule_subject, read_command_line};
 
@@ -48,7 +49,8 @@ impl SessionRulePort for ApprovalRules {
         &self,
         session_id: SessionId,
         action: ProviderAskAction,
-    ) -> BoxFuture<'_, Result<Option<ProviderAskRule>, Box<dyn Error + Send + Sync>>> {
+        mcp_tool: Option<McpToolAsk>,
+    ) -> BoxFuture<'_, Result<Option<RevokedRule>, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
             let kind = action.rule_kind();
             let read_action = action.clone();
@@ -76,13 +78,40 @@ impl SessionRulePort for ApprovalRules {
                     Ok((provider_kept(in_force), provider_kept(revoked)))
                 })
                 .await?;
-            if rule_over(&in_force, kind, &subject, None).is_some() {
-                return Ok(None);
+            if let Some(tool) = mcp_tool
+                && let Some(binding) = tool.binding.as_ref()
+            {
+                let name = tool
+                    .tool_name
+                    .as_ref()
+                    .map_or(subject.as_str(), |name| name.as_str());
+                return Ok(
+                    if rule_over(&in_force, kind, name, Some(binding)).is_some() {
+                        None
+                    } else {
+                        rule_over(&revoked, kind, name, Some(binding)).map(revoked_rule)
+                    },
+                );
             }
-            Ok(revoked
-                .iter()
-                .map(provider_rule_of)
-                .find(|rule| rule.action == kind && rule.subject == subject))
+            // Before an item starts, a hook may supply only its model-visible name. Match
+            // the exact spelling on the original ask, including after a daemon restart.
+            let matches = |row: &RuleRow| row.action == kind && provider_subject(row) == subject;
+            Ok(if in_force.iter().any(matches) {
+                None
+            } else {
+                revoked
+                    .iter()
+                    .rev()
+                    .find(|row| matches(row))
+                    .map(revoked_rule)
+            })
         })
+    }
+}
+
+fn revoked_rule(row: &RuleRow) -> RevokedRule {
+    RevokedRule {
+        rule: rule_with_subject(row, row.remembered_scope.pattern.as_str()),
+        tool_server: row.tool_server.clone(),
     }
 }

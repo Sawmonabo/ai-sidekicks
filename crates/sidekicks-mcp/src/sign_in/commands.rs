@@ -25,7 +25,7 @@ use crate::sign_in::sign_out::owed::OwedSignOuts;
 pub struct McpSignInCommands {
     mutations: Arc<McpMutationService>,
     sign_ins: Arc<SignInService>,
-    targets: SignInTargetReads,
+    targets: Arc<SignInTargetReads>,
     owed: Arc<OwedSignOuts>,
 }
 
@@ -45,6 +45,10 @@ impl McpSignInCommands {
         targets: SignInTargetReads,
         owed: Arc<OwedSignOuts>,
     ) -> Self {
+        let targets = Arc::new(targets);
+        targets
+            .inventory
+            .observe_sign_ins(&targets, &sign_ins.custody);
         Self {
             mutations,
             sign_ins,
@@ -70,11 +74,16 @@ impl McpSignInCommands {
                 &binding,
                 || async {
                     let read = self.targets.read(&binding).await?;
-                    self.note_declared(&read.target).await;
-                    let authorization_url = self
-                        .sign_ins
-                        .launch(&read.target, &read.scopes, &read.provider_accounts)
-                        .await?;
+                    let authorization_url = if read.is_native {
+                        self.sign_ins
+                            .launch_native(&read.target, &read.provider_accounts)
+                            .await?
+                    } else {
+                        self.note_declared(&read.target).await;
+                        self.sign_ins
+                            .launch(&read.target, &read.scopes, &read.provider_accounts)
+                            .await?
+                    };
                     Ok(McpCommandAnswer {
                         served: response_value(&McpServerSignInResponse {
                             authorization_url: Some(authorization_url),
@@ -109,25 +118,51 @@ impl McpSignInCommands {
                 &request,
                 &binding,
                 || async {
-                    let address = self.targets.read_sign_out_address(&binding).await?;
-                    let digest = self
-                        .owed
-                        .sign_out_digest(&binding, address.as_ref())
-                        .await
-                        .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?
-                        .ok_or_else(|| {
+                    let driver = self.sign_ins.providers.lookup(binding.provider())?;
+                    let (declaration, _) = self.targets.find_declaration(&binding).await?;
+                    if declaration.native_signed_in.is_some() {
+                        let account = self
+                            .targets
+                            .read_provider_accounts()
+                            .await?
+                            .remove(binding.provider());
+                        let unsupported = || {
                             HandlerError::Refused(
                                 McpRefusal::ServerSignInUnsupported {
                                     binding: Box::new(binding.clone()),
-                                    reason: McpServerSignInUnsupportedReason::AddressUnreadable,
+                                    reason: McpServerSignInUnsupportedReason::NoProviderFlow,
                                 }
                                 .into(),
                             )
-                        })?;
-                    self.sign_ins
-                        .sign_out(&binding, &digest)
-                        .await
-                        .map_err(|refusal| HandlerError::Refused(refusal.into()))?;
+                        };
+                        let account = account.ok_or_else(unsupported)?;
+                        let native = driver
+                            .native_mcp_sign_in(&binding)
+                            .ok_or_else(unsupported)?;
+                        self.sign_ins.end_native_flow(&binding, &account);
+                        native.sign_out_native(account, binding.clone()).await?;
+                        driver.reread_live_mcp_statuses().await;
+                    } else {
+                        let address = self.targets.read_sign_out_address(&declaration).await?;
+                        let digest = self
+                            .owed
+                            .sign_out_digest(&binding, address.as_ref())
+                            .await
+                            .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?
+                            .ok_or_else(|| {
+                                HandlerError::Refused(
+                                    McpRefusal::ServerSignInUnsupported {
+                                        binding: Box::new(binding.clone()),
+                                        reason: McpServerSignInUnsupportedReason::AddressUnreadable,
+                                    }
+                                    .into(),
+                                )
+                            })?;
+                        self.sign_ins
+                            .sign_out(&binding, &digest)
+                            .await
+                            .map_err(|refusal| HandlerError::Refused(refusal.into()))?;
+                    }
                     let signed_out = response_value(&EmptyPayload {});
                     Ok(McpCommandAnswer {
                         served: signed_out.clone(),
@@ -179,3 +214,25 @@ macro_rules! command_request {
 }
 
 command_request!(McpServerSignInRequest, McpServerSignOutRequest);
+
+/// One sign-in may serve both providers. A single watcher coalesces custody updates and ends
+/// with the service, including renewals that lose a credential without a sign-out request.
+pub(super) fn follow_sign_ins(
+    custody: &super::credential_store::SignInCustody,
+    providers: Arc<sidekicks_provider::driver::registry::ProviderRegistry>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let mut changes = custody.signed_in_servers();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stop.cancelled() => {},
+            () = async {
+                while changes.changed().await.is_ok() {
+                    for (_, driver) in providers.drivers() {
+                        driver.reread_live_mcp_statuses().await;
+                    }
+                }
+            } => {}
+        }
+    });
+}

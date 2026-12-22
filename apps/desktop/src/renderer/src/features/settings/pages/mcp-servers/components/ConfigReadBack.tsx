@@ -18,6 +18,7 @@ import { SERVER_TRANSPORT_WORDS } from "../transport-words.js";
  * command with opposite grants.
  */
 export function ConfigReadBack(props: {
+  readonly hostOnly: boolean;
   readonly config: McpServerInventoryEntry["config"];
 }): ReactNode {
   const { config } = props;
@@ -30,6 +31,8 @@ export function ConfigReadBack(props: {
           {renderArgumentList(config.args)}
           {renderNameList("Environment variables", config.envVarNames)}
         </>
+      ) : config.transport === "unknown" ? null : props.hostOnly ? (
+        <WireFigure value={URL.parse(config.url)?.host ?? "Unknown host"} />
       ) : (
         <>
           <WireFigure value={config.url} />

@@ -31,10 +31,22 @@ pub enum McpKeepOutPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpPolicyKeepOut {
-    /// The policy.
-    pub policy: McpKeepOutPolicy,
-    /// Where the policy is set.
-    pub origin: McpOverrideOrigin,
+    /// The policy, where the provider names it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpKeepOutPolicy")]
+    pub policy: Option<McpKeepOutPolicy>,
+    /// Where the policy is set, where the provider gives the source.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpOverrideOrigin")]
+    pub origin: Option<McpOverrideOrigin>,
     /// The project whose own settings set it, keeping the server out of that project's sessions
     /// alone.
     #[serde(

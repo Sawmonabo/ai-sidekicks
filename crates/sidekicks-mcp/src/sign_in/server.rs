@@ -6,19 +6,23 @@
 //! root on this computer, the environment rows that fill the address's variables and each
 //! provider's current account.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use oauth2::TokenResponse as _;
 use reqwest::Url;
 use secrecy::SecretString;
+use sidekicks_contracts::dpop::DPOP_AUTHORIZATION_SCHEME;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::{McpServerAddress, McpServerConfigView};
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -32,10 +36,12 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::records::{AttachedProjectRoot, ProjectRecords};
 
-use crate::binding::resolver::{attached_root_path, detached_root_path};
+use crate::binding::resolver::{McpBindingRow, attached_root_path, detached_root_path};
+use crate::binding::store::McpBindingKey;
 use crate::binding::{declared_root, root_folder};
 use crate::errors::McpRefusal;
 use crate::inventory_service::McpInventoryService;
+use crate::sign_in::credential_store::{SignInCustody, SignInCustodyError};
 use crate::sign_in::service::{
     AddressedServer, OwnerIssuedClient, ProviderAccounts, SignInServer, SignInTarget,
 };
@@ -44,7 +50,7 @@ use crate::sign_in::service::{
 /// whose reads give the whole address, the provider accounts, and the machine's settings and the
 /// projects, whose environment rows fill the address's variables.
 pub struct SignInTargetReads {
-    inventory: Arc<McpInventoryService>,
+    pub(super) inventory: Arc<McpInventoryService>,
     providers: Arc<ProviderRegistry>,
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     machine_settings: Arc<dyn MachineSettingsReader>,
@@ -69,6 +75,8 @@ pub trait OwnerClientSecretReads: Send + Sync {
 pub(crate) struct SignInTargetRead {
     /// The binding and how its server is reached.
     pub(crate) target: SignInTarget,
+    /// The driver retains the sign-in in this provider account.
+    pub(super) is_native: bool,
     /// The scopes the entry asks for; none where it names none.
     pub(crate) scopes: Vec<String>,
     /// Each provider's current account; a provider with none offers no flow.
@@ -142,7 +150,7 @@ impl SignInTargetReads {
         };
         let provider = binding.provider();
         // The inventory lists each account's connectors too, so a connector is looked up here.
-        let declaration = self.find_declaration(binding).await?;
+        let (declaration, accounts) = self.find_declaration(binding).await?;
         let settings = declaration.sign_in_settings;
         // Checked before every other check, the entry's read among them, which reads the owner's
         // secret and may run the administrator's helper.
@@ -172,13 +180,34 @@ impl SignInTargetReads {
             ));
         }
         let provider_accounts = self.read_provider_accounts().await?;
-        let root_folder = declared_root(binding).as_ref().map(root_folder);
+        let root = declared_root(binding);
+        let check = |account| {
+            crate::binding::check_policy(binding, &declaration.kept_out_by, root.as_ref(), account)
+        };
+        // A native sign-in belongs only to the selected account. An address sign-in can serve
+        // any permitted account, even when a policy keeps the current one out.
+        let policy_result = if declaration.native_signed_in.is_some() {
+            check(provider_accounts.get(provider))
+        } else if accounts.is_empty() {
+            check(None)
+        } else {
+            let mut result = Ok(());
+            for account in &accounts {
+                result = check(Some(account));
+                if result.is_ok() {
+                    break;
+                }
+            }
+            result
+        };
+        policy_result.map_err(|reason| HandlerError::Refused(reason.into()))?;
+        let root_folder = root.as_ref().map(root_folder);
         let (server, scopes, every_project_rows, project_rows) = match declaration.config {
             McpServerConfigView::Stdio { .. } => {
                 (SignInServer::Stdio, Vec::new(), Vec::new(), Vec::new())
             }
             // A WebSocket address is never an `http:` or `https:` one, so it reads no address.
-            McpServerConfigView::Ws { .. } => {
+            McpServerConfigView::Ws { .. } | McpServerConfigView::Unknown { .. } => {
                 return Err(unsupported(
                     McpServerSignInUnsupportedReason::AddressUnreadable,
                 ));
@@ -257,6 +286,7 @@ impl SignInTargetReads {
             }
         };
         Ok(SignInTargetRead {
+            is_native: declaration.native_signed_in.is_some(),
             target: SignInTarget {
                 binding: binding.clone(),
                 server,
@@ -269,17 +299,12 @@ impl SignInTargetReads {
         })
     }
 
-    /// The whole address a sign-out of `binding` reaches, as its driver reads it: `None` where it
-    /// no longer reads, as one whose variable lost its value. No metadata address or owner's client
-    /// is read, so a held sign-in is always removable. Refuses `mcp.server.signInUnsupported` for
-    /// a connector before any lookup, for a program (`notReachedAtAddress`) and for a WebSocket
-    /// server (`addressUnreadable`); a binding no provider lists `mcp.server.configUnreadable`
-    /// where the config that may declare it could not be read and `mcp.server.notFound`
-    /// otherwise; fails as the inventory, the accounts, the rows or the driver fail.
-    pub(crate) async fn read_sign_out_address(
+    /// The whole address for sign-out. No metadata or client secret is needed to remove a sign-in.
+    pub(super) async fn read_sign_out_address(
         &self,
-        binding: &McpServerBindingRef,
+        declaration: &McpServerDeclaration,
     ) -> Result<Option<McpServerAddress>, HandlerError> {
+        let binding = &declaration.binding;
         let refused = |refusal: McpRefusal| HandlerError::Refused(refusal.into());
         let unsupported = |reason| {
             refused(McpRefusal::ServerSignInUnsupported {
@@ -297,14 +322,13 @@ impl SignInTargetReads {
                 McpServerSignInUnsupportedReason::NotReachedAtAddress,
             ));
         }
-        let declaration = self.find_declaration(binding).await?;
         match declaration.config {
             McpServerConfigView::Stdio { .. } => Err(unsupported(
                 McpServerSignInUnsupportedReason::NotReachedAtAddress,
             )),
-            McpServerConfigView::Ws { .. } => Err(unsupported(
-                McpServerSignInUnsupportedReason::AddressUnreadable,
-            )),
+            McpServerConfigView::Ws { .. } | McpServerConfigView::Unknown { .. } => Err(
+                unsupported(McpServerSignInUnsupportedReason::AddressUnreadable),
+            ),
             McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. } => {
                 let driver = self.providers.lookup(binding.provider())?;
                 let provider_accounts = self.read_provider_accounts().await?;
@@ -321,20 +345,18 @@ impl SignInTargetReads {
         }
     }
 
-    // `binding`'s declaration as the inventory reads its provider's. Refuses one no provider
-    // lists `mcp.server.configUnreadable` where the part of the config the read could not take
-    // may declare it, and `mcp.server.notFound` otherwise; fails as the inventory fails.
-    async fn find_declaration(
+    /// Reads the declaration and distinguishes an unreadable source from a missing binding.
+    pub(super) async fn find_declaration(
         &self,
         binding: &McpServerBindingRef,
-    ) -> Result<McpServerDeclaration, HandlerError> {
+    ) -> Result<(McpServerDeclaration, Vec<ProviderAccountId>), HandlerError> {
         let read = self.inventory.read_declarations(binding.provider()).await?;
         if let Some(declaration) = read
             .declarations
             .into_iter()
             .find(|declaration| declaration.binding == *binding)
         {
-            return Ok(declaration);
+            return Ok((declaration, read.accounts));
         }
         Err(HandlerError::Refused(
             read.unread.refuse_unlisted(binding).into(),
@@ -394,51 +416,124 @@ impl SignInTargetReads {
             let Ok(driver) = self.providers.lookup(&provider) else {
                 continue;
             };
-            let mut requests = Vec::new();
-            for declaration in declarations {
-                let is_remote = matches!(
-                    declaration.config,
-                    McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
-                );
-                if !is_remote
-                    || matches!(declaration.binding, McpServerBindingRef::Connector { .. })
-                {
-                    continue;
-                }
-                let (every_project_rows, project_rows) =
-                    rows.rows_of(&self.projects, &declaration.binding).await?;
-                requests.push(McpServerAddressRead {
-                    provider_account_id: provider_accounts.get(&provider).cloned(),
-                    root_folder: declared_root(&declaration.binding)
-                        .as_ref()
-                        .map(root_folder),
-                    binding: declaration.binding,
-                    every_project_rows,
-                    project_rows,
-                });
-            }
-            // A provider with no remote binding has no address to read, so its driver is not asked.
-            if requests.is_empty() {
-                continue;
-            }
-            let bindings: Vec<McpServerBindingRef> = requests
-                .iter()
-                .map(|request| request.binding.clone())
-                .collect();
-            for (binding, reading) in bindings
-                .into_iter()
-                .zip(driver.read_mcp_server_addresses(requests).await)
-            {
-                let address = match reading {
-                    Ok(McpServerAddressReading::Declared(address)) => Some(address),
-                    Ok(McpServerAddressReading::Unreadable) => None,
-                    Err(DriverError::NoPersonServerEntry(_)) => continue,
-                    Err(error) => return Err(HandlerError::from(error)),
-                };
-                addresses.push((binding, address));
-            }
+            addresses.extend(
+                self.remote_addresses(
+                    &provider,
+                    driver.as_ref(),
+                    declarations
+                        .iter()
+                        .filter(|declaration| declaration.native_signed_in.is_none()),
+                    &provider_accounts,
+                    &mut rows,
+                )
+                .await?,
+            );
         }
         Ok(addresses)
+    }
+
+    async fn remote_addresses<'a>(
+        &self,
+        provider: &ProviderId,
+        driver: &dyn ProviderDriver,
+        declarations: impl Iterator<Item = &'a McpServerDeclaration> + Send,
+        provider_accounts: &ProviderAccounts,
+        rows: &mut EnvironmentRowReads,
+    ) -> Result<Vec<(McpServerBindingRef, Option<McpServerAddress>)>, HandlerError> {
+        let mut addresses = Vec::new();
+        let mut requests = Vec::new();
+        for declaration in declarations {
+            let is_remote = matches!(
+                declaration.config,
+                McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. }
+            );
+            if !is_remote || matches!(declaration.binding, McpServerBindingRef::Connector { .. }) {
+                continue;
+            }
+            let (every_project_rows, project_rows) =
+                rows.rows_of(&self.projects, &declaration.binding).await?;
+            requests.push(McpServerAddressRead {
+                provider_account_id: provider_accounts.get(provider).cloned(),
+                root_folder: declared_root(&declaration.binding)
+                    .as_ref()
+                    .map(root_folder),
+                binding: declaration.binding.clone(),
+                every_project_rows,
+                project_rows,
+            });
+        }
+        // A provider with no remote binding has no address to read, so its driver is not asked.
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bindings: Vec<McpServerBindingRef> = requests
+            .iter()
+            .map(|request| request.binding.clone())
+            .collect();
+        for (binding, reading) in bindings
+            .into_iter()
+            .zip(driver.read_mcp_server_addresses(requests).await)
+        {
+            let address = match reading {
+                Ok(McpServerAddressReading::Declared(address)) => Some(address),
+                Ok(McpServerAddressReading::Unreadable) => None,
+                Err(DriverError::NoPersonServerEntry(_)) => continue,
+                Err(error) => return Err(HandlerError::from(error)),
+            };
+            addresses.push((binding, address));
+        }
+
+        Ok(addresses)
+    }
+
+    /// Matches the current full addresses against custody in a single driver read. The displayed
+    /// address has lost its query. Each matched binding records whether native use requires proof.
+    pub(crate) async fn signed_in_bindings(
+        &self,
+        custody: &Arc<SignInCustody>,
+        provider: &ProviderId,
+        driver: &dyn ProviderDriver,
+        bindings: &[(McpBindingKey, McpBindingRow)],
+    ) -> Result<HashMap<McpBindingKey, bool>, HandlerError> {
+        let signed = custody.signed_in_servers();
+        if signed.borrow().is_empty() {
+            return Ok(HashMap::new());
+        }
+        let accounts = self.read_provider_accounts().await?;
+        let mut rows = EnvironmentRowReads::read(self).await?;
+        let addresses = self
+            .remote_addresses(
+                provider,
+                driver,
+                bindings.iter().map(|(_, row)| &row.declaration),
+                &accounts,
+                &mut rows,
+            )
+            .await?;
+        let key = custody
+            .address_key()
+            .await
+            .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?;
+        let native_bindings: HashSet<_> = bindings
+            .iter()
+            .filter_map(|(key, row)| row.declaration.native_signed_in.map(|_| key))
+            .collect();
+        let mut marks = HashMap::new();
+        for (binding, address) in addresses {
+            let Some(address) = address else { continue };
+            let digest = key.digest(&address);
+            if !signed.borrow().contains(&digest) {
+                continue;
+            }
+            let id = McpBindingKey::of(&binding);
+            let native = native_bindings.contains(&id);
+            let proof = native
+                && requires_proof(custody, &digest, &address)
+                    .await
+                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            marks.insert(id, proof);
+        }
+        Ok(marks)
     }
 
     // Reads `binding`'s whole address through `driver`, its provider's, with that provider's
@@ -467,7 +562,7 @@ impl SignInTargetReads {
     }
 
     // Each registered provider's current account; a provider with none is left out.
-    async fn read_provider_accounts(&self) -> Result<ProviderAccounts, HandlerError> {
+    pub(super) async fn read_provider_accounts(&self) -> Result<ProviderAccounts, HandlerError> {
         let reader = self
             .provider_accounts
             .require_port()
@@ -487,6 +582,26 @@ impl SignInTargetReads {
         }
         Ok(provider_accounts)
     }
+}
+
+/// Reads the actual token type. Support for a proof algorithm alone does not require its use.
+pub(super) async fn requires_proof(
+    custody: &Arc<SignInCustody>,
+    digest: &super::address_digest::ServerAddressDigest,
+    address: &McpServerAddress,
+) -> Result<bool, SignInCustodyError> {
+    Ok(custody
+        .credential_store(digest, address)
+        .held()
+        .await?
+        .as_ref()
+        .and_then(|held| held.credentials.token_response.as_ref())
+        .is_some_and(|response| {
+            response
+                .token_type()
+                .as_ref()
+                .eq_ignore_ascii_case(DPOP_AUTHORIZATION_SCHEME)
+        }))
 }
 
 impl OwnerClientSecretReads for SignInTargetReads {

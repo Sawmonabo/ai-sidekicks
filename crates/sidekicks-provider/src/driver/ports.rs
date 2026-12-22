@@ -31,6 +31,7 @@ use crate::callback_tools::tasks::BackgroundCalls;
 use crate::command::running_set::RunningCommandSets;
 use crate::driver::contract::account::WindowTurnSpend;
 use crate::driver::contract::error::DriverError;
+use crate::driver::mcp_server::private::PrivateMcpServers;
 use crate::driver::run_control::{DaemonTurnBindingResolver, RunToolBoundary};
 use crate::driver::session_control::DriverResumeResult;
 use crate::driver::{ProviderAccountReader, SessionSpawnContextResolver};
@@ -373,6 +374,8 @@ pub struct DriverPorts {
     pub in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
     /// The daemon's tool servers, reached at an address.
     pub tool_server_route: Arc<PortRegistration<Arc<dyn ToolServerRoute>>>,
+    /// The daemon's private project declarations, for providers without that scope.
+    pub private_mcp_servers: Arc<PortRegistration<Arc<dyn PrivateMcpServers>>>,
     /// The one callback-tool dispatcher, which each spawn's callback tools are bound through.
     pub callback_tool_host: Arc<PortRegistration<Arc<CallbackToolHost>>>,
     /// The daemon calls for which the provider receives a task handle.
@@ -491,6 +494,7 @@ impl DriverPorts {
             session_rules: Arc::new(PortRegistration::new("session rules")),
             session_places: Arc::new(PortRegistration::new("session places")),
             in_process_tool_servers: Arc::new(PortRegistration::new("in-process tool servers")),
+            private_mcp_servers: Arc::new(PortRegistration::new("private MCP servers")),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),
             callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
             background_tasks: Arc::default(),

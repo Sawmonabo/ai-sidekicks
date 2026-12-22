@@ -19,6 +19,7 @@ serde_json.workspace = true
 sidekicks-agent.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-ipc.workspace = true
+sidekicks-mcp.workspace = true
 sidekicks-platforms.workspace = true
 sidekicks-policy.workspace = true
 sidekicks-provider.workspace = true

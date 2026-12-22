@@ -68,6 +68,7 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [CONNECTION_UNAVAILABLE_CODE]: "Connection lost",
   [PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE]: "Login expired",
   [PROJECT_CLONE_REFUSED_CODE]: "Repository clone refused",
+  "mcp.registry.noNetwork": "No network",
   "session.workingFolder.missing": "Working folder gone",
   "session.workingFolder.identityMismatch": "Working folder is a different repository now",
   "session.worktree.branchGone": "Worktree and branch gone",

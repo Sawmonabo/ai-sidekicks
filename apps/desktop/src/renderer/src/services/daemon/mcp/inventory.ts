@@ -10,6 +10,7 @@
 
 import type { Clock } from "#renderer/lib/clock.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
+import type { McpServerSignInCompletedPayload } from "@ai-sidekicks/contracts/mcp/governance";
 import type { McpServerListResponse } from "@ai-sidekicks/contracts/mcp/server";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 
@@ -23,7 +24,11 @@ const MCP_INVENTORY_READ_ORIGIN = "mcp-servers";
 export type ListMcpInventory = (signal: AbortSignal) => Promise<McpInventory>;
 
 /** Opens the daemon's live-status subscription; the callback fires when a status changed. */
-export type SubscribeMcpInventoryChanges = (onChange: () => void) => Unsubscribe;
+export type SubscribeMcpInventoryChanges = (
+  onChange: () => void,
+  onSignIn?: (completion: McpServerSignInCompletedPayload) => void,
+  onPaused?: (paused: boolean) => void,
+) => Unsubscribe;
 
 /** How many sources could not contribute to this server list, independent of successes. */
 export function missingSourceCount(inventory: McpInventory): number {
@@ -54,7 +59,9 @@ export function createMcpInventoryRead(options: {
     subscribe: subscribeInventoryChanges,
     shouldRetryFailedReads: true,
     // A reply naming a failed provider or root is drawn and still read again by itself.
-    isPartlyFailed: (inventory) => missingSourceCount(inventory) > 0,
+    isPartlyFailed: (inventory) =>
+      missingSourceCount(inventory) > 0 ||
+      inventory.servers.some((entry) => entry.bindingStoreUnavailable === true),
   });
 }
 

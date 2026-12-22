@@ -28,6 +28,7 @@ oauth2.workspace = true
 p256.workspace = true
 process-wrap.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rmcp.workspace = true
 rusqlite.workspace = true
 rustls-platform-verifier.workspace = true

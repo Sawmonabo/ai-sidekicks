@@ -26,6 +26,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::destructive_git::covers_destructive_git;
+use sidekicks_provider::driver::session_control::RuleFileChange;
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -402,37 +403,57 @@ pub(crate) async fn remove_claude_project_rule(
     }
 }
 
-/// Removes every allow and block over a removed tool server's tools from the local settings of
-/// each of `folders`, both of each folder's files as [`remove_claude_project_rule`] reads them.
-/// The server is named as Claude Code names it in its tools, so only that server's rules go.
-#[expect(
-    dead_code,
-    reason = "the removal of a tool server clears its rules through it"
-)]
-pub(crate) async fn remove_claude_tool_server_rules(
-    folders: &[ClaudeProjectFolder<'_>],
+/// Edits just the entry in the local file a project answer wrote. A matching rule in a
+/// different file belongs to its author. An inspection returns whether the entry exists.
+pub(crate) async fn edit_kept_project_rule(
+    folder: &ClaudeProjectFolder<'_>,
     home_folder: &Path,
     path_rules: PathRules,
-    server_name: &str,
-) -> Result<(), ClaudeRulesError> {
-    let server_name = compose_claude_tool_server_name(server_name);
-    let is_server_rule = |entry: &str| is_claude_tool_server_rule(entry, &server_name);
-    for file in every_local_settings_file(folders, home_folder, path_rules) {
-        let hold = hold_settings_file(&file).await?;
-        let Some(text) = read_settings_file(&hold).await? else {
-            continue;
-        };
-        if let Some(edited) = edit_permission_lists(hold.file(), &text, |permissions, path| {
-            let mut is_changed = false;
-            for list in ["allow", "deny"] {
-                is_changed |= remove_entries(permissions, list, path, is_server_rule)?;
-            }
-            Ok(is_changed)
-        })? {
-            write_settings_file(&hold, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
+    rule: &ProviderAskRule,
+    change: RuleFileChange,
+) -> Result<bool, ClaudeRulesError> {
+    let file = resolve_claude_local_settings_file(folder, home_folder, path_rules).path;
+    let hold = hold_settings_file(&file).await?;
+    let entries = rule_entries(rule, path_rules)?;
+    let (list, _) = sense_lists(rule.sense);
+    match change {
+        RuleFileChange::InspectKept => {
+            let Some(text) = read_settings_file(&hold).await? else {
+                return Ok(false);
+            };
+            let present = edit_permission_lists(&file, &text, |permissions, path| {
+                let stored = read_list_entries(permissions, list, path)?;
+                Ok(entries.iter().any(|entry| stored.contains(entry)))
+            })?;
+            return Ok(present.is_some());
         }
+        RuleFileChange::RestoreKept => {
+            let text = read_settings_file(&hold)
+                .await?
+                .unwrap_or_else(|| "{}".to_owned());
+            if let Some(edited) = edit_permission_lists(&file, &text, |permissions, path| {
+                apply_list_changes(
+                    permissions,
+                    path,
+                    &[ListChange {
+                        list,
+                        add: &entries,
+                        remove: &[],
+                    }],
+                )
+            })? {
+                write_settings_file(&hold, edited, CLAUDE_LOCAL_SETTINGS_MODE).await?;
+            }
+        }
+        RuleFileChange::RemoveKept => {
+            remove_list_entries(&hold, list, |entry| {
+                entries.iter().any(|value| value == entry)
+            })
+            .await?;
+        }
+        RuleFileChange::Revoke => unreachable!("an explicit revoke edits all project files"),
     }
-    Ok(())
+    Ok(false)
 }
 
 /// A server's name as Claude Code folds it, into its tools' names and to match one server name

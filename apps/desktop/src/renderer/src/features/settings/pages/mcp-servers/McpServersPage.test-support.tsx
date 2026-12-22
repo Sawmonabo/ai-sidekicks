@@ -59,6 +59,11 @@ export const FILESYSTEM: McpServerInventoryEntry = {
   provider: CLAUDE,
   scope: "user",
   serverName: "filesystem",
+  keptOutBy: [],
+  hasSecretArgs: false,
+  signInByProvider: false,
+  canSignIn: false,
+  isSignedIn: false,
   serverBindingId: bindingIdFor("filesystem"),
   config: {
     transport: "stdio",
@@ -148,6 +153,7 @@ export function operationsServing(
         servers,
         failedProviders: [],
         failedAccounts: [],
+        providerPolicies: [],
         failedConfigFiles: [],
         failedRoots: [],
       }),
@@ -157,6 +163,7 @@ export function operationsServing(
     sendClearToolOverride: async () => await Promise.resolve(TOOL_SWITCHED_OFF),
     sendSignIn: async () =>
       await Promise.resolve({ authorizationUrl: "https://issues.example.test/authorize" }),
+    sendSignOut: async () => Promise.resolve(),
     sendUpsert: async () => await Promise.resolve(PARTIAL_APPLICATION),
     sendDelete: async () => await Promise.resolve({ applied: "userConfigWrite" }),
     sendReconnect: async () => await Promise.resolve({ legs: [] }),

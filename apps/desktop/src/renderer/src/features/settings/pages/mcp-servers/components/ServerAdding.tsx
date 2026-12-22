@@ -12,7 +12,7 @@ import {
   type SearchMcpRegistry,
 } from "../mutation.js";
 import { EMPTY_SERVER_DRAFT, serverDraftOf, type ServerDraft } from "../server-draft.js";
-import { AddServerForm } from "./AddServerForm.js";
+import { AddServerForm, type RetainedValues } from "./AddServerForm.js";
 import { BrowseServers } from "./BrowseServers.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import type { ProjectListReading } from "./ProjectListStatus.js";
@@ -34,6 +34,7 @@ export function ServerAdding(props: {
     opening: number,
     binding: McpWritableBindingRef,
     config: McpServerConfigInput,
+    keep?: RetainedValues,
   ) => void;
   /** Lets go of the outcome of an opening whose send has settled or was never made. */
   readonly onDropOutcome: (opening: number) => void;
@@ -79,9 +80,6 @@ export function ServerAdding(props: {
   return (
     <section className="meridian-mcp__adding" aria-label="Add a server">
       <div className="meridian-mcp__adding-head">
-        <p className="meridian-settings-page__aside">
-          Register a tool server for a provider, in all projects or in one.
-        </p>
         <span className="meridian-mcp__add-actions">
           <button
             type="button"
@@ -131,12 +129,12 @@ export function ServerAdding(props: {
             outcome={formOutcome}
             projects={projects}
             isAnotherSendInFlight={standingOutcome?.kind === "sending"}
-            onSend={(binding, config) => {
+            onSend={(binding, config, keep) => {
               if (standingOpening !== undefined) {
                 onDropOutcome(standingOpening);
                 setAdding({ opened, formOpening, standingOpening: undefined });
               }
-              onAdd(formOpening, binding, config);
+              onAdd(formOpening, binding, config, keep);
             }}
             onCancel={() => {
               show({ kind: "closed" });

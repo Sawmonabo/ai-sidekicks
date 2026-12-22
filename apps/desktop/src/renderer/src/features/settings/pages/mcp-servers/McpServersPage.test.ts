@@ -47,6 +47,11 @@ const ISSUE_TRACKER: McpServerInventoryEntry = {
   scope: "project",
   scopeRef: "/work/repo",
   serverName: "issue-tracker",
+  keptOutBy: [],
+  hasSecretArgs: false,
+  signInByProvider: false,
+  canSignIn: true,
+  isSignedIn: false,
   serverBindingId: bindingIdFor("issue-tracker"),
   config: {
     transport: "http",
@@ -69,6 +74,11 @@ const SCRATCHPAD: McpServerInventoryEntry = {
   scopeRef: "/work/repo",
   place: { distro: "Ubuntu" as DistroName },
   serverName: "scratchpad",
+  keptOutBy: [],
+  hasSecretArgs: false,
+  signInByProvider: false,
+  canSignIn: false,
+  isSignedIn: false,
   serverBindingId: bindingIdFor("local-scratchpad"),
   config: { transport: "stdio", command: "./scripts/scratchpad-mcp" },
   status: "unknown",
@@ -81,6 +91,11 @@ const SHARED_SCRATCHPAD: McpServerInventoryEntry = {
   scope: "project",
   scopeRef: "/work/repo",
   serverName: "scratchpad",
+  keptOutBy: [],
+  hasSecretArgs: false,
+  signInByProvider: false,
+  canSignIn: false,
+  isSignedIn: false,
   serverBindingId: bindingIdFor("scratchpad"),
   config: { transport: "stdio", command: "scratchpad-mcp" },
   status: "unknown",
@@ -95,6 +110,11 @@ const LINEAR: McpServerInventoryEntry = {
   scope: "connector",
   scopeRef: "account-work" as ProviderAccountId,
   serverName: "linear",
+  keptOutBy: [],
+  hasSecretArgs: false,
+  signInByProvider: false,
+  canSignIn: true,
+  isSignedIn: false,
   serverBindingId: bindingIdFor("linear"),
   config: { transport: "http", url: "https://mcp.linear.example/" },
   status: "connected",
@@ -191,7 +211,7 @@ describe("McpServersPage", () => {
       (line) => line.textContent,
     );
     expect(lines).toStrictEqual([
-      "Saved to Claude Code's settings. New sessions use it.",
+      "Applies to new sessions",
       "Tidy the docs is still running with the old setting",
     ]);
   });
@@ -223,7 +243,7 @@ describe("McpServersPage", () => {
       [...container.querySelectorAll(".meridian-mcp__tool .meridian-mcp__outcome")].map(
         (line) => line.textContent,
       ),
-    ).toStrictEqual(["In force now."]);
+    ).toStrictEqual(["In force now"]);
   });
 
   it("switches one tool by sending only that facet, and settles under that tool", async () => {
@@ -247,7 +267,7 @@ describe("McpServersPage", () => {
       override: { toolName: "write_file", enabled: false },
       clientIdempotencyKey: "tool-press",
     });
-    expect(toolRow?.querySelector(".meridian-mcp__outcome")?.textContent).toBe("In force now.");
+    expect(toolRow?.querySelector(".meridian-mcp__outcome")?.textContent).toBe("In force now");
     expect(toolRow?.querySelectorAll(".meridian-mcp__outcome")).toHaveLength(1);
   });
 });
@@ -298,6 +318,7 @@ describe("McpServersPage — a project whose root was not read", () => {
           servers: [LINEAR],
           failedProviders: [],
           failedAccounts: [],
+          providerPolicies: [],
           failedConfigFiles: [],
           failedRoots: [{ provider: CLAUDE, root: { path: "/work/atlas" } }],
         }),
@@ -374,7 +395,7 @@ function operationsHoldingTheirMutation(): {
 }
 
 // What the held mutation's answer prints.
-const HELD_MUTATION_OUTCOME_TEXT = "Saved to Claude Code's settings. New sessions use it.";
+const HELD_MUTATION_OUTCOME_TEXT = "Applies to new sessions";
 
 describe("McpServersPage — a bridge replaced under a mounted page", () => {
   it("shows no outcome from a bridge the mount no longer holds", async () => {

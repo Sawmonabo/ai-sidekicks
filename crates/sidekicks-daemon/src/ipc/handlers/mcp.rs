@@ -60,6 +60,8 @@ pub(crate) struct McpMethodSources {
     pub(crate) log: Arc<EventLogService>,
     /// The status tracker's notice board.
     pub(crate) board: Arc<McpNoticeBoard>,
+    /// The client that owns connections fronted on behalf of live sessions.
+    pub(crate) client: Arc<sidekicks_mcp::client::McpClient>,
     /// The server inventory `mcp.server.list` and `mcp.server.read` answer from.
     pub(crate) inventory: Arc<McpInventoryService>,
     /// The mutation service `mcp.server.upsert` and `mcp.server.enabled.update` answer from.
@@ -112,10 +114,11 @@ pub(crate) fn register_mcp_methods(
         log,
         board,
         inventory,
+        client,
         mutations,
         sign_ins,
     } = sources;
-    register_inventory_methods(registry, &inventory)?;
+    register_inventory_methods(registry, &inventory, client)?;
     register_request_methods(
         registry,
         Arc::new(McpRegistryClient::new(MCP_REGISTRY_ADDRESS)),

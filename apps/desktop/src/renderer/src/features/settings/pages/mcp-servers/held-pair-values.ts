@@ -1,52 +1,109 @@
-// The values of one kind of name-and-value pair (environment variables, headers) that the add form
-// holds until it sends or drops them: each one a pair's `Add` handed over, and each pair row still
-// on screen, whose fields are read once the form is sent. Nothing here is React state, so no render
-// or inspection of the form holds a value.
+import type {
+  McpRegistryArgument,
+  McpRegistryInput,
+  McpRegistryTemplate,
+  McpRegistryVariable,
+} from "@ai-sidekicks/contracts/mcp/server";
+import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 
-/** One pair row on screen, as the form reads it when it is sent. */
-export interface PairRowFields {
-  /** Reads the row's name and value and clears both fields; the pair where both were typed. */
-  readonly take: () => TypedPair | undefined;
-}
+/** A field has no value in React state, including when the registry offers a list. */
+export type RegistryField = McpRegistryVariable | McpRegistryArgument;
 
-/** One kind of pair's values, held until the form that collects them is sent. */
+/** One form's write-only values, read and cleared together at submit. */
 export class HeldPairValues {
-  readonly #addedValues = new Map<string, string>();
-  readonly #rows = new Set<PairRowFields>();
+  readonly #added = new Map<string, string>();
+  readonly #fields = new Map<RegistryField, RegistryControl>();
+  #own: { name: HTMLInputElement; value: HTMLInputElement; check: () => boolean } | undefined;
 
-  /** Holds the value a pair's `Add` handed over, in place of one held under the same name. */
-  public add(name: string, value: string): void {
-    this.#addedValues.set(name, value);
-  }
-
-  /** Reads `row` too when the form is sent, until the returned call lets it go. */
-  public watch(row: PairRowFields): () => void {
-    this.#rows.add(row);
+  /** Keep only mounted fields so switching transports cannot mix their values. */
+  public watch(field: RegistryField, control: RegistryControl): () => void {
+    this.#fields.set(field, control);
     return () => {
-      this.#rows.delete(row);
+      this.#fields.delete(field);
     };
   }
 
-  /**
-   * Every value held and every row typed whole, as the request's record, a row's own value taking
-   * the place of one added under its name. Clears every row's fields and every held value in the
-   * same step, so none outlives the send.
-   */
-  public take(): Record<string, string> {
-    for (const row of this.#rows) {
-      const typed = row.take();
-      if (typed !== undefined) {
-        this.#addedValues.set(typed.name, typed.value);
+  /** The last pair can be submitted without pressing Add. */
+  public watchPair(
+    name: HTMLInputElement,
+    value: HTMLInputElement,
+    check: () => boolean,
+  ): () => void {
+    this.#own = { name, value, check };
+    return () => {
+      this.#own = undefined;
+    };
+  }
+
+  /** Remember a pair until the form is sent or discarded. */
+  public add(name: string, value: string): void {
+    this.#added.set(name, value);
+  }
+
+  /** A removed pair releases its value at once. */
+  public remove(name: string): void {
+    this.#added.delete(name);
+  }
+
+  /** Stop at the first incomplete pair, leaving every value in its field. */
+  public ready(): boolean {
+    for (const control of this.#fields.values()) {
+      if (!control.check()) return false;
+    }
+    return this.#own?.check() ?? true;
+  }
+
+  /** Take the pairs after all fields have passed their checks. */
+  public take(inputs: readonly McpRegistryInput[]): Record<string, string> {
+    const values = new Map<string, string>();
+    for (const input of inputs) {
+      const value =
+        input.template === undefined ? this.#takeField(input) : this.takeTemplate(input.template);
+      if (value !== "" || input.isRequired || input.template !== undefined) {
+        values.set(input.name, value);
       }
     }
-    const values = Object.fromEntries(this.#addedValues);
-    this.#addedValues.clear();
-    return values;
+    for (const [name, value] of this.#added) values.set(name, value);
+    this.#added.clear();
+    if (this.#own) {
+      const name = takeWriteOnlyValue(this.#own.name).trim();
+      const value = takeWriteOnlyValue(this.#own.value);
+      if (name !== "") values.set(name, value);
+    }
+    return Object.fromEntries(values);
+  }
+
+  /** A repeated variable is read once and substituted at every occurrence. */
+  public takeTemplate(template: McpRegistryTemplate): string {
+    const values = new Map(template.variables.map((field) => [field.name, this.#takeField(field)]));
+    return template.parts
+      .map((part) => (part.kind === "text" ? part.text : values.get(part.name)))
+      .join("");
+  }
+
+  /** Fill each supplied argument in place, omitting an optional argument left blank. */
+  public takeArguments(args: readonly McpRegistryArgument[]): string[] {
+    return args.flatMap((argument) => {
+      const value =
+        argument.value === undefined
+          ? this.#takeField(argument)
+          : this.takeTemplate(argument.value);
+      if (value === "" && !argument.isRequired) return [];
+      if (argument.type === "positional") return [value];
+      return [`${argument.name}=${value}`];
+    });
+  }
+
+  #takeField(field: RegistryField): string {
+    const control = this.#fields.get(field)!;
+    control.reset();
+    return takeWriteOnlyValue(control.element);
   }
 }
 
-/** A name and its value, typed into one pair row. */
-interface TypedPair {
-  readonly name: string;
-  readonly value: string;
+/** A mounted field can be checked before the send clears the form. */
+interface RegistryControl {
+  readonly element: HTMLInputElement | HTMLSelectElement;
+  readonly check: () => boolean;
+  readonly reset: () => void;
 }

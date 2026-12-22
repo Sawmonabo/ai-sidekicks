@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_approval::rules::ApprovalRules;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::binding::store::{McpBindingStore, open_first_observation_drain};
@@ -105,6 +106,8 @@ impl McpStatusServices {
 /// What the sign-ins to MCP servers and the binding edits' service are built over, beside the
 /// inventory.
 pub(crate) struct McpSignInStart<'start> {
+    /// The recorded approvals that end with their server.
+    pub(crate) rules: &'start Arc<ApprovalRules>,
     /// The registered drivers, whose own clients sign in where the daemon's cannot.
     pub(crate) providers: &'start Arc<ProviderRegistry>,
     /// The inventory a sign-in's target and each edit's row are read from.
@@ -183,7 +186,7 @@ pub(crate) fn build_sign_ins(start: &McpSignInStart<'_>) -> Result<McpSignIns, r
             keychain: Arc::new(start.secret_items.keychain(KeychainService::McpReceiptKey)),
             writer: Arc::clone(start.writer),
             reads: Arc::clone(start.reads),
-            removal_rows: None,
+            removal_rows: Some(Arc::clone(start.rules) as _),
             board: Arc::clone(start.board),
         })
         .with_removal_sign_out(Arc::clone(&owed_sign_outs) as _),

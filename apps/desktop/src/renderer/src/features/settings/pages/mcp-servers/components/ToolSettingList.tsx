@@ -47,7 +47,7 @@ export function ToolSettingList(props: {
   const { tools, outcomeFor, onChangeTool, sessionDirectory, clock } = props;
   const scrollerRef = useDrawOverlayScrollbar<HTMLDivElement>();
   if (tools.length === 0) {
-    return <Nothing kind="empty" placement="inline" title="No tools listed for this server." />;
+    return <Nothing kind="empty" placement="inline" title="No tools listed for this server" />;
   }
   return (
     <div className="meridian-mcp__scroller" ref={scrollerRef}>
@@ -65,6 +65,9 @@ export function ToolSettingList(props: {
           return (
             <li key={tool.toolName} className="meridian-mcp__tool">
               <WireFigure value={tool.toolName} />
+              {tool.description && (
+                <span className="meridian-settings-page__aside">{tool.description}</span>
+              )}
               <div className="meridian-mcp__tool-setting">
                 <Switch
                   label="On"

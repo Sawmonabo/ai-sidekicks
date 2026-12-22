@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpToolName};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
@@ -32,8 +32,8 @@ pub enum StepAction {
     },
     /// Calls one tool of a tool server.
     McpCall {
-        /// The server's name.
-        server: McpServerName,
+        /// The binding selected and checked for this workflow's project.
+        binding: McpServerBindingRef,
         /// The tool's name on that server.
         tool: McpToolName,
         /// The binding's approval mode for the tool.

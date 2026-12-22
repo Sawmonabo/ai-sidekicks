@@ -5,8 +5,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
+use sidekicks_contracts::mcp::server::policy::{McpPolicyKeepOut, McpProviderPolicy};
 use sidekicks_contracts::mcp::server::requests::{McpConfigFile, McpRootReadFailureCause};
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
@@ -32,9 +34,7 @@ pub struct McpServersReadRequest {
     pub asks_plugin_verdicts: bool,
     /// The bindings the driver starts in a process of its own and reads once.
     pub probe: McpProbeScope,
-    /// The `local` bindings the daemon's store keeps that the provider's config cannot declare,
-    /// each served from the person's entry of the same name that is off by default, which a
-    /// driver probes at the binding's root in place of that entry.
+    /// Private project bindings the driver reads from the daemon's store.
     pub emulated_local_bindings: Vec<McpServerBindingRef>,
 }
 
@@ -121,6 +121,16 @@ pub struct McpFailedRoot {
 /// One server declaration, redacted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpServerDeclaration {
+    /// The provider's policies keeping this server out of some or all sessions.
+    pub kept_out_by: Vec<McpPolicyKeepOut>,
+    /// The provider account's own sign-in. Absent when the daemon owns this flow.
+    pub native_signed_in: Option<bool>,
+    /// The provider's own failure to list the declared server, for this read alone.
+    pub unreported_text: Option<String>,
+    /// The provider's description of a connector.
+    pub description: Option<String>,
+    /// A human-readable label where the server name is an opaque provider identifier.
+    pub display_name: Option<String>,
     /// The binding it declares.
     pub binding: McpServerBindingRef,
     /// The declaration with every credential-bearing value reduced to its name.
@@ -164,7 +174,7 @@ pub enum McpPluginVerdict {
 }
 
 /// The values a declaration gives its server's tools: whether each is on, and its approval mode.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerToolDefaults {
     /// The approval mode of a tool the declaration names none for.
     pub approval_mode: McpApprovalMode,
@@ -211,6 +221,8 @@ pub struct McpRootReading {
 /// The allow and deny lists bounding which servers the provider may load.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct McpServerPolicy {
+    /// Policies affecting every server, even where the provider declares none.
+    pub provider_policies: Vec<McpProviderPolicy>,
     /// The servers the provider may load; absent where no allow list is set, and empty where
     /// none may load.
     pub allowed: Option<Vec<McpServerPolicyEntry>>,
@@ -311,6 +323,11 @@ impl ProviderMcpServersReading {
     /// Adds the provider's declarations and root precedence from a distribution. A root-free
     /// binding has one identity, so a second copy contributes only its own project switches.
     pub fn include_distribution(&mut self, reading: Self) {
+        for policy in reading.server_policy.provider_policies {
+            if !self.server_policy.provider_policies.contains(&policy) {
+                self.server_policy.provider_policies.push(policy);
+            }
+        }
         self.roots.extend(reading.roots);
         self.failed_roots.extend(reading.failed_roots);
         for row in reading.declarations {
@@ -319,6 +336,11 @@ impl ProviderMcpServersReading {
                 .iter_mut()
                 .find(|kept| kept.binding == row.binding)
             {
+                for policy in row.kept_out_by {
+                    if !existing.kept_out_by.contains(&policy) {
+                        existing.kept_out_by.push(policy);
+                    }
+                }
                 existing.superseded_in.extend(row.superseded_in);
                 existing.disabled_in.extend(row.disabled_in);
             } else {

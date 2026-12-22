@@ -49,6 +49,22 @@ binding_addressed! {
         /// The declaration.
         #[garde(dive)]
         config: McpServerConfigInput,
+        /// Names of existing environment values to preserve in a replacement map.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "Vec<crate::mcp::server::config::McpRequestText>")]
+        keep_env: Option<Vec<crate::mcp::server::config::McpRequestText>>,
+        /// Names of existing header values to preserve in a replacement map.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "Vec<crate::mcp::server::config::McpRequestText>")]
+        keep_headers: Option<Vec<crate::mcp::server::config::McpRequestText>>,
+        /// Keep the full address, including credentials and query values withheld from the client.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "bool")]
+        keep_url: Option<bool>,
+        /// Whether the replacement argument list contains a secret and must be withheld.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "bool")]
+        has_secret_args: Option<bool>,
     }
 }
 
@@ -181,6 +197,9 @@ binding_addressed! {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerListResponse {
+    /// Policies applying across a provider, including one that leaves it with no servers.
+    #[garde(skip)]
+    pub provider_policies: Vec<crate::mcp::server::policy::McpProviderPolicy>,
     /// Every binding of the providers that answered.
     #[garde(dive)]
     pub servers: Vec<McpServerInventoryEntry>,

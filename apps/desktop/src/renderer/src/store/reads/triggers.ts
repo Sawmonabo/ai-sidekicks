@@ -24,6 +24,8 @@ export interface ReadTriggerTarget {
    * is the authority for what it holds.
    */
   readonly triggeringEventKinds: ReadonlySet<string>;
+  /** Retry a network read when this computer comes back online. */
+  readonly retryWhenOnline?: boolean;
   /**
    * Whether this frame, of an already-declared kind, owes this reading a read. Optional: a
    * reading whose question is answered by the kind alone declares nothing and every frame of a
@@ -78,9 +80,12 @@ export function requestReadOnWindowFocus(
   const onWindowFocus = (): void => {
     target.requestRead("window-focus");
   };
+  const onOnline = (): void => target.requestRead("online");
+  if (target.retryWhenOnline) ownerWindow.addEventListener("online", onOnline);
   ownerWindow.addEventListener("focus", onWindowFocus);
   return () => {
     ownerWindow.removeEventListener("focus", onWindowFocus);
+    if (target.retryWhenOnline) ownerWindow.removeEventListener("online", onOnline);
   };
 }
 

@@ -18,12 +18,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::governance::{
-    McpServerDelete, McpServerEnabledUpdate, McpServerUpsert,
+    McpServerDelete, McpServerEnabledUpdate, McpServerUpsert, McpToolOverrideClear,
+    McpToolOverrideUpdate,
 };
 use sidekicks_contracts::mcp::server::inventory::McpServerInventoryEntry;
 use sidekicks_contracts::mcp::server::requests::{
-    McpServerDeleteRequest, McpServerDeleteResponse, McpServerMutationResponse,
-    McpServerUpsertRequest,
+    McpServerDeleteResponse, McpServerMutationResponse,
 };
 use sidekicks_contracts::mcp::server::{McpApplicationGrade, McpServerBindingRef};
 use sidekicks_contracts::method::Method;
@@ -41,15 +41,13 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::credential_store::SecretKeychain;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::binding::store::{
-    McpBindingKey, McpBindingLanding, record_binding_statement, remove_binding_statement,
+    McpBindingKey, McpBindingLanding, record_binding_statement, secret_args_statement,
 };
 use crate::errors::McpRefusal;
 use crate::inventory_service::{McpInventoryService, McpProviderDeclarations, failure_reason_text};
-use crate::mutation::preflight::{McpMutationCheck, check_mutation};
 use crate::mutation::receipt_key::{MCP_RECEIPT_KEY_STATEMENT_CAPACITY, McpReceiptKeys};
 use crate::mutation::receipts::{
     MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY, McpIntentReceipt, McpMutationReceipts,
@@ -58,8 +56,7 @@ use crate::mutation::receipts::{
 use crate::mutation::reconciler::McpIntentSettlement;
 use crate::mutation::saved_answer::McpSavedAnswer;
 use crate::mutation::service::command::{McpCommand, McpCommandSettler};
-use crate::mutation::service::removal_sign_out::{McpRemovalSignOut, McpRemovalSignOutHold};
-use crate::mutation::service::switch::emulated_local_switch;
+use crate::mutation::service::removal_sign_out::McpRemovalSignOut;
 use crate::mutation::settle::{
     McpIntentSettler, McpIntentSettlers, McpLandedCommit, McpPendingSettle, apply_settlement,
     commit_refusal, observe_settlement, rebuilt_binding, store_unavailable,
@@ -68,8 +65,13 @@ use crate::mutation::write_refusal::mcp_refusal_of_write;
 use crate::status::notices::McpNoticeBoard;
 
 pub(crate) mod command;
+mod delete;
 pub mod removal_sign_out;
 mod switch;
+mod tool_override;
+mod upsert;
+
+pub use delete::{McpProjectRule, McpRemoval, McpRemovalRules, McpRuleRemoval};
 
 /// The distinct statements the mutation service keeps prepared on each read connection: its
 /// receipts' and its receipt key's, beside the inventory's it reads through.
@@ -97,7 +99,7 @@ const ROW_UNREAD_BEFORE_WRITE_WORDS: &str = "the server could not be read, so no
 
 /// The rows a binding's removal commits beside its own, in the receipt's write, from the binding
 /// alone, so a removal settled at the daemon's start commits what the live one does.
-pub type McpRemovalRows = Arc<dyn Fn(&McpBindingKey) -> Vec<WriteStatement> + Send + Sync>;
+pub type McpRemovalRows = Arc<dyn McpRemovalRules>;
 
 /// What the mutation service reads and writes through.
 pub struct McpMutationSources {
@@ -134,7 +136,9 @@ pub struct McpMutationService {
 
 /// What a mutation and a settle reach: the drivers, the inventory, the receipts, the removal's
 /// extra rows and the notice board.
-struct McpMutationParts {
+pub(crate) struct McpMutationParts {
+    /// Keeps two requests editing the same binding from composing against the same snapshot.
+    binding_locks: KeyedLock<McpBindingKey>,
     /// The registered providers, each with its driver.
     providers: Arc<ProviderRegistry>,
     /// The inventory rows and declarations are read from.
@@ -158,6 +162,10 @@ enum McpOperation {
     Delete,
     /// `mcp.server.enabled.update`.
     SetEnabled,
+    /// Set one or more facets of one tool.
+    UpdateOverride,
+    /// Restore one facet's server value.
+    ClearOverride,
 }
 
 /// What a receipt is spent on: a governance mutation, settled against its provider's config, or
@@ -201,25 +209,29 @@ impl McpMutationService {
     pub fn new(sources: McpMutationSources) -> Self {
         let receipts =
             McpMutationReceipts::new(Arc::clone(&sources.writer), Arc::clone(&sources.reads));
-        let receipt_keys = Arc::new(McpReceiptKeys::new(
-            sources.keychain,
-            receipts.clone(),
-            sources.reads,
-            sources.writer,
-        ));
         let key_locks = Arc::new(KeyedLock::new());
         let parts = Arc::new(McpMutationParts {
             providers: sources.providers,
             inventory: sources.inventory,
             receipts: receipts.clone(),
+            binding_locks: KeyedLock::new(),
             removal_rows: sources.removal_rows,
             board: sources.board,
             is_unregistered_provider_logged: AtomicBool::new(false),
         });
+        let receipt_keys = Arc::new(McpReceiptKeys::new(
+            sources.keychain,
+            receipts.clone(),
+            sources.reads,
+            sources.writer,
+            Some(Arc::clone(&parts)),
+        ));
         let mutation_settlers = [
             McpOperation::Upsert,
             McpOperation::Delete,
             McpOperation::SetEnabled,
+            McpOperation::UpdateOverride,
+            McpOperation::ClearOverride,
         ]
         .map(|operation| {
             let settler = McpOperationSettler {
@@ -265,175 +277,6 @@ impl McpMutationService {
             removal_sign_out: Some(removal_sign_out),
             ..self
         }
-    }
-
-    /// Adds `request`'s binding to its provider's config or changes its declaration, answering the
-    /// row as it then stands. Refuses as the receipt key or the receipts cannot be used, as the
-    /// key was spent on another request, as the declaration fails its checks, and as the provider
-    /// refuses or cannot be read.
-    pub async fn upsert(
-        &self,
-        request: McpServerUpsertRequest,
-    ) -> Result<McpServerMutationResponse, DomainError> {
-        let binding = request.binding();
-        let writable = request.writable_binding();
-        let (idempotency_key, config) = match &request {
-            McpServerUpsertRequest::User {
-                client_idempotency_key,
-                config,
-                ..
-            }
-            | McpServerUpsertRequest::Project {
-                client_idempotency_key,
-                config,
-                ..
-            }
-            | McpServerUpsertRequest::Local {
-                client_idempotency_key,
-                config,
-                ..
-            } => (client_idempotency_key, config),
-        };
-        let operation = McpOperation::Upsert;
-        let (receipt_key, request_digest, _hold) = match self
-            .start(
-                McpReceiptOperation::Mutation(operation),
-                idempotency_key,
-                &request,
-                &binding,
-            )
-            .await?
-        {
-            McpMutationStart::Answered(answer) => return response_of(answer),
-            McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            } => (receipt_key, request_digest, hold),
-        };
-        let read = self.parts.read_declarations(&binding).await?;
-        let descriptor = self.parts.descriptor(&binding);
-        let check = McpMutationCheck::Upsert {
-            binding: &writable,
-            config,
-        };
-        check_mutation(
-            &check,
-            descriptor,
-            &bindings_of(&read.declarations),
-            &read.unread,
-        )?;
-        let driver = self.parts.driver(&binding)?;
-        let before = observe_before(driver, &binding).await?;
-        let entry = driver
-            .compose_mcp_server(&writable, config, &before)
-            .map_err(|refusal| mcp_refusal_of_write(&binding, refusal, &before))?;
-        let key = McpBindingKey::of(&binding);
-        let after_digest = receipt_key
-            .digest_declaration(idempotency_key, &key, entry.members())
-            .map_err(|error| {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a composed MCP entry has no canonical form, so its change is not made"
-                );
-                McpRefusal::ServerConfigInvalid {
-                    reason: McpWriteFailureWords::service("the declaration has no canonical form"),
-                }
-            })?;
-        let intent = McpIntentReceipt {
-            idempotency_key: idempotency_key.clone(),
-            operation: operation.method().to_owned(),
-            before_digest: before_digest(&receipt_key, idempotency_key, &key, &before, &binding)?,
-            binding: key,
-            request_digest,
-            after_digest: Some(after_digest),
-            wanted_enabled: emulated_local_switch(&binding, descriptor, config, &before),
-            project_root: None,
-        };
-        let write = McpServerWrite::Upsert {
-            binding: writable,
-            entry,
-        };
-        let answer = self
-            .parts
-            .write_and_settle(operation, driver, &intent, &receipt_key, write, before)
-            .await?;
-        response_of(answer)
-    }
-
-    /// Removes `request`'s binding from its provider's config, committing the removal's rows in
-    /// the receipt's write, and signs its server out where no binding still names it. Refuses as
-    /// [`Self::upsert`] does, and where the provider declares no such binding.
-    pub async fn delete(
-        &self,
-        request: McpServerDeleteRequest,
-    ) -> Result<McpServerDeleteResponse, DomainError> {
-        let binding = request.binding();
-        let writable = request.writable_binding();
-        let (McpServerDeleteRequest::User {
-            client_idempotency_key: idempotency_key,
-            ..
-        }
-        | McpServerDeleteRequest::Project {
-            client_idempotency_key: idempotency_key,
-            ..
-        }
-        | McpServerDeleteRequest::Local {
-            client_idempotency_key: idempotency_key,
-            ..
-        }) = &request;
-        let operation = McpOperation::Delete;
-        let (receipt_key, request_digest, _hold) = match self
-            .start(
-                McpReceiptOperation::Mutation(operation),
-                idempotency_key,
-                &request,
-                &binding,
-            )
-            .await?
-        {
-            McpMutationStart::Answered(answer) => return response_of(answer),
-            McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            } => (receipt_key, request_digest, hold),
-        };
-        let read = self.parts.read_declarations(&binding).await?;
-        let check = McpMutationCheck::Remove { binding: &writable };
-        check_mutation(
-            &check,
-            self.parts.descriptor(&binding),
-            &bindings_of(&read.declarations),
-            &read.unread,
-        )?;
-        let driver = self.parts.driver(&binding)?;
-        let before = observe_before(driver, &binding).await?;
-        let owed = match &self.removal_sign_out {
-            Some(removal_sign_out) => removal_sign_out.owe_sign_out(&binding).await?,
-            None => McpRemovalSignOutHold::default(),
-        };
-        let key = McpBindingKey::of(&binding);
-        let intent = McpIntentReceipt {
-            idempotency_key: idempotency_key.clone(),
-            operation: operation.method().to_owned(),
-            before_digest: before_digest(&receipt_key, idempotency_key, &key, &before, &binding)?,
-            binding: key,
-            request_digest,
-            after_digest: None,
-            wanted_enabled: None,
-            project_root: None,
-        };
-        let write = McpServerWrite::Remove { binding: writable };
-        let answer = self
-            .parts
-            .write_and_settle(operation, driver, &intent, &receipt_key, write, before)
-            .await;
-        drop(owed);
-        if let Some(removal_sign_out) = &self.removal_sign_out {
-            removal_sign_out.settle_owed_sign_outs().await;
-        }
-        response_of(answer?)
     }
 
     /// Starts the pass over the receipts a stop left `pending` in the background, as the daemon's
@@ -501,6 +344,11 @@ impl McpMutationService {
             .into()),
             McpSavedCheck::Pending(intent) => match operation {
                 McpReceiptOperation::Mutation(operation) => {
+                    let _binding_hold = self
+                        .parts
+                        .binding_locks
+                        .acquire(intent.binding.clone())
+                        .await;
                     let settlement = self
                         .parts
                         .settlement(operation, &intent, &receipt_key)
@@ -532,6 +380,18 @@ impl McpMutationParts {
     // none.
     fn descriptor(&self, binding: &McpServerBindingRef) -> Option<&'static ProviderDescriptor> {
         self.providers.descriptor(binding.provider()).ok()
+    }
+
+    fn config_grade(&self, binding: &McpServerBindingRef) -> McpApplicationGrade {
+        if matches!(binding, McpServerBindingRef::Local { .. })
+            && self
+                .descriptor(binding)
+                .is_some_and(|descriptor| descriptor.is_mcp_local_scope_emulated)
+        {
+            McpApplicationGrade::NextRun
+        } else {
+            McpApplicationGrade::UserConfigWrite
+        }
     }
 
     // The driver of `binding`'s provider; refused as not found where it is not registered.
@@ -604,13 +464,19 @@ impl McpMutationParts {
         write: McpServerWrite,
         before: McpServerObserved,
     ) -> Result<Value, DomainError> {
+        let mut removal = self.prepare_removal(operation, intent).await?;
         self.receipts
             .begin(intent)
             .await
             .map_err(store_unavailable)?;
+        if let Err(error) = removal.withdraw(&self.receipts, intent).await {
+            removal.restore().await?;
+            return commit_refusal(&self.receipts, &intent.idempotency_key, error).await;
+        }
         let reload_failure = match driver.write_mcp_server(write, before.clone()).await {
             McpServerWriteOutcome::Refused(refusal) => {
                 let binding = rebuilt_binding(intent)?;
+                removal.restore().await?;
                 let refusal = mcp_refusal_of_write(&binding, refusal, &before);
                 return commit_refusal(&self.receipts, &intent.idempotency_key, refusal).await;
             }
@@ -618,7 +484,7 @@ impl McpMutationParts {
             McpServerWriteOutcome::Unknown => None,
         };
         let settlement = observe_settlement(driver, receipt_key, intent).await;
-        self.commit_settlement(operation, intent, settlement, reload_failure)
+        self.finish_settlement(operation, intent, settlement, reload_failure, removal)
             .await
     }
 
@@ -634,6 +500,9 @@ impl McpMutationParts {
     ) -> McpIntentSettlement {
         match self.driver_of_intent(intent) {
             None => McpIntentSettlement::NoDriver,
+            Some(_) if intent.tool_change.is_some() && intent.after_digest.is_none() => {
+                McpIntentSettlement::Unlanded
+            }
             Some(driver)
                 if operation == McpOperation::SetEnabled
                     && intent.project_root.is_some()
@@ -663,13 +532,78 @@ impl McpMutationParts {
         settlement: McpIntentSettlement,
         reload_failure: Option<String>,
     ) -> Result<Value, DomainError> {
+        let mut removal = self.prepare_removal(operation, intent).await?;
+        removal.recover(&self.receipts, intent, settlement).await?;
+        self.finish_settlement(operation, intent, settlement, reload_failure, removal)
+            .await
+    }
+
+    async fn finish_settlement(
+        &self,
+        operation: McpOperation,
+        intent: &McpIntentReceipt,
+        settlement: McpIntentSettlement,
+        reload_failure: Option<String>,
+        mut removal: McpRemoval<'_>,
+    ) -> Result<Value, DomainError> {
         let binding = rebuilt_binding(intent)?;
-        let response = apply_settlement(&self.receipts, intent, settlement, || {
+        if matches!(
+            settlement,
+            McpIntentSettlement::Unlanded | McpIntentSettlement::ChangedByAnother
+        ) {
+            removal.restore().await?;
+        }
+        let response = apply_settlement(&self.receipts, intent, settlement, &mut removal, || {
             self.landed(operation, intent, &binding, reload_failure)
         })
         .await?;
-        self.board.send_config_changed(&binding);
+        let warning = self
+            .refresh_after_commit(operation, intent, &binding, removal)
+            .await;
+        if let Some(warning) = warning {
+            return Ok(self.report_removal_warning(intent, response, warning).await);
+        }
         Ok(response)
+    }
+
+    async fn refresh_after_commit(
+        &self,
+        operation: McpOperation,
+        intent: &McpIntentReceipt,
+        binding: &McpServerBindingRef,
+        removal: McpRemoval<'_>,
+    ) -> Option<&'static str> {
+        self.board.send_config_changed(binding);
+        let mut warning = None;
+        if operation == McpOperation::Delete
+            && let Err(error) = self.inventory.read_declarations(binding.provider()).await
+        {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the removed server's provider could not be read to refresh live bindings"
+            );
+            warning =
+                Some("The server was removed, but its provider could not refresh the server list.");
+        }
+        if (operation == McpOperation::Delete || intent.tool_change.is_some())
+            && let Some(driver) = self.driver_of_intent(intent)
+        {
+            driver.reread_live_mcp_statuses().await;
+        }
+        if let Some(rules) = removal.rules
+            && let Err(error) = rules.refresh().await
+        {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "live sessions could not refresh revoked server approvals"
+            );
+            warning = Some(if warning.is_some() {
+                "The server was removed, but the server list and running sessions could not refresh."
+            } else {
+                "The server was removed, but some running sessions could not refresh approvals."
+            });
+        }
+        warning
     }
 
     // The driver of `intent`'s provider; `None` where it is not registered, logged the first time.
@@ -715,11 +649,15 @@ impl McpMutationParts {
                 }),
                 rows: Vec::new(),
             },
+            McpOperation::UpdateOverride | McpOperation::ClearOverride => {
+                self.landed_tool_override(intent, binding).await?
+            }
             McpOperation::Upsert | McpOperation::SetEnabled => {
                 // A switch the provider keeps leaves the daemon's as it stands.
                 let landing = McpBindingLanding {
                     binding,
-                    enabled_override: intent.wanted_enabled.filter(|_| !intent.is_switch()),
+                    tool_change: None,
+                    has_secret_args: intent.has_secret_args,
                 };
                 // Read with the row laid over, since it commits only with the answer.
                 let server = self
@@ -728,27 +666,24 @@ impl McpMutationParts {
                 McpLandedCommit {
                     response: response_value(&McpServerMutationResponse {
                         server,
-                        applied: McpApplicationGrade::UserConfigWrite,
+                        applied: self.config_grade(binding),
                         live_results: None,
                         reload_failure,
                     }),
-                    rows: vec![record_binding_statement(key, landing.enabled_override)],
+                    rows: vec![match intent.has_secret_args {
+                        Some(secret) => secret_args_statement(key, secret),
+                        None => record_binding_statement(key, None),
+                    }],
                 }
             }
-            McpOperation::Delete => {
-                let mut rows = vec![remove_binding_statement(key)];
-                if let Some(removal_rows) = &self.removal_rows {
-                    rows.extend(removal_rows(key));
-                }
-                McpLandedCommit {
-                    response: response_value(&McpServerDeleteResponse {
-                        applied: McpApplicationGrade::UserConfigWrite,
-                        live_results: None,
-                        reload_failure,
-                    }),
-                    rows,
-                }
-            }
+            McpOperation::Delete => McpLandedCommit {
+                response: response_value(&McpServerDeleteResponse {
+                    applied: self.config_grade(binding),
+                    live_results: None,
+                    reload_failure,
+                }),
+                rows: Vec::new(),
+            },
         };
         Ok(commit)
     }
@@ -771,6 +706,8 @@ impl McpOperation {
             Self::Upsert => McpServerUpsert::DESCRIPTOR.method,
             Self::Delete => McpServerDelete::DESCRIPTOR.method,
             Self::SetEnabled => McpServerEnabledUpdate::DESCRIPTOR.method,
+            Self::UpdateOverride => McpToolOverrideUpdate::DESCRIPTOR.method,
+            Self::ClearOverride => McpToolOverrideClear::DESCRIPTOR.method,
         }
     }
 }
@@ -782,12 +719,29 @@ impl McpIntentSettler for McpOperationSettler {
         key: Arc<McpReceiptKey>,
     ) -> BoxFuture<'_, McpIntentSettlement> {
         Box::pin(async move {
+            let _binding_hold = self
+                .parts
+                .binding_locks
+                .acquire(intent.binding.clone())
+                .await;
             let settlement = self.parts.settlement(self.operation, &intent, &key).await;
             if let Err(refusal) = self
                 .parts
                 .commit_settlement(self.operation, &intent, settlement, None)
                 .await
             {
+                if settlement == McpIntentSettlement::Landed
+                    || matches!(
+                        refusal.code,
+                        RefusalCode::ApprovalRuleNotKept | RefusalCode::McpBindingStoreUnavailable
+                    )
+                {
+                    tracing::warn!(
+                        error = &refusal as &(dyn Error + 'static),
+                        "the unfinished MCP change still needs settlement"
+                    );
+                    return McpIntentSettlement::Unsettled;
+                }
                 tracing::warn!(
                     error = &refusal as &(dyn Error + 'static),
                     operation = intent.operation.as_str(),

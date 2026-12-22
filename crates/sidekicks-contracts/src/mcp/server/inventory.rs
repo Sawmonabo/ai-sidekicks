@@ -13,6 +13,7 @@ use crate::mcp::server::{
     binding_addressed,
 };
 use crate::place::PlacedPath;
+use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::runtime_binding::RuntimeBindingId;
 use crate::schema::{push_all_of, required_member};
 use crate::session::id::SessionId;
@@ -75,27 +76,42 @@ pub enum McpServerFailedReason {
 }
 
 /// Where a provider's own configuration takes a declaration's place, switches it off or keeps it
-/// out: a project root or settings file at a path, or an administrator's layer the provider reads
-/// from no file.
+/// out, as a project root, a settings file or a managed layer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum McpOverrideOrigin {
     /// A project root, or the settings file whose entry overrides the declaration, switches it
     /// off or keeps it out.
     Placed(PlacedPath),
-    /// An administrator's layer written in no file on the computer.
+    /// An administrator's layer, whether in a file or provided by the organization.
     ManagedLayer(McpManagedLayer),
 }
 
-/// An administrator's layer of a provider's configuration that no file on the computer holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// Where an administrator set a rule and which account it applies to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpManagedLayer {
     /// Where the layer comes from.
     pub managed_layer: McpManagedLayerKind,
+    /// The account where the provider observed the restriction, absent for machine-wide rules.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderAccountId")]
+    pub provider_account_id: Option<ProviderAccountId>,
+    /// The provider's own explanation of the restriction, where it reports one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub disabled_reason: Option<String>,
 }
 
-/// Where an administrator's layer that no file holds comes from.
+/// Where the administrator's layer comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum McpManagedLayerKind {
@@ -103,6 +119,8 @@ pub enum McpManagedLayerKind {
     DeviceManagement,
     /// The organization's policy the provider fetches from its own service.
     OrganizationCloud,
+    /// The organization's settings file.
+    AdministratorFile,
 }
 
 // An origin's read holds every rule it has.
@@ -367,6 +385,26 @@ macro_rules! inventory_entry {
                 )]
                 #[schemars(with = "FreeFormText<ERROR_MESSAGE_MAX_LEN>")]
                 failure_reason: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
+                /// Whether the service holds a sign-in at this server's current address.
+                is_signed_in: bool,
+                /// A provider-owned flow cannot carry the proof required by the server.
+                proof_of_possession_required: bool,
+                /// The provider's description of a connector, when it supplies one.
+                #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+                #[schemars(with = "String")]
+                description: Option<String>,
+                /// A human-readable label where the server name is an opaque provider identifier.
+                #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+                #[schemars(with = "String")]
+                display_name: Option<String>,
+                /// Whether write-only arguments were withheld from the declaration.
+                has_secret_args: bool,
+                /// Whether this server accepts a sign-in through the app.
+                can_sign_in: bool,
+                /// Whether the provider runs the sign-in in its own service.
+                sign_in_by_provider: bool,
+                /// Each of the provider's policies that keeps the server out of sessions.
+                kept_out_by: Vec<crate::mcp::server::policy::McpPolicyKeepOut>,
                 /// Where another declaration of this provider takes this one's place, by the
                 /// provider's order: a project root, with the distribution it is in, where a
                 /// project's `local` binding wins over its `project` one, either over the `user`

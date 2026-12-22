@@ -284,6 +284,7 @@ impl From<&ProviderAskAction> for ApprovalAction {
         Self {
             kind: ToolCallActionKind::from(action),
             targets: action.targets().into_iter().map(str::to_owned).collect(),
+            tool_server: None,
         }
     }
 }

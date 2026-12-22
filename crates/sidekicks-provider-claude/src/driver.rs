@@ -430,7 +430,7 @@ impl ProviderDriver for ClaudeDriver {
         self.update_permission_level(params).boxed()
     }
 
-    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<(), DriverError>> {
+    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<bool, DriverError>> {
         self.revoke_rule(params).boxed()
     }
 

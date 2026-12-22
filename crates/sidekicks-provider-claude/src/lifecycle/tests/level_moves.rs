@@ -17,8 +17,8 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::session_control::UpdatePermissionLevelParams;
 use sidekicks_provider::driver::test_registry::new_run_id;
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
-use sidekicks_provider::port::session_rules::SessionRulePort;
+use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
+use sidekicks_provider::port::session_rules::{RevokedRule, SessionRulePort};
 use sidekicks_provider::run::posture::compose_execution_posture;
 
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
@@ -48,7 +48,8 @@ impl SessionRulePort for OutsideFileAllow {
         &self,
         _session_id: SessionId,
         _action: ProviderAskAction,
-    ) -> BoxFuture<'_, Result<Option<ProviderAskRule>, Box<dyn Error + Send + Sync>>> {
+        _mcp_tool: Option<McpToolAsk>,
+    ) -> BoxFuture<'_, Result<Option<RevokedRule>, Box<dyn Error + Send + Sync>>> {
         async { Ok(None) }.boxed()
     }
 }

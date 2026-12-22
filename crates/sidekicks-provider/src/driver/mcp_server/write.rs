@@ -5,14 +5,16 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpWritableBindingRef};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 
 use crate::driver::contract::error::bound_provider_words;
+use crate::driver::mcp_server::read::McpServerToolDefaults;
 
 // A double-quoted span, its escaped characters included, or a backtick span, each running to the
 // text's end where it is left open.
@@ -36,6 +38,42 @@ pub type SubmittedMember = (&'static str, Option<Value>);
 #[derive(Clone, PartialEq)]
 pub struct McpServerEntry {
     members: Map<String, Value>,
+}
+
+/// Provider-specific field names used to keep write-only values during an edit.
+pub struct McpSecretMembers {
+    /// The map of environment variables.
+    pub env: &'static str,
+    /// The list of variables inherited from the provider process, where supported.
+    pub inherited_env: Option<&'static str>,
+    /// The map of HTTP headers.
+    pub headers: &'static str,
+    /// The original server address.
+    pub url: &'static str,
+}
+
+/// Original tool settings kept while any override is written into the declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolBaseline {
+    /// The values a clear returns to, in the inventory's terms.
+    pub defaults: McpServerToolDefaults,
+    /// Only native tool lists and approval settings, preserving absent and empty members.
+    pub members: Map<String, Value>,
+}
+
+/// The driver's editing rules for native per-tool settings.
+pub trait McpNativeToolSettings: Send + Sync {
+    /// Captures the original settings, excluding all credentials. An unreadable entry gives none.
+    fn mcp_tool_baseline(&self, entry: &McpServerEntry) -> Option<McpToolBaseline>;
+
+    /// Restores the original tool fields, then applies the remaining overrides.
+    /// Fails before writing if the result cannot be expressed in the provider's config.
+    fn compose_mcp_tool_overrides(
+        &self,
+        entry: &McpServerEntry,
+        baseline: &McpToolBaseline,
+        overrides: &[McpToolOverride],
+    ) -> Result<McpServerEntry, McpServerWriteRefusal>;
 }
 
 /// What the provider's config holds for one binding.

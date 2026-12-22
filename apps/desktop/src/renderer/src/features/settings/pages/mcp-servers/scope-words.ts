@@ -20,8 +20,8 @@ export const MCP_SCOPE_WORDS: Readonly<
   user: "All projects",
   project: "This project · in the repo",
   local: "This project · not in the repo",
-  connector: "connector",
-  managed: "managed",
+  connector: "Connector",
+  managed: "Organization",
 };
 
 /** What a project's scope reads in place of its project chooser while no project is attached. */

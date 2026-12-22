@@ -6,9 +6,11 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use sidekicks_contracts::mcp::governance::{McpServerList, McpServerRead};
+use sidekicks_contracts::mcp::governance::{McpServerList, McpServerRead, McpServerReconnect};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::mcp::server::requests::{McpServerListRequest, McpServerReadResponse};
+use sidekicks_contracts::mcp::server::requests::{
+    McpServerListRequest, McpServerReadResponse, McpServerReconnectRequest,
+};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
@@ -19,7 +21,16 @@ use sidekicks_mcp::inventory_service::McpInventoryService;
 pub(super) fn register_inventory_methods(
     registry: &mut MethodRegistryBuilder,
     inventory: &Arc<McpInventoryService>,
+    client: Arc<sidekicks_mcp::client::McpClient>,
 ) -> Result<(), RegistrationError> {
+    let reconnect_inventory = Arc::clone(inventory);
+    registry.register::<McpServerReconnect, _>(
+        move |request: McpServerReconnectRequest, _context: HandlerContext| {
+            let inventory = Arc::clone(&reconnect_inventory);
+            let client = Arc::clone(&client);
+            async move { inventory.reconnect(&client, &request).await }.boxed()
+        },
+    )?;
     let list_inventory = Arc::clone(inventory);
     registry.register::<McpServerList, _>(
         move |request: McpServerListRequest, _context: HandlerContext| {

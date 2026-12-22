@@ -119,7 +119,10 @@ fn projection_row_of(
         .expect("a descriptor's subject is non-blank text");
     // The row carries the action typed, so its descriptor record leaves it out.
     let action = resource_descriptor.action.take();
-    let action = action.as_ref().map(ApprovalAction::from);
+    let action = action.as_ref().map(|action| ApprovalAction {
+        tool_server: resource_descriptor.tool_server.take(),
+        ..ApprovalAction::from(action)
+    });
     let resource_descriptor = resource_descriptor.to_record();
     let row = match (state, resolution) {
         (ApprovalState::Pending, None) => ApprovalProjectionRow::Pending {

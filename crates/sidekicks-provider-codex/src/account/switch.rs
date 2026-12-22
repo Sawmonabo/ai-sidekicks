@@ -1,15 +1,12 @@
-//! The Codex switch leg: every session following the current account runs on the one switching
-//! service, so a switch is one `account/login/start` there with the new account's tokens, held
-//! until every model request in flight finishes. When Codex answers the login,
-//! the service carries the new account, its limit readings start afresh, and each moved session
-//! takes its move in its queue, its binding moving once the spend metered before is recorded. A
-//! refused login moves nothing. Each move's first request is watched by the switching service's
-//! hand-back window, which settles it.
+//! One switching service per place holds each account change until its outstanding requests
+//! finish. Each login then moves the sessions on that service and watches their first requests.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::join_all;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
@@ -19,22 +16,64 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
+use sidekicks_provider::wsl::session_distribution;
 use tokio::sync::oneshot;
 
 use super::CodexAccountLegs;
-use crate::service::registry::switching_home;
+use crate::service::home::{CodexConversationHome, CodexHomeKind};
 use crate::service::switching::CodexNamedMove;
 use crate::service::switching::held::CodexSwitchLanding;
 use crate::session::errors::CodexError;
 
-/// Moves each of `sessions` onto `to` through `legs` with one login on the switching service for
-/// `actor`, telling `accepted` once the switch is held, as
-/// [`sidekicks_provider::driver::contract::account::ProviderSwitchLegs::move_sessions`]
-/// says. The account it leaves is the one the service carries. A refused login, or a service that
-/// cannot start, fails every move with that error; a session a newer switch named too answers where
-/// that switch landed it.
+/// Moves each session on its own switching service. A failure in one place leaves the other
+/// moves running, and the next switch can start once every place has accepted or failed.
 pub(crate) async fn move_codex_sessions(
     legs: &CodexAccountLegs,
+    to: ProviderAccountId,
+    sessions: Vec<SessionToMove>,
+    actor: DeviceId,
+    accepted: SwitchMovesAccepted,
+) -> Vec<Result<SessionAccountMove, (SessionId, DriverError)>> {
+    let mut groups: HashMap<Option<WslPlace>, Vec<SessionToMove>> = HashMap::new();
+    let mut results = Vec::new();
+    for session in sessions {
+        match session_distribution(
+            &legs.dependencies.spawner,
+            &legs.dependencies.pool,
+            session.session_id,
+        )
+        .await
+        {
+            Ok(place) => groups.entry(place).or_default().push(session),
+            Err(error) => results.push(Err((session.session_id, error))),
+        }
+    }
+    let mut waits = Vec::new();
+    let mut moves = Vec::new();
+    for (place, sessions) in groups {
+        let (held, wait) = oneshot::channel();
+        waits.push(wait);
+        moves.push(move_in_place(
+            legs,
+            place,
+            to.clone(),
+            sessions,
+            actor.clone(),
+            held,
+        ));
+    }
+    let (landings, ()) = tokio::join!(join_all(moves), async move {
+        // A failed start drops its sender before any session waits on the provider.
+        join_all(waits).await;
+        let _ = accepted.send(());
+    });
+    results.extend(landings.into_iter().flatten());
+    results
+}
+
+async fn move_in_place(
+    legs: &CodexAccountLegs,
+    place: Option<WslPlace>,
     to: ProviderAccountId,
     sessions: Vec<SessionToMove>,
     actor: DeviceId,
@@ -57,7 +96,7 @@ pub(crate) async fn move_codex_sessions(
     let CodexSwitchLanding {
         landed_on,
         replaced,
-    } = match switch_service(legs, to, named, actor, accepted).await {
+    } = match switch_service(legs, place, to, named, actor, accepted).await {
         Ok(landing) => landing,
         Err(error) => {
             let error = Arc::new(DriverError::from(error));
@@ -117,30 +156,31 @@ pub(crate) async fn wait_for_move(
     }
 }
 
-/// Hands the switching service the tokens in `codex_home` again where it carries
-/// `provider_account_id`'s account and a limits read there left that home's access token renewed.
-/// A switching service not up takes the home's tokens at its next start, so it is handed nothing.
-/// Fails as the home's `auth.json` cannot be read and with Codex's refusal of the login.
+/// Repeats a renewed login on the services carrying this account in memory. Stopped services
+/// read it when they start. Fails if the login cannot be read or the provider refuses it.
 pub(super) async fn hand_switching_service_again(
     legs: &CodexAccountLegs,
     provider_account_id: &ProviderAccountId,
     codex_home: &Path,
 ) -> Result<(), DriverError> {
-    let Some(service) = legs
-        .registry
-        .service_on(&switching_home(&legs.dependencies.data_folder))
-    else {
-        return Ok(());
-    };
-    let Ok(connection) = service.connection() else {
-        return Ok(());
-    };
-    service
-        .dependencies()
-        .switching
-        .hand_again_if_renewed(&connection, provider_account_id, codex_home)
-        .await?;
-    Ok(())
+    let services = legs.registry.account_services(provider_account_id);
+    join_all(services.iter().map(|service| async move {
+        let carries_tokens = matches!(service.home().kind, CodexHomeKind::Switching)
+            || (service.dependencies().guest.is_some()
+                && !service.uses_mounted_home()
+                && matches!(service.home().kind, CodexHomeKind::Account(_)));
+        if carries_tokens && let Ok(connection) = service.connection() {
+            service
+                .dependencies()
+                .switching
+                .hand_again_if_renewed(&connection, provider_account_id, codex_home)
+                .await?;
+        }
+        Ok(())
+    }))
+    .await
+    .into_iter()
+    .collect()
 }
 
 // Starts the switching service where it is not up and hands it `to`'s tokens for `actor`, telling
@@ -148,14 +188,19 @@ pub(super) async fn hand_switching_service_again(
 // session on it, each of `named` among them, takes its move in its queue.
 async fn switch_service(
     legs: &CodexAccountLegs,
+    place: Option<WslPlace>,
     to: ProviderAccountId,
     named: Vec<CodexNamedMove>,
     actor: DeviceId,
     accepted: SwitchMovesAccepted,
 ) -> Result<CodexSwitchLanding, CodexError> {
+    let guest = match place {
+        Some(place) => Some(legs.registry.personal_guest(&place).await?),
+        None => None,
+    };
     let service = legs
         .registry
-        .switching_service()
+        .conversation_service(&to, CodexConversationHome::Switching, guest)
         .await
         .map_err(CodexError::Driver)?;
     service

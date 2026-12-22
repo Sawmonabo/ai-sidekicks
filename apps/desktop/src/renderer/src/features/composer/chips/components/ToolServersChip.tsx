@@ -12,7 +12,8 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -36,9 +37,14 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
   const { frame, readAgain } = useSessionMcpServers(props.bridge, props.sessionId, clock);
   // A read's `Try again` can end in the same words; the press count says them again.
   const [readAgainCount, setReadAgainCount] = useState(0);
-  const [isOpen, setIsOpen] = useState(false);
-  const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
-  const [failedSwitch, setFailedSwitch] = useState<FailedSwitch | undefined>(undefined);
+  const { value: isOpen, publish: setIsOpen } = useSubjectScopedState(
+    props.bridge,
+    props.sessionId,
+    () => false,
+  );
+  const { value: changes, publish: setChanges } = useSubjectScopedState<
+    ReadonlyMap<string, SwitchChange>
+  >(props.bridge, props.sessionId, () => new Map());
   const { session, project } = useSessionProject(
     sessionDirectoryFeedFor(props.bridge),
     projectListFeedFor(props.bridge),
@@ -48,26 +54,28 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
   const isProjectSwitch = frame?.kind === "listed" && frame.switchScope === "project";
   // A chat keeps its own switch; a project session's is the project's.
   const offPlace = session?.shape === "chat" ? "this chat" : project?.name;
-  // A failure stays until a newer list shows its row switched the way it was pressed.
-  const shownFailure =
-    failedSwitch !== undefined &&
-    frame?.kind === "listed" &&
-    frame.servers.some(
-      (server) =>
-        server.serverName === failedSwitch.serverName && server.enabled !== failedSwitch.enabled,
-    )
-      ? failedSwitch
-      : undefined;
   const setEnabled = (serverName: string, enabled: boolean): void => {
+    if (changes.get(serverName)?.kind === "sending") return;
+    const request: SwitchChange = { kind: "sending" };
+    setChanges((held) => new Map(held).set(serverName, request));
     void updateSessionMcpServerEnabled(props.bridge, props.sessionId, serverName, enabled).then(
       (reply) => {
-        const refused = reply.status === "refused" ? reply.refusal : undefined;
-        setFailedSwitch(
-          isProjectSwitch && refused !== undefined
-            ? { serverName, enabled, cause: refused.cause }
-            : undefined,
-        );
-        setRefusal(isProjectSwitch ? undefined : refused);
+        setChanges((held) => {
+          if (held.get(serverName) !== request) return held;
+          const next = new Map(held);
+          if (reply.status === "served") {
+            next.delete(serverName);
+          } else {
+            const { refusal } = reply;
+            const detail = refusedActWords(enabled ? "switch on" : "switch off", {
+              ...refusal,
+              providerFailureDetail: refusal.providerFailureDetail ?? refusal.cause,
+            });
+            next.set(serverName, { kind: "refused", enabled, detail });
+          }
+          return next;
+        });
+        if (!isOpen && reply.status === "refused") setIsOpen(true);
       },
     );
   };
@@ -82,60 +90,65 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
       choices: () =>
         frame?.kind === "listed"
           ? frame.servers.flatMap((server) =>
-              [true, false].map((enabled) => ({
-                name: (enabled ? "on " : "off ") + server.serverName,
-                aliases: [(enabled ? "enable " : "disable ") + server.serverName],
-                choose: () => setEnabled(server.serverName, enabled),
-              })),
+              changes.get(server.serverName)?.kind === "sending"
+                ? []
+                : [true, false].map((enabled) => ({
+                    name: (enabled ? "on " : "off ") + server.serverName,
+                    aliases: [(enabled ? "enable " : "disable ") + server.serverName],
+                    choose: () => setEnabled(server.serverName, enabled),
+                  })),
             )
           : [],
     },
   });
-  const row = (server: SessionMcpServer, isWorking: boolean): React.JSX.Element => (
-    <li
-      key={server.serverName}
-      className={
-        isWorking && server.enabled
-          ? "meridian-composer-tool-server"
-          : "meridian-composer-tool-server meridian-composer-tool-server--dim"
-      }
-    >
-      <span className="meridian-composer-tool-server__name">{server.serverName}</span>
-      {isWorking ? null : (
-        <HoverLabel text={server.reason} textRole="description">
-          <span className="meridian-composer-tool-server__state">
-            {MCP_SERVER_STATUS_WORDS[server.status]}
+  const row = (server: SessionMcpServer, isWorking: boolean): React.JSX.Element => {
+    const change = changes.get(server.serverName);
+    return (
+      <li
+        key={server.serverName}
+        className={
+          isWorking && server.enabled
+            ? "meridian-composer-tool-server"
+            : "meridian-composer-tool-server meridian-composer-tool-server--dim"
+        }
+      >
+        <span className="meridian-composer-tool-server__name">{server.serverName}</span>
+        {isWorking ? null : (
+          <HoverLabel text={server.reason} textRole="description">
+            <span className="meridian-composer-tool-server__state">
+              {MCP_SERVER_STATUS_WORDS[server.status]}
+            </span>
+          </HoverLabel>
+        )}
+        <Switch
+          checked={server.enabled}
+          disabled={change?.kind === "sending"}
+          label={server.serverName}
+          onCheckedChange={(enabled) => {
+            setEnabled(server.serverName, enabled);
+          }}
+        />
+        {server.pendingUntilNextTurn ? (
+          <span className="meridian-composer-tool-server__pending">Applies at the next turn</span>
+        ) : null}
+        {isProjectSwitch && !server.enabled && offPlace !== undefined ? (
+          <span className="meridian-composer-tool-server__scope">Off in {offPlace}</span>
+        ) : null}
+        {change?.kind === "refused" && change.enabled !== server.enabled ? (
+          <span className="meridian-composer-tool-server__failure">
+            <InlineRefusal code="mcp-switch" detail={change.detail} attempt={change} isQuiet />
           </span>
-        </HoverLabel>
-      )}
-      <Switch
-        checked={server.enabled}
-        label={server.serverName}
-        onCheckedChange={(enabled) => {
-          setEnabled(server.serverName, enabled);
-        }}
-      />
-      {server.pendingUntilNextTurn ? (
-        <span className="meridian-composer-tool-server__pending">Applies at the next turn</span>
-      ) : null}
-      {isProjectSwitch && !server.enabled && offPlace !== undefined ? (
-        <span className="meridian-composer-tool-server__scope">Off in {offPlace}</span>
-      ) : null}
-      {shownFailure?.serverName === server.serverName ? (
-        <span className="meridian-composer-tool-server__failure">
-          {shownFailure.enabled ? "Couldn't switch on" : "Couldn't switch off"}
-          {shownFailure.cause === undefined ? null : ` · ${shownFailure.cause}`}
-        </span>
-      ) : null}
-    </li>
-  );
+        ) : null}
+      </li>
+    );
+  };
   return (
     <Popover.Root
       open={isOpen}
       onOpenChange={(open) => {
         setIsOpen(open);
         if (!open) {
-          setFailedSwitch(undefined);
+          setChanges((held) => new Map([...held].filter(([, item]) => item.kind === "sending")));
         }
       }}
     >
@@ -145,7 +158,7 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
         )}
       </ComposerChip>
       <OverlayPopoverPopup className="meridian-composer-tool-servers" side="top" sideOffset={4}>
-        {frame === undefined ? (
+        {frame === undefined || (frame.kind === "listed" && !frame.hasProviderReported) ? (
           <LoadingNotice title="Loading…" placement="block" clock={clock} />
         ) : frame.kind === "lost" ? (
           <div className="meridian-composer-tool-servers__failed-read">
@@ -175,7 +188,6 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
             {chip.notWorking.map((server) => row(server, false))}
           </ul>
         )}
-        {refusal === undefined ? null : <InlineRefusal {...refusal} />}
         <button
           type="button"
           className="meridian-clickable-word"
@@ -191,10 +203,6 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
   );
 }
 
-// A project switch that did not land: the row pressed, the way it was pressed, and the provider's
-// own words on why, where it gave any.
-interface FailedSwitch {
-  readonly serverName: string;
-  readonly enabled: boolean;
-  readonly cause: string | undefined;
-}
+type SwitchChange =
+  | { readonly kind: "sending" }
+  | { readonly kind: "refused"; readonly enabled: boolean; readonly detail: string };

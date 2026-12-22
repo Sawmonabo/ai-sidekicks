@@ -297,7 +297,7 @@ impl StoredApprovalRequest {
                 editable: false,
                 action: None,
                 tool_name: None,
-                tool_server_tool: None,
+                tool_server: None,
                 prompt: None,
             },
             ask_id: None,

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::approval::{ApprovalResolveRequest, RememberedRuleSense};
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
+use sidekicks_contracts::mcp::server::{
+    McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
+};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
@@ -42,7 +44,10 @@ fn mcp_call(
     annotations: McpToolAnnotations,
 ) -> StepAction {
     StepAction::McpCall {
-        server: McpServerName::new(server.to_owned()).expect("a short server name"),
+        binding: McpServerBindingRef::User {
+            provider: STAND_IN_PROVIDERS[0].provider_id(),
+            server_name: McpServerName::new(server.to_owned()).expect("a short server name"),
+        },
         tool: McpToolName::new(tool.to_owned()).expect("a short tool name"),
         approval_mode,
         annotations,
@@ -181,8 +186,8 @@ async fn a_session_rule_answers_a_steps_second_identical_action() {
     let joined_left = mcp_call("a__b", "c", McpApprovalMode::Prompt, UNMARKED);
     for (action, subject) in [
         (&write, "/work/notes.md"),
-        (&docs_search, "mcp__docs__search"),
-        (&joined_left, "mcp__a__b__c"),
+        (&docs_search, "search"),
+        (&joined_left, "c"),
     ] {
         let card = check
             .check

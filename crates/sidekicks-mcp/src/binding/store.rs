@@ -8,8 +8,10 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::named_params;
 use rusqlite::types::Value as SqliteValue;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
+use sidekicks_contracts::mcp::server::requests::McpToolOverrideApplication;
 use sidekicks_contracts::mcp::server::{
     McpBindingScope, McpServerBindingId, McpServerBindingRef, McpServerName, McpToolName,
 };
@@ -19,19 +21,22 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::stream::latest_value::{KeyedLatestValueFeed, KeyedLatestValueOutlet};
+use sidekicks_provider::driver::mcp_server::write::McpToolBaseline;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, closed_word, optional_text_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::sign_in::address_digest::ServerAddressDigest;
 
 /// The distinct statements the binding store keeps prepared on each read connection.
-pub const MCP_BINDING_STORE_STATEMENT_CAPACITY: usize = 4;
+pub const MCP_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
 
 /// The scopes of a server the provider brings itself, a connector and an organization's server,
 /// whose per-project switch the daemon keeps in `mcp_project_server_switches`.
@@ -39,7 +44,7 @@ pub(crate) const PROJECT_SWITCH_SCOPES: [McpBindingScope; 2] =
     [McpBindingScope::Connector, McpBindingScope::Managed];
 
 static PROVIDER_BINDINGS_SQL: &str =
-    "SELECT scope, scope_ref, scope_place, server_name, enabled_override
+    "SELECT scope, scope_ref, scope_place, server_name, enabled_override, native_tool_baseline_json, has_secret_args
   FROM mcp_server_bindings
   WHERE provider = @provider
   ORDER BY scope, scope_ref, scope_place, server_name";
@@ -168,6 +173,10 @@ struct StoredDistroNameFault;
 /// projects the daemon's per-project switch keeps it out of.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct McpStoredBinding {
+    /// The original tool fields while the declaration holds native overrides.
+    pub(crate) native_tool_baseline: Option<McpToolBaseline>,
+    /// Whether to withhold the argument list on reads.
+    pub(crate) has_secret_args: bool,
     /// The daemon's switch over the binding; `None` where the provider's own value stands.
     pub(crate) enabled_override: Option<bool>,
     /// The tool overrides, in tool-name order.
@@ -181,18 +190,28 @@ pub(crate) struct McpStoredBinding {
 pub(crate) struct McpStoredBindings {
     /// Each binding with a row, by its key.
     pub(crate) bindings: HashMap<McpBindingKey, McpStoredBinding>,
-    /// Each `local` binding with a row, in the store's order.
-    pub(crate) local_bindings: Vec<McpServerBindingRef>,
 }
 
-/// A binding row a landed change records when it commits: the binding, and the daemon's switch
-/// [`record_binding_statement`] writes for it.
+/// What to show in a landed change's answer before the receipt and rows commit together.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct McpBindingLanding<'a> {
-    /// The binding the row is for.
+    /// The binding the change is for.
     pub(crate) binding: &'a McpServerBindingRef,
-    /// The switch the row takes; `None` keeps a row's switch as it stands.
-    pub(crate) enabled_override: Option<bool>,
+    /// One tool's replacement override and native baseline.
+    pub(crate) tool_change: Option<&'a McpToolChange>,
+    /// Whether a replacement argument list is write-only.
+    pub(crate) has_secret_args: Option<bool>,
+}
+
+/// A full replacement of one tool's override, recoverable after a native write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct McpToolChange {
+    /// The replacement. Clearing the last facet leaves only the tool name.
+    pub(crate) tool: McpToolOverride,
+    /// The original native fields while any override needs them.
+    pub(crate) baseline: Option<McpToolBaseline>,
+    /// The grades of the facets this request touched.
+    pub(crate) applied: McpToolOverrideApplication,
 }
 
 /// Writes the bindings' governance rows and reads them back.
@@ -210,8 +229,34 @@ impl McpBindingStore {
         Self { writer, reads }
     }
 
+    /// The private declarations available to this provider. Fails as a stored row cannot be read.
+    pub(crate) async fn private_bindings(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Vec<McpServerBindingRef>, McpBindingStoreError> {
+        let provider = provider.clone();
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                let mut statement = connection.prepare_cached(
+                    "SELECT scope_ref,scope_place,server_name
+                FROM mcp_server_bindings WHERE provider=?1 AND private_entry IS NOT NULL
+                ORDER BY scope_ref,scope_place,server_name",
+                )?;
+                let rows = statement.query_map([provider.as_str()], |row| {
+                    Ok(McpServerBindingRef::Local {
+                        provider: provider.clone(),
+                        scope_ref: text_column(row, 0, FilesystemPath::new)?,
+                        place: text_column(row, 1, read_place)?,
+                        server_name: text_column(row, 2, McpServerName::new)?,
+                    })
+                })?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
     /// Reads every row `provider`'s bindings hold: each binding's switch, its tool overrides, the
-    /// projects it is switched off for and the `local` bindings, in one short read. Fails with
+    /// projects it is switched off for, in one short read. Fails with
     /// [`McpBindingStoreError::Database`] or [`McpBindingStoreError::Pool`] as the read fails.
     pub(crate) async fn read_provider_bindings(
         &self,
@@ -225,16 +270,12 @@ impl McpBindingStore {
                 let mut rows = statement.query(named_params! { "@provider": provider.as_str() })?;
                 while let Some(row) = rows.next()? {
                     let key = read_key(&provider, row)?;
-                    if key.scope == McpBindingScope::Local {
-                        stored.local_bindings.push(McpServerBindingRef::Local {
-                            provider: provider.clone(),
-                            scope_ref: text_column(row, 1, FilesystemPath::new)?,
-                            place: text_column(row, 2, read_place)?,
-                            server_name: key.server_name.clone(),
-                        });
-                    }
                     let binding = McpStoredBinding {
                         enabled_override: row.get(4)?,
+                        native_tool_baseline: optional_text_column(row, 5, |text| {
+                            serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                        })?,
+                        has_secret_args: row.get(6)?,
                         ..McpStoredBinding::default()
                     };
                     stored.bindings.insert(key, binding);
@@ -485,15 +526,113 @@ impl McpStoredBindings {
         let stored = self
             .bindings
             .entry(McpBindingKey::of(landing.binding))
-            .or_insert_with(|| {
-                if matches!(landing.binding, McpServerBindingRef::Local { .. }) {
-                    self.local_bindings.push(landing.binding.clone());
-                }
-                McpStoredBinding::default()
-            });
-        if landing.enabled_override.is_some() {
-            stored.enabled_override = landing.enabled_override;
+            .or_default();
+        if let Some(change) = landing.tool_change {
+            change.apply(&mut stored.tool_overrides);
+            stored.native_tool_baseline = change.baseline.clone();
         }
+        if let Some(has_secret_args) = landing.has_secret_args {
+            stored.has_secret_args = has_secret_args;
+        }
+    }
+}
+
+impl McpToolChange {
+    fn clears_tool(&self) -> bool {
+        self.tool.enabled.is_none()
+            && self.tool.approval_mode.is_none()
+            && self.tool.idempotency_class.is_none()
+    }
+
+    /// Replaces the touched tool only. The last cleared facet removes its row.
+    pub(crate) fn apply(&self, overrides: &mut Vec<McpToolOverride>) {
+        overrides.retain(|tool| tool.tool_name != self.tool.tool_name);
+        if !self.clears_tool() {
+            overrides.push(self.tool.clone());
+            overrides.sort_by(|left, right| left.tool_name.cmp(&right.tool_name));
+        }
+    }
+
+    /// The binding, its native baseline and this tool's facets, written with the receipt.
+    pub(crate) fn statements(&self, key: &McpBindingKey) -> Vec<WriteStatement> {
+        let mut bindings = key_bindings(key);
+        bindings.push((
+            Cow::Borrowed("@baseline"),
+            SqliteValue::from(self.baseline.as_ref().map(|baseline| {
+                serde_json::to_string(baseline).expect("native tool fields write as JSON")
+            })),
+        ));
+        let baseline=WriteStatement{
+            sql:Cow::Owned(format!("UPDATE mcp_server_bindings SET native_tool_baseline_json=@baseline,updated_at={DATABASE_NOW_SQL}
+                    WHERE provider=@provider AND scope=@scope AND scope_ref=@scope_ref AND
+                        scope_place=@scope_place AND server_name=@server_name")),
+            bindings:StatementBindings::Named(bindings),
+            expected_row_count:Some(1),
+        };
+        let mut bindings = key_bindings(key);
+        bindings.push(text_binding("@tool_name", self.tool.tool_name.as_str()));
+        let sql = if self.clears_tool() {
+            Cow::Borrowed(
+                "DELETE FROM mcp_tool_overrides WHERE provider=@provider AND scope=@scope
+                AND scope_ref=@scope_ref AND scope_place=@scope_place
+                AND server_name=@server_name AND tool_name=@tool_name",
+            )
+        } else {
+            bindings.push((
+                Cow::Borrowed("@enabled"),
+                SqliteValue::from(self.tool.enabled),
+            ));
+            bindings.push((
+                Cow::Borrowed("@approval"),
+                SqliteValue::from(
+                    self.tool
+                        .approval_mode
+                        .map(|mode| String::from(<&'static str>::from(mode))),
+                ),
+            ));
+            bindings.push((
+                Cow::Borrowed("@class"),
+                SqliteValue::from(
+                    self.tool
+                        .idempotency_class
+                        .map(|class| String::from(<&'static str>::from(class))),
+                ),
+            ));
+            Cow::Owned(format!(
+                "INSERT INTO mcp_tool_overrides
+              (provider,scope,scope_ref,scope_place,server_name,tool_name,enabled,approval_mode,
+                idempotency_class,created_at,updated_at)
+              VALUES(@provider,@scope,@scope_ref,@scope_place,@server_name,@tool_name,
+                @enabled,@approval,@class,{DATABASE_NOW_SQL},{DATABASE_NOW_SQL})
+              ON CONFLICT(provider,scope,scope_ref,scope_place,server_name,tool_name)
+              DO UPDATE SET enabled=excluded.enabled,approval_mode=excluded.approval_mode,
+                idempotency_class=excluded.idempotency_class,updated_at=excluded.updated_at"
+            ))
+        };
+        vec![
+            record_binding_statement(key, None),
+            baseline,
+            WriteStatement {
+                sql,
+                bindings: StatementBindings::Named(bindings),
+                expected_row_count: None,
+            },
+        ]
+    }
+}
+
+/// Arms redaction before a secret can reach a provider and clears it only after a replacement.
+pub(crate) fn secret_args_statement(key: &McpBindingKey, has_secret_args: bool) -> WriteStatement {
+    let mut bindings = key_bindings(key);
+    bindings.push((Cow::Borrowed("@secret"), SqliteValue::from(has_secret_args)));
+    WriteStatement{
+        sql:Cow::Owned(format!("INSERT INTO mcp_server_bindings
+            (provider,scope,scope_ref,scope_place,server_name,has_secret_args,first_observed_at,updated_at)
+            VALUES(@provider,@scope,@scope_ref,@scope_place,@server_name,@secret,{DATABASE_NOW_SQL},{DATABASE_NOW_SQL})
+            ON CONFLICT(provider,scope,scope_ref,scope_place,server_name) DO UPDATE
+            SET has_secret_args=excluded.has_secret_args,updated_at=excluded.updated_at")),
+        bindings:StatementBindings::Named(bindings),
+        expected_row_count:Some(1)
     }
 }
 
@@ -660,8 +799,8 @@ fn read_place(text: String) -> Result<Option<WslPlace>, StoredDistroNameFault> {
         .ok_or(StoredDistroNameFault)
 }
 
-// The five named values of `key`'s binding row.
-fn key_bindings(key: &McpBindingKey) -> Vec<(Cow<'static, str>, SqliteValue)> {
+/// SQL parameters for the whole binding identity, including its distribution.
+pub(super) fn key_bindings(key: &McpBindingKey) -> Vec<(Cow<'static, str>, SqliteValue)> {
     vec![
         text_binding("@provider", key.provider.as_str()),
         text_binding("@scope", <&'static str>::from(key.scope)),

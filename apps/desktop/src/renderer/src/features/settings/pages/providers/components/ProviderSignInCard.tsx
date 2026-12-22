@@ -1,6 +1,7 @@
 import type { ProviderAccountSignInResponse } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import type { ReactNode } from "react";
 
+import { SignInAddress } from "#renderer/features/settings/components/SignInAddress.js";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -90,12 +91,7 @@ function SignInInProgress(props: {
         >
           Open the sign-in page
         </button>{" "}
-        <input
-          className="meridian-form__input meridian-form__input--wire"
-          readOnly
-          value={attempt.verificationUri}
-          aria-label="Sign-in address"
-        />
+        <SignInAddress address={attempt.verificationUri} />
       </p>
       {refusal === undefined ? null : (
         // No live role: the refusal announces itself through the app's announcer.

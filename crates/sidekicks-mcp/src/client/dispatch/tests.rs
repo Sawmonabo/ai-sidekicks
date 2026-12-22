@@ -205,6 +205,8 @@ pub(super) async fn left_in_flight(
         run_id: call.run_id,
         task,
         background: None,
+        cancel_requested: false,
+        session_stopped: false,
     }
 }
 

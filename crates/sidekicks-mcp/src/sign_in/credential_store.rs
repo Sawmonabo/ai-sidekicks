@@ -222,10 +222,6 @@ impl SignInCustody {
     }
 
     /// The digests of the servers that hold a sign-in, as each sign-in is kept or forgotten.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the inventory's signed-in mark reads it")
-    )]
     pub(crate) fn signed_in_servers(&self) -> watch::Receiver<BTreeSet<ServerAddressDigest>> {
         self.signed_in_servers.subscribe()
     }

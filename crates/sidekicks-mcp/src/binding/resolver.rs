@@ -36,8 +36,7 @@ const ROOT_FREE_SCOPES: [McpBindingScope; 4] = [
 /// served as, and what the store keeps for it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct McpBindingRow {
-    /// The declaration; an emulated `local` binding carries the user entry's declaration under
-    /// its `local` binding.
+    /// The declaration under its own binding.
     pub(crate) declaration: McpServerDeclaration,
     /// What the store keeps for the binding, the default where it has no row yet; `None` when the
     /// store did not answer.
@@ -130,10 +129,7 @@ impl McpBindingRow {
 }
 
 /// Folds one provider's reading into its binding rows, the account servers' among them, one row
-/// per binding and none merged across scopes. A `local` row of the store that the reading does not
-/// declare, matching a user entry of the same name that is off by default, is the emulated
-/// `local` binding: that user entry lists as `local` under the row's root and not as `user`. A
-/// `local` row matching no declaration lists nothing. With no `stored`, nothing is emulated.
+/// per binding, with every private declaration already attributed to its project.
 pub(crate) fn resolve_binding_rows(
     reading: &ProviderMcpServersReading,
     stored: Option<&McpStoredBindings>,
@@ -152,17 +148,6 @@ pub(crate) fn resolve_declared_rows(
     declarations: Vec<&McpServerDeclaration>,
     stored: Option<&McpStoredBindings>,
 ) -> Vec<McpBindingRow> {
-    let emulated_locals: Vec<&McpServerBindingRef> = stored.map_or_default(|stored| {
-        stored
-            .local_bindings
-            .iter()
-            .filter(|local| {
-                !declarations
-                    .iter()
-                    .any(|declaration| &declaration.binding == *local)
-            })
-            .collect()
-    });
     let stored_binding = |binding: &McpServerBindingRef| {
         stored.map(|stored| {
             stored
@@ -172,47 +157,13 @@ pub(crate) fn resolve_declared_rows(
                 .unwrap_or_default()
         })
     };
-    let mut rows = Vec::with_capacity(declarations.len());
-    for declaration in declarations {
-        let McpServerBindingRef::User {
-            provider,
-            server_name,
-        } = &declaration.binding
-        else {
-            rows.push(McpBindingRow {
-                declaration: declaration.clone(),
-                stored: stored_binding(&declaration.binding),
-            });
-            continue;
-        };
-        let locals: Vec<&McpServerBindingRef> = if is_off_by_default(&declaration.config) {
-            emulated_locals
-                .iter()
-                .copied()
-                .filter(|local| is_local_of(local, provider, server_name))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if locals.is_empty() {
-            rows.push(McpBindingRow {
-                declaration: declaration.clone(),
-                stored: stored_binding(&declaration.binding),
-            });
-        }
-        for local in locals {
-            rows.push(McpBindingRow {
-                // The user entry stays off; the daemon keeps the `local` binding's own switch.
-                declaration: McpServerDeclaration {
-                    binding: local.clone(),
-                    is_switch_kept_by_daemon: true,
-                    ..declaration.clone()
-                },
-                stored: stored_binding(local),
-            });
-        }
-    }
-    rows
+    declarations
+        .into_iter()
+        .map(|declaration| McpBindingRow {
+            declaration: declaration.clone(),
+            stored: stored_binding(&declaration.binding),
+        })
+        .collect()
 }
 
 /// An attached project's root as a driver's read takes it: its path, and the WSL 2 distribution
@@ -381,8 +332,11 @@ impl McpAttributionTable {
     }
 }
 
-// A project root at `canonical_root`, in `place`, as a driver's read takes it.
-fn placed_root_path(canonical_root: &Path, place: Option<&Place>) -> Result<PlacedPath, TextError> {
+/// The canonical project root and distribution used by a binding or a live session.
+pub(crate) fn placed_root_path(
+    canonical_root: &Path,
+    place: Option<&Place>,
+) -> Result<PlacedPath, TextError> {
     Ok(PlacedPath {
         path: FilesystemPath::new(canonical_root.to_string_lossy().into_owned())?,
         place: match place {
@@ -392,26 +346,15 @@ fn placed_root_path(canonical_root: &Path, place: Option<&Place>) -> Result<Plac
     })
 }
 
-/// Whether the declaration starts switched off, including an emulated local entry.
+/// Whether the declaration starts switched off.
 pub(crate) fn is_off_by_default(config: &McpServerConfigView) -> bool {
     match config {
         McpServerConfigView::Stdio { enabled, .. }
         | McpServerConfigView::Http { enabled, .. }
-        | McpServerConfigView::Sse { enabled, .. } => *enabled == Some(false),
+        | McpServerConfigView::Sse { enabled, .. }
+        | McpServerConfigView::Unknown { enabled } => *enabled == Some(false),
         McpServerConfigView::Ws { .. } => false,
     }
-}
-
-fn is_local_of(
-    binding: &McpServerBindingRef,
-    provider: &ProviderId,
-    server_name: &McpServerName,
-) -> bool {
-    matches!(
-        binding,
-        McpServerBindingRef::Local { provider: local_provider, server_name: local_name, .. }
-            if local_provider == provider && local_name == server_name
-    )
 }
 
 impl fmt::Debug for McpWaitingLegs {
@@ -514,6 +457,11 @@ mod tests {
                 tool_timeout_sec: None,
             },
             superseded_in: Vec::new(),
+            kept_out_by: Vec::new(),
+            native_signed_in: None,
+            unreported_text: None,
+            display_name: None,
+            description: None,
             disabled_in: Vec::new(),
             is_read_only: false,
             sign_in_settings: None,

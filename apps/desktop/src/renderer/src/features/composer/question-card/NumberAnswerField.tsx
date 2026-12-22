@@ -10,6 +10,7 @@ import type { QuestionPrompt } from "@ai-sidekicks/contracts/question";
 /** What the card hands one number question's field. */
 export interface NumberAnswerFieldProps {
   readonly prompt: QuestionPrompt;
+  readonly attempted: boolean;
   /** The number the card holds for this question, empty while the field holds none it reads. */
   readonly draft: string;
   readonly onDraftChange: (draft: string) => void;
@@ -24,6 +25,16 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
   // The platform's field gives an empty value for text it cannot read and says so on each input,
   // which a change of value alone would miss.
   const [isUnreadable, setIsUnreadable] = useState(false);
+  const [hasBlurred, setBlurred] = useState(false);
+  const integer = prompt.kind === "integer";
+  const issue = isUnreadable
+    ? "That is not a number"
+    : integer && !Number.isInteger(Number(props.draft))
+      ? "That is not a whole number"
+      : prompt.required === true && props.draft === "" && props.attempted
+        ? "Fill in this field"
+        : undefined;
+  const showIssue = issue !== undefined && (props.attempted || hasBlurred);
   return (
     <div className="meridian-input-ask__number meridian-form__field">
       <label htmlFor={fieldId} className="meridian-visually-hidden">
@@ -36,10 +47,13 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
           type="number"
           min={prompt.minimum}
           max={prompt.maximum}
-          step={prompt.step ?? "any"}
+          step={prompt.step ?? (integer ? 1 : "any")}
           value={props.draft}
-          aria-invalid={isUnreadable ? true : undefined}
-          aria-describedby={isUnreadable ? issueId : undefined}
+          data-number-issue={issue}
+          aria-invalid={showIssue ? true : undefined}
+          aria-describedby={showIssue ? issueId : undefined}
+          onBlur={() => setBlurred(true)}
+          onFocus={() => setBlurred(false)}
           onInput={(event) => {
             setIsUnreadable(event.currentTarget.validity.badInput);
           }}
@@ -51,9 +65,9 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
           <span className="meridian-input-ask__unit">{prompt.unit}</span>
         )}
       </span>
-      {isUnreadable ? (
+      {showIssue ? (
         <p id={issueId} className="meridian-input-ask__issue">
-          That is not a number
+          {issue}
         </p>
       ) : null}
     </div>

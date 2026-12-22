@@ -140,6 +140,11 @@ pub enum McpRefusal {
         /// The binding asked for.
         binding: Box<McpServerBindingRef>,
     },
+    /// The provider keeps the binding out of the requested sessions.
+    #[error("The provider's policy keeps this server out of sessions.")]
+    ServerBlockedByPolicy(
+        Box<sidekicks_contracts::mcp::governance::McpServerBlockedByPolicyDetails>,
+    ),
     /// The server is off or not working in the session, so it cannot answer a read.
     #[error("{} is off or not working in this session", binding_words(.binding))]
     ServerNotRunning {
@@ -256,6 +261,11 @@ impl From<McpRefusal> for DomainError {
             McpRefusal::ServerNotFound { binding } => (
                 RefusalCode::McpServerNotFound,
                 Some(binding_fields(&binding)),
+                None,
+            ),
+            McpRefusal::ServerBlockedByPolicy(details) => (
+                RefusalCode::McpServerBlockedByPolicy,
+                Some(refusal_fields(json!(details))),
                 None,
             ),
             McpRefusal::ServerNotRunning { binding } => (
@@ -378,6 +388,9 @@ fn sign_in_unsupported_words(reason: McpServerSignInUnsupportedReason) -> &'stat
         }
         McpServerSignInUnsupportedReason::OwnerCallbackUnserved => {
             "the callback its owner registered is not one the daemon can serve"
+        }
+        McpServerSignInUnsupportedReason::ProofOfPossessionRequired => {
+            "this server requires proof-of-possession tokens that its provider cannot present"
         }
         McpServerSignInUnsupportedReason::NoProviderFlow => {
             "no provider's own client can sign in to it"

@@ -38,6 +38,7 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::session::id::SessionId;
@@ -49,7 +50,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_control::RevokeRuleParams;
+use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
 use sidekicks_provider::port::permission_ask::{ProviderAnswerRule, ProviderAskAction};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -72,15 +73,15 @@ use tokio::task::JoinError;
 use crate::refusals::{
     approval_rule_already_revoked, approval_rule_not_found, approval_rule_revoke_not_kept,
 };
-use crate::request_create::ToolServerTool;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
 
 mod driver_reads;
+mod server_removal;
 pub mod session_end;
 
 /// The distinct statements [`ApprovalRules`] prepares, for the reading connection's statement
 /// cache.
-pub const APPROVAL_RULES_STATEMENT_CAPACITY: usize = 8;
+pub const APPROVAL_RULES_STATEMENT_CAPACITY: usize = 9;
 
 // The rule a row selected with `RULE_SELECT_LIST_SQL` names.
 const RULE_SELECT_LIST_SQL: &str = "remembered.session_id,
@@ -89,7 +90,8 @@ const RULE_SELECT_LIST_SQL: &str = "remembered.session_id,
        json_extract(request.resource_descriptor, '$.action') AS action,
        request.category, request.scope, remembered.occurred_at AS granted_at,
        request.ask_id IS NULL AS is_daemon_kept,
-       json_extract(request.resource_descriptor, '$.toolServerTool') AS tool_server_tool";
+       json_extract(request.resource_descriptor, '$.toolServer') AS tool_server,
+       json_extract(request.resource_descriptor, '$.toolName') AS delivered_name";
 
 // A rule whose ask's row still stands, names the action the rule covers, and whose event lies
 // outside every range its session skipped as damaged.
@@ -268,12 +270,13 @@ struct RuleRow {
     scope: ApprovalScope,
     granted_at: WireInstant,
     is_daemon_kept: bool,
-    // The tool server's tool a step's card named apart, on which its rule keys beside its words.
-    tool_server_tool: Option<ToolServerTool>,
+    // The call's binding and the exact spelling its provider uses in a rule file or hook.
+    tool_server: Option<McpServerBindingRef>,
+    delivered_name: Option<String>,
 }
 
-// The one key every rule write is made under.
-type RuleWriteHold<'lock> = KeyHold<'lock, ()>;
+/// The hold that serializes provider rule changes with their event records.
+pub(crate) type RuleWriteHold<'lock> = KeyHold<'lock, ()>;
 
 /// Records, reads and revokes the rules a person's answers made, one rule write at a time, and
 /// ends a session's session rules once it closes. Shared by `Arc`.
@@ -317,7 +320,7 @@ impl ApprovalRules {
     }
 
     /// The rule in force on the session over `subject` for an action of kind `action`, and over
-    /// `tool_server_tool` where a step's tool call names one, among the rules the daemon keeps
+    /// `tool_server` where a provider or workflow names one, among the rules the daemon keeps
     /// alone when `is_daemon_kept` and else among those its providers keep, or `None` when none
     /// is; a block over the subject outranks an allow. Fails as the read fails.
     pub(crate) async fn find_rule(
@@ -325,14 +328,14 @@ impl ApprovalRules {
         session_id: SessionId,
         action: ToolCallActionKind,
         subject: &str,
-        tool_server_tool: Option<&ToolServerTool>,
+        tool_server: Option<&McpServerBindingRef>,
         is_daemon_kept: bool,
     ) -> Result<Option<ProviderAskRule>, ApprovalRuleError> {
         let mut in_force = self
             .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, session_id)
             .await?;
         in_force.retain(|row| row.is_daemon_kept == is_daemon_kept);
-        Ok(rule_over(&in_force, action, subject, tool_server_tool))
+        Ok(rule_over(&in_force, action, subject, tool_server).map(provider_rule_of))
     }
 
     /// The rules in force on the session, as the inspector lists them, oldest first, read with the
@@ -387,6 +390,11 @@ impl ApprovalRules {
         .await
     }
 
+    /// Holds the rule writer from the provider's first file edit through the event commit.
+    pub(crate) async fn hold_write(&self) -> RuleWriteHold<'_> {
+        self.rule_writes.acquire(()).await
+    }
+
     /// Records the rule an answer to `request` made, once its provider kept it, then revokes the
     /// rules it replaces, out of the project's files first for a project one, and hands every
     /// session those reached its rules again; a rule on a card the daemon raised itself replaces
@@ -396,10 +404,10 @@ impl ApprovalRules {
     /// rule recorded. A card whose rule was ever recorded, revoked since or not, records nothing.
     pub(crate) async fn record(
         &self,
+        hold: RuleWriteHold<'_>,
         request: &StoredApprovalRequest,
         made: &ProviderAnswerRule,
     ) -> Result<(), ApprovalRuleError> {
-        let hold = self.rule_writes.acquire(()).await;
         // The card's rule was recorded before: an answer sent again records it once, and never
         // again once revoked, where it would replace a newer rule the person made.
         let rule_id = rule_id_of(request.approval_request_id);
@@ -418,11 +426,11 @@ impl ApprovalRules {
         let replaced_rows: Vec<RuleRow> = in_force
             .into_iter()
             .filter(|row| {
-                let standing = provider_rule_of(row);
                 row.is_daemon_kept == is_daemon_kept
-                    && standing.kind == rule.kind
-                    && stands_over_one_subject(&standing, rule)
-                    && row.tool_server_tool == request.resource_descriptor.tool_server_tool
+                    && row.remembered_scope.kind == rule.kind
+                    && row.action == rule.action
+                    && row.remembered_scope.pattern.as_str() == rule_subject(request, rule)
+                    && row.tool_server == request.resource_descriptor.tool_server
             })
             .collect();
         if let Err(record_failure) = self.record_remembered(&hold, request, rule).await {
@@ -467,7 +475,7 @@ impl ApprovalRules {
         &self,
         rule_id: RememberedRuleId,
     ) -> Result<ApprovalRuleRevokeResponse, ApprovalRuleError> {
-        let hold = self.rule_writes.acquire(()).await;
+        let hold = self.hold_write().await;
         let found = self
             .read(move |connection| read_rule(connection, rule_id))
             .await?;
@@ -514,7 +522,7 @@ impl ApprovalRules {
         &self,
         session_id: SessionId,
     ) -> Result<WithdrawnProjectRules, ApprovalRuleError> {
-        let hold = self.rule_writes.acquire(()).await;
+        let hold = self.hold_write().await;
         let own = self
             .read_rule_rows(&SELECT_OWN_RULES_SQL, session_id)
             .await?;
@@ -625,8 +633,8 @@ impl ApprovalRules {
         request: &StoredApprovalRequest,
         rule: &ProviderAskRule,
     ) -> Result<(), ApprovalRuleError> {
-        let pattern =
-            NonEmptyText::new(rule.subject.clone()).ok_or(ApprovalRuleError::EmptySubject)?;
+        let pattern = NonEmptyText::new(rule_subject(request, rule).to_owned())
+            .ok_or(ApprovalRuleError::EmptySubject)?;
         let remembered_scope = RememberedScope {
             kind: rule.kind,
             pattern,
@@ -677,6 +685,7 @@ impl ApprovalRules {
         project_folder: Option<PathBuf>,
     ) -> Result<(), ApprovalRuleError> {
         (self.revoke_at_provider)(RevokeRuleParams {
+            file_change: RuleFileChange::Revoke,
             session_id,
             rule: rule.rule.clone(),
             category: rule.category,
@@ -768,43 +777,55 @@ fn revoked_payload(
     }
 }
 
-// The rule among `rules` over `subject` and `tool_server_tool` for an action of kind `action`; a
+// The rule among `rules` over `subject` and `tool_server` for an action of kind `action`; a
 // block outranks an allow.
-fn rule_over(
-    rules: &[RuleRow],
+fn rule_over<'a>(
+    rules: &'a [RuleRow],
     action: ToolCallActionKind,
     subject: &str,
-    tool_server_tool: Option<&ToolServerTool>,
-) -> Option<ProviderAskRule> {
+    tool_server: Option<&McpServerBindingRef>,
+) -> Option<&'a RuleRow> {
     let mut matching = rules
         .iter()
-        .filter(|row| row.tool_server_tool.as_ref() == tool_server_tool)
-        .map(provider_rule_of)
-        .filter(|rule| rule.action == action && rule.subject == subject);
+        .filter(|row| row.tool_server.as_ref() == tool_server)
+        .filter(|row| row.action == action && row.remembered_scope.pattern.as_str() == subject);
     let first = matching.next()?;
-    match first.sense {
+    match first.remembered_scope.sense {
         RememberedRuleSense::Block => Some(first),
         RememberedRuleSense::Allow => Some(
             matching
-                .find(|rule| rule.sense == RememberedRuleSense::Block)
+                .find(|row| row.remembered_scope.sense == RememberedRuleSense::Block)
                 .unwrap_or(first),
         ),
     }
 }
 
-// Two rules stand over one subject when they name the same action and subject, whatever their
-// sense.
-fn stands_over_one_subject(left: &ProviderAskRule, right: &ProviderAskRule) -> bool {
-    left.action == right.action && left.subject == right.subject
+fn rule_subject<'a>(request: &'a StoredApprovalRequest, rule: &'a ProviderAskRule) -> &'a str {
+    if request.resource_descriptor.tool_server.is_some() {
+        request.resource_descriptor.subject.as_str()
+    } else {
+        &rule.subject
+    }
 }
 
-fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
+fn provider_subject(row: &RuleRow) -> &str {
+    row.delivered_name
+        .as_deref()
+        .filter(|_| row.tool_server.is_some())
+        .unwrap_or_else(|| row.remembered_scope.pattern.as_str())
+}
+
+fn rule_with_subject(row: &RuleRow, subject: &str) -> ProviderAskRule {
     ProviderAskRule {
         kind: row.remembered_scope.kind,
         sense: row.remembered_scope.sense,
         action: row.action,
-        subject: row.remembered_scope.pattern.as_str().to_owned(),
+        subject: subject.to_owned(),
     }
+}
+
+fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
+    rule_with_subject(row, provider_subject(row))
 }
 
 // `row`'s rule as its provider keeps it, with what the row says it is about.
@@ -843,7 +864,7 @@ fn read_rule(
         .prepare_cached(&SELECT_RULE_SQL)?
         .query_row(
             named_params! { "@rule_id": rule_id.text().as_str() },
-            |row| Ok((rule_row_of(row)?, row.get::<_, bool>(9)?)),
+            |row| Ok((rule_row_of(row)?, row.get::<_, bool>(10)?)),
         )
         .optional()
 }
@@ -864,7 +885,8 @@ fn rule_row_of(row: &Row<'_>) -> rusqlite::Result<RuleRow> {
         scope: text_column(row, 5, ApprovalScope::new)?,
         granted_at: text_column(row, 6, WireInstant::try_from)?,
         is_daemon_kept: row.get(7)?,
-        tool_server_tool: optional_text_column(row, 8, |text| serde_json::from_str(&text))?,
+        tool_server: optional_text_column(row, 8, |text| serde_json::from_str(&text))?,
+        delivered_name: row.get(9)?,
     })
 }
 

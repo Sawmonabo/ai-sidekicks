@@ -22,7 +22,6 @@ import {
   type McpServerBindingId,
   type McpServerBindingRef,
   type McpServerConfigChangedNotice,
-  type McpServerConfigInput,
   type McpServerConfigView,
   type McpServerDeleteResponse,
   type McpServerInventoryEntry,
@@ -57,6 +56,11 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
     provider: CLAUDE,
     scope: "user",
     serverName: "filesystem",
+    keptOutBy: [],
+    hasSecretArgs: false,
+    signInByProvider: false,
+    canSignIn: false,
+    isSignedIn: false,
     serverBindingId: "1".repeat(64) as McpServerBindingId,
     config: {
       transport: "stdio",
@@ -95,6 +99,11 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
     scope: "project",
     scopeRef: "/work/sidekicks",
     serverName: "issue-tracker",
+    keptOutBy: [],
+    hasSecretArgs: false,
+    signInByProvider: false,
+    canSignIn: true,
+    isSignedIn: false,
     serverBindingId: "2".repeat(64) as McpServerBindingId,
     config: {
       transport: "http",
@@ -132,6 +141,11 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
     scope: "local",
     scopeRef: "/work/sidekicks",
     serverName: "scratchpad",
+    keptOutBy: [],
+    hasSecretArgs: false,
+    signInByProvider: false,
+    canSignIn: false,
+    isSignedIn: false,
     serverBindingId: "3".repeat(64) as McpServerBindingId,
     config: { transport: "stdio", command: "./scripts/scratchpad-mcp" },
     status: "unknown",
@@ -142,6 +156,11 @@ const MCP_INVENTORY: readonly McpServerInventoryEntry[] = [
     scope: "project",
     scopeRef: "/work/sidekicks",
     serverName: "scratchpad",
+    keptOutBy: [],
+    hasSecretArgs: false,
+    signInByProvider: false,
+    canSignIn: false,
+    isSignedIn: false,
     serverBindingId: "4".repeat(64) as McpServerBindingId,
     config: { transport: "stdio", command: "npx", args: ["-y", "scratchpad-mcp"] },
     status: "unknown",
@@ -165,6 +184,7 @@ const REGISTRY_SERVERS: readonly McpRegistryServer[] = [
       {
         registryType: "npm",
         identifier: "@example/weather-mcp",
+        packageArguments: [{ type: "named", name: "--region", isRequired: true, isSecret: false }],
         version: "1.4.0",
         runtimeHint: "npx",
       },
@@ -186,8 +206,35 @@ const REGISTRY_SERVERS: readonly McpRegistryServer[] = [
     remotes: [
       {
         type: "streamable-http",
-        url: { parts: [{ kind: "text", text: "https://notes.example.test/mcp" }], variables: [] },
-        headers: [{ name: "Authorization", isRequired: true, isSecret: true }],
+        url: {
+          parts: [
+            { kind: "text", text: "https://" },
+            { kind: "variable", name: "host" },
+            { kind: "text", text: "/mcp" },
+          ],
+          variables: [
+            {
+              name: "host",
+              choices: ["notes.example.test", "team.example.test"],
+              isRequired: true,
+              isSecret: false,
+            },
+          ],
+        },
+        headers: [
+          {
+            name: "Authorization",
+            isRequired: true,
+            isSecret: true,
+            template: {
+              parts: [
+                { kind: "text", text: "Bearer " },
+                { kind: "variable", name: "key" },
+              ],
+              variables: [{ name: "key", isRequired: true, isSecret: true }],
+            },
+          },
+        ],
       },
     ],
     environmentVariables: [],
@@ -272,6 +319,7 @@ function answerMcpList(
     failedProviders: [],
     failedRoots: [],
     failedAccounts: [],
+    providerPolicies: [],
     failedConfigFiles: [],
   };
 }
@@ -306,16 +354,22 @@ function upsertedRow(
   standing: McpServerInventoryEntry | undefined,
   upsert: McpServerUpsertRequest,
 ): McpServerInventoryEntry {
-  const config = configViewOf(upsert.config);
+  const hasSecretArgs = upsert.hasSecretArgs ?? standing?.hasSecretArgs ?? false;
+  const config = configViewOf(upsert, hasSecretArgs, standing?.config);
   const enabled = upsert.config.enabled;
   if (standing !== undefined) {
     return standing.bindingStoreUnavailable === true || enabled === undefined
-      ? { ...standing, config }
-      : { ...standing, config, enabled };
+      ? { ...standing, config, hasSecretArgs }
+      : { ...standing, config, hasSecretArgs, enabled };
   }
   // The request's own scope and reference, so the row is one of the request's arms.
   return {
     ...bindingRefOf(upsert),
+    keptOutBy: [],
+    hasSecretArgs,
+    signInByProvider: false,
+    canSignIn: config.transport !== "stdio",
+    isSignedIn: false,
     serverBindingId: mintedBindingId(upsert),
     config,
     status: "unknown",
@@ -329,19 +383,34 @@ function upsertedRow(
  * headers, and a member the request removed with `null` absent. Cast because each input arm with
  * those members renamed is its transport's view arm.
  */
-function configViewOf(config: McpServerConfigInput): McpServerConfigView {
+function configViewOf(
+  request: McpServerUpsertRequest,
+  hasSecretArgs: boolean,
+  previous: McpServerConfigView | undefined,
+): McpServerConfigView {
+  const { config } = request;
   if (config.transport === "stdio") {
-    const { env, envVars, ...declared } = config;
-    const envVarNames = [...Object.keys(env ?? {}), ...(envVars ?? [])];
+    const { env, envVars, args, ...declared } = config;
+    const prior = previous?.transport === "stdio" ? previous : undefined;
+    const envVarNames =
+      env === undefined
+        ? (prior?.envVarNames ?? [])
+        : [...Object.keys(env ?? {}), ...(envVars ?? []), ...(request.keepEnv ?? [])];
     return {
       ...membersPresentIn(declared),
+      ...(!hasSecretArgs && args !== null ? { args: args ?? prior?.args } : {}),
       ...(envVarNames.length === 0 ? {} : { envVarNames }),
     } as McpServerConfigView;
   }
-  const { headers, ...declared } = config;
-  const headerNames = Object.keys(headers ?? {});
+  const { headers, url, ...declared } = config;
+  const address = new URL(url);
+  const headerNames =
+    headers === undefined && previous && "headerNames" in previous
+      ? (previous.headerNames ?? [])
+      : [...Object.keys(headers ?? {}), ...(request.keepHeaders ?? [])];
   return {
     ...membersPresentIn(declared),
+    url: address.origin + address.pathname,
     ...(headerNames.length === 0 ? {} : { headerNames }),
   } as McpServerConfigView;
 }
@@ -419,12 +488,16 @@ function answerMcpReconnect(
 /** The registry's servers whose name, title or description holds the query, in any case. */
 function answerRegistrySearch(request: unknown): McpRegistrySearchResponse {
   const query = readString(request, "query").toLowerCase();
-  return {
-    servers: REGISTRY_SERVERS.filter((server) =>
-      [server.name, server.title ?? "", server.description].some((text) =>
-        text.toLowerCase().includes(query),
-      ),
+  const matches = REGISTRY_SERVERS.filter((server) =>
+    [server.name, server.title ?? "", server.description].some((text) =>
+      text.toLowerCase().includes(query),
     ),
+  );
+  // A short fixture page exercises the same cursor boundary with a small registry.
+  const offset = Number(readString(request, "cursor"));
+  return {
+    servers: matches.slice(offset, offset + 1),
+    ...(matches.length > offset + 1 ? { nextCursor: String(offset + 1) } : {}),
   };
 }
 

@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use futures::future::BoxFuture;
 use secrecy::SecretString;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -14,6 +15,24 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use tokio::sync::oneshot;
 use url::Url;
+
+use crate::driver::contract::error::DriverError;
+
+/// Sign-ins that stay in a single provider account, including its own credential storage.
+pub trait McpNativeSignIn: Send + Sync {
+    /// Runs the provider's own flow without returning credentials to the daemon.
+    fn sign_in_native(
+        &self,
+        request: ProviderSignInTakeoverRequest,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Removes this account's sign-in through the provider. Fails if it cannot be removed.
+    fn sign_out_native(
+        &self,
+        provider_account_id: ProviderAccountId,
+        binding: McpServerBindingRef,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+}
 
 /// The token type both providers present their saved access tokens as, the one they keep.
 pub const BEARER_TOKEN_TYPE: &str = "Bearer";

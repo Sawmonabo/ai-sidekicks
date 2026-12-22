@@ -116,6 +116,17 @@ macro_rules! server_config {
             $(
                 /// A server reached over a WebSocket.
                 Ws $ws,
+                /// A provider-owned transport with no editable members.
+                Unknown {
+                    /// Its own switch where the provider reports one.
+                    #[serde(
+                        default,
+                        skip_serializing_if = "Option::is_none",
+                        deserialize_with = "crate::wire::present"
+                    )]
+                    #[schemars(with = "bool")]
+                    enabled: Option<bool>,
+                },
             )?
         }
     };
@@ -543,9 +554,23 @@ pub struct ProviderMcpDeclaration {
     /// The members it reads beyond the shared ones; may be empty.
     #[garde(dive)]
     pub config_members: UniqueList<McpDeclaredConfigMember, 0, { usize::MAX }>,
-    /// Whether a `local` server is an entry in the provider's user file kept switched off and
-    /// switched on by the daemon in that project's sessions, so the provider's own command shows
-    /// it as switched off in every folder.
+    /// The provider's heading for connectors from an account.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub connector_group_name: Option<String>,
+    /// The place name shown beside a connector from the provider's app.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub connector_place_name: Option<String>,
+    /// Whether a private project server is available only in sessions started by the app.
     pub is_local_scope_emulated: bool,
 }
 

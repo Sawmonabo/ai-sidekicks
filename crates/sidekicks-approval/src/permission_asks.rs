@@ -36,6 +36,7 @@ use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest, ApprovalResolveResponse,
     RememberedScope, RememberedScopeKind,
 };
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
@@ -63,6 +64,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::ask_description::{set_tool_target, tool_binding};
 use crate::permission_check::{
     PermissionCheck, PermissionCheckError, ProviderAskVerdict, card_input_digest, card_tool_call_id,
 };
@@ -139,6 +141,8 @@ struct HeldAsk {
     ask_id: NonEmptyText,
     /// What the held call would do.
     action: ProviderAskAction,
+    /// The exact binding, also checked on redelivery.
+    tool_server: Option<McpServerBindingRef>,
     /// Canceled once the provider takes the ask back.
     withdrawal: CancellationToken,
     /// Where it stands.
@@ -198,8 +202,10 @@ impl PermissionAsks {
     /// as handing an answer fails.
     pub(crate) async fn take_ask(
         &self,
-        ask: ProviderPermissionAsk,
+        mut ask: ProviderPermissionAsk,
     ) -> Result<(), PermissionAskError> {
+        set_tool_target(&mut ask);
+        let binding = tool_binding(&ask);
         let key = (ask.run_id, ask.request_id.clone());
         let is_held = self.lock_held().contains_key(&key);
         if !is_held {
@@ -228,17 +234,19 @@ impl PermissionAsks {
             match held.get_mut(&key) {
                 Some(HeldAsk {
                     action,
+                    tool_server,
                     state: HeldAskState::Waiting,
                     ..
-                }) if *action == ask.action => return Ok(()),
+                }) if *action == ask.action && tool_server.as_ref() == binding => return Ok(()),
                 Some(HeldAsk {
                     action,
+                    tool_server,
                     state:
                         HeldAskState::Answered {
                             answer, is_handed, ..
                         },
                     ..
-                }) if *action == ask.action => {
+                }) if *action == ask.action && tool_server.as_ref() == binding => {
                     *is_handed = true;
                     (Some(answer.clone()), None)
                 }
@@ -249,6 +257,7 @@ impl PermissionAsks {
                             session_id: ask.session_id,
                             ask_id: ask_id.clone(),
                             action: ask.action.clone(),
+                            tool_server: binding.cloned(),
                             withdrawal: withdrawal.clone(),
                             state: HeldAskState::Waiting,
                         },
@@ -351,8 +360,10 @@ impl PermissionAsks {
         let Some(ask_id) = cards.into_iter().find_map(|stored| {
             let ask_id = stored.ask_id?;
             let is_free = !held.values().any(|other| other.ask_id == ask_id);
-            (is_free && stored.resource_descriptor.action.as_ref() == Some(&ask.action))
-                .then_some(ask_id)
+            (is_free
+                && stored.resource_descriptor.action.as_ref() == Some(&ask.action)
+                && stored.resource_descriptor.tool_server.as_ref() == tool_binding(ask))
+            .then_some(ask_id)
         }) else {
             return Ok(false);
         };
@@ -362,6 +373,7 @@ impl PermissionAsks {
                 session_id: ask.session_id,
                 ask_id,
                 action: ask.action.clone(),
+                tool_server: tool_binding(ask).cloned(),
                 withdrawal: CancellationToken::new(),
                 state: HeldAskState::Waiting,
             },
@@ -391,7 +403,9 @@ impl PermissionAsks {
             let Some(ask_id) = card.ask_id.clone() else {
                 continue;
             };
-            if card.resource_descriptor.action.as_ref() != Some(&ask.action) {
+            if card.resource_descriptor.action.as_ref() != Some(&ask.action)
+                || card.resource_descriptor.tool_server.as_ref() != tool_binding(ask)
+            {
                 continue;
             }
             let is_delivered = self.lock_held().contains_key(key);
@@ -408,6 +422,7 @@ impl PermissionAsks {
                 session_id: ask.session_id,
                 ask_id: ask_id.clone(),
                 action: ask.action.clone(),
+                tool_server: tool_binding(ask).cloned(),
                 withdrawal: CancellationToken::new(),
                 state: HeldAskState::Waiting,
             });
@@ -520,10 +535,14 @@ impl PermissionAsks {
         else {
             return Ok(());
         };
+        let pending_rule = match made_rule {
+            Some(rule) => Some((self.deps.rules.hold_write().await, rule)),
+            None => None,
+        };
         match self.hand_answer(&(run_id, request_id), answer).await {
             Ok(()) => {
-                if let Some(made_rule) = made_rule {
-                    self.deps.rules.record(card, &made_rule).await?;
+                if let Some((hold, made_rule)) = pending_rule {
+                    self.deps.rules.record(hold, card, &made_rule).await?;
                 }
                 Ok(())
             }
@@ -574,8 +593,14 @@ impl PermissionAsks {
                     }
                     RememberedScopeKind::Session => (Vec::new(), Vec::new()),
                 };
+                let mut rule = rule_of(scope, action.rule_kind());
+                if stored.resource_descriptor.tool_server.is_some()
+                    && let Some(delivered) = &stored.resource_descriptor.tool_name
+                {
+                    rule.subject = delivered.as_str().to_owned();
+                }
                 Some(ProviderAnswerRule {
-                    rule: rule_of(scope, action.rule_kind()),
+                    rule,
                     project_folders,
                     project_sessions,
                 })
@@ -632,7 +657,8 @@ impl PermissionAsks {
             project_folders: Vec::new(),
             project_sessions: Vec::new(),
         };
-        Ok(self.deps.rules.record(stored, &made_rule).await?)
+        let hold = self.deps.rules.hold_write().await;
+        Ok(self.deps.rules.record(hold, stored, &made_rule).await?)
     }
 
     // Hands a held ask's kept answer, its hand already claimed. A failure before the provider took

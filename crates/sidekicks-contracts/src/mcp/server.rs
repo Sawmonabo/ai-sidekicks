@@ -487,6 +487,7 @@ binding_addressed! {
     /// The scope-qualified identity of one server binding: a writable binding, a server an
     /// installed plugin carries, or one the provider brings itself (a connector of its account or
     /// an organization's server). Same-named servers in two scopes stay two rows.
+    #[derive(Eq)]
     pub enum McpServerBindingRef in every scope {}
 }
 

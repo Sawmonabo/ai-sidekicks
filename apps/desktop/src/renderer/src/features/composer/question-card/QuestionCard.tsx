@@ -12,6 +12,7 @@ import {
   type QuestionDraft,
   type QuestionDraftsHandle,
 } from "./hooks/useQuestionDrafts.js";
+import { BrowserQuestion } from "./BrowserQuestion.js";
 import { NumberAnswerField } from "./NumberAnswerField.js";
 import { SecretAnswerField } from "./SecretAnswerField.js";
 import { TypedAnswerField } from "./TypedAnswerField.js";
@@ -36,6 +37,19 @@ export interface QuestionCardProps {
 
 /** Key all local state, including masked fields, to the daemon's question record. */
 export function QuestionCard(props: QuestionCardProps): React.JSX.Element {
+  const prompt = props.questions[0];
+  if (prompt.kind === "url" && props.onClose !== undefined) {
+    return (
+      <BrowserQuestion
+        key={props.question.questionId}
+        prompt={prompt}
+        delivery={props.delivery}
+        waiting={props.isWaitingForRun === true}
+        onDone={() => props.onAnswer([{ kind: "typed", text: "Done" }])}
+        onClose={props.onClose}
+      />
+    );
+  }
   return <QuestionPages key={props.question.questionId} {...props} />;
 }
 
@@ -119,8 +133,9 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const canContinue = isTool || drafts.answers[page] !== undefined;
   const advance = (skip: boolean): void => {
     if (props.isWaitingForRun === true || (!skip && !canContinue)) return;
-    const invalid = form.current?.querySelector<HTMLInputElement>('input[aria-invalid="true"]');
+    const invalid = form.current?.querySelector<HTMLInputElement>("input[data-number-issue]");
     if (!skip && invalid) {
+      setAttempted(true);
       invalid.focus();
       return;
     }
@@ -136,7 +151,8 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
       const index = drafts.answers.findIndex((answer) => answer === undefined);
       form.current
         ?.querySelectorAll("section")
-        [index]?.querySelector<HTMLElement>("input,button,textarea")
+        .item(index)
+        ?.querySelector<HTMLElement>("input,button,textarea")
         ?.focus();
     }
   };
@@ -229,8 +245,13 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
                 draft={draft}
                 questionIndex={index}
                 questionDrafts={drafts}
+                attempted={hasAttempted}
               />
-              {hasAttempted && drafts.answers[index] === undefined ? (
+              {hasAttempted &&
+              prompt.kind !== "integer" &&
+              prompt.kind !== "number" &&
+              draft.typedText === "" &&
+              drafts.answers[index] === undefined ? (
                 <p className="meridian-input-ask__issue">Fill in this field</p>
               ) : null}
             </section>
@@ -288,6 +309,7 @@ function AnswerFields(props: {
   readonly draft: QuestionDraft;
   readonly questionIndex: number;
   readonly questionDrafts: QuestionDraftsHandle;
+  readonly attempted: boolean;
 }): React.JSX.Element {
   const { prompt, draft, questionIndex, questionDrafts } = props;
   const typeAnswer = (text: string): void => questionDrafts.typeAnswer(questionIndex, text);
@@ -300,10 +322,17 @@ function AnswerFields(props: {
       />
     );
   switch (prompt.kind) {
+    case "url":
+      throw new Error("A browser question must be a tool server request");
     case "number":
     case "integer":
       return (
-        <NumberAnswerField prompt={prompt} draft={draft.typedText} onDraftChange={typeAnswer} />
+        <NumberAnswerField
+          prompt={prompt}
+          draft={draft.typedText}
+          onDraftChange={typeAnswer}
+          attempted={props.attempted}
+        />
       );
     case "flag":
       return (

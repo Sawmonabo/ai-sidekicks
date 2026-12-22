@@ -62,12 +62,12 @@ function linesOf(container: HTMLElement): readonly (string | null)[] {
 }
 
 describe("MutationOutcomeLine", () => {
-  it("says when each grade takes effect, naming the provider whose settings it reached", () => {
+  it("says when each grade takes effect", () => {
     const drawn: readonly [McpApplicationGrade, string][] = [
-      ["liveReconcile", "Applied to running sessions."],
-      ["userConfigWrite", "Saved to Codex's settings. New sessions use it."],
-      ["nextRun", "Saved. The next session uses it."],
-      ["daemonEnforced", "In force now."],
+      ["liveReconcile", "Applied to running sessions"],
+      ["userConfigWrite", "Applies to new sessions"],
+      ["nextRun", "Applies to new sessions"],
+      ["daemonEnforced", "In force now"],
     ];
     for (const [grade, line] of drawn) {
       const { container, unmount } = render(
@@ -120,7 +120,7 @@ describe("MutationOutcomeLine", () => {
       },
     );
     expect(linesOf(container)).toStrictEqual([
-      "Saved to Codex's settings. New sessions use it.",
+      "Applies to new sessions",
       "Refresh-token expiry is still running with the old setting",
       "New chat is still running with the old setting",
       "New session is still running with the old setting",
@@ -131,7 +131,7 @@ describe("MutationOutcomeLine", () => {
     expect(untitledNames).toStrictEqual(["New chat", "New session"]);
     // Read out as drawn, line by line, the names included.
     expect(spoken()).toStrictEqual([
-      "Saved to Codex's settings. New sessions use it.",
+      "Applies to new sessions",
       "Refresh-token expiry is still running with the old setting",
       "New chat is still running with the old setting",
       "New session is still running with the old setting",
@@ -168,11 +168,11 @@ describe("MutationOutcomeLine", () => {
         </ServedProviderSections>
       ),
     });
-    expect(linesOf(container)).toStrictEqual(["Saved to Codex's settings. New sessions use it."]);
+    expect(linesOf(container)).toStrictEqual(["Applies to new sessions"]);
     expect(container.textContent).not.toContain("Loading…");
 
     rerender(drawOver(DIRECTORY));
-    expect(linesOf(container)).toStrictEqual(["Saved to Codex's settings. New sessions use it."]);
+    expect(linesOf(container)).toStrictEqual(["Applies to new sessions"]);
 
     rerender(
       drawOver({
@@ -185,12 +185,12 @@ describe("MutationOutcomeLine", () => {
       }),
     );
     expect(linesOf(container)).toStrictEqual([
-      "Saved to Codex's settings. New sessions use it.",
+      "Applies to new sessions",
       "Fix login is still running with the old setting",
     ]);
     // The session's line is said when it is drawn; the grade's line is not said again.
     expect(spoken()).toStrictEqual([
-      "Saved to Codex's settings. New sessions use it.",
+      "Applies to new sessions",
       "Fix login is still running with the old setting",
     ]);
   });
@@ -240,9 +240,6 @@ describe("MutationOutcomeLine", () => {
     expect(linesOf(container)).not.toContain(sessionLine);
     rerender(drawOver(DIRECTORY));
     expect(linesOf(container)).toContain(sessionLine);
-    expect(spoken()).toStrictEqual([
-      "Saved to Codex's settings. New sessions use it.",
-      sessionLine,
-    ]);
+    expect(spoken()).toStrictEqual(["Applies to new sessions", sessionLine]);
   });
 });

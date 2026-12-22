@@ -23,6 +23,8 @@ pub enum KeychainService {
     DeliverySecrets,
     /// The key every MCP mutation receipt's digests are keyed with, under one account.
     McpReceiptKey,
+    /// The encryption key protecting private project server declarations.
+    McpPrivateServers,
     /// The key each provider process's secret for the daemon's tool servers is derived with,
     /// under one account.
     ToolServerKey,
@@ -33,7 +35,7 @@ pub enum KeychainService {
 
 impl KeychainService {
     /// Every service, in the order a move and an erase walk them.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::WorkflowSecrets,
         Self::Probe,
         Self::MachineKeys,
@@ -41,6 +43,7 @@ impl KeychainService {
         Self::McpSignIns,
         Self::DeliverySecrets,
         Self::McpReceiptKey,
+        Self::McpPrivateServers,
         Self::ToolServerKey,
         Self::HostedAccount,
     ];
@@ -55,6 +58,7 @@ impl KeychainService {
             Self::ProviderTokens => "ai-sidekicks-provider-tokens",
             Self::McpSignIns => "ai-sidekicks-mcp-sign-ins",
             Self::DeliverySecrets => "ai-sidekicks-delivery-secrets",
+            Self::McpPrivateServers => "ai-sidekicks-mcp-private-servers",
             Self::McpReceiptKey => "ai-sidekicks-mcp-receipt-key",
             Self::ToolServerKey => "ai-sidekicks-tool-server-key",
             Self::HostedAccount => "ai-sidekicks-hosted-account",
@@ -70,6 +74,7 @@ impl KeychainService {
             | Self::ProviderTokens
             | Self::McpSignIns
             | Self::DeliverySecrets
+            | Self::McpPrivateServers
             | Self::McpReceiptKey
             | Self::ToolServerKey
             | Self::HostedAccount => true,

@@ -42,7 +42,7 @@ impl McpInventoryService {
         if declared_root(binding).is_some_and(|declared| root != Some(&declared)) {
             return Err("This MCP server belongs to another project.".into());
         }
-        let (rows, unread) = self
+        let (rows, unread, _) = self
             .read_resolved_rows(
                 provider,
                 driver.as_ref(),
@@ -60,6 +60,7 @@ impl McpInventoryService {
             .as_ref()
             .ok_or("The binding store is unavailable.")?;
         let declaration = &row.declaration;
+        crate::binding::check_policy(binding, &declaration.kept_out_by, root, None)?;
         if row.own_switch() != Some(true)
             || target
                 .project
@@ -90,7 +91,10 @@ impl McpInventoryService {
         let tool = tool_reading(
             &name,
             None,
-            &declaration.tool_defaults,
+            stored
+                .native_tool_baseline
+                .as_ref()
+                .map_or(&declaration.tool_defaults, |baseline| &baseline.defaults),
             &stored.tool_overrides,
         );
         if !effective(tool.enabled) {

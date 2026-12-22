@@ -183,8 +183,11 @@ pub struct ProviderDescriptor {
     pub mcp_config_members: &'static [McpDeclaredConfigMember],
     /// Which tool-server names a person may write for it, and which it and the daemon keep.
     pub mcp_server_names: McpServerNameRule,
-    /// Whether a project's `local` server is an entry in the person's user file that the daemon
-    /// switches on per project, since the provider keeps no servers of its own per project.
+    /// The provider's name for connectors from a linked account.
+    pub mcp_connector_group_name: Option<&'static str>,
+    /// The product that supplies the account's connectors.
+    pub mcp_connector_place_name: Option<&'static str>,
+    /// Whether the daemon, rather than a provider file, holds private project servers.
     pub is_mcp_local_scope_emulated: bool,
     /// Whether the driver starts a session with the session's own set of tool servers, each
     /// switched as the person set it; where it does not, no set is composed for its sessions.
@@ -682,6 +685,8 @@ impl ProviderDescriptor {
                 .expect("a descriptor lists at least one transport"),
             config_members: UniqueList::new(self.mcp_config_members.to_vec())
                 .expect("a descriptor's members fit an unbounded list"),
+            connector_group_name: self.mcp_connector_group_name.map(str::to_owned),
+            connector_place_name: self.mcp_connector_place_name.map(str::to_owned),
             is_local_scope_emulated: self.is_mcp_local_scope_emulated,
         }
     }

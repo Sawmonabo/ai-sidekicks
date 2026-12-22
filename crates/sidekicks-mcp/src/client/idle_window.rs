@@ -8,11 +8,12 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::dispatch::agent::CallStatus;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
+
+use crate::client::dispatch::agent::CallStatus;
 
 /// What moves or holds one connection's tool calls' idle window: progress on each call in
 /// flight, by its token, and how many of the server's questions are open. It holds one entry per

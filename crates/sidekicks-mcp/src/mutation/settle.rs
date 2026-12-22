@@ -29,6 +29,7 @@ use crate::mutation::reconciler::{
     settle_switch,
 };
 use crate::mutation::saved_answer::McpSavedAnswer;
+use crate::mutation::service::McpRemoval;
 
 /// The daemon's words when the provider's config holds what it held before the change.
 const UNLANDED_WORDS: &str = "the change did not reach the provider's config, so send it again";
@@ -169,6 +170,7 @@ pub(crate) async fn apply_settlement<Landed, LandedFuture>(
     receipts: &McpMutationReceipts,
     intent: &McpIntentReceipt,
     settlement: McpIntentSettlement,
+    removal: &mut McpRemoval<'_>,
     landed: Landed,
 ) -> Result<Value, DomainError>
 where
@@ -182,10 +184,8 @@ where
             let saved = saved_value(&McpSavedAnswer::Served {
                 response: response.clone(),
             });
-            receipts
-                .commit(idempotency_key, &saved, rows)
-                .await
-                .map_err(store_unavailable)?;
+            let statements = McpMutationReceipts::commit_statements(idempotency_key, &saved, rows);
+            removal.commit(receipts, statements).await?;
             Ok(response)
         }
         McpIntentSettlement::Unlanded => {
@@ -489,6 +489,7 @@ pub(super) mod tests {
                     receipts.clone(),
                     Arc::clone(&reads),
                     Arc::clone(&writer),
+                    None,
                 )
             };
             keys()
@@ -534,6 +535,8 @@ pub(super) mod tests {
                 after_digest: None,
                 wanted_enabled: Some(true),
                 project_root: None,
+                tool_change: None,
+                has_secret_args: None,
             };
             self.receipts
                 .begin(&intent)
@@ -573,9 +576,13 @@ pub(super) mod tests {
         ) -> BoxFuture<'_, McpIntentSettlement> {
             Box::pin(async move {
                 let settlement = observe_settlement(&self.driver, &key, &intent).await;
-                let answer = apply_settlement(&self.receipts, &intent, settlement, || async {
-                    Ok(landed_commit(&intent))
-                })
+                let answer = apply_settlement(
+                    &self.receipts,
+                    &intent,
+                    settlement,
+                    &mut super::McpRemoval::default(),
+                    || async { Ok(landed_commit(&intent)) },
+                )
                 .await;
                 assert_eq!(answer.is_ok(), settlement == McpIntentSettlement::Landed);
                 settlement

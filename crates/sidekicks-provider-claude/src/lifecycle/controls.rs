@@ -220,7 +220,7 @@ impl ClaudeDriver {
     /// project's for a project rule. A session at rest reads its rules again when it opens, and a
     /// relaunch is owed where the process holds the rule from its launch. Fails as the removal, the
     /// rules' read or the resend fails.
-    pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<(), DriverError> {
+    pub(crate) async fn revoke_rule(&self, params: RevokeRuleParams) -> Result<bool, DriverError> {
         let parts = self.composed_parts();
         let live = parts.and_then(|parts| parts.slots().live_session(params.session_id));
         if let Some(project_folder) = &params.project_folder {
@@ -236,6 +236,7 @@ impl ClaudeDriver {
                     .clone(),
                 project_folder: project_folder.clone(),
                 rule: params.rule,
+                change: params.file_change,
             };
             if let Some(guest) = guest {
                 return edit.send(&self.sources.spawner, &guest).await;
@@ -246,20 +247,17 @@ impl ClaudeDriver {
                 .repositories
                 .require_port()
                 .map_err(internal)?;
-            edit.apply(&**repositories).await.map_err(internal)?;
-            return Ok(());
+            return edit.apply(&**repositories).await.map_err(internal);
         }
         let Some(live) = live else {
-            return Ok(());
+            return Ok(false);
         };
         let turn = hold_claude_permission_sends(params.session_id).await;
-        let in_force: Vec<_> =
+        // A different binding can still keep the same provider spelling in force.
+        let in_force =
             read_claude_session_rules(&self.sources.ports.session_rules, params.session_id)
                 .await
-                .map_err(DriverError::Internal)?
-                .into_iter()
-                .filter(|rule| *rule != params.rule)
-                .collect();
+                .map_err(DriverError::Internal)?;
         let revoked = ClaudeRulesChange::RuleRevoked {
             rule: &params.rule,
             category: params.category,
@@ -271,7 +269,7 @@ impl ClaudeDriver {
             parts.restarts.waiting_changes().report(&live).await;
             parts.restarts.start_owed_relaunch(&live);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The models Claude Code offers on the account the params name, else on the provider's

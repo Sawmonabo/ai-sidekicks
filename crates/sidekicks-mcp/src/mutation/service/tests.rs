@@ -38,8 +38,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
 
-use super::{McpMutationService, McpMutationSources, McpRemovalRows};
-use crate::binding::store::McpBindingKey;
+use super::{McpMutationService, McpMutationSources, McpRemoval, McpRemovalRows, McpRemovalRules};
 use crate::mutation::receipts::tests::{idempotency_key, receipts_over_a_database};
 use crate::mutation::settle::tests::settled;
 use crate::status::notices::McpNoticeBoard;
@@ -103,6 +102,9 @@ pub(crate) fn scripted_driver(
     ));
     let mut driver = MockProviderDriver::new();
     driver.expect_project_mcp_servers().returning(|| None);
+    driver
+        .expect_reread_live_mcp_statuses()
+        .returning(|| Box::pin(ready(())));
     let server = Arc::new(server);
     expect_declarations_read(
         &mut driver,
@@ -411,17 +413,26 @@ async fn a_removal_settled_at_the_start_commits_the_ports_rows() {
         false,
         ScriptedServer::Program,
     );
-    let marker: McpRemovalRows = Arc::new(|_key: &McpBindingKey| {
-        vec![WriteStatement {
-            sql: "INSERT INTO mcp_server_bindings (provider, scope, server_name,
+    struct Marker;
+    impl McpRemovalRules for Marker {
+        fn prepare<'a>(
+            &'a self,
+            _binding: McpServerBindingRef,
+            _driver: &'a dyn ProviderDriver,
+        ) -> BoxFuture<'a, Result<McpRemoval<'a>, DomainError>> {
+            let mut removal = McpRemoval::default();
+            removal.rows.push(WriteStatement {
+                sql: "INSERT INTO mcp_server_bindings (provider, scope, server_name,
                     first_observed_at, updated_at)
                   VALUES ('provider-a', 'user', 'marker', 't', 't')"
-                .into(),
-            bindings: StatementBindings::None,
-            expected_row_count: Some(1),
-        }]
-    });
-    let fixture = Fixture::new(vec![Arc::new(driver)], Some(marker)).await;
+                    .into(),
+                bindings: StatementBindings::None,
+                expected_row_count: Some(1),
+            });
+            ready(Ok(removal)).boxed()
+        }
+    }
+    let fixture = Fixture::new(vec![Arc::new(driver)], Some(Arc::new(Marker))).await;
     let key = idempotency_key();
     let markers = "SELECT count(*) FROM mcp_server_bindings WHERE server_name = 'marker'";
     fixture.run(FAIL_COMMITS_SQL);
@@ -561,6 +572,11 @@ fn declaration(
         binding: serde_json::from_value(user_binding(provider, name)).expect("a binding"),
         config,
         superseded_in: Vec::new(),
+        kept_out_by: Vec::new(),
+        native_signed_in: None,
+        unreported_text: None,
+        display_name: None,
+        description: None,
         disabled_in: Vec::new(),
         is_read_only: false,
         sign_in_settings: None,

@@ -30,7 +30,6 @@ use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::task::JoinHandle;
 
 use crate::DESCRIPTOR;
 use crate::account::sign_in::FinishedSignInReads;
@@ -120,14 +119,23 @@ impl CodexAccountLegs {
     }
 
     /// Drops this account's sign-in and renewal state and retires its services in every place.
-    /// Returns a task when any service needs to stop.
+    /// Fails if the tracked stop task ended without finishing.
     pub(crate) fn forget_account(
         &self,
         provider_account_id: &ProviderAccountId,
-    ) -> Option<JoinHandle<()>> {
+    ) -> BoxFuture<'static, Result<(), DriverError>> {
         lock(&self.dead_renewals).remove(provider_account_id);
         lock(&self.finished_sign_ins).remove(provider_account_id);
-        self.registry.stop_account_services(provider_account_id)
+        let stopping = self.registry.stop_account_services(provider_account_id);
+        async move {
+            if let Some(stopping) = stopping {
+                stopping
+                    .await
+                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     // The account registry. Fails while it is not registered.
@@ -147,12 +155,7 @@ impl ProviderAccountLegs for CodexAccountLegs {
         async move {
             sign_out::sign_out_codex_home(self, provider_account_id.clone(), folders).await?;
             // No process may still be using a home when the reset empties it.
-            if let Some(stopping) = self.forget_account(&provider_account_id) {
-                stopping
-                    .await
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            }
-            Ok(())
+            self.forget_account(&provider_account_id).await
         }
         .boxed()
     }
@@ -225,19 +228,13 @@ impl ProviderTokenStatusLegs for CodexAccountLegs {
     fn hand_resupplied_token<'call>(
         &'call self,
         provider_account_id: &'call ProviderAccountId,
-        folders: &'call ProviderAccountFolders,
+        _folders: &'call ProviderAccountFolders,
         token: &'call SecretString,
     ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
-            api_key::hand_resupplied_codex_key(
-                &self.registry,
-                &self.dependencies,
-                provider_account_id,
-                folders,
-                token,
-            )
-            .await
-            .map_err(DriverError::from)
+            api_key::hand_resupplied_codex_key(&self.registry, provider_account_id, token)
+                .await
+                .map_err(DriverError::from)
         }
         .boxed()
     }

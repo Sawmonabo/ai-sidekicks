@@ -18,17 +18,16 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::approval::ApprovalCategory;
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
-use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_workflow::runs::step_action::StepAction;
 use tokio::task::JoinError;
 
 use crate::ask_description::{category_of, derive_rule_subject, read_command_line};
-use crate::request_create::ToolServerTool;
 use crate::tool_call_approval::requires_tool_call_approval;
 
 /// What the failed step reads when Sandboxed refuses a write outside the step's checkout.
@@ -75,13 +74,12 @@ pub(crate) trait StepActionAsk {
     /// What `level` asks of this action.
     fn gate_at(&self, level: PermissionLevel) -> StepGate;
 
-    /// The words the card names: the written file's path, the tool's server-qualified name, the
+    /// The words the card names: the written file's path, the tool's own name, the
     /// filled, masked command line, or the program's launch line.
     fn subject(&self) -> String;
 
-    /// The server and the tool a tool call names, apart, which a session rule over it keys on so
-    /// an allow for one server's tool never covers another server's tool; `None` for a write.
-    fn tool_server_tool(&self) -> Option<ToolServerTool>;
+    /// The binding a tool rule covers, so a same-named tool on another binding still asks.
+    fn tool_server(&self) -> Option<McpServerBindingRef>;
 
     /// The action as the card shows it and a session rule names its kind.
     fn ask_action(&self) -> ProviderAskAction;
@@ -152,21 +150,16 @@ impl StepActionAsk for StepAction {
     fn subject(&self) -> String {
         match self {
             Self::FileWrite { target, .. } => target.to_string_lossy().into_owned(),
-            Self::McpCall { server, tool, .. } => {
-                compose_tool_server_tool_name(server.as_str(), tool.as_str())
-            }
+            Self::McpCall { tool, .. } => tool.as_str().to_owned(),
             Self::Command { shown_line, .. } => shown_line.clone(),
             Self::Code { command } => command.clone(),
         }
     }
 
-    fn tool_server_tool(&self) -> Option<ToolServerTool> {
+    fn tool_server(&self) -> Option<McpServerBindingRef> {
         match self {
             Self::FileWrite { .. } | Self::Command { .. } | Self::Code { .. } => None,
-            Self::McpCall { server, tool, .. } => Some(ToolServerTool {
-                server: server.clone(),
-                tool: tool.clone(),
-            }),
+            Self::McpCall { binding, .. } => Some(binding.clone()),
         }
     }
 

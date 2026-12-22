@@ -82,9 +82,9 @@ use sidekicks_provider::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
-    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
-    UpdateSessionModeParams,
+    RuleFileChange, SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams,
+    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
 use sidekicks_provider::driver::session_messages::{
@@ -399,8 +399,15 @@ impl ProviderDriver for CodexDriver {
         self.update_permission_level(params).boxed()
     }
 
-    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.revoke_rule(params).boxed()
+    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<bool, DriverError>> {
+        // Codex keeps tool-server answers for the session only. Its project files keep commands.
+        async move {
+            if params.file_change == RuleFileChange::Revoke {
+                self.revoke_rule(params).await?;
+            }
+            Ok(false)
+        }
+        .boxed()
     }
 
     fn restart_session(
@@ -779,10 +786,12 @@ impl ProviderDriver for CodexDriver {
         Arc::clone(&self.account_legs) as _
     }
 
-    // The service stops on the driver's tracked tasks.
-    fn forget_account(&self, provider_account_id: &ProviderAccountId) {
-        let _stopping = self.account_legs.forget_account(provider_account_id);
+    fn forget_account(
+        &self,
+        provider_account_id: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
         self.model_windows.forget_account(provider_account_id);
+        self.account_legs.forget_account(provider_account_id)
     }
 
     fn expire_account_home_diagnostics(

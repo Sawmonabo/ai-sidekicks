@@ -87,7 +87,7 @@ impl ApprovalRules {
 
     // Revokes the closed session's session rules; its project rules stand until its purge.
     async fn end_session_rules(&self, session_id: SessionId) -> Result<(), ApprovalRuleError> {
-        let hold = self.rule_writes.acquire(()).await;
+        let hold = self.hold_write().await;
         let own = self
             .read_rule_rows(&SELECT_OWN_RULES_SQL, session_id)
             .await?;
@@ -184,7 +184,8 @@ mod tests {
             granted_at: WireInstant::try_from("2026-10-18T09:00:00.000Z".to_owned())
                 .expect("an instant"),
             is_daemon_kept: false,
-            tool_server_tool: None,
+            tool_server: None,
+            delivered_name: None,
         }
     }
 

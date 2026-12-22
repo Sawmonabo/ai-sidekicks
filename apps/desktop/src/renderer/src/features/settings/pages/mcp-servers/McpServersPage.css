@@ -208,3 +208,28 @@
 .meridian-mcp__confirm-words {
   margin: 0;
 }
+
+.meridian-mcp__value {
+  display: inline-flex;
+  gap: var(--meridian-space-1);
+  align-items: baseline;
+  min-width: 0;
+}
+
+.meridian-mcp__pair [aria-invalid="true"] {
+  border-color: var(--meridian-red-mark);
+}
+
+.meridian-mcp__pair :where(input, select) {
+  min-width: 0;
+}
+
+.meridian-mcp__results {
+  position: relative;
+}
+
+.meridian-mcp__results > li {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+}

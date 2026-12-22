@@ -249,7 +249,7 @@ fn revoke_at_session_provider(
                     DriverError::Internal(Box::new(other))
                 }
             })?;
-            driver.revoke_rule(params).await
+            driver.revoke_rule(params).await.map(|_| ())
         }
         .boxed()
     })
@@ -268,7 +268,7 @@ mod tests {
     use sidekicks_policy::ask_rule::ProviderAskRule;
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
-    use sidekicks_provider::driver::session_control::RevokeRuleParams;
+    use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
     use sidekicks_provider::driver::test_registry::registry_of_first_provider;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
@@ -295,6 +295,7 @@ mod tests {
         );
 
         let revoked = revoke(RevokeRuleParams {
+            file_change: RuleFileChange::Revoke,
             session_id: test_session_id(),
             rule: ProviderAskRule {
                 kind: RememberedScopeKind::Project,

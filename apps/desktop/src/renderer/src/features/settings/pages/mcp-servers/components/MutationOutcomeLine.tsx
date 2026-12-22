@@ -7,6 +7,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -14,8 +15,7 @@ import {
   listedSessionOf,
   type SessionDirectoryState,
 } from "#renderer/store/session/directory/state.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerNameOf } from "#renderer/store/providers/name.js";
+import { SignInAddress } from "#renderer/features/settings/components/SignInAddress.js";
 import { settleLineFor } from "../change-settle-words.js";
 import { mcpLiveLegKeyOf } from "../live-leg-key.js";
 import type { McpMutationOutcome } from "../mutation.js";
@@ -52,8 +52,7 @@ export function MutationOutcomeLine(props: {
   ) => Pick<Refusal, "code" | "detail">;
 }): ReactNode {
   const { outcome, sessionDirectory, clock, onTryAgain, refusalLineFor } = props;
-  const providerSections = useProviderSections();
-  if (outcome.kind === "idle" || outcome.kind === "reconnected") {
+  if (outcome.kind === "idle") {
     return null;
   }
   if (outcome.kind === "sending") {
@@ -62,8 +61,19 @@ export function MutationOutcomeLine(props: {
     );
   }
   if (outcome.kind === "refused") {
-    const line = refusalLineFor?.(outcome.refusal, outcome.binding) ?? outcome.refusal;
+    const line = refusalLineFor?.(outcome.refusal, outcome.binding) ?? {
+      code: "mcp-change-refused",
+      detail: refusedActWords("save changes", outcome.refusal),
+    };
     return <InlineRefusal {...line} attempt={outcome} onTryAgain={onTryAgain} />;
+  }
+  if (outcome.kind === "browserUnavailable") {
+    return (
+      <div className="meridian-mcp__add-actions">
+        <AnnouncedLine element="span" words="Couldn't open the browser" politeness="assertive" />
+        <SignInAddress address={outcome.address} />
+      </div>
+    );
   }
   if (outcome.kind === "signInPageOpened") {
     return (
@@ -77,11 +87,15 @@ export function MutationOutcomeLine(props: {
       </div>
     );
   }
-  const { binding, settlement } = outcome;
+  const { settlement } = outcome;
   const failedResults = (settlement.liveResults ?? []).filter(
     (liveResult) => liveResult.outcome === "failed",
   );
-  if (outcome.kind === "serverSent" && failedResults.length === 0) {
+  if (
+    (outcome.kind === "serverSent" || !settlement.grades.length) &&
+    !failedResults.length &&
+    !settlement.reloadFailure
+  ) {
     return null;
   }
   // Each line is said on its own, so a session the list names later adds only its own line.
@@ -92,10 +106,13 @@ export function MutationOutcomeLine(props: {
           key={grade}
           element="p"
           className="meridian-settings-page__state"
-          words={settleLineFor(grade, providerNameOf(providerSections, binding.provider))}
+          words={settleLineFor(grade)}
           politeness="polite"
         />
       ))}
+      {settlement.reloadFailure && (
+        <InlineRefusal code="mcp-reload-failed" detail={settlement.reloadFailure} />
+      )}
       {failedResults.map((liveResult) => (
         <FailedSessionLine
           key={mcpLiveLegKeyOf(liveResult)}

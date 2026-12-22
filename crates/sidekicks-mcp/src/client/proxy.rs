@@ -35,19 +35,21 @@ use crate::client::connection::standing::McpStandingConnection;
 use crate::client::dispatch::McpToolDispatch;
 use crate::client::dispatch::agent::{AgentCallResult, AgentCalls, AgentDispatch, CallStatus};
 use crate::client::poll::{PollError as _, PollFailure, classify_failure};
-use crate::client::requests::RequestWait;
+use crate::client::requests::{PageCursors, RequestWait};
 use crate::client::{McpClient, StandingKey};
 use crate::sign_in::service::SignInService;
 
 /// The front of the provider's configured servers, registered on the daemon's tool routes.
 pub struct McpProxy(Arc<ProxyServices>);
 
+/// Shared by live routes and by the startup sweep for its background notifications.
 pub(super) struct ProxyServices {
     client: Arc<McpClient>,
     dispatch: Arc<McpToolDispatch>,
     sign_ins: Arc<SignInService>,
     spawner: Spawner,
     statuses: Arc<PortRegistration<Arc<dyn ToolCallStatusPublisher>>>,
+    /// Foreground waits and the conversation's held result notifications.
     pub(super) calls: Arc<dyn AgentCalls>,
 }
 
@@ -60,7 +62,17 @@ pub(crate) struct ConfiguredServer {
     opening: tokio::sync::Mutex<()>,
     retired: Arc<AtomicBool>,
     status: Mutex<McpServerStatusEmission>,
+    listing: Mutex<ToolPages>,
     changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+// Only publish a list after the provider reads the final page. Cap a broken cursor chain
+// exactly as for prompt and resource discovery.
+#[derive(Default)]
+struct ToolPages {
+    cursors: PageCursors,
+    next: Option<String>,
+    tools: Vec<McpListedTool>,
 }
 
 impl McpProxy {
@@ -87,6 +99,7 @@ impl McpProxy {
 }
 
 impl ProxyServices {
+    /// Routes live notices to the same row after a restart.
     pub(super) fn call_status(
         &self,
         session_id: SessionId,
@@ -164,6 +177,7 @@ impl ToolServerProxy for McpProxy {
             opening: tokio::sync::Mutex::new(()),
             retired: Arc::new(AtomicBool::new(false)),
             status,
+            listing: Mutex::default(),
             changed,
         });
         state.fronts.insert(key, Arc::downgrade(&connection));
@@ -203,17 +217,22 @@ impl McpClient {
             .collect()
     }
 
-    pub(super) fn configured_resource(
+    /// A resource chosen on the provider's reported server uses its authenticated connection.
+    pub(super) async fn configured_resource(
         &self,
         session_id: SessionId,
         binding: &McpServerBindingRef,
-    ) -> Option<Arc<McpServerConnection>> {
-        self.fronts(session_id)
-            .into_iter()
-            .filter(|front| {
-                !front.retired.load(Ordering::Acquire) && front.server.binding == *binding
-            })
-            .find_map(|front| front.standing.current())
+        reach: &McpServerReach,
+    ) -> Result<Option<Arc<McpServerConnection>>, ErrorData> {
+        let front = self.fronts(session_id).into_iter().find(|front| {
+            !front.retired.load(Ordering::Acquire)
+                && front.server.binding == *binding
+                && &front.server.reach == reach
+        });
+        match front {
+            Some(front) => front.open(false).await.map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -284,10 +303,13 @@ impl ConfiguredServer {
             return Err(closed());
         }
         if !reconnect && let Some(live) = self.standing.current() {
+            if live.service.is_closed() {
+                return Err(self.request_error(ServiceError::TransportClosed));
+            }
             return Ok(live);
         }
         let client = &self.services.client;
-        let name = self.status().server_name;
+        let name = self.server.provider_name.clone();
         if let Some(sink) = &self.server.status
             && (sink
                 .read_servers_off_for_runs()
@@ -301,6 +323,15 @@ impl ConfiguredServer {
             ));
         }
         self.report(McpServerStatus::Starting, None, None);
+        if reconnect && matches!(self.server.reach, McpServerReach::Stdio { .. }) {
+            let previous = lock(&client.standing)
+                .connections
+                .get(&self.key)
+                .and_then(|(_, feed)| feed.publish(None));
+            if let Some(previous) = previous {
+                previous.close().await;
+            }
+        }
         let mut scope = client.connection_scope(self.key.0, name);
         scope.binding = Some(self.server.binding.clone());
         scope.changed = Some(Arc::clone(&self.changed));
@@ -345,15 +376,27 @@ impl ConfiguredServer {
             Some(Some(previous)) => previous.close().await,
             Some(None) => {}
         }
+        *lock(&self.listing) = ToolPages::default();
         self.report(McpServerStatus::Connected, None, None);
         client.prompt_watchers.notify(self.key.0);
         Ok(connection)
     }
 
+    /// A refusal to sign in or a closed transport changes the connection's own status.
+    pub(super) fn report_failure(&self, failure: PollFailure) {
+        let status = match failure {
+            PollFailure::SignInRefused => McpServerStatus::NeedsAuth,
+            PollFailure::ConnectionClosed => McpServerStatus::Failed,
+            PollFailure::TaskIdRejected { .. }
+            | PollFailure::Permanent { .. }
+            | PollFailure::NoAnswer
+            | PollFailure::ErrorAnswer => return,
+        };
+        self.report(status, None, None);
+    }
+
     fn request_error(&self, error: ServiceError) -> ErrorData {
-        if matches!(error.poll_failure(), PollFailure::SignInRefused) {
-            self.report(McpServerStatus::NeedsAuth, None, None);
-        }
+        self.report_failure(error.poll_failure());
         if let ServiceError::McpError(error) = error {
             return error;
         }
@@ -474,8 +517,13 @@ impl FrontedConnection for ConfiguredServer {
     fn read(&self, request: ClientRequest) -> BoxFuture<'_, Result<ServerResult, ErrorData>> {
         async move {
             let connection = self.open(false).await?;
-            let continued = matches!(&request, ClientRequest::ListToolsRequest(page)
-                if page.params.as_ref().is_some_and(|params| params.cursor.is_some()));
+            let cursor = if let ClientRequest::ListToolsRequest(page) = &request {
+                page.params
+                    .as_ref()
+                    .and_then(|params| params.cursor.clone())
+            } else {
+                None
+            };
             let mut result = connection
                 .requests
                 .send_request(request, RequestWait::Ordinary)
@@ -483,13 +531,22 @@ impl FrontedConnection for ConfiguredServer {
                 .map_err(|error| self.request_error(error))?;
             if let ServerResult::ListToolsResult(page) = &mut result {
                 page.tools.retain(|tool| self.allows(&tool.name));
-                let mut tools = if continued {
-                    self.status().tools.unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                tools.extend(self.tools(&page.tools));
-                self.report(McpServerStatus::Connected, None, Some(tools));
+                let mut listing = lock(&self.listing);
+                if cursor.is_none() {
+                    *listing = ToolPages::default();
+                }
+                if cursor == listing.next {
+                    listing.tools.extend(self.tools(&page.tools));
+                    page.next_cursor = listing
+                        .cursors
+                        .follow("tools/list", page.next_cursor.take());
+                    listing.next.clone_from(&page.next_cursor);
+                    if listing.next.is_none() {
+                        let tools = std::mem::take(&mut listing.tools);
+                        drop(listing);
+                        self.report(McpServerStatus::Connected, None, Some(tools));
+                    }
+                }
             }
             Ok(result)
         }

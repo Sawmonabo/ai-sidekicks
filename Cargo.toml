@@ -167,6 +167,7 @@ percent-encoding = "2.3.2"
 prost = "0.14.4"
 psl = "2.1.241"
 reqwest = { version = "0.13.5", features = ["brotli", "deflate", "gzip", "json", "stream"] }
+ring = "0.17.14"
 rmcp.version = "3.8.0"
 rmcp.features = [
   "auth",

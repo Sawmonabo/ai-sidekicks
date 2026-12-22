@@ -3,19 +3,15 @@
 
 import type { McpApplicationGrade } from "@ai-sidekicks/contracts/mcp/server";
 
-/**
- * The line a change settles with for one grade, naming by `providerName` the provider whose
- * settings it reached.
- */
-export function settleLineFor(grade: McpApplicationGrade, providerName: string): string {
+/** When the service applied the change. */
+export function settleLineFor(grade: McpApplicationGrade): string {
   switch (grade) {
     case "liveReconcile":
-      return "Applied to running sessions.";
+      return "Applied to running sessions";
     case "userConfigWrite":
-      return `Saved to ${providerName}'s settings. New sessions use it.`;
     case "nextRun":
-      return "Saved. The next session uses it.";
+      return "Applies to new sessions";
     case "daemonEnforced":
-      return "In force now.";
+      return "In force now";
   }
 }

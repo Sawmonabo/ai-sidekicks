@@ -56,6 +56,7 @@ describe("McpServersPage — Add a server", () => {
             servers: served,
             failedProviders: [],
             failedAccounts: [],
+            providerPolicies: [],
             failedConfigFiles: [],
             failedRoots: [],
           }),

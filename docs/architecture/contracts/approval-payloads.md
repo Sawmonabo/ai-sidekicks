@@ -373,6 +373,9 @@ type ApprovalAction = {
   // as the one entry; each path a file change touches as its own; a search's pattern, then the
   // folder it searches where the provider named one
   targets: string[];
+  // For a server tool, the binding recorded on the ask. The one target is the tool's own
+  // name where the provider reported it, otherwise the name delivered for the call.
+  toolServer?: McpServerBindingRef;
 };
 
 // `approval.rule.list`: the rules in force on the session, the session's own and its project's

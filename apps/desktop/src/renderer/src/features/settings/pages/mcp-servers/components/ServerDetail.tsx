@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 
-import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
@@ -10,64 +11,40 @@ import type { Clock } from "#renderer/lib/clock.js";
 import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type {
   McpRootReadFailure,
+  McpServerBindingId,
   McpServerBindingRef,
+  McpServerConfigInput,
   McpServerInventoryEntry,
-  McpServerLegStatus,
   McpToolOverrideFacet,
   McpWritableBindingRef,
 } from "@ai-sidekicks/contracts/mcp/server";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
+import { AddServerForm, type RetainedValues } from "./AddServerForm.js";
+import { editServerDraft, type ServerDraft } from "../server-draft.js";
 import { ConfigReadBack } from "./ConfigReadBack.js";
 import type { ProjectListReading } from "./ProjectListStatus.js";
 import { ProjectSwitches } from "./ProjectSwitches.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import { RemoveServerConfirm } from "./RemoveServerConfirm.js";
 import { ServerLegs } from "./ServerLegs.js";
-import { MCP_MANAGED_LAYER_WORDS } from "../managed-layer-words.js";
-import { managedLayersOf } from "../override-origins.js";
+import type { ServerPolicy } from "../override-origins.js";
 import { toneForServerStatus } from "../status-tone.js";
 import { ToolSettingList } from "./ToolSettingList.js";
 import {
-  isSignInAddressNotHttps,
+  isSignInUnsupported,
   signInRefusalLine,
+  signOutRefusalLine,
   type McpMutationOutcome,
   type McpProjectScopedBindingRef,
   type McpSwitchableBindingRef,
   type McpToolFacetChange,
 } from "../mutation.js";
 
-// What the degraded server says when the per-tool readings are missing, and when the binding's
-// own switch is missing too.
-const TOOL_READINGS_MISSING_LINE =
-  "Per-tool settings cannot be read right now. Those controls are not drawn because the " +
-  "reading they act on did not arrive; everything else on this page is offered exactly as usual.";
-const SWITCH_AND_TOOL_READINGS_MISSING_LINE =
-  "On for runs and the per-tool settings cannot be read right now. Those controls are not " +
-  "drawn because the reading they act on did not arrive; everything else on this page is " +
-  "offered exactly as usual.";
-
 /** What `Reconnect` reads while the provider is asked. */
 const RECONNECTING_WORDS = "Asking for the connection again…";
 
-/** The readings of a server no running session uses. */
-const NO_LEGS: readonly McpServerLegStatus[] = [];
-
-/**
- * The selected server: its state with why it failed where the probe's reading or the provider's
- * verdict on the plugin that declares it decides that, `Kept out by` each managed layer that
- * switches it off, its set-up read back, one reading per running session under `Running sessions`,
- * then its controls: `Reconnect` first, the primary control on a server reading `Failed`, then its
- * switches, its sign-in and, on a server a person wrote, `Remove`, confirmed in place. With
- * nothing selected it says how to pick one, under how the last removal settled where the selected
- * server was just removed.
- *
- * Every control is offered and none is eligibility-gated; each disables only while its own call
- * is in flight and settles in place under itself. A control whose reading the service did not
- * send is not drawn: `On for runs` without an `enabled`, and the per-tool rows while the binding
- * store is unreachable, where the pane names each one missing. A connector's or an
- * organization's server carries a switch per attached project under `On in each project`.
- */
+/** The selected server and its controls, each settled independently. */
 export function ServerDetail(props: {
   readonly entry: McpServerInventoryEntry | undefined;
   /** The outcome of the binding's own switch. */
@@ -91,16 +68,22 @@ export function ServerDetail(props: {
   ) => void;
   /** The outcome of `Sign in to this server`. */
   readonly signInOutcome: McpMutationOutcome;
-  readonly onSignIn: (binding: McpServerBindingRef) => void;
+  readonly onSignOut: (binding: McpServerBindingRef, id: McpServerBindingId) => void;
+  readonly onSignIn: (binding: McpServerBindingRef, id: McpServerBindingId) => void;
   /** The outcome of `Reconnect`. */
   readonly reconnectOutcome: McpMutationOutcome;
-  /** Asks for the connection again, handed the sessions' readings as they stood at the press. */
-  readonly onReconnect: (
-    binding: McpServerBindingRef,
-    legsBefore: readonly McpServerLegStatus[],
-  ) => void;
+  readonly onReconnect: (binding: McpServerBindingRef) => void;
   /** The outcome of `Remove`, which outlives the server it removed. */
   readonly removalOutcome: McpMutationOutcome;
+  readonly editOutcome: McpMutationOutcome;
+  readonly onEdit: () => void;
+  readonly onSave: (
+    binding: McpWritableBindingRef,
+    config: McpServerConfigInput,
+    keep?: RetainedValues,
+  ) => void;
+  readonly providerName: string;
+  readonly policy: ServerPolicy | undefined;
   readonly onRemove: (binding: McpWritableBindingRef) => void;
   readonly onChangeTool: (
     binding: McpServerBindingRef,
@@ -127,6 +110,7 @@ export function ServerDetail(props: {
     onSetEnabledIn,
     signInOutcome,
     onSignIn,
+    onSignOut,
     reconnectOutcome,
     onReconnect,
     removalOutcome,
@@ -135,6 +119,8 @@ export function ServerDetail(props: {
     sessionDirectory,
     clock,
   } = props;
+  const [editing, setEditing] = useState<ServerDraft>();
+  if (editing && props.editOutcome.kind === "serverSent") setEditing(undefined);
   const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
   if (entry === undefined) {
     return (
@@ -147,7 +133,7 @@ export function ServerDetail(props: {
         <Nothing
           kind="empty"
           placement="block"
-          title="Pick a server on the left to see what it is allowed to do."
+          title="Pick a server to see what it is allowed to do"
         />
       </section>
     );
@@ -158,6 +144,7 @@ export function ServerDetail(props: {
       ? binding
       : undefined;
   const { enabled } = entry;
+  const sign = entry.isSignedIn ? onSignOut : onSignIn;
   const isFailed = entry.status === "failed";
   return (
     <section className="meridian-mcp__detail" aria-label="Selected server">
@@ -169,7 +156,7 @@ export function ServerDetail(props: {
           label={MCP_SERVER_STATUS_WORDS[entry.status]}
           tone={toneForServerStatus(entry.status)}
         />
-        {entry.config.transport !== "ws" && entry.config.required === true ? (
+        {"required" in entry.config && entry.config.required === true ? (
           <Chip label="Must start for a run to start" />
         ) : null}
       </div>
@@ -178,13 +165,13 @@ export function ServerDetail(props: {
           <WireFigure value={entry.failureReason} />
         </p>
       )}
-      {managedLayersOf(entry.disabledIn).map((layer) => (
-        <p key={layer} className="meridian-settings-page__aside">
-          Kept out by {MCP_MANAGED_LAYER_WORDS[layer]}
+      {props.policy?.sources.map((source) => (
+        <p key={source} className="meridian-settings-page__aside">
+          Kept out by <WireFigure value={source} />
         </p>
       ))}
 
-      <ConfigReadBack config={entry.config} />
+      <ConfigReadBack config={entry.config} hostOnly={entry.scope === "managed"} />
 
       <div className="meridian-mcp__detail-block">
         <span className="meridian-mcp__add-actions">
@@ -198,33 +185,25 @@ export function ServerDetail(props: {
             }
             disabled={reconnectOutcome.kind === "sending"}
             onClick={() => {
-              onReconnect(binding, entry.legs ?? NO_LEGS);
+              onReconnect(binding);
             }}
           >
             Reconnect
           </button>
         </span>
-        <p className="meridian-settings-page__aside">
-          This asks for the connection again. It changes nothing that is set here.
-        </p>
         <MutationOutcomeLine
           outcome={reconnectOutcome}
           sessionDirectory={sessionDirectory}
           clock={clock}
           sendingWords={RECONNECTING_WORDS}
+          refusalLineFor={(refusal) => ({
+            code: "mcp-reconnect-refused",
+            detail: refusedActWords("reconnect", refusal),
+          })}
           onTryAgain={() => {
-            onReconnect(binding, entry.legs ?? NO_LEGS);
+            onReconnect(binding);
           }}
         />
-        {reconnectOutcome.kind === "reconnected" && reconnectOutcome.isUnchanged ? (
-          <AnnouncedLine
-            element="p"
-            className="meridian-settings-page__state"
-            words={`Nothing changed. The server is still ${MCP_SERVER_STATUS_WORDS[entry.status]}.`}
-            politeness="polite"
-            attempt={reconnectOutcome}
-          />
-        ) : null}
       </div>
 
       <div className="meridian-mcp__detail-block">
@@ -263,39 +242,68 @@ export function ServerDetail(props: {
           />
           <MutationOutcomeLine
             outcome={outcome}
+            refusalLineFor={(refusal) => ({
+              code: "mcp-switch-refused",
+              detail: refusedActWords(enabled ? "switch off" : "switch on", refusal),
+            })}
             sessionDirectory={sessionDirectory}
             clock={clock}
           />
         </div>
       )}
 
-      <div className="meridian-mcp__detail-block">
-        <button
-          type="button"
-          className="meridian-settings-page__action meridian-action-button"
-          onClick={() => {
-            onSignIn(binding);
-          }}
-        >
-          Sign in to this server
-        </button>
-        {/* A sign-in address that is not https fails again until the server's settings change. */}
-        <MutationOutcomeLine
-          outcome={signInOutcome}
+      {entry.isSignedIn || entry.canSignIn ? (
+        <div className="meridian-mcp__detail-block">
+          {entry.signInByProvider && (
+            <p className="meridian-settings-page__aside">
+              An organization policy has {props.providerName} connect to this server itself, so{" "}
+              {props.providerName} keeps its own sign-in
+            </p>
+          )}
+          <button
+            type="button"
+            className="meridian-settings-page__action meridian-action-button"
+            disabled={signInOutcome.kind === "sending"}
+            onClick={() => sign(binding, entry.serverBindingId)}
+          >
+            {entry.isSignedIn
+              ? "Sign out of this server"
+              : entry.signInByProvider
+                ? `Sign in for ${props.providerName}`
+                : "Sign in to this server"}
+          </button>
+          <MutationOutcomeLine
+            outcome={
+              entry.isSignedIn &&
+              (signInOutcome.kind === "signInPageOpened" ||
+                signInOutcome.kind === "browserUnavailable")
+                ? { kind: "idle" }
+                : signInOutcome
+            }
+            sessionDirectory={sessionDirectory}
+            clock={clock}
+            refusalLineFor={entry.isSignedIn ? signOutRefusalLine : signInRefusalLine}
+            onTryAgain={
+              signInOutcome.kind === "refused" && isSignInUnsupported(signInOutcome.refusal)
+                ? undefined
+                : () => sign(binding, entry.serverBindingId)
+            }
+          />
+        </div>
+      ) : null}
+
+      {editing ? (
+        <AddServerForm
+          draft={editing}
+          outcome={props.editOutcome}
+          projects={projects}
+          isAnotherSendInFlight={removalOutcome.kind === "sending"}
+          onSend={props.onSave}
+          onCancel={() => setEditing(undefined)}
           sessionDirectory={sessionDirectory}
           clock={clock}
-          refusalLineFor={signInRefusalLine}
-          onTryAgain={
-            signInOutcome.kind === "refused" && isSignInAddressNotHttps(signInOutcome.refusal)
-              ? undefined
-              : () => {
-                  onSignIn(binding);
-                }
-          }
         />
-      </div>
-
-      {writableBinding === undefined ? null : (
+      ) : writableBinding === undefined ? null : (
         <div className="meridian-mcp__detail-block">
           {isConfirmingRemoval ? (
             <RemoveServerConfirm
@@ -310,10 +318,27 @@ export function ServerDetail(props: {
             />
           ) : (
             <span className="meridian-mcp__add-actions">
+              {entry.config.transport !== "ws" && entry.config.transport !== "unknown" && (
+                <button
+                  type="button"
+                  className="meridian-settings-page__action meridian-action-button"
+                  disabled={
+                    props.editOutcome.kind === "sending" || removalOutcome.kind === "sending"
+                  }
+                  onClick={() => {
+                    if (entry.config.transport === "ws" || entry.config.transport === "unknown")
+                      return;
+                    props.onEdit();
+                    setEditing(editServerDraft(writableBinding, entry.config, entry.hasSecretArgs));
+                  }}
+                >
+                  Edit
+                </button>
+              )}
               <button
                 type="button"
                 className="meridian-settings-page__action meridian-action-button"
-                disabled={removalOutcome.kind === "sending"}
+                disabled={props.editOutcome.kind === "sending" || removalOutcome.kind === "sending"}
                 onClick={() => {
                   setIsConfirmingRemoval(true);
                 }}
@@ -323,7 +348,16 @@ export function ServerDetail(props: {
             </span>
           )}
           <MutationOutcomeLine
+            outcome={props.editOutcome}
+            sessionDirectory={sessionDirectory}
+            clock={clock}
+          />
+          <MutationOutcomeLine
             outcome={removalOutcome}
+            refusalLineFor={(refusal) => ({
+              code: "mcp-remove-refused",
+              detail: refusedActWords(`remove ${entry.serverName}`, refusal),
+            })}
             sessionDirectory={sessionDirectory}
             clock={clock}
           />
@@ -331,15 +365,14 @@ export function ServerDetail(props: {
       )}
 
       {entry.bindingStoreUnavailable === true ? (
-        <Nothing
-          kind="not-checked"
-          placement="block"
-          title={
-            enabled === undefined
-              ? SWITCH_AND_TOOL_READINGS_MISSING_LINE
-              : TOOL_READINGS_MISSING_LINE
-          }
-        />
+        retryStanding === "spent" && (
+          <InlineRefusal
+            isQuiet
+            code="mcp-tool-settings"
+            detail="Couldn't load tool settings"
+            onTryAgain={onReadAgain}
+          />
+        )
       ) : (
         <ToolSettingList
           tools={entry.tools}

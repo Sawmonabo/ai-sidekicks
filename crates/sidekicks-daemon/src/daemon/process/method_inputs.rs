@@ -178,6 +178,13 @@ pub(crate) async fn register_method_inputs(
     let epochs = Arc::clone(&providers.epochs);
     let binding_cursors = Arc::clone(&providers.binding_cursors);
     let mcp = open_mcp_status(&writer, &reads).await;
+    providers.ports.private_mcp_servers.register(Arc::new(
+        sidekicks_mcp::binding::private::PrivateServerStore::new(
+            Arc::new(secret_items.keychain(KeychainService::McpPrivateServers)),
+            Arc::clone(&writer),
+            Arc::clone(&reads),
+        ),
+    ))?;
     let port = build_provider_port(ProviderPortStart {
         homes: sidekicks_provider::wsl::DistributionHomes::new(
             spawner.clone(),
@@ -322,6 +329,7 @@ pub(crate) async fn register_method_inputs(
         Arc::clone(&session.appender),
     )?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
+        rules: &session.approvals.rules,
         providers: &registry,
         inventory: &mcp_inventory,
         board: &mcp.board,
@@ -738,6 +746,7 @@ pub(crate) async fn register_method_inputs(
             },
             event_log: Arc::clone(&database.event_log),
             mcp_methods: McpMethodSources {
+                client: Arc::clone(&mcp_client),
                 log: Arc::clone(&database.event_log),
                 board: mcp.board,
                 inventory: Arc::clone(&mcp_inventory),

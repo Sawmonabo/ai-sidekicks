@@ -56,6 +56,7 @@ use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::service::home::{CodexConversationHome, CodexServiceKind};
+use crate::service::registry::remove_capability_read_home;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
@@ -383,7 +384,7 @@ impl CodexDriver {
         let service = self.registry.capability_read_service().await?;
         let read = probe_codex_service_capabilities(&service).await;
         service.stop().await;
-        let removed = self.registry.remove_capability_read_home().await;
+        let removed = remove_capability_read_home(&service.home().codex_home).await;
         match (read, removed) {
             (Ok(capabilities), removed) => removed.map(|()| capabilities),
             (Err(error), Ok(())) => Err(error),

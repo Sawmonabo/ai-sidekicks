@@ -6,6 +6,7 @@
 //! whose switch is the project's.
 
 pub mod address;
+pub mod private;
 pub mod project_servers;
 pub mod read;
 pub mod resources;

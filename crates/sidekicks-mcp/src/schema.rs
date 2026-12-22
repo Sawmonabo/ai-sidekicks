@@ -86,6 +86,10 @@ CREATE TABLE command_receipts (
   mcp_server_endpoint  TEXT CHECK(mcp_server_endpoint IS NULL
                          OR mcp_server_endpoint = '{stdio_endpoint}'
                          OR mcp_server_endpoint GLOB '{address_endpoint_glob}'),
+  -- A stop survives a disconnected server. The pending cancel ends when the server answers
+  -- it, but an interrupted session is still owed no delivery on a later restart.
+  cancel_requested     INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
+  session_stopped      INTEGER NOT NULL DEFAULT 0 CHECK(session_stopped IN (0, 1)),
   -- 1 once the call moved to the background, so its result is owed a delivery.
   backgrounded         INTEGER NOT NULL DEFAULT 0 CHECK(backgrounded IN (0, 1)),
   -- The provider's row and display names, including for a plain call with no remote task.
@@ -116,7 +120,7 @@ CREATE INDEX idx_command_receipts_inflight ON command_receipts(run_id)
 
 // The MCP governance tables. A binding's identity is (provider, scope, scope_ref, scope_place,
 // server_name): same-named servers in two scopes, and one project path in two distributions, are
-// two keys. No column holds a config value, a credential or key material.
+// two keys. Private declarations are encrypted and their key stays in the credential store.
 fn mcp_governance_schema_sql() -> String {
     let scopes = sql_list_of_every::<McpBindingScope>();
     let scopes_without_ref =
@@ -125,6 +129,7 @@ fn mcp_governance_schema_sql() -> String {
         sql_list_of([McpBindingScope::Project, McpBindingScope::Local].map(<&str>::from));
     let switchable_scopes = sql_list_of(PROJECT_SWITCH_SCOPES.map(<&str>::from));
     let managed = <&'static str>::from(McpBindingScope::Managed);
+    let local = <&'static str>::from(McpBindingScope::Local);
     let approval_modes = sql_list_of_every::<McpApprovalMode>();
     let idempotency_classes = sql_list_of_every::<McpAssignableIdempotencyClass>();
     let receipt_statuses = sql_list_of_every::<McpMutationReceiptStatus>();
@@ -147,6 +152,10 @@ CREATE TABLE mcp_server_bindings (
   -- The daemon's own switch for a binding whose provider keeps none; NULL is no overlay.
   enabled_override           INTEGER
                              CHECK(enabled_override IS NULL OR enabled_override IN (0, 1)),
+  -- Whether write-only arguments must stay out of the inventory.
+  has_secret_args            INTEGER NOT NULL DEFAULT 0 CHECK(has_secret_args IN (0, 1)),
+  -- The authenticated ciphertext of a private project declaration and its fresh nonce.
+  private_entry              BLOB CHECK(private_entry IS NULL OR scope = '{local}'),
   -- JSON: the binding's own tool fields in the provider's config before the daemon first wrote a
   -- tool override there, kept while any override is written and dropped once none is, so clearing
   -- an override restores what the provider had.
@@ -216,10 +225,15 @@ CREATE TABLE mcp_mutation_receipts (
   -- JSON: the project root a switch the provider takes for a project is for, its path and place;
   -- NULL for every other mutation.
   project_root            TEXT,
+  -- The edited tool and original settings needed to finish an interrupted native write.
+  tool_change_json        TEXT,
+  has_secret_args         INTEGER CHECK(has_secret_args IS NULL OR has_secret_args IN (0, 1)),
   status                  TEXT NOT NULL CHECK(status IN ({receipt_statuses})),
   -- The response a retry with the same key gets back; NULL while pending. A sign-in's is saved
   -- without its sign-in address.
   response_json           TEXT,
+  -- Rule ids and working folders present before a delete. No provider file contents.
+  rule_undo_json          TEXT,
   -- Committed rows older than a day are pruned on later mutation writes; a pending one is settled
   -- at start.
   created_at              TEXT NOT NULL,

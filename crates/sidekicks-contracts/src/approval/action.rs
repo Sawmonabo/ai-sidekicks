@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::mcp::server::McpServerBindingRef;
 use crate::provider::tool_call::ToolCallActionKind;
 
 /// What an ask would do and to what, each target whole as the driver read it from the provider's
@@ -18,4 +19,12 @@ pub struct ApprovalAction {
     /// name as the one entry; each path a file change touches as an entry of its own; a search's
     /// pattern, then the folder it searches where the provider named one.
     pub targets: Vec<String>,
+    /// The binding reported for this tool call. Absent for tools outside server governance.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpServerBindingRef")]
+    pub tool_server: Option<McpServerBindingRef>,
 }

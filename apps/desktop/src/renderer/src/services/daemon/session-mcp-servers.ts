@@ -30,6 +30,7 @@ export type SessionMcpServerFrame =
       readonly kind: "listed";
       readonly servers: readonly SessionMcpServer[];
       readonly switchScope: McpServerSwitchScope;
+      readonly hasProviderReported: boolean;
     }
   | {
       readonly kind: "lost";
@@ -59,7 +60,7 @@ export function followSessionMcpServers(
       bridge.daemon.subscribe(SESSION_MCP_SERVER_STREAM, { sessionId }, deliver, onEnded),
     onFrame: (payload: unknown) => {
       const list = payload as SessionMcpServerList;
-      onFrame({ kind: "listed", servers: list.servers, switchScope: list.switchScope });
+      onFrame({ kind: "listed", ...list });
     },
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) {

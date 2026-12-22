@@ -39,6 +39,7 @@ use secrecy::ExposeSecret as _;
 use sidekicks_contracts::mcp::governance::McpServerSignInUnsupportedReason;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -68,7 +69,22 @@ use crate::sign_in::service::{
 
 /// What a driver's flow came to: its credentials or its failure, or `None` when it was ended
 /// first.
-type FlowEnd = Option<Result<ProviderSignInTakeover, DriverError>>;
+type FlowEnd = Option<Result<ProviderCredentialDestination, DriverError>>;
+
+enum ProviderCredentialDestination {
+    Native,
+    Custody(Box<ProviderSignInTakeover>),
+}
+
+// Native flows have no credential in the daemon. Their in-memory cancellation key cannot collide
+// with the same plugin in a different provider account, or a sign-in shared by server address.
+fn native_flow_key(
+    binding: &McpServerBindingRef,
+    account: &ProviderAccountId,
+) -> ServerAddressDigest {
+    let id = McpBindingKey::of(binding).server_binding_id();
+    ServerAddressDigest::from_stored(format!("native-{}-{}", id.as_str(), account.as_str()))
+}
 
 /// How a provider's flow began: the address the browser opens, or that no provider's flow admits
 /// the server.
@@ -112,6 +128,7 @@ pub(super) enum ProviderFlowsTried {
 // One flow under way: the server it signs in to, the provider whose flow it is and the stop that
 // ends it, kept by the service under its id.
 struct RunningFlow {
+    is_native: bool,
     binding: McpServerBindingRef,
     address: McpServerAddress,
     digest: ServerAddressDigest,
@@ -156,6 +173,66 @@ impl ProviderFlowError {
 }
 
 impl SignInService {
+    /// Launches an account-owned flow with no discovery or token storage by the daemon.
+    pub(super) async fn launch_native(
+        self: &Arc<Self>,
+        target: &SignInTarget,
+        accounts: &ProviderAccounts,
+    ) -> Result<WebAddress, SignInLaunchError> {
+        let unsupported = || McpRefusal::ServerSignInUnsupported {
+            binding: Box::new(target.binding.clone()),
+            reason: McpServerSignInUnsupportedReason::NoProviderFlow,
+        };
+        let account = accounts
+            .get(target.binding.provider())
+            .ok_or_else(unsupported)?;
+        let server = super::service::addressed_server(target).ok_or_else(unsupported)?;
+        let signed = self.custody.signed_in_servers();
+        if !signed.borrow().is_empty() {
+            let digest = self
+                .custody
+                .digest(&server.address)
+                .await
+                .map_err(McpRefusal::from)?;
+            let is_signed_in = signed.borrow().contains(&digest);
+            if is_signed_in
+                && super::server::requires_proof(&self.custody, &digest, &server.address)
+                    .await
+                    .map_err(|source| McpRefusal::ServerSignInFailed {
+                        binding: Box::new(target.binding.clone()),
+                        source: Box::new(source),
+                    })?
+            {
+                return Err(McpRefusal::ServerSignInUnsupported {
+                    binding: Box::new(target.binding.clone()),
+                    reason: McpServerSignInUnsupportedReason::ProofOfPossessionRequired,
+                }
+                .into());
+            }
+        }
+        let digest = native_flow_key(&target.binding, account);
+        self.end_provider_flow(&digest, None);
+        match self
+            .run_provider_flow(target, server, &digest, None, accounts, true)
+            .await?
+        {
+            ProviderFlowStart::Opened(url) => Ok(url),
+            ProviderFlowStart::NoneAdmits {
+                failure: Some(error),
+            } => Err(error.into_launch_error(&target.binding)),
+            ProviderFlowStart::NoneAdmits { failure: None } => Err(unsupported().into()),
+        }
+    }
+
+    /// Ends the account's open browser flow before signing out.
+    pub(super) fn end_native_flow(
+        &self,
+        binding: &McpServerBindingRef,
+        account: &ProviderAccountId,
+    ) {
+        self.end_provider_flow(&native_flow_key(binding, account), None);
+    }
+
     /// Runs a provider's own flow to sign in to `target`'s `server`, the provider the server
     /// admitted first when it names one, each for its account in `provider_accounts`; answers the
     /// address the browser opens once a driver names one, or that no provider's flow admits the
@@ -170,6 +247,7 @@ impl SignInService {
         digest: &ServerAddressDigest,
         admitted_provider: Option<ProviderId>,
         provider_accounts: &ProviderAccounts,
+        is_native: bool,
     ) -> Result<ProviderFlowStart, McpRefusal> {
         let failed =
             |source: Box<dyn std::error::Error + Send + Sync>| McpRefusal::ServerSignInFailed {
@@ -201,6 +279,9 @@ impl SignInService {
         // The daemon's receiver, bound for the first driver whose flow can return to it.
         let mut listener: Option<RedirectListener> = None;
         for (provider, driver) in candidates {
+            if is_native && provider != binding_provider {
+                continue;
+            }
             let Some(provider_account_id) = provider_accounts.get(&provider) else {
                 continue;
             };
@@ -209,7 +290,7 @@ impl SignInService {
                 .descriptor(&provider)
                 .expect("a provider the registry lists has its descriptor")
                 .can_mcp_sign_in_return_to_daemon_receiver;
-            let (browser_return, request_return) = if can_return_to_daemon_receiver {
+            let (browser_return, request_return) = if can_return_to_daemon_receiver && !is_native {
                 let bound = match listener.take() {
                     Some(bound) => bound,
                     None => {
@@ -257,7 +338,17 @@ impl SignInService {
             let mut flow = AbortOnDropHandle::new(tokio::spawn(async move {
                 tokio::select! {
                     () = flow_stop.cancelled() => None,
-                    takeover = driver.sign_in_with_own_client(request) => Some(takeover),
+                    destination = async {
+                        if is_native {
+                            let native = driver.native_mcp_sign_in(&request.binding)?;
+                            Some(native.sign_in_native(request).await
+                                .map(|()| ProviderCredentialDestination::Native))
+                        } else {
+                            Some(driver.sign_in_with_own_client(request).await.map(|tokens| {
+                                ProviderCredentialDestination::Custody(Box::new(tokens))
+                            }))
+                        }
+                    } => destination,
                 }
             }));
             // The address comes first; a closed channel means the driver ended without one.
@@ -274,6 +365,7 @@ impl SignInService {
                     });
                 };
                 let running = RunningFlow {
+                    is_native,
                     binding: target.binding.clone(),
                     address: server.address.clone(),
                     digest: digest.clone(),
@@ -356,7 +448,14 @@ impl SignInService {
             ProviderFlowsTried::NoneAdmitted(failure) => failure,
             ProviderFlowsTried::No => {
                 match self
-                    .run_provider_flow(target, server, digest, admitted_provider, provider_accounts)
+                    .run_provider_flow(
+                        target,
+                        server,
+                        digest,
+                        admitted_provider,
+                        provider_accounts,
+                        false,
+                    )
                     .await
                 {
                     Ok(ProviderFlowStart::Opened(browser_url)) => {
@@ -439,7 +538,10 @@ impl SignInService {
         outcome: &watch::Sender<Option<bool>>,
     ) {
         let failure = match end {
-            Ok(Some(Ok(takeover))) => self.keep_takeover(running, takeover).await,
+            Ok(Some(Ok(ProviderCredentialDestination::Custody(takeover)))) => {
+                self.keep_takeover(running, *takeover).await
+            }
+            Ok(Some(Ok(ProviderCredentialDestination::Native))) => None,
             Ok(Some(Err(error))) => {
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
@@ -463,6 +565,12 @@ impl SignInService {
                 Some(SignInFailureReason::DidNotFinishInTime)
             }
         };
+        if running.is_native
+            && failure.is_none()
+            && let Ok(driver) = self.providers.lookup(&running.provider)
+        {
+            driver.reread_live_mcp_statuses().await;
+        }
         if let Err(error) = append_sign_in_completed(&self.events, &running.binding, failure).await
         {
             tracing::warn!(
@@ -477,6 +585,9 @@ impl SignInService {
     // flow that ended without signing in leaves to the own client again; a clear that does not
     // keep is logged.
     async fn clear_own_client_unfinished(&self, running: &RunningFlow) {
+        if running.is_native {
+            return;
+        }
         if let Err(error) = self
             .admitted_clients
             .clear_own_client_unfinished(&running.digest)

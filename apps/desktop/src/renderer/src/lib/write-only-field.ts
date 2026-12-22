@@ -6,7 +6,7 @@
  * Read a write-only field once and clear it in the same step, so the value lives only in the
  * handler that sends it: never in component state, a `FormData` entry or the field.
  */
-export function takeWriteOnlyValue(field: HTMLInputElement | null): string {
+export function takeWriteOnlyValue(field: HTMLInputElement | HTMLSelectElement | null): string {
   const value = field?.value ?? "";
   if (field !== null) {
     field.value = "";

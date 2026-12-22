@@ -54,6 +54,7 @@ pub(crate) async fn append_sign_in_completed(
 ) -> Result<(), SessionEventEmitError> {
     let key = McpBindingKey::of(binding);
     let payload = McpServerSignInCompletedPayload {
+        server_binding_id: key.server_binding_id(),
         provider: key.provider,
         scope: key.scope,
         server_name: key.server_name,

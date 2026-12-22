@@ -185,3 +185,12 @@
 .meridian-input-ask__choices + .meridian-input-ask__free-text .meridian-input-ask__field {
   border-style: dashed;
 }
+
+.meridian-input-ask__address {
+  font-family: var(--meridian-font-mono);
+  user-select: text;
+}
+
+.meridian-input-ask__address strong {
+  color: var(--meridian-text);
+}

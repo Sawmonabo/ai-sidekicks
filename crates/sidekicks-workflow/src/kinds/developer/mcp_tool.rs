@@ -110,7 +110,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     };
     context
         .approve(StepAction::McpCall {
-            server: call.server.clone(),
+            binding: binding.binding.clone(),
             tool: call.tool.clone(),
             approval_mode,
             annotations: McpToolAnnotations {

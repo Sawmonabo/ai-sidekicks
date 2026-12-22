@@ -1,37 +1,14 @@
-// The MCP servers page: the server list beside the selected server's readings, per-tool
-// settings and the outcome of each change, drawn from the reading and the calls it is handed, and
-// under them `Add a server` and `Browse servers`.
-//
-// It authors none of what the MCP page must not: no aggregate status (the daemon's arrives on
-// the entry), no derived eligibility (every control is offered), and it draws no configuration,
-// environment, header, token or authorization-URL value (the wire carries names in their place;
-// what the add form's person typed leaves with its send and is held nowhere after it).
-//
-// The outcome ledger is one entry per control: a binding's own switch keyed by its scope-qualified
-// identity, its switch in one project by that identity and the project's root and distribution,
-// its sign-in, reconnect and removal by that identity and the act's word, each tool's facet by that
-// identity, the tool's name and the facet, and each opening of the add form's send by a key no
-// binding's can be. The page numbers each opening and never hands out a number twice, so an answer
-// settles only the form that sent it; the form drops an opening's entry once it has settled and a
-// later opening starts. `Add a server` is drawn at one place in the tree whatever the list holds,
-// so a list that fills, empties or fails to read never mounts the section again. A removal's
-// entry outlives its row, so the pane the removed server stood in still says how the removal
-// settled. The map belongs to the bridge it was produced through: the provider replaces the
-// bridge under a live mount in place, so the map rides the subject-scoped holder with the bridge
-// as subject. It re-seeds during the render that first sees a new bridge, and a publisher
-// captured under the retired bridge writes nothing.
-
 import "./McpServersPage.css";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type {
   McpProviderReadFailure,
+  McpServerBindingId,
   McpServerBindingRef,
   McpServerConfigInput,
   McpServerInventoryEntry,
   McpRootReadFailure,
-  McpServerLegStatus,
   McpToolOverrideFacet,
   McpWritableBindingRef,
 } from "@ai-sidekicks/contracts/mcp/server";
@@ -40,16 +17,20 @@ import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings"
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
+import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
+import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
+import { REOPEN_FAILED_FALLBACK } from "#renderer/services/transport/reopening-subscription.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { refuse, RefusalError } from "#renderer/lib/refusal/contract.js";
-import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { policySource, serverPolicy } from "./override-origins.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import {
   createMcpInventoryRead,
@@ -59,11 +40,8 @@ import {
 import { mcpBindingKeyOf } from "./binding-key.js";
 import {
   IDLE_MCP_MUTATION,
-  isReconnectUnchanged,
   mintIdempotencyKey,
   type IdempotencyKeyMinter,
-  SIGN_IN_PAGE_UNOPENED_CODE,
-  SIGN_IN_UNFINISHED_WORDS,
   settlementOfMutation,
   settlementOfToolOverride,
   type McpMutationOutcome,
@@ -76,10 +54,12 @@ import {
   type SendMcpEnabled,
   type SendMcpReconnect,
   type SendMcpSignIn,
+  type SendMcpSignOut,
   type SendMcpToolOverride,
   type SendMcpUpsert,
 } from "./mutation.js";
 import { attachedProjectsOf, type ProjectListReading } from "./components/ProjectListStatus.js";
+import type { RetainedValues } from "./components/AddServerForm.js";
 import { ServerAdding } from "./components/ServerAdding.js";
 import { ServerDetail } from "./components/ServerDetail.js";
 import { FailedProviderRow } from "./components/FailedProviderRow.js";
@@ -100,6 +80,7 @@ export interface McpServerOperations {
   readonly sendToolOverride: SendMcpToolOverride;
   readonly sendClearToolOverride: SendMcpClearToolOverride;
   readonly sendSignIn: SendMcpSignIn;
+  readonly sendSignOut: SendMcpSignOut;
   readonly sendUpsert: SendMcpUpsert;
   readonly sendDelete: SendMcpDelete;
   readonly sendReconnect: SendMcpReconnect;
@@ -126,8 +107,7 @@ export function McpServersPage(props: {
   const mintKey = props.mintKey ?? mintIdempotencyKey;
   // The scenario's frozen clock under the fixture, the real one otherwise.
   const clock = useClock();
-  const ownerWindow = useOwnerWindow();
-  const [openingOrdinal, setOpeningOrdinal] = useState(0);
+  const [isPaused, setPaused] = useState(false);
   // The selected server's binding key, the first server's until a person picks another; a
   // selection whose server leaves the inventory selects nothing.
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
@@ -138,40 +118,45 @@ export function McpServersPage(props: {
   // The last number handed to an opening of the add form, kept for the page's whole life; a ref,
   // since handing out a number draws nothing.
   const lastOpening = useRef(0);
-  // The bridge is a dependency although the read takes none: the clock forwards to the current
-  // bridge, so a read armed under a retired bridge would wait on a clock nothing advances.
-  const inventoryRead = useMemo(
+  const subject = useMemo(() => ({ operations, bridge }), [operations, bridge]);
+  const { state, read: inventoryRead } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    subject,
+    "inventory",
     () =>
       createMcpInventoryRead({
         listInventory: operations.listInventory,
-        subscribeInventoryChanges: operations.subscribeInventoryChanges,
+        subscribeInventoryChanges: (onChange) =>
+          operations.subscribeInventoryChanges(
+            onChange,
+            ({ serverBindingId, outcome, failureReason }) => {
+              publishOutcomes((held) => {
+                const key = signInOutcomeKeyOf(serverBindingId);
+                const current = held.get(key);
+                if (
+                  current?.kind !== "signInPageOpened" &&
+                  current?.kind !== "browserUnavailable" &&
+                  current?.kind !== "sending"
+                )
+                  return held;
+                const next = new Map(held);
+                if (outcome === "success") next.delete(key);
+                else
+                  next.set(key, {
+                    kind: "refused",
+                    binding: current.binding,
+                    refusal: {
+                      ...refuse(MCP_MUTATION_ORIGIN, "mcp-sign-in-failed", "Couldn't sign in"),
+                      ...(failureReason ? { providerFailureDetail: failureReason } : {}),
+                    },
+                  });
+                return next;
+              });
+            },
+            setPaused,
+          ),
         clock,
       }),
-    [bridge, operations, clock, openingOrdinal],
-  );
-  useEffect(() => {
-    inventoryRead.start();
-    return () => {
-      inventoryRead.dispose();
-    };
-  }, [inventoryRead]);
-  useEffect(() => {
-    const onWindowFocus = (): void => {
-      inventoryRead.refresh("window-focus");
-    };
-    ownerWindow.addEventListener("focus", onWindowFocus);
-    return () => {
-      ownerWindow.removeEventListener("focus", onWindowFocus);
-    };
-  }, [inventoryRead, ownerWindow]);
-  // Its own effect: the focus listener is the window's and the reconnect subscription is the
-  // transport's, and they release separately.
-  useEffect(
-    () =>
-      bridge.transportReconnect.subscribe(() => {
-        inventoryRead.refresh("reconnect");
-      }),
-    [bridge, inventoryRead],
   );
 
   // The update form: two presses settling in one tick would each write the map they read at
@@ -199,16 +184,23 @@ export function McpServersPage(props: {
     binding: McpServerBindingRef,
     send: () => Promise<SettledMcpMutationOutcome>,
   ): void => {
-    recordOutcome(key, { kind: "sending", binding });
+    const request: McpMutationOutcome = { kind: "sending", binding };
+    recordOutcome(key, request);
+    // A browser completion can arrive before the request to open the browser settles.
+    const finish = (result: McpMutationOutcome): void => {
+      publishOutcomes((held) =>
+        held.get(key) === request ? new Map(held).set(key, result) : held,
+      );
+    };
     send().then(
       (settled) => {
-        recordOutcome(key, settled);
+        finish(settled);
         // No guard needed: a superseded read is already disposed, and a disposed read
         // refreshes nothing.
         inventoryRead.refresh("terminal-event");
       },
       (error: unknown) => {
-        recordOutcome(key, {
+        finish({
           kind: "refused",
           binding,
           refusal: coerceToRefusal(error, MCP_MUTATION_ORIGIN, MCP_MUTATION_FAILED),
@@ -246,8 +238,8 @@ export function McpServersPage(props: {
   };
   // The service answers the sign-in page's address and the system browser is handed it; the
   // sign-in itself then finishes in the browser, outside this press.
-  const signIn = (binding: McpServerBindingRef): void => {
-    sendChange(signInOutcomeKeyOf(binding), binding, async () => {
+  const signIn = (binding: McpServerBindingRef, id: McpServerBindingId): void => {
+    sendChange(signInOutcomeKeyOf(id), binding, async () => {
       const { authorizationUrl } = await operations.sendSignIn({
         ...binding,
         clientIdempotencyKey: mintKey(),
@@ -257,24 +249,37 @@ export function McpServersPage(props: {
         // service started nothing new for this one.
         return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
       }
-      // The rejection's own message crosses IPC with the channel's name in it, so it is not shown.
-      await bridge.native.openExternal(authorizationUrl).catch((error: unknown) => {
-        throw new RefusalError(SIGN_IN_PAGE_UNOPENED, { cause: error });
-      });
-      return { kind: "signInPageOpened", binding };
+      try {
+        await bridge.native.openExternal(authorizationUrl);
+        return { kind: "signInPageOpened", binding };
+      } catch {
+        return { kind: "browserUnavailable", binding, address: authorizationUrl };
+      }
+    });
+  };
+  const signOut = (binding: McpServerBindingRef, id: McpServerBindingId): void => {
+    sendChange(signInOutcomeKeyOf(id), binding, async () => {
+      await operations.sendSignOut({ ...binding, clientIdempotencyKey: mintKey() });
+      return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
     });
   };
   // The declaration travels only inside this send: the outcome keeps the binding alone.
-  const addServer = (
-    opening: number,
+  const saveServer = (
+    key: string,
     binding: McpWritableBindingRef,
     config: McpServerConfigInput,
+    keep?: RetainedValues,
   ): void => {
-    sendChange(addServerOutcomeKeyOf(opening), binding, async () => ({
+    sendChange(key, binding, async () => ({
       kind: "serverSent",
       binding,
       settlement: settlementOfMutation(
-        await operations.sendUpsert({ ...binding, clientIdempotencyKey: mintKey(), config }),
+        await operations.sendUpsert({
+          ...binding,
+          ...keep,
+          clientIdempotencyKey: mintKey(),
+          config,
+        }),
       ),
     }));
   };
@@ -287,15 +292,10 @@ export function McpServersPage(props: {
       ),
     }));
   };
-  // A reconnect writes nothing, so it carries no key; whether it moved any session's reading is
-  // read from the readings the service answered against those the press saw.
-  const reconnect = (
-    binding: McpServerBindingRef,
-    legsBefore: readonly McpServerLegStatus[],
-  ): void => {
+  const reconnect = (binding: McpServerBindingRef): void => {
     sendChange(reconnectOutcomeKeyOf(binding), binding, async () => {
-      const { legs } = await operations.sendReconnect(binding);
-      return { kind: "reconnected", binding, isUnchanged: isReconnectUnchanged(legsBefore, legs) };
+      await operations.sendReconnect(binding);
+      return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
     });
   };
   // Only the facet pressed is sent: a set names that facet alone and a clear clears it alone, so
@@ -326,9 +326,38 @@ export function McpServersPage(props: {
     }));
   };
 
-  const state = usePushDrivenRead(inventoryRead);
   const providerSections = useProviderSections();
   const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
+  const needsNames = servers.some(
+    (entry) =>
+      entry.scope === "connector" ||
+      entry.keptOutBy.some(
+        ({ providerAccountId, origin }) =>
+          providerAccountId || (origin && "managedLayer" in origin && origin.providerAccountId),
+      ) ||
+      entry.disabledIn?.some((origin) => "managedLayer" in origin && origin.providerAccountId),
+  );
+  const accountRead = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    bridge,
+    needsNames ? "accounts" : undefined,
+    () => (needsNames ? createProviderAccountRead(bridge, clock) : undefined),
+  );
+  const accounts =
+    accountRead.state.kind === "loaded"
+      ? accountRead.state.value.accounts.flatMap(
+          (account) =>
+            listedAccount(account, providerSectionOf(providerSections, account.provider)) ?? [],
+        )
+      : [];
+  const attachedProjects = attachedProjectsOf(projects.state);
+  const groups = Map.groupBy(servers, (entry) =>
+    entry.scope === "connector"
+      ? structuralKey([entry.provider, entry.scopeRef])
+      : entry.scope === "managed"
+        ? "Organization"
+        : "",
+  );
   const failedProviders = state.kind === "loaded" ? state.value.failedProviders : NO_FAILURES;
   const failedRoots = state.kind === "loaded" ? state.value.failedRoots : NO_ROOT_FAILURES;
   // Where the app's own re-reads of a reply that named a failed part stand; `Try again` waits on
@@ -366,9 +395,48 @@ export function McpServersPage(props: {
     setSelectedKey(mcpBindingKeyOf(firstServer));
   }
   const selected = servers.find((entry) => mcpBindingKeyOf(entry) === selectedKey);
-  // The list's place, then `Add a server` as the second child in every state of the read.
+  const editKey = structuralKey([selectedKey ?? "", "edit"]);
+  // Keep the add form mounted across every inventory state.
   return (
     <>
+      {isPaused && <InlineRefusal {...REOPEN_FAILED_FALLBACK} isQuiet />}
+      {accountRead.state.kind === "failed" && accountRead.state.retryStanding === "spent" && (
+        <InlineRefusal
+          code={accountRead.state.refusal.code}
+          detail="Couldn't load accounts"
+          isQuiet
+          onTryAgain={() => accountRead.read?.refresh("user-request")}
+        />
+      )}
+      {state.kind === "loaded" &&
+        state.value.providerPolicies.map(({ provider, policy, origin }) => {
+          const name = providerNameOf(providerSections, provider);
+          return (
+            <p key={structuralKey([provider, policy])} className="meridian-settings-page__aside">
+              {policy === "managedMcpFile"
+                ? `This computer's MCP servers for ${name} are set by an organization policy`
+                : `This machine's ${name} policy keeps the app's own tools out of this server`}
+              {origin && ` · ${policySource(origin)}`}
+            </p>
+          );
+        })}
+      {state.kind === "loaded" &&
+        retryStanding === "spent" &&
+        (state.value.failedAccounts.length > 0 ||
+          state.value.failedConfigFiles.length > 0 ||
+          failedRoots.some(
+            (failure) =>
+              !selected ||
+              failure.provider !== selected.provider ||
+              (selected.scope !== "managed" && selected.scope !== "connector"),
+          )) && (
+          <InlineRefusal
+            code="mcp-incomplete"
+            detail="Couldn't load all MCP servers"
+            isQuiet
+            onTryAgain={readAgain}
+          />
+        )}
       {state.kind === "not-loaded" ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
       ) : state.kind === "failed" ? (
@@ -376,13 +444,7 @@ export function McpServersPage(props: {
           code={state.refusal.code}
           detail="Couldn't load MCP servers"
           isQuiet
-          onTryAgain={
-            state.retryStanding === "spent"
-              ? () => {
-                  setOpeningOrdinal((held) => held + 1);
-                }
-              : undefined
-          }
+          onTryAgain={state.retryStanding === "spent" ? readAgain : undefined}
         />
       ) : servers.length === 0 ? (
         <>
@@ -409,19 +471,43 @@ export function McpServersPage(props: {
         <div className="meridian-mcp">
           <div className="meridian-mcp__list">
             <ul className="meridian-mcp__entries" aria-label="Tool servers">
-              {servers.map((entry) => {
-                const key = mcpBindingKeyOf(entry);
+              {Array.from(groups, ([group, entries]) => {
+                const first = entries[0];
+                if (!first) return null;
+                const connector = providerSectionOf(providerSections, first.provider).mcp;
+                const account =
+                  first.scope === "connector"
+                    ? accounts.find((held) => held.accountId === first.scopeRef)?.label
+                    : undefined;
+                const heading =
+                  first.scope === "connector"
+                    ? [connector.connectorGroupName ?? "Connectors", account]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : group;
                 return (
-                  <ServerListEntry
-                    key={key}
-                    entry={entry}
-                    isSelected={entry === selected}
-                    onSelect={() => {
-                      setSelectedKey(key);
-                    }}
-                    attachedProjects={attachedProjectsOf(projects.state)}
-                    nowMilliseconds={nowMilliseconds}
-                  />
+                  <Fragment key={group}>
+                    {heading && (
+                      <li>
+                        <h4 className="meridian-settings-page__section-head">{heading}</h4>
+                      </li>
+                    )}
+                    {entries.map((entry) => {
+                      const key = mcpBindingKeyOf(entry);
+                      return (
+                        <ServerListEntry
+                          key={key}
+                          entry={entry}
+                          policy={serverPolicy(entry, attachedProjects, accounts)}
+                          connectorPlaceName={connector.connectorPlaceName}
+                          isSelected={entry === selected}
+                          onSelect={() => setSelectedKey(key)}
+                          attachedProjects={attachedProjects}
+                          nowMilliseconds={nowMilliseconds}
+                        />
+                      );
+                    })}
+                  </Fragment>
                 );
               })}
               {failedRows}
@@ -436,6 +522,8 @@ export function McpServersPage(props: {
           <ServerDetail
             key={selected === undefined ? undefined : mcpBindingKeyOf(selected)}
             entry={selected}
+            policy={selected && serverPolicy(selected, attachedProjects, accounts)}
+            providerName={selected ? providerNameOf(providerSections, selected.provider) : ""}
             outcome={
               selected === undefined
                 ? IDLE_MCP_MUTATION
@@ -460,9 +548,10 @@ export function McpServersPage(props: {
             signInOutcome={
               selected === undefined
                 ? IDLE_MCP_MUTATION
-                : (outcomes.get(signInOutcomeKeyOf(selected)) ?? IDLE_MCP_MUTATION)
+                : (outcomes.get(signInOutcomeKeyOf(selected.serverBindingId)) ?? IDLE_MCP_MUTATION)
             }
             onSignIn={signIn}
+            onSignOut={signOut}
             reconnectOutcome={
               selected === undefined
                 ? IDLE_MCP_MUTATION
@@ -471,6 +560,9 @@ export function McpServersPage(props: {
             onReconnect={reconnect}
             removalOutcome={removalOutcome}
             onRemove={removeServer}
+            editOutcome={outcomes.get(editKey) ?? IDLE_MCP_MUTATION}
+            onEdit={() => dropOutcome(editKey)}
+            onSave={(binding, config, keep) => saveServer(editKey, binding, config, keep)}
             onChangeTool={changeTool}
             sessionDirectory={sessionDirectory}
             clock={clock}
@@ -484,7 +576,9 @@ export function McpServersPage(props: {
           return lastOpening.current;
         }}
         outcomeFor={(opening) => outcomes.get(addServerOutcomeKeyOf(opening)) ?? IDLE_MCP_MUTATION}
-        onAdd={addServer}
+        onAdd={(opening, binding, config, keep) =>
+          saveServer(addServerOutcomeKeyOf(opening), binding, config, keep)
+        }
         onDropOutcome={(opening) => {
           dropOutcome(addServerOutcomeKeyOf(opening));
         }}
@@ -507,13 +601,6 @@ type SettledMcpMutationOutcome = Exclude<
 function addServerOutcomeKeyOf(opening: number): string {
   return structuralKey(["addServer", String(opening)]);
 }
-
-/** What a sign-in whose page the system browser would not open settles with. */
-const SIGN_IN_PAGE_UNOPENED = refuse(
-  MCP_MUTATION_ORIGIN,
-  SIGN_IN_PAGE_UNOPENED_CODE,
-  SIGN_IN_UNFINISHED_WORDS,
-);
 
 /** What the list holds before the inventory is served. */
 const NO_SERVERS: readonly McpServerInventoryEntry[] = [];
@@ -555,8 +642,8 @@ function reconnectOutcomeKeyOf(binding: McpServerBindingRef): string {
 }
 
 /** The ledger key of one binding's sign-in. */
-function signInOutcomeKeyOf(binding: McpServerBindingRef): string {
-  return structuralKey([mcpBindingKeyOf(binding), "signIn"]);
+function signInOutcomeKeyOf(id: McpServerBindingId): string {
+  return structuralKey([id, "signIn"]);
 }
 
 /** The ledger key of one facet of one tool on one binding. */
@@ -569,5 +656,5 @@ function toolOutcomeKeyOf(
 }
 
 function noServersLineFor(section: ProviderSection): string {
-  return `No tool servers are set up for ${section.name}.`;
+  return `No tool servers are set up for ${section.name}`;
 }

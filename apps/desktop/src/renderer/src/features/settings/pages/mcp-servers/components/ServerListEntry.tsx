@@ -6,7 +6,7 @@ import { formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figu
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
-import { managedLayersOf, placedOrigins, type McpPlacedOrigin } from "../override-origins.js";
+import { originName, placedOrigins, type ServerPolicy } from "../override-origins.js";
 import { isProjectRoot } from "../project-roots.js";
 import { MCP_SCOPE_WORDS } from "../scope-words.js";
 import { toneForServerStatus } from "../status-tone.js";
@@ -24,6 +24,8 @@ import { useProviderName } from "#renderer/store/providers/hooks/useProviderName
  */
 export function ServerListEntry(props: {
   readonly entry: McpServerInventoryEntry;
+  readonly policy: ServerPolicy;
+  readonly connectorPlaceName: string | undefined;
   readonly isSelected: boolean;
   readonly onSelect: () => void;
   /** The projects attached to this computer, none until the project list is served. */
@@ -58,9 +60,11 @@ export function ServerListEntry(props: {
               · Off in {project.name}
             </span>
           ))}
-          {managedLayersOf(entry.disabledIn).length === 0 ? null : (
-            <span className="meridian-settings-page__aside">· Off by policy</span>
-          )}
+          {props.policy.markers.map((marker) => (
+            <span key={marker} className="meridian-settings-page__aside">
+              · {marker}
+            </span>
+          ))}
           {entry.observedAt === undefined ? null : (
             <>
               <span className="meridian-settings-page__aside">· updated</span>
@@ -76,20 +80,22 @@ export function ServerListEntry(props: {
             <>
               From plugin <WireFigure value={entry.scopeRef} />
             </>
+          ) : entry.scope === "connector" ? (
+            (props.connectorPlaceName ?? MCP_SCOPE_WORDS.connector)
           ) : (
             MCP_SCOPE_WORDS[entry.scope]
           )}
         </span>
         {placedOrigins(entry.supersededIn).map((origin) => (
           <span
-            key={placedPathWords(origin)}
+            key={originName(origin, [])}
             className="meridian-mcp__entry-note meridian-settings-page__aside"
           >
-            Not used in <WireFigure value={placedPathWords(origin)} /> · its own{" "}
+            Not used in <WireFigure value={originName(origin, attachedProjects)} /> · its own{" "}
             <WireFigure value={entry.serverName} /> takes its place
           </span>
         ))}
-        {managedLayersOf(entry.supersededIn).length === 0 ? null : (
+        {!entry.supersededIn?.some((origin) => "managedLayer" in origin) ? null : (
           <span className="meridian-mcp__entry-note meridian-settings-page__aside">
             Not used · <WireFigure value={entry.serverName} /> in Organization takes its place
           </span>
@@ -97,9 +103,4 @@ export function ServerListEntry(props: {
       </button>
     </li>
   );
-}
-
-// A project's or a settings file's path, with the distribution it is in where it is in one.
-function placedPathWords(origin: McpPlacedOrigin): string {
-  return origin.place === undefined ? origin.path : `${origin.path} · ${origin.place.distro}`;
 }

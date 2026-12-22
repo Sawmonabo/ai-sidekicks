@@ -30,7 +30,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::connection::McpServerConnection;
-use crate::client::connection::standing::McpStandingConnection;
+use crate::client::connection::standing::{McpReplacement, McpStandingConnection};
 use crate::client::poll::{PollError as _, PollFailure};
 use crate::client::requests::{McpRequestError, ORDINARY_REQUEST_TIMEOUT};
 use crate::client::tasks::recorder::McpTaskHandleRecorder;
@@ -138,6 +138,7 @@ enum CallerCancel {
 struct CallHandleSink<'recorder> {
     recorder: &'recorder McpTaskHandleRecorder,
     claimed: Option<&'recorder agent::ClaimedAgentCall>,
+    stop_receipt: Option<(&'recorder CommandReceiptStore, CommandReceiptId)>,
     // Workflows have a finite step deadline even if a server refuses its cancellation.
     stop_after_cancel: bool,
     handle: Mutex<Option<(McpTaskGeneration, String)>>,
@@ -160,8 +161,8 @@ impl McpToolDispatch {
     /// and outcome unknown, and asks the server to cancel an accepted task, which is followed to
     /// its end, `contact` reading `CancelRefused` when the server refuses. A task on a server at
     /// an address whose connection closes is followed on over the connection that replaces it;
-    /// the session's close during that wait writes its end unknown, and `cancellation` ends it
-    /// unknown for the caller to write.
+    /// the session's close during that wait writes its end unknown. An agent's stop waits
+    /// until it can reach the accepted task. A workflow's deadline ends the wait.
     ///
     /// Fails, writing nothing, when `cancellation` fires, the session's connections close or the
     /// client stops before the call is sent, when no connection is live, when the server's tools
@@ -198,8 +199,14 @@ impl McpToolDispatch {
                 .await
                 .map_err(McpToolDispatchError::Receipt)?,
         };
+        let wait = if call.claimed.is_some() {
+            CancellationToken::new()
+        } else {
+            cancellation.clone()
+        };
         let sink = CallHandleSink {
             claimed: call.claimed.as_ref(),
+            stop_receipt: call.claimed.as_ref().map(|_| (&self.receipts, receipt_id)),
             stop_after_cancel: connection.scope.binding.is_some() && call.claimed.is_none(),
             recorder: &self.recorder,
             handle: Mutex::new(None),
@@ -219,7 +226,7 @@ impl McpToolDispatch {
                         end,
                         &following,
                         contact,
-                        cancellation,
+                        &wait,
                     )
                     .await
                 }
@@ -326,16 +333,36 @@ async fn race_call(
         let Some((generation, mcp_task_id)) = sink.held_handle() else {
             return CallerCancel::Unaccepted;
         };
-        let followed = Arc::clone(&lock(following));
-        // Boxed, so the request's future is held only once a task is canceled.
-        let is_refused = Box::pin(cancel_followed_task(
-            &followed,
-            generation,
-            &mcp_task_id,
-            contact,
-        ))
-        .await;
-        CallerCancel::Sent { is_refused }
+        let mut followed = Arc::clone(&lock(following));
+        loop {
+            let answer = Box::pin(cancel_followed_task(
+                &followed,
+                generation,
+                &mcp_task_id,
+                contact,
+            ))
+            .await;
+            if let Some(is_refused) = answer {
+                if let Some((receipts, id)) = sink.stop_receipt
+                    && let Err(error) = receipts.settle_stop(id).await
+                {
+                    tracing::warn!(%error, "the answer to a task's stop could not be recorded");
+                }
+                return CallerCancel::Sent { is_refused };
+            }
+            if sink.stop_receipt.is_none() || !followed.task_endpoint().is_address() {
+                return CallerCancel::Sent { is_refused: false };
+            }
+            // Only a fresh connection to this endpoint may receive the pending stop. A refusal
+            // never reaches this wait. Its follow keeps polling for the real end.
+            let replacement = standing
+                .replacement(Some(&followed), followed.task_endpoint(), &|_| {})
+                .await;
+            let McpReplacement::Replaced(next) = replacement else {
+                return CallerCancel::Sent { is_refused: false };
+            };
+            followed = next;
+        }
     });
     let mut is_cancel_sent = false;
     let mut is_cancel_refused = false;
@@ -371,9 +398,9 @@ async fn race_call(
                                     "a closing session's tool server task was not read in time; \
                                      its end is unknown"
                                 );
-                                McpToolCallEnd::ConnectionClosed
+                                None
                             });
-                        let end = Ok(end);
+                        let end = Ok(end.unwrap_or(McpToolCallEnd::ConnectionClosed));
                         let outcome = outcome_of(&end);
                         CallRace::Settled(end, outcome)
                     }
@@ -403,11 +430,12 @@ impl McpTaskHandleSink for CallHandleSink<'_> {
             observation.mcp_task_generation,
             observation.mcp_task_id.clone(),
         ));
+        let Some(claimed) = self.claimed else {
+            return self.recorder.record(observation);
+        };
         Box::pin(async move {
             let outcome = self.recorder.store(&observation).await;
-            if let Some(claimed) = self.claimed {
-                claimed.record_handle(observation.endpoint.is_address(), outcome);
-            }
+            claimed.record_handle(observation.endpoint.is_address(), outcome);
         })
     }
 }
@@ -436,23 +464,20 @@ fn closed_error(standing: &McpStandingConnection) -> McpToolDispatchError {
     }
 }
 
-/// Asks the server to cancel the followed task `mcp_task_id` at its caller's cancel, its follow
-/// going on to the end the server gives; true when the server refused, which takes
-/// `CancelRefused` as the task's standing arm on `contact`. A failed cancel is logged, at debug
-/// for a `-32602`, a task that ended already. A task resumed after a restart then owes its follow
-/// no cancel of its own.
+/// Requests cancellation while following the task. Returns whether the server refused, or
+/// `None` when no answer arrived and the stop must survive a reconnect.
 async fn cancel_followed_task(
     connection: &McpServerConnection,
     generation: McpTaskGeneration,
     mcp_task_id: &str,
     contact: &watch::Sender<McpTaskContact>,
-) -> bool {
+) -> Option<bool> {
     connection
         .scope
         .task_watches
         .settle_restart_cancel(&connection.scope, mcp_task_id);
     match connection.cancel_task(generation, mcp_task_id).await {
-        Ok(McpTaskCancelOutcome::Taken) => false,
+        Ok(McpTaskCancelOutcome::Taken) => Some(false),
         Ok(McpTaskCancelOutcome::Refused) => {
             connection.scope.task_watches.write_standing_arm(
                 &connection.scope,
@@ -460,7 +485,7 @@ async fn cancel_followed_task(
                 contact,
                 McpTaskContact::CancelRefused { is_from_stop: true },
             );
-            true
+            Some(true)
         }
         Err(error) => {
             if is_ended_task(&error) {
@@ -475,7 +500,14 @@ async fn cancel_followed_task(
                     "a canceled tool server task was not canceled on its server; its follow goes on"
                 );
             }
-            false
+            match error.poll_failure() {
+                PollFailure::ConnectionClosed
+                | PollFailure::NoAnswer
+                | PollFailure::SignInRefused => None,
+                PollFailure::ErrorAnswer
+                | PollFailure::Permanent { .. }
+                | PollFailure::TaskIdRejected { .. } => Some(false),
+            }
         }
     }
 }
@@ -488,15 +520,15 @@ fn is_ended_task(error: &McpToolCallError) -> bool {
 /// The end of task `mcp_task_id` when its session closes: the task is canceled on the still-open
 /// connection. A 2025-11-25 server's ack means it was canceled; a 2026-07-28 ack, or a `-32602`
 /// on either for a task that ended or that the server no longer knows, is followed by one read of
-/// the task. A refused or failed cancel, or a read that gives no end, leaves the end unknown.
+/// the task. A transport failure returns `None` so a pending stop can wait for a reconnect.
 async fn end_at_session_close(
     connection: &McpServerConnection,
     generation: McpTaskGeneration,
     mcp_task_id: &str,
-) -> McpToolCallEnd {
+) -> Option<McpToolCallEnd> {
     let is_read = match connection.cancel_task(generation, mcp_task_id).await {
         Ok(McpTaskCancelOutcome::Taken) => match generation {
-            McpTaskGeneration::V1 => return McpToolCallEnd::Canceled,
+            McpTaskGeneration::V1 => return Some(McpToolCallEnd::Canceled),
             McpTaskGeneration::V2 => true,
         },
         Ok(McpTaskCancelOutcome::Refused) => false,
@@ -511,8 +543,14 @@ async fn end_at_session_close(
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
                 server = connection.scope.server_name.as_str(),
-                "a closing session's tool server task was not canceled; its end is unknown"
+                "a closing session's tool server task was not canceled"
             );
+            if matches!(
+                error.poll_failure(),
+                PollFailure::ConnectionClosed | PollFailure::NoAnswer | PollFailure::SignInRefused
+            ) {
+                return None;
+            }
             false
         }
     };
@@ -521,7 +559,7 @@ async fn end_at_session_close(
     } else {
         None
     };
-    end.unwrap_or(McpToolCallEnd::ConnectionClosed)
+    Some(end.unwrap_or(McpToolCallEnd::ConnectionClosed))
 }
 
 // Whether the server answered the call: an end it gave, or an error it answered with.

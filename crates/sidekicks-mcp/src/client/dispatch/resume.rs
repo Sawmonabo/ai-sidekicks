@@ -12,8 +12,8 @@
 //!   failed poll then reads: a sign-in not accepted, errors that persisted, or `Lost`. The re-bind
 //!   writes back the arm the contact held before.
 //! - The wait never times out. The session's close ends it with the end unknown, which the
-//!   dispatch writes; the caller's cancel ends it unknown for the caller to write, as a live end,
-//!   so a backgrounded call's hand-off stays owed; the client's stop ends it writing nothing. A
+//!   dispatch writes. A durable stop waits for the server to return. The client's stop writes
+//!   nothing so the next restart can pick up the wait. A
 //!   wait that ends without a re-bind ends the task's watch, which withdraws its questions.
 //! - After a restart, a receipt in flight is resumed through the dispatch's own race. The start
 //!   withdrew every question the client had asked, so nothing is withdrawn here: a plain call's
@@ -48,9 +48,9 @@ impl McpToolDispatch {
     /// unknown at once, nothing sent. A task at an address waits for a live connection of its
     /// endpoint, `contact` reading why none is, and is followed there from a fresh poll; a
     /// 2025-11-25 task its first answered poll reads waiting on input is canceled first, its end
-    /// then lost, and a refusal reads `CancelRefused` that no stop asked for. A canceled
-    /// `cancellation`, a stop asked for before the restart, cancels the task as the caller's
-    /// cancel does. Fails with `ClientStopping`, writing nothing, while the client stops.
+    /// then lost, and a refusal reads `CancelRefused` that no stop asked for. A session stop
+    /// reaches the task before any poll. A tool stop follows a refused task to its real end.
+    /// Fails with `ClientStopping`, writing nothing, while the client stops.
     pub(crate) async fn resume(
         &self,
         standing: &McpStandingConnection,
@@ -69,19 +69,58 @@ impl McpToolDispatch {
             let race = CallRace::Ended(Ok(McpToolCallEnd::ConnectionClosed));
             return self.end_dispatch(standing, receipt.id, race).await;
         };
+        let durable_stop = receipt.background.is_some() || receipt.session_stopped;
+        let wait = if durable_stop {
+            CancellationToken::new()
+        } else {
+            cancellation.clone()
+        };
+        if receipt.cancel_requested {
+            cancellation.cancel();
+        }
         let connection = if let Ok(live) = standing.live(&task.endpoint) {
             live
         } else {
-            let waited =
-                wait_for_connection(standing, None, None, &task.endpoint, contact, cancellation);
+            let waited = wait_for_connection(standing, None, None, &task.endpoint, contact, &wait);
             match waited.await {
                 Ok(joined) => joined,
                 Err(race) => return self.end_dispatch(standing, receipt.id, race).await,
             }
         };
+        if receipt.session_stopped {
+            let mut current = connection;
+            let race = loop {
+                // A stopped session owes only the cancel and its final read. In particular,
+                // do not open a question or start polling before that cancel has gone out.
+                if let Some(end) = super::end_at_session_close(
+                    &current,
+                    task.mcp_task_generation,
+                    &task.mcp_task_id,
+                )
+                .await
+                {
+                    break CallRace::Ended(Ok(end));
+                }
+                match wait_for_connection(
+                    standing,
+                    Some(&current),
+                    None,
+                    &task.endpoint,
+                    contact,
+                    &wait,
+                )
+                .await
+                {
+                    Ok(replacement) => current = replacement,
+                    Err(race) => break race,
+                }
+            };
+            return self.end_dispatch(standing, receipt.id, race).await;
+        }
         let (run_id, generation) = (receipt.run_id, task.mcp_task_generation);
         let sink = CallHandleSink {
             claimed: None,
+            stop_receipt: durable_stop.then_some((&self.receipts, receipt.id)),
             stop_after_cancel: connection.scope.binding.is_some()
                 && connection.scope.changed.is_none(),
             recorder: &self.recorder,
@@ -106,7 +145,7 @@ impl McpToolDispatch {
                 Ok(end),
                 &following,
                 contact,
-                cancellation,
+                &wait,
             )
             .await
         };

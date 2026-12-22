@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::place::PlacedPath;
 
+pub mod private;
 pub mod resolver;
 pub mod session_tool_servers;
 pub mod store;
@@ -81,6 +82,21 @@ macro_rules! binding_arm {
 }
 pub(crate) use binding_arm;
 
+/// Extracts fields shared by all six scopes without carrying separate matches in each operation.
+macro_rules! binding_fields {
+    ($entry:ident, $request:expr, $($member:ident),+ $(,)?) => {
+        match $request {
+            $entry::User { $($member,)+ .. }
+            | $entry::Project { $($member,)+ .. }
+            | $entry::Local { $($member,)+ .. }
+            | $entry::Plugin { $($member,)+ .. }
+            | $entry::Connector { $($member,)+ .. }
+            | $entry::Managed { $($member,)+ .. } => ($($member,)+)
+        }
+    };
+}
+pub(crate) use binding_fields;
+
 /// The root a `project` or `local` binding is declared at; `None` for every other scope.
 pub(crate) fn declared_root(binding: &McpServerBindingRef) -> Option<PlacedPath> {
     match binding {
@@ -107,4 +123,35 @@ pub(crate) fn root_folder(root: &PlacedPath) -> PathBuf {
         root.place.as_ref(),
         std::path::Path::new(root.path.as_str()),
     )
+}
+
+/// Refuses a server excluded at this root and account. A scoped restriction never becomes
+/// machine-wide when a caller has no account or project.
+pub(crate) fn check_policy(
+    binding: &McpServerBindingRef,
+    policies: &[sidekicks_contracts::mcp::server::policy::McpPolicyKeepOut],
+    root: Option<&PlacedPath>,
+    account: Option<&sidekicks_contracts::provider::account::record::ProviderAccountId>,
+) -> Result<(), crate::errors::McpRefusal> {
+    if let Some(policy) = policies.iter().find(|policy| {
+        policy
+            .project_root
+            .as_ref()
+            .is_none_or(|project| Some(project) == root)
+            && policy
+                .provider_account_id
+                .as_ref()
+                .is_none_or(|id| Some(id) == account)
+    }) {
+        return Err(crate::errors::McpRefusal::ServerBlockedByPolicy(Box::new(
+            sidekicks_contracts::mcp::governance::McpServerBlockedByPolicyDetails {
+                provider: binding.provider().clone(),
+                server_name: binding.server_name().clone(),
+                policy: policy.policy,
+                origin: policy.origin.clone(),
+                provider_failure_detail: None,
+            },
+        )));
+    }
+    Ok(())
 }

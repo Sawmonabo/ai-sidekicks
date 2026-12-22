@@ -27,16 +27,17 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
-use crate::binding::store::{McpBindingKey, read_key};
+use crate::binding::store::{McpBindingKey, McpToolChange, read_key, secret_args_statement};
+use crate::mutation::service::McpProjectRule;
 use crate::schema::McpMutationReceiptStatus;
 
 /// The distinct statements the receipt store keeps prepared on each read connection.
-pub(crate) const MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY: usize = 2;
+pub(crate) const MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY: usize = 3;
 
 // The columns `read_intent` reads, the binding's key first as `read_key` reads it.
 const INTENT_COLUMNS: &str = "scope, scope_ref, scope_place, server_name, provider, \
                               client_idempotency_key, operation, request_digest, before_digest, \
-                              after_digest, wanted_enabled, project_root";
+                              after_digest, wanted_enabled, project_root, tool_change_json, has_secret_args";
 
 static SAVED_CHECK_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -70,9 +71,9 @@ static BEGIN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO mcp_mutation_receipts (client_idempotency_key, operation, provider, scope,
     scope_ref, scope_place, server_name, request_digest, before_digest, after_digest,
-    wanted_enabled, project_root, status, created_at)
+    wanted_enabled, project_root, tool_change_json, has_secret_args, status, created_at)
   VALUES (@key, @operation, @provider, @scope, @scope_ref, @scope_place, @server_name,
-    @request_digest, @before_digest, @after_digest, @wanted_enabled, @project_root, '{}',
+    @request_digest, @before_digest, @after_digest, @wanted_enabled, @project_root, @tool_change, @has_secret_args, '{}',
     {DATABASE_NOW_SQL})",
         <&'static str>::from(McpMutationReceiptStatus::Pending)
     )
@@ -80,7 +81,8 @@ static BEGIN_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE mcp_mutation_receipts SET status = '{}', response_json = @response
+        "UPDATE mcp_mutation_receipts SET status = '{}', response_json = @response,
+    tool_change_json = NULL, rule_undo_json = NULL
   WHERE client_idempotency_key = @key AND status = '{}'",
         <&'static str>::from(McpMutationReceiptStatus::Committed),
         <&'static str>::from(McpMutationReceiptStatus::Pending)
@@ -91,7 +93,7 @@ static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
 static COMMIT_KEY_LOST_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE mcp_mutation_receipts SET status = '{}', response_json = @response,
-    request_digest = NULL, before_digest = NULL, after_digest = NULL
+    tool_change_json = NULL, rule_undo_json = NULL, request_digest = NULL, before_digest = NULL, after_digest = NULL
   WHERE client_idempotency_key = @key AND status = '{}'",
         <&'static str>::from(McpMutationReceiptStatus::Committed),
         <&'static str>::from(McpMutationReceiptStatus::Pending)
@@ -130,12 +132,15 @@ pub(crate) struct McpIntentReceipt {
     pub(crate) before_digest: Option<McpReceiptDigest>,
     /// The digest of the declaration the write leaves; `None` for a remove.
     pub(crate) after_digest: Option<McpReceiptDigest>,
-    /// A switch's wanted state, or the daemon's switch an upsert of an emulated `local` server
-    /// sets; `None` for every other mutation.
+    /// A switch's wanted state.
     pub(crate) wanted_enabled: Option<bool>,
     /// The project root a switch the provider takes for a project is for; `None` for every other
     /// mutation.
     pub(crate) project_root: Option<PlacedPath>,
+    /// The changed tool's settings and the original values left to restore.
+    pub(crate) tool_change: Option<Box<McpToolChange>>,
+    /// Whether a replacement argument list is write-only.
+    pub(crate) has_secret_args: Option<bool>,
 }
 
 /// What an idempotency key's receipt says about a request made under it.
@@ -272,7 +277,7 @@ impl McpMutationReceipts {
                 let Some(row) = rows.next()? else {
                     return Ok(McpSavedCheck::Fresh);
                 };
-                let status: McpMutationReceiptStatus = text_column(row, 12, |text| text.parse())?;
+                let status: McpMutationReceiptStatus = text_column(row, 14, |text| text.parse())?;
                 match status {
                     McpMutationReceiptStatus::Committed => {
                         let stored_digest: Option<[u8; 32]> = row.get(7)?;
@@ -282,7 +287,7 @@ impl McpMutationReceipts {
                         if !matches {
                             return Ok(McpSavedCheck::Conflict);
                         }
-                        let response = text_column(row, 13, |text| {
+                        let response = text_column(row, 15, |text| {
                             serde_json::from_str(&text).map_err(StoredJsonFault::from)
                         })?;
                         Ok(McpSavedCheck::Saved(response))
@@ -331,6 +336,16 @@ impl McpMutationReceipts {
                     SqliteValue::from(intent.wanted_enabled),
                 ),
                 (
+                    Cow::Borrowed("@tool_change"),
+                    SqliteValue::from(intent.tool_change.as_ref().map(|change| {
+                        serde_json::to_string(change).expect("a tool change writes as JSON")
+                    })),
+                ),
+                (
+                    Cow::Borrowed("@has_secret_args"),
+                    SqliteValue::from(intent.has_secret_args),
+                ),
+                (
                     Cow::Borrowed("@project_root"),
                     intent
                         .project_root
@@ -344,7 +359,51 @@ impl McpMutationReceipts {
             ]),
             expected_row_count: Some(1),
         };
-        self.write(vec![prune, insert]).await
+        let mut statements = vec![prune, insert];
+        if intent.has_secret_args == Some(true) {
+            statements.push(secret_args_statement(binding, true));
+        }
+        self.write(statements).await
+    }
+
+    /// Saves just the rule identities needed to undo a partial file edit after a stop.
+    /// Fails if the receipt is no longer pending or the write fails.
+    pub(crate) async fn save_rule_undo(
+        &self,
+        key: &ClientUuid,
+        files: &[McpProjectRule],
+    ) -> Result<(), McpReceiptStoreError> {
+        let undo = serde_json::to_string(files).expect("stored working folders are UTF-8");
+        self.write(vec![WriteStatement {
+            sql: "UPDATE mcp_mutation_receipts SET rule_undo_json = @undo
+                  WHERE client_idempotency_key = @key AND response_json IS NULL"
+                .into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@key", key.as_str()),
+                text_binding("@undo", &undo),
+            ]),
+            expected_row_count: Some(1),
+        }])
+        .await
+    }
+
+    /// Reads the original project rule locations on a pending removal. Fails on an unreadable row.
+    pub(crate) async fn read_rule_undo(
+        &self,
+        key: &ClientUuid,
+    ) -> Result<Vec<McpProjectRule>, McpReceiptStoreError> {
+        let key = key.clone();
+        self.reads.read(ReadLength::Short, move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT rule_undo_json FROM mcp_mutation_receipts WHERE client_idempotency_key = ?1",
+            )?;
+            let undo = statement.query_row([key.as_str()], |row| {
+                optional_text_column(row, 0, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })
+            })?;
+            Ok(undo.unwrap_or_default())
+        }).await
     }
 
     /// Commits `idempotency_key`'s `pending` receipt with `response` and runs `rows` after it, all
@@ -356,6 +415,37 @@ impl McpMutationReceipts {
         response: &Value,
         rows: Vec<WriteStatement>,
     ) -> Result<(), McpReceiptStoreError> {
+        self.write(Self::commit_statements(idempotency_key, response, rows))
+            .await
+    }
+
+    /// Updates only this committed answer while the caller holds its key. Fails on a lost receipt.
+    pub(super) async fn record_reload_failure(
+        &self,
+        intent: &McpIntentReceipt,
+        response: &Value,
+    ) -> Result<(), McpReceiptStoreError> {
+        self.write(vec![WriteStatement {
+            sql: "UPDATE mcp_mutation_receipts SET response_json = @response
+                  WHERE client_idempotency_key = @key AND request_digest = @digest
+                    AND response_json IS NOT NULL"
+                .into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@key", intent.idempotency_key.as_str()),
+                digest_binding("@digest", Some(&intent.request_digest)),
+                text_binding("@response", &response.to_string()),
+            ]),
+            expected_row_count: Some(1),
+        }])
+        .await
+    }
+
+    /// The receipt and the binding writes to put in the revocations' transactional prelude.
+    pub(crate) fn commit_statements(
+        idempotency_key: &ClientUuid,
+        response: &Value,
+        rows: Vec<WriteStatement>,
+    ) -> Vec<WriteStatement> {
         let mut statements = Vec::with_capacity(rows.len() + 1);
         statements.push(WriteStatement {
             sql: Cow::Borrowed(COMMIT_SQL.as_str()),
@@ -363,7 +453,7 @@ impl McpMutationReceipts {
             expected_row_count: Some(1),
         });
         statements.extend(rows);
-        self.write(statements).await
+        statements
     }
 
     /// Deletes `idempotency_key`'s `pending` receipt, so a retry under the key runs fresh. Fails
@@ -411,8 +501,11 @@ impl McpMutationReceipts {
         }
     }
 
-    // Runs `statements` as one write.
-    async fn write(&self, statements: Vec<WriteStatement>) -> Result<(), McpReceiptStoreError> {
+    /// Runs `statements` together, failing the whole write if any statement fails.
+    pub(super) async fn write(
+        &self,
+        statements: Vec<WriteStatement>,
+    ) -> Result<(), McpReceiptStoreError> {
         self.writer
             .write(statements)
             .await
@@ -457,6 +550,10 @@ fn read_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpIntentReceipt> {
         before_digest: digest(8)?,
         after_digest: digest(9)?,
         wanted_enabled: row.get(10)?,
+        has_secret_args: row.get(13)?,
+        tool_change: optional_text_column(row, 12, |text| {
+            serde_json::from_str(&text).map_err(StoredJsonFault::from)
+        })?,
         project_root: optional_text_column(row, 11, |text| {
             serde_json::from_str::<PlacedPath>(&text).map_err(StoredJsonFault::from)
         })?,
@@ -527,6 +624,8 @@ pub(crate) mod tests {
             after_digest: Some(digest_of(3)),
             wanted_enabled: Some(false),
             project_root: None,
+            tool_change: None,
+            has_secret_args: None,
         }
     }
 

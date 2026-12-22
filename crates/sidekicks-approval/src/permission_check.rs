@@ -29,6 +29,7 @@ use sidekicks_contracts::approval::{
 };
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -68,7 +69,7 @@ use crate::ask_description::{
 use crate::callback_tool_approvals::decided_outcome;
 use crate::provider_ask_answers::{ProviderAskAnswer, answer_provider_ask};
 use crate::request_create::{
-    ApprovalRequestCreateRequest, ApprovalRequestOrigin, ApprovalResourceDescriptor, ToolServerTool,
+    ApprovalRequestCreateRequest, ApprovalRequestOrigin, ApprovalResourceDescriptor,
 };
 use crate::rules::{ApprovalRuleError, ApprovalRules};
 use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard};
@@ -202,7 +203,7 @@ struct DaemonCardAsk {
     // whole and an allow may stand; `None` where no rule may name the action.
     rule_subject: Option<String>,
     // The tool server's tool a step's call names, on which a rule over it keys beside its words.
-    tool_server_tool: Option<ToolServerTool>,
+    tool_server: Option<McpServerBindingRef>,
     // Who asks on the card; `None` reads the run's own agent.
     requested_by: Option<NonEmptyText>,
     tool_call_id: Option<ToolCallId>,
@@ -266,7 +267,13 @@ impl PermissionCheck {
             Some(subject) => {
                 self.deps
                     .rules
-                    .find_rule(ask.session_id, ask.action.rule_kind(), subject, None, false)
+                    .find_rule(
+                        ask.session_id,
+                        ask.action.rule_kind(),
+                        subject,
+                        reading.description.resource_descriptor.tool_server.as_ref(),
+                        false,
+                    )
                     .await?
             }
             None => None,
@@ -376,7 +383,7 @@ impl PermissionCheck {
             },
             card_words: tool_name.to_owned(),
             rule_subject: Some(tool_name.to_owned()),
-            tool_server_tool: None,
+            tool_server: None,
             requested_by: None,
             tool_call_id: Some(invocation.tool_call_id.clone()),
             input_digest: digest_call_input(tool_name, Value::Object(invocation.arguments.clone())),
@@ -440,7 +447,7 @@ impl PermissionCheck {
                     action: action.ask_action(),
                     card_words: action.subject(),
                     rule_subject: reading.rule_subject,
-                    tool_server_tool: action.tool_server_tool(),
+                    tool_server: action.tool_server(),
                     requested_by: Some(check.requested_by.clone()),
                     tool_call_id: None,
                     input_digest: None,
@@ -467,7 +474,7 @@ impl PermissionCheck {
                         ask.session_id,
                         ask.action.rule_kind(),
                         rule_subject,
-                        ask.tool_server_tool.as_ref(),
+                        ask.tool_server.as_ref(),
                         true,
                     )
                     .await?
@@ -542,7 +549,7 @@ impl PermissionCheck {
                         editable: false,
                         action: Some(ask.action),
                         tool_name,
-                        tool_server_tool: ask.tool_server_tool,
+                        tool_server: ask.tool_server,
                         prompt: None,
                     },
                 },

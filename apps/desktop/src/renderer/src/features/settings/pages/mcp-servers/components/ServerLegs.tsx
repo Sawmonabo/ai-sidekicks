@@ -37,7 +37,7 @@ export function ServerLegs(props: {
   const scrollerRef = useDrawOverlayScrollbar<HTMLDivElement>();
   const clockLocale = useClockLocale();
   if (legs === undefined || legs.length === 0) {
-    return <Nothing kind="empty" placement="inline" title="No running session uses this server." />;
+    return <Nothing kind="empty" placement="inline" title="No running session uses this server" />;
   }
   return (
     <div className="meridian-mcp__scroller" ref={scrollerRef}>
@@ -58,8 +58,8 @@ export function ServerLegs(props: {
               />
               {leg.failedReason === "commandNotRunnable" && typeof entry?.place === "object" ? (
                 <span>
-                  Its command names a Windows program, which cannot run in {entry.place.distro}. Use
-                  the program&apos;s name without its folder.
+                  Windows program · use the program&apos;s name without its folder in{" "}
+                  {entry.place.distro}
                 </span>
               ) : null}
               {leg.observedAt === undefined ? null : (

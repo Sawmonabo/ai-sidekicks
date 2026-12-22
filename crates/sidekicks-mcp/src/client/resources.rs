@@ -1,8 +1,6 @@
-//! What one of a session's servers offers to attach, and one resource's content, read by the
-//! daemon itself where its provider lists and reads them to no one: one connection made for the
-//! call alone, a second copy of a program server or a connection to a server at an address,
-//! `resources/list` read page by page or `resources/read` sent over it, then closed. A program
-//! server runs one copy at a time per binding.
+//! A session reads a provider's resources over its authenticated connection when one is open.
+//! For a provider-owned server without a resource method, the daemon opens a separate connection
+//! for the read, one program copy per binding at a time.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -64,11 +62,8 @@ struct ResourceConnection<'client> {
 }
 
 impl McpClient {
-    /// The resources of `binding`'s server, one of `session_id`'s, reached as `reach` says: a
-    /// program started on `spawner` as a copy in its provider process's environment, one at a time
-    /// per binding, or the server at its address with no sign-in, the read recording no task, so
-    /// it takes no address key; the connection is closed, and a copy ended, before this answers.
-    /// Fails as [`McpResourceListError`] says.
+    /// Lists a session server's resources. A private connection for this read closes before
+    /// the answer returns. A configured connection stays open for the conversation.
     pub async fn list_server_resources(
         &self,
         session_id: SessionId,
@@ -101,7 +96,7 @@ impl McpClient {
     /// The content `binding`'s server, one of `session_id`'s, answers `resources/read` for `uri`
     /// with, every content in its order, reached as [`Self::list_server_resources`] reaches it,
     /// one copy at a time per binding; `uri` is sent to the server alone and never read here. The
-    /// connection is closed, and a copy ended, before this answers. Fails as
+    /// private connection, if any, is closed before this answers. Fails as
     /// [`McpResourceReadError`] says.
     pub async fn read_server_resource(
         &self,
@@ -139,7 +134,10 @@ impl McpClient {
         reach: McpServerReach,
         spawner: &Spawner,
     ) -> Result<ResourceConnection<'_>, Box<dyn Error + Send + Sync>> {
-        if let Some(connection) = self.configured_resource(session_id, binding) {
+        if let Some(connection) = self
+            .configured_resource(session_id, binding, &reach)
+            .await?
+        {
             return Ok(ResourceConnection {
                 connection,
                 shared: true,

@@ -186,6 +186,8 @@ pub enum McpServerSignInUnsupportedReason {
     OwnerCallbackUnserved,
     /// The server does not admit the daemon's own client, and no provider's flow signs in to it.
     NoProviderFlow,
+    /// A provider-owned flow cannot use this server's proof-bound token.
+    ProofOfPossessionRequired,
 }
 
 /// Why the daemon's receipt key could not be used: one `mcp.bindingStoreUnavailable` cause.
@@ -226,6 +228,8 @@ pub enum McpBindingStoreUnavailableCause {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerSignInCompletedPayload {
+    /// The exact inventory row, including its project, distribution or provider account.
+    pub server_binding_id: crate::mcp::server::McpServerBindingId,
     /// The provider.
     pub provider: ProviderId,
     /// The binding's scope.
@@ -289,9 +293,21 @@ pub struct McpServerBlockedByPolicyDetails {
     /// The server's name.
     pub server_name: McpServerName,
     /// The policy that keeps the server out.
-    pub policy: McpKeepOutPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpKeepOutPolicy")]
+    pub policy: Option<McpKeepOutPolicy>,
     /// Where the policy is set.
-    pub origin: McpOverrideOrigin,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "McpOverrideOrigin")]
+    pub origin: Option<McpOverrideOrigin>,
     /// The provider's own words, where its own command refused the server.
     #[serde(
         default,
@@ -391,6 +407,10 @@ methods! {
                 McpServerNotFound,
                 McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
+                McpServerConfigInvalid,
+                McpServerConfigFileInvalid,
+                McpServerIdempotencyConflict,
+                ProviderUnavailable,
             ],
         },
         /// Clears one facet of one tool's override.
@@ -403,6 +423,10 @@ methods! {
                 McpServerNotFound,
                 McpServerConfigUnreadable,
                 McpServerConfigWriteConflict,
+                McpServerConfigInvalid,
+                McpServerConfigFileInvalid,
+                McpServerIdempotencyConflict,
+                ProviderUnavailable,
             ],
         },
         /// Starts the daemon's sign-in to a server.
@@ -453,6 +477,9 @@ methods! {
                 McpServerNotFound,
                 McpServerBlockedByPolicy,
                 McpServerConfigUnreadable,
+                McpServerNotRunning,
+                ProviderTimeout,
+                ProviderUnavailable,
             ],
         },
     ];

@@ -20,6 +20,7 @@ import { ReadScope, type ReadRound } from "../scope.js";
 export type RefreshReason =
   | "subscribe"
   | "window-focus"
+  | "online"
   | "reconnect"
   | "terminal-event"
   | "gap-repull"

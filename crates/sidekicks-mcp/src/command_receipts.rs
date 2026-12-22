@@ -36,7 +36,8 @@ static CLAIM_SQL: LazyLock<String> = LazyLock::new(|| {
 static COMPLETE_AT_SESSION_CLOSE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE command_receipts
-  SET status = @status, completed_at = {DATABASE_NOW_SQL}
+  SET status = @status, cancel_requested = 0, session_stopped = 0,
+      completed_at = {DATABASE_NOW_SQL}
   WHERE id = @id AND started_at IS NOT NULL AND completed_at IS NULL"
     )
 });
@@ -72,14 +73,16 @@ const BACKGROUND_SQL: &str = "UPDATE command_receipts SET backgrounded = 1,
 static HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE command_receipts
-  SET status = @status, completed_at = {DATABASE_NOW_SQL}, delivered = 1
+  SET status = @status, cancel_requested = 0, session_stopped = 0,
+      completed_at = {DATABASE_NOW_SQL}, delivered = 1
   WHERE id = @id AND started_at IS NOT NULL AND completed_at IS NULL AND backgrounded = 1"
     )
 });
 
 // The WHERE is the in-flight index's own, so the read is served by it.
 const IN_FLIGHT_SQL: &str = "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
-  mcp_server_name, mcp_server_endpoint, backgrounded, background_server, background_tool, background_call_id
+  mcp_server_name, mcp_server_endpoint, backgrounded,
+  background_server, background_tool, background_call_id, cancel_requested, session_stopped
   FROM command_receipts
   WHERE started_at IS NOT NULL AND completed_at IS NULL
   ORDER BY run_id";
@@ -140,6 +143,10 @@ pub(crate) struct InFlightReceipt {
     pub(crate) run_id: RunId,
     /// The task the call was accepted as, `None` while no handle is stored.
     pub(crate) task: Option<InFlightTask>,
+    /// Whether the server is still owed a cancellation request.
+    pub(crate) cancel_requested: bool,
+    /// Whether this session was stopped before recovery and gets no later notification.
+    pub(crate) session_stopped: bool,
     /// The server, tool and provider row owed a delivery after a restart.
     pub(crate) background: Option<BackgroundCall>,
 }
@@ -238,6 +245,42 @@ impl CommandReceiptStore {
     ) -> Result<(), WriteError> {
         self.write_end(&COMPLETE_AT_SESSION_CLOSE_SQL, receipt_id, outcome, None)
             .await
+    }
+
+    /// Persists a stop before its caller can acknowledge it or remove the session stop intent.
+    pub(crate) async fn request_stop(
+        &self,
+        receipt_id: CommandReceiptId,
+        session: bool,
+    ) -> Result<(), WriteError> {
+        self.writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE command_receipts SET cancel_requested=1,
+                session_stopped=max(session_stopped, ?) WHERE id=? AND completed_at IS NULL",
+                ),
+                bindings: StatementBindings::Positional(vec![
+                    Value::Integer(i64::from(session)),
+                    Value::Text(receipt_id.0.to_string()),
+                ]),
+                expected_row_count: Some(1),
+            }])
+            .await?;
+        Ok(())
+    }
+
+    /// Acknowledgments and definitive refusals both end a stop request. The task stays live.
+    pub(crate) async fn settle_stop(&self, receipt_id: CommandReceiptId) -> Result<(), WriteError> {
+        self.writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed("UPDATE command_receipts SET cancel_requested=0 WHERE id=?"),
+                bindings: StatementBindings::Positional(vec![Value::Text(
+                    receipt_id.0.to_string(),
+                )]),
+                expected_row_count: Some(1),
+            }])
+            .await?;
+        Ok(())
     }
 
     /// Records the call's handoff and the names its notification needs, in one write.
@@ -340,11 +383,13 @@ pub(crate) fn read_step_receipt(
     connection
         .prepare_cached(
             "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
-        mcp_server_name, mcp_server_endpoint, backgrounded, background_server, background_tool, background_call_id, completed_at IS NOT NULL
+        mcp_server_name, mcp_server_endpoint, backgrounded,
+        background_server, background_tool, background_call_id, cancel_requested, session_stopped,
+        completed_at IS NOT NULL
         FROM command_receipts WHERE command_id=?",
         )?
         .query_row([command_id], |row| {
-            Ok((in_flight_receipt_from_row(row)?, row.get(11)?))
+            Ok((in_flight_receipt_from_row(row)?, row.get(13)?))
         })
         .optional()
 }
@@ -364,6 +409,8 @@ fn in_flight_receipt_from_row(row: &Row<'_>) -> rusqlite::Result<InFlightReceipt
         command_id: row.get(1)?,
         run_id: text_column(row, 2, |text| RunId::new(&text))?,
         task,
+        cancel_requested: row.get(11)?,
+        session_stopped: row.get(12)?,
         background: if row.get(7)? {
             Some(BackgroundCall {
                 server: row.get(8)?,
@@ -496,6 +543,8 @@ mod tests {
             run_id: first_run,
             task: None,
             background: None,
+            cancel_requested: false,
+            session_stopped: false,
         };
         let second_in_flight = InFlightReceipt {
             id: second,
@@ -508,6 +557,8 @@ mod tests {
                 endpoint: McpServerEndpoint::stdio(),
             }),
             background: None,
+            cancel_requested: false,
+            session_stopped: false,
         };
         assert_eq!(
             read_before_end,

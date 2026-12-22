@@ -8,6 +8,7 @@ use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::RuleFileRequest;
+use sidekicks_provider::driver::session_control::RuleFileChange;
 use sidekicks_provider::port::repository_reader::RepositoryReader;
 use sidekicks_provider::wsl::GuestHome;
 
@@ -37,6 +38,7 @@ pub(crate) enum Edit {
         home_folder: PathBuf,
         project_folder: PathBuf,
         rule: ProviderAskRule,
+        change: RuleFileChange,
     },
 }
 
@@ -46,7 +48,7 @@ impl Edit {
         self,
         spawner: &Spawner,
         guest: &GuestHome,
-    ) -> Result<(), DriverError> {
+    ) -> Result<bool, DriverError> {
         RuleFileRequest::send(
             spawner,
             guest,
@@ -60,7 +62,7 @@ impl Edit {
     pub(crate) async fn apply(
         &self,
         repositories: &dyn RepositoryReader,
-    ) -> Result<(), ClaudeAnswerRuleError> {
+    ) -> Result<bool, ClaudeAnswerRuleError> {
         match self {
             Self::Grant {
                 own_path,
@@ -100,13 +102,15 @@ impl Edit {
                 home_folder,
                 project_folder,
                 rule,
+                change,
             } => {
                 let repository = read_claude_repository(repositories, project_folder)
                     .await
                     .map_err(ClaudeAnswerRuleError::RepositoryUnreadable)?;
                 let managed = DESCRIPTOR.managed_settings_folder();
-                revoke_claude_project_rule(
+                return revoke_claude_project_rule(
                     rule,
+                    *change,
                     &ClaudeProjectRuleRemoval {
                         project_folder: &claude_project_folder(project_folder, repository.as_ref()),
                         managed_settings_folder: managed.as_deref(),
@@ -114,9 +118,10 @@ impl Edit {
                     },
                     PathRules::NATIVE,
                 )
-                .await?;
+                .await
+                .map_err(Into::into);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }

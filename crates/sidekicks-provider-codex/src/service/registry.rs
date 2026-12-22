@@ -24,6 +24,7 @@ use sidekicks_platforms::{CAN_LINK_A_SOCKET, create_private_folder, read_socket_
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::service_log::provider_service_log_file_of_key;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use tokio::runtime::Handle;
@@ -182,7 +183,7 @@ impl CodexServiceRegistry {
     /// not.
     pub(crate) fn serving_switching_service(
         &self,
-        guest: Option<&sidekicks_provider::wsl::GuestHome>,
+        guest: Option<&GuestHome>,
     ) -> Option<Arc<CodexService>> {
         let data = guest.map_or_else(
             || self.dependencies.data_folder.clone(),
@@ -240,28 +241,20 @@ impl CodexServiceRegistry {
         }
     }
 
-    /// A service of its own for one capability read, on [`CODEX_CAPABILITY_READ_FOLDER`] under
-    /// the data folder, made empty first, signed in to no account and never one the registry
-    /// holds, so no session runs on it; made but not started. The caller stops it and removes the
-    /// folder with [`CodexServiceRegistry::remove_capability_read_home`] whether the read
-    /// succeeded or failed. Fails when the folder cannot be emptied or made.
+    /// Makes an empty scratch home on the preferred installation's disk. The caller stops
+    /// this service and removes the home even on failure. Fails if the home cannot be prepared.
     pub(crate) async fn capability_read_service(&self) -> Result<Arc<CodexService>, DriverError> {
-        let codex_home = capability_read_home(&self.dependencies.data_folder);
-        self.remove_capability_read_home().await?;
+        let guest = self.preferred_guest(None).await?;
+        let data = guest.as_ref().map_or_else(
+            || self.dependencies.data_folder.clone(),
+            |guest| guest.host_path(&guest.data),
+        );
+        let codex_home = capability_read_home(&data);
+        remove_capability_read_home(&codex_home).await?;
         tokio::fs::create_dir_all(&codex_home)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        Ok(self.service_on_own_folder(codex_home, CodexHomeKind::CapabilityRead))
-    }
-
-    /// Removes the capability read's folder and everything its service wrote there; a folder
-    /// already gone is removed. Fails as the removal fails.
-    pub(crate) async fn remove_capability_read_home(&self) -> Result<(), DriverError> {
-        tokio::fs::remove_dir_all(capability_read_home(&self.dependencies.data_folder))
-            .await
-            .none_if_missing()
-            .map(drop)
-            .map_err(|error| DriverError::Internal(Box::new(error)))
+        Ok(self.service_on_own_folder(codex_home, CodexHomeKind::CapabilityRead, guest))
     }
 
     /// A service of its own for one MCP server's sign-in, on `codex_home`, a folder of the
@@ -269,7 +262,7 @@ impl CodexServiceRegistry {
     /// registry holds; made but not started. The caller stops it and removes the folder whatever
     /// the sign-in's outcome.
     pub(crate) fn mcp_sign_in_service(&self, codex_home: PathBuf) -> Arc<CodexService> {
-        self.service_on_own_folder(codex_home, CodexHomeKind::McpSignIn)
+        self.service_on_own_folder(codex_home, CodexHomeKind::McpSignIn, None)
     }
 
     /// The folder under the data folder of the lasting services' records.
@@ -284,8 +277,26 @@ impl CodexServiceRegistry {
 
     // A service of the daemon's own kind on `codex_home`, one of the daemon's own folders of
     // `kind`, listening on that folder's own socket with the switches of that kind.
-    fn service_on_own_folder(&self, codex_home: PathBuf, kind: CodexHomeKind) -> Arc<CodexService> {
-        let home_socket = home_socket_path(&codex_home);
+    fn service_on_own_folder(
+        &self,
+        codex_home: PathBuf,
+        kind: CodexHomeKind,
+        guest: Option<Arc<GuestHome>>,
+    ) -> Arc<CodexService> {
+        let (home_socket, dependencies) = if let Some(guest) = guest {
+            let local = PathBuf::from(sidekicks_platforms::wsl::process_path(&codex_home));
+            let socket =
+                sidekicks_platforms::PathRules::NATIVE.posix_form(&home_socket_path(&local));
+            (
+                PathBuf::from(socket),
+                self.distribution_dependencies(guest, local, None),
+            )
+        } else {
+            (
+                home_socket_path(&codex_home),
+                Arc::clone(&self.dependencies),
+            )
+        };
         let config_overrides = home_config_overrides(&kind);
         CodexService::new(
             CodexServiceHome { codex_home, kind },
@@ -294,7 +305,7 @@ impl CodexServiceRegistry {
                 home_socket,
             },
             CodexServiceKind::Account,
-            Arc::clone(&self.dependencies),
+            dependencies,
             config_overrides,
         )
     }
@@ -392,6 +403,23 @@ impl CodexServiceRegistry {
     /// Every service the registry holds, the replaced ones left out.
     pub(crate) fn services(&self) -> Vec<Arc<CodexService>> {
         self.lock().by_home.values().cloned().collect()
+    }
+
+    /// Services with an in-memory sign-in for this account, including every place's switching
+    /// service. The latter checks its carried account under the lock that hands it a new login.
+    pub(crate) fn account_services(&self, account: &ProviderAccountId) -> Vec<Arc<CodexService>> {
+        let services = self.lock();
+        services
+            .by_home
+            .values()
+            .chain(&services.transient)
+            .chain(&services.replaced)
+            .filter(|service| {
+                service.home().provider_account_id() == Some(account)
+                    || service.home().kind == CodexHomeKind::Switching
+            })
+            .cloned()
+            .collect()
     }
 
     /// The service the registry holds as `codex_home`'s, a replaced one left out; `None` when none
@@ -726,6 +754,16 @@ async fn may_take_socket_link(
         detail: "The Codex folder's socket link could not be checked.".to_owned(),
         cause: Some(Box::new(error)),
     })
+}
+
+/// Removes a capability read's scratch folder and everything written there. An already absent
+/// folder needs no cleanup. Other removal failures reach the caller.
+pub(crate) async fn remove_capability_read_home(home: &Path) -> Result<(), DriverError> {
+    tokio::fs::remove_dir_all(home)
+        .await
+        .none_if_missing()
+        .map(drop)
+        .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 // Forgets `service`, which left its home, among `services`, stops it and tells its events it is

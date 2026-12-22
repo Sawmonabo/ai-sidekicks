@@ -461,6 +461,8 @@ mod tests {
             &[],
             &[],
         ),
+        mcp_connector_group_name: None,
+        mcp_connector_place_name: None,
         is_mcp_local_scope_emulated: false,
         takes_session_tool_servers: false,
         skill_name_max_length: None,

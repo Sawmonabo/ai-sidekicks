@@ -6,7 +6,7 @@ use sidekicks_contracts::approval::{ApprovalCategory, RememberedRuleSense, Remem
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::schema::schema_parts;
-use sidekicks_provider::driver::session_control::RevokeRuleParams;
+use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
 use sidekicks_provider::runtime_binding::test_store::{
@@ -73,6 +73,7 @@ async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
 
     let revoked = driver
         .revoke_rule(RevokeRuleParams {
+            file_change: RuleFileChange::Revoke,
             session_id,
             rule: ProviderAskRule {
                 kind: RememberedScopeKind::Project,

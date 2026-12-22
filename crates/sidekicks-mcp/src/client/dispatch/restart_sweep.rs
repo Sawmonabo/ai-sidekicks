@@ -6,9 +6,9 @@
 //!   for; a run no session owns has its receipts resumed over a closed standing connection, which
 //!   ends each unknown.
 //! - A receipt with no task names no server, so it ends unknown at once, as a stdio task does.
-//! - Each end the sweep does not write is logged and its receipt left in flight: a backgrounded
-//!   call's end waits for its result's hand-off, and the client's stop leaves the end to the next
-//!   start.
+//! - A conversation still owed a background result resumes through its notification path.
+//!   A session stop is saved before recovery can remove the intent. Its cancel waits for the
+//!   server to reconnect, including across another daemon stop.
 
 use std::error::Error;
 use std::sync::{Arc, Weak};
@@ -45,7 +45,7 @@ pub enum McpReceiptSession {
     Missing,
 }
 
-/// Why the sweep could not read the receipts in flight.
+/// Why the sweep could not read the receipts or persist their stops.
 #[derive(Debug, thiserror::Error)]
 pub enum McpRestartSweepError {
     /// The receipts' statement failed.
@@ -54,6 +54,9 @@ pub enum McpRestartSweepError {
     /// The read reached no connection.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
+    /// The session stop still needs its durable record on a pending command.
+    #[error("the stop of a pending tool call could not be recorded")]
+    Stop(#[from] sidekicks_store::database::writer::WriteError),
 }
 
 /// The restart's sweep over the tool call receipts in flight: the client their sessions'
@@ -88,7 +91,7 @@ impl McpRestartSweep {
 
     /// Starts resuming every receipt in flight on the client's tracker, with where its run stands
     /// as `session` reads it, and returns without waiting for them. Fails with
-    /// [`McpRestartSweepError`] when the read fails, resuming nothing.
+    /// [`McpRestartSweepError`] when the read or a stop write fails, resuming nothing.
     pub async fn start<Reader>(&self, session: Reader) -> Result<(), McpRestartSweepError>
     where
         Reader: Fn(&Connection, &RunId) -> rusqlite::Result<McpReceiptSession> + Send + 'static,
@@ -107,6 +110,19 @@ impl McpRestartSweep {
                 )
             })
             .await?;
+        // Recovery clears its session intent when this method returns. Persist each stop
+        // first, even when there is no connection on which to deliver it yet.
+        let mut swept = swept;
+        for pending in &mut swept {
+            if pending.is_stopped && !pending.receipt.session_stopped {
+                self.dispatch
+                    .receipts
+                    .request_stop(pending.receipt.id, true)
+                    .await?;
+                pending.receipt.session_stopped = true;
+                pending.receipt.cancel_requested = true;
+            }
+        }
         for swept_receipt in swept {
             let client = Arc::clone(&self.client);
             let dispatch = Arc::clone(&self.dispatch);
@@ -164,9 +180,9 @@ fn receipt_to_sweep(
         }
     };
     Some(SweptReceipt {
+        is_stopped: is_stopped || receipt.session_stopped,
         receipt,
         session_id,
-        is_stopped,
     })
 }
 
@@ -208,10 +224,6 @@ async fn sweep_receipt(
         return;
     }
     let cancellation = CancellationToken::new();
-    if is_stopped {
-        // The stop asked for before the restart.
-        cancellation.cancel();
-    }
     // No surface shows a swept receipt's contact, so the sweep publishes into its own.
     let contact = watch::Sender::new(McpTaskContact::Reached);
     // Boxed, so the resume's race is kept off the sweep task's own future.

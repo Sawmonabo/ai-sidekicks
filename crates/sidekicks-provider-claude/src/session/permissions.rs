@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_control::RuleFileChange;
 use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::port::session_rules::SessionRulePort;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -28,7 +29,7 @@ use crate::session::added_folders::{
 };
 use crate::session::errors::ClaudeSessionError;
 use crate::session::rules::{
-    ClaudeProjectFolder, ClaudeRulesError, remove_claude_project_rule,
+    ClaudeProjectFolder, ClaudeRulesError, edit_kept_project_rule, remove_claude_project_rule,
     resolve_claude_local_settings_file, write_claude_project_rule,
 };
 use crate::session::state::LiveClaudeSession;
@@ -282,14 +283,25 @@ pub(crate) async fn keep_claude_project_rule(
     .map_err(ClaudePermissionsError::ProjectRuleWrite)
 }
 
-/// Takes a revoked project rule out of every settings file the project keeps for the folder
-/// `removal` names, unless a managed settings file keeps it; a rule no file holds is already out
-/// of force. Fails as the removal fails otherwise.
+/// An explicit revoke takes the rule out of the project's editable files. A server removal
+/// checks or edits only the local entry the project answer wrote and fails on an unreadable file.
 pub(crate) async fn revoke_claude_project_rule(
     rule: &ProviderAskRule,
+    change: RuleFileChange,
     removal: &ClaudeProjectRuleRemoval<'_>,
     path_rules: PathRules,
-) -> Result<(), ClaudePermissionsError> {
+) -> Result<bool, ClaudePermissionsError> {
+    if change != RuleFileChange::Revoke {
+        return edit_kept_project_rule(
+            removal.project_folder,
+            removal.home_folder,
+            path_rules,
+            rule,
+            change,
+        )
+        .await
+        .map_err(ClaudePermissionsError::ProjectRuleRemoval);
+    }
     match remove_claude_project_rule(
         std::slice::from_ref(removal.project_folder),
         removal.managed_settings_folder,
@@ -299,7 +311,7 @@ pub(crate) async fn revoke_claude_project_rule(
     )
     .await
     {
-        Ok(()) | Err(ClaudeRulesError::RuleNotFound) => Ok(()),
+        Ok(()) | Err(ClaudeRulesError::RuleNotFound) => Ok(false),
         Err(failure) => Err(ClaudePermissionsError::ProjectRuleRemoval(failure)),
     }
 }

@@ -446,10 +446,11 @@ pub fn serve_rule_files(
                 }
             }
             Request::Project(edit) => {
-                edit.apply(&*services.repositories)
+                let present = edit
+                    .apply(&*services.repositories)
                     .await
                     .map_err(io::Error::other)?;
-                Ok(Ok(Value::Null))
+                Ok(Ok(Value::Bool(present)))
             }
         }
     })

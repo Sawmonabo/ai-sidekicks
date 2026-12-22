@@ -45,7 +45,7 @@ describe("McpServersMount", () => {
     await settle(() => {
       fixture.scenarioEngine.advance(200);
     });
-    expect(container.textContent).toContain("Saved. The next session uses it.");
+    expect(container.textContent).toContain("Applies to new sessions");
   });
 
   it("names each running session as the session list does, never by its id", async () => {

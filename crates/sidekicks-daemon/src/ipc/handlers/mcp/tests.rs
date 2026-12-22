@@ -251,6 +251,7 @@ async fn sign_in_completed(log: &EventLogService, server_name: &str) {
     let completed = serde_json::from_value(json!({
         "type": "mcp.server.signIn.completed",
         "payload": {
+            "serverBindingId":"0".repeat(64),
             "provider": "provider-a",
             "scope": "user",
             "serverName": server_name,
@@ -336,6 +337,13 @@ async fn mcp_methods_over(
     register_mcp_methods(
         &mut builder,
         McpMethodSources {
+            client: Arc::new(
+                sidekicks_mcp::client::McpClient::new(
+                    Arc::new(PortRegistration::new("questions")),
+                    crate::daemon::release_version::this_build_release_version(),
+                )
+                .expect("the client builds"),
+            ),
             log: Arc::clone(&log.service),
             board: Arc::clone(board),
             inventory,
@@ -375,6 +383,11 @@ fn declaration_of(
             tool_timeout_sec: None,
         },
         superseded_in: Vec::new(),
+        kept_out_by: Vec::new(),
+        native_signed_in: None,
+        unreported_text: None,
+        display_name: None,
+        description: None,
         disabled_in: vec![McpOverrideOrigin::Placed(switched_off_at.clone())],
         is_read_only: false,
         sign_in_settings: None,

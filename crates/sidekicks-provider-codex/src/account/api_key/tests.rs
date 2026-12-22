@@ -1,19 +1,15 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use secrecy::SecretString;
 use serde_json::json;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
 use super::hand_resupplied_codex_key;
 use crate::account::login::CodexLoginAccountParams;
 use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::supervisor::test_service::{
-    ScriptedCodexService, start_scripted_api_key_service_for,
-};
+use crate::service::supervisor::test_service::start_scripted_api_key_service_for;
 
 /// A key the test pastes, long enough that no byte run of it shows by chance.
 const TEST_KEY: &str = "sk-a-key-the-test-pastes-and-never-prints";
@@ -32,12 +28,10 @@ async fn a_resupplied_key_reaches_the_running_key_service_and_no_other() {
     let mut on_b = start_scripted_api_key_service_for(account_b);
     let registry = CodexServiceRegistry::holding(&on_a);
     registry.hold(&on_b.service);
-    let dependencies = Arc::clone(&on_a.dependencies);
-    let folders = folders_of(&on_a);
     let new_key = SecretString::from(NEW_KEY);
 
     let (handed, login) = tokio::join!(
-        hand_resupplied_codex_key(&registry, &dependencies, &account_a, &folders, &new_key),
+        hand_resupplied_codex_key(&registry, &account_a, &new_key),
         async {
             let login = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -61,7 +55,7 @@ async fn a_resupplied_key_reaches_the_running_key_service_and_no_other() {
     );
 
     let _set_aside = on_a.publish_crash_loop();
-    hand_resupplied_codex_key(&registry, &dependencies, &account_a, &folders, &new_key)
+    hand_resupplied_codex_key(&registry, &account_a, &new_key)
         .await
         .expect("a stopped service is handed nothing");
 
@@ -88,13 +82,4 @@ fn a_key_s_login_carries_the_key_on_the_wire_and_never_prints_it() {
 
     assert!(!printed.contains(TEST_KEY), "the key printed: {printed}");
     assert_eq!(encoded, json!({"type": "apiKey", "apiKey": TEST_KEY}));
-}
-
-// The folders of the account whose home `scripted`'s service runs on.
-fn folders_of(scripted: &ScriptedCodexService) -> ProviderAccountFolders {
-    let home = scripted.service.home().codex_home.clone();
-    ProviderAccountFolders {
-        configuration_folder: home.clone(),
-        credential_store_folder: home,
-    }
 }

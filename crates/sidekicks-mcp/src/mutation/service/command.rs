@@ -96,6 +96,8 @@ impl McpMutationService {
             after_digest: None,
             wanted_enabled: None,
             project_root: None,
+            tool_change: None,
+            has_secret_args: None,
         };
         receipts.begin(&intent).await.map_err(store_unavailable)?;
         match act().await {

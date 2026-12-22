@@ -401,9 +401,17 @@ fn read_transport_failure(error: &DynamicTransportError) -> PollFailure {
     clippy::wildcard_enum_match_arm,
     reason = "rmcp's HTTP errors are non-exhaustive"
 )]
+/// Classifies a failed connection start or request without formatting its transport data.
 pub(super) fn classify_failure(error: &(dyn Error + 'static)) -> PollFailure {
     let mut cause = Some(error);
     while let Some(current) = cause {
+        // rmcp keeps the transport failure in this variant without exposing it as a source.
+        if let Some(rmcp::service::ClientInitializeError::TransportError { error, .. }) =
+            current.downcast_ref::<rmcp::service::ClientInitializeError>()
+        {
+            cause = Some(&*error.error);
+            continue;
+        }
         if matches!(
             current.downcast_ref::<SignInAuthorizationError>(),
             Some(SignInAuthorizationError::SignInRequired)

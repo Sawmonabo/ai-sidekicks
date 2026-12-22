@@ -82,14 +82,10 @@ interface McpServerBindingAuditRef {
 // a notice.
 type McpServerBindingId = string; // 64 lowercase hex digits
 
-// Effective-binding derivation output (Plan-022 T22.4.5). NOT a carrier threaded in from another plan — Plan-022 derives this
-// in-plan from the session sets it builds (T22.3.3, T22.3.8). `null` is a first-class answer meaning the tool
-// resolved from NO governed binding: a provider built-in, or a tool served by the daemon's own
-// ephemeral callback-tool host (Spec-004 §Required Behavior), which sits outside Spec-024 governance
-// entirely (Spec-024 §Non-Goals) and is never override-governed.
-// NEVER derived by parsing the delivered wire tool name: provider-side `mcp__<server>__<tool>`
-// prefixing and collision-suffixing are provider defaults rather than wire invariants, so the
-// mapping runs off the daemon's own registration identity.
+// The server the provider names on the call resolves against that session's servers.
+// A workflow step names its binding directly. The ask records this answer for later rule
+// matches and removals. The delivered tool name is never parsed to derive the binding.
+// A provider built-in or a tool the daemon hosts for callbacks has no governed binding.
 type McpEffectiveBinding = McpServerBindingRef | null;
 
 // mcp.server.upsert config input — the normalized governed surface, discriminated on transport.

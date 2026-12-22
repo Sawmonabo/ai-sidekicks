@@ -29,6 +29,7 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::approval::{ApprovalCategory, ApprovalScope, RememberedScopeKind};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
 use sidekicks_policy::destructive_git::{
@@ -53,6 +54,22 @@ pub(crate) struct ProviderAskDescription {
     pub(crate) scope: ApprovalScope,
     /// What the card draws.
     pub(crate) resource_descriptor: ApprovalResourceDescriptor,
+}
+
+/// Records the tool's own name for cards and matches, preserving the delivered name for the
+/// provider's rule files and hooks. Without a reported name the delivered spelling stays.
+pub(crate) fn set_tool_target(ask: &mut ProviderPermissionAsk) {
+    if let Some(tool) = &ask.mcp_tool
+        && let Some(name) = &tool.tool_name
+        && let ProviderAskAction::Tool { tool_name } = &mut ask.action
+    {
+        *tool_name = name.as_str().to_owned();
+    }
+}
+
+/// The server binding the provider identified for this tool call.
+pub(crate) fn tool_binding(ask: &ProviderPermissionAsk) -> Option<&McpServerBindingRef> {
+    ask.mcp_tool.as_ref()?.binding.as_ref()
 }
 
 /// Describes one ask the approval service raises for a person's answer, whatever the provider
@@ -91,7 +108,7 @@ pub(crate) fn describe_provider_ask(
             action: Some(action.clone()),
             // A tool named with no text is no tool name.
             tool_name: NonEmptyText::new(ask.tool_name.clone()),
-            tool_server_tool: None,
+            tool_server: tool_binding(ask).cloned(),
             // A prompt with no text is no prompt.
             prompt: ask.prompt.clone().and_then(NonEmptyText::new),
         },
