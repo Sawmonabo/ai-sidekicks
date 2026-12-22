@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::RunSessionSend;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -14,13 +15,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
 use sidekicks_session::directory::lookups::{session_exists, session_exists_statement};
-use sidekicks_session::driver_resolution::read_session_provider;
+use sidekicks_session::driver_resolution::{read_session_driver, read_session_provider};
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
     HeldMessage, PausedMessages, delivered_statement, enqueue_statement, held_for, is_open_send,
@@ -30,6 +32,7 @@ use sidekicks_session::queue_store::{session_takes_messages, session_takes_messa
 use sidekicks_session::run::read::{LiveRun, RunStateReader};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventLogAppendOptions;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventLinkage, UnsequencedEventEnvelope,
@@ -45,7 +48,7 @@ pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions
 
 #[derive(Clone, Copy)]
 enum Progress<'a> {
-    Initial,
+    Initial(Option<&'a WriteStatement>),
     Continued(&'a HeldMessage),
     Reading(&'a str),
 }
@@ -128,7 +131,7 @@ impl SessionMessageService {
                     );
                 }
             } else if self.accepting(target).await? {
-                self.drain_running(target).await?;
+                self.drain_running(target, None).await?;
             }
         }
         Ok(())
@@ -164,6 +167,96 @@ impl SessionMessageService {
             .lead_run(target)
             .await?
             .is_some_and(|live| matches!(live.run.state, RunState::Pausing | RunState::Paused)))
+    }
+
+    /// Route a terminal result to the calling provider or commit a hosted receipt with its
+    /// queued notification. Returns false for a closed session and fails on delivery errors.
+    pub(crate) async fn queue_task_result(
+        &self,
+        session: SessionId,
+        run: RunId,
+        id: QueueItemId,
+        terminal: Option<&ProviderId>,
+        body: String,
+        receipt: Option<&WriteStatement>,
+    ) -> Result<bool, SessionSendError> {
+        let _hold = self.deliveries.acquire(session).await;
+        // A terminal's id belongs to its provider. Looking up the id alone can pick the
+        // wrong conversation when another provider or a hosted session uses the same id.
+        let delivery = SessionMessageDelivery {
+            message_id: id,
+            target: if terminal.is_some() {
+                SessionMessageTarget::Terminal(session.to_string())
+            } else {
+                SessionMessageTarget::Hosted(session)
+            },
+            sender_session_id: session,
+            sender_name: session.to_string(),
+            attachments: Vec::new(),
+            kind: SessionMessageKind::TaskResult { body },
+        };
+        if let Some(provider) = terminal {
+            let driver = self.directory.providers.lookup(provider)?;
+            if let SessionMessageSent::Refused { words } =
+                driver.deliver_session_message(delivery).await?
+            {
+                return Err(SessionSendError::Refused(words));
+            }
+            let _subscribers = self.incoming.send(session);
+            return Ok(true);
+        }
+        if !self.accepting(session).await? {
+            return Ok(false);
+        }
+        // The result belongs to the calling session, even for a question on another session.
+        let context = SendContext {
+            sender_session_id: session,
+            target_session_id: session,
+            sender_name: delivery.sender_name.clone(),
+            target_name: session.to_string(),
+            is_terminal_target: false,
+            is_terminal_caller: false,
+            run_id: Some(run),
+            tool_call_id: None,
+            waiting: false,
+            composer_mentions: None,
+            composer_attachments: Vec::new(),
+        };
+        let send = payload_of(delivery, &context, SessionMessageState::Queued, None);
+        self.write_move(send, &context, None, Progress::Initial(receipt))
+            .await?;
+        if !self.paused(session).await? {
+            self.drain_running(session, Some(id)).await?;
+            let _subscribers = self.incoming.send(session);
+        }
+        Ok(true)
+    }
+
+    /// Recover a task that was handed off but never echoed. A worker resumed in this daemon
+    /// may already have handed off a fresh result while the restart sweep was running.
+    pub(super) async fn recover_task_result(
+        &self,
+        context: &SendContext,
+        id: String,
+    ) -> Result<(), SessionSendError> {
+        let target = context.target_session_id;
+        let _hold = self.deliveries.acquire(target).await;
+        if self.states.context(&id).is_some() || !self.accepting(target).await? {
+            return Ok(());
+        }
+        let pending = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                read_open_send(reader, &id).map_err(SessionSendError::from)
+            })
+            .await?;
+        if let Some((event_id, mut send)) = pending {
+            send.state = SessionMessageState::Queued;
+            self.write_move(send, context, None, Progress::Reading(&event_id))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Hand a delivery to a running or idle receiver, or queue it without waking a paused one.
@@ -205,13 +298,13 @@ impl SessionMessageService {
         } else {
             // A continue may have moved to running just before the gate opened.
             if !context.is_terminal_target {
-                self.drain_running(target).await?;
+                self.drain_running(target, None).await?;
             }
             self.hand_over(delivery.clone()).await?
         };
         let (state, reason) = initial_state(&result);
         let send = payload_of(delivery, &context, state, reason);
-        self.write_move(send, &context, None, Progress::Initial)
+        self.write_move(send, &context, None, Progress::Initial(None))
             .await?;
         if result == SessionMessageSent::Queued {
             self.states.close(&id);
@@ -251,12 +344,16 @@ impl SessionMessageService {
 
     async fn drain(&self, target: SessionId) -> Result<(), SessionSendError> {
         if self.accepting(target).await? && !self.paused(target).await? {
-            self.drain_running(target).await?;
+            self.drain_running(target, None).await?;
         }
         Ok(())
     }
 
-    async fn drain_running(&self, target: SessionId) -> Result<(), SessionSendError> {
+    async fn drain_running(
+        &self,
+        target: SessionId,
+        fresh_task: Option<QueueItemId>,
+    ) -> Result<(), SessionSendError> {
         while !self.stop.is_cancelled() {
             let next = self
                 .directory
@@ -278,11 +375,65 @@ impl SessionMessageService {
                     SessionSendError::Internal("a queued send has no contents".into())
                 })?,
             };
-            self.states.open(&delivery, context.clone());
             let mut send = held.send.clone();
+            // An earlier daemon may have lost the provider's echo, even before it committed
+            // the handoff. Check by the original id before offering the result a second time.
+            if matches!(&delivery.kind, SessionMessageKind::TaskResult { .. })
+                && Some(delivery.message_id) != fresh_task
+                && let Some(run_id) = context.run_id
+            {
+                let (_, _, driver) = read_session_driver::<SessionSendError>(
+                    &self.directory.pool,
+                    &self.directory.providers,
+                    &*self.directory.read_damaged_from_sequence,
+                    target,
+                )
+                .await?;
+                let lookup = driver
+                    .find_taken_messages(FindTakenMessagesParams {
+                        session_id: target,
+                        run_id,
+                        message_ids: vec![delivery.message_id],
+                    })
+                    .await;
+                match lookup {
+                    Ok(result) if result.taken.contains(&delivery.message_id) => {
+                        send.state = SessionMessageState::Delivered;
+                        self.write_move(send, &context, None, Progress::Continued(&held))
+                            .await?;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            session_id = %target,
+                            "could not verify a task notification, leaving it queued"
+                        );
+                        break;
+                    }
+                }
+            }
+            self.states.open(&delivery, context.clone());
             match self.hand_over(delivery).await {
-                Ok(SessionMessageSent::Queued) => break,
+                Ok(SessionMessageSent::Queued) => {
+                    self.states.close(&send.message_id);
+                    break;
+                }
                 Ok(result) => (send.state, send.reason) = initial_state(&result),
+                Err(error)
+                    if matches!(&send.content, Some(SessionMessageKind::TaskResult { .. })) =>
+                {
+                    // A transport failure can come after the provider took the message.
+                    // Keep its original id for the history check on the next drain.
+                    self.states.close(&send.message_id);
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        session_id = %target,
+                        "could not confirm a task notification, leaving it queued"
+                    );
+                    break;
+                }
                 Err(error) => {
                     send.state = SessionMessageState::NotDelivered;
                     send.reason = Some(error.to_string());
@@ -324,7 +475,7 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         let _hold = self.deliveries.acquire(context.target_session_id).await;
         let send = payload_of(delivery, context, SessionMessageState::Delivered, None);
-        self.write_move(send, context, None, Progress::Initial)
+        self.write_move(send, context, None, Progress::Initial(None))
             .await
     }
 
@@ -421,7 +572,7 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         let source = context.sender_session_id;
         let target = context.target_session_id;
-        let initial = matches!(progress, Progress::Initial);
+        let initial = matches!(progress, Progress::Initial(_));
         let (sender_exists, receiver_exists) = self
             .directory
             .pool
@@ -456,7 +607,10 @@ impl SessionMessageService {
             }
         }
         let event_id = match progress {
-            Progress::Initial => envelope.id.as_str(),
+            Progress::Initial(receipt) => {
+                writes.extend(receipt.cloned());
+                envelope.id.as_str()
+            }
             Progress::Reading(id) => id,
             Progress::Continued(held) => held.source_event_id.as_str(),
         };

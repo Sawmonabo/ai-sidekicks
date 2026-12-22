@@ -295,7 +295,7 @@ impl CommandReceiptStore {
         Ok(())
     }
 
-    /// Ends a backgrounded call once its notification has been queued under its stable id.
+    /// Ends a backgrounded call whose caller took its notification directly.
     pub(crate) async fn delivered(
         &self,
         receipt_id: CommandReceiptId,
@@ -317,6 +317,14 @@ impl CommandReceiptStore {
         self.writer.write(statements).await?;
         Ok(())
     }
+}
+
+/// Ends a receipt in the same transaction that queues its result for delivery.
+pub(crate) fn hand_off_statement(
+    receipt_id: CommandReceiptId,
+    outcome: CommandOutcome,
+) -> WriteStatement {
+    end_statement(&HAND_OFF_SQL, receipt_id, outcome)
 }
 
 /// The statement that moves the call of `command_id` to the background, so its result is owed a

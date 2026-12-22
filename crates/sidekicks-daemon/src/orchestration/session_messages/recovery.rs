@@ -77,6 +77,12 @@ impl SessionMessageService {
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
             let target = send.target_session_id;
             let context = super::paused::restored_context(sender, &send);
+            if !send.is_terminal_target
+                && matches!(&send.content, Some(SessionMessageKind::TaskResult { .. }))
+            {
+                self.recover_task_result(&context, send.message_id).await?;
+                continue;
+            }
             let run = send.receiver_run_id.filter(|_| send.starts_turn);
             let turn = send.turn_record.or_else(|| run.map(|id| id.to_string()));
             let message_id = send.message_id;

@@ -522,6 +522,7 @@ pub(crate) fn compose_codex_message(
             moment,
         ),
         SessionMessageKind::Answer { body } => compose_codex_answer_text(name, sender, body),
+        SessionMessageKind::TaskResult { body } => body.clone(),
         SessionMessageKind::WakeUp(end) => compose_codex_wake_up_text(name, sender, end),
         SessionMessageKind::Reminder {
             set_at,

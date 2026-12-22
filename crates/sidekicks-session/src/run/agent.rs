@@ -51,7 +51,7 @@ pub(crate) fn queued_run_agent_sql(queued: &str) -> String {
 static SELECT_RUN_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
     let run_queued = SessionEventType::AgentRunQueued.as_str();
     format!(
-        "SELECT {agent} AS agent_id
+        "SELECT {agent} AS agent_id, json_extract(queued.payload, '$.providerChild.childHandle')
    FROM session_events AS queued
   WHERE queued.session_id = @session_id
     AND queued.type = '{run_queued}'
@@ -420,7 +420,16 @@ impl<'connection> RunAgentReader<'connection> {
         session_id: &SessionId,
         run_id: &RunId,
     ) -> Result<AgentId, RunAgentReadError> {
-        let agent_id: Option<String> = self
+        self.read_conversation(session_id, run_id)
+            .map(|(agent, _)| agent)
+    }
+
+    fn read_conversation(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<(AgentId, Option<String>), RunAgentReadError> {
+        let row: Option<(Option<String>, Option<String>)> = self
             .reader
             .prepare_cached(&SELECT_RUN_AGENT_SQL)?
             .query_row(
@@ -428,15 +437,30 @@ impl<'connection> RunAgentReader<'connection> {
                     "@session_id": session_id.text().as_str(),
                     "@run_id": run_id.text().as_str(),
                 },
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?
-            .flatten();
-        let agent_id = agent_id.ok_or_else(|| RunAgentReadError::NoRunAgent {
-            session_id: *session_id,
-            run_id: *run_id,
-        })?;
-        AgentId::new(&agent_id).map_err(RunAgentReadError::MalformedAgentId)
+            .optional()?;
+        let Some((Some(agent_id), helper)) = row else {
+            return Err(RunAgentReadError::NoRunAgent {
+                session_id: *session_id,
+                run_id: *run_id,
+            });
+        };
+        let agent = AgentId::new(&agent_id).map_err(RunAgentReadError::MalformedAgentId)?;
+        Ok((agent, helper))
+    }
+
+    /// Whether two runs belong to one conversation. Native helpers inherit their parent's
+    /// agent id, so only matching child handles identify the same helper across turns.
+    pub fn same_conversation(
+        &self,
+        session: &SessionId,
+        first: &RunId,
+        second: &RunId,
+    ) -> Result<bool, RunAgentReadError> {
+        Ok(first == second
+            || self.read_conversation(session, first)?
+                == self.read_conversation(session, second)?)
     }
 
     /// The agent the run is for and the binding its `agents` row holds now. Fails as

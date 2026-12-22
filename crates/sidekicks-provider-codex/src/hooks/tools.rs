@@ -211,23 +211,34 @@ impl HookToolServer for CodexSessionHookTools {
                 if event_name != Some(hook.config_name()) {
                     return HookToolAnswer::NoSuchTool;
                 }
-                if hook == CodexHook::SubagentStop {
-                    let helper = call.arguments.get("agent_id").and_then(Value::as_str);
-                    let Some(run) = helper.and_then(|thread| {
-                        self.tools.routes.helper_run_on(self.session_id, thread)
-                    }) else {
+                if matches!(hook, CodexHook::SubagentStop | CodexHook::Stop) {
+                    let Ok(thread) = conversation else {
+                        return HookToolAnswer::NoSuchTool;
+                    };
+                    let run = if hook == CodexHook::SubagentStop {
+                        // Codex runs this hook on the child's own thread. Its arguments must
+                        // never select another helper in the same session.
+                        if call.arguments.get("agent_id").and_then(Value::as_str)
+                            != Some(thread.as_str())
+                        {
+                            return HookToolAnswer::NoSuchTool;
+                        }
+                        self.tools.routes.helper_run_on(self.session_id, &thread)
+                    } else {
+                        let turn = call.arguments.get("turn_id").and_then(Value::as_str);
+                        self.tools
+                            .routes
+                            .hook_run(self.session_id, &thread, turn)
+                            .map(|run| run.run_id)
+                    };
+                    let Some(run) = run else {
                         return HookToolAnswer::Answered(String::new());
                     };
-                    let Some(answers) = token
-                        .run_until_cancelled(
-                            self.tools
-                                .routes
-                                .background_tasks
-                                .take_helper_answers(run, true),
-                        )
-                        .await
-                    else {
-                        return HookToolAnswer::Canceled;
+                    let tasks = &self.tools.routes.background_tasks;
+                    let answers = tokio::select! {
+                        biased;
+                        () = token.cancelled() => return HookToolAnswer::Canceled,
+                        answers = tasks.take_child_answers(run, true) => answers,
                     };
                     return HookToolAnswer::Answered(if answers.is_empty() {
                         String::new()
@@ -252,6 +263,19 @@ impl HookToolServer for CodexSessionHookTools {
                 }
                 return HookToolAnswer::Answered(String::new());
             };
+            let recipient = if event == CodexHookEvent::PostToolUse
+                && call
+                    .arguments
+                    .get("hook_event_name")
+                    .and_then(Value::as_str)
+                    == Some(event.config_name())
+                && let Ok(thread) = conversation
+            {
+                let turn = call.arguments.get("turn_id").and_then(Value::as_str);
+                self.tools.routes.hook_run(self.session_id, &thread, turn)
+            } else {
+                None
+            };
             let call = CodexHookCall {
                 arguments: call.arguments,
                 meta: call.meta,
@@ -259,15 +283,14 @@ impl HookToolServer for CodexSessionHookTools {
             let Some(mut answer) = self.tools.dispatch.answer(event, call, token).await else {
                 return HookToolAnswer::Canceled;
             };
-            if event == CodexHookEvent::PostToolUse
-                && let Ok(thread) = conversation
-                && let Some(run) = self.tools.routes.helper_run_on(self.session_id, &thread)
+            if let Some(run) = recipient
+                && !token.is_cancelled()
             {
                 let answers = self
                     .tools
                     .routes
                     .background_tasks
-                    .take_helper_answers(run, false)
+                    .take_child_answers(run.run_id, false)
                     .await;
                 if !answers.is_empty() {
                     if let CodexHookAnswer::Context { additional_context } = &mut answer {

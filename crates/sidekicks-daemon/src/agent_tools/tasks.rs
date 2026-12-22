@@ -1,36 +1,38 @@
 //! A call either returns its result inline or hands its single running future to the daemon.
-//! Results reach the caller through the session's message queue or its helper's own hooks.
+//! Results reach the caller through the session's message queue or a child agent's own hooks.
 
 use std::error::Error;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use lru::LruCache;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, ContentBlock};
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
+use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tools::{TaskOutputArguments, TaskStopArguments};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_mcp::client::dispatch::agent::{
     AgentCall, AgentCallReceipt, AgentCallResult, AgentCalls,
 };
 use sidekicks_provider::callback_tools::tasks::{
-    BackgroundCall, BackgroundCalls, BackgroundResult, BackgroundStart,
+    BackgroundCall, BackgroundCalls, BackgroundResult, BackgroundStart, RecordStop,
 };
 use sidekicks_provider::driver::agent_tools::AgentToolLongCall;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::ports::DriverPorts;
-use sidekicks_provider::driver::session_messages::SessionMessageKind;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_session::run::agent::RunAgentReader;
-use sidekicks_session::run::read::{RunStateReader, read_run_provider};
+use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -49,13 +51,15 @@ type ToolResult<T = String> = Result<T, AgentToolError>;
 #[derive(Clone)]
 pub(crate) struct BackgroundTasks {
     calls: Arc<BackgroundCalls>,
+    // Terminal calls have no transcript to read after notification. Retain one full batch.
+    terminal_results: Arc<Mutex<LruCache<String, Arc<BackgroundCall>>>>,
     dispatch: Arc<PortRegistration<Arc<dyn InboundDispatch>>>,
     messages: Arc<SessionMessageService>,
 }
 
 struct Caller {
     terminal: Option<ProviderId>,
-    helper: bool,
+    child: bool,
     handles: bool,
 }
 
@@ -64,6 +68,9 @@ impl BackgroundTasks {
     pub(crate) fn new(ports: &DriverPorts, messages: Arc<SessionMessageService>) -> Self {
         Self {
             calls: Arc::clone(&ports.background_tasks),
+            terminal_results: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_CALLS_IN_FLIGHT).expect("the terminal accepts calls"),
+            ))),
             dispatch: Arc::clone(&ports.inbound_dispatch),
             messages,
         }
@@ -73,8 +80,6 @@ impl BackgroundTasks {
     pub(super) async fn hold_ask(
         &self,
         call: &CallbackToolInvocation,
-        target: SessionId,
-        name: String,
         ask: impl Future<Output = ToolResult> + Send + 'static,
     ) -> ToolResult {
         let caller = self
@@ -98,12 +103,12 @@ impl BackgroundTasks {
             server: DAEMON_TOOL_SERVER_NAME.to_owned(),
             tool: call.tool_name.as_str().to_owned(),
             stop: CancellationToken::new(),
+            record_stop: None,
         };
         match self
             .hold_call(
                 request,
                 caller,
-                (target, name),
                 ask,
                 move |answer| match answer {
                     Ok(body) => BackgroundResult::Completed(body),
@@ -135,7 +140,7 @@ impl BackgroundTasks {
         terminal: Option<ProviderId>,
     ) -> ToolResult<Caller> {
         let directory = &self.messages.directory;
-        let (provider, helper) = if let Some(provider) = &terminal {
+        let (provider, child) = if let Some(provider) = &terminal {
             (provider.clone(), false)
         } else {
             directory
@@ -148,10 +153,7 @@ impl BackgroundTasks {
                     else {
                         return Err(AgentToolError::Refused("The calling run ended.".to_owned()));
                     };
-                    Ok((
-                        binding.provider,
-                        parent.reached_by == Some(ChildRunProvenance::ProviderSubagent),
-                    ))
+                    Ok((binding.provider, parent.parent_run_id.is_some()))
                 })
                 .await?
         };
@@ -161,9 +163,27 @@ impl BackgroundTasks {
             .map_err(AgentToolError::failed)?;
         Ok(Caller {
             terminal,
-            helper,
+            child,
             handles: descriptor.agent_tool_long_call == AgentToolLongCall::DaemonHandle,
         })
+    }
+
+    // Register before reading: a run may end while its receipt or previous answer is being read.
+    async fn reconcile_run(&self, task: &BackgroundCall) {
+        if task.terminal.is_some() {
+            return;
+        }
+        match read_run_through::<AgentToolError>(&self.messages.directory.pool, task.run_id).await {
+            Ok(Some(run)) if !run.state.is_terminal() => {}
+            Ok(_) => self.calls.end_run(task.run_id),
+            Err(error) => {
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    task_id = %task.id,
+                    "could not read the background caller"
+                );
+            }
+        }
     }
 
     // The outer result distinguishes the original response from a handle. A server gets its own
@@ -172,7 +192,6 @@ impl BackgroundTasks {
         &self,
         mut call: BackgroundStart,
         caller: Caller,
-        origin: (SessionId, String),
         work: impl Future<Output = T> + Send + 'static,
         finish: impl FnOnce(T) -> BackgroundResult + Send + 'static,
         receipt: Option<AgentCallReceipt>,
@@ -182,12 +201,15 @@ impl BackgroundTasks {
         tokio::select! {
             biased;
             result = &mut work => return Ok(result),
-            () = self.messages.incoming(call.session_id) => {},
+            () = self.messages.incoming(call.session_id), if !caller.child => {},
             () = sleep_until(started + HOLD) => {},
         }
         if let Some(receipt) = &receipt {
             if let Err(error) = receipt.background().await {
-                tracing::error!(%error, "could not record the task, keeping its call in the foreground");
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    "could not record the task, keeping its call in the foreground"
+                );
                 return Ok(work.await);
             }
             call.survives_restart = receipt.can_resume();
@@ -196,7 +218,7 @@ impl BackgroundTasks {
         let tool = call.tool.clone();
         let task = self
             .calls
-            .start(call, caller.terminal, started, caller.helper);
+            .start(call, caller.terminal, Some(started), caller.child);
         let id = &task.id;
         let handle = format!(
             "Tool \"{tool}\" is still running after {seconds}s. It was moved to the background as \
@@ -206,66 +228,131 @@ impl BackgroundTasks {
         );
         let tasks = self.clone();
         tokio::spawn(async move {
-            let outcome = tokio::select! {
-                biased;
-                () = tasks.messages.stop.cancelled() =>
-                    BackgroundResult::Stopped(ToolCallEndCause::DaemonStop),
-                () = task.stop.cancelled(), if receipt.is_none() =>
-                    BackgroundResult::Stopped(ToolCallEndCause::Stopped),
-                result = &mut work => finish(result),
-            };
-            drop(work);
+            tasks.reconcile_run(&task).await;
+            let outcome = tasks
+                .follow(&task, work.map(finish), receipt.is_some())
+                .await;
             let outcome = task.finish(outcome);
-            if caller.helper {
-                if receipt.is_none() {
-                    return;
-                }
-                tokio::select! {
-                    () = task.notification_taken.cancelled() => {},
-                    () = tasks.messages.stop.cancelled() => return,
-                }
-            } else {
-                let body = outcome.text(&task.id, &task.label);
-                let delivered = !tasks.messages.stop.is_cancelled()
-                    && tasks.notify(task.session_id, origin, &task.id, body).await;
-                tasks.calls.delivered(&task.id);
-                if !delivered {
-                    return;
-                }
-            }
-            if let Some(receipt) = receipt {
-                record_delivery(&receipt).await;
-            }
+            tasks
+                .deliver(&task, &outcome, caller.child, receipt.as_ref())
+                .await;
         });
         Err(handle)
     }
 
-    async fn notify(
+    async fn follow(
         &self,
-        session: SessionId,
-        origin: (SessionId, String),
-        id: &str,
-        body: String,
-    ) -> bool {
-        let item = QueueItemId::new(id).expect("each task has its own minted UUID");
-        match self
-            .messages
-            .arrive(
-                session,
-                origin.0,
-                origin.1,
-                SessionMessageKind::Answer { body },
-                item,
-            )
-            .await
-        {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::error!(error = &error as &(dyn Error + 'static), session_id = %session,
-                    task_id = id, "a background call could not notify its session");
-                false
+        task: &BackgroundCall,
+        work: impl Future<Output = BackgroundResult>,
+        server: bool,
+    ) -> BackgroundResult {
+        let mut work = std::pin::pin!(work);
+        let run = async {
+            tokio::select! {
+                biased;
+                result = &mut work => return result,
+                () = task.stopped(), if !server => {
+                    return BackgroundResult::Stopped(ToolCallEndCause::Stopped);
+                }
+                () = task.caller_ended.cancelled(), if server => {}
             }
+            // A child can be interrupted without a final hook. The server still owes an
+            // outcome, even if it refuses the stop or has to reconnect to receive it.
+            if let Err(reason) = task.request_stop().await {
+                tracing::error!(%reason, task_id = %task.id, "could not stop a child's task");
+            }
+            work.await
+        };
+        tokio::select! {
+            biased;
+            () = self.messages.stop.cancelled() =>
+                BackgroundResult::Stopped(ToolCallEndCause::DaemonStop),
+            result = run => result,
         }
+    }
+
+    async fn deliver(
+        &self,
+        task: &BackgroundCall,
+        outcome: &BackgroundResult,
+        child: bool,
+        receipt: Option<&AgentCallReceipt>,
+    ) {
+        let stop = &self.messages.stop;
+        // Leave the receipt in flight until its transcript can reconstruct the full answer.
+        if receipt.is_some()
+            && stop
+                .run_until_cancelled(task.reported.cancelled())
+                .await
+                .is_none()
+        {
+            return;
+        }
+        if child {
+            let Some(receipt) = receipt else {
+                return;
+            };
+            let result = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = task.notification_taken.cancelled() => receipt.delivered().await,
+                () = task.caller_ended.cancelled() => receipt.abandon().await,
+            };
+            if let Err(error) = result {
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    task_id = %task.id,
+                    "could not settle an agent's task"
+                );
+            }
+            return;
+        }
+
+        let id = QueueItemId::new(&task.id).expect("a task id is a UUID");
+        let session = task.session_id;
+        let body = outcome.text(&task.id, &task.label);
+        let end = receipt.and_then(AgentCallReceipt::delivery_statement);
+        if receipt.is_some() && end.is_none() {
+            // The client stopped or the session's close already settled this receipt.
+            self.calls.delivered(&task.id);
+            return;
+        }
+        let notify = self.messages.queue_task_result(
+            session,
+            task.run_id,
+            id,
+            task.terminal.as_ref(),
+            body,
+            end.as_ref(),
+        );
+        match stop.run_until_cancelled(notify).await {
+            Some(Ok(false)) => {
+                if let Some(receipt) = receipt
+                    && let Err(error) = receipt.abandon().await
+                {
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        task_id = %task.id,
+                        "could not settle a closed session's task"
+                    );
+                }
+            }
+            Some(Err(error)) => {
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    session_id = %session,
+                    task_id = %task.id,
+                    "a background call could not notify its session"
+                );
+            }
+            Some(Ok(true)) | None => {}
+        }
+        if task.terminal.is_some()
+            && let Some(result) = self.calls.find(session, &task.id)
+        {
+            lock(&self.terminal_results).put(task.id.clone(), result);
+        }
+        self.calls.delivered(&task.id);
     }
 
     /// Returns the latest status, optionally waiting for the result for at most ten seconds.
@@ -300,7 +387,10 @@ impl BackgroundTasks {
         if let Some(outcome) = task.result() {
             return Ok(outcome.text(&task.id, &task.label));
         }
-        task.stop.cancel();
+        task.request_stop().await.map_err(AgentToolError::Refused)?;
+        if let Some(outcome) = task.result() {
+            return Ok(outcome.text(&task.id, &task.label));
+        }
         Ok(format!(
             "Requested a stop for MCP task {id} ({}).",
             task.label
@@ -312,7 +402,14 @@ impl BackgroundTasks {
         call: &CallbackToolInvocation,
         id: &str,
     ) -> ToolResult<Option<Arc<BackgroundCall>>> {
-        let Some(task) = self.calls.find(call.session_id, id) else {
+        let task = self.calls.find(call.session_id, id).or_else(|| {
+            call.terminal.as_ref()?;
+            lock(&self.terminal_results)
+                .get(id)
+                .filter(|task| task.session_id == call.session_id)
+                .cloned()
+        });
+        let Some(task) = task else {
             return Ok(None);
         };
         if call.terminal.as_ref().map(|caller| &caller.provider) != task.terminal.as_ref() {
@@ -342,13 +439,9 @@ fn same_agent(
     current: RunId,
     original: RunId,
 ) -> ToolResult<bool> {
-    let agents = RunAgentReader::new(reader);
-    Ok(agents
-        .read_agent(&session, &current)
-        .map_err(AgentToolError::failed)?
-        == agents
-            .read_agent(&session, &original)
-            .map_err(AgentToolError::failed)?)
+    RunAgentReader::new(reader)
+        .same_conversation(&session, &current, &original)
+        .map_err(AgentToolError::failed)
 }
 
 fn unknown(id: &str) -> AgentToolError {
@@ -372,21 +465,31 @@ fn mcp_result(result: AgentCallResult) -> BackgroundResult {
     }
 }
 
-async fn record_delivery(receipt: &AgentCallReceipt) {
-    if let Err(error) = receipt.delivered().await {
-        tracing::error!(%error, task_id = receipt.command_id(), "could not record task delivery");
-    }
+fn record_stop(receipt: &AgentCallReceipt) -> RecordStop {
+    let receipt = receipt.clone();
+    Box::new(move || {
+        let receipt = receipt.clone();
+        async move {
+            receipt
+                .request_stop()
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .boxed()
+    })
 }
 
 impl AgentCalls for BackgroundTasks {
     fn hold(&self, call: AgentCall) -> BoxFuture<'_, AgentCallResult> {
         async move {
-            let caller = self
-                .caller(call.session_id, call.run_id, None)
-                .await
-                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
             let receipt = call.receipt;
-            let origin = (call.session_id, receipt.server_name().to_owned());
+            let caller = match self.caller(call.session_id, call.run_id, None).await {
+                Ok(caller) => caller,
+                Err(error) => {
+                    receipt.complete().await?;
+                    return Err(McpError::internal_error(error.to_string(), None));
+                }
+            };
             let start = BackgroundStart {
                 id: receipt.command_id().to_owned(),
                 session_id: call.session_id,
@@ -395,18 +498,12 @@ impl AgentCalls for BackgroundTasks {
                 server: receipt.server_name().to_owned(),
                 tool: receipt.tool_name().to_owned(),
                 stop: call.stop,
+                record_stop: Some(record_stop(&receipt)),
                 survives_restart: false,
             };
             let result = if caller.handles {
-                self.hold_call(
-                    start,
-                    caller,
-                    origin,
-                    call.work,
-                    mcp_result,
-                    Some(receipt.clone()),
-                )
-                .await
+                self.hold_call(start, caller, call.work, mcp_result, Some(receipt.clone()))
+                    .await
             } else {
                 Ok(call.work.await)
             };
@@ -422,6 +519,12 @@ impl AgentCalls for BackgroundTasks {
     }
 
     fn resume(&self, call: AgentCall) -> BoxFuture<'_, ()> {
-        self.resume_mcp(call).boxed()
+        async move {
+            self.messages
+                .stop
+                .run_until_cancelled(self.resume_mcp(call))
+                .await;
+        }
+        .boxed()
     }
 }

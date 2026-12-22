@@ -35,6 +35,11 @@ pub enum SessionMessageKind {
         /// The turn's final reply or failure.
         body: String,
     },
+    /// A background call's notification, delivered verbatim to its own conversation.
+    TaskResult {
+        /// The task's status line and result.
+        body: String,
+    },
     /// The end of a wait whose call returned before the answer.
     WakeUp(SessionWaitEnd),
     /// A reminder in the receiving session's own time zone.

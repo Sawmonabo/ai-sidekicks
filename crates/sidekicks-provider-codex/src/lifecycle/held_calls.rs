@@ -39,7 +39,7 @@ impl CodexDriver {
         };
         for held in calls {
             if held.end_cause.is_some()
-                || (held.survives_restart && cause != ToolCallEndCause::Stopped)
+                || (held.survives_restart && cause == ToolCallEndCause::DaemonRestart)
             {
                 continue;
             }
@@ -48,7 +48,9 @@ impl CodexDriver {
                 .background_tasks
                 .find(session, held.task_id.as_str())
             {
-                task.stop.cancel();
+                task.request_stop()
+                    .await
+                    .map_err(|error| DriverError::Internal(error.into()))?;
                 tokio::time::timeout(Duration::from_secs(2), task.reported.cancelled())
                     .await
                     .map_err(internal)?;

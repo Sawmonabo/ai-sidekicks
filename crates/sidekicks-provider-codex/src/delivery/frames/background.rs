@@ -1,12 +1,15 @@
 //! Codex's completion carries the handle. Write it in order on the original call, then close
 //! the call on its own binding when the daemon has the real result.
 
+use std::error::Error;
 use std::sync::Arc;
 
-use sidekicks_contracts::event::declared_variants::ToolCallBackgroundedPayload;
+use sidekicks_contracts::event::declared_variants::{
+    ToolCallBackgroundedPayload, ToolCallEndCause,
+};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::callback_tools::tasks::BackgroundCall;
+use sidekicks_provider::callback_tools::tasks::{BackgroundCall, BackgroundResult};
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 
@@ -66,10 +69,23 @@ impl CodexFrameDelivery {
         let dispatch = Arc::clone(&self.dependencies.dispatch);
         record.service.dependencies().tasks.spawn(async move {
             let outcome = task.wait().await;
-            let duration = u64::try_from(task.started.elapsed().as_millis()).ok().and_then(SafeInt::new);
+            // Only startup can distinguish a requested stop from an ordinary restart.
+            if matches!(
+                &*outcome,
+                BackgroundResult::Stopped(ToolCallEndCause::DaemonStop)
+            ) {
+                return;
+            }
+            let duration = u64::try_from(task.started.elapsed().as_millis())
+                .ok()
+                .and_then(SafeInt::new);
             let delivery = outcome.close(task.session_id, &held, duration);
             if let Err(error) = dispatch.dispatch(delivery).await {
-                tracing::error!(%error, task_id = %task.id, "could not record a background tool result");
+                tracing::error!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    task_id = %task.id,
+                    "could not record a background tool result"
+                );
             }
             calls.reported(&task.id);
         });

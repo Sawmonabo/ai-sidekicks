@@ -33,7 +33,6 @@ use crate::app_server_protocol::{
 use crate::attachments::compose_codex_text_input;
 use crate::capabilities::read_codex_service_model_catalog;
 use crate::config_read::read_codex_config;
-use crate::lifecycle::views::CodexConversationView;
 use crate::output_speed::read_codex_declared_tier;
 use crate::pricing::CodexRecorderPricing;
 use crate::service::command::run_codex_command;
@@ -358,30 +357,8 @@ impl CodexDriver {
         name: String,
         is_automatic: bool,
     ) -> Result<(), DriverError> {
-        let (service, thread_id) = if let Some(CodexConversationView {
-            service, thread_id, ..
-        }) = self.sessions.views.conversation(session_id)
-        {
-            (service, thread_id)
-        } else {
-            let Some(leg) = self.read_session_leg(session_id).await? else {
-                return Ok(());
-            };
-            let Some(thread_id) = leg.resume_handle else {
-                return Ok(());
-            };
-            let service = self
-                .registry
-                .session_service(
-                    session_id,
-                    &leg.spawn_config.provider_account_id,
-                    CodexConversationHome::read(&leg.runtime_metadata),
-                )
-                .await?;
-            service
-                .ensure_started(service.dependencies().startup_timeout)
-                .await?;
-            (service, thread_id)
+        let Some((service, thread_id)) = self.session_conversation(session_id).await? else {
+            return Ok(());
         };
         let connection = service.connection()?;
         // A terminal can have named the conversation while the pass was running.

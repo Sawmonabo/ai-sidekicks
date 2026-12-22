@@ -81,9 +81,6 @@ impl SessionToolExecutor {
                 kind: SessionLinkKind::Asked,
             });
         }
-        self.actions
-            .tasks
-            .hold_ask(call, target, other.label(), ask)
-            .await
+        self.actions.tasks.hold_ask(call, ask).await
     }
 }

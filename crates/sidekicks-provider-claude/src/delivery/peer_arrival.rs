@@ -251,7 +251,8 @@ impl ClaudeHostedMessages {
                             turn.opening.push(id);
                         }
                     }
-                    SessionMessageKind::Answer { body } => item.body = Some(body),
+                    SessionMessageKind::Answer { body }
+                    | SessionMessageKind::TaskResult { body } => item.body = Some(body),
                     SessionMessageKind::WakeUp(_) | SessionMessageKind::Reminder { .. } => {}
                 }
             }

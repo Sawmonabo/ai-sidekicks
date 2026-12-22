@@ -34,7 +34,7 @@ static ANSWERER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_
     });
 
 /// The daemon's event tools and the gate for saved hooks.
-pub(super) const CODEX_HOOK_TOOLS: [HookTool; 6] = [
+pub(super) const CODEX_HOOK_TOOLS: [HookTool; 7] = [
     HookTool {
         name: "pre_tool_use",
         description: "Answers the daemon's hook before a tool call runs.",
@@ -59,6 +59,10 @@ pub(super) const CODEX_HOOK_TOOLS: [HookTool; 6] = [
         name: "subagent_stop",
         description: "Returns any background results still owed to a finishing helper.",
     },
+    HookTool {
+        name: "stop",
+        description: "Returns any background results still owed to a finishing agent.",
+    },
 ];
 
 /// The hooks a conversation calls through the daemon's tools.
@@ -72,6 +76,8 @@ pub(crate) enum CodexHook {
     PostModelRequest,
     /// A helper is about to finish its turn.
     SubagentStop,
+    /// An agent running in its own conversation is about to finish its turn.
+    Stop,
 }
 
 /// The tool hook events the daemon answers.
@@ -219,12 +225,13 @@ impl CodexHookEvent {
 
 impl CodexHook {
     /// One event for each tool on the hooks entry.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Tool(CodexHookEvent::PreToolUse),
         Self::Tool(CodexHookEvent::PostToolUse),
         Self::PreModelRequest,
         Self::PostModelRequest,
         Self::SubagentStop,
+        Self::Stop,
     ];
 
     /// The spelling Codex uses in a hook's config and event.
@@ -234,6 +241,7 @@ impl CodexHook {
             Self::PreModelRequest => "PreModelRequest",
             Self::PostModelRequest => "PostModelRequest",
             Self::SubagentStop => "SubagentStop",
+            Self::Stop => "Stop",
         }
     }
 
@@ -245,6 +253,7 @@ impl CodexHook {
             Self::PreModelRequest => &CODEX_HOOK_TOOLS[2],
             Self::PostModelRequest => &CODEX_HOOK_TOOLS[3],
             Self::SubagentStop => &CODEX_HOOK_TOOLS[5],
+            Self::Stop => &CODEX_HOOK_TOOLS[6],
         }
     }
 

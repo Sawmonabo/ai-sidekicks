@@ -125,7 +125,7 @@ pub(crate) async fn deliver_claude_session_message(
             *sender_level,
             hop_chain.as_slice(),
         ),
-        SessionMessageKind::Answer { body } => {
+        SessionMessageKind::Answer { body } | SessionMessageKind::TaskResult { body } => {
             (Cow::Borrowed(body.as_str()), PermissionLevel::Ask, &[][..])
         }
         SessionMessageKind::WakeUp(end) => (

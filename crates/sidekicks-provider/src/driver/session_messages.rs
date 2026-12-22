@@ -20,7 +20,7 @@ use crate::driver::contract::error::DriverError;
 pub const PERSON_CLOCK_TIME_FORMAT: &str = "%-I:%M %p";
 
 /// A text the daemon delivers into a session: another session's message, the wake-up of a wait,
-/// or a reminder coming due.
+/// a reminder coming due, or the result of the session's own background call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMessageDelivery {
     /// The receiving session.

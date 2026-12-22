@@ -118,6 +118,7 @@ static SELECT_HELD_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(|| {
   FROM session_events AS held
   WHERE held.session_id = @session_id
     AND held.type = '{backgrounded}'
+    AND (@task IS NULL OR json_extract(held.payload, '$.taskId') = @task)
 ),
 {lineage}
 SELECT background.payload,
@@ -176,12 +177,33 @@ pub fn read_held_tool_calls(
     session_id: &SessionId,
     opened_after: Option<i64>,
 ) -> rusqlite::Result<Vec<HeldToolCall>> {
+    held_calls(reader, session_id, opened_after, None)
+}
+
+/// Reads one task by its durable handle even if many newer calls have started in the session.
+pub fn read_held_task(
+    reader: &Connection,
+    session_id: &SessionId,
+    task: &str,
+) -> rusqlite::Result<Option<HeldToolCall>> {
+    Ok(held_calls(reader, session_id, None, Some(task))?
+        .into_iter()
+        .next())
+}
+
+fn held_calls(
+    reader: &Connection,
+    session_id: &SessionId,
+    opened_after: Option<i64>,
+    task: Option<&str>,
+) -> rusqlite::Result<Vec<HeldToolCall>> {
     reader
         .prepare_cached(&SELECT_HELD_TOOL_CALLS_SQL)?
         .query_map(
             named_params! {
                 "@session_id": session_id.text().as_str(),
                 "@opened_after": opened_after,
+                "@task": task,
             },
             |row| {
                 let held = text_column(row, 0, |text| {

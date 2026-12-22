@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::event::declared_variants::{ToolActivityPayload, ToolCallEndCause};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -15,6 +16,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::hand_over::canonical_transcript::shown_tool_result_body;
 use crate::port::held_tool_calls::HeldToolCall;
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 
@@ -34,6 +36,9 @@ struct Entry {
     delivered: bool,
 }
 
+/// Persists a server task's stop before sending it to the server.
+pub type RecordStop = Box<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
 /// The origin and cancellation signal of one inbound MCP call.
 pub struct BackgroundStart {
     /// Stable id shared with a server receipt where one exists.
@@ -52,6 +57,8 @@ pub struct BackgroundStart {
     pub tool: String,
     /// Cancels the underlying operation.
     pub stop: CancellationToken,
+    /// Present for a call with a durable receipt.
+    pub record_stop: Option<RecordStop>,
 }
 
 /// One call that has returned its handle to the model.
@@ -70,15 +77,18 @@ pub struct BackgroundCall {
     pub label: String,
     /// The start of the original foreground call.
     pub started: Instant,
-    /// Signals that the client should stop the underlying operation.
-    pub stop: CancellationToken,
+    stop: CancellationToken,
+    stopping: tokio::sync::Mutex<()>,
     /// Whether this call can be followed across daemon restarts.
     pub survives_restart: bool,
-    /// Released when the helper takes the notification, or when it exits.
+    /// Released when the calling agent takes the notification.
     pub notification_taken: CancellationToken,
+    /// Released when a child ends before taking the notification.
+    pub caller_ended: CancellationToken,
     /// Released when the tool row has been settled.
     pub reported: CancellationToken,
-    helper: bool,
+    child: bool,
+    record_stop: Option<RecordStop>,
     outcome: watch::Sender<Option<Arc<BackgroundResult>>>,
 }
 
@@ -93,27 +103,31 @@ pub enum BackgroundResult {
 }
 
 impl BackgroundCalls {
-    /// Registers a call before returning its handle. A terminal has no transcript row to write.
+    /// Registers a call before returning its handle. A recovered call has no live start time
+    /// and recovery already owns its closing row. A terminal has no transcript row to write.
     pub fn start(
         &self,
         call: BackgroundStart,
         terminal: Option<ProviderId>,
-        started: Instant,
-        helper: bool,
+        started: Option<Instant>,
+        child: bool,
     ) -> Arc<BackgroundCall> {
         let task = Arc::new(BackgroundCall {
             id: call.id,
             survives_restart: call.survives_restart,
             notification_taken: CancellationToken::new(),
+            caller_ended: CancellationToken::new(),
             reported: CancellationToken::new(),
             session_id: call.session_id,
             run_id: call.run_id,
             terminal,
             tool_call_id: call.tool_call_id,
             label: format!("{}/{}", call.server, call.tool),
-            started,
+            started: started.unwrap_or_else(Instant::now),
             stop: call.stop,
-            helper,
+            stopping: tokio::sync::Mutex::new(()),
+            child,
+            record_stop: call.record_stop,
             outcome: watch::Sender::new(None),
         });
         if task.terminal.is_some() {
@@ -123,7 +137,7 @@ impl BackgroundCalls {
             task.id.clone(),
             Entry {
                 task: Arc::clone(&task),
-                claimed: task.terminal.is_some(),
+                claimed: task.terminal.is_some() || started.is_none(),
                 delivered: false,
             },
         );
@@ -153,14 +167,23 @@ impl BackgroundCalls {
             })
     }
 
-    /// A run interrupted before it echoed a handle can no longer claim that row.
-    pub fn forget_unclaimed(&self, run: RunId) {
+    /// A child has no session queue to receive a result once it exits. A lead's calls continue.
+    pub fn end_run(&self, run: RunId) {
         lock(&self.0).retain(|_, entry| {
-            if entry.task.run_id == run && !entry.claimed {
-                entry.task.reported.cancel();
-                return !entry.delivered;
+            let task = &entry.task;
+            if task.run_id != run {
+                return true;
             }
-            true
+            if task.child && !entry.delivered {
+                task.caller_ended.cancel();
+                entry.delivered = true;
+            }
+            // A run interrupted before it echoed a handle can no longer claim that row.
+            if !entry.claimed {
+                entry.claimed = true;
+                task.reported.cancel();
+            }
+            !entry.delivered || !task.reported.is_cancelled()
         });
     }
 
@@ -186,8 +209,8 @@ impl BackgroundCalls {
         }
     }
 
-    /// A helper takes each answer once, as added context or at its last chance before finishing.
-    pub async fn take_helper_answers(&self, run: RunId, finishing: bool) -> String {
+    /// A child takes each answer once, as added context or at its last chance before finishing.
+    pub async fn take_child_answers(&self, run: RunId, finishing: bool) -> String {
         loop {
             let waiting = {
                 let mut entries = lock(&self.0);
@@ -195,7 +218,7 @@ impl BackgroundCalls {
                 let mut waiting = Vec::new();
                 entries.retain(|_, entry| {
                     let task = &entry.task;
-                    if task.run_id != run || !task.helper || entry.delivered {
+                    if task.run_id != run || !task.child || entry.delivered {
                         return true;
                     }
                     if let Some(outcome) = task.result() {
@@ -214,26 +237,46 @@ impl BackgroundCalls {
                 }
                 waiting
             };
-            // Keep a finishing helper alive until at least one result can continue it.
-            futures::future::select_all(waiting.iter().map(|task| Box::pin(task.wait()))).await;
+            // A server can refuse a stop. A retired route must still release its last hook.
+            futures::future::select_all(
+                waiting
+                    .iter()
+                    .map(|task| Box::pin(task.caller_ended.run_until_cancelled(task.wait()))),
+            )
+            .await;
         }
-    }
-
-    /// A helper whose route has ended cannot consume any more answers.
-    pub fn end_helper(&self, run: RunId) {
-        lock(&self.0).retain(|_, entry| {
-            if entry.task.run_id != run || !entry.task.helper {
-                return true;
-            }
-            entry.task.stop.cancel();
-            entry.task.notification_taken.cancel();
-            entry.delivered = true;
-            entry.claimed && !entry.task.reported.is_cancelled()
-        });
     }
 }
 
 impl BackgroundCall {
+    /// Requests a stop, reporting a receipt failure before the cancellation can be lost.
+    pub async fn request_stop(&self) -> Result<(), String> {
+        // A second request after a refusal must not leave an unconsumed stop for recovery.
+        let _guard = self.stopping.lock().await;
+        if self.stop.is_cancelled() || self.result().is_some() {
+            return Ok(());
+        }
+        if let Some(record) = &self.record_stop
+            && let Err(error) = record().await
+        {
+            // The result can commit between the check above and the receipt write.
+            if self.result().is_none() {
+                return Err(error);
+            }
+            return Ok(());
+        }
+        self.stop.cancel();
+        Ok(())
+    }
+
+    /// Waits for a local operation to be stopped, or its child run to end.
+    pub async fn stopped(&self) {
+        tokio::select! {
+            () = self.stop.cancelled() => {},
+            () = self.caller_ended.cancelled() => {},
+        }
+    }
+
     /// Makes the result visible to the transcript and any number of waiting tool calls.
     pub fn finish(&self, outcome: BackgroundResult) -> Arc<BackgroundResult> {
         let outcome = Arc::new(outcome);
@@ -266,7 +309,13 @@ impl BackgroundResult {
         match self {
             Self::Completed(body) => format!("{name} completed.\n{body}"),
             Self::Failed(body) => format!("{name} failed.\n{body}"),
-            Self::Stopped(_) => format!("{name} stopped."),
+            Self::Stopped(ToolCallEndCause::Stopped) => format!("{name} stopped."),
+            Self::Stopped(cause) => {
+                format!(
+                    "{name} stopped.\n{}",
+                    shown_tool_result_body("", Some(*cause))
+                )
+            }
         }
     }
 

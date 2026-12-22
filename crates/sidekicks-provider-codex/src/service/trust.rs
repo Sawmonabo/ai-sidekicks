@@ -271,6 +271,8 @@ mod tests {
             listed_row("postToolUse", "trusted"),
             listed_row("preModelRequest", "trusted"),
             listed_row("postModelRequest", "trusted"),
+            listed_row("subagentStop", "trusted"),
+            listed_row("stop", "trusted"),
         ],
         None
     )]

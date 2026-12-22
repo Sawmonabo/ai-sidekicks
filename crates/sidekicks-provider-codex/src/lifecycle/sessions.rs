@@ -35,6 +35,7 @@ use crate::DESCRIPTOR;
 use crate::run::turn_end_waiters::{CodexRecordExit, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::service::home::CodexConversationHome;
+use crate::service::supervisor::CodexService;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CodexError, CodexSessionSlotState};
 use crate::session::establishment::continuation::CodexHeldLeadContinue;
@@ -541,10 +542,37 @@ impl CodexDriver {
         .await
     }
 
-    /// The messages of a continue Codex holds in the session's conversation. A continue sends its
-    /// messages in one turn under the first one's id, so that id found on a listed turn means
-    /// every message was taken; a conversation Codex lists no turn of took none. Fails with
-    /// `CodexError::Transport` with no live record, and as the read fails.
+    /// Open the service of a live or stored conversation without starting another turn.
+    /// A session that has never run has no thread to query.
+    pub(super) async fn session_conversation(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<(Arc<CodexService>, String)>, DriverError> {
+        if let Some(view) = self.sessions.views.conversation(session_id) {
+            return Ok(Some((view.service, view.thread_id)));
+        }
+        let Some(leg) = self.read_session_leg(session_id).await? else {
+            return Ok(None);
+        };
+        let Some(thread_id) = leg.resume_handle else {
+            return Ok(None);
+        };
+        let service = self
+            .registry
+            .session_service(
+                session_id,
+                &leg.spawn_config.provider_account_id,
+                CodexConversationHome::read(&leg.runtime_metadata),
+            )
+            .await?;
+        service
+            .ensure_started(service.dependencies().startup_timeout)
+            .await?;
+        Ok(Some((service, thread_id)))
+    }
+
+    /// Look up a task result or a continue by the id of its first message. A continue sends
+    /// every message in one turn under that id. Fails if the conversation cannot be read.
     pub(crate) async fn find_taken_messages(
         &self,
         params: FindTakenMessagesParams,
@@ -552,16 +580,13 @@ impl CodexDriver {
         let Some(first) = params.message_ids.first() else {
             return Ok(TakenMessages { taken: Vec::new() });
         };
-        let inbound = self.sessions.slots.require_live(params.session_id)?;
-        let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-            thread_id: None,
-            reply,
-        })
-        .await?;
+        let Some((service, thread_id)) = self.session_conversation(params.session_id).await? else {
+            return Ok(TakenMessages { taken: Vec::new() });
+        };
         let first = first.to_string();
         let listing = find_codex_turn(
-            &*reading.connection?,
-            &reading.thread_id,
+            &*service.connection()?,
+            &thread_id,
             CodexSoughtMessage {
                 message_id: &first,
                 opener_id: None,
@@ -571,9 +596,15 @@ impl CodexDriver {
         .await?;
         let taken: Vec<QueueItemId> = match listing {
             CodexTurnListing::Listed { .. } => params.message_ids,
-            CodexTurnListing::Unlisted
-            | CodexTurnListing::Empty
-            | CodexTurnListing::Indeterminate => Vec::new(),
+            CodexTurnListing::Unlisted | CodexTurnListing::Empty => Vec::new(),
+            CodexTurnListing::Indeterminate => {
+                return Err(CodexError::Transport {
+                    detail: "Codex could not confirm whether the conversation took the message."
+                        .to_owned(),
+                    cause: None,
+                }
+                .into());
+            }
         };
         Ok(TakenMessages { taken })
     }

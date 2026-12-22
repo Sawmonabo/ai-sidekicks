@@ -9,12 +9,15 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, ProgressNotificationParam};
 use rmcp::service::ServiceError;
 use serde_json::Value;
+use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::callback_tools::tasks::BackgroundResult;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::statement::WriteStatement;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -124,6 +127,20 @@ impl AgentCallReceipt {
         self.0.claimed.can_resume.load(Ordering::Acquire)
     }
 
+    /// The original server and tool on a recorded background call. Fails on a receipt read error.
+    pub fn read_background_label(
+        reader: &rusqlite::Connection,
+        run: RunId,
+        command_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        Ok(
+            crate::command_receipts::read_step_receipt(reader, command_id)?
+                .filter(|(receipt, _)| receipt.run_id == run)
+                .and_then(|(receipt, _)| receipt.background)
+                .map(|call| format!("{}/{}", call.server, call.tool)),
+        )
+    }
+
     /// Records the handoff before the provider receives a handle.
     pub async fn background(&self) -> Result<(), ErrorData> {
         self.0
@@ -148,7 +165,40 @@ impl AgentCallReceipt {
         Ok(())
     }
 
-    /// Records a background result after the message queue accepted its idempotency key.
+    /// Recover an already recorded result without polling a server that may have expired it.
+    pub fn restore_result(&self, result: &BackgroundResult) {
+        *lock(&self.0.outcome) = Some(match result {
+            BackgroundResult::Completed(_) => CommandOutcome::Completed,
+            BackgroundResult::Failed(_) | BackgroundResult::Stopped(ToolCallEndCause::Stopped) => {
+                CommandOutcome::Failed
+            }
+            BackgroundResult::Stopped(_) => CommandOutcome::Unknown,
+        });
+    }
+
+    /// Ends the receipt in the notification's queue write, unless already settled or stopping.
+    pub fn delivery_statement(&self) -> Option<WriteStatement> {
+        let outcome = (*lock(&self.0.outcome))?;
+        Some(crate::command_receipts::hand_off_statement(
+            self.0.claimed.receipt_id,
+            outcome,
+        ))
+    }
+
+    /// Ends a call whose caller has gone, without claiming the result reached it.
+    pub async fn abandon(&self) -> Result<(), ErrorData> {
+        let outcome = *lock(&self.0.outcome);
+        if let Some(outcome) = outcome {
+            self.0
+                .store
+                .complete_at_session_close(self.0.claimed.receipt_id, outcome)
+                .await
+                .map_err(write_failed)?;
+        }
+        Ok(())
+    }
+
+    /// Records a background result after the agent's own hook took its notification.
     pub async fn delivered(&self) -> Result<(), ErrorData> {
         let outcome = *lock(&self.0.outcome);
         if let Some(outcome) = outcome {

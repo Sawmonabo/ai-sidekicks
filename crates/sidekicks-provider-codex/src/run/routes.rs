@@ -109,7 +109,7 @@ struct Routes {
     helpers: HashMap<RunId, CodexHelperRoute>,
     // By Codex's turn id, each live lead turn's session and run, which a hook call names its turn
     // by.
-    turn_runs: HashMap<String, CodexHookCallRun>,
+    turn_runs: HashMap<String, (String, CodexHookCallRun)>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
     goal_replaces: HashMap<SessionId, CodexGoalReplace>,
@@ -167,7 +167,7 @@ impl CodexRunRoutes {
 
     /// Forgets a run that ended, so nothing more is delivered for it.
     pub(crate) fn forget_run(&self, run_id: RunId) {
-        self.background_tasks.forget_unclaimed(run_id);
+        self.background_tasks.end_run(run_id);
         let mut routes = self.lock();
         routes.bindings.remove(&run_id);
         routes.output_speeds_for_turn.remove(&run_id);
@@ -221,11 +221,14 @@ impl CodexRunRoutes {
             .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)));
         self.lock().turn_runs.insert(
             turn_id.to_owned(),
-            CodexHookCallRun {
-                session_id: record.session_id,
-                run_id,
-                tools,
-            },
+            (
+                record.thread_id.clone(),
+                CodexHookCallRun {
+                    session_id: record.session_id,
+                    run_id,
+                    tools,
+                },
+            ),
         );
     }
 
@@ -247,8 +250,8 @@ impl CodexRunRoutes {
         routes
             .turn_runs
             .get(turn_id?)
-            .filter(|run| run.session_id == session_id)
-            .copied()
+            .filter(|(thread, run)| thread == thread_id && run.session_id == session_id)
+            .map(|(_, run)| *run)
     }
 
     /// Routes a helper's child run to the helper's own conversation `thread_id`, until the helper
@@ -298,7 +301,7 @@ impl CodexRunRoutes {
     pub(crate) fn retire_helper_run(&self, run_id: RunId) -> Option<CodexHelperRoute> {
         let route = self.lock().helpers.remove(&run_id)?;
         lock(&self.helper_holds).forget_thread(&route.thread_id);
-        self.background_tasks.end_helper(run_id);
+        self.background_tasks.end_run(run_id);
         Some(route)
     }
 
@@ -416,15 +419,16 @@ impl CodexRunRoutes {
         sessions.retain(|_, bound_session_id| *bound_session_id != session_id);
         helpers.retain(|run, helper| {
             if helper.session_id == session_id {
-                self.background_tasks.end_helper(*run);
+                self.background_tasks.end_run(*run);
                 return false;
             }
             true
         });
-        turn_runs.retain(|_, run| run.session_id != session_id);
+        turn_runs.retain(|_, (_, run)| run.session_id != session_id);
         bindings.retain(|run_id, binding| {
             let is_kept = binding.session_id != session_id;
             if !is_kept {
+                self.background_tasks.end_run(*run_id);
                 output_speeds_for_turn.remove(run_id);
             }
             is_kept

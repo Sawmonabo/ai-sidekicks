@@ -100,7 +100,7 @@ impl CodexPeerMessages {
                 compose_codex_wake_up_text(&message.sender_name, message.sender_session_id, end),
                 Vec::new(),
             ),
-            SessionMessageKind::Reminder { .. } => {
+            SessionMessageKind::Reminder { .. } | SessionMessageKind::TaskResult { .. } => {
                 self.publish(SessionMessageReading::Delivered {
                     message_id,
                     turn_record: None,
