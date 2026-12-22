@@ -36,18 +36,28 @@ use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use crate::sign_in::address_digest::ServerAddressDigest;
 
 /// The distinct statements the binding store keeps prepared on each read connection.
-pub const MCP_BINDING_STORE_STATEMENT_CAPACITY: usize = 5;
+pub const MCP_BINDING_STORE_STATEMENT_CAPACITY: usize = 6;
 
 /// The scopes of a server the provider brings itself, a connector and an organization's server,
 /// whose per-project switch the daemon keeps in `mcp_project_server_switches`.
 pub(crate) const PROJECT_SWITCH_SCOPES: [McpBindingScope; 2] =
     [McpBindingScope::Connector, McpBindingScope::Managed];
 
-static PROVIDER_BINDINGS_SQL: &str =
-    "SELECT scope, scope_ref, scope_place, server_name, enabled_override, native_tool_baseline_json, has_secret_args
-  FROM mcp_server_bindings
-  WHERE provider = @provider
-  ORDER BY scope, scope_ref, scope_place, server_name";
+// The pending receipt protects a new secret before the provider writes it. A refused or
+// unlanded write leaves the previous binding untouched, even for a first declaration.
+static PROVIDER_BINDINGS_SQL: &str = "WITH pending AS (
+       SELECT DISTINCT scope, scope_ref, scope_place, server_name, has_secret_args
+       FROM mcp_mutation_receipts
+       WHERE provider = @provider AND response_json IS NULL AND has_secret_args = 1
+     ), saved AS (
+       SELECT scope, scope_ref, scope_place, server_name, enabled_override,
+              native_tool_baseline_json, has_secret_args
+       FROM mcp_server_bindings WHERE provider = @provider
+     )
+     SELECT scope, scope_ref, scope_place, server_name, enabled_override,
+            native_tool_baseline_json, coalesce(pending.has_secret_args, saved.has_secret_args)
+     FROM saved FULL JOIN pending USING (scope, scope_ref, scope_place, server_name)
+     ORDER BY scope, scope_ref, scope_place, server_name";
 
 static PROVIDER_LAST_DECLARED_DIGESTS_SQL: &str =
     "SELECT scope, scope_ref, scope_place, server_name, last_declared_address_digest
@@ -188,6 +198,8 @@ pub(crate) struct McpStoredBinding {
 /// What the store keeps for one provider's bindings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct McpStoredBindings {
+    /// Advances before secret arguments can reach a provider, even during a short-lived change.
+    pub(crate) secret_revision: u64,
     /// Each binding with a row, by its key.
     pub(crate) bindings: HashMap<McpBindingKey, McpStoredBinding>,
 }
@@ -265,8 +277,12 @@ impl McpBindingStore {
         let provider = provider.clone();
         self.reads
             .read(ReadLength::Short, move |connection| {
-                let mut stored = McpStoredBindings::default();
-                let mut statement = connection.prepare_cached(PROVIDER_BINDINGS_SQL)?;
+                let snapshot = connection.unchecked_transaction()?;
+                let secret_revision = snapshot.prepare_cached(
+                    "SELECT coalesce((SELECT revision FROM mcp_secret_revisions WHERE provider=?1), 0)",
+                )?.query_row([provider.as_str()], |row| row.get(0))?;
+                let mut stored = McpStoredBindings { secret_revision, bindings: HashMap::new() };
+                let mut statement = snapshot.prepare_cached(PROVIDER_BINDINGS_SQL)?;
                 let mut rows = statement.query(named_params! { "@provider": provider.as_str() })?;
                 while let Some(row) = rows.next()? {
                     let key = read_key(&provider, row)?;
@@ -280,7 +296,7 @@ impl McpBindingStore {
                     };
                     stored.bindings.insert(key, binding);
                 }
-                let mut statement = connection.prepare_cached(PROVIDER_TOOL_OVERRIDES_SQL)?;
+                let mut statement = snapshot.prepare_cached(PROVIDER_TOOL_OVERRIDES_SQL)?;
                 let mut rows = statement.query(named_params! { "@provider": provider.as_str() })?;
                 while let Some(row) = rows.next()? {
                     let tool_override = McpToolOverride {
@@ -297,7 +313,7 @@ impl McpBindingStore {
                         .tool_overrides
                         .push(tool_override);
                 }
-                let mut statement = connection.prepare_cached(PROVIDER_PROJECT_SWITCHES_SQL)?;
+                let mut statement = snapshot.prepare_cached(PROVIDER_PROJECT_SWITCHES_SQL)?;
                 let mut rows = statement.query(named_params! { "@provider": provider.as_str() })?;
                 while let Some(row) = rows.next()? {
                     let project_id = text_column(row, 4, |text| ProjectId::new(&text))?;
@@ -621,7 +637,7 @@ impl McpToolChange {
     }
 }
 
-/// Arms redaction before a secret can reach a provider and clears it only after a replacement.
+/// Saves the new argument visibility in the same transaction that settles the receipt.
 pub(crate) fn secret_args_statement(key: &McpBindingKey, has_secret_args: bool) -> WriteStatement {
     let mut bindings = key_bindings(key);
     bindings.push((Cow::Borrowed("@secret"), SqliteValue::from(has_secret_args)));

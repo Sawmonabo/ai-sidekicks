@@ -27,7 +27,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
-use crate::binding::store::{McpBindingKey, McpToolChange, read_key, secret_args_statement};
+use crate::binding::store::{McpBindingKey, McpToolChange, read_key};
 use crate::mutation::service::McpProjectRule;
 use crate::schema::McpMutationReceiptStatus;
 
@@ -361,7 +361,16 @@ impl McpMutationReceipts {
         };
         let mut statements = vec![prune, insert];
         if intent.has_secret_args == Some(true) {
-            statements.push(secret_args_statement(binding, true));
+            statements.push(WriteStatement {
+                sql: "INSERT INTO mcp_secret_revisions(provider, revision) VALUES (@provider, 1)
+                      ON CONFLICT(provider) DO UPDATE SET revision = revision + 1"
+                    .into(),
+                bindings: StatementBindings::Named(vec![text_binding(
+                    "@provider",
+                    binding.provider.as_str(),
+                )]),
+                expected_row_count: Some(1),
+            });
         }
         self.write(statements).await
     }

@@ -243,6 +243,17 @@ CREATE TABLE mcp_mutation_receipts (
   CHECK(scope IN ({scopes_with_place}) OR scope_place = '')
 ) STRICT;
 
+-- A read across a new secret must hide arguments even if that secret was replaced or removed
+-- again before the provider answered. This counter survives pruning of committed receipts.
+CREATE TABLE mcp_secret_revisions (
+  provider  TEXT PRIMARY KEY,
+  revision  INTEGER NOT NULL CHECK(revision > 0)
+) STRICT;
+
+CREATE INDEX mcp_pending_secret_args
+  ON mcp_mutation_receipts(provider, scope, scope_ref, scope_place, server_name)
+  WHERE response_json IS NULL AND has_secret_args = 1;
+
 -- ---------------------------------------------------------------------------
 -- mcp_receipt_key_pin: the keyed hash of a fixed label under the receipt key the credential
 -- store holds, never the key, which tells that key from another. One row, written when a key is
