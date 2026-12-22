@@ -287,6 +287,7 @@ impl ClaudeSessionTask {
             return false;
         }
         let observation = &routed.frame.observation;
+        live.observe_mcp_tool_calls(observation, routed.is_turn_ending);
         let is_turn_ending = routed.is_turn_ending;
         let (frame_kind, text) = (observation.frame_kind.as_str(), routed.frame.text.as_str());
         services
@@ -565,7 +566,10 @@ impl ClaudeSessionTask {
                 // this task reads.
                 let controls = Arc::clone(&services.controls);
                 let live = Arc::clone(live);
-                tokio::spawn(async move { controls.follow_settings_change(&live).await });
+                tokio::spawn(async move {
+                    controls.follow_settings_change(&live).await;
+                    live.refresh_mcp_settings().await;
+                });
             }
             ClaudeRequestRoute::DeliveryNotes {
                 request_id,
@@ -702,7 +706,7 @@ impl ClaudeSessionTask {
                     dialog: claude_dialog_session(live, &running_model),
                     channel: Arc::clone(&live.channel),
                     tool_server_calls: &self.tool_server_calls,
-                    tool_servers: live.tool_servers.clone(),
+                    live,
                 };
                 services.requests.take_request(&session, event).await;
             }

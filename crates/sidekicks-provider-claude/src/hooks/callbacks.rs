@@ -526,7 +526,7 @@ pub(crate) fn route_claude_request(
         },
         RegisteredHook::QuestionBridge => pass_off_level(PermissionLevel::Sandboxed, request),
         RegisteredHook::PermissionDenied => pass_off_level(PermissionLevel::Reviewed, request),
-        RegisteredHook::ReadJobsAtStop => {
+        RegisteredHook::ReadJobsAtStop | RegisteredHook::McpToolCheck => {
             ClaudeRequestRoute::Forward(ClaudeInboundRequestEvent::Request(request))
         }
     };

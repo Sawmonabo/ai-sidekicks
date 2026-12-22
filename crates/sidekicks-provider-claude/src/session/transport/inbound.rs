@@ -59,12 +59,26 @@ pub(crate) enum ClaudeInboundRequestBody {
     },
 }
 
+/// The original server name on a tool call, independent of the delivered tool name.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClaudeAskServer {
+    /// The provider's name of the server.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) name: Option<String>,
+    /// The source of this specific tool, including SDK and native entries of the same name.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) source: Option<String>,
+}
+
 /// The members of a `can_use_tool` request a tool ask reads.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeToolUseAsk {
     /// The tool.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) tool_name: Option<String>,
+    /// The original MCP server when this ask names one.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) mcp_server: Option<ClaudeAskServer>,
     /// The call's input, relayed as sent.
     #[serde(default)]
     pub(crate) input: Option<Box<RawValue>>,
@@ -137,6 +151,9 @@ pub(crate) struct ClaudeElicitation {
     /// `form` or `url`, as the server sent it.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) mode: Option<String>,
+    /// Where the person completes a URL elicitation.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) url: Option<String>,
     /// The form's fields, the server's `requestedSchema` as sent.
     #[serde(default)]
     pub(crate) requested_schema: Option<Box<RawValue>>,
@@ -230,6 +247,7 @@ struct PendingRequest {
 }
 
 lenient_object!(
+    ClaudeAskServer,
     ClaudeToolUseAsk,
     ClaudeHookCallback,
     ClaudeUserDialog,

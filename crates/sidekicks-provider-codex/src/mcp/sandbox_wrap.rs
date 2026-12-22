@@ -202,7 +202,14 @@ pub(crate) fn wrap_codex_stdio_server(
         &wrap.profile_name,
         wrap.profile.clone(),
         &wrap.worktree,
-        &server_variable_names(&declared_names),
+        &server_variable_names(
+            &declared_names,
+            if sidekicks_platforms::distribution_of(&wrap.service_home).is_some() {
+                PathRules::Posix
+            } else {
+                PathRules::NATIVE
+            },
+        ),
     );
     wrapped_arguments.push(command.clone());
     wrapped_arguments.extend(arguments);
@@ -211,7 +218,7 @@ pub(crate) fn wrap_codex_stdio_server(
         Some(Value::Object(environment)) => environment.clone(),
         _ => Map::new(),
     };
-    let service_home = wrap.service_home.to_string_lossy().into_owned();
+    let service_home = sidekicks_platforms::wsl::process_path(&wrap.service_home);
     for name in DESCRIPTOR.credential_home_environment_names {
         environment.insert((*name).to_owned(), Value::String(service_home.clone()));
     }
@@ -220,8 +227,8 @@ pub(crate) fn wrap_codex_stdio_server(
 }
 
 /// Codex's default stdio environment, the CA bundle variables and the names the entry declares.
-pub(super) fn server_variable_names(declared: &[String]) -> BTreeSet<&str> {
-    let defaults = match PathRules::NATIVE {
+pub(super) fn server_variable_names(declared: &[String], rules: PathRules) -> BTreeSet<&str> {
+    let defaults = match rules {
         PathRules::Posix => CODEX_POSIX_SERVER_VARIABLES,
         PathRules::Windows => CODEX_WINDOWS_SERVER_VARIABLES,
     };

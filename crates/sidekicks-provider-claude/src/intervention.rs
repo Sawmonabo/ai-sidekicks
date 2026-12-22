@@ -252,15 +252,15 @@ impl ClaudeInterventions {
             .map(str::to_owned)
     }
 
-    /// The thread of `session_id`'s stream that made the daemon's tool call `call_id`; `None` when
+    /// The thread of `session_id`'s stream that made the MCP tool call `call_id`; `None` when
     /// the stream made no such call, or answered it already.
-    pub(crate) fn daemon_tool_call_thread(
+    pub(crate) fn mcp_tool_call_thread(
         &self,
         session_id: SessionId,
         call_id: &str,
     ) -> Option<ClaudeToolCallThread> {
         let band = lock(&self.routing_bands).get(&session_id).cloned()?;
-        lock(&band).daemon_tool_calls.get(call_id).cloned()
+        lock(&band).mcp_tool_calls.get(call_id).cloned()
     }
 
     /// Forgets a session whose process is gone: its held steers are dropped unwritten, the queue

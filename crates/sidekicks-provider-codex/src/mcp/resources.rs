@@ -11,7 +11,7 @@ use super::config::server_entry::{
 use super::sandbox_wrap::server_variable_names;
 use super::sign_in::CodexServerEntryReader;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::session::id::SessionId;
@@ -67,88 +67,13 @@ impl CodexDriver {
             .read(&binding, root_folder.as_deref())
             .await?
             .ok_or_else(unavailable)?;
-        let values = |key: &str| -> Result<BTreeMap<String, String>, DriverError> {
-            Ok(entry
-                .get(key)
-                .filter(|value| !value.is_null())
-                .map(BTreeMap::deserialize)
-                .transpose()
-                .map_err(|_| unavailable())?
-                .unwrap_or_default())
-        };
-        let distribution = guest.as_ref().map(|guest| guest.place.clone());
-        let rules = if distribution.is_some() {
-            PathRules::Posix
-        } else {
-            PathRules::NATIVE
-        };
-        let variable = |name: &str| rules.environment_value(&environment, name);
-        if let Some(program) = entry.get(COMMAND_MEMBER).and_then(Value::as_str) {
-            let declared = read_stdio_variable_names(&entry).ok_or_else(unavailable)?;
-            let inherited = server_variable_names(&declared)
-                .into_iter()
-                .filter_map(|name| variable(name).map(|value| (name.to_owned(), value.to_owned())))
-                .collect();
-            let arguments = entry
-                .get(ARGS_MEMBER)
-                .filter(|value| !value.is_null())
-                .map(Vec::deserialize)
-                .transpose()
-                .map_err(|_| unavailable())?
-                .unwrap_or_default();
-            let folder = entry.get(CWD_MEMBER).and_then(Value::as_str).map_or_else(
-                || working_folder.clone(),
-                |path| {
-                    if rules.is_absolute(path) {
-                        return std::path::PathBuf::from(path);
-                    }
-                    let place = distribution
-                        .clone()
-                        .map(sidekicks_contracts::place::Place::Wsl);
-                    sidekicks_workspace::wsl::join(place.as_ref(), &working_folder, path)
-                },
-            );
-            return Ok(McpServerReach::Stdio {
-                distribution,
-                program: program.to_owned(),
-                arguments,
-                working_folder: Some(folder),
-                process_environment: inherited,
-                server_environment: values(ENV_MEMBER)?.into_iter().collect(),
-            });
-        }
-        if entry
-            .get(HTTP_HEADERS_HELPER_MEMBER)
-            .is_some_and(|helper| !helper.is_null())
-        {
-            return Err(unavailable());
-        }
-        let address = entry
-            .get(URL_MEMBER)
-            .and_then(Value::as_str)
-            .and_then(McpServerAddress::new)
-            .ok_or_else(unavailable)?;
-        let mut headers = values(HTTP_HEADERS_MEMBER)?;
-        for (header, name) in values(ENV_HTTP_HEADERS_MEMBER)? {
-            if let Some(value) = variable(&name) {
-                headers.insert(header, value.to_owned());
-            }
-        }
-        let token = match entry
-            .get(BEARER_TOKEN_ENV_VAR_MEMBER)
-            .and_then(Value::as_str)
-        {
-            Some(name) => Some(variable(name).ok_or_else(unavailable)?),
-            None => entry.get(BEARER_TOKEN_MEMBER).and_then(Value::as_str),
-        };
-        if let Some(token) = token {
-            headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
-        }
-        Ok(McpServerReach::Address {
-            distribution,
-            address,
-            headers: headers.into_iter().collect(),
-        })
+        effective_reach(
+            &entry,
+            &binding,
+            &working_folder,
+            &environment,
+            guest.as_deref(),
+        )
     }
 
     /// The resources Codex lists for `server_name` on `session_id`'s live conversation, every
@@ -166,6 +91,10 @@ impl CodexDriver {
             CodexLifecycleCall::ReadConversation { reply }
         })
         .await?;
+        let wire_name = conversation.proxy.as_ref().map_or_else(
+            || server_name.as_str().to_owned(),
+            |proxy| proxy.wire_name(&server_name),
+        );
         let connection = conversation.connection?;
         let mut resources = Vec::new();
         let mut is_listed = false;
@@ -173,14 +102,11 @@ impl CodexDriver {
         let is_every_page_read = list_codex_mcp_server_status_pages(
             &connection,
             Some(&conversation.thread_id),
-            Some(server_name.as_str()),
+            Some(&wire_name),
             McpServerStatusDetail::Full,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {
                 Ok(rows) => {
-                    for row in rows
-                        .into_iter()
-                        .filter(|row| row.name == server_name.as_str())
-                    {
+                    for row in rows.into_iter().filter(|row| row.name == wire_name) {
                         is_listed = true;
                         resources.extend(
                             row.resources
@@ -223,6 +149,10 @@ impl CodexDriver {
             CodexLifecycleCall::ReadConversation { reply }
         })
         .await?;
+        let wire_name = conversation.proxy.as_ref().map_or_else(
+            || server_name.as_str().to_owned(),
+            |proxy| proxy.wire_name(&server_name),
+        );
         let connection = conversation.connection?;
         // The read's own refusal of an unknown server carries no code to read, so the list for the
         // name says whether the conversation runs it.
@@ -231,10 +161,10 @@ impl CodexDriver {
         list_codex_mcp_server_status_pages(
             &connection,
             Some(&conversation.thread_id),
-            Some(server_name.as_str()),
+            Some(&wire_name),
             McpServerStatusDetail::ToolsAndAuthOnly,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {
-                Ok(rows) => is_listed |= rows.iter().any(|row| row.name == server_name.as_str()),
+                Ok(rows) => is_listed |= rows.iter().any(|row| row.name == wire_name),
                 Err(_) => is_page_unread = true,
             },
         )
@@ -253,7 +183,7 @@ impl CodexDriver {
                 &McpResourceReadParams {
                     thread_id: Some(conversation.thread_id),
                     origin_call_id: None,
-                    server: server_name.as_str().to_owned(),
+                    server: wire_name,
                     uri,
                     connector_id: None,
                     target: None,
@@ -269,4 +199,98 @@ impl CodexDriver {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(McpResourceReadSource::Read(contents))
     }
+}
+
+/// Resolves the final entry, including a sandbox wrapper, using only this conversation's
+/// environment. A malformed entry or an unavailable credential leaves no usable route.
+pub(super) fn effective_reach(
+    entry: &Map<String, Value>,
+    binding: &sidekicks_contracts::mcp::server::McpServerBindingRef,
+    working_folder: &std::path::Path,
+    environment: &[(String, String)],
+    guest: Option<&sidekicks_provider::wsl::GuestHome>,
+) -> Result<McpServerReach, DriverError> {
+    let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
+    let values = |key: &str| -> Result<BTreeMap<String, String>, DriverError> {
+        Ok(entry
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(BTreeMap::deserialize)
+            .transpose()
+            .map_err(|_| unavailable())?
+            .unwrap_or_default())
+    };
+    let distribution = guest.map(|guest| guest.place.clone());
+    let rules = if distribution.is_some() {
+        PathRules::Posix
+    } else {
+        PathRules::NATIVE
+    };
+    let variable = |name: &str| rules.environment_value(environment, name);
+    if let Some(program) = entry.get(COMMAND_MEMBER).and_then(Value::as_str) {
+        let declared = read_stdio_variable_names(entry).ok_or_else(unavailable)?;
+        let inherited = server_variable_names(&declared, rules)
+            .into_iter()
+            .filter_map(|name| variable(name).map(|value| (name.to_owned(), value.to_owned())))
+            .collect();
+        let arguments = entry
+            .get(ARGS_MEMBER)
+            .filter(|value| !value.is_null())
+            .map(Vec::deserialize)
+            .transpose()
+            .map_err(|_| unavailable())?
+            .unwrap_or_default();
+        let folder = entry.get(CWD_MEMBER).and_then(Value::as_str).map_or_else(
+            || working_folder.to_owned(),
+            |path| {
+                if rules.is_absolute(path) {
+                    return std::path::PathBuf::from(path);
+                }
+                let place = distribution
+                    .clone()
+                    .map(sidekicks_contracts::place::Place::Wsl);
+                sidekicks_workspace::wsl::join(place.as_ref(), working_folder, path)
+            },
+        );
+        return Ok(McpServerReach::Stdio {
+            distribution,
+            program: program.to_owned(),
+            arguments,
+            working_folder: Some(folder),
+            process_environment: inherited,
+            server_environment: values(ENV_MEMBER)?.into_iter().collect(),
+        });
+    }
+    if entry
+        .get(HTTP_HEADERS_HELPER_MEMBER)
+        .is_some_and(|helper| !helper.is_null())
+    {
+        return Err(unavailable());
+    }
+    let address = entry
+        .get(URL_MEMBER)
+        .and_then(Value::as_str)
+        .and_then(McpServerAddress::new)
+        .ok_or_else(unavailable)?;
+    let mut headers = values(HTTP_HEADERS_MEMBER)?;
+    for (header, name) in values(ENV_HTTP_HEADERS_MEMBER)? {
+        if let Some(value) = variable(&name) {
+            headers.insert(header, value.to_owned());
+        }
+    }
+    let token = match entry
+        .get(BEARER_TOKEN_ENV_VAR_MEMBER)
+        .and_then(Value::as_str)
+    {
+        Some(name) => Some(variable(name).ok_or_else(unavailable)?),
+        None => entry.get(BEARER_TOKEN_MEMBER).and_then(Value::as_str),
+    };
+    if let Some(token) = token {
+        headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+    }
+    Ok(McpServerReach::Address {
+        distribution,
+        address,
+        headers: headers.into_iter().collect(),
+    })
 }

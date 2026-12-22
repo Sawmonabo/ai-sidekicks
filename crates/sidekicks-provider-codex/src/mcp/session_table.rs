@@ -33,7 +33,8 @@ use crate::thread::settings::memories::is_codex_legacy_memories_key_set;
 use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
 use crate::thread::settings::{CodexThreadSettings, MCP_SERVERS_KEY};
 
-const APPS_KEY: &str = "apps";
+/// Codex’s per-app configuration table.
+pub(super) const APPS_KEY: &str = "apps";
 
 /// The servers one call's `config/read` loads, by name, each with its entry's members, values
 /// included, and the approval members each server carries in the service's config for no folder,
@@ -45,7 +46,8 @@ pub(crate) struct CodexLoadedServers {
     pub(crate) daybreak_enabled: Option<bool>,
     servers: BTreeMap<String, McpServerEntry>,
     home_approvals: Map<String, Value>,
-    connector_approvals: Map<String, Value>,
+    /// Per-app native switches and approvals submitted with this call.
+    pub(super) connector_approvals: Map<String, Value>,
     plugins: Vec<InstalledServers>,
     plugin_switches: Map<String, Value>,
     // Whether one of the read's layers sets the memories feature's legacy name.
@@ -135,16 +137,24 @@ impl CodexLoadedServers {
         }
     }
 
-    /// Switches a plugin's server at the plugin key. Only a sandboxed stdio command needs a
-    /// replacement transport in the top-level table, with the original disabled.
+    /// Local plugin commands can be sandboxed and routed at the top level. Codex keeps
+    /// address entries so a plugin's own OAuth sign-in stays with the account that made it.
     pub(crate) async fn switch_plugins(
         &mut self,
         home: &Path,
         settings: &CodexThreadSettings,
         wrap: Option<&CodexSandboxWrap>,
+        policy: &super::proxy::RoutingPolicy,
+        overrides: &sidekicks_provider::driver::mcp_server::status::McpToolOverrides,
         servers: &mut Map<String, Value>,
-    ) {
-        let declarations = if wrap.is_some() {
+    ) -> Result<(), crate::session::errors::CodexError> {
+        if !settings.tool_servers.iter().any(|selected| {
+            selected.is_enabled && matches!(selected.binding, McpServerBindingRef::Plugin { .. })
+        }) {
+            return Ok(());
+        }
+        let inspect = wrap.is_some() || policy.front_plugins || !overrides.is_empty();
+        let declarations = if inspect && !self.plugins.is_empty() {
             crate::mcp::config::plugins::server_entries(home, &self.plugins).await
         } else {
             Vec::new()
@@ -175,25 +185,44 @@ impl CodexLoadedServers {
             else {
                 continue;
             };
-            if let Some(wrap) = wrap {
+            let mut native = None;
+            if inspect {
                 let Some(server) = declarations.iter().find(|server| {
                     server.plugin_key == plugin.id && server.declaration.binding == selected.binding
                 }) else {
                     continue;
                 };
                 let entry = server.compose_codex_entry();
-                if entry.contains_key(COMMAND_MEMBER) {
-                    servers.insert(
-                        name.to_owned(),
-                        Value::Object(wrap_codex_stdio_server(wrap, &entry)),
-                    );
+                if entry.contains_key(COMMAND_MEMBER) && (wrap.is_some() || policy.front_plugins) {
+                    if !policy.allows_plugin(server)
+                        || (sidekicks_platforms::distribution_of(home).is_some()
+                            && server.declaration.names_windows_program())
+                    {
+                        continue;
+                    }
+                    // An existing table under that name would merge its own transport.
+                    // Route composition handles the collision before Codex sees the table.
+                    let entry = if let Some(wrap) = wrap {
+                        wrap_codex_stdio_server(wrap, &entry)
+                    } else {
+                        entry
+                    };
+                    servers.insert(name.to_owned(), Value::Object(entry));
                     continue;
                 }
+                native = Some(entry);
             }
             if let Some(entry) = self.plugin_switches.get_mut(&plugin.id) {
-                entry[MCP_SERVERS_KEY][name][ENTRY_SWITCH_MEMBER] = Value::Bool(true);
+                let server = &mut entry[MCP_SERVERS_KEY][name];
+                server[ENTRY_SWITCH_MEMBER] = Value::Bool(true);
+                if let Some(changes) = overrides.get(server_name)
+                    && let Some(entry) = server.as_object_mut()
+                {
+                    super::config::tools::apply_session_overrides(entry, native.as_ref(), changes)?;
+                }
             }
         }
+        Ok(())
     }
 
     /// Merges only the plugin server switches, preserving the session pack's exclusions.
@@ -273,12 +302,22 @@ impl CodexLoadedServers {
         self.servers.get(name)
     }
 
-    fn is_loaded(&self, name: &str) -> bool {
+    /// Whether a top-level entry already exists under this name.
+    pub(super) fn is_loaded(&self, name: &str) -> bool {
         self.servers.contains_key(name)
     }
 
     fn names(&self) -> impl Iterator<Item = &str> {
         self.servers.keys().map(String::as_str)
+    }
+
+    /// Whether an alias would capture a server Codex already knows by that name.
+    pub(super) fn owns_name(&self, name: &str) -> bool {
+        self.is_loaded(name)
+            || self
+                .plugins
+                .iter()
+                .any(|plugin| plugin.servers.contains(name))
     }
 
     /// A table that switches off every server the driver can control for a conversation.
@@ -304,14 +343,17 @@ pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> 
         return servers;
     }
     for binding in switched_on_here(table.tool_servers, table.repository_root) {
-        if matches!(binding, McpServerBindingRef::Plugin { .. }) {
+        if matches!(
+            binding,
+            McpServerBindingRef::Plugin { .. } | McpServerBindingRef::Connector { .. }
+        ) {
             continue;
         }
         let name = binding.server_name().as_str();
         if is_kept_by_codex(name) {
             continue;
         }
-        if table.loaded.is_loaded(name) {
+        if table.loaded.is_loaded(name) && !matches!(binding, McpServerBindingRef::Local { .. }) {
             let mut members = Map::new();
             if let Some((wrap, entry)) = table.sandbox_wrap.zip(table.loaded.entry(name))
                 && entry.members().contains_key(COMMAND_MEMBER)
@@ -362,8 +404,10 @@ pub(crate) fn codex_unloaded_bindings<'servers>(
 ) -> impl Iterator<Item = &'servers McpServerBindingRef> {
     switched_on_here(tool_servers, repository_root).filter(|binding| {
         let name = binding.server_name().as_str();
-        !matches!(binding, McpServerBindingRef::Plugin { .. })
-            && !loaded.is_loaded(name)
+        !matches!(
+            binding,
+            McpServerBindingRef::Plugin { .. } | McpServerBindingRef::Connector { .. }
+        ) && (!loaded.is_loaded(name) || matches!(binding, McpServerBindingRef::Local { .. }))
             && !is_kept_by_codex(name)
     })
 }
@@ -382,9 +426,8 @@ pub(crate) fn is_run_by_codex_table(
             .any(|binding| binding.server_name().as_str() == name)
 }
 
-// Each binding of `tool_servers` the person switched on that applies in `repository_root`: a
-// `local` or `project` binding only where its root is that repository's.
-fn switched_on_here<'servers>(
+/// Each binding switched on for this repository, including private project declarations.
+pub(super) fn switched_on_here<'servers>(
     tool_servers: &'servers [SessionToolServer],
     repository_root: &Path,
 ) -> impl Iterator<Item = &'servers McpServerBindingRef> {
@@ -425,8 +468,8 @@ fn into_members(value: Value) -> Map<String, Value> {
     }
 }
 
-// Whether Codex keeps `name` for a server of its own; a name no server name can hold is not one.
-fn is_kept_by_codex(name: &str) -> bool {
+/// Whether Codex keeps this name for a server of its own.
+pub(super) fn is_kept_by_codex(name: &str) -> bool {
     McpServerName::new(name.to_owned()).is_ok_and(|name| {
         CODEX_MCP_SERVER_NAMES.check(&name) == Err(McpServerNameRefusal::KeptByProvider)
     })
@@ -490,7 +533,7 @@ mod tests {
                 "disabled": { "enabled": false },
                 "omitted": { "enabled": false },
                 "docs": { "command": "docs-server", "args": ["--stdio"], "enabled": true },
-                "local": { "enabled": true },
+                "local": { "command":"docs-server", "args":["--stdio"], "enabled": true },
                 "foreign-local": { "enabled": false },
                 "foreign-project": { "enabled": false },
                 "sidekicks": daemon_entry(),

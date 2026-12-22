@@ -57,6 +57,15 @@ pub(crate) enum CodexLifecycleCall {
         /// Where when the conversation takes the set goes; `Applied` once its fork runs.
         reply: oneshot::Sender<McpSessionSwitch>,
     },
+    /// Starts a native reconnect for a server on the specified live binding.
+    ReconnectServer {
+        /// The leg carrying the connection.
+        binding_id: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
+        /// The declaration whose server should be reconnected.
+        binding: sidekicks_contracts::mcp::server::McpServerBindingRef,
+        /// Acknowledges the request once the fork is owed.
+        reply: oneshot::Sender<Result<(), CodexError>>,
+    },
     /// Changes the memory settings the next conversation takes.
     MoveMemory {
         /// An unset value restores provider defaults after a failed store.
@@ -138,6 +147,8 @@ pub(crate) struct CodexRunningCommandReading {
 
 /// The session's live conversation, as the session's task read it.
 pub(crate) struct CodexConversationReading {
+    /// The table the conversation uses for its configured server names.
+    pub(crate) proxy: Option<Arc<crate::mcp::proxy::CodexProxy>>,
     /// The connection, or why the service has none.
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,
     /// The account the conversation runs on.

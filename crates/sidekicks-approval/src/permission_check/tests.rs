@@ -118,6 +118,7 @@ impl CheckFixture {
             is_asked_by_rule: false,
             tool_call_id: None,
             prompt: None,
+            mcp_tool: None,
             correction_of: None,
         }
     }

@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use super::{PluginFileReadError, read_json_file};
@@ -25,8 +26,8 @@ const MCP_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.jso
 // its data folder by, which Codex also sets in the program's environment.
 const PLUGIN_ROOT_VARIABLE: &str = "PLUGIN_ROOT";
 const PLUGIN_DATA_VARIABLE: &str = "PLUGIN_DATA";
-// The folder in the plugin's folder Codex keeps the plugin's data in.
-const PLUGIN_DATA_FOLDER: &str = ".plugin-data";
+// Agent plugins share their own data folder across installed versions.
+const PLUGIN_DATA_FOLDER: &str = "plugins/data/agent-plugins";
 // The prefix of a path inside the plugin's folder.
 const RELATIVE_PREFIX: &str = "./";
 // Headers the client owns, which Codex drops from a server's entry.
@@ -72,10 +73,11 @@ struct PluginFolders {
 /// The servers of the plugin at `plugin_root`, which logs name by `plugin_key`, by name, as
 /// entries of Codex's config, where its root `plugin.json` names this format's schema; `None`
 /// where it has no such manifest and Codex reads the plugin in its own format. A server Codex
-/// refuses is logged and skipped, and the data folder its programs are given is made in the
-/// plugin's folder. Fails as a file cannot be read or is not of the format's shape, or the
+/// refuses is logged and skipped. The plugin's data folder is shared across versions.
+/// Fails as a file cannot be read or is not of the format's shape, or the
 /// manifest names a version of the format Codex does not read.
 pub(super) async fn read_agent_format_servers(
+    home: &Path,
     plugin_root: &Path,
     plugin_key: &str,
 ) -> Result<Option<Map<String, Value>>, PluginFileReadError> {
@@ -133,9 +135,22 @@ pub(super) async fn read_agent_format_servers(
             file: mcp_file.to_path_buf(),
             failure: None,
         })?;
+    let (plugin, marketplace) =
+        plugin_key
+            .rsplit_once('@')
+            .ok_or_else(|| PluginFileReadError::Malformed {
+                file: manifest_file.to_owned(),
+                failure: None,
+            })?;
+    let mut digest = Sha256::new();
+    digest.update(marketplace.as_bytes());
+    digest.update([0]);
+    digest.update(plugin.as_bytes());
     let folders = PluginFolders {
         root: plugin_root.to_path_buf(),
-        data: plugin_root.join(PLUGIN_DATA_FOLDER),
+        data: home
+            .join(PLUGIN_DATA_FOLDER)
+            .join(base16ct::lower::encode_string(&digest.finalize())),
     };
     let mut servers = Map::new();
     for (name, server) in file.mcp_servers {

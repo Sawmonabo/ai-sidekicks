@@ -67,6 +67,21 @@ impl InProcessToolServers for NamedServers {
 
 impl SpawnInProcessToolServers for NamedServers {
     fn refresh_browser_tools(&self) {}
+    fn front(
+        &self,
+        _servers: Vec<sidekicks_provider::port::tool_server_route::FrontedServer>,
+    ) -> BoxFuture<
+        '_,
+        Result<(), sidekicks_provider::port::in_process_tool_servers::ToolServerSecretError>,
+    > {
+        async { Ok(()) }.boxed()
+    }
+    fn connection(
+        &self,
+        _name: &str,
+    ) -> Option<Arc<dyn sidekicks_provider::port::tool_server_route::FrontedConnection>> {
+        None
+    }
     fn server_names(&self) -> Vec<String> {
         vec!["sidekicks".to_owned()]
     }

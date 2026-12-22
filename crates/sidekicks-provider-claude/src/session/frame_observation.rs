@@ -1,6 +1,6 @@
 //! The routing facts of one stream frame Claude Code writes on its output: its kind, the helper it
 //! came from, a helper's start, move to the background and end, the tool calls a `user` frame's
-//! results answer, the `SendMessage` calls and the daemon's own tool calls an assistant frame
+//! results answer, the `SendMessage` calls and MCP tool calls an assistant frame
 //! makes, an assistant message's usage with what prices its request, a result's own usage and cost
 //! per model and the message whose turn it ends, the `system/init` declaration with its MCP
 //! servers' readings and memory stores and a later whole `/` list, the compaction boundary, and a
@@ -22,7 +22,6 @@ use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::record_readers::filter_non_empty;
-use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use uuid::Uuid;
@@ -88,6 +87,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     #[serde(default, deserialize_with = "read_lenient")]
     message: Option<ClaudeFrameMessage>,
     #[serde(default, deserialize_with = "read_lenient")]
+    tool_use_meta: Option<LenientList<ClaudeToolUseMetadata>>,
+    #[serde(default, deserialize_with = "read_lenient")]
     usage: Option<ClaudeTokenUsage>,
     #[serde(default, deserialize_with = "read_lenient")]
     commands: Option<LenientList<ClaudeChangedCommand>>,
@@ -101,6 +102,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     capabilities: Option<LenientList<String>>,
     #[serde(default)]
     mcp_servers: Option<Value>,
+    #[serde(default)]
+    mcp_server_errors: Option<Value>,
     #[serde(default, deserialize_with = "read_lenient")]
     memory_paths: Option<ClaudeMemoryPaths>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -154,6 +157,15 @@ struct ClaudeFrameMessage {
     usage: Option<ClaudeTokenUsage>,
     #[serde(default, deserialize_with = "read_lenient")]
     content: Option<LenientList<ClaudeContentBlock>>,
+}
+
+// Original MCP tool names, keyed by block id on the assistant message.
+#[derive(Deserialize)]
+struct ClaudeToolUseMetadata {
+    #[serde(default, deserialize_with = "read_lenient")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    tool_name: Option<String>,
 }
 
 // A content block, read only for a tool call's id and tool and a tool result's call; the result's
@@ -241,6 +253,7 @@ lenient_object!(
     ClaudeStreamFrameRead,
     ClaudeFrameMessage,
     ClaudeContentBlock,
+    ClaudeToolUseMetadata,
     ClaudeTaskPatch,
     ClaudeCompactMetadata,
     ClaudeMemoryPaths,
@@ -375,16 +388,35 @@ impl ClaudeStreamFrameRead {
             });
         let message_call_ids =
             self.tool_call_ids(&frame_kind, |name| name == CLAUDE_MESSAGE_TOOL_NAME);
-        let daemon_tool_call_ids = self.tool_call_ids(&frame_kind, |name| {
-            name.strip_prefix(TOOL_SERVER_TOOL_PREFIX)
-                .and_then(|rest| rest.strip_prefix(DAEMON_TOOL_SERVER_NAME))
-                .is_some_and(|tool| tool.starts_with("__"))
-        });
+        let mcp_tool_calls = self
+            .tool_call_ids(&frame_kind, |name| {
+                name.starts_with(TOOL_SERVER_TOOL_PREFIX)
+            })
+            .into_iter()
+            .map(|id| {
+                let own_name = self.tool_use_meta.as_ref().and_then(|entries| {
+                    entries
+                        .0
+                        .iter()
+                        .find(|entry| entry.id.as_ref() == Some(&id))
+                        .and_then(|entry| entry.tool_name.clone())
+                });
+                (id, own_name)
+            })
+            .collect();
         let backgrounded_helper_id = (frame_kind == "system/task_updated"
             && self.patch.as_ref().and_then(|patch| patch.is_backgrounded) == Some(true))
         .then(|| filter_non_empty(self.task_id.clone()))
         .flatten();
         let handshake = (frame_kind == "system/init").then(|| self.read_handshake());
+        let invalid_mcp_servers = match (handshake.is_some(), self.mcp_server_errors.as_ref()) {
+            (true, Some(Value::Object(errors))) => errors.keys().cloned().collect(),
+            (true, Some(Value::Array(errors))) => errors
+                .iter()
+                .filter_map(|entry| entry.get("name")?.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        };
         let compaction_boundary = (frame_kind == "system/compact_boundary")
             .then_some(self.compact_metadata)
             .flatten()
@@ -410,7 +442,8 @@ impl ClaudeStreamFrameRead {
             backgrounded_helper_id,
             answered_call_ids,
             message_call_ids,
-            daemon_tool_call_ids,
+            mcp_tool_calls,
+            invalid_mcp_servers,
             handshake,
             compaction_boundary,
             model_costs,

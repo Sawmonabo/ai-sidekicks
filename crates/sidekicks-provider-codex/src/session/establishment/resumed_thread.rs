@@ -27,7 +27,6 @@ use crate::session::history::{
 use crate::session::level_fallback::CodexProfileFallback;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::memories::compose_codex_memory_config;
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
     compose_codex_bare_thread_resume_params, compose_codex_level_config, set_codex_project_config,
@@ -110,10 +109,7 @@ impl CodexSessionRecord {
         register_helper: bool,
     ) -> Result<Box<RawValue>, CodexError> {
         let settings = self.fresh_thread_settings(services).await?;
-        let route = self
-            .daemon_tool_servers
-            .as_ref()
-            .map(CodexDaemonToolServers::route);
+        let servers = self.daemon_tool_servers.as_ref();
         let service = &*self.service;
         let page = compose_codex_newest_turn_page(items_view);
         let settings = &settings;
@@ -133,7 +129,7 @@ impl CodexSessionRecord {
                 let page = page.clone();
                 async move {
                     let table =
-                        compose_codex_call_table(services, service, settings, route, &mut loaded)
+                        compose_codex_call_table(services, service, settings, servers, &mut loaded)
                             .await?;
                     let mut params = compose_reopen_params(
                         thread_id,

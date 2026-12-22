@@ -50,6 +50,8 @@ pub(crate) enum ClaudeHookCallback {
     PauseAfterBatch,
     /// Answers the question tool and lets the daemon's own tools run.
     QuestionBridge,
+    /// Sends a call with an MCP override to the daemon's approval gate.
+    McpToolCheck,
     /// Records a tool call the provider denied.
     PermissionDenied,
     /// Refuses a shell command that starts background work.
@@ -108,6 +110,10 @@ pub(crate) fn compose_claude_initialize_request(
     );
     let pre_tool_use = vec![
         held(None, ClaudeHookCallback::PauseBeforeTool),
+        unheld(
+            Some(format!("^{TOOL_SERVER_TOOL_PREFIX}")),
+            ClaudeHookCallback::McpToolCheck,
+        ),
         held(
             Some(question_bridge_matcher),
             ClaudeHookCallback::QuestionBridge,
@@ -184,10 +190,11 @@ pub(crate) fn compose_claude_initialize_request(
 
 impl ClaudeHookCallback {
     /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::PauseBeforeTool,
         Self::PauseAfterBatch,
         Self::QuestionBridge,
+        Self::McpToolCheck,
         Self::PermissionDenied,
         Self::BackgroundWork,
         Self::DeliveryAtPrompt,
@@ -208,6 +215,7 @@ impl ClaudeHookCallback {
             Self::PauseBeforeTool => "sidekicks-pause-before-tool",
             Self::PauseAfterBatch => "sidekicks-pause-after-batch",
             Self::QuestionBridge => "sidekicks-question-bridge",
+            Self::McpToolCheck => "sidekicks-mcp-tool-check",
             Self::PermissionDenied => "sidekicks-permission-denied",
             Self::BackgroundWork => "sidekicks-background-claude",
             Self::DeliveryAtPrompt => "sidekicks-delivery-at-prompt",

@@ -2,9 +2,14 @@
 //! that carry each server's tools: the one read the machine probe and a live session's leg share,
 //! and the paged read beneath it, at whichever detail a caller asks for.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::Value;
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
+
+use super::server_name::APPS_SERVER;
 
 use crate::app_server_protocol::{
     ListMcpServerStatusParams, MCP_SERVER_STATUS_LIST_METHOD, McpServerStatusDetail,
@@ -28,26 +33,51 @@ struct StatusListPage {
     next_cursor: Option<String>,
 }
 
-/// Each server Codex lists for the conversation `thread_id` on `connection`, or `server_name`
-/// alone where given, with its status and tools, every page read; a row the reader refuses is
-/// logged and skipped. Fails as [`list_codex_mcp_server_status_pages`] does.
+/// Reads the conversation's status and tools. Each selected app gets just its own tools
+/// under its connector id. Fails as the list request fails.
 pub(crate) async fn list_codex_mcp_server_statuses(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    server_name: Option<&str>,
+    apps: &[McpServerName],
 ) -> Result<Vec<McpServerStatusEmission>, CodexError> {
     let mut emissions = Vec::new();
     list_codex_mcp_server_status_pages(
         connection,
         Some(thread_id),
-        server_name,
+        None,
         McpServerStatusDetail::ToolsAndAuthOnly,
         |rows| {
             let listed = normalize_codex_mcp_server_status_list(rows);
             for rejection in &listed.rejections {
                 tracing::warn!(reason = %rejection.reason, "a codex mcp server status was refused");
             }
-            emissions.extend(listed.emissions);
+            for emission in listed.emissions {
+                if emission.server_name.as_str() != APPS_SERVER {
+                    emissions.push(emission);
+                } else if !apps.is_empty() {
+                    let mut tools = HashMap::new();
+                    if let Some(row) = rows
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_object)
+                        .find(|row| row.get("name").and_then(Value::as_str) == Some(APPS_SERVER))
+                    {
+                        super::apps::collect_app_tools(row, &mut tools);
+                    }
+                    for name in apps {
+                        emissions.push(McpServerStatusEmission {
+                            server_name: name.clone(),
+                            tools: emission
+                                .tools
+                                .as_ref()
+                                .map(|_| tools.remove(name.as_str()).unwrap_or_default()),
+                            reading: emission.reading,
+                            failure_text: emission.failure_text.clone(),
+                        });
+                    }
+                }
+            }
         },
     )
     .await?;

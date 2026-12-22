@@ -3,23 +3,26 @@
 //! down to its transport, its stripped address and its program, and the error text's credentials
 //! scrubbed.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read_server_address};
-use sidekicks_provider::driver::mcp_server::status::McpListedTool;
+use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
+use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolHints};
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
-use crate::mcp::config::STDIO_TYPE;
+use crate::mcp::config::{HTTP_TYPE, STDIO_TYPE};
 
 /// An `mcp_status` answer: one row per MCP server the process holds, under `mcpServers`. Each
-/// member is read leniently, and a row's `config`, which can carry headers, addresses with their
-/// credentials and sign-in settings, keeps no header and no address whole.
+/// member is read leniently. A row's private transport stays in memory for this process alone.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ClaudeMcpStatusReply {
     /// The servers' rows; absent from an answer that carries no list.
@@ -60,8 +63,7 @@ pub(crate) struct ClaudeMcpServerStatusRow {
     pub(crate) tools: Option<LenientList<ClaudeMcpServerTool>>,
 }
 
-/// One tool of an `mcp_status` row: its name and its server's description; its annotations and
-/// metadata are left unread.
+/// A tool's own name, description and safety hints.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeMcpServerTool {
     /// The tool's name.
@@ -70,11 +72,13 @@ pub(crate) struct ClaudeMcpServerTool {
     /// The server's description of the tool, as sent.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) description: Option<String>,
+    #[serde(default)]
+    annotations: Option<Box<RawValue>>,
 }
 
 /// A row's `config` as read: its transport word, a connector's id, a remote server's address
-/// stripped and folded, and a program's command and arguments. Every header is left unread, the
-/// whole address is dropped once folded, and its `Debug` prints the transport alone.
+/// stripped and folded, and a program's command and arguments. The private connection details
+/// never leave the session. Its `Debug` prints the transport alone.
 pub(crate) struct ClaudeMcpServerStatusConfig {
     /// The `type` as sent (`stdio`, `http`, `sse`, `claudeai-proxy`, …); absent for a program.
     pub(crate) transport: Option<String>,
@@ -82,13 +86,16 @@ pub(crate) struct ClaudeMcpServerStatusConfig {
     pub(crate) connector_id: Option<String>,
     /// A remote server's address, stripped, with its folded whole form held only in memory.
     pub(crate) address: Option<ServerAddressReading>,
+    url: Option<String>,
+    headers: Option<Box<RawValue>>,
+    has_headers_helper: bool,
     /// A program's command.
     pub(crate) command: Option<String>,
     /// A program's arguments.
     pub(crate) args: Option<Vec<String>>,
 }
 
-// The members of a row's `config` the read takes, the address whole only until it is folded.
+// The members of a row's `config` the read takes.
 #[derive(Deserialize)]
 struct ClaudeMcpServerStatusConfigMembers {
     #[serde(rename = "type", default, deserialize_with = "read_lenient")]
@@ -97,6 +104,10 @@ struct ClaudeMcpServerStatusConfigMembers {
     id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     url: Option<String>,
+    #[serde(default)]
+    headers: Option<Box<RawValue>>,
+    #[serde(rename = "headersHelper", default)]
+    headers_helper: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "read_lenient")]
     command: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -142,6 +153,16 @@ impl ClaudeMcpStatusReply {
 }
 
 impl ClaudeMcpServerStatusRow {
+    /// An in-process server has no independent declaration for a session to front.
+    pub(crate) fn is_sdk(&self) -> bool {
+        self.origin() == Some("sdk")
+            || self.transport.as_deref() == Some("sdk")
+            || self
+                .config
+                .as_ref()
+                .is_some_and(|config| config.transport.as_deref() == Some("sdk"))
+    }
+
     /// Where the server's definition came from: its `source`, or its `scope` where it sends none.
     pub(crate) fn origin(&self) -> Option<&str> {
         self.source.as_deref().or(self.scope.as_deref())
@@ -153,8 +174,45 @@ impl ClaudeMcpServerStatusRow {
         self.tools
             .iter()
             .flat_map(|tools| &tools.0)
-            .filter_map(|tool| McpListedTool::bound(tool.name.clone()?, tool.description.clone()))
+            .filter_map(|tool| {
+                let mut listed =
+                    McpListedTool::bound(tool.name.clone()?, tool.description.clone())?;
+                listed.annotations = tool
+                    .annotations
+                    .as_ref()
+                    .and_then(|hints| serde_json::from_str::<McpToolHints>(hints.get()).ok())
+                    .unwrap_or_default();
+                Some(listed)
+            })
             .collect()
+    }
+}
+
+impl ClaudeMcpServerStatusConfig {
+    /// The unredacted entry in the running process's own effective managed settings.
+    pub(crate) fn read_managed(entry: serde_json::Value) -> Option<Self> {
+        Self::read(entry).ok().flatten()
+    }
+
+    /// The effective HTTP transport Claude Code loaded, with the provider's own expansion.
+    pub(crate) fn http_reach(&self, distribution: Option<WslPlace>) -> Option<McpServerReach> {
+        if self.has_headers_helper
+            || crate::mcp::config::normalize_transport_type(self.transport.as_deref())
+                != Some(HTTP_TYPE)
+        {
+            return None;
+        }
+        let headers = match &self.headers {
+            Some(headers) => {
+                serde_json::from_str::<BTreeMap<String, String>>(headers.get()).ok()?
+            }
+            None => BTreeMap::new(),
+        };
+        Some(McpServerReach::Address {
+            distribution,
+            address: McpServerAddress::new(self.url.as_deref()?)?,
+            headers: headers.into_iter().collect(),
+        })
     }
 }
 
@@ -174,6 +232,9 @@ impl Lenient for ClaudeMcpServerStatusConfig {
                 transport: members.transport,
                 connector_id: members.id,
                 address: members.url.as_deref().map(read_server_address),
+                url: members.url,
+                headers: members.headers,
+                has_headers_helper: members.headers_helper.is_some(),
                 command: members.command,
                 args: members.args.map(|args| args.0),
             }),

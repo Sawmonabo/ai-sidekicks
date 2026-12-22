@@ -58,6 +58,7 @@ pub(crate) trait McpSignInStateReader: Send + Sync {
 struct McpLegStatusProducer {
     sink: McpLegStatusSink,
     attribution: McpSessionAttribution,
+    reported: Mutex<HashMap<McpServerName, McpServerBindingRef>>,
     is_ended: AtomicBool,
     unresolved: Mutex<HashMap<McpServerName, McpServerStatusEmission>>,
     is_waiting: AtomicBool,
@@ -146,6 +147,7 @@ pub fn open_mcp_leg_status_producer(
     Arc::new_cyclic(|this: &Weak<McpLegStatusProducer>| McpLegStatusProducer {
         sink,
         attribution,
+        reported: Mutex::default(),
         is_ended: AtomicBool::new(false),
         unresolved: Mutex::default(),
         is_waiting: AtomicBool::new(false),
@@ -196,7 +198,9 @@ impl McpLegStatusProducer {
             root,
             ..
         } = &self.attribution;
-        sent.get(server_name)
+        lock(&self.reported)
+            .get(server_name)
+            .or_else(|| sent.get(server_name))
             .cloned()
             .or_else(|| table.resolve(provider, root.as_ref(), server_name))
     }
@@ -235,6 +239,33 @@ impl McpUnresolvedReports for McpLegStatusProducer {
 }
 
 impl McpServerStatusSink for McpLegStatusProducer {
+    fn binding_id(&self) -> Option<RuntimeBindingId> {
+        Some(self.sink.leg.binding_id.clone())
+    }
+
+    fn project_root(&self) -> Option<PlacedPath> {
+        self.attribution.root.clone()
+    }
+
+    fn replace_reported_bindings(&self, bindings: HashMap<McpServerName, McpServerBindingRef>) {
+        let mut reported = lock(&self.reported);
+        for (name, binding) in reported.iter() {
+            if bindings.get(name) != Some(binding) {
+                self.sink.observe(
+                    binding,
+                    McpServerStatusEmission {
+                        server_name: name.clone(),
+                        reading: McpServerReading::SwitchedOff,
+                        failure_text: None,
+                        tools: None,
+                    },
+                    None,
+                );
+            }
+        }
+        *reported = bindings;
+    }
+
     /// Applies the reading to the binding the session sent under its name, else the one its name
     /// resolves to at the session's root, or among the provider's root-free bindings for a session
     /// in no root; a name that resolves to none is held, its newest report replacing an older one,

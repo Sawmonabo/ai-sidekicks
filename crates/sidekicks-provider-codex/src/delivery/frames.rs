@@ -288,7 +288,19 @@ impl CodexFrameDelivery {
     ) -> CodexFrameDispatch {
         // A frame whose params are no object reads as one with no members, as each reader skips
         // what it lacks.
-        let members: Map<String, Value> = serde_json::from_str(params.get()).unwrap_or_default();
+        let mut members: Map<String, Value> =
+            serde_json::from_str(params.get()).unwrap_or_default();
+        if let Some(proxy) = record.mcp_proxy() {
+            for key in ["item", "action"] {
+                if let Some(item) = members.get_mut(key).and_then(Value::as_object_mut)
+                    && item.get("type").and_then(Value::as_str)
+                        == Some(crate::app_server_protocol::MCP_TOOL_CALL_ITEM_TYPE)
+                {
+                    proxy.restore_server(item, "server");
+                }
+            }
+            proxy.observe_item(method, &members);
+        }
         let mut dispatch = CodexFrameDispatch::default();
         self.dependencies
             .calls

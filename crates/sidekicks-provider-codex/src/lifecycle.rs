@@ -424,6 +424,7 @@ impl CodexDriver {
             ))),
             provider_accounts: Arc::clone(&services.ports.provider_accounts),
             account_home_lock: Arc::clone(&services.ports.account_home_lock),
+            private_mcp_servers: Arc::clone(&services.ports.private_mcp_servers),
             telemetry_target: Arc::clone(&services.ports.telemetry_target),
             exports: Arc::clone(&exports),
             raw_messages: Arc::clone(&services.ports.raw_provider_messages),

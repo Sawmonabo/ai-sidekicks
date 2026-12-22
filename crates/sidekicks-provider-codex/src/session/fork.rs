@@ -417,9 +417,14 @@ async fn request_codex_fork(
         move |mut loaded| {
             let service_tier = service_tier.clone();
             async move {
-                let table =
-                    compose_codex_call_table(services, service, settings, route, &mut loaded)
-                        .await?;
+                let table = compose_codex_call_table(
+                    services,
+                    service,
+                    settings,
+                    tool_servers,
+                    &mut loaded,
+                )
+                .await?;
                 let mut fork = compose_codex_thread_fork_params(
                     settings,
                     table,
@@ -632,9 +637,16 @@ async fn move_record_to_fork(
     if is_rebound {
         record.end_mcp_server_status_leg();
         record.on_mcp_server_status = legs.and_then(|legs| legs.on_mcp_server_status);
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.set_status(record.on_mcp_server_status.clone());
+            proxy.report_bindings();
+        }
     } else {
         // The fork stays on the leg, and its conversation sends no startup for a server it
         // does not run.
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.report_bindings();
+        }
         report_codex_servers_switched_off(record);
     }
     let routed = task

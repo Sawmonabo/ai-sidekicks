@@ -40,6 +40,7 @@ pub(crate) struct CodexHookTools {
 
 /// One spawn's hooks entry, answering for the conversations of its session alone.
 struct CodexSessionHookTools {
+    proxy: Arc<crate::mcp::proxy::CodexProxy>,
     agent_hooks: super::agents::AgentHookBinding,
     session_id: SessionId,
     /// The service the spawn's conversation is loaded on.
@@ -127,8 +128,10 @@ impl CodexHookTools {
         session_id: SessionId,
         service: &Arc<CodexService>,
         agent_hooks: super::agents::AgentHookBinding,
+        proxy: Arc<crate::mcp::proxy::CodexProxy>,
     ) -> Arc<dyn HookToolServer> {
         Arc::new(CodexSessionHookTools {
+            proxy,
             agent_hooks,
             session_id,
             service: Arc::clone(service),
@@ -149,12 +152,13 @@ impl HookToolServer for CodexSessionHookTools {
     /// dispatch point's answer as Codex's hook output.
     fn answer<'a>(
         &'a self,
-        call: HookToolCall,
+        mut call: HookToolCall,
         token: &'a CancellationToken,
     ) -> BoxFuture<'a, HookToolAnswer> {
         async move {
             super::record_hook_input(&self.service.dependencies().raw_messages, &call.arguments)
                 .await;
+            self.proxy.restore_hook(&mut call.arguments);
             if call.tool_name == super::agents::AGENT_HOOK_TOOL {
                 let Some(agent_hooks) = self.agent_hooks.get() else {
                     return HookToolAnswer::NoSuchTool;
@@ -430,6 +434,7 @@ mod tests {
         .for_session(
             session.task.record.session_id,
             &session.task.record.service,
+            Arc::default(),
             Arc::default(),
         )
     }

@@ -4,10 +4,8 @@
 //! sign-in (`claudeAiOauth`) and the MCP sign-ins Claude Code saved (`mcpOAuth`). This is the one
 //! place the driver reads that record, through one parse and one keychain call path: the
 //! keychain tool Claude Code itself reads and writes the item with, which the item trusts, so no
-//! prompt asks for the daemon, each call in the turn every keychain call takes. Also here is the
-//! person's approval of an API key the environment sets, which Claude Code keeps in its config
-//! file; only an MCP sign-in's own folder's item is ever removed. Nothing here logs a value; the
-//! claude.ai read logs its reason where no record is read.
+//! prompt asks for the daemon, each call in the turn every keychain call takes. Only an MCP sign-in's
+//! own folder's item is ever removed. Nothing here logs a value.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -28,7 +26,6 @@ use sidekicks_store::credential_store::os::KeychainTurn;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
-use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::mcp::sign_in::saved_credentials::ClaudeSavedSignIn;
 use crate::spawn::environment::{claude_config_folder, claude_home_places, claude_text_variable};
 
@@ -64,9 +61,6 @@ pub(crate) const API_KEY_VARIABLE: &str = "ANTHROPIC_API_KEY";
 
 /// The variable whose refresh token `claude auth login` signs in with, skipping its own flow.
 pub(crate) const OAUTH_REFRESH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_REFRESH_TOKEN";
-
-/// How many UTF-16 units at the trimmed key's end Claude Code files its approval under.
-const API_KEY_APPROVAL_UNITS: usize = 20;
 
 /// The variable listing the scopes Claude Code gives a token its environment hands it, separated
 /// by white space.
@@ -135,21 +129,6 @@ pub(crate) enum ClaudeCredentialReadError {
     /// The keychain did not answer within the call time.
     #[error("the keychain did not answer in time for Claude Code's item")]
     KeychainUnanswered,
-}
-
-// The members of Claude Code's config file the approval read takes; the file keeps much else.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredApiKeyResponses {
-    #[serde(default)]
-    custom_api_key_responses: Option<ApiKeyResponses>,
-}
-
-// The keys' approvals as stored; an entry that is no text matches no key, as Claude Code skips it.
-#[derive(Deserialize)]
-struct ApiKeyResponses {
-    #[serde(default)]
-    approved: Option<Vec<serde_json::Value>>,
 }
 
 /// What the read of an account's claude.ai sign-in found.
@@ -411,68 +390,6 @@ pub(crate) async fn read_claude_credential_file<Stored: DeserializeOwned>(
         return Ok(None);
     };
     parse_stored_credentials(&bytes).map(Some)
-}
-
-/// Whether the person approved the API key `environment` sets, as Claude Code reads it: the key's
-/// last 20 UTF-16 units, trimmed, listed under `customApiKeyResponses.approved` in the config file
-/// a process started in `environment` reads. Not approved where no key is set, or the file or the
-/// list is absent or unreadable, the reason logged at debug.
-pub(crate) async fn is_claude_api_key_approved(environment: &[(String, String)]) -> bool {
-    let Some(key) = claude_text_variable(environment, API_KEY_VARIABLE) else {
-        return false;
-    };
-    let Some(home) =
-        claude_home_places(environment, PathRules::NATIVE).map(|places| places.config_file_folder)
-    else {
-        tracing::debug!("the API key's approval is not read: the account names no home");
-        return false;
-    };
-    let file = ClaudePersonConfigFiles::resolve(environment, &home)
-        .await
-        .person_config;
-    let bytes = match tokio::fs::read(&file).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::debug!(
-                error = &error as &(dyn std::error::Error + 'static),
-                file = %file.display(),
-                "the API key's approval is not read: the config file could not be read"
-            );
-            return false;
-        }
-    };
-    let stored: StoredApiKeyResponses = match serde_json::from_slice(&bytes) {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::debug!(
-                category = ?error.classify(),
-                line = error.line(),
-                column = error.column(),
-                "the API key's approval is not read: the config file is not readable"
-            );
-            return false;
-        }
-    };
-    let suffix = api_key_approval_suffix(key);
-    stored
-        .custom_api_key_responses
-        .and_then(|responses| responses.approved)
-        .is_some_and(|approved| approved.iter().any(|entry| entry.as_str() == Some(suffix)))
-}
-
-// The end of `key` Claude Code files its approval under: its last 20 UTF-16 units, a character
-// past the BMP that straddles the cut left out, since JSON cannot store the half JavaScript keeps.
-fn api_key_approval_suffix(key: &str) -> &str {
-    let mut units = 0;
-    let mut start = key.len();
-    for (index, character) in key.char_indices().rev() {
-        units += character.len_utf16();
-        if units > API_KEY_APPROVAL_UNITS {
-            break;
-        }
-        start = index;
-    }
-    &key[start..]
 }
 
 impl fmt::Debug for ClaudeAiSignIn {

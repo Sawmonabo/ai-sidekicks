@@ -15,13 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::agent_run::AgentSettings;
-use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, SessionToolServer, SubagentPolicy,
 };
-use sidekicks_provider::tool_server_name::{
-    DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
-};
+use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::app_server_protocol::{
@@ -493,7 +490,7 @@ fn agent_instructions(agent: &AgentSettings) -> Option<String> {
 // hook rows go only beside its hooks entry, whose tools they call.
 fn compose_thread_config(
     settings: &CodexThreadSettings,
-    mut mcp_servers: Map<String, Value>,
+    mcp_servers: Map<String, Value>,
     is_legacy_memories_key_set: bool,
 ) -> Map<String, Value> {
     let mut config = Map::new();
@@ -531,12 +528,6 @@ fn compose_thread_config(
         if !agent.allows_tool(CODEX_WEB_SEARCH_TOOL) {
             let (key, value) = WEB_SEARCH_OFF;
             config.insert(key.to_owned(), json!(value));
-        }
-        // The daemon entries already carry only the run's callbacks and private hooks.
-        for (name, server) in &mut mcp_servers {
-            if !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) && !agent.allows_tool(name) {
-                *server = json!({ (ENTRY_SWITCH_MEMBER): false });
-            }
         }
     } else {
         config.extend(compose_helper_limit(settings.subagent_policy.as_ref()));

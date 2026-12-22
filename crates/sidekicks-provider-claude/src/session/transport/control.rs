@@ -122,6 +122,12 @@ pub(crate) enum ClaudeControlRequest {
     /// Reads the status of each MCP server the process holds, answered by a
     /// [`ClaudeMcpStatusReply`](super::mcp_status::ClaudeMcpStatusReply).
     McpStatus {},
+    /// Reopens one native MCP connection without repeating a call.
+    McpReconnect {
+        /// The server, as the process names it.
+        #[serde(rename = "serverName")]
+        server_name: String,
+    },
     /// Switches one of the person's servers on or off for the project, in the process and in the
     /// project's `disabledMcpServers` list of the config the process runs on.
     McpToggle {
@@ -232,6 +238,8 @@ pub(crate) enum ClaudeControlSubtype {
     GetMemoryDialog,
     /// `mcp_status`.
     McpStatus,
+    /// `mcp_reconnect`.
+    McpReconnect,
     /// `mcp_toggle`.
     McpToggle,
     /// `reload_plugins`.
@@ -392,10 +400,6 @@ pub(crate) enum ClaudeToolServerEntry {
         headers: BTreeMap<String, String>,
     },
     /// Hosted in-process, its messages carried by `mcp_message`.
-    #[expect(
-        dead_code,
-        reason = "setting the session's tool servers names an in-process server with it"
-    )]
     Sdk {
         /// The server's name.
         name: String,
@@ -405,11 +409,10 @@ pub(crate) enum ClaudeToolServerEntry {
 /// An `mcp_set_servers` answer: the error text of each server that failed to start, by the name
 /// it was sent under; every other member is left unread. The text can echo a header, so it
 /// derives no `Debug`.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct ClaudeMcpSetServersReply {
-    /// Each failed server's error text, as sent, untrusted; absent from an answer with none.
-    #[serde(default)]
-    pub(crate) errors: Option<serde_json::Map<String, Value>>,
+    /// Each failed server's error text, as sent, untrusted.
+    pub(crate) errors: serde_json::Map<String, Value>,
 }
 
 /// Who chose a session's title.
@@ -748,6 +751,7 @@ impl ClaudeControlRequest {
             Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
             Self::GetMemoryDialog {} => ClaudeControlSubtype::GetMemoryDialog,
             Self::McpStatus {} => ClaudeControlSubtype::McpStatus,
+            Self::McpReconnect { .. } => ClaudeControlSubtype::McpReconnect,
             Self::McpToggle { .. } => ClaudeControlSubtype::McpToggle,
             Self::ReloadPlugins {} => ClaudeControlSubtype::ReloadPlugins,
             Self::RewindConversation { .. } => ClaudeControlSubtype::RewindConversation,
@@ -783,6 +787,7 @@ impl ClaudeControlSubtype {
             Self::GetHooksListing => "get_hooks_listing",
             Self::GetMemoryDialog => "get_memory_dialog",
             Self::McpStatus => "mcp_status",
+            Self::McpReconnect => "mcp_reconnect",
             Self::McpToggle => "mcp_toggle",
             Self::ReloadPlugins => "reload_plugins",
             Self::RewindConversation => "rewind_conversation",
@@ -819,12 +824,9 @@ impl fmt::Debug for ClaudeToolServerEntry {
 }
 
 impl ClaudeMcpSetServersReply {
-    /// Reads an `mcp_set_servers` answer; an absent one, or one that is no object, carries no
-    /// errors.
-    pub(crate) fn read(reply: Option<&RawValue>) -> Self {
-        reply
-            .and_then(|reply| serde_json::from_str(reply.get()).ok())
-            .unwrap_or_default()
+    /// Only a complete registration report can admit an SDK route.
+    pub(crate) fn read(reply: Option<&RawValue>) -> Option<Self> {
+        serde_json::from_str(reply?.get()).ok()
     }
 }
 

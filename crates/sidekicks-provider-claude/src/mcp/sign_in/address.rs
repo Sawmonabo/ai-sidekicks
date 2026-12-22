@@ -10,7 +10,7 @@ use sidekicks_provider::driver::contract::sign_in::{
 
 use super::{ClaudeMcpSignInSources, read_sign_in_entry};
 use crate::mcp::config::{ClaudeServerEntryReader, URL_MEMBER};
-use crate::mcp::machine_probe::variables::expand_remote_address;
+use crate::mcp::variables::expand_remote_address;
 
 /// The text that opens a variable in an entry's `url`, which one left unfilled still holds.
 const VARIABLE_OPENING: &str = "${";

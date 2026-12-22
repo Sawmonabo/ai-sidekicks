@@ -343,7 +343,13 @@ impl ClaudeSessionEstablishment {
             task_ended: SetOnce::new(),
             served_bindings: Mutex::default(),
             messaging_socket,
-            mcp_server_readings: Mutex::default(),
+            mcp_server_readings: Mutex::new(
+                crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
+                    started.local_server_names.clone(),
+                    started.settings_readback.mcp_restrictions.clone(),
+                    Arc::clone(&self.account_servers.loads),
+                ),
+            ),
             is_self_started_turn_interrupted: AtomicBool::new(false),
             spawned_version: started.spawned_version.clone(),
             resumed_binding_id,
@@ -396,9 +402,9 @@ impl ClaudeSessionEstablishment {
         drop(turn);
         self.account_servers
             .read_at_session_start(&live.admitted_provider_account_id());
-        // Claude Code's own report of its servers, so the session's list reads from its start.
-        let reported = Arc::clone(&live);
-        tokio::spawn(async move { reported.read_mcp_status().await });
+        // Only this process can say which external servers passed its policy. Install the
+        // signed-in routes before its first turn, with its inbound reader already running.
+        live.read_mcp_status().await;
         Ok(started.spawned_version)
     }
 

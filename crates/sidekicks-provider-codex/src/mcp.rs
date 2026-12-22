@@ -5,6 +5,9 @@
 //! of servers each start, resume and fork sends, against what that call's own read loads; the
 //! resources one of a session's servers offers; and a session's own switch of its servers.
 
+use crate::mcp::config::server_entry::{read_codex_server_entry, read_codex_server_transport};
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use std::path::{Path, PathBuf};
 
 use sidekicks_ipc::redaction::sanitize_failure_chain;
@@ -17,17 +20,20 @@ use crate::mcp::config::{CodexMcpRoot, read_codex_mcp_config};
 use crate::mcp::machine_probe::{
     codex_probe_targets, plan_codex_mcp_probe, probe_codex_mcp_servers,
 };
-use crate::mcp::requirements::{CodexRequirementsSources, read_codex_mcp_requirements};
 use crate::service::registry::CodexServiceRegistry;
 use crate::session::errors::CodexError;
 use sidekicks_provider::driver::mcp_server::read::McpFailedRoot;
 use sidekicks_provider::wsl::GuestHome;
 use std::sync::Arc;
 
+mod apps;
 pub(super) mod config;
+mod identity;
+pub(super) mod inspection;
 pub(super) mod live_switch;
 pub(super) mod machine_probe;
-pub(super) mod requirements;
+mod policy;
+pub(super) mod proxy;
 mod resources;
 pub(super) mod sandbox_wrap;
 pub(super) mod server_name;
@@ -42,42 +48,26 @@ pub(super) use config::observe::{
 
 /// What Codex's MCP servers are on this computer for `request`: the declarations, roots and allow
 /// list the config read finds on `registry`'s service on the person's own Codex folder, `home`
-/// being the person's home folder, bounded by the requirements read from `requirements`, and what
-/// the machine probe read of each binding the request's probe scope names, its emulated `local`
+/// being the person's home folder, with exclusions from Codex’s own listing, and what
+/// the machine probe read of each binding the request's probe scope names, its private project
 /// bindings among them, which runs only when it names one. The config read runs on any service
 /// that serves the folder, and the probe takes a service of its own only once it has a place to
-/// read a binding at and the config read's service cannot hold its conversation. Codex brings no
-/// account's servers and keeps nothing between reads, so a refresh reads as any read does. Fails
+/// read a binding at and the config read's service cannot hold its conversation. Each browser
+/// account also contributes the installed apps Codex reports for that account. Fails
 /// as the requirements or the config read fail, or as a service cannot be started or a probe
 /// request fails.
 pub(crate) async fn read_codex_mcp_servers(
     registry: &CodexServiceRegistry,
     home: &Path,
-    requirements: CodexRequirementsSources<'_>,
     request: &McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, CodexError> {
     let mut native = request.clone();
     let groups = native.take_distributions();
-    let mut reading = read_at_home(registry, home, requirements, &native, None).await?;
+    let mut reading = read_at_home(registry, home, &native, None).await?;
     for (place, request) in groups {
         let result = async {
-            let guest = registry.mcp_home(&place).await?;
-            let managed = guest
-                .managed_settings
-                .as_ref()
-                .map(|path| guest.host_path(path));
-            let requirements = CodexRequirementsSources {
-                managed_settings_folder: managed.as_deref(),
-                is_managed_preference_read: false,
-            };
-            read_at_home(
-                registry,
-                &guest.user_home,
-                requirements,
-                &request,
-                Some(&guest),
-            )
-            .await
+            let guest = registry.personal_guest(&place).await?;
+            read_at_home(registry, &guest.user_home, &request, Some(&guest)).await
         }
         .await;
         match result {
@@ -93,13 +83,13 @@ pub(crate) async fn read_codex_mcp_servers(
             }
         }
     }
+    apps::read_accounts(registry, request, &mut reading).await;
     Ok(reading)
 }
 
 async fn read_at_home(
     registry: &CodexServiceRegistry,
     home: &Path,
-    requirements: CodexRequirementsSources<'_>,
     request: &McpServersReadRequest,
     guest: Option<&Arc<GuestHome>>,
 ) -> Result<ProviderMcpServersReading, CodexError> {
@@ -111,18 +101,55 @@ async fn read_at_home(
             folder: PathBuf::from(root.path.as_str()),
         })
         .collect();
-    let requirements = read_codex_mcp_requirements(requirements).await?;
     let roots = roots.as_slice();
-    let requirements = requirements.as_ref();
     let (reading, probe_readings) = registry
-        .read_personal_config(guest, |service| async move {
+        .read_on_personal_folder(guest, PersonalFolderRead::Config, |service| async move {
             let plugin_home = service.home().codex_home.as_path();
             let connection = service.connection()?;
             let (mut reading, plugin_servers) =
                 read_codex_mcp_config(&connection, home, plugin_home, roots).await?;
-            if let Some(requirements) = requirements {
-                requirements.apply(&mut reading);
+            let mut private = Vec::new();
+            for binding in &request.emulated_local_bindings {
+                let Some(entry) = registry
+                    .private_mcp_entry(binding)
+                    .await
+                    .map_err(CodexError::Driver)?
+                else {
+                    continue;
+                };
+                let value = serde_json::Value::Object(entry.members().clone());
+                let Some(declared) = read_codex_server_entry(&value) else {
+                    return Err(CodexError::Transport {
+                        detail: format!(
+                            "Codex could not read the private server {}.",
+                            binding.server_name().as_str()
+                        ),
+                        cause: None,
+                    });
+                };
+                if let Some(transport) = read_codex_server_transport(&value) {
+                    reading.transports.push((binding.clone(), transport));
+                }
+                reading.declarations.push(McpServerDeclaration {
+                    binding: binding.clone(),
+                    config: declared.config,
+                    superseded_in: Vec::new(),
+                    disabled_in: Vec::new(),
+                    kept_out_by: Vec::new(),
+                    native_signed_in: None,
+                    display_name: None,
+                    unreported_text: None,
+                    description: None,
+                    is_read_only: false,
+                    sign_in_settings: declared.sign_in_settings,
+                    is_switch_kept_by_daemon: false,
+                    tool_defaults: declared.tool_defaults,
+                    organization_managed: None,
+                    plugin_verdict: None,
+                });
+                private.push((binding.clone(), entry));
             }
+            policy::read_reports(registry, &service, &mut reading, request).await?;
             let mut probe_targets = codex_probe_targets(&reading.declarations, request);
             if guest.is_some() {
                 probe_targets.retain(|target| {
@@ -135,8 +162,14 @@ async fn read_at_home(
             if probe_targets.is_empty() {
                 return Ok((reading, Vec::new()));
             }
-            let sites =
-                plan_codex_mcp_probe(&probe_targets, &reading, roots, home, &plugin_servers);
+            let sites = plan_codex_mcp_probe(
+                &probe_targets,
+                &reading,
+                roots,
+                home,
+                &plugin_servers,
+                &private,
+            );
             // A target no place loads and no plugin declares starts nothing.
             if sites.is_empty() {
                 return Ok((reading, Vec::new()));

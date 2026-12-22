@@ -202,9 +202,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         McpDeclaredConfigMember::OauthResource,
     ],
     mcp_server_names: CODEX_MCP_SERVER_NAMES,
-    // It has no `local` scope: a project's `local` server is a user entry, off, switched on in the
-    // sessions of that project alone.
+    // Only sessions of this project receive its private declarations from the daemon.
     is_mcp_local_scope_emulated: true,
+    mcp_connector_group_name: Some("ChatGPT"),
+    mcp_connector_place_name: Some("ChatGPT app"),
     // Each call's `mcp_servers` table carries the session's set.
     takes_session_tool_servers: true,
     // Codex's own limit on a skill's name.

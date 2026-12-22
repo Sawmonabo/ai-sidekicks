@@ -34,9 +34,9 @@ use crate::account::credentials::{
     CLAUDE_CREDENTIALS_FILE, ClaudeCredentialReadError, ClaudeSignInReader,
     ClaudeStoredClientSecrets, claude_credential_folder, read_claude_credential_file,
 };
-use crate::mcp::config::{ClaudeServerEntryReader, OAUTH_MEMBER, URL_MEMBER};
-use crate::mcp::machine_probe::variables::expand_remote_address;
+use crate::mcp::config::{ClaudeServerEntryReader, HEADERS_MEMBER, OAUTH_MEMBER, URL_MEMBER};
 use crate::mcp::organization::MANAGED_MCP_SERVERS_SETTING;
+use crate::mcp::variables::expand_remote_address;
 use crate::session::settings_file::{find_claude_setting, read_claude_managed_settings};
 use crate::spawn::environment::claude_home_places;
 
@@ -48,8 +48,6 @@ const CLIENT_SECRET_MEMBER: &str = "clientSecret";
 const CLIENT_SECRET_HELPER_MEMBER: &str = "clientSecretHelper";
 /// The member of a server entry naming its transport, which Claude Code's key hashes.
 const TYPE_MEMBER: &str = "type";
-/// The member of a server entry holding its headers, which Claude Code's key hashes.
-const HEADERS_MEMBER: &str = "headers";
 /// The hex digits of the entry's hash Claude Code's key keeps.
 const KEY_HASH_DIGITS: usize = 16;
 /// How long the helper may run before its secret counts as unreadable, as Claude Code bounds it.

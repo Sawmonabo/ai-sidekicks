@@ -68,6 +68,12 @@ impl CodexSessionEstablishment {
                     task.record.callback_tools(),
                 )
                 .await?;
+            if let Some(servers) = &tool_servers {
+                servers
+                    .callback_tools
+                    .proxy
+                    .set_status(function_legs.on_mcp_server_status.clone());
+            }
             crate::hooks::agents::prepare(
                 &mut settings,
                 &service,
@@ -190,6 +196,10 @@ impl CodexSessionEstablishment {
         let retired = record.binding_id.replace(binding_id);
         record.end_mcp_server_status_leg();
         record.on_mcp_server_status = function_legs.on_mcp_server_status;
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.set_status(record.on_mcp_server_status.clone());
+            proxy.report_bindings();
+        }
         // An `Allow once` held on the retired binding's blocks can be pressed again.
         if let (Some(retired), Some(denials)) = (retired, self.dependencies.reviewer_denials.port())
         {

@@ -40,6 +40,10 @@ impl CodexEngineCallRuns {
 }
 
 impl CodexCallRuns for CodexEngineCallRuns {
+    fn proxy(&self, session_id: SessionId) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
+        self.run_routes.proxy(session_id)
+    }
+
     fn is_side_question(&self, thread_id: &str) -> bool {
         self.services
             .services()

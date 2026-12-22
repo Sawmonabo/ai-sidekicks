@@ -62,10 +62,9 @@ use crate::mcp::config::{
     ClaudeDeclaredEntry, ClaudeOAuthMember, ClaudePersonConfigFiles, ClaudeServerEntryReader,
     MCP_SERVERS_MEMBER, OAUTH_MEMBER, URL_MEMBER,
 };
-use crate::mcp::machine_probe::variables::{
+use crate::mcp::variables::{
     ClaudePluginPlaceholders, expand_remote_address, fill_entry_plugin_placeholders,
 };
-use crate::mcp::organization::read_managed_entry;
 use crate::session::account_servers::{ClaudeAccountReadAsk, ClaudeAccountServerReads};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::ClaudeStreamFrame;
@@ -557,26 +556,31 @@ async fn read_sign_in_entry(
     let entry = match binding {
         McpServerBindingRef::Connector { .. } => return Err(no_entry()),
         McpServerBindingRef::Managed { server_name, .. } => {
-            let organization_entry = async {
-                let Some(account) = account else {
-                    return Err(no_entry());
-                };
-                Ok(sources
+            let file_entry = || {
+                sources
+                    .managed_mcp_servers
+                    .as_ref()?
+                    .get(server_name.as_str())
+                    .cloned()
+            };
+            if let Some(account) = account {
+                let report = sources
                     .account_servers
                     .read(account, ClaudeAccountReadAsk::List)
                     .await
-                    .map_err(|error| internal(Box::new(error)))?
+                    .map_err(|error| internal(Box::new(error)))?;
+                if !report.loaded_organization_servers.contains(server_name) {
+                    return Err(no_entry());
+                }
+                report
                     .organization_entries
                     .get(server_name)
-                    .cloned())
-            };
-            read_managed_entry(
-                sources.managed_mcp_servers.as_ref(),
-                server_name,
-                organization_entry,
-            )
-            .await?
-            .map(|entry| Value::Object(entry.into_members()))
+                    .cloned()
+                    .map(Value::Object)
+                    .or_else(file_entry)
+            } else {
+                file_entry()
+            }
         }
         McpServerBindingRef::User { .. }
         | McpServerBindingRef::Local { .. }

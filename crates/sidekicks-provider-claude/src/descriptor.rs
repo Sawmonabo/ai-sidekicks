@@ -108,6 +108,8 @@ const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 /// declaration member beyond the shared ones.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     guest_calibration: None,
+    mcp_connector_group_name: Some("claude.ai"),
+    mcp_connector_place_name: Some("claude.ai"),
     id: "claude",
     name: "Claude Code",
     // Its own word for its settings files together, as its error report says it (`Invalid
@@ -211,6 +213,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         "CLAUDE_CODE_TMPDIR",
     ],
     withheld_environment_names: &[
+        // An inherited session marker makes Claude Code refuse changes to its MCP config.
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_CHILD_SESSION",
         // Forces the permission mode to `default`.
         "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
         // Ends a process that holds a pending wake-up.

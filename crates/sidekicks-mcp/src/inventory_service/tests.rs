@@ -233,6 +233,7 @@ fn tool_description(text: &str) -> McpToolDescription {
 /// A tool as its server lists it, with `description` where it gives one.
 fn listed(name: &str, description: Option<&str>) -> McpListedTool {
     McpListedTool {
+        annotations: Default::default(),
         name: tool(name),
         description: description.map(tool_description),
     }

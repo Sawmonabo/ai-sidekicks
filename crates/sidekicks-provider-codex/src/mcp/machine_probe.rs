@@ -4,9 +4,8 @@
 //! and its servers stop, once that connection drops; it runs on the person's own Codex folder, on a
 //! service whose unload delay the daemon sets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
@@ -17,34 +16,29 @@ use sidekicks_provider::driver::mcp_server::read::{
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusEmission, McpServerStatusIngestResult,
 };
-use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::{
-    AskForApproval, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD, SandboxMode, THREAD_START_METHOD,
-    ThreadStartParams,
+    AskForApproval, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD, McpServerStatusDetail, SandboxMode,
+    THREAD_START_METHOD, ThreadStartParams,
 };
 use crate::mcp::config::attribution::{PLUGINS_DEFAULT_KEY, PLUGINS_KEY};
 use crate::mcp::config::plugins::CodexPluginServer;
+use crate::mcp::config::server_name_at;
 use crate::mcp::config::{CodexMcpConfigReading, CodexMcpRoot};
-use crate::mcp::requirements::server_name_at;
-use crate::mcp::status_list::list_codex_mcp_server_statuses;
+use crate::mcp::status_list::{list_codex_mcp_server_status_pages, list_codex_mcp_server_statuses};
 use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::thread::view::read_thread;
-use crate::tools::normalize_codex_mcp_server_status_notification;
-use crate::transport::connection::CodexAppServerConnection;
-
-/// How long Codex gives a server to start where its entry names no `startup_timeout_sec`.
-const CODEX_DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long past the longest startup timeout the probe waits, so a server Codex may still start
-/// never reads as starting.
-const STARTUP_CEILING_MARGIN: Duration = Duration::from_secs(5);
+use crate::tools::{
+    normalize_codex_mcp_server_status_list, normalize_codex_mcp_server_status_notification,
+};
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 /// The servers one throwaway conversation starts, and the folder it starts in.
 pub(crate) struct CodexMcpProbeSite {
@@ -64,10 +58,10 @@ pub(crate) struct CodexMcpProbeSite {
 pub(crate) struct CodexProbedServer {
     /// The binding read.
     pub(crate) binding: McpServerBindingRef,
+    /// A private or plugin declaration uses a free name when another transport occupies its own.
+    pub(crate) wire_name: McpServerName,
     /// How the conversation is told to start it.
     pub(crate) start: CodexProbedServerStart,
-    /// How long Codex gives it to start.
-    pub(crate) startup_timeout: Duration,
     /// Whether Codex's requirements keep it from starting, so no startup notice is waited for and
     /// an entry the probe would send is not sent.
     pub(crate) is_kept_out: bool,
@@ -83,71 +77,16 @@ pub(crate) enum CodexProbedServerStart {
     Sent(Map<String, Value>),
 }
 
-/// The targets the probe of `request` starts among `declarations`: each declaration the scope
-/// names, and each emulated `local` binding it names, switched on by name at its root from the
-/// person's entry of the same name that is off by default, in place of that entry, which the
-/// inventory then lists only as those bindings. A stored `local` binding with no such entry, or
-/// one the config declares itself, is no emulated one.
+/// Only those declarations the requested probe names, with each binding's own transport.
 pub(crate) fn codex_probe_targets(
     declarations: &[McpServerDeclaration],
     request: &McpServersReadRequest,
 ) -> Vec<McpProbeTarget> {
-    let emulated_locals: Vec<&McpServerBindingRef> = request
-        .emulated_local_bindings
+    declarations
         .iter()
-        .filter(|local| {
-            !declarations
-                .iter()
-                .any(|declaration| declaration.binding == **local)
-        })
-        .collect();
-    let mut targets = Vec::new();
-    for declaration in declarations {
-        let Some(target) = codex_probe_target(declaration) else {
-            continue;
-        };
-        let locals: Vec<&McpServerBindingRef> = match &target.binding {
-            McpServerBindingRef::User {
-                provider,
-                server_name,
-            } if target.start == McpProbeStart::SwitchedOnByName => emulated_locals
-                .iter()
-                .copied()
-                .filter(|local| {
-                    matches!(
-                        local,
-                        McpServerBindingRef::Local {
-                            provider: local_provider,
-                            server_name: local_name,
-                            ..
-                        } if local_provider == provider && local_name == server_name
-                    )
-                })
-                .collect(),
-            McpServerBindingRef::User { .. }
-            | McpServerBindingRef::Project { .. }
-            | McpServerBindingRef::Local { .. }
-            | McpServerBindingRef::Plugin { .. }
-            | McpServerBindingRef::Connector { .. }
-            | McpServerBindingRef::Managed { .. } => Vec::new(),
-        };
-        if locals.is_empty() {
-            if request.probe.contains(&target.binding) {
-                targets.push(target);
-            }
-            continue;
-        }
-        targets.extend(
-            locals
-                .into_iter()
-                .filter(|local| request.probe.contains(local))
-                .map(|local| McpProbeTarget {
-                    binding: local.clone(),
-                    start: McpProbeStart::SwitchedOnByName,
-                }),
-        );
-    }
-    targets
+        .filter_map(codex_probe_target)
+        .filter(|target| request.probe.contains(&target.binding))
+        .collect()
 }
 
 /// The conversations the probe of `targets` starts, each at a place one is loaded: a project's or
@@ -162,6 +101,7 @@ pub(crate) fn plan_codex_mcp_probe(
     roots: &[CodexMcpRoot],
     home: &Path,
     plugin_servers: &[CodexPluginServer],
+    private: &[(McpServerBindingRef, McpServerEntry)],
 ) -> Vec<CodexMcpProbeSite> {
     let mut places: Vec<(PathBuf, Option<&CodexMcpRoot>)> = if roots.is_empty() {
         vec![(home.to_path_buf(), None)]
@@ -193,6 +133,19 @@ pub(crate) fn plan_codex_mcp_probe(
                     CodexProbedServerStart::SwitchedOnByName
                 }
             }
+            McpProbeStart::DeclarationSent
+                if matches!(target.binding, McpServerBindingRef::Local { .. }) =>
+            {
+                let Some((_, entry)) = private
+                    .iter()
+                    .find(|(binding, _)| *binding == target.binding)
+                else {
+                    continue;
+                };
+                let mut members = entry.members().clone();
+                members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
+                CodexProbedServerStart::Sent(members)
+            }
             McpProbeStart::DeclarationSent => {
                 let Some(plugin_server) = plugin_server else {
                     tracing::warn!(
@@ -211,15 +164,39 @@ pub(crate) fn plan_codex_mcp_probe(
                 is_kept_out(reading, root, target.binding.server_name())
             }
         };
-        let declared = plugin_server
-            .map(|server| &server.declaration.config)
-            .or_else(|| find_declared_config(reading, &target.binding));
+        // Never merge a private entry's credentials with a different transport at the site.
+        let mut wire_name = target.binding.server_name().clone();
+        if matches!(start, CodexProbedServerStart::Sent(_))
+            && (reading.declarations.iter().any(|decl| {
+                !matches!(
+                    decl.binding,
+                    McpServerBindingRef::Local { .. } | McpServerBindingRef::Plugin { .. }
+                ) && server_name_at(&decl.binding, root.map(|root| &root.root)) == Some(&wire_name)
+            }) || servers_by_place[place_index]
+                .iter()
+                .any(|server| server.wire_name == wire_name))
+        {
+            let mut index = 0;
+            loop {
+                let name = format!("sidekicks_probe_{index}");
+                if !reading
+                    .declarations
+                    .iter()
+                    .any(|decl| decl.binding.server_name().as_str() == name)
+                    && !servers_by_place[place_index]
+                        .iter()
+                        .any(|server| server.wire_name.as_str() == name)
+                {
+                    wire_name = McpServerName::new(name).expect("a probe name fits");
+                    break;
+                }
+                index += 1;
+            }
+        }
         servers_by_place[place_index].push(CodexProbedServer {
+            wire_name,
             binding: target.binding.clone(),
             start,
-            startup_timeout: declared
-                .and_then(read_startup_timeout)
-                .unwrap_or(CODEX_DEFAULT_STARTUP_TIMEOUT),
             is_kept_out,
         });
     }
@@ -230,16 +207,17 @@ pub(crate) fn plan_codex_mcp_probe(
         .map(|((folder, root), servers)| {
             let mut switched_off_names: Vec<McpServerName> = Vec::new();
             for declaration in &reading.declarations {
-                if matches!(declaration.binding, McpServerBindingRef::Plugin { .. }) {
+                if matches!(
+                    declaration.binding,
+                    McpServerBindingRef::Plugin { .. } | McpServerBindingRef::Local { .. }
+                ) {
                     continue;
                 }
                 let Some(name) = server_name_at(&declaration.binding, root.map(|root| &root.root))
                 else {
                     continue;
                 };
-                let is_probed = servers
-                    .iter()
-                    .any(|server| server.binding.server_name() == name);
+                let is_probed = servers.iter().any(|server| &server.wire_name == name);
                 if !is_probed && !switched_off_names.contains(name) {
                     switched_off_names.push(name.clone());
                 }
@@ -276,17 +254,20 @@ pub(crate) async fn probe_codex_mcp_servers(
 fn codex_probe_target(declaration: &McpServerDeclaration) -> Option<McpProbeTarget> {
     let start = match &declaration.binding {
         McpServerBindingRef::Connector { .. } => return None,
-        McpServerBindingRef::Plugin { .. } => McpProbeStart::DeclarationSent,
+        McpServerBindingRef::Plugin { .. } | McpServerBindingRef::Local { .. } => {
+            McpProbeStart::DeclarationSent
+        }
         McpServerBindingRef::User { .. }
         | McpServerBindingRef::Project { .. }
-        | McpServerBindingRef::Local { .. }
         | McpServerBindingRef::Managed { .. } => {
             let enabled = match &declaration.config {
                 McpServerConfigView::Stdio { enabled, .. }
                 | McpServerConfigView::Http { enabled, .. }
                 | McpServerConfigView::Sse { enabled, .. } => *enabled,
                 // Codex has no websocket server form, so the probe never starts one.
-                McpServerConfigView::Ws { .. } => return None,
+                McpServerConfigView::Ws { .. } | McpServerConfigView::Unknown { .. } => {
+                    return None;
+                }
             };
             if enabled == Some(false) {
                 McpProbeStart::SwitchedOnByName
@@ -361,29 +342,47 @@ async fn probe_site(
     mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
     site: &CodexMcpProbeSite,
 ) -> Result<Vec<McpProbeReading>, CodexError> {
+    let thread_id = start_probe_thread(
+        service,
+        &connection,
+        &site.folder,
+        compose_probe_overrides(site),
+    )
+    .await?;
+    let mut statuses = wait_for_startups(&connection, &mut frames, &thread_id, site).await?;
+    let readings = site
+        .servers
+        .iter()
+        .map(|server| read_server(server, statuses.remove(server.wire_name.as_str())))
+        .collect();
+    Ok(readings)
+}
+
+/// Starts an ephemeral conversation without sending a turn. The caller holds the detached
+/// connection until the probe or sign-in ends. Fails if Codex cannot start the conversation.
+pub(super) async fn start_probe_thread(
+    service: &CodexService,
+    connection: &CodexAppServerConnection,
+    folder: &Path,
+    config: Map<String, Value>,
+) -> Result<String, CodexError> {
     let claim = service.begin_thread_claim();
     let reply = connection
         .request(
             THREAD_START_METHOD,
             &ThreadStartParams {
-                cwd: Some(site.folder.to_string_lossy().into_owned()),
+                cwd: Some(folder.to_string_lossy().into_owned()),
                 ephemeral: Some(true),
                 sandbox: Some(SandboxMode::ReadOnly),
                 approval_policy: Some(AskForApproval::Never),
-                config: Some(compose_probe_overrides(site)),
+                config: Some(config),
                 ..ThreadStartParams::default()
             },
         )
         .await?;
     let thread_id = read_thread(&reply, THREAD_START_METHOD)?.id;
     claim.mark_own(thread_id.clone());
-    let mut started = wait_for_startups(&mut frames, &thread_id, site).await;
-    let mut readings = Vec::with_capacity(site.servers.len());
-    for server in &site.servers {
-        let startup = started.remove(server.binding.server_name().as_str());
-        readings.push(read_server(&connection, &thread_id, server, startup).await?);
-    }
-    Ok(readings)
+    Ok(thread_id)
 }
 
 // The conversation's config: every server it does not read switched off, each it reads switched
@@ -409,7 +408,7 @@ fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
             CodexProbedServerStart::Sent(_) if server.is_kept_out => continue,
             CodexProbedServerStart::Sent(entry) => Value::Object(entry.clone()),
         };
-        servers.insert(server.binding.server_name().as_str().to_owned(), entry);
+        servers.insert(server.wire_name.as_str().to_owned(), entry);
     }
     let plugins: Map<String, Value> = std::iter::once(PLUGINS_DEFAULT_KEY)
         .chain(site.switched_off_plugin_keys.iter().map(String::as_str))
@@ -422,24 +421,50 @@ fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
     ])
 }
 
-// The startup notice each server `site` waits for gave on `thread_id` once it settled, by name:
-// until every one settled, the connection dropped, or the longest startup timeout among them and
-// a margin passed.
+// A dormant server reports notStarted and sends no startup notice until its first caller.
+// Only a server still starting after the first read needs a notice and a fresh tool list.
 async fn wait_for_startups(
+    connection: &CodexAppServerConnection,
     frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
     thread_id: &str,
     site: &CodexMcpProbeSite,
-) -> HashMap<String, McpServerStatusEmission> {
-    let waited = site.servers.iter().filter(|server| !server.is_kept_out);
-    let mut pending: Vec<&str> = waited
-        .clone()
-        .map(|server| server.binding.server_name().as_str())
+) -> Result<HashMap<String, McpServerStatusEmission>, CodexError> {
+    let wanted: HashSet<_> = site
+        .servers
+        .iter()
+        .filter(|server| !server.is_kept_out)
+        .map(|server| server.wire_name.as_str())
         .collect();
+    let mut statuses = HashMap::new();
+    if wanted.is_empty() {
+        return Ok(statuses);
+    }
+    let mut pending = HashSet::new();
+    list_codex_mcp_server_status_pages(
+        connection,
+        Some(thread_id),
+        None,
+        McpServerStatusDetail::ToolsAndAuthOnly,
+        |rows| {
+            for row in rows.as_array().into_iter().flatten() {
+                if row.get("runtimeStatus").and_then(Value::as_str) == Some("starting")
+                    && let Some(name) = row.get("name").and_then(Value::as_str)
+                    && wanted.contains(name)
+                {
+                    pending.insert(name.to_owned());
+                }
+            }
+            let listed = normalize_codex_mcp_server_status_list(rows);
+            log_rejections(&listed);
+            for emission in listed.emissions {
+                statuses.insert(emission.server_name.as_str().to_owned(), emission);
+            }
+        },
+    )
+    .await?;
+    // Bound the wait for a missing report. Codex applies each server's own timeout.
+    let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
     let mut settled = HashMap::new();
-    let Some(longest) = waited.map(|server| server.startup_timeout).max() else {
-        return settled;
-    };
-    let deadline = Instant::now() + longest + STARTUP_CEILING_MARGIN;
     while !pending.is_empty() {
         let Ok(Some((method, params))) = tokio::time::timeout_at(deadline, frames.recv()).await
         else {
@@ -459,60 +484,58 @@ async fn wait_for_startups(
         for emission in result.emissions {
             let name = emission.server_name.as_str();
             if emission.reading == McpServerReading::Observed(McpServerStatus::Starting)
-                || !pending.contains(&name)
+                || !pending.remove(name)
             {
                 continue;
             }
-            pending.retain(|waiting| *waiting != name);
             settled.insert(name.to_owned(), emission);
         }
     }
-    settled
+    if !settled.is_empty() {
+        for mut row in list_codex_mcp_server_statuses(connection, thread_id, &[]).await? {
+            let name = row.server_name.as_str();
+            if let Some(notice) = settled.remove(name) {
+                row.failure_text = notice.failure_text;
+                if row.reading == McpServerReading::Observed(McpServerStatus::Starting) {
+                    row.reading = notice.reading;
+                }
+                statuses.insert(name.to_owned(), row);
+            }
+        }
+        statuses.extend(settled);
+    }
+    Ok(statuses)
 }
 
-// `server`'s reading: switched off, with nothing asked, for an entry the requirements refuse and
-// the probe did not send; else its startup notice's where it settled, else its status list's,
-// with the tools the list names. Fails as the list request fails.
-async fn read_server(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
+fn read_server(
     server: &CodexProbedServer,
-    startup: Option<McpServerStatusEmission>,
-) -> Result<McpProbeReading, CodexError> {
-    if server.is_kept_out && matches!(server.start, CodexProbedServerStart::Sent(_)) {
-        return Ok(McpProbeReading {
-            binding: server.binding.clone(),
-            reading: McpServerReading::SwitchedOff,
-            failure_text: None,
-            tools: Vec::new(),
-        });
-    }
-    let name = server.binding.server_name();
-    let listed = list_codex_mcp_server_statuses(connection, thread_id, Some(name.as_str()))
-        .await?
-        .into_iter()
-        .find(|emission| emission.server_name == *name);
-    let tools = listed
-        .as_ref()
-        .and_then(|emission| emission.tools.clone())
-        .unwrap_or_default();
-    let (reading, failure_text) = match (startup, listed) {
-        (Some(emission), _listed) => (emission.reading, emission.failure_text),
-        (None, Some(emission)) => (emission.reading, None),
-        (None, None) => {
-            tracing::warn!(
-                server = %name.as_str(),
-                "codex listed no status for a probed mcp server; its status is unknown"
-            );
-            (McpServerReading::Observed(McpServerStatus::Unknown), None)
-        }
+    listed: Option<McpServerStatusEmission>,
+) -> McpProbeReading {
+    let (reading, failure_text, tools) = if server.is_kept_out {
+        (McpServerReading::SwitchedOff, None, Vec::new())
+    } else if let Some(emission) = listed {
+        (
+            emission.reading,
+            emission.failure_text,
+            emission.tools.unwrap_or_default(),
+        )
+    } else {
+        tracing::warn!(
+            server = %server.wire_name.as_str(),
+            "codex listed no status for a probed mcp server; its status is unknown"
+        );
+        (
+            McpServerReading::Observed(McpServerStatus::Unknown),
+            None,
+            Vec::new(),
+        )
     };
-    Ok(McpProbeReading {
+    McpProbeReading {
         binding: server.binding.clone(),
         reading,
         failure_text,
         tools,
-    })
+    }
 }
 
 fn log_rejections(result: &McpServerStatusIngestResult) {
@@ -537,47 +560,6 @@ fn find_loaded_switch(
         .iter()
         .find(|loaded| loaded.root.as_ref() == root && loaded.binding == *binding)
         .map(|loaded| loaded.is_switched_on)
-}
-
-// The declaration `binding` reads its config from: its own, or for a root's own binding the
-// person's entry of the same name it switches on.
-fn find_declared_config<'reading>(
-    reading: &'reading CodexMcpConfigReading,
-    binding: &McpServerBindingRef,
-) -> Option<&'reading McpServerConfigView> {
-    let name = binding.server_name();
-    reading
-        .declarations
-        .iter()
-        .find(|declaration| declaration.binding == *binding)
-        .or_else(|| {
-            reading.declarations.iter().find(|declaration| {
-                matches!(
-                    &declaration.binding,
-                    McpServerBindingRef::User { server_name, .. } if server_name == name
-                )
-            })
-        })
-        .map(|declaration| &declaration.config)
-}
-
-fn read_startup_timeout(config: &McpServerConfigView) -> Option<Duration> {
-    let startup_timeout_sec = match config {
-        McpServerConfigView::Stdio {
-            startup_timeout_sec,
-            ..
-        }
-        | McpServerConfigView::Http {
-            startup_timeout_sec,
-            ..
-        }
-        | McpServerConfigView::Sse {
-            startup_timeout_sec,
-            ..
-        } => (*startup_timeout_sec)?,
-        McpServerConfigView::Ws { .. } => return None,
-    };
-    Duration::try_from_secs_f64(startup_timeout_sec.get()).ok()
 }
 
 // Whether Codex's requirements keep `name` from starting at `root`, or at the person's home folder

@@ -1,0 +1,400 @@
+//! The native process applies policy before the daemon can offer a signed-in SDK server.
+//! An SDK entry alone is never evidence that Claude Code still admits its underlying server.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::sync::Arc;
+
+use serde_json::Value;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::redaction::sanitize_failure_reason;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::mcp_server::resources::{McpServerReach, not_a_session_server};
+use sidekicks_provider::driver::mcp_server::status::{
+    FAILURE_TEXT_MAX_CODE_POINTS, McpServerReading, McpServerStatusIngestResult,
+    McpServerStatusProducer, McpToolOverrides,
+};
+use sidekicks_provider::port::tool_server_route::FrontedServer;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
+use sidekicks_std::mutex_lock::lock;
+
+use crate::lifecycle::ClaudeDriver;
+use crate::mcp::organization::{MANAGED_SETTINGS_SOURCE, read_claude_organization_servers};
+use crate::mcp::precedence::claude_reported_server_name;
+use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::state::LiveClaudeSession;
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudeMcpSetServersReply, ClaudeSettingsReply, ClaudeToolServerEntry,
+};
+use crate::session::transport::mcp_status::{
+    ClaudeMcpServerStatus, ClaudeMcpServerStatusConfig, ClaudeMcpServerStatusRow,
+    ClaudeMcpStatusReply,
+};
+use crate::tools::ClaudeAgentTools;
+
+impl LiveClaudeSession {
+    /// Installs only the remote entries this very process loaded and left enabled. The provider
+    /// keeps its own native rows, including every server with provider-managed credentials.
+    pub(super) async fn update_mcp_routes(
+        &self,
+        reply: &ClaudeMcpStatusReply,
+        sink: &McpServerStatusProducer,
+        read: &mut McpServerStatusIngestResult,
+    ) {
+        let Some(rows) = reply.servers.as_ref().map(|list| list.0.as_slice()) else {
+            return;
+        };
+        let bindings = {
+            let readings = lock(&self.mcp_server_readings);
+            let mut load = crate::mcp::loads::ClaudeMcpLoad::read(
+                rows,
+                sink.project_root(),
+                Some(self.admitted_provider_account_id()),
+                &readings.local_server_names,
+                readings.restrictions.clone(),
+            );
+            load.restrictions
+                .invalid
+                .clone_from(&readings.invalid_servers);
+            let bindings = load.bindings.clone();
+            if load.root.is_some()
+                && self
+                    .spawn_bound_legs
+                    .agent_settings
+                    .as_ref()
+                    .is_none_or(|agent| agent.tool_allowlist.is_none())
+            {
+                readings.loads.record(
+                    load,
+                    self.spawn_bound_legs
+                        .guest
+                        .as_ref()
+                        .map(|guest| guest.place.clone()),
+                );
+            }
+            bindings
+        };
+        let overrides = if bindings.is_empty() {
+            Some(McpToolOverrides::new())
+        } else {
+            match sink.read_tool_overrides(bindings.clone()).await {
+                Ok(overrides) => Some(overrides),
+                Err(error) => {
+                    self.route_failure("the tool settings read", &io::Error::other(error));
+                    None
+                }
+            }
+        };
+        {
+            let mut readings = lock(&self.mcp_server_readings);
+            if readings.is_ended {
+                return;
+            }
+            sink.replace_reported_bindings(bindings.clone());
+            readings.bindings.clone_from(&bindings);
+            readings.overrides.clone_from(&overrides);
+            readings.tools.clear();
+        }
+        let Some(servers) = &self.tool_servers else {
+            return;
+        };
+        let managed = self.managed_transports(rows).await;
+        let off = sink.read_servers_off_for_runs().await;
+        let agent = ClaudeAgentTools::of(&self.spawn_bound_legs);
+        let installed = lock(&self.mcp_server_readings).installed.clone();
+        let mut eligible = BTreeSet::new();
+        let mut offered = Vec::new();
+        let mut reaches = HashMap::new();
+        let mut changed = BTreeSet::new();
+        for row in rows {
+            if matches!(row.status, None | Some(ClaudeMcpServerStatus::Disabled)) {
+                continue;
+            }
+            let Some(name) = row
+                .name
+                .as_ref()
+                .and_then(|name| McpServerName::new(name.clone()).ok())
+            else {
+                continue;
+            };
+            let Some(binding) = bindings.get(&name) else {
+                continue;
+            };
+            if off.contains(binding)
+                || agent.as_ref().is_some_and(|tools| {
+                    !tools
+                        .server_names()
+                        .any(|selected| selected == name.as_str())
+                })
+            {
+                continue;
+            }
+            eligible.insert(name.as_str().to_owned());
+            let reach = if row.origin() == Some(MANAGED_SETTINGS_SOURCE) {
+                managed.get(&name).cloned()
+            } else {
+                row.config.as_ref().and_then(|config| {
+                    config.http_reach(
+                        self.spawn_bound_legs
+                            .guest
+                            .as_ref()
+                            .map(|guest| guest.place.clone()),
+                    )
+                })
+            };
+            let Some(reach) = reach else {
+                continue;
+            };
+            let disabled_tools = overrides
+                .as_ref()
+                .and_then(|rows| rows.get(&name))
+                .into_iter()
+                .flatten()
+                .filter(|row| row.enabled == Some(false))
+                .map(|row| row.tool_name.as_str().to_owned())
+                .collect();
+            let server = FrontedServer {
+                provider_name: name.clone(),
+                binding: binding.clone(),
+                reach: reach.clone(),
+                status: Some(Arc::clone(sink)),
+                enabled_tools: None,
+                disabled_tools,
+            };
+            if installed.contains(name.as_str())
+                && servers
+                    .connection(name.as_str())
+                    .is_none_or(|old| !old.matches(&server))
+            {
+                changed.insert(server.provider_name.as_str().to_owned());
+            }
+            reaches.insert(name, reach);
+            offered.push(server);
+        }
+
+        if !changed.is_empty() {
+            // The SDK retains the previous route until the name is removed. If Claude Code
+            // refuses the change, retire the stale connections on the daemon's side anyway.
+            let kept: BTreeSet<_> = installed
+                .difference(&changed)
+                .filter(|name| eligible.contains(*name))
+                .cloned()
+                .collect();
+            if !self.install_sdk_servers(kept.clone(), read).await {
+                offered.retain(|server| kept.contains(server.provider_name.as_str()));
+                reaches.retain(|name, _| kept.contains(name.as_str()));
+            }
+        }
+        if let Err(error) = servers.front(offered.clone()).await {
+            self.route_failure("the signed-in tool server registration", &error);
+            if let Err(error) = servers.front(Vec::new()).await {
+                self.route_failure("retiring stale tool server registrations", &error);
+            }
+            lock(&self.mcp_server_readings).fronted.clear();
+            return;
+        }
+        let names = servers
+            .server_names()
+            .into_iter()
+            .filter(|name| name != DAEMON_TOOL_SERVER_NAME)
+            .collect::<BTreeSet<_>>();
+        if names != installed || !changed.is_empty() {
+            self.install_sdk_servers(names.clone(), read).await;
+        }
+        let accepted = {
+            let mut readings = lock(&self.mcp_server_readings);
+            reaches.retain(|name, _| {
+                readings.installed.contains(name.as_str()) && names.contains(name.as_str())
+            });
+            readings.fronted = reaches;
+            readings.installed.clone()
+        };
+        if !names.is_subset(&accepted) {
+            offered.retain(|server| accepted.contains(server.provider_name.as_str()));
+            if let Err(error) = servers.front(offered).await {
+                self.route_failure("the refused tool server cleanup", &error);
+            }
+        }
+        // Removing an SDK name clears that name's tools from Claude Code. Restore them from
+        // the admitted native connection only if the server is still switched on.
+        for name in installed.difference(&accepted) {
+            if eligible.contains(name)
+                && let Err(error) = self
+                    .channel
+                    .send_control_request(ClaudeControlRequest::McpReconnect {
+                        server_name: name.clone(),
+                    })
+                    .await
+            {
+                self.route_failure("the native tool server reconnect", &error);
+            }
+        }
+    }
+
+    // A managed status masks the address. Only the same process's effective settings may fill it.
+    async fn managed_transports(
+        &self,
+        rows: &[ClaudeMcpServerStatusRow],
+    ) -> BTreeMap<McpServerName, McpServerReach> {
+        if !rows
+            .iter()
+            .any(|row| row.origin() == Some(MANAGED_SETTINGS_SOURCE))
+        {
+            return BTreeMap::new();
+        }
+        let answer = match self
+            .channel
+            .send_control_request(ClaudeControlRequest::GetSettings {})
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.route_failure("the managed server settings read", &error);
+                return BTreeMap::new();
+            }
+        };
+        let settings = ClaudeSettingsReply::read(answer.response.as_deref());
+        read_claude_organization_servers(rows, settings.effective.as_ref())
+            .entries
+            .into_iter()
+            .filter_map(|(name, entry)| {
+                let config = ClaudeMcpServerStatusConfig::read_managed(Value::Object(entry))?;
+                let distribution = self
+                    .spawn_bound_legs
+                    .guest
+                    .as_ref()
+                    .map(|guest| guest.place.clone());
+                Some((name, config.http_reach(distribution)?))
+            })
+            .collect()
+    }
+
+    async fn install_sdk_servers(
+        &self,
+        mut names: BTreeSet<String>,
+        read: &mut McpServerStatusIngestResult,
+    ) -> bool {
+        let servers = names
+            .iter()
+            .map(String::as_str)
+            .chain([DAEMON_TOOL_SERVER_NAME])
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    ClaudeToolServerEntry::Sdk {
+                        name: name.to_owned(),
+                    },
+                )
+            })
+            .collect();
+        let answer = match self
+            .channel
+            .send_control_request(ClaudeControlRequest::McpSetServers { servers })
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.route_failure("the signed-in tool server setup", &error);
+                let refused = match &error {
+                    ClaudeSessionError::ControlRequestRefused { provider_error, .. } => Some(
+                        sanitize_failure_reason(provider_error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    ),
+                    _ => None,
+                };
+                let installed = &lock(&self.mcp_server_readings).installed;
+                for row in &mut read.emissions {
+                    let name = row.server_name.as_str();
+                    if names.contains(name) && !installed.contains(name) {
+                        row.reading = McpServerReading::Observed(McpServerStatus::Failed);
+                        row.failure_text.clone_from(&refused);
+                        row.tools = None;
+                    }
+                }
+                return false;
+            }
+        };
+        let Some(reply) = ClaudeMcpSetServersReply::read(answer.response.as_deref()) else {
+            self.route_failure(
+                "the signed-in tool server setup",
+                &io::Error::other("Claude Code returned no server registration report."),
+            );
+            return false;
+        };
+        for (name, error) in reply.errors {
+            names.remove(&name);
+            let reason = error
+                .as_str()
+                .map(|text| sanitize_failure_reason(text, FAILURE_TEXT_MAX_CODE_POINTS));
+            if let Some(row) = read
+                .emissions
+                .iter_mut()
+                .find(|row| row.server_name.as_str() == name)
+            {
+                row.reading = McpServerReading::Observed(McpServerStatus::Failed);
+                row.failure_text = reason;
+                row.tools = None;
+            }
+        }
+        lock(&self.mcp_server_readings).installed = names;
+        true
+    }
+
+    fn route_failure(&self, step: &str, error: &(dyn std::error::Error + 'static)) {
+        record_unheard_claude_failure(
+            DriverDiagnosticKind::ProcessReportFailed,
+            self.session_id,
+            step,
+            error,
+        );
+    }
+}
+
+impl ClaudeDriver {
+    /// Reopens only the requested conversation's current binding and reports the fresh result.
+    pub(crate) async fn reconnect_server(
+        &self,
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+        binding: McpServerBindingRef,
+    ) -> Result<(), DriverError> {
+        let parts = self
+            .agents
+            .for_binding(&binding_id)
+            .map_or_else(|| self.parts().cloned(), Ok)?;
+        let live = parts.run_start.live_session(session_id)?;
+        let server_name = claude_reported_server_name(&binding);
+        let missing = || DriverError::from(not_a_session_server(binding.server_name()));
+        let name = McpServerName::new(server_name.clone()).map_err(|_| missing())?;
+        if live
+            .spawn_bound_legs
+            .on_mcp_server_status
+            .as_ref()
+            .and_then(|sink| sink.binding_id())
+            .as_ref()
+            != Some(&binding_id)
+            || live
+                .mcp_binding(&name)
+                .is_none_or(|(current, enabled)| current != binding || !enabled)
+        {
+            return Err(missing());
+        }
+        let answer = live
+            .channel
+            .send_control_request(ClaudeControlRequest::McpReconnect { server_name })
+            .await;
+        live.read_mcp_status().await;
+        answer.map(|_| ()).map_err(|error| {
+            if let ClaudeSessionError::ControlRequestRefused { provider_error, .. } = &error {
+                let reason = sanitize_failure_reason(provider_error, FAILURE_TEXT_MAX_CODE_POINTS);
+                return DriverError::from(sidekicks_ipc::domain_error::DomainError::new(
+                    reason,
+                    sidekicks_contracts::jsonrpc::refusal::RefusalCode::ProviderUnavailable,
+                ));
+            }
+            DriverError::from(error)
+        })
+    }
+}

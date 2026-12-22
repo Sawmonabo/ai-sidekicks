@@ -140,7 +140,7 @@ impl ClaudeDriver {
         Ok(())
     }
 
-    /// Resolves a daemon tool call against the conversation that made it.
+    /// Resolves an MCP tool call against the conversation that made it.
     pub(crate) async fn calling_run(
         &self,
         session_id: SessionId,
@@ -150,7 +150,7 @@ impl ClaudeDriver {
         let parts = match self.agents.find(|parts| {
             parts
                 .interventions
-                .daemon_tool_call_thread(session_id, tool_use_id)
+                .mcp_tool_call_thread(session_id, tool_use_id)
                 .is_some()
         }) {
             Some(parts) => parts,
@@ -159,7 +159,7 @@ impl ClaudeDriver {
         let routes = &parts.run_start.routes;
         let run_id = match parts
             .interventions
-            .daemon_tool_call_thread(session_id, tool_use_id)?
+            .mcp_tool_call_thread(session_id, tool_use_id)?
         {
             ClaudeToolCallThread::Session => routes.lead_run_on(session_id)?.run_id,
             ClaudeToolCallThread::Helper(agent_id) => {

@@ -17,7 +17,7 @@ use super::ClaudeSignInError;
 use crate::account::credentials::{
     ClaudeSignInReader, ClaudeStoredCredentials, read_claude_credential_file,
 };
-use crate::mcp::machine_probe::variables::expand_remote_address;
+use crate::mcp::variables::expand_remote_address;
 
 /// One saved MCP sign-in as Claude Code writes it in its stored credentials, each member read
 /// leniently, since a stub for another server may lack any of them. It derives no `Debug`, since

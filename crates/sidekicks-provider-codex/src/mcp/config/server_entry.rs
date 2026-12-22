@@ -67,9 +67,13 @@ pub(crate) const TOOL_TIMEOUT_SEC_MEMBER: &str = "tool_timeout_sec";
 /// The member of a server entry that sets how its tools are approved where a tool sets nothing.
 pub(crate) const DEFAULT_TOOLS_APPROVAL_MODE_MEMBER: &str = "default_tools_approval_mode";
 /// The member of a server entry that holds each tool's own settings, by the tool's name.
-const TOOLS_MEMBER: &str = "tools";
+pub(crate) const TOOLS_MEMBER: &str = "tools";
+/// Codex exposes only these tools when this member is present.
+pub(crate) const ENABLED_TOOLS_MEMBER: &str = "enabled_tools";
+/// Codex subtracts this list after applying its allowlist.
+pub(crate) const DISABLED_TOOLS_MEMBER: &str = "disabled_tools";
 /// The member of a tool's settings that sets how that tool is approved.
-const TOOL_APPROVAL_MODE_MEMBER: &str = "approval_mode";
+pub(crate) const TOOL_APPROVAL_MODE_MEMBER: &str = "approval_mode";
 /// Approval overrides for individual accounts connected to an app.
 pub(crate) const APP_LINKS_MEMBER: &str = "links";
 /// Who reviews an app or account's tool calls.
@@ -83,7 +87,7 @@ pub(crate) const CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES: usize = 5_000;
 // The header Codex sends a bearer token in.
 const AUTHORIZATION_HEADER: &str = "Authorization";
 // The approval mode Codex gives a server's tools when its entry sets none.
-const CODEX_TOOL_APPROVAL_MODE: McpApprovalMode = McpApprovalMode::Auto;
+pub(crate) const CODEX_TOOL_APPROVAL_MODE: McpApprovalMode = McpApprovalMode::Auto;
 
 /// One server entry's redacted declaration, the sign-in settings it names and the values it gives
 /// its tools.
@@ -98,8 +102,7 @@ pub(crate) struct CodexServerDeclaration {
 
 /// How an entry's server is started or reached as Codex compares it with its requirements: the
 /// program and its arguments, or the address exactly as the entry writes it, its query and any
-/// user name or password included. Its `Debug` prints neither, since the address may carry a
-/// credential.
+/// user name or password included. No `Debug` implementation exposes these values.
 #[derive(Clone)]
 pub(crate) enum CodexServerTransport {
     /// A program and its arguments.
@@ -463,3 +466,12 @@ impl CodexEnvVar {
         }
     }
 }
+
+/// Native field names whose old values stay private during a partial edit.
+pub(crate) const SECRET_MEMBERS: sidekicks_provider::driver::mcp_server::write::McpSecretMembers =
+    sidekicks_provider::driver::mcp_server::write::McpSecretMembers {
+        env: ENV_MEMBER,
+        inherited_env: Some(ENV_VARS_MEMBER),
+        headers: HTTP_HEADERS_MEMBER,
+        url: URL_MEMBER,
+    };

@@ -8,13 +8,15 @@
 //! starts switched off, the chat's own kept record, and every process which of the provider's
 //! servers are off for the app's runs.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,7 +26,8 @@ use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, SessionSwitchOffs,
+    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolOverrides,
+    SessionSwitchOffs,
 };
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -188,6 +191,32 @@ enum SwitchOffsReadError {
 }
 
 impl McpServerStatusSink for ReportedToolServerKeeper {
+    fn binding_id(&self) -> Option<RuntimeBindingId> {
+        Some(self.binding_id.clone())
+    }
+
+    fn project_root(&self) -> Option<PlacedPath> {
+        self.producer.project_root()
+    }
+
+    fn replace_reported_bindings(&self, bindings: HashMap<McpServerName, McpServerBindingRef>) {
+        self.producer.replace_reported_bindings(bindings);
+    }
+
+    fn read_tool_overrides(
+        &self,
+        bindings: HashMap<McpServerName, McpServerBindingRef>,
+    ) -> BoxFuture<'static, Result<McpToolOverrides, String>> {
+        let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
+        async move {
+            tool_servers
+                .read_tool_overrides(&provider, bindings)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .boxed()
+    }
+
     fn report_status(&self, emission: McpServerStatusEmission) {
         self.producer.report_status(emission);
     }

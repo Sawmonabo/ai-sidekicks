@@ -75,7 +75,12 @@ impl CodexDaemonToolServers {
         let mut opened = Self::open_on(
             route,
             host,
-            hook_tools.for_session(session_id, service, Arc::clone(&callback_tools.agent_hooks)),
+            hook_tools.for_session(
+                session_id,
+                service,
+                Arc::clone(&callback_tools.agent_hooks),
+                Arc::clone(&callback_tools.proxy),
+            ),
             session_id,
             callback_tools,
             |route, spawn| route.open(spawn, DAEMON_TOOL_SERVER_NAMES),
@@ -112,7 +117,12 @@ impl CodexDaemonToolServers {
         Self::open_on(
             route,
             host,
-            hook_tools.for_session(session_id, service, Arc::clone(&callback_tools.agent_hooks)),
+            hook_tools.for_session(
+                session_id,
+                service,
+                Arc::clone(&callback_tools.agent_hooks),
+                Arc::clone(&callback_tools.proxy),
+            ),
             session_id,
             callback_tools,
             |route, spawn| route.adopt(spawn, DAEMON_TOOL_SERVER_NAMES),

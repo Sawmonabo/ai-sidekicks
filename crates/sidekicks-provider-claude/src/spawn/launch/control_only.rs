@@ -503,7 +503,14 @@ pub(crate) async fn probe_claude_sign_in(
     .await?;
     let reply = short.initialize().await;
     short.close().await;
-    let sources = reply?
+    read_sign_in_sources(reply?)
+}
+
+/// Takes the account fields the provider reports, without keeping its email or credentials.
+pub(crate) fn read_sign_in_sources(
+    reply: Option<Box<RawValue>>,
+) -> Result<ClaudeSignInSources, ClaudeLaunchError> {
+    let sources = reply
         .map(|reply| serde_json::from_str::<InitializeAccount>(reply.get()))
         .transpose()
         .map_err(ClaudeLaunchError::InitializeUnreadable)?

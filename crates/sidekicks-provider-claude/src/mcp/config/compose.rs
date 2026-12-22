@@ -22,10 +22,10 @@ pub(super) const COMMAND_MEMBER: &str = "command";
 pub(super) const ARGS_MEMBER: &str = "args";
 
 /// The member holding the program's environment, values included.
-pub(super) const ENV_MEMBER: &str = "env";
+pub(crate) const ENV_MEMBER: &str = "env";
 
 /// The member holding the headers sent with each request, values included.
-pub(super) const HEADERS_MEMBER: &str = "headers";
+pub(crate) const HEADERS_MEMBER: &str = "headers";
 
 /// The member of an entry's `oauth` naming the scopes a sign-in asks for, space-separated.
 const OAUTH_SCOPES_MEMBER: &str = "scopes";

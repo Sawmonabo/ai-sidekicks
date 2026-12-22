@@ -57,8 +57,8 @@ pub(crate) async fn observe_codex_mcp_server(
     observe_in_codex_layers(&layers, binding).await
 }
 
-/// What `layers`, Codex's config layers read at `binding`'s folder, hold for `binding`: a `user` or
-/// `local` binding from the user layer, a `project` one from the layer of its root's `.codex`
+/// What `layers`, Codex's config layers read at `binding`'s folder, hold for `binding`: a `user`
+/// binding from the user layer, a `project` one from the layer of its root's `.codex`
 /// folder, matched through any link, and any other binding as absent, since no layer Codex writes
 /// holds it. Fails with `CodexError::Transport` where `layers` hold no user layer, and with
 /// `CodexError::ConfigUnreadable` where a project's folder cannot be resolved.
@@ -75,7 +75,7 @@ pub(crate) async fn observe_in_codex_layers(
         })?;
     let server_name = binding.server_name().as_str();
     let (entry, config_files) = match binding {
-        McpServerBindingRef::User { .. } | McpServerBindingRef::Local { .. } => (
+        McpServerBindingRef::User { .. } => (
             read_entry(&user_layer.config, server_name),
             non_project_files(layers),
         ),
@@ -94,7 +94,8 @@ pub(crate) async fn observe_in_codex_layers(
             let file = folder.join(CODEX_CONFIG_FILE_NAME);
             (entry, vec![file.to_string_lossy().into_owned()])
         }
-        McpServerBindingRef::Plugin { .. }
+        McpServerBindingRef::Local { .. }
+        | McpServerBindingRef::Plugin { .. }
         | McpServerBindingRef::Connector { .. }
         | McpServerBindingRef::Managed { .. } => {
             (McpServerObservedEntry::Absent, non_project_files(layers))

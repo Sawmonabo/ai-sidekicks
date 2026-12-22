@@ -209,21 +209,11 @@ impl ClaudeProjectServers {
             .get()
             .map_or_default(|parts| parts.slots().live_sessions());
         join_all(live_sessions.iter().map(|live| async {
-            let Some(reported) = live.reported_tool_servers() else {
-                // Nothing failed: a process that has not reported its servers yet takes the switch
-                // at its next start, from the mirror.
-                tracing::info!(
-                    session_id = %live.session_id,
-                    server_name = server_name.as_str(),
-                    "a tool server's switch for runs waits for the process's next start, as it has \
-                     not reported its tool servers yet"
-                );
+            let Some((current, is_enabled)) = live.mcp_binding(&server_name) else {
                 return;
             };
-            let is_switched_other_way = reported.iter().any(|server| {
-                server.server_name == server_name && server.status.is_some() != enabled
-            });
-            if !is_switched_other_way
+            if current != binding
+                || is_enabled == enabled
                 || (enabled && self.is_held_off_by_session(live, &server_name).await)
             {
                 return;

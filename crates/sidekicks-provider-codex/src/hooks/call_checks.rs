@@ -28,11 +28,12 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::unwrap_shell_command_line;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
+use sidekicks_provider::port::permission_ask::McpToolAsk;
 use sidekicks_provider::port::permission_ask::{
     DECLINED_REFUSAL, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
     ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
-use sidekicks_provider::port::session_rules::SessionRulePort;
+use sidekicks_provider::port::session_rules::{RevokedRule, SessionRulePort};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
@@ -91,6 +92,11 @@ pub(crate) trait CodexCallRuns: Send + Sync {
 
     /// The run a call in `thread_id`'s turn `turn_id` belongs to, or `None` when none is known.
     fn find_call_run(&self, thread_id: &str, turn_id: Option<&str>) -> Option<CodexHookCallRun>;
+
+    /// The active conversation's MCP calls, where available.
+    fn proxy(&self, _session_id: SessionId) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
+        None
+    }
 
     /// The reason `run`'s next call is denied when it reached its token limit or, on a helper, its
     /// turn cap; `None` while it may go on.
@@ -266,13 +272,31 @@ impl CodexCallChecks {
         ) else {
             return Ok(None);
         };
-        if !self
-            .is_revoked_subject(rules.as_ref(), run.session_id, &action)
+        let mut mcp_tool = if let ProviderAskAction::Tool { tool_name } = &action {
+            runs.proxy(run.session_id).and_then(|proxy| {
+                proxy.hooked_tool(
+                    input.tool_use_id.as_deref(),
+                    input.turn_id.as_deref(),
+                    tool_name,
+                )
+            })
+        } else {
+            None
+        };
+        let Some(revoked) = self
+            .revoked_subject(rules.as_ref(), run.session_id, &action, mcp_tool.as_ref())
             .await?
-        {
+        else {
             return Ok(None);
+        };
+        if mcp_tool.is_none()
+            && let Some(server) = revoked.tool_server
+            && let Some(proxy) = runs.proxy(run.session_id)
+        {
+            mcp_tool = proxy.revoked_tool(&server, revoked.rule.subject);
         }
-        self.hold_call(Arc::clone(asks), input, run, action).await
+        self.hold_call(Arc::clone(asks), input, run, action, mcp_tool)
+            .await
     }
 
     // The line is read once, on the bound's blocking thread, its `-c` and `eval` strings with it.
@@ -299,12 +323,13 @@ impl CodexCallChecks {
     }
 
     // Each file of a change is looked up on its own, since a rule names one file.
-    async fn is_revoked_subject(
+    async fn revoked_subject(
         &self,
         rules: &dyn SessionRulePort,
         session_id: SessionId,
         action: &ProviderAskAction,
-    ) -> Result<bool, CodexError> {
+        mcp_tool: Option<&McpToolAsk>,
+    ) -> Result<Option<RevokedRule>, CodexError> {
         let subjects = match action {
             ProviderAskAction::FileChange { paths } => paths
                 .iter()
@@ -321,17 +346,17 @@ impl CodexCallChecks {
         };
         for subject in subjects {
             let revoked = rules
-                .find_revoked_rule(session_id, subject)
+                .find_revoked_rule(session_id, subject, mcp_tool.cloned())
                 .await
                 .map_err(|cause| CodexError::PortFailed {
                     port: "session rule",
                     cause,
                 })?;
             if revoked.is_some() {
-                return Ok(true);
+                return Ok(revoked);
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     // Holds the call until its card is answered. A call that stops waiting first takes its card
@@ -342,6 +367,7 @@ impl CodexCallChecks {
         input: &CodexHookInput,
         run: CodexHookCallRun,
         action: ProviderAskAction,
+        mcp_tool: Option<McpToolAsk>,
     ) -> Result<Option<CodexHookAnswer>, CodexError> {
         let call_id = input
             .tool_use_id
@@ -370,6 +396,7 @@ impl CodexCallChecks {
             .unwrap_or(Value::Null);
         let taken = asks
             .take_ask(ProviderPermissionAsk {
+                mcp_tool,
                 session_id: run.session_id,
                 run_id: run.run_id,
                 request_id: request_id.clone(),
@@ -615,7 +642,8 @@ mod tests {
             &self,
             _session_id: SessionId,
             action: ProviderAskAction,
-        ) -> BoxFuture<'_, Result<Option<ProviderAskRule>, PortFailure>> {
+            _mcp_tool: Option<sidekicks_provider::port::permission_ask::McpToolAsk>,
+        ) -> BoxFuture<'_, Result<Option<super::RevokedRule>, PortFailure>> {
             // Any subject whose words start `git push`, so a line read leniently would match too.
             let is_push = if let ProviderAskAction::Command { command } = &action {
                 command.split_whitespace().take(2).eq(["git", "push"])
@@ -628,7 +656,13 @@ mod tests {
                 action: ToolCallActionKind::Command,
                 subject: "git push".to_owned(),
             });
-            async move { Ok(revoked) }.boxed()
+            async move {
+                Ok(revoked.map(|rule| super::RevokedRule {
+                    rule,
+                    tool_server: None,
+                }))
+            }
+            .boxed()
         }
     }
 

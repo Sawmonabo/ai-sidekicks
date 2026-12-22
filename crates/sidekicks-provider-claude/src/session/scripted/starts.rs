@@ -37,7 +37,7 @@ use crate::account::credentials::{
     claude_keychain_service,
 };
 use crate::mcp::ClaudeMcpProcess;
-use crate::mcp::connectors::ClaudeAccountServersReadRequest;
+use crate::mcp::connectors::{ClaudeAccountServerProcess, ClaudeAccountServersReadRequest};
 use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::answered_commands::ClaudeAttachedAdvisor;
@@ -332,6 +332,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 hold.await.unwrap_or(());
             }
             Ok(ClaudeStartedSession {
+                local_server_names: Vec::new(),
                 channel,
                 document_environment: BTreeMap::new(),
                 identity: ProviderProcessIdentity {
@@ -340,6 +341,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 },
                 initialize,
                 settings_readback: ClaudeSettingsReadback {
+                    mcp_restrictions: Default::default(),
                     settings_report: ClaudeSettingsReport::default(),
                     attached_advisor: ClaudeAttachedAdvisor::Unreported,
                     resolved_advisor: ClaudeSessionAdvisor::Unpicked,
@@ -499,7 +501,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
     fn start_account_servers_read(
         &self,
         _request: ClaudeAccountServersReadRequest,
-    ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>> {
+    ) -> BoxFuture<'_, Result<ClaudeAccountServerProcess, ClaudeLaunchError>> {
         let channel = self
             .lock()
             .account_server_channels
@@ -507,7 +509,10 @@ impl ClaudeProcessStarts for ScriptedStarts {
             .unwrap_or_default();
         async move {
             let channel: Arc<dyn ClaudeProcessChannel> = channel;
-            Ok(channel)
+            Ok(ClaudeAccountServerProcess {
+                channel,
+                has_subscription: false,
+            })
         }
         .boxed()
     }
@@ -572,12 +577,15 @@ impl ClaudeProcessStarts for ScriptedStarts {
     fn start_mcp_probe(
         &self,
         _request: ClaudeMcpProbeProcessRequest,
-    ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>> {
+    ) -> BoxFuture<'_, Result<ClaudeMcpProcess, ClaudeLaunchError>> {
         let probe = self.lock().mcp_probes.pop_front();
         async move {
             let channel = probe.ok_or_else(|| spawn_failure("no probe scripted"))?;
             let channel: Arc<dyn ClaudeProcessChannel> = channel;
-            Ok(channel)
+            Ok(ClaudeMcpProcess {
+                channel,
+                arrivals: mpsc::unbounded_channel().1,
+            })
         }
         .boxed()
     }

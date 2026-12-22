@@ -48,8 +48,8 @@ use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
 use sidekicks_provider::driver::contract::sign_in::{
-    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
-    ProviderSignInTakeoverRequest,
+    McpNativeSignIn, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
+    ProviderSignInTakeover, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
@@ -62,9 +62,10 @@ use sidekicks_provider::driver::mcp_server::resources::{
 };
 use sidekicks_provider::driver::mcp_server::session_switch::SessionMcpServers;
 use sidekicks_provider::driver::mcp_server::write::{
-    McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
+    McpNativeToolSettings, McpSecretMembers, McpServerEntry, McpServerObserved, McpServerWrite,
+    McpServerWriteOutcome, McpServerWriteRefusal,
 };
-use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::message_handing::MessageHanding;
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
@@ -109,17 +110,6 @@ use crate::messages::compose_codex_end_your_turn_text;
 use crate::permission_level::list_codex_modes;
 
 use crate::pricing;
-
-/// Codex takes a message the run queue hands a running turn as a steer between its steps, has no
-/// verb that takes one back, keeps nothing past its run, marks no message as priority, and holds
-/// no message for after the turn, so the queue keeps a next turn's message until the turn ends.
-const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
-    hands_at: HandMoment::AtToolBoundary,
-    can_withdraw: false,
-    kept_by_process: false,
-    reads_priority_message: false,
-    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
-};
 
 /// The session options the Codex driver declares: none.
 const CODEX_SESSION_OPTIONS: &[ProviderSessionOption] = &[];
@@ -342,7 +332,7 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn message_handing(&self) -> MessageHanding {
-        CODEX_MESSAGE_HANDING
+        crate::run::steer::CODEX_MESSAGE_HANDING
     }
 
     fn starts_process(
@@ -516,6 +506,29 @@ impl ProviderDriver for CodexDriver {
         self.read_mcp_servers(request).boxed()
     }
 
+    fn reconnect_mcp_server(
+        &self,
+        session_id: SessionId,
+        binding_id: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
+        binding: McpServerBindingRef,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.session_servers
+            .reconnect(session_id, binding_id, binding)
+            .boxed()
+    }
+
+    fn native_mcp_sign_in(&self, binding: &McpServerBindingRef) -> Option<&dyn McpNativeSignIn> {
+        (!matches!(binding, McpServerBindingRef::Connector { .. })).then_some(self)
+    }
+
+    fn native_mcp_tool_settings(&self) -> Option<&'static dyn McpNativeToolSettings> {
+        Some(&crate::mcp::config::tools::CodexToolSettings)
+    }
+
+    fn mcp_secret_members(&self) -> McpSecretMembers {
+        crate::mcp::config::server_entry::SECRET_MEMBERS
+    }
+
     fn observe_mcp_server(
         &self,
         binding: McpServerBindingRef,
@@ -530,11 +543,11 @@ impl ProviderDriver for CodexDriver {
 
     fn compose_mcp_server(
         &self,
-        binding: &McpWritableBindingRef,
+        _binding: &McpWritableBindingRef,
         config: &McpServerConfigInput,
         before: &McpServerObserved,
     ) -> Result<McpServerEntry, McpServerWriteRefusal> {
-        compose_codex_mcp_entry(binding, config, &before.entry)
+        compose_codex_mcp_entry(config, &before.entry)
     }
 
     fn write_mcp_server(

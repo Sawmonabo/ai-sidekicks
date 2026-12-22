@@ -20,7 +20,6 @@ use sidekicks_provider::driver::session_control::{
     NameSessionParams, NamingFirstMessage, run_naming_pass_until,
 };
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -35,12 +34,9 @@ use crate::capabilities::read_codex_service_model_catalog;
 use crate::config_read::read_codex_config;
 use crate::output_speed::read_codex_declared_tier;
 use crate::pricing::CodexRecorderPricing;
-use crate::service::command::run_codex_command;
 use crate::service::command_line::compose_own_thread_unload;
-use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceKind};
-use crate::service::registry::home_exec_switches;
-use crate::service::supervisor::start::compose_codex_native_launch;
-use crate::service::supervisor::{CodexService, CodexServiceDependencies};
+use crate::service::home::{CodexConversationHome, CodexServiceKind};
+use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::{
     CodexDetachedFrame, CodexDetachedFrames, file_received_usage, read_detached_turn,
     stop_detached_turn,
@@ -58,6 +54,8 @@ use crate::transport::connection::{
 };
 
 pub(crate) mod lockdown;
+
+pub(crate) use crate::mcp::inspection::list_mcp_server_names;
 mod one_shot;
 
 /// What a title conversation is started from, as Codex names its own title pass's.
@@ -419,29 +417,6 @@ impl CodexDriver {
             }
         }
     }
-}
-
-/// The MCP servers `codex mcp list --json` names on the home of `home_kind` `executable` runs
-/// for, with that home's own switches, within `deadline`. Fails with `CodexError::Transport` when
-/// the list cannot be run or read.
-pub(crate) async fn list_mcp_server_names(
-    dependencies: &CodexServiceDependencies,
-    executable: &ResolvedProviderExecutable,
-    home_kind: &CodexHomeKind,
-    deadline: Duration,
-) -> Result<Vec<String>, CodexError> {
-    let mut arguments = home_exec_switches(home_kind);
-    arguments.extend(["mcp".to_owned(), "list".to_owned(), "--json".to_owned()]);
-    let launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
-        .await?
-        .launch;
-    let listing = run_codex_command(&dependencies.spawner, launch, deadline, None)
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Codex's MCP server list could not be read.".to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
-    lockdown::read_listed_server_names(&listing)
 }
 
 // The session's first message and the reply, under the naming instructions; a message of files

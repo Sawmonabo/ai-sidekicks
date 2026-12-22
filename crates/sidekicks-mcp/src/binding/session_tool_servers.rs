@@ -6,13 +6,15 @@
 //! from a table not yet read; where that fill failed, the openings that meet it share one read of
 //! the provider.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
+use sidekicks_provider::driver::mcp_server::status::McpToolOverrides;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
@@ -21,7 +23,7 @@ use sidekicks_workspace::project::records::AttachedProjectRoot;
 use crate::binding::resolver::{
     McpAttributionTable, McpBindingRow, McpFirstFill, attached_root_path, resolve_declared_rows,
 };
-use crate::binding::store::{McpBindingStore, McpBindingStoreError};
+use crate::binding::store::{McpBindingKey, McpBindingStore, McpBindingStoreError};
 use crate::inventory_service::{McpInventoryError, McpInventoryService};
 
 /// Why a session's set of tool servers could not be composed.
@@ -100,6 +102,22 @@ impl McpSessionToolServers {
             .map(|row| SessionToolServer {
                 is_enabled: row.own_switch() == Some(true),
                 binding: row.declaration.binding,
+            })
+            .collect())
+    }
+
+    /// Reads the same stored settings as inventory for the declarations a live leg serves.
+    pub async fn read_tool_overrides(
+        &self,
+        provider: &ProviderId,
+        bindings: HashMap<McpServerName, McpServerBindingRef>,
+    ) -> Result<McpToolOverrides, McpSessionToolServersError> {
+        let stored = self.store.read_provider_bindings(provider).await?;
+        Ok(bindings
+            .into_iter()
+            .filter_map(|(name, binding)| {
+                let row = stored.bindings.get(&McpBindingKey::of(&binding))?;
+                (!row.tool_overrides.is_empty()).then(|| (name, row.tool_overrides.clone()))
             })
             .collect())
     }

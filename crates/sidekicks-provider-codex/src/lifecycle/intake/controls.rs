@@ -58,6 +58,18 @@ impl CodexSessionIntake {
                     Err(error) => reply.send(Err(error)),
                 };
             }
+            CodexLifecycleCall::ReconnectServer {
+                binding_id,
+                binding,
+                reply,
+            } => {
+                let _unheard = reply.send(crate::mcp::live_switch::reconnect(
+                    record,
+                    &parts.config_forks,
+                    &binding_id,
+                    &binding,
+                ));
+            }
             CodexLifecycleCall::SwitchToolServers {
                 tool_servers,
                 reply,
@@ -213,6 +225,7 @@ fn read_held_runs(record: &CodexSessionRecord) -> Vec<RunId> {
 // The record's live conversation, with the key its compaction waits on.
 fn read_conversation(record: &CodexSessionRecord) -> CodexConversationReading {
     CodexConversationReading {
+        proxy: record.mcp_proxy().cloned(),
         connection: record.service.connection(),
         provider_account_id: record.provider_account_id.clone(),
         thread_id: record.thread_id.clone(),

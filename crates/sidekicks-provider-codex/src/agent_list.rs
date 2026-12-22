@@ -24,6 +24,8 @@ pub(crate) struct CodexCallbackTools {
     pub(crate) agents: Option<Arc<str>>,
     /// Installed before sending the thread request, one binding for each new tool route.
     pub(crate) agent_hooks: crate::hooks::agents::AgentHookBinding,
+    /// The server names and status reporter of this spawn only.
+    pub(crate) proxy: Arc<crate::mcp::proxy::CodexProxy>,
 }
 
 impl CodexCallbackTools {
@@ -32,6 +34,7 @@ impl CodexCallbackTools {
         tools: Option<&[SessionCallbackTool]>,
         agents: &[PackAgent],
         caller: Option<&AgentSettings>,
+        status: Option<sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer>,
     ) -> Self {
         let tools: Vec<_> = tools
             .unwrap_or_default()
@@ -48,6 +51,7 @@ impl CodexCallbackTools {
             tools,
             agents,
             agent_hooks: Arc::default(),
+            proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(status)),
         }
     }
 }

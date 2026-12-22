@@ -30,12 +30,12 @@ async fn a_refused_plugin_server_is_not_sent_and_reads_switched_off_at_once() {
     let site = CodexMcpProbeSite {
         folder: PathBuf::from("/work/app"),
         servers: vec![CodexProbedServer {
+            wire_name: refused.server_name().clone(),
             binding: refused.clone(),
             start: CodexProbedServerStart::Sent(serde_json::Map::from_iter([(
                 "command".to_owned(),
                 json!("search-server"),
             )])),
-            startup_timeout: Duration::from_secs(30),
             is_kept_out: true,
         }],
         switched_off_names: Vec::new(),

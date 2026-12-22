@@ -57,7 +57,10 @@ pub(super) fn read_question_prompts(
             };
             prompt.description = read_non_empty_text(question, "description");
             match kind {
-                QuestionKind::Choice | QuestionKind::Integer | QuestionKind::Flag => {}
+                QuestionKind::Choice
+                | QuestionKind::Integer
+                | QuestionKind::Flag
+                | QuestionKind::Url => {}
                 QuestionKind::Text => {
                     prompt.placeholder = read_non_empty_text(question, "placeholder");
                 }

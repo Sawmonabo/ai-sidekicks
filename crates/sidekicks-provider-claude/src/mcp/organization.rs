@@ -1,11 +1,5 @@
-//! An organization's MCP servers for Claude Code: whether its administrator's MCP file is on this
-//! computer and the entries it declares, and the servers a Claude Code process reports from it and
-//! from the managed settings' `managedMcpServers`, a remote one served with its address's host
-//! only. A `managedMcpServers` entry is kept whole as written, its headers included, for a probe
-//! and a sign-in, only where the account's process reports it loaded; one Claude Code dropped
-//! stays listed from the settings and is never sent. Where the file and the managed settings both
-//! declare a name, Claude Code loads the file's entry, so one reader answers that entry for the
-//! listing, the probe and the sign-in alike.
+//! Organization declarations from the administrator's file and the account's effective
+//! settings. Only the entries Claude Code reports loading may supply a connection.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -16,17 +10,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-use sidekicks_provider::driver::mcp_server::address::{
-    ServerAddressIdentity, ServerAddressReading, read_server_address,
-};
+use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read_server_address};
 use url::{Position, Url};
 
 use crate::DESCRIPTOR;
 use crate::mcp::config::{
-    ClaudeMcpEndpoint, ClaudeMcpServer, ClaudeOAuthMember, MCP_SERVERS_MEMBER,
-    normalize_transport_type, read_json_file,
+    ClaudeMcpServer, ClaudeOAuthMember, MCP_SERVERS_MEMBER, normalize_transport_type,
+    read_json_file,
 };
-use crate::mcp::machine_probe::variables::expand_remote_address;
 use crate::session::transport::mcp_status::ClaudeMcpServerStatusRow;
 
 /// The administrator's MCP file, whose entries a sign-in reads for its server's address and its
@@ -37,9 +28,9 @@ const CLAUDE_MANAGED_MCP_FILE: &str = "managed-mcp.json";
 /// The managed setting holding the organization's server entries by name.
 pub(crate) const MANAGED_MCP_SERVERS_SETTING: &str = "managedMcpServers";
 
-// The source, or scope where a row sends no source, of an `mcp_status` row Claude Code loaded
-// from `managedMcpServers`.
-const MANAGED_SETTINGS_SOURCE: &str = "managed";
+/// The source, or scope where a row sends no source, of an `mcp_status` row Claude Code loaded
+/// from `managedMcpServers`.
+pub(crate) const MANAGED_SETTINGS_SOURCE: &str = "managed";
 
 // The source, or scope, of a row Claude Code loaded from the administrator's MCP file.
 const MANAGED_MCP_FILE_SOURCE: &str = "enterprise";
@@ -54,28 +45,8 @@ pub(crate) struct ClaudeOrganizationServers {
     pub(crate) entries: BTreeMap<McpServerName, Map<String, Value>>,
 }
 
-/// An organization server's entry as Claude Code loads it, by where it is declared.
-pub(crate) enum ClaudeManagedEntry {
-    /// The administrator's MCP file's entry, whose `${VAR}` Claude Code fills when it loads it.
-    McpFile(Map<String, Value>),
-    /// An account's `managedMcpServers` entry, which Claude Code loads as written.
-    ManagedSettings(Map<String, Value>),
-}
-
-impl ClaudeManagedEntry {
-    /// The entry's members, wherever it is declared.
-    pub(crate) fn into_members(self) -> Map<String, Value> {
-        match self {
-            Self::McpFile(entry) | Self::ManagedSettings(entry) => entry,
-        }
-    }
-}
-
-// An organization's server entry as a listing reads it: a `managedMcpServers` entry as
-// `get_settings` reports it, whose `type` Claude Code reads as `http` or `sse`, `streamable-http`
-// as `http`, and loads one only at an `https:` address that names no program, no environment and
-// no headers program; or an entry of the administrator's MCP file, which may also name a program.
-#[derive(Deserialize)]
+// The server declarations an administrator's file or managed settings can carry.
+#[derive(Default, Deserialize)]
 struct ClaudeManagedServerEntry {
     #[serde(rename = "type", default)]
     transport: Option<String>,
@@ -171,66 +142,40 @@ async fn open_managed_mcp_file(folder: &Path) -> io::Result<tokio::fs::File> {
     tokio::fs::File::open(folder.join(CLAUDE_MANAGED_MCP_FILE)).await
 }
 
-/// The entry of the organization's server `server_name` as Claude Code loads it: the one
-/// `file_servers`, the administrator's MCP file's servers, declares by that name, else the one
-/// `organization_entries` answers, an account's `managedMcpServers` entry, which is awaited only
-/// where the file does not declare the name. A file entry of no object form reads as none. Fails
-/// as `organization_entries` fails.
-pub(crate) async fn read_managed_entry<E>(
-    file_servers: Option<&Map<String, Value>>,
-    server_name: &McpServerName,
-    organization_entries: impl Future<Output = Result<Option<Map<String, Value>>, E>>,
-) -> Result<Option<ClaudeManagedEntry>, E> {
-    match file_servers.and_then(|servers| servers.get(server_name.as_str())) {
-        Some(Value::Object(entry)) => Ok(Some(ClaudeManagedEntry::McpFile(entry.clone()))),
-        Some(
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_),
-        ) => Ok(None),
-        None => Ok(organization_entries
-            .await?
-            .map(ClaudeManagedEntry::ManagedSettings)),
-    }
-}
-
-/// Lists each organization server among `servers` that `file_servers`, the administrator's MCP
-/// file's servers, declares from that file's entry as [`read_managed_entry`] answers it, whole:
-/// its transport, its address with its `${VAR}` filled from `environment`, as Claude Code fills
-/// it in that file, its program and its `oauth`. Any other server, or one whose entry is of no
-/// form a declaration reads, stays as listed.
-pub(crate) async fn take_managed_entries(
-    servers: &mut [ClaudeMcpServer],
-    file_servers: Option<&Map<String, Value>>,
-    environment: &[(String, String)],
+/// Adds the administrator's declarations even when the account's process reported no row.
+/// A managed settings entry Claude Code selected remains authoritative.
+pub(crate) fn add_file_declarations(
+    account: &mut crate::mcp::precedence::ClaudeMcpAccountServers,
+    file: &Map<String, Value>,
 ) {
-    for server in servers {
-        let McpServerBindingRef::Managed { server_name, .. } = &server.binding else {
-            continue;
-        };
-        // A managed settings entry is already listed as Claude Code loads it, so none is asked.
-        let no_settings_entry = std::future::ready(Ok::<_, std::convert::Infallible>(None));
-        let Ok(Some(ClaudeManagedEntry::McpFile(entry))) =
-            read_managed_entry(file_servers, server_name, no_settings_entry).await
-        else {
-            continue;
-        };
-        let Ok(entry) = ClaudeManagedServerEntry::deserialize(Value::Object(entry)) else {
-            continue;
-        };
-        let address = entry
-            .url
-            .as_deref()
-            .map(|url| read_server_address(&expand_remote_address(url, environment)));
+    for (name, raw) in file {
+        let entry = ClaudeManagedServerEntry::deserialize(raw).unwrap_or_default();
+        let address = entry.url.as_deref().map(read_server_address);
         let program = entry
             .command
             .map(|command| (command, entry.args.unwrap_or_default()));
-        if let Some(entry_server) = managed_server(
-            server_name.as_str(),
+        if let Some(server) = managed_server(
+            name,
             entry.transport.as_deref(),
             address,
             program,
             Some(&entry.oauth),
-        ) {
-            *server = entry_server;
+        ) && !account
+            .organization_entries
+            .contains_key(server.binding.server_name())
+        {
+            if let Some(existing) = account
+                .organization_servers
+                .iter_mut()
+                .find(|item| item.binding == server.binding)
+            {
+                if matches!(existing.config, McpServerConfigView::Unknown { .. }) {
+                    existing.config = server.config;
+                }
+                existing.sign_in_settings = server.sign_in_settings;
+            } else {
+                account.organization_servers.push(server);
+            }
         }
     }
 }
@@ -249,12 +194,19 @@ pub(crate) fn read_claude_organization_servers(
     let mut servers: Vec<ClaudeMcpServer> = Vec::new();
     let mut entries = BTreeMap::new();
     for (name, written, entry) in read_managed_server_entries(effective_settings) {
+        if rows.iter().any(|row| {
+            row.origin() == Some(MANAGED_MCP_FILE_SOURCE) && row.name.as_ref() == Some(name)
+        }) {
+            continue;
+        }
         let address = entry.url.as_deref().map(read_server_address);
         if let Some(server) = managed_server(
             name,
             entry.transport.as_deref(),
             address,
-            None,
+            entry
+                .command
+                .map(|command| (command, entry.args.unwrap_or_default())),
             Some(&entry.oauth),
         ) {
             if let (McpServerBindingRef::Managed { server_name, .. }, Some(written)) =
@@ -270,18 +222,29 @@ pub(crate) fn read_claude_organization_servers(
         if !is_organization_row(row) {
             continue;
         }
-        let (Some(name), Some(config)) = (row.name.as_deref(), row.config.as_ref()) else {
+        let Some(name) = row.name.as_deref() else {
             continue;
         };
-        let program = config
-            .command
-            .clone()
-            .map(|command| (command, config.args.clone().unwrap_or_default()));
-        let address = config.address.as_ref().map(copy_address);
+        let config = row.config.as_ref();
+        let program = config.and_then(|config| {
+            config
+                .command
+                .clone()
+                .map(|command| (command, config.args.clone().unwrap_or_default()))
+        });
+        let address = config
+            .and_then(|config| config.address.as_ref())
+            .map(copy_address);
         // A row reports no `oauth`, so it names no sign-in settings of its own.
-        if let Some(server) =
-            managed_server(name, config.transport.as_deref(), address, program, None)
-        {
+        if let Some(server) = managed_server(
+            name,
+            config
+                .and_then(|config| config.transport.as_deref())
+                .or(row.transport.as_deref()),
+            address,
+            program,
+            None,
+        ) {
             push_unlisted(&mut servers, server);
         }
     }
@@ -306,19 +269,6 @@ fn is_loaded_from_managed_settings(rows: &[ClaudeMcpServerStatusRow], name: &str
     })
 }
 
-/// The name and folded whole address of each `managedMcpServers` entry in `effective_settings`,
-/// a `get_settings` reply's merged settings, that names an address that parses.
-pub(crate) fn read_organization_addresses(
-    effective_settings: Option<&Value>,
-) -> Vec<(String, ServerAddressIdentity)> {
-    read_managed_server_entries(effective_settings)
-        .filter_map(|(name, _, entry)| {
-            let identity = read_server_address(entry.url.as_deref()?).identity?;
-            Some((name.clone(), identity))
-        })
-        .collect()
-}
-
 // Each `managedMcpServers` entry in `effective_settings` that reads as a server entry, by name,
 // with the entry as written.
 fn read_managed_server_entries(
@@ -329,12 +279,12 @@ fn read_managed_server_entries(
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter_map(|(name, entry)| {
-            Some((
+        .map(|(name, entry)| {
+            (
                 name,
                 entry,
-                ClaudeManagedServerEntry::deserialize(entry).ok()?,
-            ))
+                ClaudeManagedServerEntry::deserialize(entry).unwrap_or_default(),
+            )
         })
 }
 
@@ -386,7 +336,7 @@ pub(crate) fn remote_server_view(
 // One organization server named `name`: a remote one served with its address's host alone and
 // the sign-in settings and scopes `oauth` names, none where it is `None` as a row's is, or a
 // program with its command and arguments, its `transport` read as Claude Code reads it. `None`
-// for a name that is no server name, or a transport with no declaration form.
+// for a name the wire cannot carry.
 fn managed_server(
     name: &str,
     transport: Option<&str>,
@@ -396,10 +346,9 @@ fn managed_server(
 ) -> Option<ClaudeMcpServer> {
     let server_name = McpServerName::new(name.to_owned()).ok()?;
     let transport = normalize_transport_type(transport);
-    let (config, endpoint, sign_in_settings) = match (transport, address, program) {
+    let (config, sign_in_settings) = match (transport, address, program) {
         (Some("ws"), Some(address), _) => (
             remote_server_view("ws", address_host(&address.stripped_url), None, None)?,
-            address.identity.map(ClaudeMcpEndpoint::Address),
             None,
         ),
         (Some(transport @ ("http" | "sse")), Some(address), _) => {
@@ -412,24 +361,22 @@ fn managed_server(
                     None,
                     oauth_scopes.flatten(),
                 )?,
-                address.identity.map(ClaudeMcpEndpoint::Address),
                 sign_in_settings,
             )
         }
         (None | Some("stdio"), _, Some((command, args))) => (
             McpServerConfigView::Stdio {
-                command: command.clone(),
-                args: Some(args.clone()),
+                command,
+                args: Some(args),
                 env_var_names: None,
                 enabled: None,
                 required: None,
                 startup_timeout_sec: None,
                 tool_timeout_sec: None,
             },
-            Some(ClaudeMcpEndpoint::Command { command, args }),
             None,
         ),
-        _ => return None,
+        _ => (McpServerConfigView::Unknown { enabled: None }, None),
     };
     Some(ClaudeMcpServer {
         binding: McpServerBindingRef::Managed {
@@ -437,8 +384,8 @@ fn managed_server(
             server_name,
         },
         config,
-        endpoint,
         organization_managed: None,
+        description: None,
         sign_in_settings,
         plugin_id: None,
     })
@@ -478,7 +425,7 @@ mod tests {
     use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 
     use super::read_claude_organization_servers;
-    use crate::mcp::machine_probe::sent_entry::compose_tool_server_entry;
+    use crate::mcp::sent_entry::compose_tool_server_entry;
     use crate::session::transport::control::ClaudeToolServerEntry;
     use crate::session::transport::mcp_status::ClaudeMcpServerStatusRow;
 

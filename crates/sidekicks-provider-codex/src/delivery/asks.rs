@@ -30,7 +30,6 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -39,9 +38,9 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::inbound_json::decode_inbound_json;
-use sidekicks_provider::mcp::elicitation_form::is_form_elicitation;
+use sidekicks_provider::mcp::elicitation_form::is_supported_elicitation;
 use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
+    McpToolAsk, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
     ProviderPermissionAsk, ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
 };
 use sidekicks_provider::port::question::{
@@ -57,7 +56,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::app_server_protocol::{COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE};
+use self::decision::{codex_approval_tool, compose_codex_answer, compose_correction_key};
 use crate::attachments::compose_codex_text_input;
 use crate::delivery::ask_action::read_codex_ask_action;
 use crate::delivery::asks::questions::{
@@ -78,6 +77,7 @@ use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
 pub(crate) mod attribution;
+mod decision;
 pub(crate) mod questions;
 
 /// The two owners an admitted ask goes to, each registered at runtime.
@@ -164,6 +164,7 @@ pub(crate) struct CodexAskHandOffDependencies {
 /// An approval held for its card: the turn it holds, the run it is on, and what it would do.
 struct CodexHeldApproval {
     elicitation: Option<ElicitationHook>,
+    mcp_tool: Option<McpToolAsk>,
     turn_id: Option<String>,
     run_id: RunId,
     action: ProviderAskAction,
@@ -203,8 +204,8 @@ impl CodexAskHandOff {
     /// Delivers one approval or question of `record`'s session as a permission ask on `owner`'s
     /// binding and, once the run engine admits it, holds it for its card, the card raised once the
     /// connection holds the ask. An ask on no run, one the run engine absorbed or refused, and a
-    /// command that would start a provider's background work are refused at Codex, and a tool
-    /// server's request that is no form is declined. Called on the session's task; it never waits
+    /// command that would start a provider's background work are refused at Codex, and an
+    /// unsupported tool server request is declined. Called on the session's task; it never waits
     /// for the person.
     pub(crate) async fn hold(
         &self,
@@ -219,15 +220,19 @@ impl CodexAskHandOff {
                  one can answer it."
             ));
         };
-        let params = match read_params(request) {
+        let mut params = match read_params(request) {
             Ok(params) => params,
             Err(reason) => return refuse(reason),
         };
-        // A tool server's request that is no form, one handing over a web address among them,
-        // raises no card and is declined.
+        if request.method == CodexRoutedMethod::ElicitationRequest
+            && let Some(proxy) = record.mcp_proxy()
+        {
+            proxy.restore_server(&mut params, "serverName");
+        }
+        // An unsupported server request raises no card and is declined.
         if request.ask_kind == CodexAskKind::Question
             && request.method == CodexRoutedMethod::ElicitationRequest
-            && !is_form_elicitation(&Value::Object(params.clone()))
+            && !is_supported_elicitation(&Value::Object(params.clone()))
         {
             if let Some(hook) = ElicitationHook::of(record, request, &params) {
                 hook.answered(serde_json::json!({"action":"decline"}));
@@ -426,7 +431,14 @@ impl CodexAskHandOff {
         let read_params = params.clone();
         let background_work = Arc::clone(&self.dependencies.background_work);
         let line_shells = Arc::clone(&self.dependencies.delivery.dependencies.line_shells);
-        // The tool server's call in flight is not tracked, so its approval names the server.
+        let mcp_tool = if request.method == CodexRoutedMethod::ElicitationRequest {
+            record
+                .mcp_proxy()
+                .and_then(|proxy| proxy.elicited_tool(params))
+        } else {
+            None
+        };
+        let called_tool = mcp_tool.as_ref().and_then(|ask| ask.tool_name.clone());
         let reading = self
             .dependencies
             .shell_lines
@@ -435,7 +447,7 @@ impl CodexAskHandOff {
                     method,
                     &read_params,
                     &changed_paths,
-                    None,
+                    called_tool.as_ref().map(|tool| tool.as_str()),
                     &background_work,
                     &line_shells,
                     reader,
@@ -447,6 +459,7 @@ impl CodexAskHandOff {
             return Err(refuse(refusal.to_owned()));
         }
         Ok(CodexHeldApproval {
+            mcp_tool,
             elicitation: ElicitationHook::of(record, request, params),
             turn_id: read_non_empty_string(params, "turnId").map(str::to_owned),
             run_id,
@@ -480,6 +493,16 @@ impl CodexAskHandOff {
         let Some(port) = self.dependencies.owners.permission_asks.port().cloned() else {
             return CodexServerRequestDecision::Held { on_held: None };
         };
+        let mcp_tool = approval.mcp_tool.take();
+        if let ProviderAskAction::Tool { tool_name } = &mut approval.action
+            && let Some(tool) = mcp_tool.as_ref()
+            && let Some(turn) = approval.turn_id.as_deref()
+            && let Some(exact) = record
+                .mcp_proxy()
+                .and_then(|proxy| proxy.hook_spelling(turn, tool))
+        {
+            *tool_name = exact;
+        }
         let action = approval.action.clone();
         let rule_scopes = std::mem::take(&mut approval.rule_scopes);
         let run_id = approval.run_id;
@@ -490,7 +513,10 @@ impl CodexAskHandOff {
             .insert(request.request_id.clone(), approval);
         let tool_name = codex_approval_tool(request.method)
             .map(str::to_owned)
-            .or_else(|| read_non_empty_string(&params, "serverName").map(str::to_owned))
+            .or_else(|| match &action {
+                ProviderAskAction::Tool { tool_name } => Some(tool_name.clone()),
+                _ => None,
+            })
             .unwrap_or_else(|| request.method.method().to_owned());
         let prompt = read_non_empty_string(&params, "reason")
             .or_else(|| read_non_empty_string(&params, "message"))
@@ -498,6 +524,7 @@ impl CodexAskHandOff {
         let tool_call_id = read_non_empty_string(&params, "itemId").map(str::to_owned);
         let target = AgentHookTarget::on(record, read_non_empty_string(&params, "threadId"));
         let ask = ProviderPermissionAsk {
+            mcp_tool,
             session_id,
             run_id,
             request_id: request.request_id.clone(),
@@ -794,66 +821,6 @@ async fn steer_after_answer(
             Ok(())
         }
         sent => sent,
-    }
-}
-
-/// The approval pipeline's answer as Codex's own decision: an allow a rule made or answered is
-/// kept for the conversation, unless Codex could keep it only as a prefix that also lets a force
-/// push through; a corrected one is a decline that the steer after it carries, and a refusal is a
-/// decline.
-fn compose_codex_answer(answer: &ProviderPermissionAnswer) -> CodexServerRequestAnswer {
-    match answer {
-        ProviderPermissionAnswer::Refuse { reason, .. } => CodexServerRequestAnswer::Refuse {
-            reason: reason.as_deref().unwrap_or(DECLINED_REFUSAL).to_owned(),
-        },
-        ProviderPermissionAnswer::Allow {
-            correction: Some(_),
-            ..
-        } => CodexServerRequestAnswer::Refuse {
-            reason: String::new(),
-        },
-        ProviderPermissionAnswer::Allow {
-            correction: None,
-            made_rule,
-            answered_by_rule,
-        } => {
-            let rule = made_rule
-                .as_ref()
-                .map(|made| &made.rule)
-                .or(answered_by_rule.as_ref());
-            CodexServerRequestAnswer::Allow {
-                is_for_session: rule.is_some_and(|rule| !covers_destructive_git(rule)),
-                payload: None,
-            }
-        }
-    }
-}
-
-// What a corrected action is matched by when Codex asks for it again in the turn it was made in.
-fn compose_correction_key(action: &ProviderAskAction) -> Option<String> {
-    match action {
-        ProviderAskAction::Command { command } => Some(format!("command\0{command}")),
-        ProviderAskAction::FileChange { paths } => match paths.as_slice() {
-            [path] => Some(format!("file_change\0{path}")),
-            _ => None,
-        },
-        ProviderAskAction::CommandInput { .. }
-        | ProviderAskAction::FileRead { .. }
-        | ProviderAskAction::Search { .. }
-        | ProviderAskAction::Network { .. }
-        | ProviderAskAction::Tool { .. } => None,
-    }
-}
-
-// The tool each built-in approval asks about, by its item type.
-fn codex_approval_tool(method: CodexRoutedMethod) -> Option<&'static str> {
-    match method {
-        CodexRoutedMethod::CommandExecutionApproval => Some(COMMAND_EXECUTION_ITEM_TYPE),
-        CodexRoutedMethod::FileChangeApproval => Some(FILE_CHANGE_ITEM_TYPE),
-        CodexRoutedMethod::PermissionsApproval => Some("permissions"),
-        CodexRoutedMethod::ToolCall
-        | CodexRoutedMethod::UserInputRequest
-        | CodexRoutedMethod::ElicitationRequest => None,
     }
 }
 

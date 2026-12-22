@@ -1,10 +1,5 @@
-//! How a probed entry's `${VAR}` references are filled, as Claude Code fills a server's entry when
-//! it loads it: a plugin's own placeholders first, which a sign-in's entry also takes, since Claude
-//! Code fills them only in a plugin's own files, then each variable from the probe's environment,
-//! a credential variable read as empty. A program's command, arguments and environment blank a
-//! covered name only where it is set; a remote server's address and headers blank it whether set or
-//! not and ignore its `:-default`, so no credential leaves for a server the entry names. The lists
-//! and patterns are Claude Code 2.1.310's.
+//! Variable and plugin placeholder expansion for a server reached by the daemon.
+//! Remote addresses and headers must never receive a credential from the environment.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -250,7 +245,7 @@ pub(crate) struct ClaudePluginPlaceholders {
     project: Option<String>,
 }
 
-// Where a filled value goes: to a program the probe starts, or to a remote server.
+// Where a filled value goes: to a program the daemon starts, or to a remote server.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ValueSink {
     Program,
@@ -532,3 +527,6 @@ fn is_bundler_credential(name: &str) -> bool {
         .unwrap_or_default();
     !is_setting && word_run.contains("__")
 }
+
+#[cfg(test)]
+mod tests;

@@ -26,6 +26,7 @@ pub(super) mod observe;
 pub(crate) mod plugins;
 mod project_file;
 pub(crate) mod server_entry;
+pub(crate) mod tools;
 mod write;
 
 /// One attached project root and the folder Codex reads it at on this computer.
@@ -46,12 +47,10 @@ pub(crate) struct CodexMcpConfigReading {
     pub(crate) roots: Vec<McpRootReading>,
     /// Whether an administrator's layer on this computer declares any server.
     pub(crate) is_machine_managed: bool,
-    /// The allow list of Codex's requirements, by server name; Codex keeps no deny list.
+    /// Provider-wide policies reported by Codex.
     pub(crate) server_policy: McpServerPolicy,
     /// The transport each declaration's view declares, as Codex compares it with its requirements.
     pub(crate) transports: Vec<(McpServerBindingRef, CodexServerTransport)>,
-    /// The key Codex's config names each plugin's server's plugin by, `<plugin>@<marketplace>`.
-    pub(crate) plugin_keys: Vec<(McpServerBindingRef, String)>,
     /// The names of the servers a session at the person's home folder, in no attached root, never
     /// loads, since the requirements refuse them.
     pub(crate) home_kept_out_server_names: Vec<McpServerName>,
@@ -87,24 +86,32 @@ pub(crate) struct CodexRootConfigRead {
     pub(crate) read: CodexConfigRead<Map<String, Value>>,
 }
 
-impl CodexMcpConfigReading {
-    /// The transport `binding`'s view declares; `None` where it declares none Codex compares.
-    pub(crate) fn transport_of(
-        &self,
-        binding: &McpServerBindingRef,
-    ) -> Option<&CodexServerTransport> {
-        self.transports
-            .iter()
-            .find(|(declared, _transport)| declared == binding)
-            .map(|(_binding, transport)| transport)
-    }
-
-    /// The key of the plugin `binding` is a server of; `None` for any other binding.
-    pub(crate) fn plugin_key_of(&self, binding: &McpServerBindingRef) -> Option<&str> {
-        self.plugin_keys
-            .iter()
-            .find(|(declared, _key)| declared == binding)
-            .map(|(_binding, key)| key.as_str())
+/// The name `binding` declares a server by where a session at `root`, or at the person's home
+/// folder where `root` is `None`, loads it: every binding but a project's or a root's own at
+/// another root, and a connector, which Codex's config does not hold.
+pub(super) fn server_name_at<'binding>(
+    binding: &'binding McpServerBindingRef,
+    root: Option<&PlacedPath>,
+) -> Option<&'binding McpServerName> {
+    match binding {
+        McpServerBindingRef::User { server_name, .. }
+        | McpServerBindingRef::Managed { server_name, .. }
+        | McpServerBindingRef::Plugin { server_name, .. } => Some(server_name),
+        McpServerBindingRef::Project {
+            scope_ref,
+            place,
+            server_name,
+            ..
+        }
+        | McpServerBindingRef::Local {
+            scope_ref,
+            place,
+            server_name,
+            ..
+        } => root
+            .is_some_and(|root| *scope_ref == root.path && *place == root.place)
+            .then_some(server_name),
+        McpServerBindingRef::Connector { .. } => None,
     }
 }
 
@@ -132,7 +139,8 @@ pub(crate) async fn read_codex_mcp_config(
         });
     }
     let mut reading = attribute_codex_mcp_servers(&reads);
-    let mut servers = read_plugin_server_entries(connection, plugin_home).await?;
+    let folders: Vec<_> = roots.iter().map(|root| root.folder.as_path()).collect();
+    let mut servers = read_plugin_server_entries(connection, plugin_home, &folders).await?;
     for server in &mut servers {
         server.declaration.disabled_in = find_plugin_switch_offs(
             &reads,
@@ -144,10 +152,6 @@ pub(crate) async fn read_codex_mcp_config(
                 .transports
                 .push((server.declaration.binding.clone(), transport));
         }
-        reading.plugin_keys.push((
-            server.declaration.binding.clone(),
-            server.plugin_key.clone(),
-        ));
         reading.declarations.push(server.declaration.clone());
     }
     Ok((reading, servers))

@@ -345,6 +345,7 @@ fn missing_capability(subtype: ClaudeControlSubtype) -> Option<DriverCapabilityF
         | ClaudeControlSubtype::GetHooksListing
         | ClaudeControlSubtype::GetMemoryDialog
         | ClaudeControlSubtype::McpStatus
+        | ClaudeControlSubtype::McpReconnect
         | ClaudeControlSubtype::McpToggle
         | ClaudeControlSubtype::ReloadPlugins
         | ClaudeControlSubtype::GetContextUsage

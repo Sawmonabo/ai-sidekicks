@@ -110,6 +110,7 @@ struct Routes {
     // By Codex's turn id, each live lead turn's session and run, which a hook call names its turn
     // by.
     turn_runs: HashMap<String, (String, CodexHookCallRun)>,
+    proxies: HashMap<SessionId, std::sync::Weak<crate::mcp::proxy::CodexProxy>>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
     goal_replaces: HashMap<SessionId, CodexGoalReplace>,
@@ -219,7 +220,13 @@ impl CodexRunRoutes {
             .agent_settings
             .as_ref()
             .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)));
-        self.lock().turn_runs.insert(
+        let mut routes = self.lock();
+        if let Some(proxy) = record.mcp_proxy() {
+            routes
+                .proxies
+                .insert(record.session_id, Arc::downgrade(proxy));
+        }
+        routes.turn_runs.insert(
             turn_id.to_owned(),
             (
                 record.thread_id.clone(),
@@ -230,6 +237,14 @@ impl CodexRunRoutes {
                 },
             ),
         );
+    }
+
+    /// The current conversation's tool identities, held only for its lifetime.
+    pub(crate) fn proxy(
+        &self,
+        session_id: SessionId,
+    ) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
+        self.lock().proxies.get(&session_id)?.upgrade()
     }
 
     /// The live turn or helper run the calling conversation belongs to.
@@ -410,9 +425,11 @@ impl CodexRunRoutes {
             output_speeds_for_turn,
             helpers,
             turn_runs,
+            proxies,
             goal_turn_claims,
             goal_replaces,
         } = &mut *routes;
+        proxies.remove(&session_id);
         goal_turn_claims.remove(&session_id);
         self.goal_turn_claims_taken.notify_waiters();
         goal_replaces.remove(&session_id);

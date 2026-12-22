@@ -10,10 +10,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sidekicks_contracts::approval::action::ApprovalAction;
 use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
+use sidekicks_contracts::mcp::server::{
+    McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
+};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+
+use crate::driver::mcp_server::status::McpToolHints;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_port;
@@ -74,6 +79,24 @@ pub enum ProviderAskAction {
     },
 }
 
+/// The server and original tool behind a provider's delivered name, with this leg's settings.
+/// When an override could apply but the tool cannot be identified, the call must ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolAsk {
+    /// The effective declaration in the calling conversation.
+    pub binding: Option<McpServerBindingRef>,
+    /// The server as the provider named it.
+    pub server_name: McpServerName,
+    /// The tool as its server named it, if the provider supplied it.
+    pub tool_name: Option<McpToolName>,
+    /// Whether a tool override switched it on or off.
+    pub enabled: Option<bool>,
+    /// How the person wants this call approved.
+    pub approval_mode: Option<McpApprovalMode>,
+    /// The original tool's safety annotations.
+    pub annotations: McpToolHints,
+}
+
 /// One ask a provider holds a tool call on: the tool, its input as the provider sent it, the
 /// provider's own request id the answer goes back under, and its prompt where it sent one.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +109,8 @@ pub struct ProviderPermissionAsk {
     pub request_id: String,
     /// The tool the call is to.
     pub tool_name: String,
+    /// The tool's own identity and settings when the daemon enforces them.
+    pub mcp_tool: Option<McpToolAsk>,
     /// The call's input as the provider sent it.
     pub input: Value,
     /// What the call would do, which the card shows and a rule names.

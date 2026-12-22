@@ -94,6 +94,18 @@ impl ClaudeInboundRequests {
         let Some(port) = self.dependencies.permission_asks.port().cloned() else {
             return;
         };
+        let mcp_tool = session.live.mcp_tool_ask(
+            ask.mcp_server
+                .as_ref()
+                .and_then(|server| server.name.as_deref()),
+            ask.mcp_server
+                .as_ref()
+                .and_then(|server| server.source.as_deref()),
+            tool_call_id.as_deref(),
+        );
+        let must_ask = mcp_tool
+            .as_ref()
+            .is_some_and(|tool| tool.approval_mode.is_some());
         let permission_ask = ProviderPermissionAsk {
             session_id,
             run_id: run.run_id,
@@ -101,7 +113,12 @@ impl ClaudeInboundRequests {
             tool_name,
             input: Value::Object(input),
             action: reading.action,
-            rule_scopes: reading.rule_scopes,
+            mcp_tool,
+            rule_scopes: if must_ask {
+                Vec::new()
+            } else {
+                reading.rule_scopes
+            },
             is_provider_flagged: reading.is_provider_flagged,
             is_asked_by_rule: reading.is_asked_by_rule,
             tool_call_id,

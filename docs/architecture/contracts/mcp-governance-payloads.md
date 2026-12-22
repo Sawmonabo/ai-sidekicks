@@ -8,7 +8,7 @@ Governed by [Spec-024](../../specs/024-mcp-server-configuration-and-governance.m
 
 ```ts
 // ---- Primitives (Spec-024) ----
-type McpBindingScope = "user" | "project" | "local" | "plugin" | "connector" | "managed"; // scope axis of the binding identity; the first three are writable on every provider, `plugin` names a server an installed plugin carries, and `connector` and `managed` (read-only, the servers a provider brings itself: Claude Code's) name a claude.ai connector and an organization's server: user = the provider's own user configuration, read on the page as `All projects`; project = the project's own file in the repository (Claude Code's `<project>/.mcp.json`, Codex's `<project>/.codex/config.toml`), `This project · in the repo`; local = one project, declared outside the repository (Claude Code's per-project entry in its user configuration; on Codex, which has no such layer, a user entry kept switched off and switched on per conversation in that project's sessions), `This project · not in the repo`. Scope-applicability is PER OPERATION (see the operations block)
+type McpBindingScope = "user" | "project" | "local" | "plugin" | "connector" | "managed"; // scope axis of the binding identity; the first three are writable on every provider, `plugin` names a server an installed plugin carries, and `connector` and `managed` (read-only, the servers a provider brings itself: Claude Code's) name a claude.ai connector and an organization's server: user = the provider's own user configuration, read on the page as `All projects`; project = the project's own file in the repository (Claude Code's `<project>/.mcp.json`, Codex's `<project>/.codex/config.toml`), `This project · in the repo`; local = one project, declared outside the repository (Claude Code's per-project entry in its user configuration; on Codex, an encrypted entry in the daemon's store supplied only to app sessions in that project), `This project · not in the repo`. Scope-applicability is PER OPERATION (see the operations block)
 type McpApplicationGrade = "liveReconcile" | "userConfigWrite" | "nextRun" | "daemonEnforced"; // when/where a mutation takes effect — honest, typed, never silent (parity-triad degrade-honestly): live session set / provider config store (subsequent runs) / next-run composed config / daemon decision layer (immediate)
 type McpApprovalMode = "auto" | "prompt" | "writes" | "approve"; // Codex-native vocabulary adopted as the normalized set; Claude-side enforcement is daemon-owned (Spec-024 §Tool-Level Overrides)
 
@@ -97,9 +97,8 @@ type McpEffectiveBinding = McpServerBindingRef | null;
 // form checks against it as the person types, and the daemon checks the request against the
 // binding's provider again, refusing a transport or member that provider does not declare with
 // mcp.server.configInvalid before anything is written. `isLocalScopeEmulated` is true where the
-// provider's `local` scope is the daemon's emulation (below): the server is an entry in the
-// provider's user file kept switched off, so the provider's own command shows it as switched off
-// in every folder, and the form says so under the project chooser. The comments below name the
+// daemon keeps the project's private declaration in its own store. Under the project chooser
+// the form reads `Not in Codex sessions started in a terminal`. The comments below name the
 // provider whose native field each member is.
 // EVERY SCOPE TAKES WHAT THE PERSON TYPES: at `project` scope the values are written into the
 // project's file in that provider's own format, as at the other scopes. A declaration may name a
@@ -110,7 +109,7 @@ type McpEffectiveBinding = McpServerBindingRef | null;
 // only for that call and never storing or logging it.
 // PRESERVATION RULE (Spec-024 §Configuration Mutation): upserts are read-modify-write over the
 // provider's own declaration — provider fields this union does not model (or the request does not
-// carry) are preserved, never erased. A Codex `user` or `local` write is one `config/batchWrite` of
+// carry) are preserved, never erased. A Codex `user` write is one `config/batchWrite` of
 // field-granular key paths under the version the daemon read before it, then
 // `config/mcpServer/reload`; a Codex `project` write is a format-preserving edit that keeps the
 // file's comments and layout, and the regenerated Claude declaration starts from the observed
@@ -307,10 +306,9 @@ interface McpToolOverride {
 type McpToolOverrideFacet = "enabled" | "approvalMode" | "idempotencyClass";
 
 // Per-facet application grades for override mutations (Spec-024 §Tool-Level Overrides): Codex
-// enabled/approvalMode materialize into native config fields (userConfigWrite) in the file that
-// holds the binding — the user file for `user` and `local` bindings (an emulated local binding is a
-// user entry), the project's `.codex/config.toml` for a `project` binding; Claude enforces all of
-// them at the daemon approval/resolution layer (daemonEnforced, immediate).
+// enabled/approvalMode materialize into native config fields in the user or project file
+// (userConfigWrite) or in the encrypted private declaration for `local` (nextRun).
+// Claude enforces them at the daemon approval/resolution layer (daemonEnforced, immediate).
 // Present keys mirror the facets the request touched (or reverted, on clear).
 interface McpToolOverrideApplication {
   enabled?: McpApplicationGrade;
@@ -443,8 +441,8 @@ interface McpLiveApplicationResult {
 // when the provider itself refused. A local failure carries no provider words.
 //   mcp.server.delete      McpWritableBindingRef & {clientIdempotencyKey: string} → {applied:
 // McpApplicationGrade, liveResults?: McpLiveApplicationResult[], reloadFailure?: string} //
-// removing an emulated Codex
-// local server also removes the daemon's row for it; removing any server removes every approval
+// removing a Codex local server removes its encrypted declaration and binding row.
+// removing any server removes every approval
 // rule over its tools from the provider's file that holds it, in the same transaction; removing
 // the last binding, at any scope on either provider, that names a signed-in server's address signs
 // that server out once the delete lands, as mcp.server.signOut does, and a delete leaving another
@@ -566,10 +564,10 @@ interface McpLiveApplicationResult {
 // `config/mcpServer/reload`; Codex `project` is a format-preserving edit of
 // `<project>/.codex/config.toml` written to a temporary file and renamed into place only while the
 // file still hashes to what the daemon last read (else mcp.server.configWriteConflict), then read
-// back with `config/read` and reloaded with `config/mcpServer/reload`; Codex `local` is emulated as
-// a user entry with `enabled = false`, written the same way as a `user` one,
-// switched on per conversation in each session of that project, its name unique across the user
-// file (a clash is refused, naming the project that holds the other one).
+// back with `config/read` and reloaded with `config/mcpServer/reload`. Codex `local` is stored
+// encrypted in the daemon's binding row (nextRun), with its key in the credential store.
+// The entry is supplied only to app sessions in that project. Neither Codex file changes,
+// and the same name may appear in other scopes or projects.
 // Overrides, mcp.server.signIn, mcp.server.signOut and reconnect address any binding.
 // One mcp.registry.search result, read from the registry's own record. Untrusted data: it fills the
 // add form and nothing else. A value written as a template keeps its parts and variables; no

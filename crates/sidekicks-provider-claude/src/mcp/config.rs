@@ -1,13 +1,5 @@
-//! The read of the person's own Claude Code MCP config: the user and per-project servers in
-//! `.claude.json`, each attached root's `.mcp.json`, the servers of every plugin the daemon's
-//! terminal config folder lists as installed, whether or not Claude Code loads it, the per-project names kept
-//! out of a root or switched off there, and the allow and deny lists. Every credential-bearing
-//! value is dropped at the read: a declaration keeps names only, and a remote address is held
-//! whole only in memory, for the duplicate match. Whether Claude Code loads a plugin is its own
-//! verdict, which no read here decides. The one read that keeps values takes a single server's
-//! entry for the probe that sends it, which drops it once sent. Beside the read sit the observe,
-//! compose, guarded edit and write of one server's entry in the person's own config, which keep
-//! values only in memory.
+//! The person's own MCP declarations and installed plugins, before the provider reports which
+//! servers it loaded. Only a sign-in, resource request or guarded edit needs the original values.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -23,19 +15,14 @@ use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
-use sidekicks_provider::driver::mcp_server::address::{ServerAddressIdentity, read_server_address};
-use sidekicks_provider::driver::mcp_server::read::{McpServerPolicy, McpServerSignInSettings};
+use sidekicks_provider::driver::mcp_server::address::read_server_address;
+use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::missing_entry::is_gone;
 
-use self::policy::read_server_policy;
 use self::root::read_claude_mcp_root;
 use crate::DESCRIPTOR;
-use crate::session::rules::compose_claude_tool_server_name;
-use crate::session::settings_file::{
-    ClaudeSettingsReadError, find_claude_setting, list_managed_settings_files,
-    read_claude_settings_file,
-};
+use crate::session::settings_file::ClaudeSettingsReadError;
 
 mod compose;
 mod edit;
@@ -43,14 +30,13 @@ mod entry;
 mod lock;
 mod observe;
 mod person;
-mod policy;
 mod project_key;
 mod root;
 mod session_tool_servers;
 pub(crate) mod trust;
 mod write;
 
-pub(crate) use self::compose::compose_claude_mcp_entry;
+pub(crate) use self::compose::{ENV_MEMBER, HEADERS_MEMBER, compose_claude_mcp_entry};
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
 pub(crate) use self::project_key::resolve_claude_config_project_key;
 pub(crate) use self::session_tool_servers::{
@@ -58,8 +44,8 @@ pub(crate) use self::session_tool_servers::{
     read_claude_project_switch_offs, read_claude_session_tool_servers,
 };
 
-// The settings key naming a project's `.mcp.json` servers its sessions refuse.
-const DISABLED_MCPJSON_SERVERS_KEY: &str = "disabledMcpjsonServers";
+/// The settings key naming a project's `.mcp.json` servers its sessions refuse.
+pub(crate) const DISABLED_MCPJSON_SERVERS_KEY: &str = "disabledMcpjsonServers";
 // A project's or a plugin's file of servers.
 const SERVERS_FILE: &str = ".mcp.json";
 // The `type` of an entry reached over a WebSocket, which only the read takes.
@@ -142,8 +128,6 @@ pub(crate) struct ClaudeMcpRoot {
 pub(crate) struct ClaudeMcpConfigSources<'sources> {
     /// The person's own config files.
     pub(crate) person: &'sources ClaudePersonConfigFiles,
-    /// The folder of the administrator's managed settings; `None` where the system has none.
-    pub(crate) managed_settings_folder: Option<&'sources Path>,
     /// Each plugin the terminal's config folder lists as installed, as its roots reader read them.
     pub(crate) installed_plugins: &'sources [InstalledPluginRoot],
     /// The attached project roots.
@@ -151,40 +135,24 @@ pub(crate) struct ClaudeMcpConfigSources<'sources> {
 }
 
 /// One server a Claude Code config declares: its binding, its declaration with every
-/// credential-bearing value reduced to its name, and what Claude Code's duplicate match compares
-/// it by, held only in memory.
+/// credential-bearing value reduced to its name.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeMcpServer {
     /// The binding.
     pub(crate) binding: McpServerBindingRef,
     /// The redacted declaration.
     pub(crate) config: McpServerConfigView,
-    /// What it is matched by; `None` for an address that does not parse, which matches nothing.
-    pub(crate) endpoint: Option<ClaudeMcpEndpoint>,
     /// Whether the account's organization manages a connector's sign-in, as the organization's
     /// connector list reads it; `None` for every other server and where the list was not read.
     pub(crate) organization_managed: Option<bool>,
+    /// The connector's own description where the account's list supplied it.
+    pub(crate) description: Option<String>,
     /// The sign-in settings its entry's `oauth` member names, for an `http` or `sse` server
     /// signed in to at its address; `None` for a program, a WebSocket server and a connector.
     pub(crate) sign_in_settings: Option<McpServerSignInSettings>,
     /// The id of the plugin it was read from, `<name>@<marketplace>`, by which Claude Code's
     /// plugin list gives its verdict; `None` for every server no plugin declares.
     pub(crate) plugin_id: Option<String>,
-}
-
-/// What Claude Code compares a plugin's server or a connector by to find that it duplicates a
-/// server ranked above it: its folded whole address, or its command and arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeMcpEndpoint {
-    /// A remote server's folded address.
-    Address(ServerAddressIdentity),
-    /// A program's command and arguments.
-    Command {
-        /// The program.
-        command: String,
-        /// Its arguments.
-        args: Vec<String>,
-    },
 }
 
 /// What the read found at one attached root.
@@ -196,13 +164,6 @@ pub(crate) struct ClaudeMcpRootConfig {
     pub(crate) local_servers: Vec<ClaudeMcpServer>,
     /// The `project` servers of the root's `.mcp.json`.
     pub(crate) project_servers: Vec<ClaudeMcpServer>,
-    /// The names of `.mcp.json` servers the root's sessions refuse: `disabledMcpjsonServers`
-    /// across the user, project, project-local and managed settings and the root's entry in
-    /// `.claude.json`. Every other `.mcp.json` server loads, approved or not, since a session's
-    /// processes run non-interactively with the project settings source on.
-    pub(crate) kept_out_server_names: Vec<McpServerName>,
-    /// The names Claude Code's own per-project switch turns off at the root.
-    pub(crate) switched_off_server_names: Vec<McpServerName>,
     /// Whether the read took all of the root's config.
     pub(crate) read: ClaudeRootRead,
 }
@@ -212,11 +173,9 @@ pub(crate) struct ClaudeMcpRootConfig {
 pub(crate) enum ClaudeRootRead {
     /// All of it.
     Whole,
-    /// Part of it: the root's key in `.claude.json` could not be worked out, or the system refused
-    /// access to its `.mcp.json`, which reads as holding no servers.
+    /// A project file could not be read or the provider did not answer for this root.
     Partial {
-        /// `NoAccess` where the system refused access to the key's folder or to the `.mcp.json`;
-        /// `None` where the key failed for another reason.
+        /// The cause when access was explicitly denied.
         cause: Option<McpRootReadFailureCause>,
     },
 }
@@ -228,29 +187,11 @@ pub(crate) struct ClaudeMcpConfigReading {
     pub(crate) user_servers: Vec<ClaudeMcpServer>,
     /// The servers of the plugins installed in the terminal's config folder.
     pub(crate) plugin_servers: Vec<ClaudeMcpServer>,
-    /// Each plugin installed in the terminal's config folder, as Claude Code loads it from its root.
-    pub(crate) plugin_roots: Vec<ClaudePluginRoot>,
     /// What the read found at each attached root, in the order the roots were given.
     pub(crate) roots: Vec<ClaudeMcpRootConfig>,
-    /// The allow and deny lists of the user and managed settings.
-    pub(crate) server_policy: McpServerPolicy,
     /// Whether the system refused access to the person's `.claude.json`, so no `user` or `local`
     /// server is read.
     pub(crate) is_person_config_refused: bool,
-}
-
-/// One plugin installed in the terminal's config folder and the name Claude Code loads it under from
-/// its install root with `--plugin-dir-no-mcp`, which its `system/init` frame names it by.
-#[derive(Clone, Debug)]
-pub(crate) struct ClaudePluginRoot {
-    /// The plugin's name in its servers' bindings.
-    pub(crate) name: PluginToken,
-    /// Its install root.
-    pub(crate) root: PathBuf,
-    /// The name Claude Code loads it under from that root: the string `name` of its manifest
-    /// where that is an object holding one, else the root's folder name, which can differ from
-    /// the name the binding takes.
-    pub(crate) loaded_name: String,
 }
 
 // A value the read takes when it has the shape it expects, and skips otherwise, so one malformed
@@ -356,15 +297,11 @@ pub(crate) struct InstalledPluginRoot {
     pub(crate) manifest: Option<Value>,
 }
 
-/// Reads the person's Claude Code MCP config from `sources`. A file that is absent, not the
-/// daemon's to read or not JSON of the expected shape declares nothing; a `.claude.json` the
-/// system refused access to declares nothing and is marked refused, since its `user` and `local`
-/// servers are unread; a root whose key in `.claude.json` cannot be worked out, or whose
-/// `.mcp.json` the system refused access to, is read as [`read_claude_mcp_root`] reads it and
-/// marked read in part. Fails with the path and the system's error on any other read failure.
+/// Reads declarations independently so a failed file leaves the others available.
+/// A refused file is named on the inventory even if Claude Code can report its servers.
 pub(crate) async fn read_claude_mcp_config(
     sources: &ClaudeMcpConfigSources<'_>,
-) -> Result<ClaudeMcpConfigReading, ClaudeSettingsReadError> {
+) -> ClaudeMcpConfigReading {
     let provider = DESCRIPTOR.provider_id();
     let read_person_config =
         read_json_file_naming_failure::<ClaudePersonConfigFile>(&sources.person.person_config);
@@ -378,19 +315,14 @@ pub(crate) async fn read_claude_mcp_config(
             );
             (ClaudePersonConfigFile::default(), true)
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "Claude Code's personal server declarations could not be read"
+            );
+            (ClaudePersonConfigFile::default(), false)
+        }
     };
-    let user_settings = read_settings(&sources.person.user_settings).await?;
-    let managed_settings = match sources.managed_settings_folder {
-        Some(folder) => read_managed_settings(folder).await?,
-        None => Vec::new(),
-    };
-    let person_wide_kept_out: Vec<McpServerName> = user_settings
-        .iter()
-        .chain(&managed_settings)
-        .flat_map(|settings| read_setting_names(settings, DISABLED_MCPJSON_SERVERS_KEY))
-        .collect();
-
     let user_servers = read_servers(&person_config.mcp_servers, |server_name| {
         McpServerBindingRef::User {
             provider: provider.clone(),
@@ -400,18 +332,14 @@ pub(crate) async fn read_claude_mcp_config(
     let projects = person_config.projects.read();
     let mut roots = Vec::with_capacity(sources.roots.len());
     for root in sources.roots {
-        roots.push(read_claude_mcp_root(root, &provider, projects, &person_wide_kept_out).await?);
+        roots.push(read_claude_mcp_root(root, &provider, projects).await);
     }
-
-    let (plugin_servers, plugin_roots) = read_plugin_servers(sources.installed_plugins).await;
-    Ok(ClaudeMcpConfigReading {
+    ClaudeMcpConfigReading {
         user_servers,
-        plugin_servers,
-        plugin_roots,
+        plugin_servers: read_plugin_servers(sources.installed_plugins).await,
         roots,
-        server_policy: read_server_policy(user_settings.as_ref(), &managed_settings),
         is_person_config_refused,
-    })
+    }
 }
 
 impl ClaudeOAuthMember {
@@ -467,25 +395,6 @@ impl ClaudePersonConfigFile {
             .and_then(|projects| projects.get(project_key))
             .and_then(Tolerated::read)
     }
-}
-
-/// Whether `kept_out_server_names` names `server_name`, matched as Claude Code matches them: a
-/// `plugin:` name exactly, any other after the fold of each character outside ASCII letters,
-/// digits, `_` and `-` to `_`, so `my server` keeps out `my_server`.
-pub(crate) fn is_kept_out_server(
-    kept_out_server_names: &[McpServerName],
-    server_name: &McpServerName,
-) -> bool {
-    let server_name = server_name.as_str();
-    kept_out_server_names.iter().any(|kept_out| {
-        let kept_out = kept_out.as_str();
-        if kept_out.starts_with("plugin:") || server_name.starts_with("plugin:") {
-            kept_out == server_name
-        } else {
-            compose_claude_tool_server_name(kept_out)
-                == compose_claude_tool_server_name(server_name)
-        }
-    })
 }
 
 // The value at `keys` in `value`, each key a member of the object before it; `None` where one is
@@ -569,48 +478,6 @@ pub(super) async fn read_plugin_file<File: DeserializeOwned>(path: &Path) -> Opt
     })
 }
 
-async fn read_settings(path: &Path) -> Result<Option<Map<String, Value>>, ClaudeSettingsReadError> {
-    read_claude_settings_file(path)
-        .await
-        .map_err(|failure| ClaudeSettingsReadError {
-            path: path.to_path_buf(),
-            failure,
-        })
-}
-
-// Each managed settings file in the order Claude Code applies them; fails on the first file or
-// folder that could not be read, which may have kept a server out.
-async fn read_managed_settings(
-    folder: &Path,
-) -> Result<Vec<Map<String, Value>>, ClaudeSettingsReadError> {
-    let mut failures = Vec::new();
-    let files = list_managed_settings_files(folder, &mut failures).await;
-    if let Some(failure) = failures.into_iter().next() {
-        return Err(failure);
-    }
-    let mut settings = Vec::with_capacity(files.len());
-    for file in files {
-        settings.extend(read_settings(&file).await?);
-    }
-    Ok(settings)
-}
-
-fn read_setting_names(settings: &Map<String, Value>, key: &str) -> Vec<McpServerName> {
-    find_claude_setting(settings, &[key])
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|name| McpServerName::new(name.as_str()?.to_owned()).ok())
-        .collect()
-}
-
-fn read_names(list: &ClaudeNameList) -> Vec<McpServerName> {
-    read_raw_names(list)
-        .into_iter()
-        .filter_map(|name| McpServerName::new(name).ok())
-        .collect()
-}
-
 // The names of `list`, as Claude Code wrote them; an entry that is not a string is skipped.
 fn read_raw_names(list: &ClaudeNameList) -> Vec<String> {
     list.read()
@@ -620,8 +487,7 @@ fn read_raw_names(list: &ClaudeNameList) -> Vec<String> {
         .collect()
 }
 
-// The servers of one map, each bound by `bind`; an entry with a name the wire cannot carry or a
-// shape no transport reads is skipped.
+// Keep a named declaration even if the driver has no form for its transport.
 fn read_servers(
     servers: &ClaudeServerMap,
     bind: impl Fn(McpServerName) -> McpServerBindingRef,
@@ -632,12 +498,15 @@ fn read_servers(
         .flatten()
         .filter_map(|(name, entry)| {
             let server_name = McpServerName::new(name.clone()).ok()?;
-            let (config, endpoint, sign_in_settings) = read_server_entry(entry.read()?)?;
+            let (config, sign_in_settings) = entry
+                .read()
+                .and_then(read_server_entry)
+                .unwrap_or((McpServerConfigView::Unknown { enabled: None }, None));
             Some(ClaudeMcpServer {
                 binding: bind(server_name),
                 config,
-                endpoint,
                 organization_managed: None,
+                description: None,
                 sign_in_settings,
                 plugin_id: None,
             })
@@ -645,7 +514,7 @@ fn read_servers(
         .collect()
 }
 
-// The redacted declaration of one entry, its endpoint and, for an `http` or `sse` entry, the
+// The redacted declaration of one entry and, for an `http` or `sse` entry, the
 // sign-in settings its `oauth` member names; `None` for a transport the declaration view has no
 // form for.
 #[expect(
@@ -654,21 +523,13 @@ fn read_servers(
 )]
 fn read_server_entry(
     entry: &ClaudeServerEntry,
-) -> Option<(
-    McpServerConfigView,
-    Option<ClaudeMcpEndpoint>,
-    Option<McpServerSignInSettings>,
-)> {
+) -> Option<(McpServerConfigView, Option<McpServerSignInSettings>)> {
     let names = |map: &Option<BTreeMap<String, IgnoredAny>>| {
         map.as_ref().map(|map| map.keys().cloned().collect())
     };
     match normalize_transport_type(entry.transport.as_deref()) {
         None | Some(STDIO_TYPE) => {
             let command = entry.command.clone()?;
-            let endpoint = ClaudeMcpEndpoint::Command {
-                command: command.clone(),
-                args: entry.args.clone().unwrap_or_default(),
-            };
             let config = McpServerConfigView::Stdio {
                 command,
                 args: entry.args.clone(),
@@ -678,7 +539,7 @@ fn read_server_entry(
                 startup_timeout_sec: None,
                 tool_timeout_sec: None,
             };
-            Some((config, Some(endpoint), None))
+            Some((config, None))
         }
         Some(transport @ (HTTP_TYPE | SSE_TYPE | WS_TYPE)) => {
             let address = read_server_address(entry.url.as_deref()?);
@@ -686,14 +547,13 @@ fn read_server_entry(
             let url_query_param_names =
                 (!address.query_param_names.is_empty()).then_some(address.query_param_names);
             let header_names = names(&entry.headers);
-            let endpoint = address.identity.map(ClaudeMcpEndpoint::Address);
             if transport == WS_TYPE {
                 let config = McpServerConfigView::Ws {
                     url,
                     url_query_param_names,
                     header_names,
                 };
-                return Some((config, endpoint, None));
+                return Some((config, None));
             }
             let (sign_in_settings, oauth_scopes) = entry.oauth.read_sign_in();
             let config = if transport == HTTP_TYPE {
@@ -725,21 +585,18 @@ fn read_server_entry(
                     tool_timeout_sec: None,
                 }
             };
-            Some((config, endpoint, Some(sign_in_settings)))
+            Some((config, Some(sign_in_settings)))
         }
-        Some(_) => None,
+        Some(_) => Some((McpServerConfigView::Unknown { enabled: None }, None)),
     }
 }
 
 // The servers of each plugin in `installed_plugins`, those of the plugin's root `.mcp.json` then
 // those its manifest declares inline, a name taken once and kept with the id of the plugin it was
-// read from, and each plugin's root. Every plugin is read whether or not Claude Code loads it, and
+// read from. Every plugin is read whether or not Claude Code loads it, and
 // a `.mcp.json` that cannot be read declares nothing.
-async fn read_plugin_servers(
-    installed_plugins: &[InstalledPluginRoot],
-) -> (Vec<ClaudeMcpServer>, Vec<ClaudePluginRoot>) {
+async fn read_plugin_servers(installed_plugins: &[InstalledPluginRoot]) -> Vec<ClaudeMcpServer> {
     let mut servers: Vec<ClaudeMcpServer> = Vec::new();
-    let mut roots: Vec<ClaudePluginRoot> = Vec::new();
     for plugin in installed_plugins {
         let servers_file: Option<ClaudeMcpServersFile> =
             read_plugin_file(&plugin.root.join(SERVERS_FILE)).await;
@@ -762,20 +619,8 @@ async fn read_plugin_servers(
                 }
             }
         }
-        let loaded_name = match manifest_name(plugin.manifest.as_ref()) {
-            Some(name) => name.to_owned(),
-            None => plugin
-                .root
-                .file_name()
-                .map_or_default(|folder| folder.to_string_lossy().into_owned()),
-        };
-        roots.push(ClaudePluginRoot {
-            name: plugin.name.clone(),
-            root: plugin.root.clone(),
-            loaded_name,
-        });
     }
-    (servers, roots)
+    servers
 }
 
 /// Each plugin `installed_plugins.json` lists in `plugin_home`, whether or not Claude Code loads

@@ -178,6 +178,11 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                             sign_in_settings: declared.sign_in_settings,
                             is_switch_kept_by_daemon: false,
                             tool_defaults: declared.tool_defaults,
+                            kept_out_by: Vec::new(),
+                            native_signed_in: None,
+                            display_name: None,
+                            unreported_text: None,
+                            description: None,
                             organization_managed: None,
                             plugin_verdict: None,
                         },
@@ -211,8 +216,6 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
         is_machine_managed,
         // Codex's config layers carry no allow or deny list; its requirements file does.
         server_policy: McpServerPolicy::default(),
-        // The plugins' servers join after this read.
-        plugin_keys: Vec::new(),
         // The requirements' allow lists fill these once the read has every declaration.
         home_kept_out_server_names: Vec::new(),
         refused_when_sent: Vec::new(),
@@ -221,49 +224,45 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
     }
 }
 
-/// Where the config at each of `reads` switches off the server `server` of the plugin keyed
-/// `plugin_key` (`<plugin>@<marketplace>`), as Codex decides it: the highest layer that sets the
-/// plugin's own switch, else the highest that sets every plugin's default, and the highest layer
-/// that sets the server's own switch under the plugin's table. A layer of no known origin that
-/// switches it off cannot be named.
+/// The source of a plugin server's switch. The selected installations already come
+/// from Codex. Use its effective switch and name only the layer that supplied it.
 pub(crate) fn find_plugin_switch_offs(
     reads: &[CodexRootConfigRead],
     plugin_key: &str,
     server: &str,
 ) -> Vec<McpOverrideOrigin> {
-    let mut disabled_in: Vec<McpOverrideOrigin> = Vec::new();
+    let mut disabled_in = Vec::new();
     for root_read in reads {
-        let layers: Vec<&CodexConfigLayer> = root_read
+        let setting = |config: &Map<String, Value>| {
+            read_switch(
+                config
+                    .get(PLUGINS_KEY)?
+                    .get(plugin_key)?
+                    .get(MCP_SERVERS_KEY)?
+                    .get(server)?,
+            )
+        };
+        if setting(&root_read.read.config) != Some(false) {
+            continue;
+        }
+        if let Some(origin) = root_read
             .read
             .layers
             .iter()
             .flatten()
-            .filter(|layer| layer.disabled_reason.is_none())
-            .collect();
-        // The highest layer whose plugins' table sets the switch `read` finds, and its value.
-        let decide = |read: &dyn Fn(&Map<String, Value>) -> Option<bool>| {
-            layers.iter().find_map(|layer| {
-                let plugins = layer.config.get(PLUGINS_KEY)?.as_object()?;
-                read(plugins).map(|is_on| (is_on, *layer))
+            .find(|layer| {
+                layer.disabled_reason.is_none()
+                    && layer.config.as_object().and_then(setting).is_some()
             })
-        };
-        let plugin_switch = decide(&|plugins| read_switch(plugins.get(plugin_key)?))
-            .or_else(|| decide(&|plugins| read_switch(plugins.get(PLUGINS_DEFAULT_KEY)?)));
-        let server_switch = decide(&|plugins| {
-            read_switch(plugins.get(plugin_key)?.get(MCP_SERVERS_KEY)?.get(server)?)
-        });
-        for (is_on, layer) in [plugin_switch, server_switch].into_iter().flatten() {
-            let origin =
-                rank_layer(layer, root_read.root.as_ref()).and_then(|ranked| ranked.origin);
-            if let (false, Some(origin)) = (is_on, origin) {
-                push_once(&mut disabled_in, &origin);
-            }
+            .and_then(|layer| rank_layer(layer, root_read.root.as_ref()))
+            .and_then(|layer| layer.origin)
+        {
+            push_once(&mut disabled_in, &origin);
         }
     }
     disabled_in
 }
 
-// `layer`'s role, servers and origin; `None` for a layer that binds nothing.
 fn rank_layer<'read>(
     layer: &'read CodexConfigLayer,
     root: Option<&PlacedPath>,
@@ -294,20 +293,24 @@ fn rank_layer<'read>(
             place,
         })
     });
-    // An MDM or enterprise layer is written in no file, so it is named by its kind.
-    let fileless_kind = match source.kind.as_str() {
-        CodexConfigLayerSource::MDM_KIND | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => {
-            Some(McpManagedLayerKind::DeviceManagement)
-        }
-        CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND => {
-            Some(McpManagedLayerKind::OrganizationCloud)
-        }
-        _ => None,
+    let origin = if role == LayerRole::Administrator {
+        let managed_layer = match source.kind.as_str() {
+            CodexConfigLayerSource::MDM_KIND | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => {
+                McpManagedLayerKind::DeviceManagement
+            }
+            CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND => {
+                McpManagedLayerKind::OrganizationCloud
+            }
+            _ => McpManagedLayerKind::AdministratorFile,
+        };
+        Some(McpOverrideOrigin::ManagedLayer(McpManagedLayer {
+            managed_layer,
+            provider_account_id: None,
+            disabled_reason: layer.disabled_reason.clone(),
+        }))
+    } else {
+        file.map(McpOverrideOrigin::Placed)
     };
-    let origin = file.map(McpOverrideOrigin::Placed).or_else(|| {
-        fileless_kind
-            .map(|managed_layer| McpOverrideOrigin::ManagedLayer(McpManagedLayer { managed_layer }))
-    });
     Some(RankedLayer {
         role,
         servers: layer.config.get(MCP_SERVERS_KEY).and_then(Value::as_object),

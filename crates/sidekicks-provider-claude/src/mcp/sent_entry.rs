@@ -1,7 +1,5 @@
-//! A declared server entry as Claude Code loads it, for the probe's `mcp_set_servers` and the
-//! daemon's own reach of a session's server: read into the set's form, a plugin's placeholders and
-//! every variable filled as Claude Code fills them on load, or left unsent where the set cannot
-//! carry it whole.
+//! The daemon's own reach of a session's server, with variables and plugin placeholders
+//! filled only for the transports the daemon can use.
 
 use std::collections::BTreeMap;
 

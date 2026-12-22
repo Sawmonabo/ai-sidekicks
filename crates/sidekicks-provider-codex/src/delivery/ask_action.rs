@@ -10,11 +10,11 @@
 
 use std::path::PathBuf;
 
+use crate::written_names::qualify_codex_tool_names;
 use serde_json::{Map, Value};
 use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_policy::shell_commands::{ShellLineReader, unwrap_shell_command_line};
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
-use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_provider::record_readers::read_non_empty_string;
 
@@ -176,7 +176,9 @@ fn read_tool_server_ask(
         .or(called_tool.filter(|tool| !tool.is_empty()));
     let (tool_name, is_tool_known) = match (server_name, server_tool_name) {
         (Some(server_name), Some(server_tool_name)) => (
-            compose_tool_server_tool_name(server_name, server_tool_name),
+            qualify_codex_tool_names(&[(server_name, server_tool_name)])
+                .pop()
+                .expect("one qualified name"),
             true,
         ),
         (Some(server_name), None) => (server_name.to_owned(), false),

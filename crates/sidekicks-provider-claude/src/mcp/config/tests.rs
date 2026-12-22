@@ -6,7 +6,7 @@ use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 
 use super::{ClaudeMcpConfigSources, ClaudePersonConfigFiles, read_claude_mcp_config};
-use crate::mcp::machine_probe::sent_entry::compose_tool_server_entry;
+use crate::mcp::sent_entry::compose_tool_server_entry;
 use crate::session::transport::control::ClaudeToolServerEntry;
 
 fn write_json(file: &Path, value: &serde_json::Value) {
@@ -60,12 +60,10 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
 
     let reading = read_claude_mcp_config(&ClaudeMcpConfigSources {
         person: &ClaudePersonConfigFiles::resolve(&[], &home).await,
-        managed_settings_folder: None,
         installed_plugins: &[],
         roots: &[],
     })
-    .await
-    .expect("the config reads");
+    .await;
 
     let configs: Vec<&McpServerConfigView> = reading
         .user_servers
@@ -158,12 +156,10 @@ async fn a_streamable_http_entry_lists_and_sends_as_http() {
 
     let reading = read_claude_mcp_config(&ClaudeMcpConfigSources {
         person: &ClaudePersonConfigFiles::resolve(&[], &home).await,
-        managed_settings_folder: None,
         installed_plugins: &[],
         roots: &[],
     })
-    .await
-    .expect("the config reads");
+    .await;
 
     let [server] = reading.user_servers.as_slice() else {
         panic!("one user server: {reading:?}");

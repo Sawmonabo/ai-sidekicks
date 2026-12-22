@@ -154,6 +154,7 @@ impl CodexSessionEstablishment {
             params.callback_tools.as_deref(),
             &params.agent_pack,
             params.agent_settings.as_ref(),
+            params.on_mcp_server_status.clone(),
         );
         // A loaded conversation takes no new table, so it keeps calling at the address and with
         // the secret a start of the daemon gave it, which the adopted entries answer. Once the
@@ -237,6 +238,9 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.report_bindings();
+        }
         // A helper copied its lead's servers when it was spawned, so a loaded one still calls the
         // address they moved off until the fork lets it go.
         if is_moved && helpers.iter().any(|helper| helper.is_loaded) {

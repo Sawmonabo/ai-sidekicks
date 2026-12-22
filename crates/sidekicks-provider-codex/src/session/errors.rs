@@ -196,13 +196,6 @@ pub(crate) enum CodexError {
     /// on as it failed.
     #[error(transparent)]
     Driver(DriverError),
-    /// Codex's machine policy, its requirements file or the requirements a device-management
-    /// profile forces, cannot be read as Codex reads it, so Codex would refuse to start.
-    #[error("Codex's machine policy cannot be read: {detail}")]
-    MachinePolicyUnreadable {
-        /// Where the policy failed to read, and why.
-        detail: String,
-    },
     /// The folder of a `config.toml` of the person's Codex cannot be resolved through its links,
     /// so the layer Codex reports for that file cannot be matched to it.
     #[error(transparent)]
@@ -511,13 +504,6 @@ impl From<CodexError> for DriverError {
             CodexError::Transport { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "The Codex service failed",
-                RefusalCode::ProviderUnavailable,
-                None,
-                error,
-            )),
-            CodexError::MachinePolicyUnreadable { .. } => Self::from(provider_failure_refusal(
-                &DESCRIPTOR.provider_id(),
-                "Codex's machine policy cannot be read, so Codex would not start",
                 RefusalCode::ProviderUnavailable,
                 None,
                 error,

@@ -408,6 +408,7 @@ impl CodexSessionEstablishment {
                     params.callback_tools.as_deref(),
                     &params.agent_pack,
                     settings.agent_settings.as_ref(),
+                    params.on_mcp_server_status.clone(),
                 ),
             )
             .await?;
@@ -419,7 +420,8 @@ impl CodexSessionEstablishment {
             tool_servers.as_ref(),
         )
         .await?;
-        let route = tool_servers.as_ref().map(CodexDaemonToolServers::route);
+        let servers = tool_servers.as_ref();
+        let route = servers.map(CodexDaemonToolServers::route);
         let services = &*self.dependencies.services;
         let (start_settings, start_connection, start_service, start_environment, start_claim) = (
             &settings,
@@ -439,7 +441,7 @@ impl CodexSessionEstablishment {
                         services,
                         start_service,
                         start_settings,
-                        route,
+                        servers,
                         &mut loaded,
                     )
                     .await?;
@@ -719,9 +721,14 @@ impl CodexSessionEstablishment {
             move |mut loaded| {
                 let service_tier = service_tier.clone();
                 async move {
-                    let table =
-                        compose_codex_call_table(services, service, settings, route, &mut loaded)
-                            .await?;
+                    let table = compose_codex_call_table(
+                        services,
+                        service,
+                        settings,
+                        tool_servers,
+                        &mut loaded,
+                    )
+                    .await?;
                     let mut resume = compose_codex_thread_resume_params(
                         settings,
                         table,

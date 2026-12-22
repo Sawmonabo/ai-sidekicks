@@ -28,10 +28,16 @@ pub(super) struct App {
     install_url: Option<String>,
 }
 
+/// Catalog metadata for one connected or installable app.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AppConnection {
-    id: String,
+pub(crate) struct AppConnection {
+    /// The stable name used by the per-account app settings.
+    pub(crate) id: String,
+    /// The label the catalog gives this app.
+    pub(crate) name: String,
+    /// The catalog description, when supplied.
+    pub(crate) description: Option<String>,
     is_accessible: bool,
     install_url: Option<String>,
 }
@@ -59,28 +65,8 @@ async fn connections(
         .registry
         .read_on_account_home(&account.account_id, None, |service| async move {
             let connection = service.connection()?;
-            let mut result = Vec::new();
-            let mut cursor = None::<String>;
-            let mut cursors = CodexPageCursors::default();
-            loop {
-                let page: Page = request(
-                    &connection,
-                    APP_LIST_METHOD,
-                    json!({
-                        "cursor":cursor,"forceRefetch":force && cursor.is_none()
-                    }),
-                )
-                .await?;
-                result.extend(
-                    page.data
-                        .into_iter()
-                        .filter(|entry| apps.iter().any(|app| app.id == entry.id)),
-                );
-                cursor = cursors.next(APP_LIST_METHOD, page.next_cursor)?;
-                if cursor.is_none() || result.len() == apps.len() {
-                    return Ok(result);
-                }
-            }
+            let selected = apps.iter().map(|app| app.id.as_str()).collect();
+            app_catalog(&connection, force, &selected).await
         })
         .await
         .map_err(|error| {
@@ -158,4 +144,34 @@ pub(super) async fn list(
         }
     }
     Ok(PluginAppListResponse { apps: rows })
+}
+
+/// Reads the selected apps from the paged catalog without fetching unrelated pages.
+pub(crate) async fn app_catalog(
+    connection: &crate::transport::connection::CodexAppServerConnection,
+    force: bool,
+    selected: &std::collections::HashSet<&str>,
+) -> Result<Vec<AppConnection>, crate::session::errors::CodexError> {
+    let mut result = Vec::new();
+    let mut cursor = None::<String>;
+    let mut cursors = CodexPageCursors::default();
+    loop {
+        let page: Page = request(
+            connection,
+            APP_LIST_METHOD,
+            json!({
+                "cursor":cursor,"forceRefetch":force && cursor.is_none()
+            }),
+        )
+        .await?;
+        result.extend(
+            page.data
+                .into_iter()
+                .filter(|entry| selected.contains(entry.id.as_str())),
+        );
+        cursor = cursors.next(APP_LIST_METHOD, page.next_cursor)?;
+        if cursor.is_none() || result.len() == selected.len() {
+            return Ok(result);
+        }
+    }
 }

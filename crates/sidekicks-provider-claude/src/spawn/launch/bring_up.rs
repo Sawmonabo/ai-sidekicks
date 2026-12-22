@@ -19,7 +19,6 @@ use sidekicks_provider::port::in_process_tool_servers::{
 };
 use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::DESCRIPTOR;
 use crate::hooks::registration::compose_claude_initialize_request;
@@ -122,6 +121,8 @@ pub(crate) enum ClaudeRunVisibility {
 /// What a `get_settings` reply says the process runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeSettingsReadback {
+    /// The policy facts Claude Code reported with this process's settings.
+    pub(crate) mcp_restrictions: crate::mcp::loads::ClaudeMcpRestrictions,
     /// The settings Claude Code dropped, the source whose retention is in force, and the effective
     /// `autoMemoryEnabled`.
     pub(crate) settings_report: ClaudeSettingsReport,
@@ -140,6 +141,8 @@ pub(crate) struct ClaudeSettingsReadback {
 
 /// A process brought up, with what it declared.
 pub(crate) struct ClaudeBroughtUp {
+    /// The local entries on the command line that Claude Code reports as dynamic.
+    pub(crate) local_server_names: Vec<String>,
     /// The process.
     pub(crate) process: Arc<ClaudeCodeProcess>,
     /// What its `initialize` reply declared.
@@ -247,15 +250,15 @@ pub(crate) async fn bring_up_claude_process(
             &mut settings,
         );
     }
-    // Under an administrator's MCP file only the daemon's own server is fronted, and Claude Code
-    // loads the organization's servers itself.
-    let in_process_servers = spawn.in_process_servers.map_or_else(Vec::new, |servers| {
-        if has_managed_mcp_file {
-            vec![DAEMON_TOOL_SERVER_NAME.to_owned()]
-        } else {
-            servers.server_names()
-        }
-    });
+    // Start with only the daemon's own server. The provider's first status reply decides
+    // which external servers it admits before any signed-in connection is registered.
+    let local_server_names = persons_servers
+        .as_ref()
+        .and_then(|read| read.project_servers.as_ref())
+        .map_or_default(|servers| servers.names());
+    let in_process_servers = spawn
+        .in_process_servers
+        .map_or_default(|servers| servers.server_names());
     let process = launcher
         .start(
             ClaudeProcessLaunch {
@@ -303,6 +306,7 @@ pub(crate) async fn bring_up_claude_process(
     .await
     {
         Ok((initialize_response, settings_readback)) => Ok(ClaudeBroughtUp {
+            local_server_names,
             initialize: initialize_reply::read_claude_initialize_declaration(
                 initialize_response.as_deref(),
             ),
@@ -407,6 +411,7 @@ fn read_settings_readback(
         ClaudeSessionAdvisor::of(effective.get("advisorModel").and_then(Value::as_str))
     });
     Ok(ClaudeSettingsReadback {
+        mcp_restrictions: crate::mcp::loads::ClaudeMcpRestrictions::read(&reply),
         settings_report: read_claude_settings_report(&reply),
         resolved_advisor,
         attached_advisor: read_claude_attached_advisor(&reply),

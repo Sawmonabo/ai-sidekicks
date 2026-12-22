@@ -38,7 +38,7 @@ use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::transport::connection::CodexAppServerConnection;
 
 pub(crate) mod accounts;
-mod apps;
+pub(crate) mod apps;
 
 /// The marketplace metadata Codex writes after a successful upgrade.
 const MARKETPLACES: &str = ".tmp/marketplaces";
@@ -247,8 +247,10 @@ pub(crate) struct InstalledServers {
 /// plugin details also list disabled servers that can be switched back on.
 pub(crate) async fn installed_servers(
     connection: &CodexAppServerConnection,
+    folders: &[&Path],
 ) -> Result<Vec<InstalledServers>, CodexError> {
-    let listing: Listing = request(connection, PLUGIN_INSTALLED_METHOD, json!({})).await?;
+    let listing: Listing =
+        request(connection, PLUGIN_INSTALLED_METHOD, json!({"cwds":folders})).await?;
     let entries = listing
         .selections()
         .filter(|entry| entry.plugin.installed && entry.plugin.enabled)

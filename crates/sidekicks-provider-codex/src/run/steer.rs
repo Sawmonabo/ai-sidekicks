@@ -20,6 +20,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use tokio::sync::oneshot;
 
@@ -32,6 +33,15 @@ use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessio
 use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::thread::view::read_steered_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
+
+/// Codex takes steers between steps. The queue holds the next turn and handles priority.
+pub(crate) const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
+    hands_at: HandMoment::AtToolBoundary,
+    can_withdraw: false,
+    kept_by_process: false,
+    reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
+};
 
 /// The words of Codex's refusals of a steer whose turn is no longer there to take it: it ended,
 /// another turn runs, or the running turn takes no steer.

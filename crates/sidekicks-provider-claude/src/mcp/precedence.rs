@@ -1,20 +1,27 @@
-//! Claude Code's precedence over the servers its config, its plugins and an account declare: which
-//! server takes another's place at each attached root, and what a root's sessions load by Claude
-//! Code's own config.
-
+//! What Claude Code loaded in each folder and which declarations those names displaced.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_contracts::mcp::server::inventory::{
+    McpManagedLayer, McpManagedLayerKind, McpOverrideOrigin,
+};
+use sidekicks_contracts::mcp::server::policy::{
+    McpPolicyKeepOut, McpProviderPolicy, McpProviderPolicyKind,
+};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountServers, McpPluginVerdict, McpProbeReading, McpRootReading, McpServerDeclaration,
-    McpServerToolDefaults,
+    McpServerPolicy, McpServerToolDefaults,
 };
 
-use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer, is_kept_out_server};
+use crate::DESCRIPTOR;
+use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer};
+use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
+use crate::mcp::machine_probe::SERVER_NOT_REPORTED_TEXT;
 
 /// The approval mode a server's tools read with no override: Claude Code asks before a tool call
 /// none of its permission rules allows, and has no per-server or per-tool approval setting.
@@ -30,40 +37,19 @@ pub(crate) struct ClaudeMcpAccountServers {
     pub(crate) provider_account_id: ProviderAccountId,
     /// Its organization's servers.
     pub(crate) organization_servers: Vec<ClaudeMcpServer>,
+    /// The names the account's own process loaded under organization control.
+    pub(crate) loaded_organization_servers: Vec<McpServerName>,
+    /// Whether that same process reports a list that can keep servers out.
+    pub(crate) restrictions: ClaudeMcpRestrictions,
     /// Its connectors.
     pub(crate) connectors: Vec<ClaudeMcpServer>,
     /// What the account's process reported of each connector: its status, error text and tools.
     pub(crate) connector_readings: Vec<McpProbeReading>,
-    /// What the account's process reported of each organization server past `pending`: its
-    /// status, error text and tools, so only a server it reports nothing settled of is probed.
+    /// The account's own report for each organization server.
     pub(crate) organization_readings: Vec<McpProbeReading>,
     /// Each organization server's entry as written in the account's managed settings, by its
     /// name, kept only where the account's process reports it loaded that entry.
     pub(crate) organization_entries: BTreeMap<McpServerName, Map<String, Value>>,
-    /// Whether the account's process still reported fewer connectors than its connector list
-    /// holds when the read stopped asking; such a read is never kept.
-    pub(crate) lacks_listed_connectors: bool,
-}
-
-/// The servers one root's sessions would see from each source, which Claude Code ranks in this
-/// order, and the names switched off or kept out there.
-pub(crate) struct ClaudeMcpRootSources<'servers> {
-    /// The organization's servers, above every scope.
-    pub(crate) organization: &'servers [ClaudeMcpServer],
-    /// The `local` servers.
-    pub(crate) local: &'servers [ClaudeMcpServer],
-    /// The `project` servers.
-    pub(crate) project: &'servers [ClaudeMcpServer],
-    /// The `user` servers.
-    pub(crate) user: &'servers [ClaudeMcpServer],
-    /// The plugins' servers.
-    pub(crate) plugin: &'servers [ClaudeMcpServer],
-    /// The connectors.
-    pub(crate) connector: &'servers [ClaudeMcpServer],
-    /// The names Claude Code's per-project switch turns off.
-    pub(crate) switched_off_server_names: &'servers [McpServerName],
-    /// The names of `project` servers the root refuses.
-    pub(crate) kept_out_server_names: &'servers [McpServerName],
 }
 
 /// The read's declarations, its roots and each account's servers, after Claude Code's precedence.
@@ -73,73 +59,44 @@ pub(crate) struct ClaudeMcpRanking {
     pub(crate) declarations: Vec<McpServerDeclaration>,
     /// What each root keeps out and loads by Claude Code's own config.
     pub(crate) roots: Vec<McpRootReading>,
+    /// What applies to all servers.
+    pub(crate) server_policy: McpServerPolicy,
     /// Each account's organization servers and connectors.
     pub(crate) account_servers: Vec<McpAccountServers>,
 }
 
-/// Applies Claude Code's precedence to `reading` under each of `accounts`, the organization
-/// servers and connectors the account read hands in, and names what each root loads by Claude
-/// Code's own config: nothing, since sessions start with the person's files left out, unless
-/// `has_managed_mcp_file`, where Claude Code loads only the organization's servers. Each plugin's
-/// server carries Claude Code's verdict `plugin_verdicts` holds for its plugin's id.
+/// Joins the declared names with the outcomes that the provider reported for each folder.
 pub(crate) fn rank_claude_mcp_servers(
     reading: &ClaudeMcpConfigReading,
     accounts: &[ClaudeMcpAccountServers],
     has_managed_mcp_file: bool,
     plugin_verdicts: &BTreeMap<String, McpPluginVerdict>,
+    reports: &[Arc<ClaudeMcpLoad>],
 ) -> ClaudeMcpRanking {
-    let account_sources: Vec<(&[ClaudeMcpServer], &[ClaudeMcpServer])> = if accounts.is_empty() {
-        vec![(&[], &[])]
-    } else {
-        accounts
-            .iter()
-            .map(|account| {
-                (
-                    account.organization_servers.as_slice(),
-                    account.connectors.as_slice(),
-                )
-            })
-            .collect()
-    };
-    let mut superseded: Vec<(&McpServerBindingRef, &PlacedPath)> = Vec::new();
-    for root in &reading.roots {
-        for (organization, connector) in &account_sources {
-            let sources = ClaudeMcpRootSources {
-                organization,
-                local: &root.local_servers,
-                project: &root.project_servers,
-                user: &reading.user_servers,
-                plugin: &reading.plugin_servers,
-                connector,
-                switched_off_server_names: &root.switched_off_server_names,
-                kept_out_server_names: &root.kept_out_server_names,
-            };
-            for server in find_superseded_claude_mcp_servers(&sources) {
-                let entry = (&server.binding, &root.root);
-                if !superseded.contains(&entry) {
-                    superseded.push(entry);
-                }
-            }
-        }
+    let mut server_policy = McpServerPolicy::default();
+    if has_managed_mcp_file {
+        server_policy.provider_policies.push(McpProviderPolicy {
+            provider: DESCRIPTOR.provider_id(),
+            policy: McpProviderPolicyKind::ManagedMcpFile,
+            origin: Some(McpOverrideOrigin::ManagedLayer(McpManagedLayer {
+                managed_layer: McpManagedLayerKind::AdministratorFile,
+                provider_account_id: None,
+                disabled_reason: None,
+            })),
+        });
     }
     let declare = |server: &ClaudeMcpServer| McpServerDeclaration {
         binding: server.binding.clone(),
         config: server.config.clone(),
-        superseded_in: superseded
-            .iter()
-            .filter(|(binding, _root)| **binding == server.binding)
-            .map(|(_binding, root)| McpOverrideOrigin::Placed((*root).clone()))
-            .collect(),
-        disabled_in: reading
-            .roots
-            .iter()
-            .filter(|root| {
-                is_declared_at(&server.binding, &root.root)
-                    && is_switched_off(&server.binding, &root.switched_off_server_names)
-            })
-            .map(|root| McpOverrideOrigin::Placed(root.root.clone()))
-            .collect(),
-        is_read_only: !is_writable(&server.binding),
+        superseded_in: Vec::new(),
+        disabled_in: Vec::new(),
+        kept_out_by: Vec::new(),
+        unreported_text: None,
+        native_signed_in: None,
+        description: server.description.clone(),
+        display_name: None,
+        is_read_only: !is_writable(&server.binding)
+            || matches!(server.config, McpServerConfigView::Unknown { .. }),
         sign_in_settings: server.sign_in_settings.clone(),
         // A project's switch is Claude Code's own; only a switch for every project at once, which
         // Claude Code does not keep, stays the daemon's.
@@ -156,7 +113,7 @@ pub(crate) fn rank_claude_mcp_servers(
             .cloned(),
     };
 
-    let declarations = reading
+    let mut declarations: Vec<_> = reading
         .user_servers
         .iter()
         .chain(&reading.plugin_servers)
@@ -168,45 +125,55 @@ pub(crate) fn rank_claude_mcp_servers(
         )
         .map(declare)
         .collect();
+    for report in reports {
+        for server in &report.inherited {
+            if report.account.is_some()
+                && !matches!(
+                    server.binding,
+                    McpServerBindingRef::Project { .. } | McpServerBindingRef::Local { .. }
+                )
+            {
+                continue;
+            }
+            if !declarations
+                .iter()
+                .any(|known| known.binding == server.binding)
+            {
+                let mut inherited = declare(server);
+                inherited.is_read_only = true;
+                declarations.push(inherited);
+            }
+        }
+    }
+    for declaration in &mut declarations {
+        mark_reports(declaration, reports, None, has_managed_mcp_file);
+    }
     let roots = reading
         .roots
         .iter()
         .map(|root| {
-            let mut provider_loaded: Vec<McpServerBindingRef> = Vec::new();
-            if has_managed_mcp_file {
-                let loaded = accounts
-                    .iter()
-                    .flat_map(|account| &account.organization_servers)
-                    .filter(|server| {
-                        !is_switched_off(&server.binding, &root.switched_off_server_names)
-                    });
-                for server in loaded {
-                    if !provider_loaded.contains(&server.binding) {
-                        provider_loaded.push(server.binding.clone());
-                    }
-                }
-            }
-            let mut kept_out_server_names = root.kept_out_server_names.clone();
-            if has_managed_mcp_file {
-                // Claude Code loads no server of the person's own beside the organization's.
-                let declared = reading
-                    .user_servers
-                    .iter()
-                    .chain(&reading.plugin_servers)
-                    .chain(&root.local_servers)
-                    .chain(&root.project_servers);
-                for server in declared {
-                    let name = server.binding.server_name();
-                    if !kept_out_server_names.contains(name) {
-                        kept_out_server_names.push(name.clone());
-                    }
-                }
-            }
-            kept_out_server_names.retain(|name| {
-                !provider_loaded
-                    .iter()
-                    .any(|binding| binding.server_name() == name)
+            let report = reports.iter().find(|report| {
+                report.account.is_none() && report.root.as_ref() == Some(&root.root)
             });
+            let mut kept_out_server_names = Vec::new();
+            let mut provider_loaded = Vec::new();
+            if let Some(report) = report {
+                kept_out_server_names.extend(
+                    report
+                        .restrictions
+                        .rejected
+                        .iter()
+                        .filter(|name| !report.bindings.contains_key(*name))
+                        .cloned(),
+                );
+                provider_loaded.extend(
+                    report
+                        .bindings
+                        .iter()
+                        .filter(|(name, _)| !report.disabled.contains(name))
+                        .map(|(_, binding)| binding.clone()),
+                );
+            }
             McpRootReading {
                 root: root.root.clone(),
                 kept_out_server_names,
@@ -216,88 +183,172 @@ pub(crate) fn rank_claude_mcp_servers(
         .collect();
     let account_servers = accounts
         .iter()
-        .map(|account| McpAccountServers {
-            provider_account_id: account.provider_account_id.clone(),
-            declarations: account
+        .map(|account| {
+            let declarations = account
                 .organization_servers
                 .iter()
                 .chain(&account.connectors)
-                .map(declare)
-                .collect(),
+                .map(|server| {
+                    let mut declaration = declare(server);
+                    if matches!(server.binding, McpServerBindingRef::Managed { .. })
+                        && !account
+                            .loaded_organization_servers
+                            .contains(server.binding.server_name())
+                    {
+                        if account.restrictions.has_list {
+                            declaration.kept_out_by.push(exclusion(
+                                None,
+                                Some(account.provider_account_id.clone()),
+                                &account.restrictions,
+                            ));
+                        } else {
+                            declaration.unreported_text = Some(SERVER_NOT_REPORTED_TEXT.to_owned());
+                        }
+                    }
+                    mark_reports(
+                        &mut declaration,
+                        reports,
+                        Some(&account.provider_account_id),
+                        has_managed_mcp_file,
+                    );
+                    declaration
+                })
+                .collect();
+            McpAccountServers {
+                provider_account_id: account.provider_account_id.clone(),
+                declarations,
+            }
         })
         .collect();
     ClaudeMcpRanking {
         declarations,
         roots,
         account_servers,
+        server_policy,
     }
 }
 
-/// The servers of `sources` that another takes the place of at one root, by Claude Code's order:
-/// the organization's servers, then `local`, `project` and `user`, each matched by name against
-/// those above it, a `project` server the root keeps out or never approved taking no place; then
-/// the plugins' servers and the connectors, each matched by endpoint against an enabled server
-/// above it.
-pub(crate) fn find_superseded_claude_mcp_servers<'servers>(
-    sources: &ClaudeMcpRootSources<'servers>,
-) -> Vec<&'servers ClaudeMcpServer> {
-    let mut kept: Vec<&ClaudeMcpServer> = Vec::new();
-    let mut superseded = Vec::new();
-    let named = [
-        sources.organization,
-        sources.local,
-        sources.project,
-        sources.user,
-    ];
-    for server in named.into_iter().flatten() {
-        if is_withheld_project_server(server, sources) {
+fn exclusion(
+    project_root: Option<PlacedPath>,
+    provider_account_id: Option<ProviderAccountId>,
+    restrictions: &ClaudeMcpRestrictions,
+) -> McpPolicyKeepOut {
+    McpPolicyKeepOut {
+        project_root,
+        origin: restrictions.has_organization_policy.then(|| {
+            McpOverrideOrigin::ManagedLayer(McpManagedLayer {
+                managed_layer: McpManagedLayerKind::OrganizationCloud,
+                provider_account_id: provider_account_id.clone(),
+                disabled_reason: None,
+            })
+        }),
+        provider_account_id,
+        policy: None,
+    }
+}
+
+fn mark_reports(
+    declaration: &mut McpServerDeclaration,
+    reports: &[Arc<ClaudeMcpLoad>],
+    account: Option<&ProviderAccountId>,
+    has_managed_mcp_file: bool,
+) {
+    let binding = &declaration.binding;
+    let Ok(name) = McpServerName::new(claude_reported_server_name(binding)) else {
+        return;
+    };
+    let is_rooted = matches!(
+        binding,
+        McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. }
+    );
+    let is_personal = is_rooted || matches!(binding, McpServerBindingRef::User { .. });
+    let mut whole_home = None;
+    let mut admitted_in_folder = false;
+    for report in reports {
+        if account.is_some() && report.account.as_ref() != account
+            || account.is_none() && !is_personal && report.account.is_some()
+            || account.is_none() && report.account.is_some() && !is_rooted && report.root.is_some()
+            || report
+                .root
+                .as_ref()
+                .map_or(is_rooted, |root| !is_declared_at(binding, root))
+        {
             continue;
         }
-        let name = server.binding.server_name();
-        if kept.iter().any(|above| above.binding.server_name() == name) {
-            superseded.push(server);
-        } else {
-            kept.push(server);
+        let winner = report.bindings.get(&name);
+        let rejected = matches!(binding, McpServerBindingRef::Project { .. })
+            && winner.is_none()
+            && report.restrictions.rejected.contains(&name);
+        if let Some(root) = &report.root
+            && (account.is_some() || report.account.is_none())
+        {
+            let origin = McpOverrideOrigin::Placed(root.clone());
+            if winner.is_some_and(|winner| winner != binding) {
+                if !declaration.superseded_in.contains(&origin) {
+                    declaration.superseded_in.push(origin);
+                }
+            } else if (rejected || report.disabled.contains(&name))
+                && !declaration.disabled_in.contains(&origin)
+            {
+                declaration.disabled_in.push(origin);
+            }
+            admitted_in_folder |= winner == Some(binding);
+        }
+        if has_managed_mcp_file || winner.is_some() || rejected {
+            continue;
+        }
+        if matches!(binding, McpServerBindingRef::Plugin { .. })
+            && report.root.is_none()
+            && declaration.plugin_verdict.is_none()
+        {
+            declaration.unreported_text = Some(SERVER_NOT_REPORTED_TEXT.to_owned());
+        }
+        if !is_personal {
+            continue;
+        }
+        if report.account.is_some() {
+            if report
+                .restrictions
+                .invalid
+                .iter()
+                .any(|invalid| invalid == name.as_str())
+            {
+                continue;
+            }
+            // An account's omission has meaning only beside a successful personal load at
+            // the same location. A live session is the sole source for a project.
+            if !reports.iter().any(|own| {
+                own.account.is_none()
+                    && own.root == report.root
+                    && own.bindings.get(&name) == Some(binding)
+                    && !own.disabled.contains(&name)
+            }) {
+                continue;
+            }
+            if !report.restrictions.has_list && !report.restrictions.has_organization_policy {
+                continue;
+            }
+            declaration.kept_out_by.push(exclusion(
+                report.root.clone(),
+                report.account.clone(),
+                &report.restrictions,
+            ));
+        } else if report.restrictions.has_list {
+            let marker = exclusion(report.root.clone(), None, &report.restrictions);
+            if report.root.is_none() {
+                whole_home = Some(marker);
+            } else {
+                declaration.kept_out_by.push(marker);
+            }
+        } else if is_rooted == report.root.is_some() {
+            declaration.unreported_text = Some(SERVER_NOT_REPORTED_TEXT.to_owned());
         }
     }
-    for server in [sources.plugin, sources.connector].into_iter().flatten() {
-        let is_duplicate = kept.iter().any(|above| {
-            is_enabled(above, sources)
-                && above.endpoint.is_some()
-                && above.endpoint == server.endpoint
-        });
-        if is_duplicate {
-            superseded.push(server);
-        } else {
-            kept.push(server);
-        }
+    if let Some(marker) = whole_home
+        && !admitted_in_folder
+    {
+        declaration.kept_out_by = vec![marker];
     }
-    superseded
-}
-
-// Whether a server ranked above another is on at the root, so it can take a plugin's or a
-// connector's place.
-fn is_enabled(server: &ClaudeMcpServer, sources: &ClaudeMcpRootSources<'_>) -> bool {
-    !is_withheld_project_server(server, sources)
-        && !is_switched_off(&server.binding, sources.switched_off_server_names)
-}
-
-// Whether a `project` server is one the root keeps out, which Claude Code drops before it ranks
-// the rest.
-fn is_withheld_project_server(
-    server: &ClaudeMcpServer,
-    sources: &ClaudeMcpRootSources<'_>,
-) -> bool {
-    let name = server.binding.server_name();
-    matches!(server.binding, McpServerBindingRef::Project { .. })
-        && is_kept_out_server(sources.kept_out_server_names, name)
-}
-
-// Whether Claude Code's per-project switch turns the server off, which records it by the name
-// Claude Code reports it under.
-fn is_switched_off(binding: &McpServerBindingRef, switched_off: &[McpServerName]) -> bool {
-    let name = claude_reported_server_name(binding);
-    switched_off.iter().any(|off| off.as_str() == name)
 }
 
 /// The name Claude Code reports a binding's server under and records it by: a plugin's as

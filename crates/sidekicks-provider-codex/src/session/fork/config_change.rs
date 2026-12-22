@@ -232,6 +232,7 @@ pub(crate) async fn run_codex_config_fork(
     match forked {
         Ok(routed) => Ok((true, routed)),
         Err(error) => {
+            crate::mcp::live_switch::report_failed_reconnects(task.record, &error);
             CodexTransportDiagnostic::ConversationForkFailed {
                 thread_id,
                 error: error.to_string().into(),

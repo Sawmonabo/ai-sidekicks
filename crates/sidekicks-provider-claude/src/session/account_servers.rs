@@ -1,16 +1,7 @@
-//! When each account's connectors and organization servers are read, and what is kept between
-//! reads: an account is read when it is first asked for after the daemon starts, again on a
-//! refresh, and at a session's start after a failed read or a short one, a short result read again
-//! that way once, one read per account at a time, a second ask while one runs joining it, and the
-//! result kept for the account until a refresh, each connector marked from its organization's
-//! connector list.
-//! Budget: one Claude Code process of about 140 to 150 MB per account at a time, and none once the
-//! account's result is kept; a failed read, or one that still lacked a connector its list holds,
-//! is kept for a plain list until the account's next session or refresh asks again, so a plain
-//! list never starts a process for an account read before, and a short result costs at most one
-//! more process between refreshes.
-
+//! A single shared read per account. A refresh replaces a completed read, a session start
+//! retries a failure, and an ordinary list reuses even a failed result.
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -21,12 +12,10 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_std::mutex_lock::lock;
 
-use crate::mcp::connectors::list_fetch::ClaudeConnectorFetchSettings;
 use crate::mcp::connectors::organization_mark::ClaudeOrganizationMarks;
 use crate::mcp::connectors::{
     ClaudeAccountServersReadRequest, read_claude_account_answers, read_claude_account_servers,
 };
-use crate::mcp::machine_probe::probe_ceiling;
 use crate::mcp::precedence::ClaudeMcpAccountServers;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -37,12 +26,22 @@ use crate::spawn::launch::read_token_account_token;
 /// The folder under an account's home its read's process runs in, kept empty.
 const CLAUDE_ACCOUNT_SERVERS_READ_FOLDER: &str = "account-mcp-read";
 
+/// Both account reads use the same empty working folder, away from any project.
+pub(crate) fn account_read_folder(
+    environment: &[(String, String)],
+) -> Result<PathBuf, DriverError> {
+    let home = claude_config_folder(environment, PathRules::NATIVE).ok_or_else(|| {
+        DriverError::Internal("the account's Claude Code home is not named".into())
+    })?;
+    Ok(home.join(CLAUDE_ACCOUNT_SERVERS_READ_FOLDER))
+}
+
 /// Who asks for an account's read, which decides whether a kept failure is read again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeAccountReadAsk {
-    /// A plain list, which joins a kept result, a short one included, or a kept failure.
+    /// A plain list, which joins a kept result, or a kept failure.
     List,
-    /// A session's start, which reads again after a kept failure or a kept short result.
+    /// A session's start, which reads again after a kept failure.
     SessionStart,
     /// A refresh, which always reads again unless a read runs.
     Refresh,
@@ -54,17 +53,12 @@ pub(crate) type ClaudeAccountServersRead =
 
 /// Each account's read of its connectors and organization servers, held by the driver.
 pub(crate) struct ClaudeAccountServerReads {
+    /// What Claude Code actually loaded for each session and explicit inventory refresh.
+    pub(crate) loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     starts: Arc<dyn ClaudeProcessStarts>,
     sources: Arc<ClaudeSpawnSources>,
     marks: Arc<ClaudeOrganizationMarks>,
-    reads: Mutex<HashMap<ProviderAccountId, HeldRead>>,
-}
-
-// One account's held read, and whether a session's start began it to read a short result again,
-// so a short result it brings is kept until a refresh.
-struct HeldRead {
-    read: ClaudeAccountServersRead,
-    is_short_reread: bool,
+    reads: Mutex<HashMap<ProviderAccountId, ClaudeAccountServersRead>>,
 }
 
 impl ClaudeAccountServerReads {
@@ -80,6 +74,7 @@ impl ClaudeAccountServerReads {
             sources,
             marks: Arc::new(marks),
             reads: Mutex::default(),
+            loads: Arc::default(),
         }
     }
 
@@ -89,31 +84,21 @@ impl ClaudeAccountServerReads {
         drop(self.read(provider_account_id, ClaudeAccountReadAsk::SessionStart));
     }
 
-    /// `provider_account_id`'s read for `ask`: the running one; else the kept result or failure
-    /// for a plain list; else the kept result for a session's start unless it lacked a listed
-    /// connector and no session's start has read it again since the last refresh; else a new read
-    /// started now, which runs to its end whether or not the caller awaits it. Resolves to the
-    /// account's servers, or the error the read failed with.
+    /// Joins an active read. Only an explicit refresh replaces a successful one.
     pub(crate) fn read(
         &self,
         provider_account_id: &ProviderAccountId,
         ask: ClaudeAccountReadAsk,
     ) -> ClaudeAccountServersRead {
         let mut reads = lock(&self.reads);
-        let mut is_short_reread = false;
-        if let Some(held) = reads.get(provider_account_id) {
-            let is_joined = match (held.read.peek(), ask) {
-                (None, _) | (Some(_), ClaudeAccountReadAsk::List) => true,
-                (Some(Ok(servers)), ClaudeAccountReadAsk::SessionStart) => {
-                    is_short_reread = servers.lacks_listed_connectors;
-                    !servers.lacks_listed_connectors || held.is_short_reread
-                }
-                (Some(Err(_)), ClaudeAccountReadAsk::SessionStart)
-                | (Some(_), ClaudeAccountReadAsk::Refresh) => false,
-            };
-            if is_joined {
-                return held.read.clone();
-            }
+        if let Some(held) = reads.get(provider_account_id)
+            && !matches!(
+                (held.peek(), ask),
+                (Some(_), ClaudeAccountReadAsk::Refresh)
+                    | (Some(Err(_)), ClaudeAccountReadAsk::SessionStart)
+            )
+        {
+            return held.clone();
         }
         let task = tokio::spawn(read_account(
             Arc::clone(&self.starts),
@@ -129,13 +114,10 @@ impl ClaudeAccountServerReads {
         }
         .boxed()
         .shared();
-        reads.insert(
-            provider_account_id.clone(),
-            HeldRead {
-                read: read.clone(),
-                is_short_reread,
-            },
-        );
+        // Even a session that does not await this result must leave a completed read
+        // visible to a later refresh.
+        tokio::spawn(read.clone());
+        reads.insert(provider_account_id.clone(), read.clone());
         read
     }
 }
@@ -155,34 +137,30 @@ async fn read_account(
             read_token_account_token(&sources.ports.provider_accounts, &provider_account_id)
                 .await
                 .map_err(DriverError::Internal)?;
-        let account_home =
-            claude_config_folder(&environment, PathRules::NATIVE).ok_or_else(|| {
-                DriverError::Internal("the account's Claude Code home is not named".into())
-            })?;
-        let channel = starts
+        let process = starts
             .start_account_servers_read(ClaudeAccountServersReadRequest {
                 environment: environment.clone(),
                 provider_account_id: provider_account_id.clone(),
-                working_folder: account_home.join(CLAUDE_ACCOUNT_SERVERS_READ_FOLDER),
+                working_folder: account_read_folder(&environment)?,
             })
             .await?;
-        let read = read_claude_account_answers(
-            &*channel,
-            async |build_version: Option<String>, settings: ClaudeConnectorFetchSettings| {
-                marks
-                    .read(
-                        &environment,
-                        handed_token.as_ref(),
-                        build_version.as_deref(),
-                        &settings,
-                    )
-                    .await
-            },
-            probe_ceiling(&environment),
-        )
+        let read = read_claude_account_answers(&process, async |build_version: Option<String>| {
+            marks
+                .read(
+                    &environment,
+                    handed_token.as_ref(),
+                    build_version.as_deref(),
+                )
+                .await
+        })
         .await;
-        channel.close().await;
+        process.channel.close().await;
         let (answers, marks) = read?;
+        if answers.mcp_status.servers.is_none() {
+            return Err(DriverError::Internal(
+                "Claude Code returned no account server listing.".into(),
+            ));
+        }
         Ok(read_claude_account_servers(
             &provider_account_id,
             &answers,

@@ -540,6 +540,27 @@ impl ProviderDriver for ClaudeDriver {
         reread_claude_live_mcp_statuses(self).boxed()
     }
 
+    fn mcp_secret_members(
+        &self,
+    ) -> sidekicks_provider::driver::mcp_server::write::McpSecretMembers {
+        use crate::mcp::config::{ENV_MEMBER, HEADERS_MEMBER, URL_MEMBER};
+        sidekicks_provider::driver::mcp_server::write::McpSecretMembers {
+            env: ENV_MEMBER,
+            inherited_env: None,
+            headers: HEADERS_MEMBER,
+            url: URL_MEMBER,
+        }
+    }
+
+    fn reconnect_mcp_server(
+        &self,
+        session_id: SessionId,
+        binding_id: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
+        binding: McpServerBindingRef,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move { self.reconnect_server(session_id, binding_id, binding).await }.boxed()
+    }
+
     fn observe_mcp_server(
         &self,
         binding: McpServerBindingRef,

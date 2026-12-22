@@ -50,7 +50,6 @@ use crate::capabilities::read_codex_service_model_catalog;
 use crate::capability_probe::probe_codex_service_capabilities;
 use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
 use crate::mcp::read_codex_mcp_servers;
-use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
@@ -405,18 +404,10 @@ impl CodexDriver {
         &self,
         request: McpServersReadRequest,
     ) -> Result<ProviderMcpServersReading, DriverError> {
-        let managed_settings_folder = DESCRIPTOR.managed_settings_folder();
-        let requirements = CodexRequirementsSources {
-            managed_settings_folder: managed_settings_folder.as_deref(),
-            is_managed_preference_read: true,
-        };
-        Ok(read_codex_mcp_servers(
-            &self.registry,
-            &self.project_rules.home_folder,
-            requirements,
-            &request,
+        Ok(
+            read_codex_mcp_servers(&self.registry, &self.project_rules.home_folder, &request)
+                .await?,
         )
-        .await?)
     }
 
     /// The person's requested level, limited by the account's permissions. Fails if either

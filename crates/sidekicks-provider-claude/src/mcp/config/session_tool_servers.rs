@@ -70,6 +70,14 @@ pub(crate) struct ClaudeProjectToolServers {
 }
 
 impl ClaudeProjectToolServers {
+    /// The local declarations handed to this process on its second config file.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.document
+            .get(MCP_SERVERS_MEMBER)
+            .and_then(Value::as_object)
+            .map_or_default(|servers| servers.keys().cloned().collect())
+    }
+
     /// The document Claude Code reads them from with `--mcp-config`.
     pub(crate) fn to_document(&self) -> Vec<u8> {
         serde_json::to_vec(&self.document).expect("a JSON object always serializes")

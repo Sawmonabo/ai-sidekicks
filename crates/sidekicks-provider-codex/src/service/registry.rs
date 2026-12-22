@@ -132,6 +132,20 @@ struct RegisteredServices {
 pub(crate) struct OneHome(pub(crate) CodexServiceHome);
 
 impl CodexServiceRegistry {
+    /// Gets the project-only server with no trip through a personal config file.
+    pub(crate) async fn private_mcp_entry(
+        &self,
+        binding: &sidekicks_contracts::mcp::server::McpServerBindingRef,
+    ) -> Result<Option<sidekicks_provider::driver::mcp_server::write::McpServerEntry>, DriverError>
+    {
+        self.dependencies
+            .private_mcp_servers
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .read(binding)
+            .await
+    }
+
     /// A registry resolving homes through `homes`, whose services share `dependencies`.
     pub(crate) fn new(
         homes: Arc<dyn CodexHomeResolver>,

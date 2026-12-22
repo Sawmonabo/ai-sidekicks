@@ -136,6 +136,9 @@ impl ClaudeDriver {
                 parts.session_controls.send_live_list(live.session_id);
             }
             *lock(held) = pack;
+            if plugins_changed {
+                live.read_mcp_status().await;
+            }
         }
         if self
             .composed_parts()

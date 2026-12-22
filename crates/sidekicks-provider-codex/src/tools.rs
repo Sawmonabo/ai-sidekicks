@@ -190,33 +190,42 @@ pub(crate) fn normalize_codex_mcp_server_status_list(
             });
             continue;
         };
-        let reading = match row.get("runtimeStatus").and_then(Value::as_str) {
-            Some(runtime_status) => read_codex_connection_status(runtime_status),
-            None if row.get("authStatus").and_then(Value::as_str) == Some("notLoggedIn") => {
-                McpServerReading::Observed(McpServerStatus::NeedsAuth)
-            }
-            None => McpServerReading::Observed(McpServerStatus::Unknown),
-        };
+        let reading = server_reading(row);
         ingest_mcp_server_status(
             &mut result,
             row.get("name").unwrap_or(&Value::Null),
             reading,
             &Value::Null,
-            row.get("tools").and_then(Value::as_object).map(|tools| {
-                tools
-                    .values()
-                    .filter_map(|tool| {
-                        let text_of = |member: &str| tool.get(member).and_then(Value::as_str);
-                        McpListedTool::bound(
-                            text_of("name")?.to_owned(),
-                            text_of("description").map(str::to_owned),
-                        )
-                    })
-                    .collect()
-            }),
+            row.get("tools")
+                .and_then(Value::as_object)
+                .map(|tools| tools.values().filter_map(listed_tool).collect()),
         );
     }
     result
+}
+
+/// Reads the connection verdict shared by every app of the same catalog.
+pub(crate) fn server_reading(row: &serde_json::Map<String, Value>) -> McpServerReading {
+    match row.get("runtimeStatus").and_then(Value::as_str) {
+        Some(runtime_status) => read_codex_connection_status(runtime_status),
+        None if row.get("authStatus").and_then(Value::as_str) == Some("notLoggedIn") => {
+            McpServerReading::Observed(McpServerStatus::NeedsAuth)
+        }
+        None => McpServerReading::Observed(McpServerStatus::Unknown),
+    }
+}
+
+/// Binds a tool listing to the wire limits, retaining the provider's approval hints.
+pub(crate) fn listed_tool(tool: &Value) -> Option<McpListedTool> {
+    let text_of = |member: &str| tool.get(member).and_then(Value::as_str);
+    let mut listed = McpListedTool::bound(
+        text_of("name")?.to_owned(),
+        text_of("description").map(str::to_owned),
+    )?;
+    if let Some(annotations) = tool.get("annotations") {
+        listed.annotations = serde_json::from_value(annotations.clone()).unwrap_or_default();
+    }
+    Some(listed)
 }
 
 /// Reads one `mcpServer/startupStatus/updated` notification into a bounded reading with its

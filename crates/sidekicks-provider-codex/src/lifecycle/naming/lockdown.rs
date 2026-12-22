@@ -4,12 +4,10 @@
 //! disabled by name: Codex merges an override into the config it loaded, so only each server's
 //! `enabled` member changes.
 
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::config_read::permission_profiles::{CODEX_READ_ONLY_PROFILE, DEFAULT_PERMISSIONS_KEY};
 use crate::service::command_line::write_config_override;
-use crate::session::errors::CodexError;
 use crate::thread::settings::memories::{
     CODEX_GENERATE_MEMORIES_KEY, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
 };
@@ -48,12 +46,6 @@ const SWITCHES_OFF: [&str; 23] = [
 /// The default permission profile's key, and Codex's built-in read-only profile.
 const READ_ONLY_PERMISSIONS: (&str, &str) = (DEFAULT_PERMISSIONS_KEY, CODEX_READ_ONLY_PROFILE);
 
-// One server of `codex mcp list --json`.
-#[derive(Deserialize)]
-struct ListedServer {
-    name: String,
-}
-
 /// Read-only settings with features, tools and web search off. Disabling each configured server
 /// by name preserves names containing a dot.
 pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String, Value)> {
@@ -85,18 +77,6 @@ pub(crate) fn write_exec_overrides(overrides: Vec<(String, Value)>) -> Vec<Strin
         .into_iter()
         .flat_map(|(key, value)| ["-c".to_owned(), write_config_override(&key, &value)])
         .collect()
-}
-
-/// The MCP servers `codex mcp list --json` printed. Fails with `CodexError::Transport` on a
-/// listing that is not a list of named servers.
-pub(super) fn read_listed_server_names(listing: &str) -> Result<Vec<String>, CodexError> {
-    let servers = serde_json::from_str::<Vec<ListedServer>>(listing).map_err(|error| {
-        CodexError::Transport {
-            detail: "Codex's MCP server list could not be read.".to_owned(),
-            cause: Some(Box::new(error)),
-        }
-    })?;
-    Ok(servers.into_iter().map(|server| server.name).collect())
 }
 
 /// The MCP servers the effective config `config` names, its TOML keys at the top.

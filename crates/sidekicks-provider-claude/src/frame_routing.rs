@@ -306,15 +306,15 @@ pub(crate) fn route_in_band(
     }
     // Read before the frame routes, so a held helper frame's call is known when the call
     // reaches the daemon's tool server right after it.
-    for call_id in &observation.daemon_tool_call_ids {
+    for (call_id, _) in &observation.mcp_tool_calls {
         let thread = observation
             .subagent_id
             .clone()
             .map_or(ClaudeToolCallThread::Session, ClaudeToolCallThread::Helper);
-        band.daemon_tool_calls.insert(call_id.clone(), thread);
+        band.mcp_tool_calls.insert(call_id.clone(), thread);
     }
     for call_id in &observation.answered_call_ids {
-        band.daemon_tool_calls.remove(call_id);
+        band.mcp_tool_calls.remove(call_id);
     }
     // A start naming a call answered earlier in the turn waits on nothing, so the ids are kept
     // until the lead's turn ends.

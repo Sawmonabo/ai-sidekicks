@@ -1,0 +1,529 @@
+//! The declarations a running process actually loaded, or a fresh reading on explicit refresh.
+//! Only names, scopes and switches survive a read. Policy entries and credentials do not.
+
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use lru::LruCache;
+use serde_json::{Map, Value};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::place::{PlacedPath, WslPlace};
+use sidekicks_contracts::plugin::PluginToken;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::read::{
+    McpFailedAccount, McpProbeReading, McpProbeScope,
+};
+use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::spawn_environment::SessionEnvironment;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
+use sidekicks_provider::wsl::GuestHome;
+use sidekicks_std::mutex_lock::lock;
+
+use crate::DESCRIPTOR;
+use crate::lifecycle::ClaudeDriver;
+use crate::mcp::config::{
+    ClaudeMcpConfigReading, ClaudeMcpServer, ClaudeRootRead, DISABLED_MCPJSON_SERVERS_KEY,
+};
+use crate::mcp::connectors::is_connector_row;
+use crate::mcp::machine_probe::{ClaudeMcpProbeProcessRequest, loaded_statuses};
+use crate::mcp::organization::is_organization_row;
+use crate::mcp::precedence::ClaudeMcpAccountServers;
+use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::control::{
+    ClaudeControlRequest, ClaudeSettingsReply, POLICY_SETTINGS_SOURCE,
+};
+use crate::session::transport::mcp_status::{
+    ClaudeMcpServerStatus, ClaudeMcpServerStatusRow, ClaudeMcpStatusReply,
+};
+use crate::spawn::arguments::CLAUDE_MCP_CONFIG_FLAG;
+use crate::spawn::environment::compose_claude_person_config_environment;
+use crate::spawn::launch::control_only::compose_claude_control_only_arguments;
+
+// The account read owns connectors. A folder probe never requests them.
+const CONNECTORS_SWITCH_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
+
+/// The policy facts that can be read from effective settings, without matching a server ourselves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaudeMcpRestrictions {
+    /// Whether Claude Code reports a list. It does not identify the list that excluded a server.
+    pub(crate) has_list: bool,
+    /// Whether the provider attributed any of these settings to organization policy.
+    pub(crate) has_organization_policy: bool,
+    sources: Option<Sha256Hex>,
+    /// The names skipped by config validation in this process.
+    pub(crate) invalid: Vec<String>,
+    /// Project-file declarations Claude Code rejected.
+    pub(crate) rejected: Vec<McpServerName>,
+}
+
+impl ClaudeMcpRestrictions {
+    /// Reads the provider's answer for this process, with no merging of settings files.
+    pub(crate) fn read(reply: &ClaudeSettingsReply) -> Self {
+        let Some(settings) = reply.effective.as_ref() else {
+            return Self::default();
+        };
+        const LISTS: [&str; 2] = ["allowedMcpServers", "deniedMcpServers"];
+        let mut has_organization_policy = false;
+        let sources = reply
+            .sources
+            .as_ref()
+            .and_then(Value::as_array)
+            .and_then(|sources| {
+                let mut selected = Map::new();
+                for source in sources {
+                    let name = source.get("source")?.as_str()?;
+                    let values = source.get("settings")?.as_object()?;
+                    let keys = LISTS.into_iter().chain([
+                        "allowManagedMcpServersOnly",
+                        "strictPluginOnlyCustomization",
+                    ]);
+                    let restrictions: Map<_, _> = keys
+                        .filter_map(|key| Some((key.to_owned(), values.get(key)?.clone())))
+                        .collect();
+                    if !restrictions.is_empty() {
+                        has_organization_policy |= name == POLICY_SETTINGS_SOURCE;
+                        selected.insert(name.to_owned(), Value::Object(restrictions));
+                    }
+                }
+                digest_canonical_json(&Value::Object(selected)).inspect_err(|error| {
+                tracing::warn!(%error, "Claude Code's policy settings could not be compared");
+            }).ok()
+            });
+        Self {
+            sources,
+            invalid: Vec::new(),
+            has_organization_policy,
+            has_list: LISTS
+                .iter()
+                .any(|key| settings.get(*key).is_some_and(Value::is_array)),
+            rejected: settings
+                .get(DISABLED_MCPJSON_SERVERS_KEY)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| McpServerName::new(name.as_str()?.to_owned()).ok())
+                .collect(),
+        }
+    }
+}
+
+/// One load at the person's home or a session's account and root.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClaudeMcpLoad {
+    /// No account for a probe of the person's own home.
+    pub(crate) account: Option<ProviderAccountId>,
+    /// No root when the process loaded no project.
+    pub(crate) root: Option<PlacedPath>,
+    /// The settings of the very process that reported these names.
+    pub(crate) restrictions: ClaudeMcpRestrictions,
+    /// The winner of each name, including disabled servers.
+    pub(crate) bindings: HashMap<McpServerName, McpServerBindingRef>,
+    /// Declarations visible only through the provider, including an ancestor project file.
+    pub(crate) inherited: Vec<ClaudeMcpServer>,
+    /// The names the process reports switched off.
+    pub(crate) disabled: Vec<McpServerName>,
+}
+
+impl ClaudeMcpLoad {
+    /// Reads the effective scope from each row. Local entries passed on the command line are
+    /// reported as dynamic, so the caller supplies the names it sent from that file.
+    pub(crate) fn read(
+        rows: &[ClaudeMcpServerStatusRow],
+        root: Option<PlacedPath>,
+        account: Option<ProviderAccountId>,
+        local_names: &[String],
+        restrictions: ClaudeMcpRestrictions,
+    ) -> Self {
+        let mut load = Self {
+            root,
+            account,
+            restrictions,
+            ..Self::default()
+        };
+        for row in rows {
+            let Some(name) = row
+                .name
+                .as_ref()
+                .and_then(|name| McpServerName::new(name.clone()).ok())
+            else {
+                continue;
+            };
+            if name.as_str() == DAEMON_TOOL_SERVER_NAME || row.is_sdk() {
+                continue;
+            }
+            if let Some(binding) = load.binding(row, name.clone(), local_names) {
+                if row.status == Some(ClaudeMcpServerStatus::Disabled) {
+                    load.disabled.push(name.clone());
+                }
+                if matches!(
+                    binding,
+                    McpServerBindingRef::Project { .. }
+                        | McpServerBindingRef::Local { .. }
+                        | McpServerBindingRef::User { .. }
+                        | McpServerBindingRef::Plugin { .. }
+                ) {
+                    load.inherited.push(ClaudeMcpServer {
+                        binding: binding.clone(),
+                        config: row
+                            .config
+                            .as_ref()
+                            .and_then(|config| {
+                                if let Some(command) = &config.command
+                                    && matches!(
+                                        config.transport.as_deref(),
+                                        None | Some(crate::mcp::config::STDIO_TYPE)
+                                    )
+                                {
+                                    return Some(McpServerConfigView::Stdio {
+                                        command: command.clone(),
+                                        // A process may report arguments after expanding secrets.
+                                        args: None,
+                                        env_var_names: None,
+                                        enabled: None,
+                                        required: None,
+                                        startup_timeout_sec: None,
+                                        tool_timeout_sec: None,
+                                    });
+                                }
+                                let address = config.address.as_ref()?;
+                                crate::mcp::organization::remote_server_view(
+                                    crate::mcp::config::normalize_transport_type(
+                                        config.transport.as_deref(),
+                                    )?,
+                                    address.stripped_url.clone(),
+                                    Some(address.query_param_names.clone()),
+                                    None,
+                                )
+                            })
+                            .unwrap_or(McpServerConfigView::Unknown { enabled: None }),
+                        organization_managed: None,
+                        description: None,
+                        sign_in_settings: None,
+                        plugin_id: None,
+                    });
+                }
+                load.bindings.insert(name, binding);
+            }
+        }
+        load
+    }
+
+    fn binding(
+        &self,
+        row: &ClaudeMcpServerStatusRow,
+        server_name: McpServerName,
+        local_names: &[String],
+    ) -> Option<McpServerBindingRef> {
+        let provider = DESCRIPTOR.provider_id();
+        let root = self.root.as_ref();
+        let source = row.origin()?;
+        Some(match source {
+            _ if is_organization_row(row) => McpServerBindingRef::Managed {
+                provider,
+                server_name,
+            },
+            _ if is_connector_row(row) => McpServerBindingRef::Connector {
+                provider,
+                server_name,
+                scope_ref: self.account.clone()?,
+            },
+            "plugin" => {
+                let (plugin, own) = server_name
+                    .as_str()
+                    .strip_prefix("plugin:")?
+                    .split_once(':')?;
+                McpServerBindingRef::Plugin {
+                    provider,
+                    scope_ref: PluginToken::new(plugin.to_owned()).ok()?,
+                    server_name: McpServerName::new(own.to_owned()).ok()?,
+                }
+            }
+            "project" => McpServerBindingRef::Project {
+                provider,
+                server_name,
+                scope_ref: root?.path.clone(),
+                place: root?.place.clone(),
+            },
+            "local" | "dynamic"
+                if source == "local"
+                    || local_names
+                        .iter()
+                        .any(|local| local == server_name.as_str()) =>
+            {
+                McpServerBindingRef::Local {
+                    provider,
+                    server_name,
+                    scope_ref: root?.path.clone(),
+                    place: root?.place.clone(),
+                }
+            }
+            "user" | "dynamic" => McpServerBindingRef::User {
+                provider,
+                server_name,
+            },
+            _ => return None,
+        })
+    }
+}
+
+type Location = (
+    Option<PlacedPath>,
+    Option<ProviderAccountId>,
+    Option<WslPlace>,
+);
+
+/// The last load per account and folder, bounded even when projects are detached.
+#[derive(Debug)]
+pub(crate) struct ClaudeMcpLoads {
+    reports: Mutex<LruCache<Location, Arc<ClaudeMcpLoad>>>,
+}
+
+impl Default for ClaudeMcpLoads {
+    fn default() -> Self {
+        Self {
+            reports: Mutex::new(LruCache::new(
+                NonZeroUsize::new(128).expect("a nonzero cache capacity"),
+            )),
+        }
+    }
+}
+
+impl ClaudeMcpLoads {
+    /// Replaces the report of this location alone.
+    pub(crate) fn record(&self, load: ClaudeMcpLoad, place: Option<WslPlace>) {
+        let key = (load.root.clone(), load.account.clone(), place);
+        lock(&self.reports).put(key, Arc::new(load));
+    }
+
+    /// Reports of this home for the requested roots and accounts.
+    pub(crate) fn reports(
+        &self,
+        place: Option<&WslPlace>,
+        roots: &[PlacedPath],
+        accounts: &[ProviderAccountId],
+    ) -> Vec<Arc<ClaudeMcpLoad>> {
+        lock(&self.reports)
+            .iter()
+            .filter(|((root, account, location), _)| {
+                location.as_ref() == place
+                    && root.as_ref().is_none_or(|root| roots.contains(root))
+                    && account
+                        .as_ref()
+                        .is_none_or(|account| accounts.contains(account))
+            })
+            .map(|(_, load)| Arc::clone(load))
+            .collect()
+    }
+}
+
+/// Reads the person's home and attached folders in sequence, using the existing hook-free probe.
+/// A folder that failed leaves the other folders' reports intact.
+pub(super) async fn refresh_loads(
+    driver: &ClaudeDriver,
+    reading: &mut ClaudeMcpConfigReading,
+    scope: &McpProbeScope,
+    guest: Option<&Arc<GuestHome>>,
+    accounts: &[ClaudeMcpAccountServers],
+    personal_file: Option<&Path>,
+    failures: &mut Vec<McpFailedAccount>,
+) -> Vec<McpProbeReading> {
+    let mut statuses = Vec::new();
+    let mut personal = None;
+    for root in std::iter::once(None).chain(reading.roots.iter_mut().map(Some)) {
+        let location = root.as_ref().map(|root| root.root.clone());
+        match read_folder(driver, location.clone(), scope, guest).await {
+            Ok((load, rows)) => {
+                if location.is_none() {
+                    personal = Some(load.restrictions.clone());
+                }
+                for row in rows {
+                    if !statuses
+                        .iter()
+                        .any(|known: &McpProbeReading| known.binding == row.binding)
+                    {
+                        statuses.push(row);
+                    }
+                }
+                driver
+                    .account_servers
+                    .loads
+                    .record(load, guest.map(|guest| guest.place.clone()));
+            }
+            Err(error) => {
+                tracing::warn!(error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Claude Code could not report the servers in a folder");
+                if let Some(root) = root
+                    && root.read == ClaudeRootRead::Whole
+                {
+                    root.read = ClaudeRootRead::Partial { cause: None };
+                }
+                lock(&driver.account_servers.loads.reports).pop(&(
+                    location,
+                    None,
+                    guest.map(|guest| guest.place.clone()),
+                ));
+            }
+        }
+    }
+    for account in accounts {
+        let account_id = &account.provider_account_id;
+        let loads = &driver.account_servers.loads;
+        lock(&loads.reports).pop(&(None, Some(account_id.clone()), None));
+        let (Some(personal), Some(file)) = (&personal, personal_file) else {
+            continue;
+        };
+        if reading.user_servers.is_empty()
+            || personal.sources.is_some() && personal.sources == account.restrictions.sources
+        {
+            continue;
+        }
+        match read_account_load(driver, file, account_id).await {
+            Ok(load) => loads.record(load, None),
+            Err(error) => {
+                tracing::warn!(error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Claude Code could not report an account's load of the person's servers");
+                failures.push(McpFailedAccount {
+                    provider_account_id: account_id.clone(),
+                });
+            }
+        }
+    }
+    statuses
+}
+
+// The same personal file as a session start. No additional process runs in any project.
+async fn read_account_load(
+    driver: &ClaudeDriver,
+    file: &Path,
+    account: &ProviderAccountId,
+) -> Result<ClaudeMcpLoad, DriverError> {
+    let environment = driver.sources.account_environment(account).await?;
+    let mut arguments = compose_claude_control_only_arguments(None);
+    arguments.extend([
+        CLAUDE_MCP_CONFIG_FLAG.to_owned(),
+        sidekicks_platforms::wsl::process_path(file),
+    ]);
+    let request = ClaudeMcpProbeProcessRequest {
+        guest: None,
+        working_folder: Some(crate::session::account_servers::account_read_folder(
+            &environment,
+        )?),
+        environment,
+        arguments,
+        provider_account_id: Some(account.clone()),
+    };
+    let (load, _) = run_probe(driver, request, None, &McpProbeScope::EveryBinding).await?;
+    Ok(load)
+}
+
+async fn read_folder(
+    driver: &ClaudeDriver,
+    root: Option<PlacedPath>,
+    scope: &McpProbeScope,
+    guest: Option<&Arc<GuestHome>>,
+) -> Result<(ClaudeMcpLoad, Vec<McpProbeReading>), DriverError> {
+    let sources = &driver.sources;
+    let data = guest.map_or_else(
+        || sources.data_folder.clone(),
+        |guest| guest.host_path(&guest.data),
+    );
+    let empty = tempfile::Builder::new()
+        .prefix("mcp-read-")
+        .tempdir_in(data)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let credentials = sidekicks_platforms::wsl::process_path(empty.path());
+    let environment = match guest {
+        Some(guest) => compose_claude_person_config_environment(
+            SessionEnvironment {
+                base: &guest.environment,
+                every_project_rows: &[],
+                project_rows: &[],
+                reserved_names: &sources.reserved_names,
+                rules: sidekicks_platforms::PathRules::Posix,
+            },
+            std::path::Path::new(&credentials),
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))?,
+        None => sources.person_config_environment(empty.path())?,
+    };
+    let request = ClaudeMcpProbeProcessRequest {
+        guest: guest.cloned(),
+        environment,
+        arguments: compose_claude_control_only_arguments(None),
+        working_folder: root.as_ref().map(|root| root.path.as_str().into()),
+        provider_account_id: None,
+    };
+    run_probe(driver, request, root, scope).await
+}
+
+async fn run_probe(
+    driver: &ClaudeDriver,
+    mut request: ClaudeMcpProbeProcessRequest,
+    root: Option<PlacedPath>,
+    scope: &McpProbeScope,
+) -> Result<(ClaudeMcpLoad, Vec<McpProbeReading>), DriverError> {
+    request
+        .environment
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(CONNECTORS_SWITCH_VARIABLE));
+    request
+        .environment
+        .push((CONNECTORS_SWITCH_VARIABLE.to_owned(), "false".to_owned()));
+    let account = request.provider_account_id.clone();
+    let mut probe = driver.starts.start_mcp_probe(request).await?;
+    let report = read_load(&*probe.channel, root, scope, account).await;
+    probe.channel.close().await;
+    let (mut load, statuses) = report?;
+    while let Ok(arrival) = probe.arrivals.try_recv() {
+        if let crate::spawn::launch::control_only::ClaudeShortProcessArrival::Frame(frame) = arrival
+        {
+            load.restrictions
+                .invalid
+                .extend(frame.observation.invalid_mcp_servers);
+        }
+    }
+    Ok((load, statuses))
+}
+
+async fn read_load(
+    probe: &dyn ClaudeProcessChannel,
+    root: Option<PlacedPath>,
+    scope: &McpProbeScope,
+    account: Option<ProviderAccountId>,
+) -> Result<(ClaudeMcpLoad, Vec<McpProbeReading>), DriverError> {
+    let answer = probe
+        .send_control_request(ClaudeControlRequest::McpStatus {})
+        .await?;
+    let reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
+    let rows = reply.servers.as_ref().ok_or_else(|| {
+        DriverError::Internal("Claude Code returned no MCP server listing.".into())
+    })?;
+    let settings = probe
+        .send_control_request(ClaudeControlRequest::GetSettings {})
+        .await?;
+    let restrictions =
+        ClaudeMcpRestrictions::read(&ClaudeSettingsReply::read(settings.response.as_deref()));
+    let load = ClaudeMcpLoad::read(&rows.0, root, account, &[], restrictions);
+    let targets: Vec<_> = load
+        .bindings
+        .values()
+        .filter(|binding| {
+            scope.contains(binding)
+                && match binding {
+                    McpServerBindingRef::User { .. } | McpServerBindingRef::Plugin { .. } => {
+                        load.root.is_none()
+                    }
+                    McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. } => true,
+                    _ => false,
+                }
+        })
+        .collect();
+    let statuses = loaded_statuses(probe, &reply, &targets).await?;
+    Ok((load, statuses))
+}

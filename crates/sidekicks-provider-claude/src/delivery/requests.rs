@@ -24,7 +24,6 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
-use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::permission_ask::{
     PermissionAskPort, ProviderAnswerRule, ProviderPermissionAnswer,
@@ -39,6 +38,7 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
     DeliveryBinding, DeliveryOperation, InboundDelivery, InboundOutcome,
 };
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -125,8 +125,8 @@ pub(crate) struct ClaudeRequestSession<'a> {
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
     /// The process's in-process tool-server calls still running.
     pub(crate) tool_server_calls: &'a ClaudeToolServerCalls,
-    /// The in-process tool servers the process's spawn opened.
-    pub(crate) tool_servers: Option<Arc<dyn SpawnInProcessToolServers>>,
+    /// The process's effective MCP servers and pending tool calls.
+    pub(crate) live: &'a crate::session::state::LiveClaudeSession,
 }
 
 /// Why an answer to a held request could not go back.
@@ -214,7 +214,7 @@ impl ClaudeInboundRequests {
                         session_id: session.stream.session_id(),
                         provider_account_id: session.stream.provider_account_id(),
                         channel: Arc::clone(&session.channel),
-                        servers: session.tool_servers.clone(),
+                        servers: session.live.tool_servers.clone(),
                     },
                     request_id,
                     message,
@@ -455,13 +455,39 @@ impl ClaudeInboundRequests {
                 self.answer(session, request_id, &Value::Object(Map::new()))
                     .await;
             }
+            Some(RegisteredHook::McpToolCheck) => {
+                let input = read_input(callback.input.as_deref());
+                let server = input
+                    .get("mcp_server")
+                    .filter(|server| server.get("built_in").and_then(Value::as_bool) != Some(true))
+                    .and_then(|server| server.get("name"))
+                    .and_then(Value::as_str);
+                let call_id = callback
+                    .tool_use_id
+                    .as_deref()
+                    .or_else(|| read_non_empty_string(&input, "tool_use_id"));
+                let source = input
+                    .get("mcp_server")
+                    .and_then(|server| server.get("source"))
+                    .and_then(Value::as_str);
+                let answer = session.live.mcp_tool_check(server, source, call_id);
+                self.answer(session, request_id, &answer).await;
+            }
             Some(RegisteredHook::QuestionBridge) => {
                 let (input, run) = read_attributed();
                 if input.get("tool_name").and_then(Value::as_str) != Some(CLAUDE_QUESTION_TOOL_NAME)
                 {
-                    // A daemon tool at Sandboxed runs only on this hook's allow.
-                    self.answer(session, request_id, &compose_pre_tool_use_allow(None))
-                        .await;
+                    // The matcher uses a normalized name. Trust only our actual SDK server.
+                    let daemon = input.get("mcp_server").is_some_and(|server| {
+                        server.get("name").and_then(Value::as_str) == Some(DAEMON_TOOL_SERVER_NAME)
+                            && server.get("source").and_then(Value::as_str) == Some("sdk")
+                    });
+                    let answer = if daemon {
+                        compose_pre_tool_use_allow(None)
+                    } else {
+                        Value::Object(Map::new())
+                    };
+                    self.answer(session, request_id, &answer).await;
                     return;
                 }
                 let Some(run) = run else {

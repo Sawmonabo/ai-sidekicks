@@ -2,15 +2,18 @@
 //! status reader puts a reported row through, and the leg-stamped update the daemon reads, keyed
 //! per binding and server.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, ready};
 use serde_json::Value;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
+use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{
     McpServerBindingRef, McpServerName, McpServerStatus, McpToolDescription, McpToolName,
 };
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
@@ -34,6 +37,23 @@ pub enum McpServerReading {
     SwitchedOff,
 }
 
+/// The safety hints a server supplied for one tool. An absent hint makes no promise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct McpToolHints {
+    /// Whether the tool only reads.
+    #[serde(rename = "readOnlyHint", alias = "readOnly")]
+    pub read_only: Option<bool>,
+    /// Whether the tool can destroy data.
+    #[serde(rename = "destructiveHint", alias = "destructive")]
+    pub destructive: Option<bool>,
+    /// Whether the tool can interact with the open world.
+    #[serde(rename = "openWorldHint", alias = "openWorld")]
+    pub open_world: Option<bool>,
+}
+
+/// Stored settings keyed by the provider's effective server names for a single leg.
+pub type McpToolOverrides = HashMap<McpServerName, Vec<McpToolOverride>>;
+
 /// One tool as a server lists it: its name, and its description in the server's words where the
 /// server gives one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +62,8 @@ pub struct McpListedTool {
     pub name: McpToolName,
     /// The server's description of the tool, as sent; `None` where it gives none.
     pub description: Option<McpToolDescription>,
+    /// What the server says about the call for approval purposes.
+    pub annotations: McpToolHints,
 }
 
 /// What a driver reports for one MCP server: its name, bounded where the driver read it from
@@ -99,6 +121,27 @@ pub enum SessionSwitchOffs {
 /// The status sink the daemon hands a driver, bound to the leg at spawn. Neither reporting method
 /// returns anything or is awaited, so a slow reader cannot hold back the provider's status stream.
 pub trait McpServerStatusSink: Send + Sync {
+    /// The runtime binding whose process made this report.
+    fn binding_id(&self) -> Option<RuntimeBindingId> {
+        None
+    }
+
+    /// The project's attached root, including its place, when the session has one.
+    fn project_root(&self) -> Option<PlacedPath> {
+        None
+    }
+
+    /// Replaces the bindings the provider itself reports for this leg.
+    fn replace_reported_bindings(&self, _bindings: HashMap<McpServerName, McpServerBindingRef>) {}
+
+    /// Reads this leg's tool settings for exactly the effective bindings the provider named.
+    fn read_tool_overrides(
+        &self,
+        _bindings: HashMap<McpServerName, McpServerBindingRef>,
+    ) -> BoxFuture<'static, Result<McpToolOverrides, String>> {
+        ready(Ok(HashMap::new())).boxed()
+    }
+
     /// Reports what the provider said about one server on the sink's leg.
     fn report_status(&self, emission: McpServerStatusEmission);
 
@@ -152,6 +195,7 @@ impl McpListedTool {
     pub fn bound(name: String, description: Option<String>) -> Option<Self> {
         Some(Self {
             name: McpToolName::new(name).ok()?,
+            annotations: McpToolHints::default(),
             description: description.and_then(|text| {
                 let text = text.replace('\0', "");
                 let cut = cut_to_code_points(&text, PROVIDER_TOOL_DESCRIPTION_MAX_LEN);

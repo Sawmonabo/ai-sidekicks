@@ -57,7 +57,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::machine::registry::{MachineRegistry, MachineRegistryReadError};
-use sidekicks_workflow::runs::step_action::StepActionCheck;
+use sidekicks_workflow::runs::step_action::{McpToolAnnotations, StepActionCheck};
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -74,6 +74,7 @@ use crate::request_create::{
 use crate::rules::{ApprovalRuleError, ApprovalRules};
 use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard};
 use crate::store::StoredApprovalRequest;
+use crate::tool_call_approval::requires_tool_call_approval;
 
 pub(crate) mod step_action;
 #[cfg(any(test, feature = "test-support"))]
@@ -236,6 +237,25 @@ impl PermissionCheck {
         ask_id: &NonEmptyText,
         withdrawal: &CancellationToken,
     ) -> Result<ProviderAskVerdict, PermissionCheckError> {
+        let mut must_ask = false;
+        if let Some(tool) = &ask.mcp_tool {
+            if tool.enabled == Some(false) {
+                return Ok(ProviderAskVerdict::Denied {
+                    refusal: "This tool is switched off.",
+                });
+            }
+            if let Some(mode) = tool.approval_mode {
+                let annotations = McpToolAnnotations {
+                    read_only_hint: tool.annotations.read_only,
+                    destructive_hint: tool.annotations.destructive,
+                    open_world_hint: tool.annotations.open_world,
+                };
+                if !requires_tool_call_approval(mode, annotations) {
+                    return Ok(ProviderAskVerdict::Allowed);
+                }
+                must_ask = true;
+            }
+        }
         let read_ask = ask.clone();
         let background_work = Arc::clone(&self.deps.background_work);
         let reading =
@@ -263,7 +283,7 @@ impl PermissionCheck {
             }
             None => {}
         }
-        let rule = match &reading.subject {
+        let rule = match reading.subject.as_ref().filter(|_| !must_ask) {
             Some(subject) => {
                 self.deps
                     .rules

@@ -1,9 +1,7 @@
 //! The server entry Codex will hold for one binding after a write: the members it held before, the
-//! other transport's members removed, the submitted members set, and an emulated `local` binding
-//! switched off.
+//! other transport removed and the submitted members set.
 
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::McpWritableBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_provider::driver::mcp_server::write::{
     ENTRY_SWITCH_MEMBER, McpServerEntry, McpServerObservedEntry, McpServerWriteRefusal,
@@ -41,11 +39,10 @@ const ADDRESS_MEMBERS: [&str; 10] = [
     SCOPES_MEMBER,
 ];
 
-/// The entry Codex holds for `binding` once `config` is written over `before`. Fails with
+/// The entry Codex holds once `config` is written over `before`. Fails with
 /// `McpServerWriteRefusal::EntryInvalid` for a transport Codex reaches no server over, or a value
 /// that does not serialize.
 pub(crate) fn compose_codex_mcp_entry(
-    binding: &McpWritableBindingRef,
     config: &McpServerConfigInput,
     before: &McpServerObservedEntry,
 ) -> Result<McpServerEntry, McpServerWriteRefusal> {
@@ -61,13 +58,6 @@ pub(crate) fn compose_codex_mcp_entry(
         if member == STARTUP_TIMEOUT_SEC_MEMBER {
             members.remove(STARTUP_TIMEOUT_MS_MEMBER);
         }
-    }
-    match binding {
-        // Codex keeps a `local` binding in the user file, switched off.
-        McpWritableBindingRef::Local { .. } => {
-            members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(false));
-        }
-        McpWritableBindingRef::User { .. } | McpWritableBindingRef::Project { .. } => {}
     }
     Ok(McpServerEntry::from_members(members))
 }

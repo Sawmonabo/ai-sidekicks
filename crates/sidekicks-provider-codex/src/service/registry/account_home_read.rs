@@ -244,8 +244,8 @@ impl CodexServiceRegistry {
         }
     }
 
-    // The home of `provider_account_id`'s account now. Fails as the home's resolve fails.
-    async fn resolve_home(
+    /// The home of `provider_account_id`'s account now. Fails as the home's resolve fails.
+    pub(crate) async fn resolve_home(
         &self,
         provider_account_id: &ProviderAccountId,
         guest: Option<&Arc<GuestHome>>,

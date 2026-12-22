@@ -1,8 +1,8 @@
 //! A form a tool server Claude Code connects to itself asks through Claude Code's `elicitation`
 //! request: one question on the questions card, a page per field, under the server's name, held
 //! for the person's answers or close and answered as the server reads it, `accept` with the form's
-//! content, or `decline` or `cancel` with none. A request that is no form, such as a web address to
-//! finish elsewhere, is declined with no card; and with no card registered, no run to hold it or a
+//! content, or `decline` or `cancel` with none. A URL request lets the person finish in a browser
+//! and confirm here. With no card registered, no run to hold it or a
 //! run that does not admit it, the form is declined, as a host with no form handler answers, so
 //! the server's call is never left waiting.
 
@@ -11,7 +11,7 @@ use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::mcp::elicitation_form::{
-    compose_elicitation_result, is_form_elicitation, read_elicitation_questions,
+    compose_elicitation_result, is_supported_elicitation, read_elicitation_questions,
 };
 use sidekicks_provider::port::question::{ProviderQuestion, QuestionReply};
 
@@ -43,7 +43,7 @@ impl ClaudeInboundRequests {
         let params = compose_form_params(form);
         let declined =
             compose_elicitation_result(&params, &QuestionReply::Close(QuestionClose::Declined));
-        if !is_form_elicitation(&params) {
+        if !is_supported_elicitation(&params) {
             self.answer(session, request_id, &declined).await;
             return;
         }
@@ -117,7 +117,11 @@ impl ClaudeInboundRequests {
 // The form as MCP's own `elicitation/create` params, Claude Code's members under MCP's names and
 // the schema's fields in the order the server listed them.
 fn compose_form_params(form: ClaudeElicitation) -> Value {
-    let members = [("mode", form.mode), ("message", form.message)];
+    let members = [
+        ("mode", form.mode),
+        ("message", form.message),
+        ("url", form.url),
+    ];
     let mut params: Map<String, Value> = members
         .into_iter()
         .filter_map(|(name, member)| Some((name.to_owned(), Value::from(member?))))

@@ -10,10 +10,13 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
+use crate::mcp::proxy::RoutingPolicy;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_provider::driver::mcp_server::write::{McpServerEntry, McpServerObservedEntry};
-use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
 use crate::config_read::read_codex_config;
 use crate::mcp::sandbox_wrap::compose_codex_sandbox_wrap;
@@ -70,7 +73,7 @@ pub(crate) async fn read_codex_loaded_servers(
     });
     let mut loaded = CodexLoadedServers::of_read(read);
     if with_plugins {
-        loaded.note_plugins(crate::plugins::installed_servers(connection).await?);
+        loaded.note_plugins(crate::plugins::installed_servers(connection, &[worktree]).await?);
     }
     if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() {
         return Ok(loaded);
@@ -91,9 +94,10 @@ pub(crate) async fn compose_codex_call_table(
     services: &CodexServiceRegistry,
     service: &CodexService,
     settings: &CodexThreadSettings,
-    route: Option<&OpenedToolServerRoute>,
+    opened: Option<&CodexDaemonToolServers>,
     loaded: &mut CodexLoadedServers,
 ) -> Result<Map<String, Value>, CodexError> {
+    let route = opened.map(CodexDaemonToolServers::route);
     let sandbox_wrap = compose_codex_sandbox_wrap(
         settings,
         service.native_command(),
@@ -102,18 +106,30 @@ pub(crate) async fn compose_codex_call_table(
     let worktree = settings.working_directory.as_path();
     let repository_root = codex_repository_root(&settings.profile_folders);
     let mut unloaded_by_folder: BTreeMap<PathBuf, Vec<&McpServerBindingRef>> = BTreeMap::new();
+    let mut private = Vec::new();
     for binding in codex_unloaded_bindings(&settings.tool_servers, loaded, repository_root) {
+        if matches!(binding, McpServerBindingRef::Local { .. }) {
+            if let Some(entry) = services
+                .private_mcp_entry(binding)
+                .await
+                .map_err(CodexError::Driver)?
+            {
+                private.push((binding.clone(), entry));
+            }
+            continue;
+        }
         unloaded_by_folder
             .entry(codex_binding_folder(binding, worktree))
             .or_default()
             .push(binding);
     }
-    let unloaded_entries = if unloaded_by_folder.is_empty() {
+    let mut unloaded_entries = if unloaded_by_folder.is_empty() {
         Vec::new()
     } else {
         services
-            .read_personal_config(
+            .read_on_personal_folder(
                 service.dependencies().guest.as_ref(),
+                PersonalFolderRead::Config,
                 |service| async move {
                     let connection = service.connection()?;
                     let mut entries = Vec::new();
@@ -132,6 +148,7 @@ pub(crate) async fn compose_codex_call_table(
             )
             .await?
     };
+    unloaded_entries.extend(private);
     let mut servers = compose_codex_session_table(CodexSessionTableInput {
         tool_servers: &settings.tool_servers,
         loaded,
@@ -141,22 +158,73 @@ pub(crate) async fn compose_codex_call_table(
         is_copy_fork: false,
         sandbox_wrap: sandbox_wrap.as_ref(),
     });
+    let can_front = route.is_some_and(|route| route.registration.is_some());
+    let policy = if can_front || (sandbox_wrap.is_some() && !settings.tool_servers.is_empty()) {
+        RoutingPolicy::read(service, worktree, can_front, &mut servers).await?
+    } else {
+        RoutingPolicy::default()
+    };
+    let overrides = match opened {
+        Some(opened) => opened.callback_tools.proxy.read_settings(settings).await?,
+        None => Default::default(),
+    };
     loaded
         .switch_plugins(
             &service.home().codex_home,
             settings,
             sandbox_wrap.as_ref(),
+            &policy,
+            &overrides,
             &mut servers,
         )
-        .await;
+        .await?;
+    loaded.switch_apps(settings, &overrides);
+    for (name, changes) in &overrides {
+        if settings.tool_servers.iter().any(|server| matches!(&server.binding, McpServerBindingRef::Connector{server_name,..} if server_name==name)) {continue;}
+        let name = name.as_str();
+        if let Some(entry) = servers.get_mut(name).and_then(Value::as_object_mut)
+            && entry.get(sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER)
+                == Some(&Value::Bool(true))
+        {
+            let reuses_loaded = settings.tool_servers.iter().any(|server| {
+                server.is_enabled
+                    && server.binding.server_name().as_str() == name
+                    && !matches!(
+                        server.binding,
+                        McpServerBindingRef::Local { .. } | McpServerBindingRef::Plugin { .. }
+                    )
+            });
+            let base = loaded
+                .entry(name)
+                .filter(|_| reuses_loaded)
+                .map(McpServerEntry::members);
+            crate::mcp::config::tools::apply_session_overrides(entry, base, changes)?;
+        }
+    }
+    // Check agent grants by declared name, before any collision gets a route alias.
+    if let Some(agent) = settings
+        .agent_settings
+        .as_ref()
+        .filter(|agent| agent.tool_allowlist.is_some())
+    {
+        for (name, server) in &mut servers {
+            if !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) && !agent.allows_tool(name) {
+                if loaded.entry(name).is_some() {
+                    *server = serde_json::json!({(sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER):false});
+                } else {
+                    *server = Value::Null;
+                }
+            }
+        }
+        servers.retain(|_, server| !server.is_null());
+    }
     if service.dependencies().guest.is_some() {
         for (name, entry) in &mut servers {
-            let original = loaded.entry(name).or_else(|| {
-                unloaded_entries
-                    .iter()
-                    .find(|(binding, _)| binding.server_name().as_str() == name)
-                    .map(|(_, server)| server)
-            });
+            let original = unloaded_entries
+                .iter()
+                .find(|(binding, _)| binding.server_name().as_str() == name)
+                .map(|(_, server)| server)
+                .or_else(|| loaded.entry(name));
             let members = original
                 .map(McpServerEntry::members)
                 .or_else(|| entry.as_object());
@@ -181,6 +249,9 @@ pub(crate) async fn compose_codex_call_table(
                 }
             }
         }
+    }
+    if let Some(opened) = opened {
+        policy.front(opened, service, settings, loaded, &mut servers)?;
     }
     Ok(servers)
 }

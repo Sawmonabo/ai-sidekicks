@@ -1,57 +1,37 @@
-//! The account read of Claude Code's claude.ai connectors and its organization's servers: one
-//! process that keeps nothing, started under the account without `--strict-mcp-config` in an
-//! empty folder under the account's home, so nothing of the person's loads, answers
-//! `get_binary_version`, `mcp_status` and `get_settings`, and each `claudeai` row becomes a
-//! read-only connector of the account, with the status and tools the row reports, while the
-//! organization's rows and `managedMcpServers` become read-only managed servers, each connector
-//! marked as its organization's connector list reads it. Budget: one such process of about 140 to
-//! 150 MB per account at a time, run at the account's first read after the daemon starts and again
-//! only on a refresh or a session's start after a failed or short read, never on a poll; while it
-//! reports fewer connectors than the list holds, less those Claude Code suppresses as duplicates of
-//! a configured server, or none where Claude Code fetches a list the daemon could not read, one
-//! `mcp_status` a second on that process, until the count stops growing above none, or with none
-//! until Claude Code's own fetch of the list can have ended, and never past the later of the
-//! machine probe's ceiling and one ask after that fetch; where Claude Code fetches no list, one
-//! `mcp_status`.
-
+//! Each account reports its organization servers and claude.ai connectors on one hook-free
+//! process. Only the provider's own rows can make a connector visible.
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::value::RawValue;
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::ReportedVersionReading;
-use sidekicks_provider::driver::mcp_server::address::ServerAddressIdentity;
 use sidekicks_provider::driver::mcp_server::read::McpProbeReading;
-use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusEmission};
+use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
-use crate::mcp::config::{ClaudeMcpEndpoint, ClaudeMcpServer};
-use crate::mcp::connectors::list_fetch::ClaudeConnectorFetchSettings;
-use crate::mcp::connectors::organization_mark::{
-    CLAUDE_CONNECTOR_FETCH_WINDOW, ClaudeConnectorListReading, ClaudeConnectorMarks,
-};
+use crate::mcp::config::ClaudeMcpServer;
+use crate::mcp::connectors::organization_mark::ClaudeConnectorMarks;
 use crate::mcp::organization::{
-    is_organization_row, read_claude_organization_servers, read_organization_addresses,
-    remote_server_view,
+    is_organization_row, read_claude_organization_servers, remote_server_view,
 };
 use crate::mcp::precedence::ClaudeMcpAccountServers;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeSettingsReply};
-use crate::session::transport::mcp_status::{
-    ClaudeMcpServerStatus, ClaudeMcpServerStatusRow, ClaudeMcpStatusReply,
-};
+use crate::session::transport::mcp_status::{ClaudeMcpServerStatusRow, ClaudeMcpStatusReply};
 use crate::tools::normalize_claude_mcp_status_reply;
 use crate::version::read_reported_version;
 
-pub(crate) mod list_fetch;
 pub(crate) mod organization_mark;
 
-/// How long the account read waits before asking `mcp_status` again while it reports fewer
-/// connectors than the account's list holds.
+// The daemon waits for a subscription's first connector, then one unchanged count.
+const CONNECTOR_WAIT: Duration = Duration::from_secs(27);
 const CONNECTOR_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Where one account's read runs: the account's process environment, the account, and the empty
@@ -65,7 +45,7 @@ pub(crate) struct ClaudeAccountServersReadRequest {
     pub(crate) working_folder: PathBuf,
 }
 
-/// What one account's process answered: its `mcp_status` reply, read once, and its
+/// What one account's process answered on its last status read and its
 /// `get_settings` reply as it came, which can carry headers and whole addresses, so it lives only
 /// until the account's servers are read from it.
 pub(crate) struct ClaudeAccountServerAnswers {
@@ -73,35 +53,27 @@ pub(crate) struct ClaudeAccountServerAnswers {
     pub(crate) mcp_status: ClaudeMcpStatusReply,
     /// The `get_settings` reply.
     pub(crate) settings: Option<Box<RawValue>>,
-    /// Whether `mcp_status` still reported fewer connectors than the account's connector list
-    /// holds when the read stopped asking, so Claude Code had not loaded them all yet.
-    pub(crate) lacks_listed_connectors: bool,
 }
 
-/// Reads one account's answers on `channel`, its process that keeps nothing already initialized:
-/// the build's version and `get_settings`, then the connector list `read_connector_list` reads
-/// for that version and those settings, then `mcp_status`, asked again on the same process once a
-/// second until it reports as many connectors as the list holds less those at the address of a
-/// server the account's process configures, or the later of `ceiling` and one ask after Claude
-/// Code's own fetch can have ended passes, so a short `ceiling` never cuts that fetch's wait. A
-/// count that stops growing
-/// settles the read at once where it is above none; a count of none settles once Claude Code's
-/// own fetch can have ended. Where Claude Code fetches no list, `mcp_status` is asked once, and
-/// where the daemon could not read it, until a connector shows or that fetch can have ended. Only
-/// a read that settles short of a list it read lacks listed connectors. Fails as a request does,
-/// a refused request included.
+/// The initialized account process and whether its reply names a subscription.
+pub(crate) struct ClaudeAccountServerProcess {
+    /// The channel to close after reading the servers.
+    pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
+    /// Whether it can still be fetching a connector list.
+    pub(crate) has_subscription: bool,
+}
+
+/// Reads the first status while the connector marks are fetched. With a subscription, waits for
+/// the list to fill, its nonzero count to settle, or the end of the bounded wait.
 pub(crate) async fn read_claude_account_answers<ListRead>(
-    channel: &dyn ClaudeProcessChannel,
-    read_connector_list: impl FnOnce(Option<String>, ClaudeConnectorFetchSettings) -> ListRead,
-    ceiling: Duration,
+    process: &ClaudeAccountServerProcess,
+    read_connector_list: impl FnOnce(Option<String>) -> ListRead,
 ) -> Result<(ClaudeAccountServerAnswers, Option<ClaudeConnectorMarks>), ClaudeSessionError>
 where
-    ListRead: Future<Output = ClaudeConnectorListReading>,
+    ListRead: Future<Output = Option<ClaudeConnectorMarks>>,
 {
-    let started = Instant::now();
-    // One more ask after Claude Code's fetch can have ended, so its connectors are seen.
-    let fetch_end = started + CLAUDE_CONNECTOR_FETCH_WINDOW + CONNECTOR_STATUS_INTERVAL;
-    let deadline = (started + ceiling).max(fetch_end + CONNECTOR_STATUS_INTERVAL);
+    let channel = &process.channel;
+    let deadline = Instant::now() + CONNECTOR_WAIT;
     let version = channel
         .send_control_request(ClaudeControlRequest::GetBinaryVersion {})
         .await?;
@@ -109,58 +81,44 @@ where
     let settings = channel
         .send_control_request(ClaudeControlRequest::GetSettings {})
         .await?;
-    let settings_reply = ClaudeSettingsReply::read(settings.response.as_deref());
-    let organization_addresses = read_organization_addresses(settings_reply.effective.as_ref());
-    let list = read_connector_list(
-        build_version,
-        ClaudeConnectorFetchSettings::read(settings.response.as_deref()),
-    )
-    .await;
-    let mut last_reported_rows = None;
-    let (mcp_status, reported_rows, listed_rows) = loop {
-        let answer = channel
-            .send_control_request(ClaudeControlRequest::McpStatus {})
-            .await?;
-        let reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
-        let reported_rows = count_connector_rows(&reply);
-        let listed_rows = match &list {
-            ClaudeConnectorListReading::Read(marks) => Some(
-                marks.listed_row_count(&read_configured_addresses(&reply, &organization_addresses)),
-            ),
-            ClaudeConnectorListReading::NotFetched | ClaudeConnectorListReading::Unread => None,
-        };
-        let now = Instant::now();
-        // A count no longer growing settles the read, so a connector Claude Code never lists
-        // costs one more ask rather than the whole ceiling; while it is none, Claude Code may
-        // still be fetching the list, so it settles only once that fetch can have ended.
-        let has_stopped_growing =
-            last_reported_rows == Some(reported_rows) && (reported_rows > 0 || now >= fetch_end);
-        let has_reached_list = match listed_rows {
-            Some(listed_rows) => reported_rows >= listed_rows,
-            None => matches!(list, ClaudeConnectorListReading::NotFetched),
-        };
-        if has_reached_list || has_stopped_growing || now >= deadline {
-            break (reply, reported_rows, listed_rows);
+    let status = || channel.send_control_request(ClaudeControlRequest::McpStatus {});
+    let (list, answer) = tokio::join!(read_connector_list(build_version), status());
+    let mut reply = ClaudeMcpStatusReply::read(answer?.response.as_deref());
+    if process.has_subscription {
+        let mut last_count = None;
+        loop {
+            let count = count_connector_rows(&reply);
+            let now = Instant::now();
+            if now >= deadline
+                || count > 0 && last_count == Some(count)
+                || list
+                    .as_ref()
+                    .is_some_and(|marks| count >= marks.listed_row_count())
+            {
+                break;
+            }
+            last_count = Some(count);
+            tokio::time::sleep_until((now + CONNECTOR_STATUS_INTERVAL).min(deadline)).await;
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Ok(answer) = tokio::time::timeout_at(deadline, status()).await else {
+                break;
+            };
+            reply = ClaudeMcpStatusReply::read(answer?.response.as_deref());
         }
-        last_reported_rows = Some(reported_rows);
-        tokio::time::sleep_until((now + CONNECTOR_STATUS_INTERVAL).min(deadline)).await;
-    };
+    }
     Ok((
         ClaudeAccountServerAnswers {
-            mcp_status,
+            mcp_status: reply,
             settings: settings.response,
-            lacks_listed_connectors: listed_rows
-                .is_some_and(|listed_rows| reported_rows < listed_rows),
         },
-        list.into_marks(),
+        list,
     ))
 }
 
-/// The servers `provider_account_id` brings, read from its process's `answers`: each `claudeai`
-/// row as a connector named by its display name, with the status, error text and tools the row
-/// reports and its mark from `marks`, and the organization's servers, each with what its row
-/// reports where that row is past `pending`. Every other row is the person's own config, which
-/// the config read lists.
+/// Reads the account's own connector and organization rows. A connector's id joins its
+/// description and organization mark only after Claude Code reported the row.
 pub(crate) fn read_claude_account_servers(
     provider_account_id: &ProviderAccountId,
     answers: &ClaudeAccountServerAnswers,
@@ -183,7 +141,6 @@ pub(crate) fn read_claude_account_servers(
             Some((connector, reading))
         })
         .unzip();
-    // An organization server still `pending` here settles nothing, so the probe reads it.
     let organization_readings = organization
         .servers
         .iter()
@@ -194,16 +151,20 @@ pub(crate) fn read_claude_account_servers(
                 .find(|row| is_organization_row(row) && row.name.as_deref() == Some(name))?;
             read_row_reading(&server.binding, row, &emissions)
         })
-        .filter(|reading| reading.reading != McpServerReading::Observed(McpServerStatus::Starting))
         .collect();
     ClaudeMcpAccountServers {
+        restrictions: crate::mcp::loads::ClaudeMcpRestrictions::read(&settings),
+        loaded_organization_servers: rows
+            .iter()
+            .filter(|row| is_organization_row(row))
+            .filter_map(|row| McpServerName::new(row.name.clone()?).ok())
+            .collect(),
         provider_account_id: provider_account_id.clone(),
         organization_servers: organization.servers,
         connectors,
         connector_readings,
         organization_readings,
         organization_entries: organization.entries,
-        lacks_listed_connectors: answers.lacks_listed_connectors,
     }
 }
 
@@ -214,49 +175,8 @@ fn count_connector_rows(reply: &ClaudeMcpStatusReply) -> usize {
     })
 }
 
-// The folded address of each server the account's process configures outside claude.ai and the
-// plugins, which Claude Code matches its connectors against to suppress duplicates, as its print
-// mode passes them: each row of an `mcp_status` reply, and each of `organization_addresses`, the
-// organization's `managedMcpServers` at their whole addresses, which the reply's row cuts short.
-// One switched off or waiting for a sign-in, as its row reads, suppresses none.
-fn read_configured_addresses(
-    reply: &ClaudeMcpStatusReply,
-    organization_addresses: &[(String, ServerAddressIdentity)],
-) -> Vec<ServerAddressIdentity> {
-    let rows = reply
-        .servers
-        .as_ref()
-        .map_or(&[][..], |rows| rows.0.as_slice());
-    let is_inert = |row: &ClaudeMcpServerStatusRow| {
-        matches!(
-            row.status,
-            Some(ClaudeMcpServerStatus::Disabled | ClaudeMcpServerStatus::NeedsAuth)
-        )
-    };
-    let organization = organization_addresses
-        .iter()
-        .filter(|(name, _address)| {
-            !rows
-                .iter()
-                .any(|row| row.name.as_deref() == Some(name.as_str()) && is_inert(row))
-        })
-        .map(|(_name, address)| address.clone());
-    rows.iter()
-        .filter(|row| {
-            !is_connector_row(row)
-                && !row
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("plugin:"))
-                && !is_inert(row)
-        })
-        .filter_map(|row| row.config.as_ref()?.address.as_ref()?.identity.clone())
-        .chain(organization)
-        .collect()
-}
-
-// Whether `row` is one of the account's claude.ai connectors.
-fn is_connector_row(row: &ClaudeMcpServerStatusRow) -> bool {
+/// Whether `row` is one of the account's claude.ai connectors.
+pub(crate) fn is_connector_row(row: &ClaudeMcpServerStatusRow) -> bool {
     row.origin() == Some("claudeai")
 }
 
@@ -287,35 +207,40 @@ fn read_row_reading(
     })
 }
 
-// A `claudeai` row as the account's connector, reached at its own address and marked as `marks`
-// reads its id; `None` for a row with no name the wire carries or no address.
+// Only a row in this account's provider report may surface its id's description and mark.
 fn read_connector(
     provider_account_id: &ProviderAccountId,
     row: &ClaudeMcpServerStatusRow,
     marks: Option<&ClaudeConnectorMarks>,
 ) -> Option<ClaudeMcpServer> {
     let server_name = McpServerName::new(row.name.clone()?).ok()?;
-    let config = row.config.as_ref()?;
-    let address = config.address.as_ref()?;
-    let organization_managed = marks
-        .zip(config.connector_id.as_deref())
-        .and_then(|(marks, connector_id)| marks.mark(connector_id));
-    let url_query_param_names =
-        (!address.query_param_names.is_empty()).then(|| address.query_param_names.clone());
+    let marked = marks.zip(
+        row.config
+            .as_ref()
+            .and_then(|config| config.connector_id.as_deref()),
+    );
+    let config = row
+        .config
+        .as_ref()
+        .and_then(|config| {
+            let address = config.address.as_ref()?;
+            remote_server_view(
+                "http",
+                address.stripped_url.clone(),
+                (!address.query_param_names.is_empty()).then(|| address.query_param_names.clone()),
+                None,
+            )
+        })
+        .unwrap_or(McpServerConfigView::Unknown { enabled: None });
     Some(ClaudeMcpServer {
         binding: McpServerBindingRef::Connector {
             provider: DESCRIPTOR.provider_id(),
             scope_ref: provider_account_id.clone(),
             server_name,
         },
-        config: remote_server_view(
-            "http",
-            address.stripped_url.clone(),
-            url_query_param_names,
-            None,
-        )?,
-        endpoint: address.identity.clone().map(ClaudeMcpEndpoint::Address),
-        organization_managed,
+        config,
+        organization_managed: marked.and_then(|(marks, id)| marks.mark(id)),
+        description: marked.and_then(|(marks, id)| marks.description(id)),
         sign_in_settings: None,
         plugin_id: None,
     })

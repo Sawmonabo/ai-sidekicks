@@ -17,9 +17,7 @@ use sidekicks_provider::driver::mcp_server::resources::{
 
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::config::ClaudeServerEntryReader;
-use crate::mcp::machine_probe::sent_entry::{
-    SentEntry, compose_sent_entry, is_signed_in_by_provider,
-};
+use crate::mcp::sent_entry::{SentEntry, compose_sent_entry, is_signed_in_by_provider};
 use crate::session::transport::control::ClaudeToolServerEntry;
 
 impl ClaudeDriver {
@@ -73,12 +71,12 @@ impl ClaudeDriver {
     ) -> Result<Option<(McpServerBindingRef, McpServerReach)>, DriverError> {
         let live = self.parts()?.run_start.live_session(session_id)?;
         let binding = live
-            .spawn_bound_legs
-            .tool_servers
-            .iter()
-            .find(|tool_server| tool_server.binding.server_name() == &server_name)
-            .map(|tool_server| tool_server.binding.clone())
+            .mcp_binding(&server_name)
+            .and_then(|(binding, enabled)| enabled.then_some(binding))
             .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
+        if let Some(reach) = live.fronted_reach(&server_name) {
+            return Ok(Some((binding, reach)));
+        }
         let launch = McpServerLaunch {
             guest: live.spawn_bound_legs.guest.clone(),
             binding: binding.clone(),

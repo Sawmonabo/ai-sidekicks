@@ -132,8 +132,9 @@ impl CodexPluginServer {
 pub(crate) async fn read_plugin_server_entries(
     connection: &CodexAppServerConnection,
     home: &Path,
+    folders: &[&Path],
 ) -> Result<Vec<CodexPluginServer>, CodexError> {
-    let plugins = crate::plugins::installed_servers(connection).await?;
+    let plugins = crate::plugins::installed_servers(connection, folders).await?;
     Ok(server_entries(home, &plugins).await)
 }
 
@@ -155,7 +156,7 @@ pub(crate) async fn server_entries(
         else {
             continue;
         };
-        let entries = match read_plugin_server_map(&plugin_root, &plugin_key).await {
+        let entries = match read_plugin_server_map(home, &plugin_root, &plugin_key).await {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(
@@ -198,6 +199,11 @@ pub(crate) async fn server_entries(
                     sign_in_settings: declared.sign_in_settings,
                     is_switch_kept_by_daemon: true,
                     tool_defaults: declared.tool_defaults,
+                    kept_out_by: Vec::new(),
+                    native_signed_in: None,
+                    display_name: None,
+                    unreported_text: None,
+                    description: None,
                     organization_managed: None,
                     plugin_verdict: None,
                 },
@@ -214,10 +220,11 @@ pub(crate) async fn server_entries(
 // where it has no manifest. A plugin in the Agent Plugins format is read in its own format first,
 // as Codex reads it.
 async fn read_plugin_server_map(
+    home: &Path,
     plugin_root: &Path,
     plugin_key: &str,
 ) -> Result<Map<String, Value>, PluginFileReadError> {
-    if let Some(servers) = read_agent_format_servers(plugin_root, plugin_key).await? {
+    if let Some(servers) = read_agent_format_servers(home, plugin_root, plugin_key).await? {
         return Ok(servers);
     }
     let mut manifest = None;

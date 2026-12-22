@@ -33,7 +33,7 @@ use crate::DESCRIPTOR;
 use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::capabilities::read_claude_capabilities;
 use crate::mcp::ClaudeMcpProcess;
-use crate::mcp::connectors::ClaudeAccountServersReadRequest;
+use crate::mcp::connectors::{ClaudeAccountServerProcess, ClaudeAccountServersReadRequest};
 use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
@@ -73,6 +73,8 @@ struct ClaudeProbeExchange<'a> {
 
 /// A session's process brought up, with what it declared and the build that runs it.
 pub(crate) struct ClaudeStartedSession {
+    /// The local entries the process reports as dynamic.
+    pub(crate) local_server_names: Vec<String>,
     /// The process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
     /// The `env` of the settings document it started with, which a flag-settings `env` patch
@@ -181,7 +183,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     fn start_account_servers_read(
         &self,
         request: ClaudeAccountServersReadRequest,
-    ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>>;
+    ) -> BoxFuture<'_, Result<ClaudeAccountServerProcess, ClaudeLaunchError>>;
 
     /// Brings up, initialized, the one process that keeps nothing of an MCP server's sign-in,
     /// started as `start` names and loading the server its file declares, that one alone where
@@ -192,13 +194,12 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         start: ClaudeMcpSignInStart,
     ) -> BoxFuture<'_, Result<ClaudeMcpProcess, ClaudeLaunchError>>;
 
-    /// Starts the MCP server probe's process as `request` names and sends its `initialize`,
-    /// handing back the process, whose writes nothing reads: the probe reads only its control
-    /// replies. Fails as the start or `initialize` does, the process then closed.
+    /// Starts a hook-free probe and returns its channel and any validation reports.
+    /// A failed start or initialization closes the process.
     fn start_mcp_probe(
         &self,
         request: ClaudeMcpProbeProcessRequest,
-    ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>>;
+    ) -> BoxFuture<'_, Result<ClaudeMcpProcess, ClaudeLaunchError>>;
 
     /// Stops every live process, each killed by `deadline` at the latest, and starts none after.
     fn stop_every_process(&self, deadline: Instant) -> BoxFuture<'_, ()>;
@@ -251,14 +252,14 @@ impl ClaudeInstalledBuild {
         executable: &ResolvedProviderExecutable,
         arguments: Vec<String>,
         working_folder: PathBuf,
-        provider_account_id: ProviderAccountId,
+        provider_account_id: Option<ProviderAccountId>,
     ) -> Result<ClaudeShortProcess, ClaudeLaunchError> {
         let short = ClaudeShortProcess::start(
             &self.launcher,
             executable,
             arguments,
             working_folder,
-            Some(provider_account_id),
+            provider_account_id,
             None,
             None,
         )
@@ -386,6 +387,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                         self.agent_sdk.note_installed_version(&version.report).await;
                     }
                     Ok(ClaudeStartedSession {
+                        local_server_names: brought_up.local_server_names,
                         identity: process.identity(),
                         document_environment: process.document_environment().clone(),
                         channel: process,
@@ -679,7 +681,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     fn start_account_servers_read(
         &self,
         request: ClaudeAccountServersReadRequest,
-    ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>> {
+    ) -> BoxFuture<'_, Result<ClaudeAccountServerProcess, ClaudeLaunchError>> {
         async move {
             let executable =
                 resolve_claude_build(&self.command_search, &self.home_folder, request.environment)
@@ -696,12 +698,22 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 None,
             )
             .await?;
-            if let Err(error) = short.initialize().await {
-                short.close().await;
-                return Err(error.into());
-            }
-            let process: Arc<dyn ClaudeProcessChannel> = short.process;
-            Ok(process)
+            let sign_in = match short
+                .initialize()
+                .await
+                .map_err(ClaudeLaunchError::from)
+                .and_then(crate::spawn::launch::control_only::read_sign_in_sources)
+            {
+                Ok(sign_in) => sign_in,
+                Err(error) => {
+                    short.close().await;
+                    return Err(error);
+                }
+            };
+            Ok(ClaudeAccountServerProcess {
+                channel: short.process,
+                has_subscription: sign_in.has_subscription(),
+            })
         }
         .boxed()
     }
@@ -731,7 +743,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     &executable,
                     arguments,
                     start.folder,
-                    start.provider_account_id,
+                    Some(start.provider_account_id),
                 )
                 .await?;
             Ok(ClaudeMcpProcess::from(short))
@@ -742,7 +754,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     fn start_mcp_probe(
         &self,
         request: ClaudeMcpProbeProcessRequest,
-    ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>> {
+    ) -> BoxFuture<'_, Result<ClaudeMcpProcess, ClaudeLaunchError>> {
         async move {
             let executable = self
                 .launcher
@@ -753,10 +765,13 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     request.environment,
                 )
                 .await?;
-            let working_folder = match (request.working_folder, &request.guest) {
-                (Some(folder), _) => folder,
-                (None, Some(guest)) => guest.user_home.clone(),
-                (None, None) => self.launcher.control_only_folder().await?,
+            let working_folder = match request.working_folder {
+                Some(folder) => folder,
+                None => {
+                    self.launcher
+                        .control_folder_for(request.guest.as_deref())
+                        .await?
+                }
             };
             let short = self
                 .start_initialized(
@@ -766,8 +781,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     request.provider_account_id,
                 )
                 .await?;
-            let process: Arc<dyn ClaudeProcessChannel> = short.process;
-            Ok(process)
+            Ok(ClaudeMcpProcess::from(short))
         }
         .boxed()
     }

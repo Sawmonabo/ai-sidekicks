@@ -13,12 +13,12 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::context_window::ContextWindowSource;
 use sidekicks_contracts::event::usage::UsageSightingSource;
-use sidekicks_contracts::mcp::server::{McpServerName, McpServerStatus};
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusProducer};
+use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::terminal_emission_gate::TerminalEmissionGate;
 use sidekicks_provider::thread_frame_router::{
     ChildRegistrationResult, ChildSpendAttribution, ChildThreadAnnouncement, RoutableProviderFrame,
@@ -32,14 +32,12 @@ use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
-    ITEM_COMPLETED_METHOD, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD,
-    THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+    ITEM_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD, TURN_COMPLETED_METHOD,
 };
 use crate::compaction::item::hold_codex_compaction_reading;
 use crate::delivery::children::{CodexHelperStart, read_codex_helper_thread};
 use crate::delivery::frames::{CodexFrameDelivery, CodexFrameDispatch};
 use crate::event_normalizer::classify_codex_frame_family_for_routing;
-use crate::mcp::status_list::list_codex_mcp_server_statuses;
 use crate::run::stopped_helpers::CodexStoppedHelpers;
 use crate::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
@@ -49,10 +47,11 @@ use crate::session::state::{CODEX_THREAD_FRAME_ROUTER_CONFIG, CodexSessionRecord
 use crate::telemetry::sighting::compose_codex_sighting;
 use crate::thread::view::CodexThreadReading;
 use crate::token_usage::read_codex_token_usage;
-use crate::tools::normalize_codex_mcp_server_status_notification;
 use crate::transport::connection::read_codex_object;
 use crate::turn_evidence::CodexTurnStatus;
 use crate::web_search::CodexWebSearch;
+
+mod servers;
 
 /// What the tool servers' startups on a session's conversation said: the round that is starting,
 /// armed by its first `starting` and listed once every server it saw start has settled, and each
@@ -385,7 +384,7 @@ impl CodexSessionRouting {
                 }
             }
         }
-        report_mcp_server_startup(record, &frame).await;
+        servers::report_mcp_server_startup(record, &frame).await;
         self.route_frame(delivery, record, &frame, &mut routed)
             .await;
         routed
@@ -706,89 +705,6 @@ impl CodexRoutedFrames {
         self.dispatches.extend(later.dispatches);
         self.metered_usage.extend(later.metered_usage);
         self.context_windows.extend(later.context_windows);
-    }
-}
-
-// Hands a tool server's startup on the session's own conversation to the status sink of the leg
-// it runs on, a row that breaks the reader's bound reported. A helper's conversation has no sink
-// of its own and one the session moved off is no longer its leg's, so their startups go nowhere.
-// Once the last server of a startup round settles, the leg lists its servers with their tools,
-// which a startup never names, on the session's task, so no list lands after a later startup.
-async fn report_mcp_server_startup(record: &mut CodexSessionRecord, frame: &CodexRoutableFrame) {
-    if frame.method != MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD
-        || frame.thread_id.as_deref() != Some(record.thread_id.as_str())
-    {
-        return;
-    }
-    let Some(producer) = record.on_mcp_server_status.clone() else {
-        return;
-    };
-    // Params that are not JSON read as none, which the reader refuses as not an object.
-    let notification: Value = serde_json::from_str(frame.params.get()).unwrap_or_default();
-    let read = normalize_codex_mcp_server_status_notification(&notification);
-    let startups = &mut record.mcp_server_startups;
-    let mut has_round_settled = false;
-    for emission in read.emissions {
-        let name = &emission.server_name;
-        if emission.reading == McpServerReading::Observed(McpServerStatus::Starting) {
-            startups
-                .round
-                .get_or_insert_with(HashSet::new)
-                .insert(name.clone());
-        } else if let Some(round) = &mut startups.round
-            && round.remove(name)
-        {
-            has_round_settled = round.is_empty();
-        }
-        startups.readings.insert(
-            name.clone(),
-            (emission.reading, emission.failure_text.clone()),
-        );
-        producer.report_status(emission);
-    }
-    for rejection in read.rejections {
-        report(
-            record,
-            DriverDiagnosticKind::McpServerStatusRejected,
-            Some(MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD),
-            &rejection.reason,
-            [],
-        );
-    }
-    if has_round_settled && record.mcp_server_startups.round.take().is_some() {
-        list_settled_mcp_servers(record, &producer).await;
-    }
-}
-
-// Lists the servers of the session's conversation with their tools on its service and hands each
-// to `producer` with the status and text its newest startup reported, so the list adds only the
-// tools; a list that fails is logged, the leg keeping what its startups reported.
-async fn list_settled_mcp_servers(record: &CodexSessionRecord, producer: &McpServerStatusProducer) {
-    let listed = match record.service.connection() {
-        Ok(connection) => {
-            list_codex_mcp_server_statuses(&connection, &record.thread_id, None).await
-        }
-        Err(error) => Err(error),
-    };
-    match listed {
-        Ok(emissions) => {
-            for mut emission in emissions {
-                if let Some((reading, failure_text)) = record
-                    .mcp_server_startups
-                    .readings
-                    .get(&emission.server_name)
-                {
-                    emission.reading = *reading;
-                    emission.failure_text.clone_from(failure_text);
-                }
-                producer.report_status(emission);
-            }
-        }
-        Err(error) => tracing::warn!(
-            session_id = %record.session_id,
-            error = &error as &(dyn std::error::Error + 'static),
-            "codex's mcp server list failed; the session's servers keep their startups, no tools"
-        ),
     }
 }
 

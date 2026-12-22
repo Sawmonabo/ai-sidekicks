@@ -7,13 +7,17 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::session_switch::{McpSessionSwitch, SessionMcpServers};
+use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusEmission};
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::mcp::session_table::is_run_by_codex_table;
 use crate::permission_level::codex_repository_root;
@@ -35,6 +39,25 @@ pub(crate) struct CodexSessionServerSwitch {
 }
 
 impl CodexSessionServerSwitch {
+    /// Requests a fresh native connection on this exact leg. A turn in flight finishes
+    /// before Codex can take the new table. The status producer carries the eventual result.
+    pub(crate) async fn reconnect(
+        &self,
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+        binding: McpServerBindingRef,
+    ) -> Result<(), DriverError> {
+        self.config_forks.join(session_id).await;
+        let (inbound, _turn) = self.slots.require_live_settled(session_id).await?;
+        call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ReconnectServer {
+            binding_id,
+            binding,
+            reply,
+        })
+        .await?
+        .map_err(DriverError::from)
+    }
+
     // Switches the session's tool servers to `tool_servers`: the set is written to run `run_id`'s
     // stored leg first, then put on the live record, which owes a fork onto it. Answers
     // `AtNextStart` with no live record or once the session closed before the fork, `Applied` once
@@ -144,5 +167,63 @@ pub(crate) fn report_codex_servers_switched_off(record: &CodexSessionRecord) {
                 tools: None,
             });
         }
+    }
+}
+
+/// Start reconnecting a server only if the card still names this conversation's live binding.
+pub(crate) fn reconnect(
+    record: &mut CodexSessionRecord,
+    config_forks: &Arc<CodexConfigForks>,
+    binding_id: &RuntimeBindingId,
+    binding: &McpServerBindingRef,
+) -> Result<(), CodexError> {
+    let Some((proxy, producer)) = record
+        .mcp_proxy()
+        .zip(record.on_mcp_server_status.as_ref())
+        .filter(|(proxy, producer)| {
+            producer.binding_id().as_ref() == Some(binding_id)
+                && lock(&proxy.bindings).get(binding.server_name()) == Some(binding)
+        })
+    else {
+        return Err(CodexError::Transport {
+            detail: "The session no longer uses this tool server.".to_owned(),
+            cause: None,
+        });
+    };
+    let server_name = binding.server_name().clone();
+    lock(&proxy.reconnecting).insert(server_name.clone());
+    producer.report_status(McpServerStatusEmission {
+        server_name,
+        reading: McpServerReading::Observed(McpServerStatus::Starting),
+        failure_text: None,
+        tools: None,
+    });
+    if record.service.is_coming_back() {
+        record.is_config_fork_owed = true;
+    } else {
+        config_forks.owe(record);
+    }
+    Ok(())
+}
+
+/// A failed config fork has no fresh server startup notifications, so settle its pending rows.
+pub(crate) fn report_failed_reconnects(record: &CodexSessionRecord, error: &CodexError) {
+    let Some((proxy, producer)) = record.mcp_proxy().zip(record.on_mcp_server_status.as_ref())
+    else {
+        return;
+    };
+    let pending = std::mem::take(&mut *lock(&proxy.reconnecting));
+    for server_name in pending {
+        producer.report_status(McpServerStatusEmission {
+            server_name,
+            reading: McpServerReading::Observed(McpServerStatus::Failed),
+            failure_text: Some(sidekicks_ipc::redaction::sanitize_failure_reason(
+                &sidekicks_provider::driver::mcp_server::write::provider_words_without_values(
+                    &error.to_string(),
+                ),
+                FAILURE_TEXT_MAX_CODE_POINTS,
+            )),
+            tools: None,
+        });
     }
 }

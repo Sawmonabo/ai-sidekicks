@@ -1,6 +1,5 @@
-//! One task supervises the process and connection for each credential home. A dropped connection
-//! is redialed, a crashed process is restarted and a service draining toward exit refuses new
-//! work while its turns finish. A joined service owns its own process.
+//! One task per credential home redials dropped connections and restarts crashed processes.
+//! Draining refuses new work while turns finish. A joined service owns its own process.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,6 +14,7 @@ use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
+use sidekicks_provider::driver::mcp_server::private::PrivateMcpServers;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
@@ -84,8 +84,7 @@ pub(crate) mod test_service;
 mod transition;
 mod windows_sandbox;
 
-/// How long a resume waits for a conversation to unload from a service: the one it leaves for a
-/// new build, or the one closing it.
+/// How long a resume waits for the previous service to unload the conversation.
 pub(crate) const CODEX_UNLOAD_TIMEOUT: Duration = CODEX_REQUEST_TIMEOUT;
 
 // The next service id; ids never repeat within a daemon.
@@ -158,6 +157,8 @@ pub(crate) struct CodexServiceDependencies {
     /// Serializes commands that can refresh the same account on different installations.
     pub(crate) account_home_lock:
         Arc<PortRegistration<Arc<sidekicks_provider::account::home_lock::AccountHomeLock>>>,
+    /// Private declarations live outside Codex's user and project files.
+    pub(crate) private_mcp_servers: Arc<PortRegistration<Arc<dyn PrivateMcpServers>>>,
     /// Where the account and switching services export, read at each launch.
     pub(crate) telemetry_target: Arc<PortRegistration<Arc<TelemetryTarget>>>,
     /// The register each launch takes its tag from, which the driver's export reader reads.
@@ -353,8 +354,7 @@ impl CodexService {
         self.lock_live().process
     }
 
-    /// The version the running service reported at its last connect, with the build resolved at
-    /// its start.
+    /// The last reported version paired with the build resolved at startup.
     pub(crate) fn version_reading(&self) -> Option<SpawnedProviderVersionReading> {
         self.lock_live().version.clone()
     }

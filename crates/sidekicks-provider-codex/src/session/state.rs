@@ -314,6 +314,9 @@ pub(crate) struct InterruptedRouteMemoryFull;
 impl CodexSessionRecord {
     /// The record of a conversation just established, under the profile its settings ask for.
     pub(crate) fn new(established: CodexEstablishedConversation) -> Self {
+        if let Some(servers) = &established.daemon_tool_servers {
+            servers.callback_tools.proxy.report_bindings();
+        }
         if let Some(hooks) = &established.thread_settings.agent_hooks {
             hooks.bind_lead(&established.thread_id);
         }
@@ -389,8 +392,18 @@ impl CodexSessionRecord {
             .as_ref()
             .map_or_default(|held| CodexCallbackTools {
                 agent_hooks: Arc::default(),
+                proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(
+                    self.on_mcp_server_status.clone(),
+                )),
                 ..held.callback_tools.clone()
             })
+    }
+
+    /// The map of names on this live conversation, absent before the tool host is registered.
+    pub(crate) fn mcp_proxy(&self) -> Option<&Arc<crate::mcp::proxy::CodexProxy>> {
+        self.daemon_tool_servers
+            .as_ref()
+            .map(|servers| &servers.callback_tools.proxy)
     }
 
     /// The run of the live turn `turn_id`, if it is live.

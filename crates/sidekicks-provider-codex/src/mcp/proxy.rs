@@ -1,0 +1,452 @@
+//! A conversation's route to external tool servers. A loaded declaration is disabled before
+//! installing an address under a different key because Codex merges every transport member.
+//! This keeps the route secret out of the original entry and the server credentials off the route.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+type ToolHintsByServer = HashMap<
+    McpServerName,
+    Vec<(
+        sidekicks_contracts::mcp::server::McpToolName,
+        sidekicks_provider::driver::mcp_server::status::McpToolHints,
+    )>,
+>;
+
+use futures::future::BoxFuture;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_provider::driver::mcp_server::status::{
+    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink,
+};
+use sidekicks_provider::driver::mcp_server::status::{McpToolOverrides, SessionSwitchOffs};
+use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
+use sidekicks_provider::port::tool_server_route::FrontedServer;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
+use sidekicks_std::mutex_lock::lock;
+
+use super::config::server_entry::{
+    AUTH_MEMBER, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, DISABLED_TOOLS_MEMBER,
+    ENABLED_TOOLS_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER,
+    REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
+    TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
+};
+use super::inspection::Listing;
+use super::resources::effective_reach;
+use super::session_table::{CodexLoadedServers, is_kept_by_codex, switched_on_here};
+use crate::permission_level::codex_repository_root;
+use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
+use crate::thread::settings::CodexThreadSettings;
+use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+
+/// Names are local to one spawn, even when a fork and its source are live together.
+#[derive(Default)]
+pub(crate) struct CodexProxy {
+    names: Mutex<HashMap<String, McpServerName>>,
+    status: Mutex<Option<McpServerStatusProducer>>,
+    /// Tool annotations for approval requests on this conversation.
+    pub(super) listed: Mutex<ToolHintsByServer>,
+    /// Enabled declarations keyed by their original name.
+    pub(crate) bindings: Mutex<HashMap<McpServerName, McpServerBindingRef>>,
+    /// This leg’s exact overrides by declared name.
+    pub(super) overrides: Mutex<McpToolOverrides>,
+    /// Reconnects waiting for a new conversation.
+    pub(super) reconnecting: Mutex<HashSet<McpServerName>>,
+    /// The actual hook spelling, which can arrive before the item starts.
+    pub(super) spellings: Mutex<HashMap<String, (String, String)>>,
+    /// Open tools indexed by their call id.
+    pub(super) calls: Mutex<HashMap<String, super::identity::CallingTool>>,
+}
+
+impl CodexProxy {
+    /// Binds reports from the daemon's connection to this spawn's status leg.
+    pub(crate) fn new(status: Option<McpServerStatusProducer>) -> Self {
+        Self {
+            status: Mutex::new(status),
+            ..Self::default()
+        }
+    }
+
+    /// A fork can acquire a new binding only once Codex has answered its start.
+    pub(crate) fn set_status(&self, status: Option<McpServerStatusProducer>) {
+        *lock(&self.status) = status;
+    }
+
+    /// Read only settings for the exact binding in the session. Two projects can select
+    /// different servers with the same name and unrelated permissions.
+    pub(crate) async fn read_settings(
+        &self,
+        settings: &CodexThreadSettings,
+    ) -> Result<McpToolOverrides, CodexError> {
+        let bindings: HashMap<_, _> = switched_on_here(
+            &settings.tool_servers,
+            codex_repository_root(&settings.profile_folders),
+        )
+        .filter(|binding| {
+            settings
+                .agent_settings
+                .as_ref()
+                .is_none_or(|agent| agent.allows_tool(binding.server_name().as_str()))
+        })
+        .map(|binding| (binding.server_name().clone(), binding.clone()))
+        .collect();
+        let sink = lock(&self.status).clone();
+        let overrides = if let Some(sink) = sink
+            && !bindings.is_empty()
+        {
+            sink.read_tool_overrides(bindings.clone())
+                .await
+                .map_err(|detail| CodexError::Transport {
+                    detail,
+                    cause: None,
+                })?
+        } else {
+            HashMap::new()
+        };
+        *lock(&self.bindings) = bindings;
+        *lock(&self.overrides) = overrides.clone();
+        Ok(overrides)
+    }
+
+    /// Publish the bindings only once Codex has accepted this conversation.
+    pub(crate) fn report_bindings(&self) {
+        let sink = lock(&self.status).clone();
+        if let Some(sink) = sink {
+            sink.replace_reported_bindings(lock(&self.bindings).clone());
+        }
+    }
+
+    /// The key a resource request uses on this conversation.
+    pub(crate) fn wire_name(&self, declared: &McpServerName) -> String {
+        lock(&self.names)
+            .iter()
+            .find_map(|(name, original)| (original == declared).then(|| name.clone()))
+            .unwrap_or_else(|| declared.as_str().to_owned())
+    }
+
+    /// Restores the configured name on one typed provider field without changing any tool data.
+    pub(crate) fn restore_server(&self, members: &mut Map<String, Value>, key: &str) {
+        if let Some(Value::String(name)) = members.get_mut(key)
+            && let Some(original) = lock(&self.names).get(name)
+        {
+            *name = original.as_str().to_owned();
+        }
+    }
+
+    /// Restores only the structured tool name of a hook. The hook's arguments stay untouched.
+    pub(crate) fn restore_hook(&self, arguments: &mut Map<String, Value>) {
+        if let Some(Value::String(tool)) = arguments.get_mut("tool_name") {
+            let names = lock(&self.names);
+            for (alias, original) in names.iter() {
+                // The normal prefixed alias already reads as the declared namespace.
+                if alias.strip_prefix(TOOL_SERVER_TOOL_PREFIX) == Some(original.as_str()) {
+                    continue;
+                }
+                if let Some(suffix) = tool
+                    .strip_prefix(alias)
+                    .and_then(|tail| tail.strip_prefix("__"))
+                {
+                    *tool = crate::written_names::qualify_codex_tool_names(&[(
+                        original.as_str(),
+                        suffix,
+                    )])
+                    .pop()
+                    .expect("one tool has one qualified name");
+                    break;
+                }
+            }
+        }
+        self.restore_server(arguments, "mcp_server_name");
+    }
+
+    /// Drops the disabled original's row and puts the proxy's row under the original name.
+    pub(crate) fn restore_status(&self, emission: &mut McpServerStatusEmission) -> bool {
+        let names = lock(&self.names);
+        if let Some(original) = names.get(emission.server_name.as_str()) {
+            emission.server_name = original.clone();
+            true
+        } else {
+            !names.values().any(|name| name == &emission.server_name)
+        }
+    }
+}
+
+impl McpServerStatusSink for CodexProxy {
+    fn binding_id(&self) -> Option<RuntimeBindingId> {
+        lock(&self.status).as_ref()?.binding_id()
+    }
+
+    fn project_root(&self) -> Option<sidekicks_contracts::place::PlacedPath> {
+        lock(&self.status).as_ref()?.project_root()
+    }
+
+    fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
+        match lock(&self.status).as_ref() {
+            Some(sink) => sink.read_switch_offs(),
+            None => Box::pin(std::future::ready(SessionSwitchOffs::Project)),
+        }
+    }
+
+    fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
+        match lock(&self.status).as_ref() {
+            Some(sink) => sink.read_servers_off_for_runs(),
+            None => Box::pin(std::future::ready(Vec::new())),
+        }
+    }
+
+    fn report_status(&self, emission: McpServerStatusEmission) {
+        self.remember_tools(&emission);
+        let status = lock(&self.status).clone();
+        if let Some(status) = status {
+            status.report_status(emission);
+        }
+    }
+    fn end_leg(&self) {
+        let status = lock(&self.status).take();
+        if let Some(status) = status {
+            status.end_leg();
+        }
+    }
+}
+
+/// Identity requirements leave the original transport with Codex for its own check.
+#[derive(Default)]
+pub(crate) struct RoutingPolicy {
+    /// Whether a stdio plugin declaration can be installed on the route.
+    pub(super) front_plugins: bool,
+    front_config: bool,
+    refused: HashSet<String>,
+}
+
+impl RoutingPolicy {
+    /// Ask the same provider, on this home and in this folder, whether it admits a new
+    /// route name. Codex checks the service entries at their actual addresses without headers.
+    pub(crate) async fn read(
+        service: &CodexService,
+        folder: &std::path::Path,
+        enabled: bool,
+        servers: &mut Map<String, Value>,
+    ) -> Result<Self, CodexError> {
+        let routes = servers
+            .iter()
+            .filter(|(name, _)| DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()))
+            .filter_map(|(name, server)| {
+                Some((name.clone(), json!({URL_MEMBER:server.get(URL_MEMBER)?})))
+            })
+            .collect();
+        let list = Listing::read(service, Some(folder), routes).await?;
+        let refused: HashSet<_> = list
+            .servers
+            .into_iter()
+            .filter(|row| row.requirement().is_some())
+            .map(|row| row.name)
+            .collect();
+        servers.retain(|name, _| {
+            !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) || !refused.contains(name)
+        });
+        let front_config = enabled && !list.requires_identity;
+        Ok(Self {
+            front_plugins: front_config,
+            front_config,
+            refused,
+        })
+    }
+
+    /// A sandbox wrap must never turn a refused plugin server into an allowed command.
+    pub(super) fn allows_plugin(&self, server: &super::config::plugins::CodexPluginServer) -> bool {
+        !self
+            .refused
+            .contains(server.declaration.binding.server_name().as_str())
+    }
+
+    /// Applies the sandboxed and approval-adjusted table to the daemon's client and sends
+    /// Codex only the new address, admission headers and non-transport settings.
+    pub(crate) fn front(
+        &self,
+        opened: &CodexDaemonToolServers,
+        service: &CodexService,
+        settings: &CodexThreadSettings,
+        loaded: &CodexLoadedServers,
+        servers: &mut Map<String, Value>,
+    ) -> Result<(), CodexError> {
+        let proxy = &opened.callback_tools.proxy;
+        let mut candidates = Vec::new();
+        let mut routes = Vec::new();
+        let mut selected = HashSet::new();
+        for binding in switched_on_here(
+            &settings.tool_servers,
+            codex_repository_root(&settings.profile_folders),
+        ) {
+            let name = binding.server_name().as_str();
+            let plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
+            if matches!(binding, McpServerBindingRef::Connector { .. })
+                || !self.front_config
+                || (plugin && !self.front_plugins)
+                || is_kept_by_codex(name)
+                || self.refused.contains(name)
+                || DAEMON_TOOL_SERVER_NAMES.contains(&name)
+            {
+                continue;
+            }
+            let Some(overlay) = servers.get(name).and_then(Value::as_object) else {
+                continue;
+            };
+            if overlay.get(ENTRY_SWITCH_MEMBER) != Some(&Value::Bool(true))
+                || (plugin && !overlay.contains_key(COMMAND_MEMBER))
+                || !selected.insert(name)
+            {
+                continue;
+            }
+            let mut entry = if plugin || matches!(binding, McpServerBindingRef::Local { .. }) {
+                Map::new()
+            } else {
+                loaded
+                    .entry(name)
+                    .map(|entry| entry.members().clone())
+                    .unwrap_or_default()
+            };
+            entry.extend(overlay.clone());
+            // Codex owns its header helpers and provider-specific authentication modes.
+            if entry
+                .get("environment_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id != "local")
+                || [HTTP_HEADERS_HELPER_MEMBER, AUTH_MEMBER]
+                    .iter()
+                    .any(|key| entry.get(*key).is_some_and(|value| !value.is_null()))
+            {
+                continue;
+            }
+            let reach = match effective_reach(
+                &entry,
+                binding,
+                &settings.working_directory,
+                &settings.command_environment,
+                service.dependencies().guest.as_deref(),
+            ) {
+                Ok(reach) => reach,
+                // Codex itself diagnoses credentials it cannot resolve or transports it rejects.
+                Err(_unavailable) => continue,
+            };
+            let filters =
+                ToolFilters::deserialize(&Value::Object(entry.clone())).map_err(|error| {
+                    CodexError::Transport {
+                        detail: "A tool server's tool list could not be read.".to_owned(),
+                        cause: Some(Box::new(error)),
+                    }
+                })?;
+            let status: McpServerStatusProducer = proxy.clone();
+            candidates.push(FrontedServer {
+                provider_name: binding.server_name().clone(),
+                binding: binding.clone(),
+                reach,
+                status: Some(status),
+                enabled_tools: filters.enabled_tools,
+                disabled_tools: filters.disabled_tools.unwrap_or_default(),
+            });
+            routes.push((binding.server_name().clone(), entry));
+        }
+        let entries = opened.route().front(candidates);
+        let mut names = HashMap::new();
+        for ((original, mut entry), route) in routes.into_iter().zip(entries) {
+            let name = original.as_str();
+            let wire = if loaded.is_loaded(name) {
+                let alias = alias_for(name, loaded, servers);
+                servers.insert(name.to_owned(), json!({ENTRY_SWITCH_MEMBER:false}));
+                names.insert(alias.clone(), original);
+                alias
+            } else {
+                name.to_owned()
+            };
+            entry.retain(|name, value| {
+                !value.is_null()
+                    && matches!(
+                        name.as_str(),
+                        ENTRY_SWITCH_MEMBER
+                            | DEFAULT_TOOLS_APPROVAL_MODE_MEMBER
+                            | TOOLS_MEMBER
+                            | STARTUP_TIMEOUT_SEC_MEMBER
+                            | STARTUP_TIMEOUT_MS_MEMBER
+                            | TOOL_TIMEOUT_SEC_MEMBER
+                            | TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER
+                            | REQUIRED_MEMBER
+                            | OMIT_TOOLS_FROM_MEMBER
+                            | ENABLED_TOOLS_MEMBER
+                            | DISABLED_TOOLS_MEMBER
+                            | "supports_parallel_tool_calls"
+                            | "startup_readiness"
+                    )
+            });
+            let headers: Map<String, Value> = route
+                .http_headers
+                .into_iter()
+                .map(|(key, value)| (key, Value::String(value)))
+                .collect();
+            entry.insert(URL_MEMBER.to_owned(), Value::String(route.url));
+            entry.insert(HTTP_HEADERS_MEMBER.to_owned(), Value::Object(headers));
+            servers.insert(wire, Value::Object(entry));
+        }
+        // A private declaration or a sandboxed plugin can require a native transport even
+        // when Codex loaded an unrelated entry under that name. Keep their keys separate.
+        for binding in switched_on_here(
+            &settings.tool_servers,
+            codex_repository_root(&settings.profile_folders),
+        ) {
+            let name = binding.server_name().as_str();
+            if !matches!(
+                binding,
+                McpServerBindingRef::Local { .. } | McpServerBindingRef::Plugin { .. }
+            ) || !loaded.is_loaded(name)
+                || !servers.get(name).is_some_and(|entry| {
+                    entry.get(COMMAND_MEMBER).is_some() || entry.get(URL_MEMBER).is_some()
+                })
+            {
+                continue;
+            }
+            let alias = alias_for(name, loaded, servers);
+            if let Some(native) =
+                servers.insert(name.to_owned(), json!({ENTRY_SWITCH_MEMBER:false}))
+            {
+                servers.insert(alias.clone(), native);
+                names.insert(alias, binding.server_name().clone());
+            }
+        }
+        *lock(&proxy.names) = names;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ToolFilters {
+    enabled_tools: Option<Vec<String>>,
+    disabled_tools: Option<Vec<String>>,
+}
+
+// Codex leaves an existing mcp__ prefix in place when it qualifies a tool. Prefer that
+// spelling to preserve the names in commands and hooks even for a loaded stdio server.
+fn alias_for(name: &str, loaded: &CodexLoadedServers, servers: &Map<String, Value>) -> String {
+    let preferred = name
+        .strip_prefix(TOOL_SERVER_TOOL_PREFIX)
+        .filter(|remaining| !remaining.is_empty())
+        .map_or_else(|| format!("{TOOL_SERVER_TOOL_PREFIX}{name}"), str::to_owned);
+    if !is_kept_by_codex(&preferred)
+        && !DAEMON_TOOL_SERVER_NAMES.contains(&preferred.as_str())
+        && !loaded.owns_name(&preferred)
+        && !servers.contains_key(&preferred)
+        && McpServerName::new(preferred.clone()).is_ok()
+    {
+        return preferred;
+    }
+    let hash = blake3::hash(name.as_bytes()).to_hex();
+    for suffix in 0u64.. {
+        let candidate = format!("{TOOL_SERVER_TOOL_PREFIX}server_{}_{suffix}", &hash[..16]);
+        if !loaded.owns_name(&candidate) && !servers.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("a finite server set leaves an unused name")
+}

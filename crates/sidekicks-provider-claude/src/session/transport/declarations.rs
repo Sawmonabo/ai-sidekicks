@@ -178,8 +178,10 @@ pub(crate) struct ClaudeInboundFrameObservation {
     pub(crate) answered_call_ids: Vec<String>,
     /// The `SendMessage` calls an `assistant` frame makes.
     pub(crate) message_call_ids: Vec<String>,
-    /// The calls of the daemon's own tool server an `assistant` frame makes.
-    pub(crate) daemon_tool_call_ids: Vec<String>,
+    /// The calls of MCP servers an `assistant` frame makes.
+    pub(crate) mcp_tool_calls: Vec<(String, Option<String>)>,
+    /// Declarations skipped by validation, never evidence of an account policy exclusion.
+    pub(crate) invalid_mcp_servers: Vec<String>,
 
     /// The `system/init` declaration, which rides the observation so routing always sees it.
     pub(crate) handshake: Option<ClaudeHandshakeDeclaration>,

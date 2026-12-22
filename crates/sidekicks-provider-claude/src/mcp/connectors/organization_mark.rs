@@ -1,10 +1,5 @@
-//! Whether an account's organization manages each of its claude.ai connectors: one read of the
-//! account's connector list from claude.ai, sent exactly as Claude Code sends it at its own start
-//! and only after the account's own Claude Code process answered, so that process has already
-//! renewed an expiring token under its lock. The daemon renews nothing itself: a refused token
-//! leaves every mark absent for that read. Budget: one request per account read, none where
-//! Claude Code fetches no list, at most three tries within twelve seconds, and the one plain try
-//! after them, without the additional accounts.
+//! The account list supplies descriptions and organization marks for the connector ids
+//! Claude Code reports. Nothing on this list creates an inventory row.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -17,7 +12,6 @@ use reqwest::header::{
 use secrecy::SecretString;
 use serde::Deserialize;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::driver::mcp_server::address::{ServerAddressIdentity, read_server_address};
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_std::outbound_http::{CappedBodyError, outbound_client_builder, read_capped_body};
@@ -27,11 +21,6 @@ use zeroize::Zeroizing;
 
 use crate::account::credentials::{
     CUSTOM_SIGN_IN_HOST_VARIABLE, ClaudeAiSignIn, ClaudeSignInReader, ClaudeSignInReading,
-    is_claude_api_key_approved,
-};
-use crate::mcp::connectors::list_fetch::{
-    ClaudeConnectorFetchSettings, does_api_key_need_approval, skips_connector_fetch,
-    skips_fetch_for_scopes,
 };
 
 /// Where Claude Code reads the connector list from unless its account names another approved host.
@@ -74,20 +63,6 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 /// The time every try and wait of one read fits in.
 const RETRY_BUDGET: Duration = Duration::from_secs(12);
 
-/// The second request one try can make: on a 401 the try renews the token and asks again, with no
-/// latch, so every try can make one.
-const REFUSED_TOKEN_RETRY: Duration = ATTEMPT_TIMEOUT;
-
-/// The longest Claude Code's own fetch of the connector list runs once it starts: the budget, which
-/// the last of its tries starts inside, that try's refused-token request past it, then the one
-/// plain try without the additional accounts, which the budget does not bound, and that try's own
-/// refused-token request: 12 + 5 + 5 + 5 seconds. The token renewals themselves, one before the
-/// first try and one on each 401, are bounded only by the read's ceiling.
-pub(crate) const CLAUDE_CONNECTOR_FETCH_WINDOW: Duration = RETRY_BUDGET
-    .saturating_add(REFUSED_TOKEN_RETRY)
-    .saturating_add(ATTEMPT_TIMEOUT)
-    .saturating_add(REFUSED_TOKEN_RETRY);
-
 /// The idle connections the client keeps per host: the read sends one request at a time.
 const IDLE_CONNECTIONS_PER_HOST: usize = 1;
 
@@ -95,29 +70,17 @@ const IDLE_CONNECTIONS_PER_HOST: usize = 1;
 /// the daemon's memory.
 const CONNECTOR_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// What the read of an account's connector list found, which says how long its `mcp_status` can
-/// still be waiting on Claude Code's own fetch of the list.
-pub(crate) enum ClaudeConnectorListReading {
-    /// The account's Claude Code fetches no list, so it lists no connector; the list is not read.
-    NotFetched,
-    /// Claude Code fetches the list, but the daemon could not read it.
-    Unread,
-    /// The list's marks.
-    Read(ClaudeConnectorMarks),
-}
-
 /// Reads each account's connector list for its organization marks, with the account's sign-in.
 pub(crate) struct ClaudeOrganizationMarks {
     sign_in: ClaudeSignInReader,
     http: OnceCell<reqwest::Client>,
 }
 
-/// The organization mark of each connector the list holds, by its normalized id, and the folded
-/// address of each connector Claude Code lists from it, `None` for one whose address does not
-/// parse.
+/// The organization marks and descriptions by id, with the count of rows on the account list.
 pub(crate) struct ClaudeConnectorMarks {
     by_connector_id: HashMap<String, bool>,
-    listed_rows: Vec<Option<ServerAddressIdentity>>,
+    descriptions: HashMap<String, String>,
+    listed_rows: usize,
 }
 
 // The connector list's body: its entries under `data`, every other member skipped.
@@ -133,11 +96,9 @@ struct ConnectorListEntry {
     #[serde(default, deserialize_with = "read_lenient")]
     id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
-    url: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
     enterprise_managed: Option<bool>,
     #[serde(default, deserialize_with = "read_lenient")]
-    additional_install: Option<bool>,
+    description: Option<String>,
 }
 
 lenient_object!(ConnectorListEntry);
@@ -165,50 +126,25 @@ impl ClaudeOrganizationMarks {
         }
     }
 
-    /// The marks of the connectors on the list of the account whose process `environment`
-    /// started with `settings`, signed in with `handed_token` where it is a token account, read as
-    /// the build `build_version` reads it. Not fetched, and not
-    /// read, where Claude Code skips its own fetch for the environment, the settings, an approved
-    /// API key, an absent sign-in or its scopes; unread, with the reason logged at debug, where
-    /// its sign-in cannot be read, the build reported no version, the destination cannot be
-    /// trusted with the account token, or the list cannot be read.
+    /// Reads the marks with the account's existing sign-in, only from a trusted origin.
     pub(crate) async fn read(
         &self,
         environment: &[(String, String)],
         handed_token: Option<&SecretString>,
         build_version: Option<&str>,
-        settings: &ClaudeConnectorFetchSettings,
-    ) -> ClaudeConnectorListReading {
-        // The key's approval is read only where Claude Code reads it.
-        let is_api_key_approved = does_api_key_need_approval(environment)
-            && is_claude_api_key_approved(environment).await;
-        if skips_connector_fetch(environment, settings, is_api_key_approved) {
-            return ClaudeConnectorListReading::NotFetched;
-        }
+    ) -> Option<ClaudeConnectorMarks> {
         let sign_in = match self.sign_in.read(environment, handed_token).await {
-            ClaudeSignInReading::Absent => return ClaudeConnectorListReading::NotFetched,
-            ClaudeSignInReading::Unreadable => return ClaudeConnectorListReading::Unread,
+            ClaudeSignInReading::Absent | ClaudeSignInReading::Unreadable => return None,
             ClaudeSignInReading::Read(sign_in) => sign_in,
         };
-        if skips_fetch_for_scopes(&sign_in.scopes) {
-            tracing::debug!(
-                "no connector marks read: the claude.ai sign-in lacks a scope the list needs"
-            );
-            return ClaudeConnectorListReading::NotFetched;
-        }
         let Some(build_version) = build_version else {
             tracing::debug!(
                 "no connector marks read: the account's Claude Code reported no version to send"
             );
-            return ClaudeConnectorListReading::Unread;
+            return None;
         };
-        let Some(base) = claude_api_base(environment) else {
-            return ClaudeConnectorListReading::Unread;
-        };
-        self.read_list(base, &sign_in, build_version).await.map_or(
-            ClaudeConnectorListReading::Unread,
-            ClaudeConnectorListReading::Read,
-        )
+        let base = claude_api_base(environment)?;
+        self.read_list(base, &sign_in, build_version).await
     }
 
     // The marks of the list at `base`, read with `sign_in` as the build `build_version` reads it;
@@ -235,29 +171,17 @@ impl ClaudeOrganizationMarks {
     }
 }
 
-impl ClaudeConnectorListReading {
-    /// The list's marks; `None` where it was not read.
-    pub(crate) fn into_marks(self) -> Option<ClaudeConnectorMarks> {
-        match self {
-            Self::Read(marks) => Some(marks),
-            Self::NotFetched | Self::Unread => None,
-        }
-    }
-}
-
 impl ClaudeConnectorMarks {
-    /// How many connectors Claude Code lists from the list, one per address and one per additional
-    /// account, less those it suppresses as duplicates of a server configured at one of
-    /// `configured_addresses`, matched by the connector's address.
-    pub(crate) fn listed_row_count(&self, configured_addresses: &[ServerAddressIdentity]) -> usize {
+    /// How many rows the list contains before Claude Code filters it.
+    pub(crate) fn listed_row_count(&self) -> usize {
         self.listed_rows
-            .iter()
-            .filter(|address| {
-                address
-                    .as_ref()
-                    .is_none_or(|address| !configured_addresses.contains(address))
-            })
-            .count()
+    }
+
+    /// The connector's own description for an id Claude Code reported on a loaded server.
+    pub(crate) fn description(&self, connector_id: &str) -> Option<String> {
+        self.descriptions
+            .get(&normalize_connector_id(connector_id))
+            .cloned()
     }
 
     /// Whether the organization manages the connector `connector_id` names; `None` for a
@@ -270,7 +194,7 @@ impl ClaudeConnectorMarks {
 }
 
 /// The marks of the connector list `body` holds; `None`, logged, where it is not a JSON object.
-pub(crate) fn read_connector_list(body: &[u8]) -> Option<ClaudeConnectorMarks> {
+fn read_connector_list(body: &[u8]) -> Option<ClaudeConnectorMarks> {
     let list: ConnectorList = match serde_json::from_slice(body) {
         Ok(list) => list,
         Err(error) => {
@@ -281,9 +205,26 @@ pub(crate) fn read_connector_list(body: &[u8]) -> Option<ClaudeConnectorMarks> {
             return None;
         }
     };
-    Some(index_connector_marks(
-        &list.data.map_or_default(|entries| entries.0),
-    ))
+    let entries = list.data?.0;
+    let mut marks = ClaudeConnectorMarks {
+        listed_rows: entries.len(),
+        by_connector_id: HashMap::new(),
+        descriptions: HashMap::new(),
+    };
+    for entry in entries {
+        let Some(id) = entry.id else { continue };
+        let id = normalize_connector_id(&id);
+        if let Some(description) = entry.description {
+            marks.descriptions.insert(
+                id.clone(),
+                sidekicks_ipc::redaction::scrub_credentials(&description),
+            );
+        }
+        marks
+            .by_connector_id
+            .insert(id, entry.enterprise_managed == Some(true));
+    }
+    Some(marks)
 }
 
 // The client the list is read through: the app's shared outbound settings with one idle
@@ -476,76 +417,10 @@ fn log_final_failure(failure: &AttemptFailure, attempts: u32) {
     }
 }
 
-// Each entry's mark by its normalized id, as Claude Code indexes its list: the first entry per
-// normalized address is a row, a later one at that address its sibling read with the row's mark,
-// and an additional account's entry a row of its own.
-fn index_connector_marks(entries: &[ConnectorListEntry]) -> ClaudeConnectorMarks {
-    let mut row_by_address: HashMap<String, bool> = HashMap::new();
-    let mut by_connector_id: HashMap<String, bool> = HashMap::new();
-    let mut listed_rows = Vec::new();
-    let listed_address = |entry: &ConnectorListEntry| {
-        entry
-            .url
-            .as_deref()
-            .and_then(|url| read_server_address(url).identity)
-    };
-    for entry in entries {
-        let mark = entry.enterprise_managed == Some(true);
-        if entry.additional_install == Some(true) {
-            if let Some(id) = &entry.id {
-                by_connector_id.insert(normalize_connector_id(id), mark);
-                listed_rows.push(listed_address(entry));
-            }
-            continue;
-        }
-        let address = entry.url.as_deref().map(normalize_connector_address);
-        if let Some(address) = &address
-            && row_by_address.contains_key(address)
-        {
-            continue;
-        }
-        if let Some(address) = address {
-            row_by_address.insert(address, mark);
-            listed_rows.push(listed_address(entry));
-        }
-        if let Some(id) = &entry.id {
-            by_connector_id.insert(normalize_connector_id(id), mark);
-        }
-    }
-    for entry in entries {
-        let Some(id) = &entry.id else { continue };
-        let id = normalize_connector_id(id);
-        if by_connector_id.contains_key(&id) {
-            continue;
-        }
-        let row_mark = entry
-            .url
-            .as_deref()
-            .map(normalize_connector_address)
-            .and_then(|address| row_by_address.get(&address).copied());
-        if let Some(mark) = row_mark {
-            by_connector_id.insert(id, mark);
-        }
-    }
-    ClaudeConnectorMarks {
-        by_connector_id,
-        listed_rows,
-    }
-}
-
 // A connector id as Claude Code compares it: an `mcprs` prefix read as `mcpsrv`.
 fn normalize_connector_id(id: &str) -> String {
     match id.strip_prefix("mcprs") {
         Some(rest) => format!("mcpsrv{rest}"),
         None => id.to_owned(),
     }
-}
-
-// An address as Claude Code compares two entries' by: parsed and written back, its trailing `/`
-// dropped; an address that does not parse compared as written.
-fn normalize_connector_address(address: &str) -> String {
-    url::Url::parse(address).map_or_else(
-        |_unparsed| address.to_owned(),
-        |parsed| parsed.as_str().trim_end_matches('/').to_owned(),
-    )
 }

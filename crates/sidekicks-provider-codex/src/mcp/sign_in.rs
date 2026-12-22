@@ -1,4 +1,5 @@
-//! The sign-in to one MCP server through Codex's own client. The server's entry, the person's as
+//! Native sign-ins stay on the selected account. For daemon-owned sign-ins Codex supplies
+//! the client. The server's entry, the person's as
 //! Codex's config read merges it or a plugin's as its file declares it, is copied into a folder of
 //! the daemon's own, made for this sign-in alone, beside a setting that keeps Codex's saved
 //! sign-ins in a file there; a throwaway Codex service runs on that folder as its home, starts the
@@ -48,6 +49,7 @@ use crate::config_read::read_codex_config;
 use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
 use crate::mcp::config::server_entry::{URL_MEMBER, read_owner_client_secret};
 use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::read_codex_object;
@@ -58,6 +60,7 @@ use sidekicks_provider::wsl::GuestHome;
 
 mod callback;
 mod login_failure;
+mod native;
 
 /// The setting naming where Codex keeps the sign-ins it saves for MCP servers, and the value that
 /// keeps them in a file under its home.
@@ -148,6 +151,7 @@ struct LoginReply {
 #[serde(rename_all = "camelCase")]
 struct LoginCompleted {
     name: String,
+    thread_id: Option<String>,
     #[serde(default)]
     login_id: Option<String>,
     success: bool,
@@ -217,7 +221,14 @@ pub(crate) async fn sign_in_with_codex_client(
     .await
     .map_err(CodexSignInError::FolderUnmade)?;
     let service = registry.mcp_sign_in_service(folder.path().to_owned());
-    let signed_in = run_login(&service, &name, request.lifetime, request.authorization_url).await;
+    let signed_in = run_login(
+        &service,
+        &name,
+        None,
+        request.lifetime,
+        request.authorization_url,
+    )
+    .await;
     service.stop().await;
     let read = match signed_in {
         Ok(()) => read_saved_sign_in(folder.path(), &name, &request.server_address).await,
@@ -403,11 +414,19 @@ impl<'sources> CodexServerEntryReader<'sources> {
                 if self.plugins.is_none() {
                     self.plugins = Some(
                         self.registry
-                            .read_personal_config(self.guest.as_ref(), |service| async move {
-                                let connection = service.connection()?;
-                                read_plugin_server_entries(&connection, &service.home().codex_home)
+                            .read_on_personal_folder(
+                                self.guest.as_ref(),
+                                PersonalFolderRead::Config,
+                                |service| async move {
+                                    let connection = service.connection()?;
+                                    read_plugin_server_entries(
+                                        &connection,
+                                        &service.home().codex_home,
+                                        &[],
+                                    )
                                     .await
-                            })
+                                },
+                            )
                             .await?,
                     );
                 }
@@ -417,9 +436,13 @@ impl<'sources> CodexServerEntryReader<'sources> {
                     .find(|server| server.declaration.binding == *binding)
                     .map(CodexPluginServer::compose_codex_entry)
             }
+            McpServerBindingRef::Local { .. } => self
+                .registry
+                .private_mcp_entry(binding)
+                .await?
+                .map(|entry| entry.members().clone()),
             McpServerBindingRef::User { .. }
             | McpServerBindingRef::Project { .. }
-            | McpServerBindingRef::Local { .. }
             | McpServerBindingRef::Managed { .. } => self
                 .read_config(binding, root_folder)
                 .await?
@@ -473,15 +496,20 @@ impl<'sources> CodexServerEntryReader<'sources> {
         if !self.configs.contains_key(&key) {
             let guest = match (distribution, &self.guest) {
                 (Some(place), Some(guest)) if place == &guest.place => Some(Arc::clone(guest)),
-                (Some(place), _) => Some(self.registry.mcp_home(place).await?),
+                (Some(place), _) => Some(self.registry.personal_guest(place).await?),
                 (None, _) => None,
             };
             let read = self
                 .registry
-                .read_personal_config(guest.as_ref(), |service| async move {
-                    let connection = service.connection()?;
-                    read_codex_config::<Map<String, Value>>(&connection, Some(folder), false).await
-                })
+                .read_on_personal_folder(
+                    guest.as_ref(),
+                    PersonalFolderRead::Config,
+                    |service| async move {
+                        let connection = service.connection()?;
+                        read_codex_config::<Map<String, Value>>(&connection, Some(folder), false)
+                            .await
+                    },
+                )
                 .await?;
             let config = CodexSignInConfig {
                 servers: read
@@ -547,18 +575,26 @@ fn drop_nulls(value: Value) -> Value {
 async fn run_login(
     service: &Arc<CodexService>,
     name: &McpServerName,
+    probe: Option<(PathBuf, Map<String, Value>)>,
     lifetime: Duration,
     authorization_url: oneshot::Sender<Url>,
 ) -> Result<(), DriverError> {
     let (notices, mut received) = LoginNotices::open(MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD);
     let connection = service.open_detached_connection(notices).await?;
     let login = async {
+        let thread_id = match probe {
+            Some((folder, config)) => Some(
+                super::machine_probe::start_probe_thread(service, &connection, &folder, config)
+                    .await?,
+            ),
+            None => None,
+        };
         let reply = connection
             .request(
                 MCP_SERVER_OAUTH_LOGIN_METHOD,
                 &McpServerOauthLoginParams {
                     name: name.as_str().to_owned(),
-                    thread_id: None,
+                    thread_id: thread_id.clone(),
                     client_registration: None,
                     scopes: None,
                     timeout_secs: Some(i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX)),
@@ -581,9 +617,8 @@ async fn run_login(
                             continue;
                         };
                         let is_this_login = completed.name == name.as_str()
-                            && (reply.login_id.is_none()
-                                || completed.login_id.is_none()
-                                || completed.login_id == reply.login_id);
+                            && completed.thread_id == thread_id
+                            && completed.login_id == reply.login_id;
                         if is_this_login {
                             return Ok(completed);
                         }

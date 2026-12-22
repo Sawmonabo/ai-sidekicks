@@ -1,14 +1,12 @@
-//! The write of one MCP server to the person's own Codex config: a `user` or emulated `local`
-//! binding through Codex's own `config/batchWrite`, against the version the before-read saw; a
-//! `project` binding through the project's own file. Only the members the after entry changes are
-//! written, so the person's own forms of the rest stay. A landed write is followed by one reload
-//! of the running service's servers, whose failure travels inside the applied outcome.
+//! User servers go through Codex's versioned writes, project files through guarded edits,
+//! and private project bindings stay in the daemon's store.
 
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
@@ -61,17 +59,31 @@ impl CodexDriver {
         &self,
         binding: &McpServerBindingRef,
     ) -> Result<McpServerObserved, CodexError> {
+        if matches!(binding, McpServerBindingRef::Local { .. }) {
+            return self
+                .ports
+                .private_mcp_servers
+                .require_port()
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
+                .observe(binding)
+                .await
+                .map_err(CodexError::Driver);
+        }
         let cwd = codex_binding_folder(binding, &self.project_rules.home_folder);
         let cwd = cwd.as_path();
         let guest =
             match sidekicks_provider::driver::mcp_server::read::binding_distribution(binding) {
-                Some(place) => Some(self.registry.mcp_home(place).await?),
+                Some(place) => Some(self.registry.personal_guest(place).await?),
                 None => None,
             };
         self.registry
-            .read_personal_config(guest.as_ref(), |service| async move {
-                observe_codex_mcp_server(&*service.connection()?, binding, cwd).await
-            })
+            .read_on_personal_folder(
+                guest.as_ref(),
+                PersonalFolderRead::Config,
+                |service| async move {
+                    observe_codex_mcp_server(&*service.connection()?, binding, cwd).await
+                },
+            )
             .await
     }
 
@@ -88,6 +100,12 @@ impl CodexDriver {
             }
             McpServerWrite::SetEnabled { binding, .. } => binding.clone(),
         };
+        if matches!(binding, McpServerBindingRef::Local { .. }) {
+            return match self.ports.private_mcp_servers.require_port() {
+                Ok(store) => store.write(write, before).await,
+                Err(error) => McpServerWriteOutcome::refused_in_words(&error.to_string()),
+            };
+        }
         let cwd = codex_binding_folder(&binding, &self.project_rules.home_folder);
         let cwd = cwd.as_path();
         let execute = |service: std::sync::Arc<crate::service::supervisor::CodexService>| async move {
@@ -97,17 +115,21 @@ impl CodexDriver {
         };
         let executed =
             match sidekicks_provider::driver::mcp_server::read::binding_distribution(&binding) {
-                Some(place) => match self.registry.mcp_home(place).await {
+                Some(place) => match self.registry.personal_guest(place).await {
                     Ok(guest) => {
                         self.registry
-                            .read_in_distribution(&guest, None, execute)
+                            .read_on_personal_folder(
+                                Some(&guest),
+                                PersonalFolderRead::Write,
+                                execute,
+                            )
                             .await
                     }
                     Err(error) => Err(error),
                 },
                 None => {
                     self.registry
-                        .read_on_personal_folder(PersonalFolderRead::Write, execute)
+                        .read_on_personal_folder(None, PersonalFolderRead::Write, execute)
                         .await
                 }
             };
@@ -115,11 +137,7 @@ impl CodexDriver {
     }
 }
 
-/// Writes `write` to the person's own Codex config over `connection`, a service on the person's
-/// own Codex folder, against `before`, the binding as observed at `cwd`: the person's home folder
-/// for a `user` binding and the project's root, the folder a `project` binding's file is read
-/// from, for `project` and `local`. A write that landed is followed by one reload of the service's
-/// servers; a failed reload leaves the write applied, with Codex's words for it.
+/// Applies a native edit at the observed version and asks Codex to reload its servers once.
 pub(super) async fn write_codex_mcp_server(
     connection: &CodexAppServerConnection,
     write: &McpServerWrite,
@@ -131,18 +149,20 @@ pub(super) async fn write_codex_mcp_server(
             let before_entry = before_members(&before.entry);
             let differences = member_differences(&before_entry, entry.members());
             match binding {
-                McpWritableBindingRef::Project {
-                    server_name, place, ..
-                } => {
+                McpWritableBindingRef::Project { .. } => {
                     write_project_file(
-                        &sidekicks_platforms::wsl::host_path(place.as_ref(), cwd),
-                        server_name,
+                        connection,
+                        &binding.binding(),
+                        before,
+                        cwd,
                         CodexProjectServerEdit::Set(differences),
                     )
                     .await
                 }
-                McpWritableBindingRef::User { server_name, .. }
-                | McpWritableBindingRef::Local { server_name, .. } => {
+                McpWritableBindingRef::Local { .. } => {
+                    unreachable!("private writes go to the daemon")
+                }
+                McpWritableBindingRef::User { server_name, .. } => {
                     let edits = if before_entry.is_empty() {
                         vec![(
                             server_key_path(server_name),
@@ -165,18 +185,18 @@ pub(super) async fn write_codex_mcp_server(
             }
         }
         McpServerWrite::Remove { binding } => match binding {
-            McpWritableBindingRef::Project {
-                server_name, place, ..
-            } => {
+            McpWritableBindingRef::Project { .. } => {
                 write_project_file(
-                    &sidekicks_platforms::wsl::host_path(place.as_ref(), cwd),
-                    server_name,
+                    connection,
+                    &binding.binding(),
+                    before,
+                    cwd,
                     CodexProjectServerEdit::Remove,
                 )
                 .await
             }
-            McpWritableBindingRef::User { server_name, .. }
-            | McpWritableBindingRef::Local { server_name, .. } => {
+            McpWritableBindingRef::Local { .. } => unreachable!("private writes go to the daemon"),
+            McpWritableBindingRef::User { server_name, .. } => {
                 let edits = vec![(server_key_path(server_name), Value::Null)];
                 let binding = binding.binding();
                 write_user_file(connection, edits, &binding, before, cwd).await
@@ -186,16 +206,16 @@ pub(super) async fn write_codex_mcp_server(
             binding,
             is_enabled,
         } => match binding {
-            McpServerBindingRef::Project {
-                server_name, place, ..
-            } => {
+            McpServerBindingRef::Project { .. } => {
                 let edit = vec![(
                     ENTRY_SWITCH_MEMBER.to_owned(),
                     Some(Value::Bool(*is_enabled)),
                 )];
                 write_project_file(
-                    &sidekicks_platforms::wsl::host_path(place.as_ref(), cwd),
-                    server_name,
+                    connection,
+                    binding,
+                    before,
+                    cwd,
                     CodexProjectServerEdit::Set(edit),
                 )
                 .await
@@ -207,8 +227,6 @@ pub(super) async fn write_codex_mcp_server(
                 )];
                 write_user_file(connection, edits, binding, before, cwd).await
             }
-            // The daemon keeps these switches itself: an emulated `local` entry stays switched
-            // off, and a plugin's, a connector's or an administrator's server has no entry here.
             McpServerBindingRef::Local { .. }
             | McpServerBindingRef::Plugin { .. }
             | McpServerBindingRef::Connector { .. }
@@ -386,18 +404,30 @@ fn names_entry(message: &str, server_name: &McpServerName, written_members: &[St
     })
 }
 
-/// Applies `edit` to `server_name`'s table in the project config under `project_root`. Ends with
-/// the outcome for an edit that did not land.
+/// Check the observed entry against Codex after opening the file. The file's own version
+/// then guards against changes through the atomic write.
 async fn write_project_file(
-    project_root: &Path,
-    server_name: &McpServerName,
+    connection: &CodexAppServerConnection,
+    binding: &McpServerBindingRef,
+    before: &McpServerObserved,
+    cwd: &Path,
     edit: CodexProjectServerEdit,
 ) -> Result<(), McpServerWriteOutcome> {
-    let file = CodexProjectFile::read(project_root)
+    let place = sidekicks_provider::driver::mcp_server::read::binding_distribution(binding);
+    let project_root = sidekicks_platforms::wsl::host_path(place, cwd);
+    let file = CodexProjectFile::read(&project_root)
         .await
         .map_err(|error| project_file_failure(&error))?;
+    let current = observe_codex_mcp_server(connection, binding, cwd)
+        .await
+        .map_err(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))?;
+    if current.entry != before.entry {
+        return Err(McpServerWriteOutcome::Refused(
+            McpServerWriteRefusal::ConfigFileChanged,
+        ));
+    }
     match file
-        .edit_server(server_name, edit)
+        .edit_server(binding.server_name(), edit)
         .await
         .map_err(|error| project_file_failure(&error))?
     {
