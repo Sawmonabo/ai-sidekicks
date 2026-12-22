@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import { navigationRoute, workflowsRunId } from "#renderer/routing/readers.js";
 import { DEFAULT_ROUTE, formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWindowRestore } from "#renderer/services/window/hooks/useWindowRestore.js";
@@ -22,6 +23,7 @@ import {
   readKeptWindows,
   type KeptWindow,
 } from "#renderer/store/window/layout/kept.js";
+import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import { SAFE_START_ATTRIBUTE } from "#shared/window/safe-start.js";
 import { prepareWindowDocument } from "../window/document.js";
 import type { WindowStores } from "../window/stores.js";
@@ -95,6 +97,33 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       openWindows.closeAll();
     };
   }, [openWindows, bridge, isSafeStart, uiStateStore, consoleDocument]);
+
+  // A link that launched the app waits for the kept windows, so a run already open comes
+  // forward and a late restore cannot replace the address requested by the person.
+  useEffect(() => {
+    if (!isLayoutKept && !isSafeStart) {
+      return undefined;
+    }
+    return bridge.window.subscribeToNavigationRequest((request) => {
+      const windows = windowStores
+        .list()
+        .filter(({ openWindow }) => isConsoleWindowId(openWindow.windowId));
+      const showing = windows.find(({ store }) =>
+        request.kind === "session"
+          ? store.activeSessionId === request.sessionId
+          : workflowsRunId(store.getState().route) === request.workflowRunId,
+      );
+      const destination = showing ?? windows[0];
+      if (destination === undefined) {
+        openAt(openWindows, bridge.window.lastUsedWindowId, navigationRoute(request), "address");
+        return;
+      }
+      openWindows.open(destination.openWindow.windowId);
+      if (showing === undefined) {
+        destination.store.navigate(navigationRoute(request));
+      }
+    });
+  }, [bridge, isLayoutKept, isSafeStart, openWindows, windowStores]);
 
   // The kept layout follows the open windows and their addresses, dropping a closed window only
   // while another stays open, so the last window closed comes back on the next start.

@@ -23,6 +23,7 @@ import { randomUUID } from "node:crypto";
 import type {
   App,
   BaseWindow,
+  NativeImage,
   RenderProcessGoneDetails,
   Rectangle,
   Screen,
@@ -107,6 +108,7 @@ export class OpenWindows {
   readonly #places: Map<string, WindowPlace>;
   /** The windows a person sees, most recently used first. */
   readonly #windows: OpenWindow[] = [];
+  #overlay: { icon: NativeImage | null; description: string } | undefined;
   /** Windows whose document is gone or going, closing while a new console document reopens them. */
   readonly #closingWithTheirDocument = new Set<OpenWindow>();
   readonly #crashes = new RendererCrashes();
@@ -192,7 +194,7 @@ export class OpenWindows {
   public installLifecycle(app: Pick<App, "on" | "quit">): void {
     this.#app = app;
     app.on("before-quit", () => {
-      if (this.#isQuitting) {
+      if (this.#isQuitting || this.#hiddenWindowArguments === undefined) {
         return;
       }
       this.#isQuitting = true;
@@ -566,9 +568,20 @@ export class OpenWindows {
     );
   }
 
+  /** Keep every taskbar button in step, including a window opened after the count changed. */
+  public setOverlayIcon(icon: NativeImage | null, description: string): void {
+    this.#overlay = { icon, description };
+    for (const { rendererWindow } of this.#windows) {
+      rendererWindow.baseWindow.setOverlayIcon(icon, description);
+    }
+  }
+
   #track(openWindow: OpenWindow): void {
     this.#windows.unshift(openWindow);
     const { baseWindow } = openWindow.rendererWindow;
+    if (this.#overlay !== undefined) {
+      baseWindow.setOverlayIcon(this.#overlay.icon, this.#overlay.description);
+    }
     const { windowId } = openWindow;
     baseWindow.on("focus", () => {
       if (this.#closingWithTheirDocument.has(openWindow)) {

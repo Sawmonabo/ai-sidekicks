@@ -361,6 +361,7 @@ class ElectronMockImpl implements ElectronMock {
         get isPackaged(): boolean {
           return readPackaged();
         },
+        setAppUserModelId: vi.fn(),
         requestSingleInstanceLock: vi.fn(() => {
           this.record("app.requestSingleInstanceLock");
           return true;

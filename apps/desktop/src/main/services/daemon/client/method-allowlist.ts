@@ -6,6 +6,10 @@
 // The addon checks the params against the method's whole contract.
 
 import {
+  ATTENTION_METHOD_DESCRIPTORS,
+  type AttentionMethodTypes,
+} from "@ai-sidekicks/contracts/attention";
+import {
   DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   type DaemonAppDiagnosticMethodTypes,
 } from "@ai-sidekicks/contracts/daemon/app-diagnostic";
@@ -56,6 +60,7 @@ export type ClientHelperChannelKind = "main" | "window";
  */
 export type MainMethodTypes = WindowMethodTypes &
   DaemonDataMethodTypes &
+  Pick<AttentionMethodTypes, "attention.banner.settle"> &
   DaemonLifecycleMethodTypes &
   DaemonAppDiagnosticMethodTypes &
   MachineSettingsMethodTypes &
@@ -73,6 +78,7 @@ const WINDOW_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = WINDOW_
 const MAIN_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = Object.freeze({
   ...WINDOW_METHODS,
   ...DAEMON_DATA_METHOD_DESCRIPTORS,
+  "attention.banner.settle": ATTENTION_METHOD_DESCRIPTORS["attention.banner.settle"],
   ...DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   ...DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   ...MACHINE_SETTINGS_METHOD_DESCRIPTORS,
@@ -96,7 +102,21 @@ export function requestRefusal(
   channel: ClientHelperChannelKind,
   method: string,
   isSubscription: boolean,
+  params?: unknown,
 ): JsonRpcError | undefined {
+  if (
+    channel === "window" &&
+    method === "attention.subscribe" &&
+    typeof params === "object" &&
+    params !== null &&
+    "bannerPoster" in params
+  ) {
+    return refusal(
+      JsonRpcErrorCode.DomainRefusal,
+      "request.methodNotAllowed",
+      "Only the desktop can hold the banner subscription",
+    );
+  }
   const allowedMethods = ALLOWED_METHODS_BY_CHANNEL[channel];
   if (!Object.hasOwn(allowedMethods, method)) {
     return refusal(

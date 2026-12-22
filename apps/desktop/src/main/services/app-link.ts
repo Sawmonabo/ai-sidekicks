@@ -10,6 +10,7 @@
 
 import type { App } from "electron";
 
+import { BANNER_ARGUMENT } from "@ai-sidekicks/contracts/app-identity";
 import { APP_LINK_SCHEME } from "@ai-sidekicks/contracts/app-link/target";
 import { parseAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 
@@ -34,6 +35,8 @@ export interface AppLinkHandlerOptions {
     requestNavigation(request: NavigationRequest): void;
     showWindowUsedLast(): void;
   };
+  /** A plain launch or a valid link promotes a running windowless poster to the normal app. */
+  readonly openConsole?: () => void;
   readonly log: Pick<MainDiagnosticLog, "write">;
 }
 
@@ -63,12 +66,17 @@ export function installAppLinkHandler(options: AppLinkHandlerOptions): void {
       });
       return;
     }
+    options.openConsole?.();
     windows.requestNavigation(request);
   };
   app.on("second-instance", (_event, commandLine) => {
+    if (commandLine.includes(BANNER_ARGUMENT)) {
+      return;
+    }
     const address = findAppLinkArgument(commandLine);
     // A link's place is the console document's call, so no other window comes forward first.
     if (address === undefined) {
+      options.openConsole?.();
       windows.showWindowUsedLast();
     } else {
       route(address, "a second launch");

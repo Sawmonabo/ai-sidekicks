@@ -634,7 +634,7 @@ class ClientHelper {
     request: Extract<ClientHelperRequest, { readonly kind: "stream.open" }>,
   ): Promise<void> {
     const { streamId, method } = request;
-    const refusal = requestRefusal(channel.kind, method, true);
+    const refusal = requestRefusal(channel.kind, method, true, request.params);
     if (refusal !== undefined) {
       channel.post({ kind: "stream.ended", streamId, end: { reason: "refused", refusal } });
       return;

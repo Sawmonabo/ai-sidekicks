@@ -32,7 +32,7 @@ export interface PresenceHeartbeatDependencies {
  */
 export class PresenceHeartbeat {
   readonly #dependencies: PresenceHeartbeatDependencies;
-  #isScreenLocked: boolean;
+  #isScreenLocked = false;
   #isAsleep = false;
   #lastSentAppVisible: boolean | undefined;
   #linkClient: MainDaemonClient | undefined;
@@ -40,8 +40,6 @@ export class PresenceHeartbeat {
 
   public constructor(dependencies: PresenceHeartbeatDependencies) {
     this.#dependencies = dependencies;
-    // Electron requires a positive idle threshold even when only the locked state matters.
-    this.#isScreenLocked = dependencies.powerMonitor.getSystemIdleState(1) === "locked";
     const onChange = (): void => {
       this.#sendIfChanged();
     };
@@ -85,7 +83,7 @@ export class PresenceHeartbeat {
   }
 
   #sendIfChanged(): void {
-    if (this.#isAppVisible() !== this.#lastSentAppVisible) {
+    if (this.isAppVisible() !== this.#lastSentAppVisible) {
       this.#send();
     }
   }
@@ -102,7 +100,7 @@ export class PresenceHeartbeat {
     }, PRESENCE_HEARTBEAT_INTERVAL_MS);
     const request: PresenceHeartbeatSendRequest = {
       deviceType: DESKTOP_DEVICE_TYPE,
-      appVisible: this.#isAppVisible(),
+      appVisible: this.isAppVisible(),
     };
     this.#lastSentAppVisible = request.appVisible;
     client.call("presence.heartbeat.send", request).catch((error: unknown) => {
@@ -112,8 +110,15 @@ export class PresenceHeartbeat {
     });
   }
 
-  #isAppVisible(): boolean {
-    return !this.#isScreenLocked && !this.#isAsleep && this.#dependencies.isAnyWindowFocused();
+  /** Read focus again at delivery, even if it changed since the last heartbeat. */
+  public isAppVisible(): boolean {
+    // Some systems report a lock only through the idle state, which needs a positive threshold.
+    return (
+      !this.#isScreenLocked &&
+      !this.#isAsleep &&
+      this.#dependencies.isAnyWindowFocused() &&
+      this.#dependencies.powerMonitor.getSystemIdleState(1) !== "locked"
+    );
   }
 }
 

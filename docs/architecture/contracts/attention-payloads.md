@@ -13,6 +13,8 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // runId is admissible only with scope "run". A scope goes only with a session: a request with a
 // scope and no sessionId is refused at parse.
 interface AttentionSubscribeRequest {
+  // Main requests the poster role only on a local machine-wide subscription.
+  bannerPoster?: boolean;
   sessionId?: SessionId;
   scope?: "run" | "session";
   runId?: RunId;
@@ -20,6 +22,10 @@ interface AttentionSubscribeRequest {
 // One emission of the stream: the whole projection.
 interface AttentionProjection {
   items: AttentionItem[];
+  // Local machine-wide reads tell the login task whether the desktop is handling banners.
+  hasBannerPoster?: boolean;
+  // Only the elected desktop gets a delivery route. A standby takes over on disconnect.
+  bannerDelivery?: "desktop" | "service" | "unavailable";
 }
 
 interface AttentionItem {
@@ -48,7 +54,10 @@ interface AttentionItem {
   // exits.
   momentId: string;
   sessionId?: SessionId; // absent exactly on a `providerBuild` entry, which belongs to no session
-  runId?: RunId; // present on a run-scoped entry; absent on the session-scoped aggregate
+  runId?: RunId | WorkflowRunId; // the agent or workflow run, absent on a session aggregate
+  // An agent working in a workflow has a run id of its own. Clicking its notification opens
+  // the containing workflow. A Notify step always carries the workflow's id in runId.
+  workflowRunId?: WorkflowRunId;
   // The name the entry is shown under — the session's name, or the run's name on a run's entry;
   // an untitled session reads `New chat` for a chat and `New session` for a project session — and
   // the word the line reads after it (`Waiting on you`, `Finished`, `Failed`, or a Notify step's
@@ -116,7 +125,8 @@ interface AttentionItem {
 // `attention.banner.settle`: called by this computer's main process alone: records what became of
 // an entry's banner. A no-op once the entry is past `pending`. A settle from another device for
 // this computer's entry is ignored: it answers `{}` and changes nothing, and only this computer's
-// own subscriptions count as a main process connected.
+// elected poster counts as a main process connected. With service delivery a posted decision
+// asks the daemon to post over its persistent connection before recording the result.
 interface AttentionBannerSettleRequest {
   entryId: string;
   state: "posted" | "withheld" | "withdrawn";

@@ -1,9 +1,6 @@
-// Packages the macOS app into `dist/`, signed with the identity `CSC_NAME` names. It builds the
-// daemon and the command line in Cargo's release profile into `out/service/bin/`, which the app
-// carries in its resources, then runs electron-builder with the app's bundle identifier, which the
-// contracts own and `electron-builder.yml` never repeats. electron-builder signs every Mach-O in
-// the app on its own, the two programs among them, and logs the name of the identity it signed
-// with, so a renewal that changes it shows at build.
+// Package the native desktop with its own service and the app identifier shared by the
+// installer, the desktop and notification history. The Windows installer creates the Start
+// menu shortcut. On macOS the service and the app are signed with the same identity.
 
 import { spawn } from "node:child_process";
 import { copyFile, mkdir, rm } from "node:fs/promises";
@@ -35,7 +32,7 @@ interface CargoMessage {
  */
 async function buildServicePrograms(): Promise<void> {
   const cargo = spawn(
-    "cargo",
+    process.platform === "darwin" ? "cargo" : "mbx",
     [
       "build",
       "--release",
@@ -75,21 +72,29 @@ async function buildServicePrograms(): Promise<void> {
     if (executable === undefined) {
       throw new Error(`cargo build named no executable for ${name}`);
     }
-    await copyFile(executable, path.join(binFolder, name));
+    await copyFile(executable, path.join(binFolder, path.basename(executable)));
   }
 }
 
-if ((process.env["CSC_NAME"]?.trim() ?? "") === "") {
+if (process.platform === "darwin" && (process.env["CSC_NAME"]?.trim() ?? "") === "") {
   throw new Error(
     "CSC_NAME names no signing identity: set it to the name of the identity to sign with, as " +
       "`security find-identity -v -p codesigning` lists it",
   );
 }
+// Keep the Linux service on disk after the app quits. A self-unmounting image takes its
+// executable and the program it must start for an unattended notification away with it.
+const targets =
+  process.platform === "win32"
+    ? Platform.WINDOWS.createTarget("nsis")
+    : process.platform === "linux"
+      ? Platform.LINUX.createTarget("dir")
+      : Platform.MAC.createTarget("dir");
 await buildServicePrograms();
 await build({
   projectDir: PACKAGE_ROOT,
-  targets: Platform.MAC.createTarget("dir"),
+  targets,
   // A packaged Mac app the daemon cannot admit by its signature never connects, so a name that
   // matches no identity fails the build rather than leaving the app unsigned.
-  config: { appId: APP_BUNDLE_IDENTIFIER, forceCodeSigning: true },
+  config: { appId: APP_BUNDLE_IDENTIFIER, forceCodeSigning: process.platform === "darwin" },
 });

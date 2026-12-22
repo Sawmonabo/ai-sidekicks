@@ -23,6 +23,7 @@ import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
 import type {
   OpenDialogPurpose,
+  NotificationPermission,
   OpenDialogResults,
   SaveDialogResult,
   UpdateState,
@@ -62,6 +63,8 @@ export interface BridgeHandlerServices {
   readonly filePathRefs: FilePathRefs;
   /** The pictures pasted into the composer, the ones the daemon relay removes once copied. */
   readonly pastedImages: PastedImages;
+  /** Permission reported by the service on systems without an app-level permission API. */
+  readonly notificationPermission?: () => Promise<NotificationPermission | undefined>;
   readonly supervisor: Pick<
     DaemonSupervisor,
     "requestStart" | "endService" | "readBackups" | "requestRestore" | "requestErase"
@@ -288,7 +291,8 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       );
     },
     [BRIDGE_CHANNELS.listEditors]: () => listEditors(operatingSystem.installedEditors(runProgram)),
-    [BRIDGE_CHANNELS.getNotificationPermission]: () =>
+    [BRIDGE_CHANNELS.getNotificationPermission]: async () =>
+      (await services.notificationPermission?.()) ??
       readNotificationPermission(getNotificationStatus),
     [BRIDGE_CHANNELS.copyToClipboard]: (_event, request) =>
       clipboardCopies.copyToClipboard(request),

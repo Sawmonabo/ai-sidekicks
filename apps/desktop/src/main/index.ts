@@ -27,6 +27,7 @@ import {
   type NativeImage,
 } from "electron";
 
+import { BANNER_ARGUMENT } from "@ai-sidekicks/contracts/app-identity";
 import { DAEMON_DATA_FOLDER_NAME } from "@ai-sidekicks/contracts/daemon/data";
 import { appFactsSwitches } from "#shared/app-facts.js";
 import { fixtureLaunchSwitches, type FixtureLaunch } from "#shared/fixture-launch.js";
@@ -70,6 +71,7 @@ import {
   type MainDiagnosticLog,
 } from "./services/diagnostic-log.js";
 import { keyProfileToInstall } from "./services/install-profile.js";
+import { NotificationFeed } from "./services/notifications/feed.js";
 import { PresenceHeartbeat } from "./services/presence-heartbeat.js";
 import { logRefusedRemoteDebugging, refuseRemoteDebugging } from "./services/remote-debugging.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -231,6 +233,14 @@ function readResourceImage(fileName: string, location: InstallLocation): NativeI
  * the record is best-effort and the exit is the contract.
  */
 function startApplication(): void {
+  let isBannerOnly = process.argv.includes(BANNER_ARGUMENT);
+  let startConsole: (() => void) | undefined;
+  const openConsole = (): void => {
+    isBannerOnly = false;
+    const start = startConsole;
+    startConsole = undefined;
+    start?.();
+  };
   // Before ready: the operating system module is picked, once, for everything main builds; the
   // kept scheme reaches the platform before anything paints, and the registry's lifecycle and the
   // link handler are installed, so a second launch or a link arriving while the app starts is
@@ -248,6 +258,7 @@ function startApplication(): void {
     }
     const { log } = mainLogOpening;
     const operatingSystem = selectMainOperatingSystem(process.platform);
+    operatingSystem.configureNotifications?.(app);
     const appearance = new KeptAppearance({
       file: new AppearanceRecordFile({
         filePath: path.join(app.getPath("userData"), APPEARANCE_FILE_NAME),
@@ -272,7 +283,7 @@ function startApplication(): void {
     openWindows.installLifecycle(app);
     // macOS hands the link that launched the app to `open-url` before ready; a second launch can
     // arrive while the app starts.
-    installAppLinkHandler({ app, windows: openWindows, log });
+    installAppLinkHandler({ app, windows: openWindows, log, openConsole });
     resolve({ log, operatingSystem, appearance, openWindows });
   });
   Promise.all([windowsReading, app.whenReady()])
@@ -323,7 +334,7 @@ function startApplication(): void {
       // Before the supervisor starts, so the first link that comes up is told the console theme.
       new ConsoleThemeReport({ link: daemonLink, appearance, log }).start();
       // Before the supervisor starts too, so the first link that comes up is sent the presence.
-      new PresenceHeartbeat({
+      const presence = new PresenceHeartbeat({
         app,
         powerMonitor,
         isAnyWindowFocused: () => BaseWindow.getFocusedWindow() !== null,
@@ -384,7 +395,50 @@ function startApplication(): void {
         },
         log,
       });
+      if (app.isPackaged) {
+        try {
+          operatingSystem.registerNotificationShortcut?.(app);
+        } catch (failure) {
+          log.write({
+            level: "warning",
+            source: "main/notifications",
+            message: `Could not register the notification shortcut: ${describeFailure(failure)}`,
+          });
+        }
+      }
+      const notifications = new NotificationFeed({
+        link: daemonLink,
+        operatingSystem,
+        isAppVisible: () => presence.isAppVisible(),
+        withdraw: (momentId) => helperProcess.withdrawBanner(momentId),
+        open: (target) => {
+          openConsole();
+          openWindows.requestNavigation(target);
+        },
+        setCount: (count) => {
+          if (operatingSystem.taskbarOverlay === undefined) {
+            app.setBadgeCount(count);
+          } else {
+            openWindows.setOverlayIcon(
+              operatingSystem.taskbarOverlay(count),
+              count === 0 ? "" : `${String(count)} waiting on you`,
+            );
+          }
+        },
+        logWarning: (message) => {
+          log.write({ level: "warning", source: "main/notifications", message });
+        },
+        onSettled: () => {
+          if (isBannerOnly) {
+            // A launch during quit must get its own lock. There is no window to drive a quit.
+            isBannerOnly = false;
+            app.releaseSingleInstanceLock();
+            app.quit();
+          }
+        },
+      });
       installBridgeHandlers({
+        notificationPermission: () => notifications.readPermission(),
         browser: previewPages,
         userData: app.getPath("userData"),
         filePathRefs,
@@ -412,33 +466,40 @@ function startApplication(): void {
       // `executeJavaScript` against the renderer, which is untrusted.
       const smokeProbeRequested = __SMOKE_BUILD__ && process.env["SIDEKICKS_SMOKE_PROBE"] === "1";
 
-      // Sampled before the hidden window, which starts the load being timed.
-      const probeStartedAt = Date.now();
+      // A daemon launch reads and settles the same feed without a renderer. A second, ordinary
+      // launch or a click can arrive before or after ready and opens the console exactly once.
+      startConsole = () => {
+        // Sampled before the hidden window, which starts the load being timed.
+        const probeStartedAt = Date.now();
 
-      // `did-finish-load` is registered in `beforeLoad` because the load starts inside the
-      // factory; a listener attached afterward would depend on Electron's event timing.
-      installMicrophonePermission(openWindows, operatingSystem);
-      openWindows.openHiddenWindow({
-        // The app's facts and any fixture launch reach the console document as renderer switches,
-        // which the preload reads once, before the page's first render.
-        additionalArguments:
-          fixtureLaunch === undefined
-            ? appSwitches
-            : [...appSwitches, ...fixtureLaunchSwitches(fixtureLaunch)],
-        beforeLoad: ({ view }) => {
-          if (smokeProbeRequested) {
-            // Registered ahead of the load so a boot that never reaches `did-finish-load`
-            // still shows where it stopped.
-            const traceReadiness = installReadinessBreadcrumbs(view.webContents, probeStartedAt);
-            const drawnContents = firstWindowContents(app);
-            view.webContents.once("did-finish-load", () => {
-              traceReadiness("did-finish-load");
-              const windowMs = Date.now() - probeStartedAt;
-              void runSmokeProbe(view.webContents, drawnContents, windowMs);
-            });
-          }
-        },
-      });
+        // `did-finish-load` is registered in `beforeLoad` because the load starts inside the
+        // factory; a listener attached afterward would depend on Electron's event timing.
+        installMicrophonePermission(openWindows, operatingSystem);
+        openWindows.openHiddenWindow({
+          // The app's facts and any fixture launch reach the console document as renderer switches,
+          // which the preload reads once, before the page's first render.
+          additionalArguments:
+            fixtureLaunch === undefined
+              ? appSwitches
+              : [...appSwitches, ...fixtureLaunchSwitches(fixtureLaunch)],
+          beforeLoad: ({ view }) => {
+            if (smokeProbeRequested) {
+              // Registered ahead of the load so a boot that never reaches `did-finish-load`
+              // still shows where it stopped.
+              const traceReadiness = installReadinessBreadcrumbs(view.webContents, probeStartedAt);
+              const drawnContents = firstWindowContents(app);
+              view.webContents.once("did-finish-load", () => {
+                traceReadiness("did-finish-load");
+                const windowMs = Date.now() - probeStartedAt;
+                void runSmokeProbe(view.webContents, drawnContents, windowMs);
+              });
+            }
+          },
+        });
+      };
+      if (!isBannerOnly || fixtureLaunch !== undefined) {
+        openConsole();
+      }
 
       // A fixture launch uses the fixture bridge. A live launch connects to the service and
       // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and

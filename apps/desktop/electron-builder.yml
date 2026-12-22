@@ -1,6 +1,6 @@
 # Packages the desktop app. `package` builds the bundles with electron-vite, then
-# `build/package-mac.ts` builds the service programs and packages everything, from `out/`, into a
-# signed macOS app in `dist/`; it also sets `appId` from the contracts' bundle identifier. The
+# `build/package.ts` builds the service programs and packages everything, from `out/`, into a
+# native app in `dist/`; it also sets `appId` from the contracts' bundle identifier. The
 # archive holds the bundles and the `dependencies`, which the bundles leave for main to load at run
 # time; everything the bundles carry is a devDependency.
 files:
@@ -11,7 +11,7 @@ files:
   - "!out/**/*.map"
   # The third-party notices, which ship beside the archive (`extraResources` below).
   - "!out/third-party-notices/**"
-  # The service programs, which ship beside the archive (`mac.extraResources` below).
+  # The service programs, which ship beside the archive (`extraResources` below).
   - "!out/service/**"
   # `notify-status` loads the binary in its own folder for this system and processor first, so its
   # per-platform packages and the binaries for other targets never load.
@@ -34,6 +34,8 @@ protocols:
 # Every platform carries the third-party notices the build wrote, one file per bundle, beside the
 # archive in `third-party-notices/`; electron-builder adds each platform's own list below to this one.
 extraResources:
+  - from: out/service
+    to: service
   - from: out/third-party-notices
     to: third-party-notices
 # Copies Electron's V8 snapshot as the main process's own, which the snapshot fuse below needs.
@@ -72,21 +74,22 @@ mac:
       filter:
         - menu-bar-idleTemplate.png
         - menu-bar-idleTemplate@2x.png
-    # The daemon main starts and the command line, from Cargo's release build; signed with the
-    # app's identity, so the daemon reads the app's team from its own signature.
-    - from: out/service
-      to: service
   # The Icon Composer document: electron-builder compiles it with Xcode's `actool` into the
   # bundle's asset catalog, and into an `.icns` for macOS before 26.
   icon: build/icon.icon
 # The About panel's icon.
 win:
+  icon: resources/dock-icon.png
   extraResources:
     - from: resources
       to: .
       filter:
         - icon.png
+nsis:
+  createStartMenuShortcut: true
 linux:
+  icon: resources/dock-icon.png
+  executableName: ai-sidekicks
   extraResources:
     - from: resources
       to: .

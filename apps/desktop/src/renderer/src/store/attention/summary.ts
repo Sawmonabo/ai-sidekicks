@@ -2,6 +2,7 @@
 // the daemon's projection; this module holds a fold and a reading vocabulary, and derives no
 // attention of its own. When the projection is read is `hooks/useAttentionProjection.ts`.
 
+import { isWaiting } from "#shared/attention.js";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -67,7 +68,7 @@ export class AttentionSummary {
     );
     this.#groups = groupBySession(this.#liveItems);
     const newestFirst = [...this.#liveItems].reverse();
-    this.waiting = newestFirst.filter((item) => item.severity === "actionable");
+    this.waiting = newestFirst.filter(isWaiting);
     this.earlier = newestFirst.filter((item) => item.severity !== "actionable");
   }
 

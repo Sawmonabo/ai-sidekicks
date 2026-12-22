@@ -1,3 +1,4 @@
+import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 // What a caller asks of a route once it has one. `routes.ts` owns the grammar; this module owns
 // the questions, so a caller never narrows the union's arms by hand and two callers cannot
@@ -212,6 +213,13 @@ export function routesAreEqual(left: AppRoute, right: AppRoute): boolean {
 /** The Providers row that configures this kind of speech. */
 export function voiceControlId(kind: VoiceKind): string {
   return kind === "call" ? "call-voice" : "dictation-language";
+}
+
+/** The address the app opens for a link or a notification. */
+export function navigationRoute(target: AppLinkTarget): AppRoute {
+  return target.kind === "session"
+    ? sessionRoute(target.sessionId, undefined)
+    : workflowRunsRoute(target.workflowRunId);
 }
 
 // The file a skill folder's address opens, relative to the folder, or `undefined` where the

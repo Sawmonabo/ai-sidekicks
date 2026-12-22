@@ -3,10 +3,13 @@
 
 import type {
   AboutPanelOptionsOptions,
+  App,
+  NativeImage,
   BaseWindowConstructorOptions,
   MenuItemConstructorOptions,
 } from "electron";
 
+import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
 
 import type { MachineClockReader } from "../bridge/machine-clock/reader.js";
@@ -47,6 +50,14 @@ export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {
   /** The system in Node's spelling, which the app's facts hand every page. */
   readonly platform: SupportedPlatform;
+  /** Set the app identity before the first window or notification. */
+  readonly configureNotifications?: (app: Pick<App, "setAppUserModelId">) => void;
+  /** Bind the installed shortcut to the app's notifications once the OS shell is ready. */
+  readonly registerNotificationShortcut?: (app: Pick<App, "getPath">) => void;
+  /** A native toast whose protocol action survives a quit. */
+  readonly toastXml?: (target: AppLinkTarget, title: string, body: string) => string | undefined;
+  /** Draw the count where the operating system takes an image instead of a number. */
+  readonly taskbarOverlay?: (count: number) => NativeImage | null;
   /** A privacy pane for the microphone, where this system offers one. */
   readonly microphoneSettings?: string;
   /** The native prompt a recording must wait for on systems with app-level microphone consent. */
