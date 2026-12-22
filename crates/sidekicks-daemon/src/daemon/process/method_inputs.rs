@@ -7,7 +7,6 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
-use sidekicks_platforms::TOOL_MEMORY_CAP_ENFORCEABLE;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_queue::provider_session::auto_memory::SessionInspector;
@@ -251,6 +250,7 @@ pub(crate) async fn register_method_inputs(
     let token_limits = PortRegistration::new("run token limits");
     token_limits.register(Arc::clone(&configuration) as Arc<dyn RunTokenLimitReader>)?;
     let session = build_session_services(SessionServiceStart {
+        configuration: Arc::clone(&configuration),
         resumed_runs: port.resumed_runs,
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
@@ -692,7 +692,7 @@ pub(crate) async fn register_method_inputs(
             backups: BackupMethodsDeps { backups, scheduler },
             config: ConfigMethodsDeps {
                 configuration,
-                tool_memory_cap_enforceable: TOOL_MEMORY_CAP_ENFORCEABLE,
+                spawner: resource_copy_spawner.clone(),
                 provider_messages_path: filesystem_path(&provider_messages_folder(data_folder))?,
             },
             machine_settings: MachineSettingsMethodsDeps {

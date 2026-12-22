@@ -14,10 +14,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, FALSE, FILETIME,
     WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::System::JobObjects::{
-    IsProcessInJob, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
-    OpenJobObjectW, QueryInformationJobObject, TerminateJobObject,
-};
+use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW, TerminateJobObject};
 use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
@@ -31,6 +28,7 @@ use crate::windows::ctrl_c::CTRL_C_EXIT_CODE;
 use crate::windows::error_codes::win32_code;
 use crate::windows::handle_wait::HandleWait;
 use crate::windows::lasting_child::is_lasting_job_name;
+use crate::windows::process_containment::job_has_active_processes;
 use crate::windows::wide_text::wide_text;
 
 // The boot every record and identity names: Windows keeps no mark of a boot that a change of the
@@ -323,10 +321,9 @@ fn open_recorded_job(record: &ProcessRecord, name: &str) -> io::Result<Option<Ow
     Ok(Some(unsafe { OwnedHandle::from_raw_handle(raw_job) }))
 }
 
-// Ends every process still in `job`, which is open with the rights to ask what it holds and to
-// end it; `false` when it holds none, which no end is asked for.
-fn end_job_processes(job: &OwnedHandle) -> io::Result<bool> {
-    if count_active_processes(job)? == 0 {
+/// Ends the job's remaining processes, returning false for an empty job. Fails on a system error.
+pub(crate) fn end_job_processes(job: &OwnedHandle) -> io::Result<bool> {
+    if !job_has_active_processes(job.as_handle())? {
         return Ok(false);
     }
     // SAFETY: the call reads the borrowed handle and writes nothing.
@@ -334,27 +331,6 @@ fn end_job_processes(job: &OwnedHandle) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(true)
-}
-
-// How many processes `job`, open with the right to ask what it holds, still holds.
-fn count_active_processes(job: &OwnedHandle) -> io::Result<u32> {
-    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-    // SAFETY: the call writes only the live accounting record, of the length given, and asks no
-    // returned length.
-    let is_read = unsafe {
-        QueryInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectBasicAccountingInformation,
-            (&raw mut accounting).cast(),
-            u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>())
-                .expect("the accounting record's size fits a u32"),
-            std::ptr::null_mut(),
-        )
-    };
-    if is_read == FALSE {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(accounting.ActiveProcesses)
 }
 
 /// The exit code of `process`, open with the right to read it; final once the process has exited.
@@ -455,12 +431,13 @@ fn read_creation_time(process: BorrowedHandle<'_>) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+    use std::os::windows::io::AsHandle as _;
     use std::time::{Duration, Instant};
 
     use rstest::rstest;
     use sysinfo::{Pid, ProcessesToUpdate};
 
-    use super::{PinnedProcess, count_active_processes, read_exit_code};
+    use super::{PinnedProcess, job_has_active_processes, read_exit_code};
     use crate::child_command::ChildEnd;
     use crate::lasting_child::{LastingChild, LastingCommand};
     use crate::pinned_process::KILL_WAIT_BOUND;
@@ -606,7 +583,7 @@ mod tests {
             .as_deref()
             .expect("a lasting child runs in a job");
         let give_up_at = Instant::now() + KILL_WAIT_BOUND;
-        while count_active_processes(job).expect("the job's count reads") != 0 {
+        while job_has_active_processes(job.as_handle()).expect("the job's count reads") {
             assert!(
                 Instant::now() < give_up_at,
                 "the job still counts a process"

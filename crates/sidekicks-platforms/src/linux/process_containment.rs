@@ -296,15 +296,13 @@ fn take_delegated_cgroup(
     Ok(Some(own))
 }
 
-// The first unified hierarchy's mount in `mount_info`, whose root is the cgroup it shows.
-fn unified_mount(mount_info: &str) -> Option<MountEntry<'_>> {
+/// The first unified mount and the root it exposes.
+pub(super) fn unified_mount(mount_info: &str) -> Option<MountEntry<'_>> {
     mount_entries(mount_info).find(|entry| entry.file_system_type == UNIFIED_FILE_SYSTEM)
 }
 
-// The folder of the cgroup `own_cgroup` names in the unified hierarchy under `mount`; `None` for
-// the root cgroup, which is no cgroup of the daemon's own, a cgroup outside the mount's root, or a
-// file naming none.
-fn own_cgroup_folder(mount: &MountEntry<'_>, own_cgroup: &str) -> Option<PathBuf> {
+/// Resolves the unified cgroup in a process's cgroup file, excluding the mount root.
+pub(super) fn own_cgroup_folder(mount: &MountEntry<'_>, own_cgroup: &str) -> Option<PathBuf> {
     let own = Path::new(
         own_cgroup
             .lines()

@@ -232,6 +232,24 @@ pub enum ProviderWarningSource {
 #[garde(allow_unvalidated)]
 #[garde(custom(|notice: &Self, (): &()| notice.names_one_crash_loop_cause()))]
 pub enum SessionNotice {
+    /// The operating system reported a memory stop for one command's process tree.
+    ToolMemoryCapReached {
+        /// The session running the tool.
+        session_id: SessionId,
+        /// The command as launched.
+        command: NonEmptyText,
+        /// The limit in effect when this command started.
+        cap_bytes: SafeInt<1>,
+    },
+    /// The system running this tool could not apply the configured memory limit.
+    ToolMemoryCapUnavailable {
+        /// The session running the tool.
+        session_id: SessionId,
+        /// The command as launched.
+        command: NonEmptyText,
+        /// The requested limit.
+        cap_bytes: SafeInt<1>,
+    },
     /// A workflow control in the composer settled or was refused.
     WorkflowCommand {
         /// The session.
@@ -551,7 +569,9 @@ impl SessionNotice {
                     )))
                 }
             }
-            Self::WorkflowCommand { .. }
+            Self::ToolMemoryCapReached { .. }
+            | Self::ToolMemoryCapUnavailable { .. }
+            | Self::WorkflowCommand { .. }
             | Self::ConversationReloaded { .. }
             | Self::ReviewStarted { .. }
             | Self::ReviewFinished { .. }

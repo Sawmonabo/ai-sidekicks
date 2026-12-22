@@ -6,6 +6,7 @@
 //! follows the attachments start, and the idle sleep, begin once the start's recovery pass has
 //! settled the runs.
 
+use crate::daemon::configuration::ConfigurationStore;
 use crate::daemon::process::repo_services::RepoServices;
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,8 @@ use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
 
 /// What the session services are built from.
 pub(crate) struct SessionServiceStart {
+    /// The current tool memory limit is read when each wrapper requests a start.
+    pub(crate) configuration: Arc<ConfigurationStore>,
     /// Also receives the runs a driver reopens on its own.
     pub(crate) resumed_runs: Arc<PortRegistration<Arc<dyn ResumedRunsIngress>>>,
     /// The daemon's one read pool.
@@ -340,6 +343,7 @@ pub(crate) fn build_session_services(
     start: SessionServiceStart,
 ) -> Result<SessionServices, SessionServiceStartError> {
     let SessionServiceStart {
+        configuration,
         resumed_runs,
         reads,
         writer,
@@ -520,13 +524,18 @@ pub(crate) fn build_session_services(
         Arc::clone(&inbound_dispatch),
         Arc::clone(&engine),
     ));
-    let running_commands = Arc::new(RunningCommandSets::new(
-        {
-            let binding_cursors = Arc::clone(&binding_cursors);
-            Arc::new(move |session_id: &SessionId| binding_cursors.current_binding(session_id))
-        },
-        Arc::clone(&inbound_dispatch) as Arc<dyn CommandEndingAppender>,
-    ));
+    let running_commands = Arc::new(
+        RunningCommandSets::new(
+            {
+                let binding_cursors = Arc::clone(&binding_cursors);
+                Arc::new(move |session_id: &SessionId| binding_cursors.current_binding(session_id))
+            },
+            Arc::clone(&inbound_dispatch) as Arc<dyn CommandEndingAppender>,
+        )
+        .with_memory_cap(Arc::clone(&appender), move || {
+            configuration.current().tool_memory_cap_bytes
+        }),
+    );
     let idle_sleep = SessionIdleSleep::new(SessionIdleSleepDeps {
         pool: Arc::clone(&reads),
         writer: Arc::clone(&writer),

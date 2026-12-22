@@ -9,7 +9,6 @@ use serde_json::json;
 use sidekicks_contracts::command::CommandId;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::test_registry::new_run_id;
@@ -109,9 +108,6 @@ fn review_run() -> ClaudeBoundRun {
 // which holds no such task, and by a stop that leaves the review's turn untold.
 #[tokio::test]
 async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_process() {
-    if !RUNS_COMMAND_WRAPPER {
-        return;
-    }
     let fixture = ScriptedDriver::new();
     fixture.register_running_commands();
     let session_process = Arc::new(ScriptedChannel::default());

@@ -1,7 +1,7 @@
 //! What a conversation's channel records do to its session's running set: a wrapper's start pairs
 //! it with its row and with the provider's noted tool call of its line, which its capture window
-//! names, and is acknowledged at once, then answered `go` once that window is open, or at once
-//! where it gets none, the file its command's standard output writes to is tailed as that row's
+//! names. The daemon acknowledges it at once, then sends `go` after any capture and memory
+//! limit are ready. The file its command's standard output writes to is tailed as that row's
 //! output once it pairs, its terminal's readings feed the row's waiting checks, its exit settles
 //! the row's exit code and closes its window, and an askpass's prompt opens on the row of the
 //! wrapper above it, answered empty at once where no wrapper is. A wrapper started under another,
@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 
 use super::endpoint::{CommandEndpoint, CommandWatch, Watch};
 use super::guest::{Event, Operation};
+use super::memory::CommandMemoryLimit;
 use crate::command::channel::{DaemonRequest, PartyId, PartyRecord, ReceivedRecord};
 use crate::command::running_set::{PromptAnswer, RunningCommandSets, WrapperCommand};
 use crate::command::waiting_checks::{InputWaitReader, WaitingChecks, WaitingState};
@@ -210,6 +211,13 @@ impl RecordFollower {
                     }
                     _ => None,
                 };
+                // A nested wrapper inherits its command's budget, including the parent.
+                let limit = self
+                    .set
+                    .memory_cap
+                    .as_ref()
+                    .filter(|_| !received.is_nested)
+                    .and_then(|limits| limits.for_command(session_id, &command));
                 let capture = self.line_capture.capture.port().filter(|_| is_line);
                 let window = if let Some(capture) = capture {
                     Some(open_window(
@@ -222,9 +230,24 @@ impl RecordFollower {
                         },
                         party,
                         Arc::clone(&self.channel),
+                        limit,
                     ))
                 } else {
-                    send_request(&self.channel, party, &DaemonRequest::Go {}).await;
+                    if let Some(limit) = limit {
+                        // Other parties must still be able to stop or ask while the OS replies.
+                        let channel = Arc::clone(&self.channel);
+                        tokio::spawn(async move {
+                            let request = limit.prepare(&channel, party).await;
+                            send_request(&channel, party, &request).await;
+                        });
+                    } else {
+                        send_request(
+                            &self.channel,
+                            party,
+                            &DaemonRequest::Go { memory_group: None },
+                        )
+                        .await;
+                    }
                     None
                 };
                 // A wrapper under another pairs with no row and shows no output, and is followed
@@ -505,11 +528,16 @@ fn open_window(
     start: CommandWindowStart,
     party: PartyId,
     channel: Arc<CommandEndpoint>,
+    limit: Option<CommandMemoryLimit>,
 ) -> mpsc::UnboundedSender<WindowCall> {
     let (calls, mut waiting_calls) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let opened = capture.open_window(start).await;
-        send_request(&channel, party, &DaemonRequest::Go {}).await;
+        let request = match limit {
+            Some(limit) => limit.prepare(&channel, party).await,
+            None => DaemonRequest::Go { memory_group: None },
+        };
+        send_request(&channel, party, &request).await;
         let window = match opened {
             Ok(window) => window,
             Err(CommandWindowOpenError::Refused(refusal)) => {

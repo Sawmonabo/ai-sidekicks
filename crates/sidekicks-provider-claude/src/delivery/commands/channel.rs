@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::{PinnedProcess, RUNS_COMMAND_WRAPPER};
+use sidekicks_platforms::PinnedProcess;
 use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
 use sidekicks_provider::command::channel::records::{LineCapture, follow_channel_records};
@@ -112,9 +112,8 @@ impl ClaudeCommandChannels {
     }
 
     /// The channel of the session `session_id`'s processes: the one it holds, else one opened now,
-    /// its watch made before the first process starts; `None` where the system runs no command
-    /// wrapper, and while the running commands are not registered, since no record could reach a
-    /// row. Fails with the system's error when the folder cannot be made or watched, or a path is
+    /// its watch made before the first process starts; `None` while the running commands are
+    /// not registered, since no record could reach a row. Fails with the system's error when the folder cannot be made or watched, or a path is
     /// no text a process environment can carry.
     pub(crate) async fn open(
         &self,
@@ -179,9 +178,6 @@ impl ClaudeCommandChannels {
         apart_run: Option<ClaudeBoundRun>,
         distribution: Distribution<'_>,
     ) -> io::Result<Option<Arc<ClaudeCommandChannel>>> {
-        if !RUNS_COMMAND_WRAPPER && distribution.is_none() {
-            return Ok(None);
-        }
         let Some(sets) = self.command_output.port().cloned() else {
             return Ok(None);
         };

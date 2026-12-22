@@ -81,7 +81,7 @@ fn ask_daemon(process_arguments: &[OsString]) -> io::Result<Option<String>> {
                 return Ok(Some(text).filter(|text| !text.is_empty()));
             }
             Some(
-                DaemonRequest::Acknowledged {} | DaemonRequest::Go {} | DaemonRequest::Stop {},
+                DaemonRequest::Acknowledged {} | DaemonRequest::Go { .. } | DaemonRequest::Stop {},
             )
             | None => {}
         }

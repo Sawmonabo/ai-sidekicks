@@ -22,8 +22,8 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    ChildEnd, ChildExit, PinnedProcess, ProgramStart, RUNS_COMMAND_WRAPPER, Spawner,
-    pin_child_process, read_child_exit, secret_pipe,
+    ChildEnd, ChildExit, PinnedProcess, ProgramStart, Spawner, pin_child_process, read_child_exit,
+    secret_pipe,
 };
 use sidekicks_provider::child_ending::{ChildEnding, ChildEnds};
 use sidekicks_provider::driver::child_records::{
@@ -417,18 +417,16 @@ impl ClaudeCodeProcess {
                     "the Claude Code process started with no id",
                 ))
             })?;
-            let pinned = RUNS_COMMAND_WRAPPER
-                .then(|| pin_child_process(process_id))
-                .and_then(|pinned| match pinned {
-                    Ok(process) => Some(process),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "the Claude Code process could not be pinned for its command channel"
-                        );
-                        None
-                    }
-                });
+            let pinned = match pin_child_process(process_id) {
+                Ok(process) => Some(process),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the Claude Code process could not be pinned for its command channel"
+                    );
+                    None
+                }
+            };
             let (ends_sender, ends) = ChildEnds::new();
             StartedChild {
                 process_id,

@@ -7,13 +7,18 @@
 //! shell's whole tree once the shell's hold drops. Where an outer job the daemon was started in
 //! refuses a nested job, the daemon runs without either, which its start logs once.
 
-use std::io;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::io::{self, ErrorKind};
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
 };
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FALSE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FALSE, GetLastError, SetLastError,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -25,6 +30,11 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::windows::error_codes::win32_code;
+use crate::windows::process_user::UserOnlyDescriptor;
+use crate::windows::wide_text::wide_text;
+
+/// Random bytes in a job name, encoded as lowercase hex.
+pub(crate) const JOB_NAME_RANDOM_BYTES: usize = 16;
 
 /// The daemon's job, held open for the daemon's whole life; its handle closes only with the
 /// process. Unset where an outer job refused it.
@@ -122,6 +132,49 @@ pub(crate) fn job_has_active_processes(job: BorrowedHandle<'_>) -> io::Result<bo
     Ok(accounting.ActiveProcesses != 0)
 }
 
+/// Makes a job under a fresh name with the given access list. Fails on a name collision.
+pub(crate) fn create_named_job(
+    prefix: &str,
+    descriptor: &UserOnlyDescriptor,
+) -> io::Result<(OwnedHandle, String)> {
+    let mut random = [0_u8; JOB_NAME_RANDOM_BYTES];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let mut name = prefix.to_owned();
+    for byte in random {
+        write!(name, "{byte:02x}").expect("a string takes any text written to it");
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("the attributes' size fits a u32"),
+        lpSecurityDescriptor: descriptor.as_raw(),
+        bInheritHandle: FALSE,
+    };
+    let mut wide_name = wide_text(OsStr::new(&name))?;
+    wide_name.push(0);
+    // SAFETY: the call takes nothing and sets the thread's last error, which the creation below
+    // leaves alone for a new job.
+    unsafe { SetLastError(0) };
+    // SAFETY: the attributes and the name are live past the call, which answers a new handle or
+    // null.
+    let raw_job = unsafe { CreateJobObjectW(&raw const attributes, wide_name.as_ptr()) };
+    // SAFETY: the call takes nothing and reads the thread's last error, set by the creation.
+    let created_error = unsafe { GetLastError() };
+    if raw_job.is_null() {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(created_error).unwrap_or(i32::MAX),
+        ));
+    }
+    // SAFETY: the handle was just opened and is owned by nothing else.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
+    if created_error == ERROR_ALREADY_EXISTS {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "a job of the drawn name already exists",
+        ));
+    }
+    Ok((job, name))
+}
+
 /// Makes a nameless job with `limit_flags`, which name its kill on close. Fails with the
 /// system's error.
 pub(crate) fn create_kill_on_close_job(limit_flags: JOB_OBJECT_LIMIT) -> io::Result<OwnedHandle> {
@@ -145,6 +198,14 @@ pub(crate) fn set_job_limits(
 ) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = limit_flags;
+    apply_job_limits(job, &limits)
+}
+
+/// Installs the job's full limit record. Fails with the system's error.
+pub(crate) fn apply_job_limits(
+    job: BorrowedHandle<'_>,
+    limits: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+) -> io::Result<()> {
     let length = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
         .expect("the limits' size fits a u32");
     // SAFETY: the job is open, and the call reads `length` bytes of the live limits.
@@ -152,7 +213,7 @@ pub(crate) fn set_job_limits(
         SetInformationJobObject(
             job.as_raw_handle(),
             JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
+            std::ptr::from_ref(limits).cast(),
             length,
         )
     };

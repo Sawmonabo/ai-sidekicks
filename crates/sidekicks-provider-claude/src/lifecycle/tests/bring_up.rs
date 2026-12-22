@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_provider::command::channel::command_channel_root;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -24,9 +23,6 @@ use crate::spawn::launch::ClaudeLaunchError;
 // root, and the session's next spawn would take it as held.
 #[tokio::test]
 async fn a_channel_opened_for_a_spawn_that_fails_is_closed() {
-    if !RUNS_COMMAND_WRAPPER {
-        return;
-    }
     let fixture = ScriptedDriver::new();
     fixture.register_running_commands();
     let session_id = new_session_id();

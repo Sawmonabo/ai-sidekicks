@@ -28,7 +28,7 @@ struct TerminalChannel {
 
 #[derive(Default)]
 struct CommandStatus {
-    coverage: Option<bool>,
+    is_covered: bool,
     has_started: bool,
     exit: Option<ExitStatus>,
 }
@@ -42,16 +42,12 @@ pub(super) fn run_in_terminal(
     records: &SharedRecords,
     requests: Option<PartyRequests>,
 ) -> ExitCode {
-    let channel = Arc::new(TerminalChannel {
-        records: Arc::clone(records),
-        requests: Mutex::new(requests),
-        command: Mutex::new(CommandStatus::default()),
-    });
     let command = word_command(None, words);
     let request = RelayedTerminalCommand {
         command: &command,
         argument_zero: arg0,
-        restart: Box::new(|| {
+        memory_group: None,
+        restart: Some(Box::new(|| {
             let program = inner_program()?;
             let argument_zero = process_arguments.first().cloned().unwrap_or_default();
             let mut arguments = vec![INNER_FLAG.to_owned()];
@@ -65,12 +61,41 @@ pub(super) fn run_in_terminal(
                 argument_zero,
                 arguments,
             })
-        }),
+        })),
     };
+    run_observed(request, records, requests)
+}
+
+/// Waits until the service has set up the command's limit before releasing the launcher.
+pub(super) fn run_observed(
+    mut request: RelayedTerminalCommand<'_>,
+    records: &SharedRecords,
+    mut requests: Option<PartyRequests>,
+) -> ExitCode {
+    let mut status = CommandStatus::default();
+    if let Some(requests) = &mut requests {
+        match wait_for_go(requests, records) {
+            GoWait::Go {
+                is_covered,
+                memory_group,
+            } => {
+                status.is_covered = is_covered;
+                request.memory_group = memory_group;
+            }
+            GoWait::Stopped => {
+                send_record(records, &PartyRecord::Stopped {});
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let channel = Arc::new(TerminalChannel {
+        records: Arc::clone(records),
+        requests: Mutex::new(requests),
+        command: Mutex::new(status),
+    });
     let observer: Arc<dyn RelayedTerminalObserver> = channel.clone();
     match run_relayed_terminal(request, &observer) {
-        Ok(Some(status)) => end_as_command_ended(status),
-        Ok(None) => ExitCode::FAILURE,
+        Ok(status) => end_as_command_ended(status),
         Err(error) => {
             let command = lock(&channel.command);
             if !command.has_started {
@@ -85,30 +110,15 @@ pub(super) fn run_in_terminal(
 }
 
 impl RelayedTerminalObserver for TerminalChannel {
-    fn can_start(&self) -> bool {
-        let mut requests = lock(&self.requests);
-        match requests
-            .as_mut()
-            .map_or(GoWait::Go { is_covered: false }, |requests| {
-                wait_for_go(requests, &self.records)
-            }) {
-            GoWait::Go { is_covered } => {
-                lock(&self.command).coverage = Some(is_covered);
-                true
-            }
-            GoWait::Stopped => {
-                send_record(&self.records, &PartyRecord::Stopped {});
-                false
-            }
-        }
-    }
-
     fn started(&self) {
         let mut command = lock(&self.command);
         command.has_started = true;
-        if let Some(is_covered) = command.coverage {
-            send_record(&self.records, &PartyRecord::Began { is_covered });
-        }
+        send_record(
+            &self.records,
+            &PartyRecord::Began {
+                is_covered: command.is_covered,
+            },
+        );
     }
 
     fn exited(&self, status: ExitStatus) {

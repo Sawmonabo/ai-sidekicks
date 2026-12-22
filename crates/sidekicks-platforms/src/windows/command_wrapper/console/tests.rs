@@ -198,7 +198,7 @@ fn the_wrapper_launching_the_requested_shell() {
         .env("PATH", Path::new(&system).join("System32"))
         .env("PATHEXT", ".EXE")
         .args(["/d", "/c", "fixture.cmd", "fixture-argument"]);
-    let status = run_command_console(&shell, None, |_| {}, |_| {}, || {})
+    let status = run_command_console(&shell, None, None, |_| {}, |_| {}, || {})
         .expect("run the requested shell in the native console");
     assert_eq!(status.code(), Some(37));
 }
@@ -209,6 +209,7 @@ fn the_wrapper_with_stalled_output() {
     let folder = std::env::var_os("SIDEKICKS_TEST_CONSOLE_CWD").expect("fixture directory");
     let error = run_command_console(
         &stand_in("the_stalled_output_leader"),
+        None,
         None,
         |_| {},
         |status| {
@@ -278,6 +279,7 @@ fn the_wrapper_stand_in() {
     let exit = run_command_console(
         &child,
         Some(OsStr::new("argv zero")),
+        None,
         publish_command_id,
         |status| {
             let status = status.code().expect("command status");
@@ -390,6 +392,7 @@ fn the_wrapper_with_a_resistant_command() {
     run_command_console(
         &stand_in("the_command_that_ignores_ctrl_c"),
         None,
+        None,
         publish_command_id,
         |_| {},
         || {},
@@ -433,7 +436,8 @@ fn start_outer_console(wrapper_fixture: &str) -> OuterConsole {
     wrapper
         .env("SIDEKICKS_TEST_CONSOLE_CWD", directory.path())
         .env("SIDEKICKS_TEST_CONSOLE_REMOVED", "removed before start");
-    let launch = launch::start(&wrapper, None, console.handle).expect("outer command attaches");
+    let launch =
+        launch::start(&wrapper, None, Some(console.handle), None).expect("outer command attaches");
     // SAFETY: the handle names the primary thread of the suspended wrapper stand-in.
     let resumed = unsafe { ResumeThread(launch.thread.as_raw_handle()) };
     assert_ne!(resumed, u32::MAX);

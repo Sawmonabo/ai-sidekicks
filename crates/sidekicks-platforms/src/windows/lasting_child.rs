@@ -3,17 +3,14 @@
 //! the starter's job. An isolated service stays in its caller's job.
 
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::io::{self, ErrorKind};
-use std::os::windows::io::{AsHandle as _, FromRawHandle as _, OwnedHandle};
+use std::io;
+use std::os::windows::io::{AsHandle as _, OwnedHandle};
 use std::os::windows::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, FALSE, GetLastError, SetLastError};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::System::JobObjects::{CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK};
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -25,7 +22,9 @@ use crate::windows::null_device::NULL_DEVICE_PATH;
 use crate::windows::pinned_process::{
     PinnedProcess, current_process, is_process_in_job, read_exit_code,
 };
-use crate::windows::process_containment::set_job_limits;
+use crate::windows::process_containment::{
+    JOB_NAME_RANDOM_BYTES, create_named_job, set_job_limits,
+};
 use crate::windows::process_start::attributes::AttributeList;
 use crate::windows::process_start::environment::compose_environment_block;
 use crate::windows::process_start::handles::duplicate_inheritable;
@@ -37,9 +36,6 @@ use crate::windows::wide_text::wide_text;
 
 // The start of every lasting child's job name; random bytes follow it.
 const JOB_NAME_PREFIX: &str = "ai-sidekicks-lasting-";
-
-// The random bytes in a job name.
-const JOB_NAME_RANDOM_BYTES: usize = 16;
 
 #[derive(Clone, Copy)]
 enum ParentJobPolicy {
@@ -81,7 +77,7 @@ pub(crate) fn is_lasting_job_name(name: &str) -> bool {
 }
 
 fn spawn_in_job(command: LastingCommand, policy: ParentJobPolicy) -> io::Result<LastingChild> {
-    let (job, job_name) = create_named_job(policy)?;
+    let (job, job_name) = create_lasting_job(policy)?;
     let null_device = OpenOptions::new()
         .read(true)
         .write(true)
@@ -170,43 +166,8 @@ fn spawn_in_job(command: LastingCommand, policy: ParentJobPolicy) -> io::Result<
 
 // An account daemon can launch lasting children outside its job. An isolated daemon's job also
 // holds its descendants.
-fn create_named_job(policy: ParentJobPolicy) -> io::Result<(OwnedHandle, String)> {
-    let mut random = [0_u8; JOB_NAME_RANDOM_BYTES];
-    getrandom::fill(&mut random).map_err(io::Error::other)?;
-    let mut name = JOB_NAME_PREFIX.to_owned();
-    for byte in random {
-        write!(name, "{byte:02x}").expect("a string takes any text written to it");
-    }
-    let descriptor = UserOnlyDescriptor::new()?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-            .expect("the attributes' size fits a u32"),
-        lpSecurityDescriptor: descriptor.as_raw(),
-        bInheritHandle: FALSE,
-    };
-    let mut wide_name = wide_text(OsStr::new(&name))?;
-    wide_name.push(0);
-    // SAFETY: the call takes nothing and sets the thread's last error, which the creation below
-    // leaves alone for a new job.
-    unsafe { SetLastError(0) };
-    // SAFETY: the attributes and the name are live past the call, which answers a new handle or
-    // null.
-    let raw_job = unsafe { CreateJobObjectW(&raw const attributes, wide_name.as_ptr()) };
-    // SAFETY: the call takes nothing and reads the thread's last error, set by the creation.
-    let created_error = unsafe { GetLastError() };
-    if raw_job.is_null() {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(created_error).unwrap_or(i32::MAX),
-        ));
-    }
-    // SAFETY: the handle was just opened and is owned by nothing else.
-    let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
-    if created_error == ERROR_ALREADY_EXISTS {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            "a job of the drawn name already exists",
-        ));
-    }
+fn create_lasting_job(policy: ParentJobPolicy) -> io::Result<(OwnedHandle, String)> {
+    let (job, name) = create_named_job(JOB_NAME_PREFIX, &UserOnlyDescriptor::new()?)?;
     if matches!(policy, ParentJobPolicy::BreakAway) {
         set_job_limits(job.as_handle(), JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
     }

@@ -325,7 +325,7 @@ async fn an_acknowledged_line_waits_past_the_deadline_for_go_and_runs_covered() 
         .expect("the acknowledgment is sent");
     tokio::time::sleep(GO_WAIT + Duration::from_secs(1)).await;
     channel
-        .send_request(party, &DaemonRequest::Go {})
+        .send_request(party, &DaemonRequest::Go { memory_group: None })
         .await
         .expect("go is sent");
     let told = told_until_end(&channel, &mut watch, party).await;
@@ -391,7 +391,7 @@ async fn a_line_runs_uncovered_without_an_acknowledgment_and_never_once_stopped(
     )
     .expect("it is renamed in");
     channel
-        .send_request(party, &DaemonRequest::Go {})
+        .send_request(party, &DaemonRequest::Go { memory_group: None })
         .await
         .expect("go is sent");
     let told = told_until_end(&channel, &mut watch, party).await;
@@ -420,7 +420,7 @@ async fn a_running_line_command_takes_the_daemon_s_stop() {
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
     channel
-        .send_request(party, &DaemonRequest::Go {})
+        .send_request(party, &DaemonRequest::Go { memory_group: None })
         .await
         .expect("go is sent");
     let _output = read_until(&mut child, "ready");
@@ -459,7 +459,7 @@ async fn a_hook_line_runs_unchanged_and_an_agent_line_waits_for_go_both_with_sig
                 PartyRecord::Starting { command, .. } if command == "yes | head -1"
             ));
             channel
-                .send_request(starting.party, &DaemonRequest::Go {})
+                .send_request(starting.party, &DaemonRequest::Go { memory_group: None })
                 .await
                 .expect("go is sent");
         }
@@ -539,6 +539,10 @@ async fn a_terminal_command_takes_ctrl_c_the_interrupt_and_a_stop_past_an_ignore
     with_channel(&mut command, &channel);
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
+    channel
+        .send_request(party, &DaemonRequest::Go { memory_group: None })
+        .await
+        .expect("the relay may start");
     let _output = read_until(&mut child, "ready");
     send_signal(child.id(), TerminalSignal::Hangup).expect("the hangup is sent");
     stop_in_order(&channel, &mut watch, party).await;
@@ -572,6 +576,10 @@ async fn a_relayed_command_takes_one_interrupt_and_a_stop_ends_its_whole_group()
     with_channel(&mut command, &channel);
     let mut child = command.spawn().expect("the wrapper starts");
     let party = starting_party(&channel, &mut watch).await;
+    channel
+        .send_request(party, &DaemonRequest::Go { memory_group: None })
+        .await
+        .expect("the relay may start");
     let mut lines = BufReader::new(child.stdout.take().expect("its output")).lines();
     let mut background = None;
     let mut next_line = || {
@@ -633,6 +641,10 @@ async fn a_stopped_command_still_takes_the_daemon_s_stop() {
         with_channel(&mut command, &channel);
         let mut child = command.spawn().expect("the wrapper starts");
         let party = starting_party(&channel, &mut watch).await;
+        channel
+            .send_request(party, &DaemonRequest::Go { memory_group: None })
+            .await
+            .expect("the relay may start");
         let output = read_until(&mut child, "ready");
         // The input stays open until the wrapper ended, as a provider's terminal does.
         let mut input = child.stdin.take().expect("its input");

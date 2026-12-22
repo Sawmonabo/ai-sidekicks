@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_platforms::wsl::{self, WslStream};
-use sidekicks_platforms::{FolderArrivalWatch, PathRules, PinnedProcess, Spawner};
+use sidekicks_platforms::{
+    FolderArrivalWatch, PathRules, PinnedProcess, Spawner, ToolMemoryCap, limit_tool_memory,
+};
 
 use super::guest::{Call, GuestChannel, Launch, Operation};
 use super::stop::{CommandParties, StoppedCommandParties};
@@ -170,6 +172,30 @@ impl CommandEndpoint {
         match &self.0 {
             Owner::Native(_) => None,
             Owner::Distribution(guest) => Some(guest),
+        }
+    }
+
+    /// Uses the kernel that admitted the wrapper, including when the service runs elsewhere.
+    pub(super) async fn limit_memory(
+        &self,
+        party: PartyId,
+        bytes: u64,
+    ) -> io::Result<ToolMemoryCap> {
+        match &self.0 {
+            Owner::Native(channel) => {
+                let wrapper = channel
+                    .party_process(party)
+                    .ok_or(io::ErrorKind::NotFound)?;
+                limit_tool_memory(wrapper, bytes).await
+            }
+            Owner::Distribution(guest) => {
+                let mut stream = guest.open(Operation::LimitMemory(party, bytes)).await?;
+                let group = stream.read_reply().await?;
+                Ok(ToolMemoryCap {
+                    group,
+                    stopped: Box::pin(async move { stream.read_reply().await }),
+                })
+            }
         }
     }
 

@@ -23,8 +23,10 @@ pub struct RelayedTerminalCommand<'command> {
     pub command: &'command Command,
     /// The command's own name when supplied by the caller.
     pub argument_zero: Option<&'command OsStr>,
-    /// Supplies a wrapper restart where the terminal requires a separate session leader.
-    pub restart: Box<dyn FnOnce() -> io::Result<TerminalWrapperRestart> + 'command>,
+    /// The job to join at launch when the platform cannot inherit the command's limit.
+    pub memory_group: Option<String>,
+    /// A terminal restart, absent for commands inheriting ordinary pipes.
+    pub restart: Option<Box<dyn FnOnce() -> io::Result<TerminalWrapperRestart> + 'command>>,
 }
 
 /// Input observations a relayed terminal can read without touching the person's input bytes.
@@ -54,8 +56,6 @@ pub type RelayedTerminalStop = Box<dyn Fn(&dyn Fn()) -> io::Result<()> + Send>;
 
 /// The wrapper's side of relaying a terminal. Callbacks may run on helper threads.
 pub trait RelayedTerminalObserver: Send + Sync + 'static {
-    /// Waits for the caller's start permission where the platform requires it.
-    fn can_start(&self) -> bool;
     /// Reports that the command started.
     fn started(&self);
     /// Reports the actual command's end, which may precede transport shutdown.

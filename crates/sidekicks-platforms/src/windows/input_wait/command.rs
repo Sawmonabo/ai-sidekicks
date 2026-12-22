@@ -2,16 +2,12 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
-use std::ptr;
+use std::os::windows::io::BorrowedHandle;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::FALSE;
 use windows_sys::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TokenIntegrityLevel,
+    GetSidSubAuthority, GetSidSubAuthorityCount, TOKEN_MANDATORY_LABEL, TokenIntegrityLevel,
 };
-use windows_sys::Win32::System::Threading::OpenProcessToken;
 
 use crate::ParentProcess;
 use crate::windows::caller_process::{
@@ -20,7 +16,7 @@ use crate::windows::caller_process::{
 use crate::windows::file_facts::file_facts;
 use crate::windows::pinned_process::{PinnedProcess, current_process};
 use crate::windows::process_start::read_parent_id;
-use crate::windows::process_user::ProcessUser;
+use crate::windows::process_user::{ProcessUser, read_token_information};
 
 pub(super) struct OwnedCommand {
     anchor: PinnedProcess,
@@ -154,45 +150,7 @@ fn check_descendants(
 }
 
 fn read_integrity_level(process: BorrowedHandle<'_>) -> io::Result<u32> {
-    let mut raw_token = ptr::null_mut();
-    // SAFETY: the process handle is open and the call writes one new token handle.
-    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &raw mut raw_token) }
-        == FALSE
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful call opened a new handle owned by nothing else.
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
-    let mut length = 0;
-    // SAFETY: a null buffer and zero length request the buffer size only.
-    unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenIntegrityLevel,
-            ptr::null_mut(),
-            0,
-            &raw mut length,
-        )
-    };
-    let mut record = vec![
-        0_u64;
-        usize::try_from(length)
-            .map_err(io::Error::other)?
-            .div_ceil(8)
-    ];
-    // SAFETY: the token is open and the buffer has at least `length` writable bytes.
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenIntegrityLevel,
-            record.as_mut_ptr().cast(),
-            length,
-            &raw mut length,
-        )
-    } == FALSE
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let record = read_token_information(process, TokenIntegrityLevel)?;
     // SAFETY: Windows returned an aligned mandatory label with a valid SID in the live buffer.
     let sid = unsafe { (*record.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid };
     // SAFETY: the valid SID remains live and the function returns its subauthority count pointer.

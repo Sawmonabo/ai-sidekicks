@@ -155,7 +155,10 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         terminating.await.expect("the terminate passed on");
         assert_eq!(
             written_requests(),
-            [DaemonRequest::Acknowledged {}, DaemonRequest::Go {}]
+            [
+                DaemonRequest::Acknowledged {},
+                DaemonRequest::Go { memory_group: None }
+            ]
         );
         end_party(wrapper);
         return;

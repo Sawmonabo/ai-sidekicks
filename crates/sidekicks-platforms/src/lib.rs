@@ -392,12 +392,11 @@ pub use posix::child_command::{
 pub use posix::clone_refusal::read_clone_refusal;
 #[cfg(unix)]
 pub use posix::command_wrapper::{
-    COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, RUNS_COMMAND_WRAPPER,
+    COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, USES_COMMAND_GROUPS,
     WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, command_party_monitor,
     end_as_child_ended, end_by_stop_signal, exec_command, handle_wrapper_signals, name_program,
     protect_command_party, restart_with_secret, run_command_console_helper, run_foreground_job,
     signal_command_group, start_in_own_group, stop_signal_number, take_inherited_secret,
-    wraps_relayed_command,
 };
 #[cfg(unix)]
 pub use posix::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};
@@ -621,7 +620,7 @@ pub use terminal::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use test_program::{harness_test_name, pass_through_start, terminal_taking_start};
-pub use tool_memory_cap::TOOL_MEMORY_CAP_ENFORCEABLE;
+pub use tool_memory_cap::{ToolMemoryCap, limit_tool_memory, tool_memory_cap_enforceable};
 #[cfg(not(target_os = "linux"))]
 pub use user_namespace::can_create_user_namespace;
 pub use volume::{
@@ -666,9 +665,8 @@ pub use windows::command_party::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wait::{
-    COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, RUNS_COMMAND_WRAPPER,
+    COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, USES_COMMAND_GROUPS,
     WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, run_command_console_helper, run_relayed_terminal,
-    wraps_relayed_command,
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{

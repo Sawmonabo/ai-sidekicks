@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_platforms::{WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, wraps_relayed_command};
+use sidekicks_platforms::WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN;
 use sidekicks_policy::shell_commands::PROVIDER_LINE_SHELLS;
 use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::port::command_capture::{
@@ -227,11 +227,7 @@ impl CodexExecRelay {
         let window_command = compose_window_command(&read.argv);
         if let Some(Value::Object(params)) = message.get_mut("params") {
             let is_wrapped = match &started {
-                Some((command, false))
-                    if executor.runs_in_distribution() || wraps_relayed_command(read.tty) =>
-                {
-                    self.wrap_relayed_start(params, &executor, command).await
-                }
+                Some((command, false)) => self.wrap_relayed_start(params, &executor, command).await,
                 _ => false,
             };
             if !is_wrapped {

@@ -32,8 +32,8 @@ use crate::posix::terminal::posix_signal;
 use crate::posix::terminal::pty::Pty;
 use crate::terminal::TerminalSignal;
 
-/// Whether a provider can set the wrapper as its shell-command prefix.
-pub const RUNS_COMMAND_WRAPPER: bool = true;
+/// Whether the wrapper leads a separate process group for each piped command.
+pub const USES_COMMAND_GROUPS: bool = true;
 
 /// Whether the executor's stop reaches a relayed wrapper's separate command session.
 pub const EXECUTOR_STOPS_RELAYED_COMMAND_TREE: bool = false;
@@ -61,11 +61,6 @@ pub(crate) struct TerminalOutputWatch {
 #[must_use = "the standard input stays raw until it is left"]
 pub(crate) struct RawStandardInput {
     settings: Termios,
-}
-
-/// Whether the command wrapper supports a start with the given terminal setting.
-pub const fn wraps_relayed_command(_has_terminal: bool) -> bool {
-    true
 }
 
 /// No command console helper runs on this system; always returns `None`.

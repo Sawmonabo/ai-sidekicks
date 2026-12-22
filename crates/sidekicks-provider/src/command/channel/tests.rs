@@ -407,7 +407,10 @@ async fn a_forgotten_party_leaves_no_request_and_a_closed_channel_no_folder() {
         .await
         .expect("the party's place reads")
         .expect("the party is admitted");
-    for request in [super::DaemonRequest::Go {}, super::DaemonRequest::Stop {}] {
+    for request in [
+        super::DaemonRequest::Go { memory_group: None },
+        super::DaemonRequest::Stop {},
+    ] {
         channel
             .send_request(party_id, &request)
             .await

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::command::CommandId;
-use sidekicks_platforms::wraps_relayed_command;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_workspace::git::process::environment::NO_PROMPT_ENVIRONMENT;
@@ -94,24 +93,19 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
     assert!(relay.relayed_command(session_id, &command_id()).is_some());
     session_start.abort();
 
-    if !wraps_relayed_command(false) {
-        let pipe_start = tokio::spawn(relay.forward_process_start(
-            executor,
-            start(3, THREAD, "call-pipe", "9-pipe", false),
-            true,
-            None,
-        ));
-        let unwrapped = fake.next_sent().await;
-        assert_eq!(
-            unwrapped["params"]["argv"],
-            json!(["/usr/bin/git", "fetch"])
-        );
-        assert_eq!(unwrapped["params"]["pipeStdin"], true);
-        fake.write(&json!({
-            "id": unwrapped["id"],
-            "error": { "code": -32603, "message": "spawn failed" },
-        }))
-        .await;
-        pipe_start.await.expect("the piped start is passed on");
-    }
+    let pipe_start = tokio::spawn(relay.forward_process_start(
+        executor,
+        start(3, THREAD, "call-pipe", "9-pipe", false),
+        true,
+        None,
+    ));
+    let piped = fake.next_sent().await;
+    assert_eq!(piped["params"]["argv"][0], wrapped["params"]["argv"][0]);
+    assert_eq!(piped["params"]["pipeStdin"], true);
+    fake.write(&json!({
+        "id": piped["id"],
+        "error": { "code": -32603, "message": "spawn failed" },
+    }))
+    .await;
+    pipe_start.await.expect("the piped start is passed on");
 }

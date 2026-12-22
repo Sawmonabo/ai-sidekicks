@@ -17,8 +17,8 @@ use windows_sys::Win32::Security::{
     CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_ACCESS_MASK, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_ACCESS_MASK, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenRestrictedSids, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -49,37 +49,7 @@ impl ProcessUser {
 
     /// The user the token of the open process names. Fails if its token or user cannot be read.
     pub(crate) fn of_process(process: BorrowedHandle<'_>) -> io::Result<Self> {
-        let token = open_process_token(process, TOKEN_QUERY)?;
-        let mut length = 0_u32;
-        // SAFETY: a null buffer of length 0 asks only for the length, which the call writes.
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                std::ptr::null_mut(),
-                0,
-                &raw mut length,
-            )
-        };
-        let mut record = vec![
-            0_u64;
-            usize::try_from(length)
-                .map_err(io::Error::other)?
-                .div_ceil(8)
-        ];
-        // SAFETY: the buffer is live, writable and at least `length` bytes long.
-        if unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                record.as_mut_ptr().cast(),
-                length,
-                &raw mut length,
-            )
-        } == FALSE
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let record = read_token_information(process, TokenUser)?;
         Ok(Self { record })
     }
 
@@ -209,4 +179,57 @@ pub(crate) fn open_process_token(
     }
     // SAFETY: a successful call opens the token handle and transfers ownership to the caller.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw_token) })
+}
+
+/// Reads a queryable token record into aligned storage. Pointers in the record live only as
+/// long as this buffer. Returns the system error when the token cannot be read.
+pub(crate) fn read_token_information(
+    process: BorrowedHandle<'_>,
+    information: TOKEN_INFORMATION_CLASS,
+) -> io::Result<Vec<u64>> {
+    let token = open_process_token(process, TOKEN_QUERY)?;
+    let mut length = 0_u32;
+    // SAFETY: a null buffer of length 0 asks only for the length, which the call writes.
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            information,
+            std::ptr::null_mut(),
+            0,
+            &raw mut length,
+        )
+    };
+    let mut record = vec![
+        0_u64;
+        usize::try_from(length)
+            .map_err(io::Error::other)?
+            .div_ceil(8)
+    ];
+    // SAFETY: the buffer is live, writable and at least `length` bytes long.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            information,
+            record.as_mut_ptr().cast(),
+            length,
+            &raw mut length,
+        )
+    } == FALSE
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(record)
+}
+
+/// One restricting SID, if the launcher has a restricted token. Its second access check
+/// needs an explicit grant to a SID from this list.
+pub(crate) fn restricting_sid(process: BorrowedHandle<'_>) -> io::Result<Option<String>> {
+    let record = read_token_information(process, TokenRestrictedSids)?;
+    let groups = record.as_ptr().cast::<TOKEN_GROUPS>();
+    // SAFETY: even the empty Windows group record has a count at offset zero.
+    if unsafe { (*groups).GroupCount } == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the nonempty result contains the first group and its SID in this buffer.
+    sid_text(unsafe { (*groups).Groups[0].Sid }).map(Some)
 }

@@ -1,7 +1,7 @@
 //! Windows command-wrapper console, process exits and platform-specific operations.
 
 mod console;
-mod launch;
+pub(super) mod launch;
 
 pub(crate) use console::{capture_command_console, run_command_console};
 
@@ -14,9 +14,12 @@ use std::time::Duration;
 use crate::Pty;
 use crate::terminal::TerminalSignal;
 
-/// Replaces no process. Always answers `Unsupported`.
-pub fn exec_command(_command: &mut Command) -> io::Error {
-    unwrapped()
+/// Runs the non-tool shell line directly, preserving its full exit code.
+pub fn exec_command(command: &mut Command) -> io::Error {
+    match command.status() {
+        Ok(status) => crate::windows::child_command::exit_with_child_status(status),
+        Err(error) => error,
+    }
 }
 
 /// Names no program. Always fails with `Unsupported`.

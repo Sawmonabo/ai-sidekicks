@@ -19,15 +19,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sidekicks_platforms::{
-    POSIX_SHELL, RUNS_COMMAND_WRAPPER, TerminalSignal, end_as_child_ended, end_by_stop_signal,
+    POSIX_SHELL, TerminalSignal, USES_COMMAND_GROUPS, end_as_child_ended, end_by_stop_signal,
     exec_command, handle_wrapper_signals, name_program, read_child_exit, read_descriptor_path,
     reap_taken_in_orphans_except, run_foreground_job, signal_command_group, start_in_own_group,
-    stop_signal_number, take_in_orphans, wait_for_exit, wraps_relayed_command,
+    stop_signal_number, take_in_orphans, wait_for_exit,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::standard_error::write_error_line;
 
-use self::terminal::run_in_terminal;
+use self::terminal::{run_in_terminal, run_observed};
 use crate::command::channel::party::{
     ChannelParty, PartyRecords, PartyRequests, PartyStart, RequestError, own_arguments,
 };
@@ -101,7 +101,10 @@ type SharedState = Arc<Mutex<CommandState>>;
 /// How the wrapper's wait for the daemon's `go` ended.
 enum GoWait {
     /// The command runs: covered where the daemon answered `go`.
-    Go { is_covered: bool },
+    Go {
+        is_covered: bool,
+        memory_group: Option<String>,
+    },
     /// The daemon's stop came first, so the command never runs.
     Stopped,
 }
@@ -140,14 +143,6 @@ pub(crate) fn run_command_wrapper_with(
         );
         return ExitCode::from(64);
     };
-    let is_supported = match &form {
-        WrapperForm::Relayed { is_tty, .. } => wraps_relayed_command(*is_tty),
-        WrapperForm::Line(_) | WrapperForm::Inner { .. } => RUNS_COMMAND_WRAPPER,
-    };
-    if !is_supported {
-        write_error_line("sidekicks-command-wrapper takes only relayed terminal commands here");
-        return ExitCode::from(64);
-    }
     match form {
         WrapperForm::Line(line) => {
             let agent_command = std::env::var(COMMAND_PROVIDER_VARIABLE)
@@ -202,9 +197,8 @@ fn run_line_command(
     line: &OsStr,
     command: String,
 ) -> ExitCode {
-    let (records, mut requests) = join_channel(process_arguments, false);
-    let state = Arc::new(Mutex::new(CommandState::NotStarted));
-    pass_signals_to_group(&state, &records);
+    let (records, requests) = join_channel(process_arguments, false);
+    let state = command_group(&records);
     let stdout_path = read_descriptor_path(io::stdout()).ok();
     send_record(
         &records,
@@ -214,20 +208,56 @@ fn run_line_command(
             process: None,
         },
     );
+    run_piped(
+        shell_line(shell, line),
+        None,
+        state.as_ref(),
+        &records,
+        requests,
+    )
+}
+
+fn command_group(records: &SharedRecords) -> Option<SharedState> {
+    USES_COMMAND_GROUPS.then(|| {
+        let state = Arc::new(Mutex::new(CommandState::NotStarted));
+        pass_signals_to_group(&state, records);
+        state
+    })
+}
+
+fn run_piped(
+    command: Command,
+    arg0: Option<&OsStr>,
+    state: Option<&SharedState>,
+    records: &SharedRecords,
+    mut requests: Option<PartyRequests>,
+) -> ExitCode {
+    let Some(state) = state else {
+        return run_observed(
+            sidekicks_platforms::RelayedTerminalCommand {
+                command: &command,
+                argument_zero: arg0,
+                restart: None,
+                memory_group: None,
+            },
+            records,
+            requests,
+        );
+    };
     if let Some(requests) = requests.as_mut() {
-        match wait_for_go(requests, &records) {
-            GoWait::Go { is_covered } => {
-                send_record(&records, &PartyRecord::Began { is_covered });
+        match wait_for_go(requests, records) {
+            GoWait::Go { is_covered, .. } => {
+                send_record(records, &PartyRecord::Began { is_covered });
             }
             GoWait::Stopped => {
-                // Held while it ends, so a signal's `Exited` never follows the `Stopped`.
-                let _state = lock(&state);
-                send_record(&records, &PartyRecord::Stopped {});
+                // A signal's exit must not follow the stop.
+                let _state = lock(state);
+                send_record(records, &PartyRecord::Stopped {});
                 return end_as_stopped();
             }
         }
     }
-    run_child(shell_line(shell, line), &state, &records, requests)
+    run_child(command, state, records, requests)
 }
 
 /// Reports a relayed command by its process handle, then runs it in the requested terminal or
@@ -241,11 +271,11 @@ fn run_relayed_command(
     words: &[OsString],
 ) -> ExitCode {
     let (records, requests) = join_channel(process_arguments, is_tty);
-    let state = (!is_tty).then(|| {
-        let state = Arc::new(Mutex::new(CommandState::NotStarted));
-        pass_signals_to_group(&state, &records);
-        state
-    });
+    let state = if is_tty {
+        None
+    } else {
+        command_group(&records)
+    };
     send_record(
         &records,
         &PartyRecord::Starting {
@@ -258,16 +288,23 @@ fn run_relayed_command(
             process: Some(process.to_owned()),
         },
     );
-    match state {
-        Some(state) => run_child(word_command(arg0, words), &state, &records, requests),
-        None => run_in_terminal(
+    if is_tty {
+        run_in_terminal(
             process_arguments,
             inner_program,
             arg0,
             words,
             &records,
             requests,
-        ),
+        )
+    } else {
+        run_piped(
+            word_command(arg0, words),
+            arg0,
+            state.as_ref(),
+            &records,
+            requests,
+        )
     }
 }
 
@@ -338,7 +375,8 @@ fn named_shell(variable: &str) -> PathBuf {
 /// `<shell> -c <line>`, run under the shell's file name, without the party's secret variable.
 fn shell_line(shell: &Path, line: &OsStr) -> Command {
     let mut command = Command::new(shell);
-    if let Some(name) = shell.file_name()
+    if USES_COMMAND_GROUPS
+        && let Some(name) = shell.file_name()
         && let Err(error) = name_program(&mut command, name)
     {
         write_error_line(&format!(
@@ -356,7 +394,8 @@ fn word_command(arg0: Option<&OsStr>, words: &[OsString]) -> Command {
         .split_first()
         .expect("a form's words were read with a program first");
     let mut command = Command::new(program);
-    if let Some(arg0) = arg0
+    if USES_COMMAND_GROUPS
+        && let Some(arg0) = arg0
         && let Err(error) = name_program(&mut command, arg0)
     {
         write_error_line(&format!(
@@ -515,7 +554,12 @@ fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords
     let mut deadline = Some(Instant::now() + GO_WAIT);
     loop {
         match requests.next_request(deadline) {
-            Ok(Some(DaemonRequest::Go {})) => return GoWait::Go { is_covered: true },
+            Ok(Some(DaemonRequest::Go { memory_group })) => {
+                return GoWait::Go {
+                    is_covered: true,
+                    memory_group,
+                };
+            }
             Ok(Some(DaemonRequest::Acknowledged {})) => deadline = None,
             Ok(Some(DaemonRequest::Stop {})) => return GoWait::Stopped,
             Ok(Some(DaemonRequest::Answer { .. })) => {}
@@ -524,7 +568,10 @@ fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords
                     "sidekicks-command-wrapper: the daemon did not answer in time, so the command \
                      runs uncovered",
                 );
-                return GoWait::Go { is_covered: false };
+                return GoWait::Go {
+                    is_covered: false,
+                    memory_group: None,
+                };
             }
             Err(RequestError::Unreadable(error)) => {
                 note(records, &format!("lost a request from the daemon: {error}"));
@@ -534,7 +581,10 @@ fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords
                     "sidekicks-command-wrapper could not read its requests, so the command \
                      runs uncovered: {error}"
                 ));
-                return GoWait::Go { is_covered: false };
+                return GoWait::Go {
+                    is_covered: false,
+                    memory_group: None,
+                };
             }
         }
     }
@@ -625,7 +675,7 @@ fn follow_stops(
                     Ok(
                         Some(
                             DaemonRequest::Acknowledged {}
-                            | DaemonRequest::Go {}
+                            | DaemonRequest::Go { .. }
                             | DaemonRequest::Answer { .. },
                         )
                         | None,

@@ -14,7 +14,8 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{
-    FileAppendWatch, FolderArrivalWatch, InputTerminal, PinnedProcess, Spawner, pin_child_process,
+    FileAppendWatch, FolderArrivalWatch, InputTerminal, PinnedProcess, Spawner, limit_tool_memory,
+    pin_child_process,
 };
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -71,6 +72,7 @@ pub(super) enum Operation {
     Bind(Uuid),
     Send(PartyId, DaemonRequest),
     Hold(PartyId),
+    LimitMemory(PartyId, u64),
     Tail(PartyId),
     Forget(PartyId),
     Close,
@@ -158,6 +160,16 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                 }
                 Operation::Send(party, request) => {
                     entry.channel.send_request(party, &request).await?
+                }
+                Operation::LimitMemory(party, bytes) => {
+                    let wrapper = entry
+                        .channel
+                        .party_process(party)
+                        .ok_or(io::ErrorKind::NotFound)?;
+                    drop(entry);
+                    let cap = limit_tool_memory(wrapper, bytes).await?;
+                    stream.reply(&cap.group).await?;
+                    return stream.reply(&cap.stopped.await?).await;
                 }
                 Operation::Hold(party) => {
                     let Some(pins) = entry.channel.read_command_parties(party) else {

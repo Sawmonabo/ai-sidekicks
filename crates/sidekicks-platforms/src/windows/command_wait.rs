@@ -39,8 +39,8 @@ const UNKNOWN_INPUT: RelayedInputWait = RelayedInputWait {
     is_waiting: false,
     should_mask_input: true,
 };
-/// Whether a provider can set the wrapper as its shell-command prefix.
-pub const RUNS_COMMAND_WRAPPER: bool = false;
+/// Whether the wrapper leads a separate process group for each piped command.
+pub const USES_COMMAND_GROUPS: bool = false;
 
 /// The executor's stop reaches the wrapper and its inner console through its job.
 pub const EXECUTOR_STOPS_RELAYED_COMMAND_TREE: bool = true;
@@ -79,13 +79,8 @@ struct ProbeReading {
     error: Option<io::Error>,
 }
 
-/// Whether the command wrapper supports a start with the given terminal setting.
-pub const fn wraps_relayed_command(has_terminal: bool) -> bool {
-    has_terminal
-}
-
 /// Runs the relayed command in a nested console and reports its leader's exit and input state.
-/// Returns `None` for a pre-start stop. Startup or forwarding failures are returned as errors.
+/// Piped starts bypass the console. Startup and forwarding errors reach the caller.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "the shared signature takes ownership of the restart callback used on POSIX"
@@ -93,13 +88,18 @@ pub const fn wraps_relayed_command(has_terminal: bool) -> bool {
 pub fn run_relayed_terminal(
     command: RelayedTerminalCommand<'_>,
     observer: &Arc<dyn RelayedTerminalObserver>,
-) -> io::Result<Option<ExitStatus>> {
+) -> io::Result<ExitStatus> {
+    if command.restart.is_none() {
+        return crate::windows::command_wrapper::launch::run_piped(
+            command.command,
+            command.argument_zero,
+            command.memory_group.as_deref(),
+            observer,
+        );
+    }
     let observes_input = observer.observes_input();
     if observes_input {
         observer.input_read(RelayedTerminalReading::InputWait(UNKNOWN_INPUT));
-    }
-    if !observer.can_start() {
-        return Ok(None);
     }
     let observed = observes_input.then(|| Arc::new(Observation::new()));
     let mut observing = None;
@@ -108,6 +108,7 @@ pub fn run_relayed_terminal(
     let status = run_command_console(
         command.command,
         command.argument_zero,
+        command.memory_group.as_deref(),
         |process_id| {
             observer.started();
             if let Some(observed) = &observed {
@@ -155,7 +156,7 @@ pub fn run_relayed_terminal(
             observer.warn(&format!("the command console observation failed: {error}"));
         }
     }
-    status.map(Some)
+    status
 }
 
 /// Runs the private console observer, or returns `None` for arguments to other program modes.

@@ -10,8 +10,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::{
-    PathRules, ProgramStart, RUNS_COMMAND_WRAPPER, Spawner, StandInAnswer, StandInProgram,
-    has_file_mode, real_path, this_process, write_stand_in_program,
+    PathRules, ProgramStart, Spawner, StandInAnswer, StandInProgram, has_file_mode, real_path,
+    this_process, write_stand_in_program,
 };
 use sidekicks_provider::account::registry::{
     PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY, ProviderAccountRegistry,
@@ -79,9 +79,6 @@ impl ClaudeProcessListener for NoSession {
 // the channel itself.
 #[tokio::test]
 async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor() {
-    if !RUNS_COMMAND_WRAPPER {
-        return;
-    }
     let folder = tempfile::tempdir().expect("a test folder");
     let (wrapper_program, askpass_program) = link_command_helpers(folder.path());
     let spawner = Spawner::new(Handle::current()).expect("a spawner");

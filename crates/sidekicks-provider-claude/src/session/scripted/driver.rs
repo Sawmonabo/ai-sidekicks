@@ -22,7 +22,6 @@ use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::channel::test_support::link_command_helpers;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
@@ -341,11 +340,9 @@ impl ScriptedDriver {
     /// Records running commands and installs the real helper links where Claude Code uses
     /// a channel.
     pub(crate) fn register_running_commands(&self) {
-        if RUNS_COMMAND_WRAPPER {
-            drop(link_command_helpers(&program_link_folder(
-                &self.services.data_folder,
-            )));
-        }
+        drop(link_command_helpers(&program_link_folder(
+            &self.services.data_folder,
+        )));
         self.services
             .ports
             .command_output

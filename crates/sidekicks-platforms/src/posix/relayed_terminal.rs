@@ -64,7 +64,7 @@ type SharedTail = Arc<(Mutex<OutputTail>, Condvar)>;
 pub fn run_relayed_terminal(
     command: RelayedTerminalCommand<'_>,
     observer: &Arc<dyn RelayedTerminalObserver>,
-) -> io::Result<Option<ExitStatus>> {
+) -> io::Result<ExitStatus> {
     let window = match read_standard_input_window_size() {
         Ok(window) => window.unwrap_or(FALLBACK_WINDOW),
         Err(error) => {
@@ -72,7 +72,7 @@ pub fn run_relayed_terminal(
             FALLBACK_WINDOW
         }
     };
-    let restart = (command.restart)()?;
+    let restart = command.restart.expect("terminal commands have a restart")()?;
     let terminal = Arc::new(start_inner_terminal(
         &restart.program,
         &restart.argument_zero,
@@ -198,7 +198,7 @@ pub fn run_relayed_terminal(
     }
     let status = status?;
     observer.exited(status);
-    Ok(Some(status))
+    Ok(status)
 }
 
 /// Copies what is typed into the provider's terminal into the command's, on a thread of its own.

@@ -232,14 +232,7 @@ fn start_protected_party(
             ));
         }
         let environment = compose_environment_block(&variables)?;
-        let [input, output, errors] = {
-            let [input, output, errors] = STANDARD_HANDLES;
-            [
-                duplicate_standard(input)?,
-                duplicate_standard(output)?,
-                duplicate_standard(errors)?,
-            ]
-        };
+        let [input, output, errors] = duplicate_standard_handles()?;
         let streams = [input.as_handle(), output.as_handle(), errors.as_handle()];
         let mut inherited = Vec::with_capacity(5);
         inherited.extend([pipe.as_handle(), streams[0], streams[1], streams[2]]);
@@ -402,6 +395,16 @@ fn create_private_pipe(capacity: usize) -> io::Result<(OwnedHandle, OwnedHandle)
             OwnedHandle::from_raw_handle(writer),
         )
     })
+}
+
+/// Duplicates the inherited standard streams for a child's explicit handle list.
+pub(super) fn duplicate_standard_handles() -> io::Result<[OwnedHandle; 3]> {
+    let [input, output, errors] = STANDARD_HANDLES;
+    Ok([
+        duplicate_standard(input)?,
+        duplicate_standard(output)?,
+        duplicate_standard(errors)?,
+    ])
 }
 
 fn duplicate_standard(stream: STD_HANDLE) -> io::Result<OwnedHandle> {

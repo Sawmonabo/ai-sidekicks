@@ -45,13 +45,13 @@ fn every_request_of_a_listing_comes_in_order_and_a_gone_one_is_passed_over() {
             .expect("the watch holds")
             .expect("a request comes")
     };
-    write(1, &DaemonRequest::Go {});
+    write(1, &DaemonRequest::Go { memory_group: None });
     write(2, &DaemonRequest::Stop {});
-    assert_eq!(next(), DaemonRequest::Go {});
+    assert_eq!(next(), DaemonRequest::Go { memory_group: None });
     assert_eq!(next(), DaemonRequest::Stop {});
-    write(3, &DaemonRequest::Go {});
+    write(3, &DaemonRequest::Go { memory_group: None });
     write(4, &DaemonRequest::Stop {});
-    assert_eq!(next(), DaemonRequest::Go {});
+    assert_eq!(next(), DaemonRequest::Go { memory_group: None });
     std::fs::remove_file(requests_folder.join(record_name(party, 4)))
         .expect("the listed request is removed");
     write(

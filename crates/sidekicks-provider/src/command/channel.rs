@@ -32,6 +32,7 @@ pub mod endpoint;
 mod files;
 pub mod follower;
 pub(crate) mod guest;
+pub(super) mod memory;
 pub(crate) mod party;
 pub mod records;
 pub mod stop;
@@ -147,7 +148,10 @@ pub enum DaemonRequest {
     /// change is captured, so the wrapper waits for it with no deadline of its own.
     Acknowledged {},
     /// The wrapper may start its command.
-    Go {},
+    Go {
+        /// A memory job the wrapper must attach to the new process before it runs.
+        memory_group: Option<String>,
+    },
     /// The askpass's answer.
     Answer {
         /// The text the person typed; empty for the end of input.

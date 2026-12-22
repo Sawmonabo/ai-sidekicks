@@ -101,7 +101,7 @@ pub(crate) async fn capture_command_console(
                 num_cols: 512,
                 ..REDIRECTED_SIZE
             })?;
-            let launched = launch::start(&command, None, console.handle)?;
+            let launched = launch::start(&command, None, Some(console.handle), None)?;
             Ok::<_, io::Error>((console, input, output, launched))
         })
         .await??;
@@ -130,6 +130,7 @@ pub(crate) async fn capture_command_console(
 pub(crate) fn run_command_console(
     command: &Command,
     argument_zero: Option<&OsStr>,
+    memory_group: Option<&str>,
     on_started: impl FnOnce(u32),
     on_ended: impl FnOnce(ExitStatus),
     on_activity: impl Fn() + Send + Sync + 'static,
@@ -161,8 +162,7 @@ pub(crate) fn run_command_console(
     })?;
     let mut output = OutputCopy { thread, writes };
     let result = relay(
-        command,
-        argument_zero,
+        |handle| launch::start(command, argument_zero, Some(handle), memory_group),
         on_started,
         report_exit,
         &mut console,
@@ -185,8 +185,7 @@ pub(crate) fn run_command_console(
 }
 
 fn relay(
-    command: &Command,
-    argument_zero: Option<&OsStr>,
+    start: impl FnOnce(HPCON) -> io::Result<launch::ConsoleCommand>,
     on_started: impl FnOnce(u32),
     report_exit: impl FnOnce(ExitStatus) -> io::Result<()>,
     console: &mut PseudoConsole,
@@ -198,7 +197,7 @@ fn relay(
         thread,
         job,
         id,
-    } = launch::start(command, argument_zero, console.handle)?;
+    } = start(console.handle)?;
     let mut input = start_input()?;
     on_started(id);
     // SAFETY: the thread is the main thread of our suspended command.

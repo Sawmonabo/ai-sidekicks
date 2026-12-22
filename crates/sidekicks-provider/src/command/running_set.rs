@@ -19,16 +19,19 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::elapsed::elapsed_ms_since;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::session::appender::SessionEventAppender;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::command::channel::PartyId;
 use crate::command::channel::endpoint::CommandEndpoint;
+use crate::command::channel::memory::ToolMemoryLimits;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::waiting_checks::WaitingState;
 use crate::driver::contract::ProviderDriver;
@@ -102,6 +105,8 @@ pub(crate) struct PromptAnswer(Option<Box<dyn FnOnce(String) + Send>>);
 
 /// The running commands of every session, and what their subscribers read.
 pub struct RunningCommandSets {
+    /// The service listening for a command to request its limit.
+    pub(super) memory_cap: Option<ToolMemoryLimits>,
     sessions: Arc<Mutex<HashMap<SessionId, SessionCommands>>>,
     binding_of: SessionBindingLookup,
     endings: Arc<dyn CommandEndingAppender>,
@@ -204,10 +209,25 @@ impl RunningCommandSets {
     /// on; `binding_of` answers the binding a session runs on now, which its commands' acts go to.
     pub fn new(binding_of: SessionBindingLookup, endings: Arc<dyn CommandEndingAppender>) -> Self {
         Self {
+            memory_cap: None,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             binding_of,
             endings,
         }
+    }
+
+    /// Reads the configured memory cap at each command start and records system notices.
+    #[must_use]
+    pub fn with_memory_cap(
+        mut self,
+        appender: Arc<SessionEventAppender>,
+        read: impl Fn() -> Option<SafeInt<1>> + Send + Sync + 'static,
+    ) -> Self {
+        self.memory_cap = Some(ToolMemoryLimits {
+            appender,
+            read: Box::new(read),
+        });
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, SessionCommands>> {

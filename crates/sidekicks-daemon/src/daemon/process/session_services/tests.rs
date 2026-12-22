@@ -344,12 +344,14 @@ async fn fixture() -> Fixture {
     )));
     let read_damaged_from_sequence: Arc<DamagedFromSequenceReader> =
         Arc::new(|_: &SessionId| None::<i64>);
-    let configuration = ConfigurationStore::open(Arc::clone(&log.writer), Arc::clone(&reads))
-        .await
-        .expect("the configuration opens");
+    let configuration = Arc::new(
+        ConfigurationStore::open(Arc::clone(&log.writer), Arc::clone(&reads))
+            .await
+            .expect("the configuration opens"),
+    );
     let token_limits = PortRegistration::new("run token limits");
     token_limits
-        .register(Arc::new(configuration) as Arc<dyn RunTokenLimitReader>)
+        .register(Arc::clone(&configuration) as Arc<dyn RunTokenLimitReader>)
         .expect("a new registration takes its port");
     let token_limits = Arc::new(token_limits);
     let (first_observations, mcp_first_observations) = open_first_observation_drain(
@@ -357,6 +359,7 @@ async fn fixture() -> Fixture {
     )
     .await;
     let session = build_session_services(SessionServiceStart {
+        configuration,
         resumed_runs: Arc::new(sidekicks_std::port_registration::PortRegistration::new(
             "resumed runs",
         )),

@@ -94,7 +94,10 @@ impl InputWaitReader for NoTerminals {
 
 /// The requests a wrapper is answered, in order: its acknowledgment, then `go`.
 fn acknowledged_and_go() -> Vec<DaemonRequest> {
-    vec![DaemonRequest::Acknowledged {}, DaemonRequest::Go {}]
+    vec![
+        DaemonRequest::Acknowledged {},
+        DaemonRequest::Go { memory_group: None },
+    ]
 }
 
 /// A party this test starts, its keys and its id, its own party under it holding `nested` where

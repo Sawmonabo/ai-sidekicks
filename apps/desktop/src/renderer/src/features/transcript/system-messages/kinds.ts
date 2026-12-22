@@ -42,6 +42,7 @@ import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
 import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import {
+  formatByteQuantity,
   formatCompactCount,
   formatCount,
   formatUsdMicros,
@@ -97,6 +98,8 @@ export type SystemMessageKind =
   | "step-limit"
   | "spend-limit"
   | "token-limit"
+  | "tool-memory-cap-reached"
+  | "tool-memory-cap-unavailable"
   | "exchange-ended"
   | "spend-interrupted"
   | "voice-started"
@@ -230,6 +233,26 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       return {
         label: `Token limit reached · ${formatCompactCount(tokenLimit)}`,
         limit: { kind: "tokens", sessionId },
+      };
+    },
+  },
+  "tool-memory-cap-reached": {
+    noticeKind: "toolMemoryCapReached",
+    tone: "caution",
+    read: (row) => {
+      const { command, capBytes } = row.payload as unknown as Notice<"toolMemoryCapReached">;
+      return {
+        label: `Stopped at the ${formatByteQuantity(capBytes).text} memory cap · ${command}`,
+      };
+    },
+  },
+  "tool-memory-cap-unavailable": {
+    noticeKind: "toolMemoryCapUnavailable",
+    tone: "caution",
+    read: (row) => {
+      const { command, capBytes } = row.payload as unknown as Notice<"toolMemoryCapUnavailable">;
+      return {
+        label: `Couldn’t apply the ${formatByteQuantity(capBytes).text} memory cap · ${command}`,
       };
     },
   },

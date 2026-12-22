@@ -13,6 +13,7 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_platforms::{Spawner, tool_memory_cap_enforceable};
 
 use crate::daemon::configuration::{
     ConfigurationChange, ConfigurationError, ConfigurationStore, DaemonConfiguration,
@@ -22,8 +23,8 @@ use crate::daemon::configuration::{
 pub(crate) struct ConfigMethodsDeps {
     /// The configuration store.
     pub(crate) configuration: Arc<ConfigurationStore>,
-    /// Whether this operating system lets the service enforce the tool-process memory cap.
-    pub(crate) tool_memory_cap_enforceable: bool,
+    /// Starts the native capability check on the first settings request.
+    pub(crate) spawner: Spawner,
     /// The folder raw provider messages are written to.
     pub(crate) provider_messages_path: FilesystemPath,
 }
@@ -36,21 +37,38 @@ pub(crate) fn register_config_methods(
 ) -> Result<(), RegistrationError> {
     let deps = Arc::new(deps);
     let reading = Arc::clone(&deps);
+    let capability = Arc::new(tokio::sync::OnceCell::new());
+    let read_capability = Arc::clone(&capability);
     registry.register::<DaemonConfigRead, _>(
         move |_: EmptyPayload, _context: HandlerContext| {
             let deps = Arc::clone(&reading);
-            async move { Ok(daemon_config_of(&deps, &deps.configuration.current())) }.boxed()
+            let capability = Arc::clone(&read_capability);
+            async move {
+                let enforceable = capability
+                    .get_or_init(|| tool_memory_cap_enforceable(&deps.spawner))
+                    .await;
+                Ok(daemon_config_of(
+                    &deps,
+                    &deps.configuration.current(),
+                    *enforceable,
+                ))
+            }
+            .boxed()
         },
     )?;
     registry.register::<DaemonConfigUpdate, _>(
         move |request: DaemonConfigUpdateRequest, _context: HandlerContext| {
             let deps = Arc::clone(&deps);
+            let capability = Arc::clone(&capability);
             async move {
+                let enforceable = capability
+                    .get_or_init(|| tool_memory_cap_enforceable(&deps.spawner))
+                    .await;
                 let configuration = deps
                     .configuration
                     .update(ConfigurationChange::Setting(&request))
                     .await?;
-                Ok(daemon_config_of(&deps, &configuration))
+                Ok(daemon_config_of(&deps, &configuration, *enforceable))
             }
             .boxed()
         },
@@ -65,7 +83,11 @@ impl From<ConfigurationError> for HandlerError {
 }
 
 // The settings the wire reads, from the stored configuration and the two facts beside it.
-fn daemon_config_of(deps: &ConfigMethodsDeps, configuration: &DaemonConfiguration) -> DaemonConfig {
+fn daemon_config_of(
+    deps: &ConfigMethodsDeps,
+    configuration: &DaemonConfiguration,
+    tool_memory_cap_enforceable: bool,
+) -> DaemonConfig {
     DaemonConfig {
         workflow_listener_port: configuration.workflow_listener_port,
         run_time_limit_minutes: configuration.run_time_limit_minutes,
@@ -77,7 +99,7 @@ fn daemon_config_of(deps: &ConfigMethodsDeps, configuration: &DaemonConfiguratio
         package_cache_limit_bytes: configuration.package_cache_limit_bytes,
         record_traces: configuration.record_traces,
         record_provider_messages: configuration.record_provider_messages,
-        tool_memory_cap_enforceable: deps.tool_memory_cap_enforceable,
+        tool_memory_cap_enforceable,
         provider_messages_path: deps.provider_messages_path.clone(),
     }
 }
@@ -137,7 +159,8 @@ mod tests {
             &mut builder,
             ConfigMethodsDeps {
                 configuration,
-                tool_memory_cap_enforceable: false,
+                spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                    .expect("a spawner"),
                 provider_messages_path: FilesystemPath::new("/messages".to_owned())
                     .expect("the test's path is a path"),
             },
