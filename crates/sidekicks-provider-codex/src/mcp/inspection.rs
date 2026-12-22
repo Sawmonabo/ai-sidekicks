@@ -33,7 +33,8 @@ const LIST: &[&str] = &["list", "--json"];
 pub(super) struct ListedServer {
     /// The exact name Codex used for its decision.
     pub(super) name: String,
-    enabled: bool,
+    /// Whether Codex would start this declaration here.
+    pub(super) enabled: bool,
     disabled_reason: Option<String>,
     /// Codex's account-local credential state.
     pub(super) auth_status: Option<String>,

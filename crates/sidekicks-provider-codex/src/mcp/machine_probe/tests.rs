@@ -39,7 +39,6 @@ async fn a_refused_plugin_server_is_not_sent_and_reads_switched_off_at_once() {
             is_kept_out: true,
         }],
         switched_off_names: Vec::new(),
-        switched_off_plugin_keys: Vec::new(),
     };
     let began = Instant::now();
     let answering = async {

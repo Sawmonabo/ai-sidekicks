@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_provider::driver::mcp_server::read::{
@@ -14,7 +15,7 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 
 use crate::config_read::{CodexConfigRead, read_codex_config};
-use crate::mcp::config::attribution::{attribute_codex_mcp_servers, find_plugin_switch_offs};
+use crate::mcp::config::attribution::{attribute_codex_mcp_servers, plugin_switch_origin};
 use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
 use crate::mcp::config::server_entry::CodexServerTransport;
 use crate::session::errors::CodexError;
@@ -60,9 +61,19 @@ pub(crate) struct CodexMcpConfigReading {
     /// The binding each read's place loads under each name its config declares, and whether
     /// Codex's merge there switches it on.
     pub(crate) loaded_servers: Vec<CodexLoadedServer>,
-    /// The keys of the plugins any config layer names, `<plugin>@<marketplace>`, each a plugin of
-    /// the person's own Codex folder.
-    pub(crate) person_plugin_keys: Vec<String>,
+    /// Where each configured plugin switch was set, for a server Codex reports off.
+    pub(super) plugin_switch_origins: Vec<PluginSwitchOrigin>,
+}
+
+/// The config source of a server's switch at one read location.
+#[derive(Clone, Debug)]
+pub(super) struct PluginSwitchOrigin {
+    /// The plugin and its declared server.
+    pub(super) binding: McpServerBindingRef,
+    /// The folder whose effective config reported the source.
+    pub(super) root: Option<PlacedPath>,
+    /// Where Codex says the switch was set.
+    pub(super) origin: McpOverrideOrigin,
 }
 
 /// The binding one place's config loads under one name: an attached root's, or the person's home
@@ -140,13 +151,20 @@ pub(crate) async fn read_codex_mcp_config(
     }
     let mut reading = attribute_codex_mcp_servers(&reads);
     let folders: Vec<_> = roots.iter().map(|root| root.folder.as_path()).collect();
-    let mut servers = read_plugin_server_entries(connection, plugin_home, &folders).await?;
-    for server in &mut servers {
-        server.declaration.disabled_in = find_plugin_switch_offs(
-            &reads,
-            &server.plugin_key,
-            server.declaration.binding.server_name().as_str(),
-        );
+    let servers = read_plugin_server_entries(connection, plugin_home, &folders).await?;
+    for server in &servers {
+        let binding = &server.declaration.binding;
+        for read in &reads {
+            if let Some(origin) =
+                plugin_switch_origin(read, &server.plugin_key, binding.server_name().as_str())
+            {
+                reading.plugin_switch_origins.push(PluginSwitchOrigin {
+                    binding: binding.clone(),
+                    root: read.root.clone(),
+                    origin,
+                });
+            }
+        }
         if let Some(transport) = server.read_transport() {
             reading
                 .transports

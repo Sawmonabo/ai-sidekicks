@@ -24,7 +24,6 @@ use crate::app_server_protocol::{
     AskForApproval, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD, McpServerStatusDetail, SandboxMode,
     THREAD_START_METHOD, ThreadStartParams,
 };
-use crate::mcp::config::attribution::{PLUGINS_DEFAULT_KEY, PLUGINS_KEY};
 use crate::mcp::config::plugins::CodexPluginServer;
 use crate::mcp::config::server_name_at;
 use crate::mcp::config::{CodexMcpConfigReading, CodexMcpRoot};
@@ -49,9 +48,6 @@ pub(crate) struct CodexMcpProbeSite {
     /// The servers the person's config declares there that the probe does not read, switched off
     /// so they do not start.
     pub(crate) switched_off_names: Vec<McpServerName>,
-    /// The person's own plugins the config names, switched off with every other plugin so their
-    /// servers do not start.
-    pub(crate) switched_off_plugin_keys: Vec<String>,
 }
 
 /// One server the probe reads. It derives no `Debug`, since a sent entry holds credential values.
@@ -226,7 +222,6 @@ pub(crate) fn plan_codex_mcp_probe(
                 folder,
                 servers,
                 switched_off_names,
-                switched_off_plugin_keys: reading.person_plugin_keys.clone(),
             }
         })
         .collect()
@@ -385,11 +380,8 @@ pub(super) async fn start_probe_thread(
     Ok(thread_id)
 }
 
-// The conversation's config: every server it does not read switched off, each it reads switched
-// on by name or sent whole, an entry the requirements refuse never sent, and every plugin of the
-// person's own switched off, by its key and by the default the rest take, and the conversation
-// unloaded as soon as its connection drops. One object under each table, since a name may hold a
-// dot.
+// The probe sends selected plugin servers as standalone entries, so Codex need not load
+// the rest of the plugins. A single server table preserves names containing dots.
 fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
     let mut servers: Map<String, Value> = site
         .switched_off_names
@@ -410,13 +402,9 @@ fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
         };
         servers.insert(server.wire_name.as_str().to_owned(), entry);
     }
-    let plugins: Map<String, Value> = std::iter::once(PLUGINS_DEFAULT_KEY)
-        .chain(site.switched_off_plugin_keys.iter().map(String::as_str))
-        .map(|key| (key.to_owned(), json!({ ENTRY_SWITCH_MEMBER: false })))
-        .collect();
     Map::from_iter([
         (MCP_SERVERS_KEY.to_owned(), Value::Object(servers)),
-        (PLUGINS_KEY.to_owned(), Value::Object(plugins)),
+        ("features.plugins".to_owned(), Value::Bool(false)),
         compose_own_thread_unload(),
     ])
 }

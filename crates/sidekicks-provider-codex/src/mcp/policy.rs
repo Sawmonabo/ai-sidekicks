@@ -158,6 +158,17 @@ async fn apply(
             .named(name.as_str())
             .or_else(|| additional.iter().find(|s| s.name == name.as_str()))
             .filter(|server| server.at(transport));
+        if account.is_none()
+            && matches!(binding, McpServerBindingRef::Plugin { .. })
+            && server.is_some_and(|listed| !listed.enabled && listed.requirement().is_none())
+            && let Some(source) = reading
+                .plugin_switch_origins
+                .iter()
+                .find(|source| source.binding == *binding && source.root.as_ref() == root)
+            && !row.disabled_in.contains(&source.origin)
+        {
+            row.disabled_in.push(source.origin.clone());
+        }
         if selected
             && matches!(transport, CodexServerTransport::Url(_))
             && (matches!(binding, McpServerBindingRef::Plugin { .. }) || list.requires_identity)
