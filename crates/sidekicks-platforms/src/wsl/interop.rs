@@ -1,5 +1,5 @@
 //! The Windows program alongside the running daemon, used from a distribution whose server
-//! has stopped. The hand-off names only a distribution. No credential leaves its run folder.
+//! has stopped, and for service commands through the installed guest CLI.
 
 use std::io;
 
@@ -42,11 +42,54 @@ pub fn start_terminal_bridge() -> io::Result<()> {
 fn start_in_distribution() -> io::Result<()> {
     use std::process::{Command, Stdio};
 
-    use crate::linux::address_opening::can_reach_display;
-    use crate::run_folder::RUN_FOLDER_NAME;
-
     let distribution = std::env::var("WSL_DISTRO_NAME")
         .map_err(|_| io::Error::other("this terminal is outside WSL"))?;
+    let program = host_program()?;
+    let status = Command::new(program)
+        .args(["daemon", "bridge", "--distribution", &distribution])
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "the Windows CLI ended with {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs the host CLI for a daemon command issued through the installed Linux runtime. The
+/// scheduler's password prompt inherits the terminal directly. Native and isolated runs pass
+/// through unchanged, including Linux installations that happen to run inside WSL.
+pub fn run_host_daemon_command(
+    arguments: &[std::ffi::OsString],
+) -> io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(target_os = "linux")]
+    if arguments.first().is_some_and(|arg| arg == "daemon")
+        && !arguments.iter().any(|arg| {
+            arg == crate::ISOLATED_HOME_OPTION
+                || arg
+                    .to_string_lossy()
+                    .starts_with(&format!("{}=", crate::ISOLATED_HOME_OPTION))
+        })
+        && std::env::var_os("WSL_DISTRO_NAME").is_some()
+        && super::guest::runtime_data(&std::env::current_exe()?).is_some()
+    {
+        return std::process::Command::new(host_program()?)
+            .args(arguments)
+            .status()
+            .map(Some);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _arguments = arguments;
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn host_program() -> io::Result<std::path::PathBuf> {
+    use crate::linux::address_opening::can_reach_display;
+    use crate::run_folder::RUN_FOLDER_NAME;
+    use std::process::Command;
+
     if !can_reach_display(&[]) {
         return Err(io::Error::other(
             "This terminal cannot start Windows programs, so sidekicks cannot do this from here. \
@@ -80,17 +123,7 @@ fn start_in_distribution() -> io::Result<()> {
         .join(RUN_FOLDER_NAME)
         .join("run")
         .join(PROGRAM_FILE);
-    let program = linux_path(&std::fs::read_to_string(record)?)?;
-    let status = Command::new(program)
-        .args(["daemon", "bridge", "--distribution", &distribution])
-        .stdin(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "the Windows CLI ended with {status}"
-        )));
-    }
-    Ok(())
+    linux_path(&std::fs::read_to_string(record)?)
 }
 
 #[cfg(target_os = "linux")]

@@ -72,7 +72,15 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     fs::write(&store, b"the store before the restore").expect("written");
     let wal = sibling_path(&store, WRITE_AHEAD_LOG_SUFFIX);
     fs::write(&wal, b"the store's pending log").expect("written");
-    let refused = restore_backup(&home, &invalid_backup, &schema, false).await;
+    let refused = restore_backup(
+        &home,
+        &invalid_backup,
+        &schema,
+        false,
+        native_locations,
+        None,
+    )
+    .await;
     assert!(
         matches!(refused, Err(RestoreError::BackupDatabase { .. })),
         "{refused:?}"
@@ -95,11 +103,11 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &backups,
         &json!([{ "name": "agent-memory", "source": data_folder_name }]),
     );
-    let refused = restore_backup(&home, &backup, &schema, false).await;
+    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
     assert!(matches!(refused, Err(RestoreError::MirrorList(_))));
     assert!(!sibling_path(&store, STOP_INTENT_SUFFIX).exists());
     let held = DataFolderLock::take(&data_folder).expect("the test holds the data folder");
-    let refused = restore_backup(&home, &backup, &schema, false).await;
+    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
     assert!(matches!(refused, Err(RestoreError::Held(_))));
     drop(held);
     fs::write(home.join("blocked"), b"a file where a folder goes").expect("written");
@@ -107,7 +115,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &backups,
         &json!([{ "name": "agent-memory", "source": "blocked/agent-memory" }]),
     );
-    let refused = restore_backup(&home, &backup, &schema, false).await;
+    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
     assert!(
         matches!(refused, Err(RestoreError::Place { .. })),
         "{refused:?}"
@@ -127,7 +135,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
     mark_staged_database_ready(prior_repair, &store)
         .await
         .expect("an earlier repair was interrupted before publication");
-    restore_backup(&home, &backup, &schema, false)
+    restore_backup(&home, &backup, &schema, false, native_locations, None)
         .await
         .expect("the restore runs");
     assert!(!index.exists());
@@ -193,7 +201,7 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::create_dir_all(&intent_path).expect("a folder stands at the intent's path");
     fs::write(intent_path.join("held"), b"a file in the way").expect("written");
 
-    let refused = restore_backup(&home, &backup, &schema, false).await;
+    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
     assert!(
         matches!(refused, Err(RestoreError::StopIntent(_))),
         "{refused:?}"
@@ -213,7 +221,7 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::write(&wal, b"committed pages").expect("the log is present");
     fs::write(&shm, b"shared memory").expect("the shared-memory file is present");
     fs::write(&journal, b"rollback journal").expect("the rollback journal is present");
-    let refused = restore_backup(&home, &backup, &schema, false).await;
+    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
     assert!(
         matches!(refused, Err(RestoreError::Destination { .. })),
         "{refused:?}"
@@ -308,4 +316,11 @@ fn write_mirror_list(backups: &Path, roots: &serde_json::Value) {
         serde_json::to_vec(roots).expect("the list writes"),
     )
     .expect("written");
+}
+
+async fn native_locations(
+    locations: super::RestoreLocations<'_>,
+) -> std::io::Result<Vec<sidekicks_contracts::daemon::backup::BackupKeptDistributionPart>> {
+    assert!(locations.manifest.distribution_parts.is_none());
+    Ok(Vec::new())
 }

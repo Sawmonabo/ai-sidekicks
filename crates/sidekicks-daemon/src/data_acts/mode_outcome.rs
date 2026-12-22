@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use serde::Serialize;
 use sidekicks_contracts::daemon::data::DaemonDataStoreUnavailableDetails;
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -39,13 +40,13 @@ pub(crate) struct ModeFolders {
 /// Runs `act` on the home folder and its data folder on a runtime of the mode's own, then writes
 /// its outcome on standard output. Exits 0 with a result and 1 with an error, or when the outcome
 /// cannot be written, that failure on standard error; `mode` names the mode in a failure.
-pub(crate) fn run_data_folder_mode<Act>(
+pub(crate) fn run_data_folder_mode<T: Serialize, Act>(
     mode: &str,
     isolated_home: Option<&Path>,
     act: impl FnOnce(ModeFolders) -> Act,
 ) -> ExitCode
 where
-    Act: Future<Output = DaemonModeOutcome<()>>,
+    Act: Future<Output = DaemonModeOutcome<T>>,
 {
     let home = isolated_home
         .map(Path::to_path_buf)
@@ -69,9 +70,12 @@ where
 /// Writes `outcome` on standard output as one JSON line. Exits 0 with a result and 1 with an
 /// error, or when the outcome cannot be written, that failure on standard error; `mode` names the
 /// mode in that failure.
-pub(crate) fn write_mode_outcome(mode: &str, outcome: &DaemonModeOutcome<()>) -> ExitCode {
+pub(crate) fn write_mode_outcome<T: Serialize>(
+    mode: &str,
+    outcome: &DaemonModeOutcome<T>,
+) -> ExitCode {
     let exit_code = match outcome {
-        DaemonModeOutcome::Result(()) => ExitCode::SUCCESS,
+        DaemonModeOutcome::Result(_) => ExitCode::SUCCESS,
         DaemonModeOutcome::Error(_) => ExitCode::FAILURE,
     };
     if let Err(failure) = write_json_line(outcome) {
@@ -166,6 +170,6 @@ pub(crate) fn keychain_unavailable(
 }
 
 /// A failure before the mode changed anything, naming the `step` that failed.
-pub(crate) fn not_started(step: &str, failure: &(dyn Error + 'static)) -> DaemonModeOutcome<()> {
+pub(crate) fn not_started<T>(step: &str, failure: &(dyn Error + 'static)) -> DaemonModeOutcome<T> {
     DaemonModeOutcome::failed(format!("{step}: {}", describe_error(failure)))
 }

@@ -305,6 +305,7 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
     assert!(home.run_folder.socket_path.exists() && home.monitor_socket_path().exists());
     let end_process = process.accept_stop();
     let erase = Arc::new(DataErase::new(DataEraseDeps {
+        spawner: process.spawner.clone(),
         data_folder: home.data_folder(),
         secret_items: SecretItems::new(SecretItemsStart {
             data_folder: home.data_folder(),

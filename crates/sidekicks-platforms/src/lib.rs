@@ -70,7 +70,8 @@
               `SetInformationJobObject` and `AssignProcessToJobObject`, and Linux's `poll` of its \
               cgroup's events), the start confirmation's peer checks (`SO_PEERCRED`, and on \
               Windows `GetNamedPipeClientProcessId`), the Windows stop request's hidden window \
-              (`RegisterClassExW`, `CreateWindowExW` and its message loop), Windows' binary \
+              (`RegisterClassExW`, `CreateWindowExW` and its message loop), the service mutex, \
+              Task Scheduler and toast history, Windows' binary \
               standard streams (`_setmode`), macOS's input-wait reads (`proc_pidinfo`'s thread and \
               work-loop lists and BSD information, `proc_pidfdinfo`, `proc_piddynkqueueinfo`), the \
               Linux input-wait test's page mapping (`mmap`, `munmap`) and macOS's user temp folder \
@@ -94,6 +95,7 @@ mod child_tree;
 mod clone_refusal;
 mod code_signature;
 mod credential_store;
+mod desktop_banners;
 mod entry_identity;
 mod environment_value_limits;
 mod executable_search;
@@ -141,6 +143,7 @@ mod run_folder;
 mod running_program;
 #[cfg(any(test, feature = "test-support"))]
 mod scratch_volume;
+pub mod service;
 mod service_registration;
 mod session_child;
 mod shell_folder_start;
@@ -602,7 +605,12 @@ pub use windows::listening_sockets::read_listening_sockets;
 #[cfg(windows)]
 pub use windows::processes::read_process_working_folder;
 // The hour cycle an `HourField` names.
+#[cfg(not(target_os = "linux"))]
+pub use desktop_banners::DesktopBanners;
+pub use desktop_banners::{DesktopBanner, NotificationServer, posted_banners};
 pub use icu_locale_core::preferences::extensions::unicode::keywords::HourCycle;
+#[cfg(target_os = "linux")]
+pub use linux::desktop_banners::DesktopBanners;
 pub use system_locale::{HourField, LocaleCategory};
 #[cfg(any(test, feature = "test-support"))]
 pub use terminal::{AbnormalExit, TestProgram};

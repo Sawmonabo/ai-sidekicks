@@ -13,7 +13,8 @@ use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint, HAND
 use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, DaemonEndingVerb};
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
-use sidekicks_platforms::DaemonInstance as Instance;
+use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
+use sidekicks_platforms::{DaemonInstance as Instance, ServiceOwner};
 
 use super::{
     ConnectOutcome, DaemonEnded, DaemonEndingOutcome, DaemonEndingRequest, child_ended,
@@ -124,6 +125,61 @@ impl DaemonInstance {
         }))
     }
 
+    /// Starts the account daemon through the system's scheduler. Answers false where the
+    /// desktop owns a detached launch, including every isolated instance.
+    #[napi]
+    pub async fn start_scheduled_service(&self, program: String) -> napi::Result<bool> {
+        if !self.is_account()? {
+            return Ok(false);
+        }
+        let Some(tasks) = scheduled_service() else {
+            return Ok(false);
+        };
+        blocking(move || {
+            let current = tasks.read()?;
+            let program = std::path::Path::new(&program);
+            if current.owner == ServiceOwner::None
+                || (current.owner == ServiceOwner::App
+                    && current.is_login_enabled
+                    && current.while_signed_out
+                        == sidekicks_platforms::service::WhileSignedOut::Off
+                    && current.program.as_deref() != Some(program))
+            {
+                tasks.install(program, ServiceOwner::App, false)?;
+            }
+            tasks.start(false)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Reads the scheduler's current signed-out setting, null for a private home or a system
+    /// without this scheduler. A refusal reading the registration rejects the request.
+    #[napi]
+    pub async fn while_signed_out(&self) -> napi::Result<Value> {
+        if !self.is_account()? || scheduled_service().is_none() {
+            return Ok(Value::Null);
+        }
+        blocking(|| serde_json::to_value(while_signed_out()?).map_err(io::Error::other)).await
+    }
+
+    /// Removes this moment from the account's notification history. An isolated instance
+    /// never touches that history.
+    #[napi]
+    pub async fn withdraw_banner(&self, moment_id: String) -> napi::Result<()> {
+        if self.is_account()? {
+            blocking(move || withdraw_banner(&moment_id)).await?;
+        }
+        Ok(())
+    }
+
+    fn is_account(&self) -> napi::Result<bool> {
+        self.instance
+            .as_ref()
+            .map(|instance| matches!(instance, Instance::Account))
+            .map_err(|error| napi::Error::from_reason(error.clone()))
+    }
+
     /// The path of the service's status file in this machine's run folder, which the daemon writes
     /// for its clients to read while it is not answering. Fails when this system has no run folder.
     #[napi(catch_unwind)]
@@ -156,4 +212,13 @@ impl DaemonInstance {
             .map_err(|reason| io::Error::other(reason.clone()))?
             .run_folder()
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> napi::Result<T> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| napi::Error::from_reason(error.to_string()))?
+        .map_err(|error| napi::Error::from_reason(error.to_string()))
 }

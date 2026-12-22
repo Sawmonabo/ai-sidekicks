@@ -33,11 +33,13 @@ use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, Eve
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::settings::BackupSettings;
+use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
 use sidekicks_platforms::{
     create_missing_private_folders, create_new_private_folder, flush_file, flush_folder,
     remove_tree, rename_replacing,
@@ -95,7 +97,7 @@ pub(crate) const BACKUP_BUDGET: JobBudget<StoreWorkUnit> = JobBudget::new(&[Budg
 const REQUESTED_LATEST_WAIT: Duration = Duration::from_hours(1);
 
 // A file holding a new backup's own files, owner-only.
-const BACKUP_FILE_MODE: u32 = 0o600;
+pub(super) const BACKUP_FILE_MODE: u32 = 0o600;
 
 static LAST_RUN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
@@ -133,6 +135,8 @@ pub(crate) type MirrorRootsReader =
 
 /// What the runs read and write through.
 pub(crate) struct BackupDeps {
+    /// The daemon's channels to the distributions where sessions work.
+    pub(crate) spawner: sidekicks_platforms::Spawner,
     /// The writer whose connection copies the database.
     pub(crate) writer: Arc<DatabaseWriter>,
     /// The log the runs' events land in, on the service's own session.
@@ -246,6 +250,7 @@ pub(crate) struct Backups {
     pending: Mutex<Option<BackupTrigger>>,
     // The writer's commit count the last completed copy holds every commit up to.
     committed_at_last_copy: Mutex<Option<u64>>,
+    listeners: Mutex<LatestValueOutlets<EmptyPayload>>,
 }
 
 impl Backups {
@@ -255,6 +260,7 @@ impl Backups {
             deps,
             pending: Mutex::new(None),
             committed_at_last_copy: Mutex::new(None),
+            listeners: Mutex::default(),
         })
     }
 
@@ -308,6 +314,20 @@ impl Backups {
         scheduled.map(drop)
     }
 
+    /// Signals once on attachment and after a run records its result, until the caller detaches.
+    pub(crate) fn follow(
+        self: &Arc<Self>,
+        outlet: LatestValueOutlet<EmptyPayload>,
+    ) -> impl FnOnce() + Send + use<> {
+        let id = {
+            let mut listeners = lock(&self.listeners);
+            outlet.send(EmptyPayload {});
+            listeners.attach(outlet)
+        };
+        let backups = Arc::clone(self);
+        move || lock(&backups.listeners).detach(id)
+    }
+
     /// How the last run ended, `None` before the first. Fails when the log does not read.
     pub(crate) async fn read_last_run(&self) -> Result<Option<BackupLastRun>, BackupLastRunError> {
         self.deps.reads.read(ReadLength::Short, read_last_run).await
@@ -344,7 +364,7 @@ impl Backups {
             return Ok(None);
         }
         let folder = backup_folder_of(&settings, &self.deps.home_folder);
-        let written = self.write_backup(&folder, stop, &mut joined).await;
+        let written = self.write_backup(&folder, stop, &mut joined, trigger).await;
         let mut copied = None;
         let event = match written {
             Ok(None) => return Ok(None),
@@ -372,6 +392,7 @@ impl Backups {
             }
         };
         self.record(&event).await?;
+        lock(&self.listeners).send(&EmptyPayload {});
         let Some((copied_through, total_bytes)) = copied else {
             return Ok(None);
         };
@@ -397,6 +418,7 @@ impl Backups {
         folder: &Path,
         stop: &CancellationToken,
         joined: &mut JoinedRequests<'_>,
+        trigger: BackupTrigger,
     ) -> Result<Option<WrittenBackup>, BackupRunError> {
         let locked_folder = folder.to_path_buf();
         let _lock = run_blocking(move || take_folder_lock(&locked_folder))
@@ -409,9 +431,11 @@ impl Backups {
         run_blocking(move || create_new_private_folder(&made_folder).map_err(at(&made_folder)))
             .await
             .map_err(BackupRunError::Interrupted)??;
-        joined.release();
+        let trigger = joined
+            .release()
+            .map_or(trigger, |pending| pending.max(trigger));
         let written = self
-            .fill_backup(folder, &backup_folder, &staged, id, stop)
+            .fill_backup(folder, &backup_folder, &staged, id, stop, trigger)
             .await;
         if matches!(written, Ok(Some(_))) {
             if let Err(failure) = prune(folder).await {
@@ -444,6 +468,7 @@ impl Backups {
         staged: &Path,
         id: String,
         stop: &CancellationToken,
+        trigger: BackupTrigger,
     ) -> Result<Option<WrittenBackup>, BackupRunError> {
         // Read before the copy, so a name that cannot label the backup costs no copy.
         let computer_name = self.read_computer_name().await?;
@@ -509,6 +534,19 @@ impl Backups {
         run_blocking(move || write_and_flush(&roots_file, &roots_list, BACKUP_FILE_MODE))
             .await
             .map_err(BackupRunError::Interrupted)??;
+        let distribution_parts = super::distribution::backup(
+            &self.deps.spawner,
+            &self.deps.home_folder,
+            &database,
+            folder,
+            trigger,
+            stop,
+        )
+        .await
+        .map_err(BackupRunError::MirrorRoots)?;
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let backup_id = BackupId::new(id).expect("a minted id is text within a backup id's cap");
         let facts = &self.deps.manifest_facts;
         let manifest = BackupManifest {
@@ -518,7 +556,7 @@ impl Backups {
             service_version: facts.service_version.clone(),
             total_bytes: SafeInt::new(total_bytes).expect("a backup's size is a safe integer"),
             computer_name,
-            distribution_parts: None,
+            distribution_parts,
         };
         let manifest_bytes = serde_json::to_vec(&manifest).expect("a manifest serializes as JSON");
         let manifest_file = backup_folder.join(BACKUP_MANIFEST_FILE_NAME);
@@ -651,17 +689,18 @@ impl JoinedRequests<'_> {
     }
 
     // Lets the requests go, so the next one queues a run of its own.
-    fn release(&mut self) {
-        if !self.is_released {
-            *lock(self.pending) = None;
-            self.is_released = true;
+    fn release(&mut self) -> Option<BackupTrigger> {
+        if self.is_released {
+            return None;
         }
+        self.is_released = true;
+        lock(self.pending).take()
     }
 }
 
 impl Drop for JoinedRequests<'_> {
     fn drop(&mut self) {
-        self.release();
+        let _joined = self.release();
     }
 }
 

@@ -23,6 +23,9 @@ ts_constants! {
     /// helper by the identifier derived from it.
     pub const APP_BUNDLE_IDENTIFIER: &str = app_bundle_identifier!();
 
+    /// Starts the desktop to post pending notifications without opening a window.
+    pub const BANNER_ARGUMENT: &str = "--banner";
+
     /// The launchd label the service runs under on a Mac, one label so one service runs there. It
     /// differs from the bundle identifier, so launchd's and the privacy settings' records of the
     /// app and of the service never collide.

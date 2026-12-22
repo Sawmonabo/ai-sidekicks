@@ -86,6 +86,7 @@ async fn an_entry_committed_after_the_seen_mark_in_its_millisecond_reads_unseen(
     let projection = read(
         &log,
         &AttentionSubscribeRequest {
+            banner_poster: None,
             session_id: None,
             scope: None,
             run_id: None,
@@ -134,6 +135,7 @@ fn aggregate(log: &AttentionTestLog) -> Option<(AttentionSeverity, bool)> {
     let projection = read(
         log,
         &AttentionSubscribeRequest {
+            banner_poster: None,
             session_id: Some(log.session_id),
             scope: Some(AttentionSubscribeScope::Session),
             run_id: None,

@@ -20,6 +20,7 @@ use futures::FutureExt as _;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_platforms::{Spawner, wsl};
 use sidekicks_provider::account::credential_home::{ACCOUNT_SIGN_OUT_BOUND, sign_out_homes};
 use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
@@ -30,6 +31,8 @@ use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::credential_store::os::PlainItemsFile;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 
+use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
+use crate::daemon::wsl::offline::OfflineRuntimes;
 use crate::data_acts::erase::{
     DataEraseOutcome, erase_data, remove_every_volume_folder, stop_every_recorded_service,
 };
@@ -39,7 +42,7 @@ use crate::data_acts::mode_outcome::{
     run_data_folder_mode, store_unavailable,
 };
 use crate::data_acts::provider_accounts::{
-    ModeAccountsError, helper_mode_services, read_homes_to_erase,
+    ModeAccountsError, helper_mode_services_with_spawner, read_homes_to_erase,
 };
 use crate::provider_table::{PROVIDER_REGISTRATIONS, descriptor_of, table_descriptor_lookup};
 
@@ -61,6 +64,14 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
         Ok(lock) => lock,
         Err(outcome) => return outcome,
     };
+    let spawner = match Spawner::new(tokio::runtime::Handle::current()) {
+        Ok(spawner) => spawner,
+        Err(error) => return not_started("could not start the erase's spawner", &error),
+    };
+    let runtimes = match OfflineRuntimes::configure(&spawner, &folders.data_folder, is_isolated) {
+        Ok(runtimes) => runtimes,
+        Err(error) => return not_started("could not prepare the distribution cleanup", &error),
+    };
     if is_isolated {
         if let Err(error) = check_isolated_data_state(&folders.data_folder).await {
             return not_started("the isolated erase was refused", error.as_ref());
@@ -70,7 +81,15 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
                 Ok(secret_items) => secret_items,
                 Err(outcome) => return outcome,
             };
-        return finish_erase(&folders.data_folder, lock, &secret_items, Vec::new()).await;
+        return finish_erase(
+            &folders.data_folder,
+            lock,
+            &secret_items,
+            &spawner,
+            &runtimes,
+            Vec::new(),
+        )
+        .await;
     }
     let secret_items = match login_session_secret_items(folders.data_folder.clone()) {
         Ok(secret_items) => secret_items,
@@ -80,7 +99,9 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
         &folders.data_folder,
         lock,
         &secret_items,
-        helper_mode_services(&folders),
+        &spawner,
+        &runtimes,
+        helper_mode_services_with_spawner(&folders, spawner.clone()),
     )
     .await
 }
@@ -92,6 +113,8 @@ async fn erase_held_data_folder(
     data_folder: &Path,
     lock: DataFolderLock,
     secret_items: &SecretItems,
+    spawner: &Spawner,
+    runtimes: &OfflineRuntimes,
     account_services: impl Future<Output = Result<HelperModeServices, ModeAccountsError>>,
 ) -> DaemonModeOutcome<()> {
     if let Err(refusal) = secret_items.check_for_erase().await {
@@ -117,7 +140,7 @@ async fn erase_held_data_folder(
         failures.push(not_ended(&failure));
     }
     // No row names a session's folder on another volume once the data folder is gone.
-    match remove_every_volume_folder(data_folder).await {
+    match remove_every_volume_folder(spawner, data_folder).await {
         Ok(left) => failures.extend(left.into_iter().map(|left| match left.removal_failure {
             None => format!(
                 "a session's folder on a volume that is not connected was left: {}",
@@ -135,7 +158,7 @@ async fn erase_held_data_folder(
         )),
     }
 
-    finish_erase(data_folder, lock, secret_items, failures).await
+    finish_erase(data_folder, lock, secret_items, spawner, runtimes, failures).await
 }
 
 // Releases the lock before deleting its containing folder and reports anything the erase left.
@@ -143,13 +166,27 @@ async fn finish_erase(
     data_folder: &Path,
     lock: DataFolderLock,
     secret_items: &SecretItems,
+    spawner: &Spawner,
+    runtimes: &OfflineRuntimes,
     mut failures: Vec<String>,
 ) -> DaemonModeOutcome<()> {
+    if let Err(error) = wsl::stop(spawner, DAEMON_STOP_DRAIN_BOUND).await {
+        failures.push(format!("could not stop the distribution servers: {error}"));
+        return DaemonModeOutcome::failed(failures.join("; "));
+    }
     let close_data_folder = move || {
         drop(lock);
         async {}.boxed()
     };
-    match erase_data(secret_items, data_folder, close_data_folder).await {
+    match erase_data(
+        secret_items,
+        data_folder,
+        spawner,
+        Some(runtimes),
+        close_data_folder,
+    )
+    .await
+    {
         DataEraseOutcome::Erased => {}
         DataEraseOutcome::SecretsKept(refusal) => failures.push(format!(
             "the erase kept the data folder, since the keychain refused an item: {}",
@@ -423,8 +460,15 @@ mod tests {
         })
         .expect("the system gives random bytes");
 
-        let outcome =
-            erase_held_data_folder(&data, lock, &secret_items, async { Ok(services) }).await;
+        let outcome = erase_held_data_folder(
+            &data,
+            lock,
+            &secret_items,
+            &services.spawner.clone(),
+            &super::OfflineRuntimes::default(),
+            async { Ok(services) },
+        )
+        .await;
 
         let recorded = tokio::fs::read_to_string(&record)
             .await

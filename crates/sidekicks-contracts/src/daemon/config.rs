@@ -13,7 +13,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::schema::doc_description;
 use crate::session::cost::{TokensPerRun, UsdMicros};
-use crate::typescript::{Definition, TypeScriptModule};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{Port, SafeInt};
 
@@ -75,6 +75,15 @@ step_set! {
 step_set! {
     /// `Ask me after one start leads to`'s steps, in runs.
     WorkflowChainAskAfterRuns, WORKFLOW_CHAIN_ASK_AFTER_RUNS_STEPS = [25, 100, 500, 2000]
+}
+
+ts_constants! {
+    /// Run durations offered by the service, in minutes.
+    RUN_TIME_LIMIT_MINUTES = RUN_TIME_LIMIT_MINUTES;
+    /// Counts the user may choose before a chain of runs pauses.
+    WORKFLOW_CHAIN_ASK_AFTER_RUNS_STEPS = WORKFLOW_CHAIN_ASK_AFTER_RUNS_STEPS;
+    /// Number of runs one start may lead to before the first confirmation by default.
+    pub const DEFAULT_WORKFLOW_CHAIN_ASK_AFTER_RUNS: u16 = 100;
 }
 
 /// The settings, and the two facts the page draws beside them.
@@ -248,6 +257,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PackageCacheClearTarget>(),
         Definition::read::<DaemonPackageCacheClearRequest>(),
     ],
-    constants: &[],
+    constants: TS_CONSTANTS,
     method_tables: &[&DAEMON_CONFIG_METHOD_DESCRIPTORS],
 };

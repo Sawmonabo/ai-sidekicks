@@ -32,7 +32,9 @@ pub(super) fn prepare(start: &MethodInputsStart<'_>) -> Notifications {
         changes: database.attention_changes.clone(),
         settings: Arc::clone(&settings),
         presence: Arc::clone(&presence),
-        launcher: Arc::new(BannerLauncher::new(Arc::new(start.spawner.clone()))),
+        launcher: Arc::new(BannerLauncher::for_service(
+            (!start.is_isolated).then(|| start.spawner.clone()),
+        )),
         machine_device_id: start.machine_device_id.clone(),
         scheduler: Arc::clone(&start.scheduler),
         find_descriptor: Arc::clone(&start.providers.find_descriptor),

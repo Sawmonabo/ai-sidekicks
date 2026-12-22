@@ -25,7 +25,10 @@ use crate::attention::read::AttentionReadError;
 /// and 32 hex digits of the BLAKE3 hash of the two. A provider id holds no `|`, so no two pairs
 /// share a key.
 pub(crate) fn provider_build_moment_id(provider: &ProviderId, version: &str) -> AttentionId {
-    hashed_moment_id("providerBuild", &format!("{}|{version}", provider.as_str()))
+    hashed_moment_id(
+        "providerBuild:",
+        &format!("{}|{version}", provider.as_str()),
+    )
 }
 
 /// The statements a write to the record of each provider's builds carries so the projection's

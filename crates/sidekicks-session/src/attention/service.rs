@@ -51,7 +51,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::attention::banner_launcher::{BannerLauncher, LocalSubscriptionHold};
+use crate::attention::banner_launcher::BannerLauncher;
 use crate::attention::changes::AttentionChanges;
 use crate::attention::gate::{
     Decision, DeliveryDecision, decide, decided_sessions, read_notification_settings,
@@ -73,12 +73,16 @@ use crate::attention::service::build_retirement::{
 };
 use crate::directory::lookups::SessionWriteError;
 
+use self::banners::StandingBanners;
+
+mod banners;
 mod build_retirement;
 
 /// The statements the service prepares on a read connection: the undecided entries, the sessions
-/// with entries, an entry's session, whether a provider build is due to retire, and the projection
+/// with entries, an entry's session, standing banners, whether a provider build is due to
+/// retire, and the projection
 /// read its follow serves.
-pub const ATTENTION_SERVICE_STATEMENT_CAPACITY: usize = 4 + ATTENTION_STATEMENT_CAPACITY;
+pub const ATTENTION_SERVICE_STATEMENT_CAPACITY: usize = 5 + ATTENTION_STATEMENT_CAPACITY;
 
 /// How long a subject's first undecided entry waits for the entries that follow it.
 const MERGE_WINDOW: Duration = Duration::from_millis(500);
@@ -319,6 +323,7 @@ impl AttentionService {
     ) -> Result<JoinHandle<()>, AttentionServiceError> {
         // Followed before the advance arms, so a build recorded after its read arms again.
         let recorded_builds = self.changes.follow_recorded_builds();
+        let poster = self.launcher.follow_poster();
         let sessions = self.read_sessions_with_entries().await?;
         self.sweep_after_stop(&sessions).await?;
         self.advance_retention(sessions, Timestamp::now()).await?;
@@ -328,6 +333,7 @@ impl AttentionService {
             DecisionWakes {
                 count,
                 recorded_builds,
+                poster,
             },
             stop,
         )))
@@ -354,13 +360,15 @@ impl AttentionService {
         else {
             return Ok(());
         };
+        let (state, posted) = self.post_if_requested(entry_id, state).await?;
         let state = match state {
             AttentionBannerSettledState::Posted => AttentionBannerState::Posted,
             AttentionBannerSettledState::Withheld => AttentionBannerState::Withheld,
             AttentionBannerSettledState::Withdrawn => AttentionBannerState::Withdrawn,
         };
         let entry = || binding("@entry_id", Value::Text(entry_id.as_str().to_owned()));
-        self.writer
+        let result = self
+            .writer
             .write(vec![
                 statement(
                     &BUMP_IF_PENDING_BANNER_SQL,
@@ -378,6 +386,16 @@ impl AttentionService {
                 ),
             ])
             .await?;
+        // A resolution or deletion may have committed while the notification server answered.
+        if result[1].row_count == 0
+            && let (Some(moment), Some(banners)) = (posted, &self.launcher.banners)
+            && let Err(error) = banners.withdraw(moment, true).await
+        {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the desktop notification resolved while being posted and could not be withdrawn"
+            );
+        }
         Ok(())
     }
 
@@ -408,10 +426,9 @@ impl AttentionService {
         device_id == Some(&self.machine_device_id)
     }
 
-    /// Holds back the app's windowless start while this machine's own app follows every entry,
-    /// until the hold drops.
-    pub fn hold_local_subscription(&self) -> LocalSubscriptionHold {
-        self.launcher.hold_local_subscription()
+    /// Elects the local subscription responsible for posting and starting the windowless app.
+    pub fn launcher(&self) -> &BannerLauncher {
+        &self.launcher
     }
 
     /// Marks `subject` seen through its session's newest event; fails as [`write_seen`] does.
@@ -704,6 +721,7 @@ struct DecisionWakes {
     count: watch::Receiver<u64>,
     // The builds recorded, after which the next provider build's retirement is armed again.
     recorded_builds: watch::Receiver<u64>,
+    poster: watch::Receiver<bool>,
 }
 
 // Passes over the undecided entries at once, then whenever the machine's count moves or a window
@@ -711,6 +729,8 @@ struct DecisionWakes {
 // build is recorded, until `stop`; a failed pass is logged, at warn the first since a pass decided
 // something and at debug after, and is tried again a window later or at the next change.
 async fn run_decisions(mut task: DecisionTask, mut wakes: DecisionWakes, stop: CancellationToken) {
+    let mut banners = StandingBanners::default();
+    let mut assess_pending = true;
     let mut next_close = None;
     let mut is_pass_due = true;
     let failure_episode = FailureEpisode::default();
@@ -740,6 +760,14 @@ async fn run_decisions(mut task: DecisionTask, mut wakes: DecisionWakes, stop: C
                     }
                 }
             }
+            if let Err(error) = banners.reconcile(&task.service, assess_pending).await {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the outstanding desktop notifications could not be read"
+                );
+            } else {
+                assess_pending = false;
+            }
             next_close = task.next_close();
         }
         let window_closes = async {
@@ -750,6 +778,11 @@ async fn run_decisions(mut task: DecisionTask, mut wakes: DecisionWakes, stop: C
         };
         tokio::select! {
             () = stop.cancelled() => return,
+            changed = wakes.poster.changed() => {
+                if changed.is_err() { return; }
+                assess_pending = !*wakes.poster.borrow_and_update();
+                is_pass_due = assess_pending;
+            }
             changed = wakes.count.changed() => {
                 if changed.is_err() {
                     return;

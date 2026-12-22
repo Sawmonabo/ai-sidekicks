@@ -137,9 +137,9 @@ function checkLinuxBuild(folder, name, architecture, musl) {
     if (elf.includes("INTERP") || elf.includes("(NEEDED)")) {
       throw new Error("Build the musl CLI with static linking");
     }
-  } else if (name === "sidekicks-daemon") {
+  } else if (name === "sidekicks-daemon" || (name === "sidekicks" && elf.includes("INTERP"))) {
     if (!elf.includes(musl ? "/ld-musl-" : "/ld-linux-")) {
-      throw new Error("Build the daemon with the target's dynamic loader");
+      throw new Error("Build " + name + " with the target's dynamic loader");
     }
     if (musl && !/\((?:RPATH|RUNPATH)\).*\[\$ORIGIN\]/u.test(elf)) {
       throw new Error("The musl daemon needs $ORIGIN as its library path");
@@ -147,27 +147,33 @@ function checkLinuxBuild(folder, name, architecture, musl) {
   }
 }
 
-async function archiveRuntime(target, folder, output) {
+async function archiveRuntime(target, folder, staging, output) {
   const architecture = target.split("-").at(-1);
   const musl = target.startsWith("linux-musl-");
   const files = ["sidekicks", "sidekicks-daemon", "libpdfium.so", NOTICES];
   if (musl) files.push(UNWIND_LIBRARY);
-  for (const name of files) {
-    const file = await lstat(path.join(folder, name));
-    if (!file.isFile() || file.size === 0) throw new Error("Invalid runtime file " + name);
-    if (name !== NOTICES) checkLinuxBuild(folder, name, architecture, musl);
-    if (name.startsWith("sidekicks") && (file.mode & 0o100) === 0) {
-      throw new Error("The runtime program is not executable: " + name);
-    }
-  }
   const name = "linux-" + architecture + (musl ? "-musl" : "-glibc") + ".tar.gz";
   await mkdir(output, { recursive: true });
   await withStaging(output, async (temporary) => {
+    // Check and archive the same bytes even if a new build replaces the originals.
+    for (const entry of files) {
+      const source = path.join(folder, entry);
+      const snapshot = path.join(staging, entry);
+      const metadata = await lstat(source);
+      if (!metadata.isFile() || metadata.size === 0) {
+        throw new Error("Invalid runtime file " + entry);
+      }
+      await copyFile(source, snapshot);
+      if (entry !== NOTICES) checkLinuxBuild(staging, entry, architecture, musl);
+      if (entry.startsWith("sidekicks") && ((await lstat(snapshot)).mode & 0o100) === 0) {
+        throw new Error("The runtime program is not executable: " + entry);
+      }
+    }
     const file = path.join(temporary, name);
     await create(
       {
         file,
-        cwd: folder,
+        cwd: staging,
         prefix: "bin",
         gzip: true,
         portable: true,
@@ -197,9 +203,10 @@ async function stageRuntime() {
   await withStaging(folder, async (temporary) => {
     await stagePdfium(target, folder, temporary);
     if (target.startsWith("linux-musl-")) await stageUnwinder(target, folder, temporary);
+    if (values["wsl-output"]) {
+      await archiveRuntime(target, folder, temporary, path.resolve(values["wsl-output"]));
+    }
   });
-  if (values["wsl-output"])
-    await archiveRuntime(target, folder, path.resolve(values["wsl-output"]));
 }
 
 await stageRuntime();

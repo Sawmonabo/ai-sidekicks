@@ -3,22 +3,33 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::daemon::backup::{BACKUP_DATABASE_FILE_NAME, BACKUP_DEFAULT_FOLDER_NAME};
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
-use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::daemon::status::{DAEMON_STATUS_TEXT_MAX_LEN, DaemonWslRollback};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::release_manifest::{ReleaseVersion, Sha256Hex};
+use sidekicks_contracts::wire::text::BoundedText;
 use tokio::fs;
 use tokio::io::AsyncReadExt as _;
+use tokio::time::timeout;
 
-use super::{capture, command, completed, decode, spawn};
+use super::{capture_input, command, completed, decode, spawn, valid_name};
+use crate::windows::file_system::hold_parents;
+use crate::windows::process_user::read_user_sid_text;
 use crate::windows::run_folder::check_isolated_path;
 use crate::wsl::{
-    Distribution, DistributionPath, InstalledRuntime, MOUNT_FOLDER, RuntimeConfig, SERVER_MODE,
-    invalid_data,
+    Distribution, DistributionPath, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH, InstalledRuntime,
+    MOUNT_FOLDER, READY_DEADLINE, RuntimeConfig, SERVER_MODE, StorageRemoval, invalid_data,
 };
 use crate::{PipeChild, Spawner, check_private_run_folder, real_path};
 
-const PREPARE: &str = include_str!("prepare.sh");
+const MARKER_PREFIX: &str = ".wsl-mount-";
+const COLD_DEADLINE: Duration = Duration::from_secs(60);
+const PREPARE: &str = concat!(include_str!("paths.sh"), include_str!("prepare.sh"));
+const REMOVE: &str = concat!(include_str!("paths.sh"), include_str!("remove.sh"));
 const MOUNT: &str = include_str!("mount.sh");
 const INSTALL: &str = concat!(include_str!("paths.sh"), include_str!("install.sh"));
 const SELECT: &str = concat!(include_str!("paths.sh"), include_str!("select.sh"));
@@ -26,6 +37,14 @@ const SELECT: &str = concat!(include_str!("paths.sh"), include_str!("select.sh")
 struct Archive {
     path: PathBuf,
     digest: Sha256Hex,
+}
+
+struct Source {
+    // The mount and its proof must name the same private folder the access check saw.
+    _parents: Vec<std::fs::File>,
+    path: String,
+    owner: String,
+    isolated: String,
 }
 
 struct Profile {
@@ -40,73 +59,109 @@ pub(in crate::wsl) async fn launch<T, F>(
     spawner: &Spawner,
     distribution: &Distribution,
     storage: &RuntimeConfig,
-    handshake: impl Fn(PipeChild, String) -> F,
-) -> io::Result<T>
+    handshake: impl Fn(PipeChild, String, ReleaseVersion) -> F,
+) -> io::Result<(T, Option<DaemonWslRollback>)>
 where
     F: Future<Output = io::Result<T>>,
 {
-    let distro = distribution.place.distro.as_str();
-    let source = private_source(storage).await?;
-    let isolated = if storage.is_isolated {
-        let identity = crate::entry_identity(&storage.data)?.identity;
-        let mut hash = Sha256::new();
-        hash.update(source.as_bytes());
-        hash.update(identity.volume.to_le_bytes());
-        hash.update(identity.file.to_le_bytes());
-        let id = base16ct::lower::encode_string(&hash.finalize()[..16]);
-        format!("/tmp/sidekicks-{id}")
+    let place = &distribution.place;
+    let distro = place.distro.as_str();
+    let source = private_source(&storage.data, storage.is_isolated).await?;
+    let bound = if distribution.is_running {
+        READY_DEADLINE
     } else {
-        String::new()
+        COLD_DEADLINE
     };
-    let profile = prepare(spawner, distro, &isolated).await?;
+    let profile = timeout(bound, prepare(spawner, distro, &source)).await??;
     let archive = archive(&profile.library).await?;
-    let data = format!("{}/{DAEMON_DATA_FOLDER_NAME}", profile.home);
-    let mount = format!("{data}/{MOUNT_FOLDER}");
-    mount_private(spawner, distro, &source, &profile, &mount).await?;
-    let installed = storage.store.installed(distribution.place.clone()).await?;
+    let mount = format!("{}/{DAEMON_DATA_FOLDER_NAME}/{MOUNT_FOLDER}", profile.home);
+    let action = if profile.mounted { "verify" } else { "mount" };
+    mount_private(spawner, distro, &source, &profile, &mount, action).await?;
+    let installed = storage.store.installed(place.clone()).await?;
     let current = InstalledRuntime {
         version: storage.version.clone(),
         digest: archive.digest.clone(),
         home: profile.home.clone(),
     };
     let replacing = installed.as_ref() != Some(&current);
-    if replacing && installed.is_some() {
-        storage
-            .store
-            .record(distribution.place.clone(), None)
-            .await?;
-    }
     let previous = installed.filter(|old| old.home == current.home && old.digest != current.digest);
+    let folder = runtime_folder(&current);
+    if replacing {
+        storage.store.record(place.clone(), None).await?;
+    }
+    // The first script also checks an existing payload, so a reset distribution can recover
+    // even when the host's installation record still matches the release.
     let attempt = async {
-        let folder = runtime_folder(&current);
-        install(spawner, distro, &archive, &folder, &profile.library).await?;
+        let bytes = fs::metadata(&archive.path).await?.len();
+        let copy_time = Duration::from_secs(bytes.div_ceil(4 * 1024 * 1024));
+        timeout(
+            READY_DEADLINE + copy_time,
+            install(spawner, distro, &archive, &folder, &profile.library),
+        )
+        .await??;
         let (child, executable) = start(spawner, distro, &current).await?;
-        let channel = handshake(child, executable).await?;
-        select(spawner, distro, &current, previous.as_ref()).await?;
-        Ok::<_, io::Error>(channel)
+        handshake(child, executable, current.version.clone()).await
     }
     .await;
-    let (channel, ready) = match (attempt, previous) {
-        (Ok(channel), _) => (channel, current),
+    let (channel, ready, keep, rollback) = match (attempt, previous.as_ref()) {
+        (Ok(channel), previous) => (channel, &current, previous, None),
         (Err(error), None) => return Err(error),
         (Err(error), Some(previous)) => {
             tracing::warn!(
-                %distro, %error, version = current.version.as_str(),
+                %distro, error = &error as &dyn std::error::Error, version = current.version.as_str(),
                 fallback = previous.version.as_str(), "the new WSL runtime did not start"
             );
-            let (child, executable) = start(spawner, distro, &previous).await?;
-            let channel = handshake(child, executable).await?;
-            select(spawner, distro, &previous, Some(&current)).await?;
-            (channel, previous)
+            let reason = if error.kind() == io::ErrorKind::TimedOut {
+                "The new version did not start in time.".to_owned()
+            } else {
+                error
+                    .to_string()
+                    .replace('\0', "�")
+                    .chars()
+                    .take(DAEMON_STATUS_TEXT_MAX_LEN)
+                    .collect()
+            };
+            let rollback = DaemonWslRollback {
+                attempted: current.version.clone(),
+                restored: previous.version.clone(),
+                reason: BoundedText::new(reason).unwrap_or_else(|| {
+                    BoundedText::new("The new version did not start.".to_owned())
+                        .expect("the fallback text fits the status")
+                }),
+            };
+            // Never start an unverified path just because its name came from the store.
+            timeout(
+                READY_DEADLINE,
+                script(
+                    spawner,
+                    distro,
+                    INSTALL,
+                    &[
+                        &runtime_folder(previous),
+                        "",
+                        previous.digest.as_str(),
+                        &profile.library,
+                    ],
+                ),
+            )
+            .await??;
+            let (child, executable) = start(spawner, distro, previous).await?;
+            let channel = handshake(child, executable, previous.version.clone()).await?;
+            (channel, previous, Some(&current), Some(rollback))
         }
     };
+    timeout(
+        READY_DEADLINE,
+        select(spawner, distro, ready, keep, replacing),
+    )
+    .await??;
     if replacing {
         storage
             .store
-            .record(distribution.place.clone(), Some(ready))
+            .record(place.clone(), Some(ready.clone()))
             .await?;
     }
-    Ok(channel)
+    Ok((channel, rollback))
 }
 
 fn runtime_folder(runtime: &InstalledRuntime) -> String {
@@ -133,7 +188,10 @@ async fn start(
         SERVER_MODE,
     ]);
     start.env("WSL_UTF8", "1");
-    Ok((spawn(spawner, start).await?, binary))
+    Ok((
+        timeout(READY_DEADLINE, spawn(spawner, start)).await??,
+        binary,
+    ))
 }
 
 async fn select(
@@ -141,28 +199,49 @@ async fn select(
     distro: &str,
     current: &InstalledRuntime,
     previous: Option<&InstalledRuntime>,
+    replacing: bool,
 ) -> io::Result<()> {
     let folder = runtime_folder(current);
     let previous = previous.map(runtime_folder).unwrap_or_default();
-    script(
-        spawner,
-        distro,
-        SELECT,
-        &[&current.home, &folder, &previous],
-    )
-    .await?;
+    let mut parameters = vec![current.home.as_str(), folder.as_str()];
+    if replacing {
+        parameters.push(&previous);
+    }
+    script(spawner, distro, SELECT, &parameters).await?;
     Ok(())
 }
 
-async fn private_source(storage: &RuntimeConfig) -> io::Result<String> {
-    let data = storage.data.clone();
+async fn private_source(data: &Path, is_isolated: bool) -> io::Result<Source> {
+    let data = data.to_owned();
     tokio::task::spawn_blocking(move || {
         check_isolated_path(&data)?;
+        let drive = data.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
+        let relative = data.strip_prefix(drive).map_err(invalid_data)?;
+        let parents = hold_parents(drive, &relative.join(MARKER_PREFIX), false)?;
         check_private_run_folder(&data).map_err(io::Error::other)?;
-        real_path(&data)?
+        let identity = crate::entry_identity(&data)?.identity;
+        let path = real_path(&data)?
             .into_os_string()
             .into_string()
-            .map_err(|_path| invalid_data("the data folder has no Unicode name"))
+            .map_err(|_path| invalid_data("the data folder has no Unicode name"))?;
+        let mut hash = Sha256::new();
+        hash.update(read_user_sid_text()?.as_bytes());
+        hash.update([0]);
+        hash.update(path.as_bytes());
+        hash.update(identity.volume.to_le_bytes());
+        hash.update(identity.file.to_le_bytes());
+        let owner = base16ct::lower::encode_string(&hash.finalize());
+        let isolated = if is_isolated {
+            format!("{ISOLATED_HOME_PREFIX}{}", &owner[..ISOLATED_ID_LENGTH])
+        } else {
+            String::new()
+        };
+        Ok(Source {
+            _parents: parents,
+            path,
+            owner,
+            isolated,
+        })
     })
     .await
     .map_err(io::Error::other)?
@@ -174,34 +253,51 @@ async fn script(
     program: &str,
     parameters: &[&str],
 ) -> io::Result<String> {
+    run_script(spawner, distro, program, parameters, false).await
+}
+
+// The script travels through stdin. Only the fixed interpreter and positional arguments
+// pass through Windows command-line quoting, including paths with spaces or shell syntax.
+async fn run_script(
+    spawner: &Spawner,
+    distro: &str,
+    program: &str,
+    parameters: &[&str],
+    root: bool,
+) -> io::Result<String> {
     let program = program.replace("\r\n", "\n");
-    let mut arguments = vec![
-        "--cd",
-        "~",
-        "--distribution",
-        distro,
-        "--exec",
-        "/bin/sh",
-        "-c",
-        &program,
-        "sh",
-    ];
+    let mut arguments = vec!["--cd", "/", "--distribution", distro];
+    if root {
+        arguments.extend(["--user", "root"]);
+    }
+    arguments.extend(["--exec", "/bin/sh", "-s", "--"]);
     arguments.extend_from_slice(parameters);
-    let (status, bytes) = capture(spawner, &arguments).await?;
+    let (status, bytes) = capture_input(spawner, &arguments, program.as_bytes()).await?;
     if !status.success() {
         return completed(status, decode(&bytes));
     }
     String::from_utf8(bytes).map_err(invalid_data)
 }
 
-async fn prepare(spawner: &Spawner, distro: &str, isolated: &str) -> io::Result<Profile> {
+async fn prepare(spawner: &Spawner, distro: &str, source: &Source) -> io::Result<Profile> {
     let output = script(
         spawner,
         distro,
         PREPARE,
-        &[isolated, DAEMON_DATA_FOLDER_NAME, MOUNT_FOLDER],
+        &[
+            &source.isolated,
+            DAEMON_DATA_FOLDER_NAME,
+            MOUNT_FOLDER,
+            &source.owner,
+            BACKUP_DATABASE_FILE_NAME,
+            BACKUP_DEFAULT_FOLDER_NAME,
+        ],
     )
     .await?;
+    parse_profile(&output, &source.isolated)
+}
+
+fn parse_profile(output: &str, isolated: &str) -> io::Result<Profile> {
     let mut parts = output.split('\0');
     let mut next = || {
         parts
@@ -212,10 +308,20 @@ async fn prepare(spawner: &Spawner, distro: &str, isolated: &str) -> io::Result<
     let user = next()?.parse().map_err(invalid_data)?;
     let group = next()?.parse().map_err(invalid_data)?;
     let library = next()?.to_owned();
-    let mounted = next()? == "yes";
-    if !home.starts_with('/')
-        || home.contains(['\\', '\n', '\r'])
+    let mounted = match next()? {
+        "yes" => true,
+        "no" => false,
+        _ => return Err(invalid_data("invalid WSL mount status")),
+    };
+    if parts.next() != Some("")
+        || parts.next().is_some()
+        || !home.starts_with('/')
+        || home.ends_with('/')
+        || home.contains("//")
+        || home.contains('\\')
+        || home.chars().any(char::is_control)
         || (!isolated.is_empty() && isolated != home)
+        || (isolated.is_empty() && crate::wsl::is_isolated_home(Path::new(&home)))
         || home.split('/').any(|part| matches!(part, "." | ".."))
         || !matches!(library.as_str(), "musl" | "glibc")
     {
@@ -233,14 +339,15 @@ async fn prepare(spawner: &Spawner, distro: &str, isolated: &str) -> io::Result<
 async fn mount_private(
     spawner: &Spawner,
     distro: &str,
-    source: &str,
+    source: &Source,
     profile: &Profile,
     mount: &str,
+    action: &str,
 ) -> io::Result<()> {
-    let data = PathBuf::from(source);
+    let data = PathBuf::from(&source.path);
     let marker = tokio::task::spawn_blocking(move || {
         tempfile::Builder::new()
-            .prefix(".wsl-mount-")
+            .prefix(MARKER_PREFIX)
             .tempfile_in(data)
     })
     .await
@@ -250,24 +357,72 @@ async fn mount_private(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid_data("invalid mount check name"))?;
-    let script = MOUNT.replace("\r\n", "\n");
-    let mut arguments = vec!["--cd", "/", "--distribution", distro];
-    if !profile.mounted {
-        arguments.extend(["--user", "root"]);
-    }
     let uid = profile.user.to_string();
     let gid = profile.group.to_string();
-    let action = if profile.mounted { "verify" } else { "mount" };
-    arguments.extend([
-        "--exec", "/bin/sh", "-c", &script, "sh", source, mount, &uid, &gid, name, action,
-    ]);
-    let (status, bytes) = capture(spawner, &arguments).await?;
-    completed(status, decode(&bytes))?;
+    timeout(
+        READY_DEADLINE,
+        run_script(
+            spawner,
+            distro,
+            MOUNT,
+            &[&source.path, mount, &uid, &gid, name, action, &source.owner],
+            action != "verify",
+        ),
+    )
+    .await??;
     marker.close()
 }
 
+pub(in crate::wsl) async fn remove_storage(
+    spawner: &Spawner,
+    place: &WslPlace,
+    home: &str,
+    data: &Path,
+    is_isolated: bool,
+    action: StorageRemoval,
+) -> io::Result<()> {
+    let distro = place.distro.as_str();
+    if !valid_name(distro) {
+        return Err(invalid_data(
+            "invalid distribution in the installation record",
+        ));
+    }
+    let source = private_source(data, is_isolated).await?;
+    let args = [
+        source.isolated.as_str(),
+        DAEMON_DATA_FOLDER_NAME,
+        MOUNT_FOLDER,
+        &source.owner,
+        home,
+        match action {
+            StorageRemoval::Uninstall => "uninstall",
+            StorageRemoval::Erase => "erase",
+        },
+        BACKUP_DATABASE_FILE_NAME,
+        BACKUP_DEFAULT_FOLDER_NAME,
+    ];
+    let output = timeout(COLD_DEADLINE, script(spawner, distro, REMOVE, &args)).await??;
+    if output == "absent" {
+        return Ok(());
+    }
+    let profile = parse_profile(&output, &source.isolated)?;
+    if profile.home != home {
+        return Err(invalid_data("the WSL installation changed owners"));
+    }
+    if profile.mounted {
+        let target = format!("{home}/{DAEMON_DATA_FOLDER_NAME}/{MOUNT_FOLDER}");
+        mount_private(spawner, distro, &source, &profile, &target, "unmount").await?;
+    }
+    let mut removal = args.to_vec();
+    removal.push("remove");
+    timeout(COLD_DEADLINE, script(spawner, distro, REMOVE, &removal)).await??;
+    Ok(())
+}
+
 async fn archive(library: &str) -> io::Result<Archive> {
-    let executable = std::env::current_exe()?;
+    let executable = tokio::task::spawn_blocking(|| real_path(&std::env::current_exe()?))
+        .await
+        .map_err(io::Error::other)??;
     let folder = executable
         .parent()
         .ok_or_else(|| invalid_data("no daemon program folder"))?;
@@ -285,10 +440,13 @@ async fn archive(library: &str) -> io::Result<Archive> {
     let digest_file = fs::File::open(folder.join(format!("{name}.sha256"))).await?;
     let mut text = String::new();
     digest_file.take(1024).read_to_string(&mut text).await?;
-    let digest = text.split_whitespace().next().unwrap_or_default();
+    let digest = text
+        .strip_suffix(&format!("  {name}\n"))
+        .ok_or_else(|| invalid_data("the WSL archive checksum names another file"))?;
     Ok(Archive {
         path: folder.join(name),
-        digest: Sha256Hex::new(digest.to_ascii_lowercase()).map_err(invalid_data)?,
+        digest: Sha256Hex::new(digest.to_owned())
+            .ok_or_else(|| invalid_data("the WSL archive has an invalid checksum"))?,
     })
 }
 
@@ -331,16 +489,13 @@ async fn install(
     }
     .windows_path();
     if let Err(error) = copy_bundle(&archive.path, &output).await {
-        // The distribution reserved the empty directory for this attempt alone.
-        if let Err(cleanup) = fs::remove_file(&output).await
-            && cleanup.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(%cleanup, "the interrupted WSL runtime copy could not be removed");
-        }
         if let Some(folder) = output.parent()
             && let Err(cleanup) = fs::remove_dir(folder).await
         {
-            tracing::warn!(%cleanup, "the WSL runtime staging folder could not be removed");
+            tracing::warn!(
+                error = &cleanup as &dyn std::error::Error,
+                "the WSL runtime staging folder could not be removed"
+            );
         }
         return Err(error);
     }
@@ -362,11 +517,25 @@ async fn install(
 
 async fn copy_bundle(input: &Path, output: &Path) -> io::Result<()> {
     let mut input = fs::File::open(input).await?;
-    let mut output = fs::OpenOptions::new()
+    let mut destination = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(output)
         .await?;
-    tokio::io::copy(&mut input, &mut output).await?;
-    output.sync_all().await
+    let result = async {
+        tokio::io::copy(&mut input, &mut destination).await?;
+        destination.sync_all().await
+    }
+    .await;
+    drop(destination);
+    if result.is_err()
+        && let Err(cleanup) = fs::remove_file(output).await
+        && cleanup.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            error = &cleanup as &dyn std::error::Error,
+            "the interrupted WSL runtime copy could not be removed"
+        );
+    }
+    result
 }

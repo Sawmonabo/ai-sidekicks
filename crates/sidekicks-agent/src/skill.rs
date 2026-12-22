@@ -40,6 +40,8 @@ pub(crate) mod scan;
 pub mod schema;
 pub(crate) mod watch;
 
+pub use roots::OWN_ROOT;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Refresh {
     Files(Vec<PathBuf>),

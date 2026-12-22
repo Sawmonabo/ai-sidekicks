@@ -39,7 +39,7 @@ pub(super) struct Root {
 }
 
 /// A project's relative skill root is also the destination used by the editor's preview.
-pub(super) const OWN_ROOT: &str = ".ai-sidekicks/skills";
+pub const OWN_ROOT: &str = ".ai-sidekicks/skills";
 
 #[derive(Clone)]
 struct Location {

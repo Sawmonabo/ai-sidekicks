@@ -18,11 +18,13 @@ use sidekicks_contracts::daemon::recovery::{
 };
 #[cfg(feature = "test-support")]
 use sidekicks_platforms::DaemonInstance;
-use sidekicks_platforms::{end_as_ctrl_c, service_registration};
+use sidekicks_platforms::end_as_ctrl_c;
 
 use crate::command_context::CommandContext;
 use crate::commands::crash::{CrashCommand, run_crash_command};
-use crate::commands::daemon::{DaemonCommand, ServiceRegistrationCommand, run_daemon_command};
+use crate::commands::daemon::{
+    DaemonCommand, ServiceManager, ServiceRegistrationCommand, run_daemon_command,
+};
 use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
@@ -107,7 +109,7 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
 /// `uninstall` only where this system registers the service, so elsewhere clap refuses them as
 /// unknown and its help leaves them out. Fails with clap's refusal, help or version.
 fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
-    let registration = service_registration();
+    let registration = ServiceManager::local();
     let mut command = Cli::command();
     if registration.is_some() {
         command = command.mut_subcommand("daemon", ServiceRegistrationCommand::augment_subcommands);

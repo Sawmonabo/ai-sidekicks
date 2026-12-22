@@ -210,6 +210,30 @@ pub(crate) fn start_daemon(
 /// [`CommandFailure::AppServiceTurnedOff`] for the app's, and as [`registration_failure`] turns a
 /// failed read or start.
 fn start_registered_agent(daemon_path: Option<&Path>) -> anyhow::Result<StartRoute> {
+    if let Some(tasks) = sidekicks_platforms::service::scheduled_service() {
+        let installed = tasks
+            .read()
+            .context("could not read the background service tasks")?;
+        if let Some(program) = installed.program {
+            if let Some(path) = daemon_path
+                && !names_registered_program(Some(&program), path)?
+            {
+                return Err(CommandFailure::AgentRunsOtherProgram.into());
+            }
+        } else {
+            tasks
+                .install(
+                    &daemon_program(daemon_path)?,
+                    ServiceOwner::CommandLine,
+                    false,
+                )
+                .context("could not register the background service")?;
+        }
+        tasks
+            .start(false)
+            .context("could not start the background service")?;
+        return Ok(StartRoute::Agent);
+    }
     let Some(registration) = service_registration() else {
         return refuse_app_turned_off().map(|()| StartRoute::LastingChild);
     };
@@ -426,6 +450,18 @@ fn refuse_app_turned_off() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Prefer a scheduled service's recorded failure to a timeout with no explanation.
+pub(super) fn registered_start_failure(timeout: CommandFailure) -> anyhow::Error {
+    if sidekicks_platforms::service::scheduled_service().is_some() {
+        match read_cannot_start(&DaemonInstance::Account, &mut io::sink()) {
+            Ok(Some(reason)) => return CommandFailure::RegisteredCannotStart { reason }.into(),
+            Err(error) => return anyhow::Error::from(timeout).context(format!("{error:#}")),
+            Ok(None) => {}
+        }
+    }
+    timeout.into()
+}
+
 /// [`start_daemon`]'s body on its runtime.
 async fn start_and_wait(
     instance: &DaemonInstance,
@@ -462,13 +498,12 @@ async fn start_and_wait(
                 })
             }
             Ok(HandshakeWaitEnd::Ended(never)) => match never {},
-            Err(failure) if is_not_ready_yet(&failure) => {
-                Err(CommandFailure::RegisteredNotAnswering {
+            Err(failure) if is_not_ready_yet(&failure) => Err(registered_start_failure(
+                CommandFailure::RegisteredNotAnswering {
                     waited: deadline,
                     last_failure: failure,
-                }
-                .into())
-            }
+                },
+            )),
             Err(failure) => Err(failure.into()),
         };
     }

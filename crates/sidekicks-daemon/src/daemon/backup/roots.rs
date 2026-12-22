@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_agent::definition::file::ours::own_agent_folder;
+use sidekicks_agent::skill::OWN_ROOT;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::account::homes::{
     account_home_conversation_folders, read_account_homes, switching_homes,
@@ -94,6 +97,8 @@ async fn read_mirror_roots(
             managed_workspaces_folder(home_folder),
         ),
         ("agent-memory".to_owned(), agent_memory_folder(&data_folder)),
+        ("agents".to_owned(), own_agent_folder(home_folder)),
+        ("skills".to_owned(), home_folder.join(OWN_ROOT)),
         (
             "artifacts".to_owned(),
             data_folder.join(ARTIFACTS_FOLDER_NAME),
@@ -143,6 +148,8 @@ async fn read_mirror_roots(
     let volume_folders = run_blocking(move || {
         volume_folders
             .into_iter()
+            // Guest volumes are streamed with their distribution. Never stat Linux paths here.
+            .filter(|(_, folder)| !matches!(folder.place, Some(Place::Wsl(_))))
             .map(|(session_id, volume_folder)| {
                 let restored =
                     restored_clone_folder(&read_data_folder, &session_id, &volume_folder.volume_id);

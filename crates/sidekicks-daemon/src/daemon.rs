@@ -7,6 +7,7 @@ pub(crate) mod already_running_error;
 pub(crate) mod app_diagnostic_methods;
 pub(crate) mod artifact_methods;
 pub(crate) mod backup;
+pub(crate) mod banners;
 pub(crate) mod bun;
 pub(crate) mod config_methods;
 pub(crate) mod configuration;

@@ -37,7 +37,7 @@ use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_platforms::{ChildEnd, pin_identified_process, process_identity};
+use sidekicks_platforms::{ChildEnd, PinnedProcess, pin_identified_process, process_identity};
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
@@ -486,11 +486,7 @@ impl ShellInputHandle {
 #[napi]
 pub async fn end_daemon_process(process_identity_json: String) -> DaemonEndingOutcome {
     let ended = async {
-        let identity = serde_json::from_str::<ProcessIdentity>(&process_identity_json)
-            .map_err(|error| ending_error(&DaemonEndingError::Identity(error)))?;
-        let Some(process) = pin_identified_process(&identity)
-            .map_err(|error| ending_error(&DaemonEndingError::Pin(error)))?
-        else {
+        let Some(process) = daemon_process(&process_identity_json)? else {
             return Ok(DaemonEnded::ProcessNotFound);
         };
         end_unanswered_process(&DaemonEndingTerms::default(), process)
@@ -499,6 +495,31 @@ pub async fn end_daemon_process(process_identity_json: String) -> DaemonEndingOu
             .map_err(|error| ending_error(&error))
     };
     ending_outcome(ended.await)
+}
+
+/// Wait for an erasing service to exit on its own. A timeout leaves the erase running.
+#[napi]
+pub async fn wait_for_daemon_erase(process_identity_json: String) -> DaemonEndingOutcome {
+    // The drain is followed by deleting the data folder, which can outlast a normal stop.
+    const ERASE_EXIT_WAIT: Duration = Duration::from_secs(30);
+    let exited = async {
+        let Some(process) = daemon_process(&process_identity_json)? else {
+            return Ok(DaemonEnded::ProcessNotFound);
+        };
+        tokio::time::timeout(ERASE_EXIT_WAIT, process.wait_for_end())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The erase is still running."))
+            .and_then(std::convert::identity)
+            .map_err(|error| ending_error(&DaemonEndingError::Wait(error)))?;
+        Ok(DaemonEnded::Exited)
+    };
+    ending_outcome(exited.await)
+}
+
+fn daemon_process(identity_json: &str) -> Result<Option<PinnedProcess>, Value> {
+    let identity = serde_json::from_str::<ProcessIdentity>(identity_json)
+        .map_err(|error| ending_error(&DaemonEndingError::Identity(error)))?;
+    pin_identified_process(&identity).map_err(|error| ending_error(&DaemonEndingError::Pin(error)))
 }
 
 /// The identity of the process `process_id` names, as JSON `end_daemon_process` takes, or `None`

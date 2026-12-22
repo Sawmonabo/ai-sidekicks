@@ -31,7 +31,6 @@ pub(super) struct Socket {
     reader: Arc<dyn CallerProcessReader>,
     admit: CallerAdmissionCheck,
     address_file: PathBuf,
-    program_file: Option<PathBuf>,
     _short_folder: Option<TempDir>,
 }
 
@@ -79,15 +78,12 @@ impl Socket {
             .await
             .map_err(io::Error::other)?;
         let listener = DaemonRunFolder::bind_bridge(&address)?;
-        let program_file = match folder.bridge_program()? {
-            Some((file, program)) => {
-                write_file_atomically(&file, program, RUN_FOLDER_FILE_MODE)
-                    .await
-                    .map_err(io::Error::other)?;
-                Some(file)
-            }
-            None => None,
-        };
+        // Keep the CLI path after stop so a distribution can start or uninstall the service.
+        if let Some((file, program)) = folder.bridge_program()? {
+            write_file_atomically(&file, program, RUN_FOLDER_FILE_MODE)
+                .await
+                .map_err(io::Error::other)?;
+        }
         let address_file = folder.folder_path.join("bridge.address");
         let text = address.into_os_string().into_string().map_err(|path| {
             io::Error::other(format!("the terminal socket address is not text: {path:?}"))
@@ -100,7 +96,6 @@ impl Socket {
             reader,
             admit: check.admission_check(),
             address_file,
-            program_file,
             _short_folder: short_folder,
         })
     }
@@ -170,12 +165,10 @@ pub(super) async fn accept_with_capacity<T>(
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        for file in std::iter::once(&self.address_file).chain(self.program_file.as_ref()) {
-            if let Err(error) = std::fs::remove_file(file)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                tracing::warn!(%error, "the terminal address could not be removed");
-            }
+        if let Err(error) = std::fs::remove_file(&self.address_file)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "the terminal address could not be removed");
         }
     }
 }

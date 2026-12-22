@@ -2,13 +2,14 @@
 //! was started by and then from its arguments. A link named for the clone's askpass, the command
 //! wrapper or the command askpass runs that, before any runtime starts; otherwise the first words
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
-//! <marker>`, `wsl [stop <process>]`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
+//! <marker>`, `banners`, `wsl [stop <process>]`, `index`, `minidump <socket>`, `database copy`,
+//! `database backups [folder]`, `database restore <folder> [id]`,
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
 //! `ingest measure|draw <file bytes>` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
 //! With no words it runs in the person's login session. `system-service` runs the Mac's system
 //! service, which runs while the person is logged out, and with `isolated-service` it is the
-//! service on its own private home. Test builds also accept that home for offline erase and
-//! restore.
+//! service on its own private home. Test builds also accept that home for offline erase,
+//! backup listing and restore.
 
 use std::ffi::{CString, OsString, c_int};
 use std::io;
@@ -16,9 +17,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use sidekicks_artifact::ingest_worker::{INGEST_MODE, run_ingest_worker};
-use sidekicks_contracts::daemon::backup::DATABASE_RESTORE_MODE;
+use sidekicks_contracts::daemon::backup::{DATABASE_BACKUPS_MODE, DATABASE_RESTORE_MODE};
 use sidekicks_contracts::daemon::data::DATA_ERASE_MODE;
-use sidekicks_contracts::daemon::lifecycle::SYSTEM_SERVICE_MODE;
+use sidekicks_contracts::daemon::lifecycle::{SYSTEM_SERVICE_MODE, WSL_UNINSTALL_MODE};
 use sidekicks_contracts::daemon::secrets_place::{SECRETS_KEYCHAIN_CHECK_MODE, SECRETS_MOVE_MODE};
 #[cfg(feature = "test-support")]
 use sidekicks_platforms::ISOLATED_HOME_OPTION;
@@ -26,7 +27,6 @@ use sidekicks_platforms::{DaemonInstance, ISOLATED_SERVICE_MODE, run_command_con
 use sidekicks_provider::command::askpass::{COMMAND_ASKPASS_PROGRAM_NAME, run_command_askpass};
 use sidekicks_provider::command::wrapper::{COMMAND_WRAPPER_PROGRAM_NAME, run_command_wrapper};
 use sidekicks_recovery::database_file::copy::{DATABASE_COPY_MODE, run_database_copy};
-use sidekicks_recovery::database_file::restore::run_database_restore;
 use sidekicks_recovery::database_file::sqlite_shell::DATABASE_SHELL_MODE;
 use sidekicks_session::search::index::build_mode::{
     SEARCH_INDEX_BUILD_MODE, run_search_index_build,
@@ -36,9 +36,9 @@ use sidekicks_shell::mode::{SHELL_MODE, run_shell_mode};
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_workspace::clone::askpass::program::{GIT_ASKPASS_PROGRAM_NAME, run_git_askpass};
 
+use crate::daemon::backup::offline::{restore_from_folder, run_backup_listing};
 use crate::daemon::crash::monitor::{CRASH_MONITOR_MODE, run_crash_monitor};
 use crate::daemon::login_shell_environment::printing::{ENVIRONMENT_MODE, run_environment_mode};
-use crate::daemon::schema::schema_parts;
 #[cfg(feature = "test-support")]
 use crate::daemon::start::check_isolated_data_folder;
 use crate::daemon::start::{ServiceStart, run_service};
@@ -105,6 +105,10 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [first, second] if [*first, *second] == WSL_UNINSTALL_MODE => {
+            crate::daemon::wsl::offline::uninstall()
+        }
+        [sidekicks_platforms::service::BANNERS_MODE] => crate::daemon::banners::run(),
         [SYSTEM_SERVICE_MODE] => run_service(&ServiceStart::SystemService),
         [SHELL_MODE, daemon_pid] => run_shell_mode(daemon_pid),
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
@@ -113,8 +117,11 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [INGEST_MODE, step, length] => run_ingest_worker(step, length),
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),
+        [first, second] | [first, second, _] if [*first, *second] == DATABASE_BACKUPS_MODE => {
+            run_backup_listing(arguments.get(2).map(Path::new), None)
+        }
         [first, second, ..] if [*first, *second] == DATABASE_RESTORE_MODE => {
-            run_database_restore(&arguments[2..], &schema_parts().into_schema(), None)
+            restore_from_folder(&arguments[2..], None)
         }
         [first, second] if [*first, *second] == DATA_ERASE_MODE => run_data_erase_mode(None),
         [first, second, destination] if [*first, *second] == SECRETS_MOVE_MODE => {
@@ -187,17 +194,20 @@ fn run_isolated_offline_mode(instance: &DaemonInstance, arguments: &[OsString]) 
         [first, second] if first == DATA_ERASE_MODE[0] && second == DATA_ERASE_MODE[1] => {
             run_data_erase_mode(Some(home))
         }
-        [first, second, backup]
+        [first, second] | [first, second, _]
+            if first == DATABASE_BACKUPS_MODE[0] && second == DATABASE_BACKUPS_MODE[1] =>
+        {
+            run_backup_listing(arguments.get(2).map(Path::new), Some(home))
+        }
+        [first, second, rest @ ..]
             if first == DATABASE_RESTORE_MODE[0] && second == DATABASE_RESTORE_MODE[1] =>
         {
-            run_database_restore(
-                std::slice::from_ref(backup),
-                &schema_parts().into_schema(),
-                Some(home),
-            )
+            restore_from_folder(rest, Some(home))
         }
         _ => {
-            write_error_line("an isolated home is supported for offline erase and restore");
+            write_error_line(
+                "an isolated home is supported for offline erase, backup listing and restore",
+            );
             ExitCode::FAILURE
         }
     }

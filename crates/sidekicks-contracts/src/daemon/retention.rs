@@ -13,10 +13,11 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 
-/// `Keep diagnostic logs for` as the app starts out: seven days.
-pub const DEFAULT_KEEP_DIAGNOSTIC_LOGS_DAYS: u64 = 7;
-
 ts_constants! {
+    /// How long the service keeps diagnostic logs by default, in days.
+    pub const DEFAULT_KEEP_DIAGNOSTIC_LOGS_DAYS: u64 = 7;
+    /// When a finished session first becomes eligible for deletion by default, in days.
+    pub const DEFAULT_KEEP_SESSIONS_DAYS: u64 = 90;
     /// `Keep diagnostic logs for` as the app starts out, seven days, in milliseconds.
     pub const DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS: u64 =
         DEFAULT_KEEP_DIAGNOSTIC_LOGS_DAYS * 24 * 60 * 60 * 1000;

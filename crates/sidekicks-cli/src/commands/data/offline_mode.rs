@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
+use serde::de::DeserializeOwned;
 use sidekicks_client::error::{ClientError, RemoteError};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_platforms::{
@@ -22,16 +23,16 @@ use crate::exit_codes::{CommandFailure, describe_child_ending};
 
 /// Runs the `data` command named `command`: refuses it while the service answers, then asks
 /// through `ask`, which answers whether the person said yes, then runs the daemon's program with
-/// `mode_arguments`. Answers whether the mode ran, false when the person said no. Fails with
+/// `mode_arguments`. Answers its result, or none when the person said no. Fails with
 /// [`CommandFailure::ServiceRunning`] while the service answers, with `ClientError::Canceled`
 /// after a Ctrl-C before the mode starts, as `ask` fails, when the daemon's program beside this
 /// one cannot be found, and as [`run_offline_mode`] does.
-pub(crate) fn run_offline_command(
+pub(crate) fn run_offline_command<T: DeserializeOwned>(
     instance: &DaemonInstance,
     command: &'static str,
     ask: impl AsyncFnOnce(&CancellationToken) -> anyhow::Result<bool>,
     mode_arguments: Vec<OsString>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<T>> {
     run_listening_for_ctrl_c(async |ctrl_c| {
         let cancel = CancellationToken::new();
         let is_confirmed = tokio::select! {
@@ -42,12 +43,13 @@ pub(crate) fn run_offline_command(
             () = cancel_on_ctrl_c(ctrl_c, &cancel) => return Err(ClientError::Canceled.into()),
         };
         if !is_confirmed {
-            return Ok(false);
+            return Ok(None);
         }
         // The listener stays held while the child runs. An account mode shares the terminal and
         // receives its Ctrl-C directly, and the command reads how the mode ended.
-        run_offline_mode(instance, &daemon_program(None)?, mode_arguments).await?;
-        Ok(true)
+        run_offline_mode(instance, &daemon_program(None)?, mode_arguments)
+            .await
+            .map(Some)
     })
 }
 
@@ -55,11 +57,11 @@ pub(crate) fn run_offline_command(
 /// An isolated mode starts without a Windows console window. Fails as the start does, as a
 /// `ClientError::Remote` when the mode refuses or fails, or with the process's ending if its
 /// standard output does not carry an answer.
-pub(crate) async fn run_offline_mode(
+pub(crate) async fn run_offline_mode<T: DeserializeOwned>(
     instance: &DaemonInstance,
     program: &Path,
     mut arguments: Vec<OsString>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<T> {
     let isolated_home = instance.isolated_home();
     if let Some(home) = isolated_home {
         drop(arguments.splice(..0, [OsString::from(ISOLATED_HOME_OPTION), home.into()]));
@@ -86,8 +88,8 @@ pub(crate) async fn run_offline_mode(
             program.display()
         )
     })?;
-    match serde_json::from_slice::<DaemonModeOutcome<()>>(&output.stdout) {
-        Ok(DaemonModeOutcome::Result(())) => Ok(()),
+    match serde_json::from_slice::<DaemonModeOutcome<T>>(&output.stdout) {
+        Ok(DaemonModeOutcome::Result(value)) => Ok(value),
         Ok(DaemonModeOutcome::Error(error)) => {
             Err(ClientError::Remote(RemoteError::from(error)).into())
         }
@@ -163,15 +165,16 @@ mod tests {
         )
         .expect("the stand-in is written");
 
-        let failure = run_offline_mode(&DaemonInstance::Account, &program, vec!["refused".into()])
-            .await
-            .expect_err("the mode refused");
+        let failure =
+            run_offline_mode::<()>(&DaemonInstance::Account, &program, vec!["refused".into()])
+                .await
+                .expect_err("the mode refused");
         assert!(
             matches!(failure.downcast_ref::<ClientError>(), Some(ClientError::Remote(remote))
                 if remote.message == "the keychain is locked"),
             "{failure:?}"
         );
-        let failure = run_offline_mode(&DaemonInstance::Account, &program, Vec::new())
+        let failure = run_offline_mode::<()>(&DaemonInstance::Account, &program, Vec::new())
             .await
             .expect_err("the mode exited without an answer");
         assert!(

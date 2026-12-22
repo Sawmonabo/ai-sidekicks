@@ -9,13 +9,17 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::daemon::backup::{
     BackupListEntry, DaemonBackupRead, DaemonBackupReadResponse, DaemonBackupStart,
+    DaemonBackupSubscribe,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_ipc::stream::feed::Feed;
+use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_platforms::{VolumeIdentity, read_volume_identity, real_path};
 use sidekicks_std::scheduler::Scheduler;
 use walkdir::WalkDir;
@@ -30,8 +34,7 @@ pub(crate) struct BackupMethodsDeps {
     pub(crate) scheduler: Arc<Scheduler>,
 }
 
-/// Registers `daemon.backup.read` and `daemon.backup.start`. Fails the start when a method is
-/// already registered.
+/// Registers the backup reads, notifications and manual start. Fails on duplicate registration.
 pub(crate) fn register_backup_methods(
     registry: &mut MethodRegistryBuilder,
     deps: BackupMethodsDeps,
@@ -42,6 +45,20 @@ pub(crate) fn register_backup_methods(
         move |_: EmptyPayload, _context: HandlerContext| {
             let backups = Arc::clone(&reading.backups);
             async move { read_backup_standing(&backups).await }.boxed()
+        },
+    )?;
+    let following = Arc::clone(&deps.backups);
+    registry.register_subscription::<DaemonBackupSubscribe, _>(
+        move |_: EmptyPayload, _context: HandlerContext, subscription_id: SubscriptionId| {
+            let backups = Arc::clone(&following);
+            async move {
+                let feed =
+                    LatestValueFeed::open(|outlet| async move { Ok(backups.follow(outlet)) })
+                        .await?;
+                let feed: Box<dyn Feed<Emission = EmptyPayload>> = Box::new(feed);
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
         },
     )?;
     registry.register::<DaemonBackupStart, _>(move |_: EmptyPayload, _context: HandlerContext| {
@@ -63,23 +80,16 @@ async fn read_backup_standing(backups: &Backups) -> Result<DaemonBackupReadRespo
     let internal = |failure: io::Error| HandlerError::Internal(Box::new(failure));
     let measured_folder = folder.clone();
     let data_folder = backups.data_folder();
-    let (mut listed, total_bytes, folder_on_service_disk) =
-        tokio::task::spawn_blocking(move || {
-            Ok::<_, io::Error>((
-                read_backups(&measured_folder)?,
-                folder_bytes(&measured_folder)?,
-                is_on_same_volume(&measured_folder, &data_folder)?,
-            ))
-        })
-        .await
-        .map_err(|failure| HandlerError::Internal(Box::new(failure)))?
-        .map_err(internal)?;
-    listed.sort_by(|(_, left), (_, right)| {
-        right
-            .taken_at
-            .unix_millisecond()
-            .cmp(&left.taken_at.unix_millisecond())
-    });
+    let (listed, total_bytes, folder_on_service_disk) = tokio::task::spawn_blocking(move || {
+        Ok::<_, io::Error>((
+            list_backups(&measured_folder)?,
+            folder_bytes(&measured_folder)?,
+            is_on_same_volume(&measured_folder, &data_folder)?,
+        ))
+    })
+    .await
+    .map_err(|failure| HandlerError::Internal(Box::new(failure)))?
+    .map_err(internal)?;
     let last_run = backups
         .read_last_run()
         .await
@@ -90,17 +100,29 @@ async fn read_backup_standing(backups: &Backups) -> Result<DaemonBackupReadRespo
         folder_on_service_disk,
         total_bytes: SafeInt::new(total_bytes).expect("a folder's size is a safe integer"),
         last_run,
-        backups: listed
-            .into_iter()
-            .map(|(_, manifest)| BackupListEntry {
-                backup_id: manifest.backup_id,
-                taken_at: manifest.taken_at,
-                total_bytes: manifest.total_bytes,
-                app_version: manifest.app_version,
-                computer_name: manifest.computer_name,
-            })
-            .collect(),
+        backups: listed,
     })
+}
+
+/// Lists backups newest first. Fails if the folder or a manifest cannot be read.
+pub(super) fn list_backups(folder: &Path) -> io::Result<Vec<BackupListEntry>> {
+    let mut listed = read_backups(folder)?;
+    listed.sort_by(|(_, left), (_, right)| {
+        right
+            .taken_at
+            .unix_millisecond()
+            .cmp(&left.taken_at.unix_millisecond())
+    });
+    Ok(listed
+        .into_iter()
+        .map(|(_, manifest)| BackupListEntry {
+            backup_id: manifest.backup_id,
+            taken_at: manifest.taken_at,
+            total_bytes: manifest.total_bytes,
+            app_version: manifest.app_version,
+            computer_name: manifest.computer_name,
+        })
+        .collect())
 }
 
 // The bytes of every file under `folder`, none when it is missing.

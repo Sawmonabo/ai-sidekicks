@@ -13,11 +13,16 @@ use sidekicks_contracts::daemon::service_status::{
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_platforms::{DaemonRunFolder, RUN_FOLDER_FILE_MODE};
+use sidekicks_platforms::service::is_connection_name_taken;
+use sidekicks_platforms::{
+    DaemonInstance, DaemonRunFolder, RUN_FOLDER_FILE_MODE, check_private_run_folder,
+    create_private_run_folder,
+};
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush, write_without_flush};
 
 use crate::daemon::process::database::DatabaseFileOpenError;
 use crate::daemon::process::start::error::DaemonStartError;
+use crate::daemon::run_folder::RunFolderError;
 
 /// The record in the status file of each stop of a running service: each step it waits on as it
 /// starts, then, as the stop returns, why the person's Stop failed or no file. Only a begun stop
@@ -156,7 +161,18 @@ pub(crate) async fn remove_service_status(run_folder: &DaemonRunFolder) -> io::R
     .unwrap_or_else(|ended| Err(io::Error::other(ended)))
 }
 
-/// Records that repair could not heal the saved sessions, or clears an earlier status for other
+/// Records an account name collision before the runtime and the service log exist.
+pub(super) fn record_name_taken(instance: &DaemonInstance) -> io::Result<()> {
+    let run_folder = instance.run_folder()?;
+    create_private_run_folder(&run_folder.folder_path)?;
+    check_private_run_folder(&run_folder.folder_path).map_err(io::Error::other)?;
+    let status = ServiceStatusFile::CannotStart(DaemonCannotStart::ConnectionNameTaken {});
+    let contents = serde_json::to_vec(&status).map_err(io::Error::other)?;
+    write_and_flush(&run_folder.status_path, &contents, RUN_FOLDER_FILE_MODE)
+        .map_err(io::Error::other)
+}
+
+/// Records a failed repair or a connection name collision, or clears an earlier status for other
 /// start failures. The write or removal finishes on the blocking pool before this answers, and
 /// any failure is logged beside the start's own error.
 pub(crate) async fn record_start_failure(run_folder: &DaemonRunFolder, error: &DaemonStartError) {
@@ -169,6 +185,10 @@ pub(crate) async fn record_start_failure(run_folder: &DaemonRunFolder, error: &D
             let aside_folder = FilesystemPath::new(aside_folder.to_string_lossy().into_owned())
                 .expect("a folder's path is not empty, holds no NUL and fits the file path cap");
             Some(DaemonCannotStart::SavedSessionsUnrepaired { aside_folder })
+        } else if let DaemonStartError::RunFolder(RunFolderError::Bind(error)) = error
+            && is_connection_name_taken(error)
+        {
+            Some(DaemonCannotStart::ConnectionNameTaken {})
         } else {
             None
         };

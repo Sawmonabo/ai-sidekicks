@@ -24,7 +24,16 @@ pub const DAEMON_KILL_GRACE_MS: u64 = 2_000;
 /// account is logged out; the daemon program's dispatch reads it and the service's list names it.
 pub const SYSTEM_SERVICE_MODE: &str = "system-service";
 
+/// The offline mode that removes this installation's distribution runtimes after a stop.
+pub const WSL_UNINSTALL_MODE: [&str; 2] = ["wsl", "uninstall"];
+
 ts_constants! {
+    /// The process option selecting a daemon home apart from the account.
+    pub const ISOLATED_HOME_OPTION: &str = "--isolated-home";
+
+    /// The daemon process mode that runs a service on an isolated home.
+    pub const ISOLATED_SERVICE_MODE: &str = "isolated-service";
+
     /// The words the service's ready line carries, written once it answers on its socket;
     /// whoever started the process waits for a line that holds them.
     pub const DAEMON_READY_LINE: &str = "The daemon is ready";

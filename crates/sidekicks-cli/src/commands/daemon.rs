@@ -9,6 +9,7 @@ use std::process::Stdio;
 use clap::Subcommand;
 use sidekicks_contracts::daemon::lifecycle::DaemonDistributionStart;
 use sidekicks_contracts::place::{DistroName, WslPlace};
+use sidekicks_platforms::service::{ScheduledService, scheduled_service};
 use sidekicks_platforms::{ServiceRegistration, service_registration, wsl};
 
 use crate::command_context::CommandContext;
@@ -55,7 +56,25 @@ pub(crate) enum DaemonCommand {
     /// A command over this system's registration of the service, which the program's arguments
     /// offer only where there is one.
     #[command(skip)]
-    Registration(ServiceRegistration, ServiceRegistrationCommand),
+    Registration(ServiceManager, ServiceRegistrationCommand),
+}
+
+/// How this computer registers the account service.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ServiceManager {
+    /// The system's service manager owns login agents and system services.
+    LoginAgent(ServiceRegistration),
+    /// The scheduler owns the login and signed-out tasks.
+    Scheduled(&'static dyn ScheduledService),
+}
+
+impl ServiceManager {
+    /// This computer's registration mechanism, when it has one.
+    pub(crate) fn local() -> Option<Self> {
+        service_registration()
+            .map(Self::LoginAgent)
+            .or_else(|| scheduled_service().map(Self::Scheduled))
+    }
 }
 
 /// The `daemon` commands over the service's registration with the system's service manager.
@@ -122,11 +141,25 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
             Some(registration) => run_again_as_account(registration),
             None => stop(args, context),
         },
-        DaemonCommand::Registration(registration, ServiceRegistrationCommand::Install(args)) => {
+        DaemonCommand::Registration(ServiceManager::Scheduled(tasks), command) => match command {
+            ServiceRegistrationCommand::Install(args) => {
+                install::install_scheduled(args, *tasks, context)
+            }
+            ServiceRegistrationCommand::Uninstall => {
+                uninstall::uninstall_scheduled(*tasks, context)
+            }
+        },
+        DaemonCommand::Registration(
+            ServiceManager::LoginAgent(registration),
+            ServiceRegistrationCommand::Install(args),
+        ) => {
             refuse_other_home(*registration)?;
             install(args, *registration, context)
         }
-        DaemonCommand::Registration(registration, ServiceRegistrationCommand::Uninstall) => {
+        DaemonCommand::Registration(
+            ServiceManager::LoginAgent(registration),
+            ServiceRegistrationCommand::Uninstall,
+        ) => {
             refuse_other_home(*registration)?;
             uninstall(registration, context)
         }

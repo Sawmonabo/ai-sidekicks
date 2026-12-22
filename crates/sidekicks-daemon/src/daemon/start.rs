@@ -15,6 +15,7 @@ use std::{fs, io};
 
 use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
+use sidekicks_platforms::service::{ServiceHold, is_connection_name_taken};
 use sidekicks_platforms::{
     CodeSignatureError, DaemonInstance, PathRules, ProgramLinkError, RegularFileOpen, StopRequest,
     check_private_run_folder, contain_daemon_descendants, create_missing_private_folders,
@@ -65,6 +66,9 @@ pub(super) enum ServiceStartError {
     /// The system's library search could not be limited to the system's own folder.
     #[error("the library search could not be limited to the system's folder")]
     LibrarySearch(#[source] io::Error),
+    /// The name that protects an account daemon between login sessions was refused.
+    #[error("the service could not claim its connection")]
+    ServiceHold(#[source] io::Error),
     /// The stable working folder could not be entered.
     #[error("the working folder {} could not be entered", folder.display())]
     WorkingFolder {
@@ -241,6 +245,20 @@ pub(crate) fn check_isolated_data_folder(folder: &Path) -> io::Result<()> {
 // service log was installed; from then on a failure is logged and answers the failed exit.
 fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
     restrict_library_search().map_err(ServiceStartError::LibrarySearch)?;
+    let Some(_hold) = ServiceHold::take(start.instance()).map_err(|error| {
+        if is_connection_name_taken(&error)
+            && let Err(failure) = crate::daemon::service_status::record_name_taken(start.instance())
+        {
+            write_error_line(&format!(
+                "could not record the service's start failure: {failure}"
+            ));
+        }
+        ServiceStartError::ServiceHold(error)
+    })?
+    else {
+        // The other task already claimed the account. A successful exit avoids a restart loop.
+        return Ok(ExitCode::SUCCESS);
+    };
     let folder = stable_working_folder();
     std::env::set_current_dir(&folder)
         .map_err(|source| ServiceStartError::WorkingFolder { folder, source })?;
@@ -268,6 +286,9 @@ fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
         .install()
         .map_err(ServiceStartError::Log)?;
     install_panic_hook(&data_folder, log.file_writer());
+    if let Err(error) = sidekicks_platforms::service::service_started(start.instance()) {
+        tracing::warn!(%error, "could not check the service login task");
+    }
     let exit_code =
         run_daemon(start, home_folder, data_folder_lock, log.files()).unwrap_or_else(|error| {
             report_start_failure(&error);

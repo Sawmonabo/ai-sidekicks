@@ -52,7 +52,7 @@ struct ProviderSignIn {
 /// when the outcome cannot be written, that failure on standard error.
 pub(crate) fn run_secrets_move_mode(destination: &str) -> ExitCode {
     let Some(destination) = SecretsMoveDestination::from_word(destination) else {
-        return write_mode_outcome(
+        return write_mode_outcome::<()>(
             "move",
             &DaemonModeOutcome::failed(format!("the secrets have no place named {destination}")),
         );

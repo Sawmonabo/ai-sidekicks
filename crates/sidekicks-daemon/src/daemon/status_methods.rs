@@ -28,7 +28,7 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_platforms::{PathRules, Spawner, wsl};
+use sidekicks_platforms::{Spawner, wsl};
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_state};
 use sidekicks_recovery::status::RecoveryStatusTracker;
@@ -173,13 +173,17 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
 async fn read_distributions(
     deps: &StatusMethodsDeps,
 ) -> Result<Option<UniqueList<DaemonWslDistribution, 1, { usize::MAX }>>, HandlerError> {
-    if PathRules::NATIVE != PathRules::Windows {
+    if !wsl::is_host(&deps.spawner) {
         return Ok(None);
     }
+    let since = wsl::unavailable_since(&deps.spawner);
     let mut statuses = wsl::statuses(&deps.spawner)
         .into_iter()
-        .filter(|(_, status)| !matches!(status, DaemonWslDistributionStatus::Stopped {}))
-        .map(|(place, status)| (place.distro, (status, 0_u64)))
+        .filter_map(|(place, status)| {
+            let rollback = wsl::rollback(&deps.spawner, &place);
+            (rollback.is_some() || matches!(status, DaemonWslDistributionStatus::Running {}))
+                .then_some((place.distro, (status, 0_u64, rollback)))
+        })
         .collect::<BTreeMap<_, _>>();
     let readings = deps
         .reads
@@ -190,9 +194,14 @@ async fn read_distributions(
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 if let Some(Place::Wsl(place)) = place_column(row, 0)? {
-                    let (_, count) = statuses
-                        .entry(place.distro)
-                        .or_insert((DaemonWslDistributionStatus::Stopped {}, 0));
+                    let (_, count, _) = statuses.entry(place.distro).or_insert_with(|| {
+                        let status = since
+                            .clone()
+                            .map_or(DaemonWslDistributionStatus::Stopped {}, |since| {
+                                DaemonWslDistributionStatus::NotAnswering { since }
+                            });
+                        (status, 0, None)
+                    });
                     *count += unsigned_integer_column(row, 1)?;
                 }
             }
@@ -205,10 +214,11 @@ async fn read_distributions(
     }
     let lines = readings
         .into_iter()
-        .map(|(distro, (status, count))| {
+        .map(|(distro, (status, count, rollback))| {
             Ok(DaemonWslDistribution {
                 distro,
                 status,
+                rollback,
                 session_count: SafeInt::new(count)
                     .ok_or_else(|| internal("too many sessions in one distribution"))?,
             })

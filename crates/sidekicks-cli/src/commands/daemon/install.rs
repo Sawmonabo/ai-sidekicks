@@ -16,20 +16,29 @@ use sidekicks_client::daemon_connection::handshake_wait::{
     HandshakeWaitEnd, is_not_ready_yet, wait_for_handshake,
 };
 use sidekicks_client::daemon_connection::{DaemonEndpoint, HANDSHAKE_DEADLINE};
+use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_client::error::ClientError;
+use sidekicks_platforms::service::{ScheduledService, WhileSignedOut};
 use sidekicks_platforms::{ServiceInstall, ServiceOwner, ServiceRegistration, SystemServiceOwner};
 
 use crate::command_context::CommandContext;
+use crate::commands::daemon::ending::end_running_daemon;
 use crate::commands::daemon::install::system_service::{
     install_while_signed_out, read_system_service_owner, write_line,
 };
 use crate::commands::daemon::registration::{LoginRegistration, read_owner, registration_failure};
-use crate::commands::daemon::start::RepairLine;
+use crate::commands::daemon::start::{RepairLine, registered_start_failure};
 use crate::connected_command::run_listening_for_ctrl_c;
-use crate::daemon_program::daemon_program;
+use crate::daemon_program::{daemon_program, is_same_program};
 use crate::exit_codes::{CommandFailure, ExitCode};
 
 pub(crate) mod system_service;
+
+const APP_INSTALLED: &str = "The app already runs the background service on this computer. \
+                             See it with sidekicks daemon status.\n";
+const LOGIN_INSTALLED: &str =
+    "Installed the background service. It starts at login and is running now.\n";
+const LOGIN_UNCHANGED: &str = "The background service is already installed. It starts at login.\n";
 
 /// `daemon install`'s options.
 #[derive(Debug, Args)]
@@ -38,7 +47,7 @@ pub(crate) struct InstallArgs {
     /// program.
     #[arg(long, value_name = "PATH")]
     daemon_path: Option<PathBuf>,
-    /// Keep the background service running while you are logged out (macOS).
+    /// Keep the background service running while you are logged out (macOS and Windows).
     #[arg(long)]
     while_signed_out: bool,
     /// How long to wait for the installed background service to answer, in milliseconds
@@ -76,6 +85,90 @@ pub(crate) fn install<Output: Write, ErrorOutput: Write>(
     )
 }
 
+/// Registers the service with the scheduler and waits for its handshake. A refused password
+/// leaves the existing task and any running daemon in place.
+pub(crate) fn install_scheduled<Output: Write, ErrorOutput: Write>(
+    args: &InstallArgs,
+    tasks: &dyn ScheduledService,
+    context: &mut CommandContext<Output, ErrorOutput>,
+) -> anyhow::Result<ExitCode> {
+    let current = tasks
+        .read()
+        .context("could not read the background service tasks")?;
+    if !args.while_signed_out {
+        if current.owner == ServiceOwner::App {
+            return write_line(context, APP_INSTALLED);
+        }
+        if current.while_signed_out != WhileSignedOut::Off {
+            return write_line(
+                context,
+                "The signed-out task is already installed. See it with sidekicks daemon status.\n",
+            );
+        }
+    }
+    let (owner, program) = if current.owner == ServiceOwner::App {
+        let registered = current
+            .program
+            .as_deref()
+            .context("the app's task has no program")?;
+        if let Some(path) = &args.daemon_path
+            && !is_same_program(registered, &daemon_program(Some(path))?)?
+        {
+            return Err(CommandFailure::AgentRunsOtherProgram.into());
+        }
+        (ServiceOwner::App, registered.to_owned())
+    } else {
+        (
+            ServiceOwner::CommandLine,
+            daemon_program(args.daemon_path.as_deref())?,
+        )
+    };
+    let unchanged = match current.program.as_deref() {
+        Some(existing) => is_same_program(existing, &program)?,
+        None => false,
+    };
+    if !unchanged || args.while_signed_out {
+        tasks
+            .install(&program, owner, args.while_signed_out)
+            .context("could not register the background service")?;
+        if current.program.is_some() {
+            run_listening_for_ctrl_c(async |ctrl_c| {
+                end_running_daemon(
+                    &context.instance,
+                    DaemonEndingVerb::Restart,
+                    "could not restart the background service after registering it",
+                    ctrl_c,
+                )
+                .await
+            })?;
+        }
+    }
+    tasks
+        .start(args.while_signed_out)
+        .context("could not start the background service")?;
+    let deadline = args
+        .timeout
+        .map_or(HANDSHAKE_DEADLINE, Duration::from_millis);
+    wait_for_installed_daemon(&mut context.stderr, deadline)?;
+    let line = if args.while_signed_out {
+        match tasks.read()?.while_signed_out {
+            WhileSignedOut::PasswordOutOfDate => anyhow::bail!(
+                "{}",
+                sidekicks_contracts::daemon::status::DAEMON_PASSWORD_OUT_OF_DATE
+            ),
+            WhileSignedOut::Off => anyhow::bail!("the signed-out task is disabled"),
+            WhileSignedOut::On | WhileSignedOut::WslSessionsWait => {
+                "Installed the background service. It runs even when you are signed out.\n"
+            }
+        }
+    } else if unchanged {
+        LOGIN_UNCHANGED
+    } else {
+        LOGIN_INSTALLED
+    };
+    write_line(context, line)
+}
+
 /// Installs through `registration`, with `system_service_owner` read first: this account's system
 /// service and the app's registration leave everything as it is, since a login agent beside either
 /// would run a second service, and a started service is waited for within `deadline`. Fails as the
@@ -101,22 +194,17 @@ fn install_with<Output: Write, ErrorOutput: Write>(
     }
     let owner = read_owner(registration)?;
     let line = match owner {
-        ServiceOwner::App => {
-            "The app already runs the background service on this computer. See it with sidekicks \
-             daemon status.\n"
-        }
+        ServiceOwner::App => APP_INSTALLED,
         ServiceOwner::CommandLine | ServiceOwner::None => {
             let program = daemon_program(daemon_path)?;
             let installed = registration.install(&program).map_err(|failure| {
                 registration_failure(failure, "could not install the background service")
             })?;
             match installed {
-                ServiceInstall::Unchanged => {
-                    "The background service is already installed. It starts at login.\n"
-                }
+                ServiceInstall::Unchanged => LOGIN_UNCHANGED,
                 ServiceInstall::Loaded => {
                     wait_for_installed_daemon(&mut context.stderr, deadline)?;
-                    "Installed the background service. It starts at login and is running now.\n"
+                    LOGIN_INSTALLED
                 }
                 ServiceInstall::AtNextLogin => {
                     "Installed the background service. It starts at your next login at this Mac.\n"
@@ -157,11 +245,10 @@ pub(crate) fn wait_for_installed_daemon(
                 }
                 Ok(HandshakeWaitEnd::Ended(never)) => match never {},
                 Err(failure) if is_not_ready_yet(&failure) => {
-                    Err(CommandFailure::InstalledNotAnswering {
+                    Err(registered_start_failure(CommandFailure::InstalledNotAnswering {
                         waited: deadline,
                         last_failure: failure,
-                    }
-                    .into())
+                    }))
                 }
                 Err(failure) => Err(failure.into()),
             },

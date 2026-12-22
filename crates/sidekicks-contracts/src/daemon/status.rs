@@ -5,7 +5,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use strum::IntoStaticStr;
+use strum::{IntoStaticStr, VariantArray};
 
 use crate::account::sign_in::AccountSignOutCause;
 use crate::daemon::recovery::DaemonRecoveryStatus;
@@ -30,6 +30,81 @@ ts_constants! {
 
     /// The most frames a report keeps of the crashing thread's stack.
     pub const CRASH_REPORT_STACK_MAX_FRAMES: usize = 256;
+
+    /// The Windows service's connection belongs to another program.
+    pub const DAEMON_CONNECTION_NAME_TAKEN: &str =
+        "The background service cannot start because another program on this computer is \
+         using its connection. Restarting Windows usually clears it.";
+
+    /// The login agent has been disabled.
+    pub const DAEMON_LOGIN_ITEMS_DISABLED: &str =
+        "The background service cannot start because it is turned off in Login Items. Turn \
+         it on in System Settings, then it starts on its own.";
+
+    /// The start could not repair the saved sessions.
+    pub const DAEMON_REPAIR_FAILED: &str = "Saved sessions could not be repaired";
+
+    /// How to resume after a failed repair.
+    pub const DAEMON_REPAIR_ACTION: &str = "Nothing was changed; restore a backup to go on.";
+
+    /// The service never published its token.
+    pub const DAEMON_TOKEN_MISSING: &str =
+        "The background service cannot start because it wrote no token file to let the app \
+         in. Restart it with `sidekicks daemon restart`.";
+
+    /// Why the service would not stop, following the subject of the sentence.
+    pub const DAEMON_STOP_INTENT_FAILED: &str =
+        "couldn't save that you stopped it, so it may resume your \
+         sessions when it starts";
+
+    /// The Windows scheduler could no longer sign in.
+    pub const DAEMON_PASSWORD_OUT_OF_DATE: &str =
+        "The background service no longer runs while you are signed out, because the Windows \
+         password changed. Run sidekicks daemon install --while-signed-out again.";
+
+    /// Sessions in distributions require a Windows login.
+    pub const DAEMON_WSL_SESSIONS_WAIT: &str =
+        "Sessions in WSL wait while you are signed out of Windows.";
+
+    /// The service can open its sealed secrets.
+    pub const DAEMON_SECRETS_SEALED: &str = "Secrets sealed to this computer";
+
+    /// Protection by the security chip.
+    pub const DAEMON_SECRETS_CHIP: &str =
+        "Encrypted with the security chip. A disk copy cannot read them.";
+
+    /// Protection by the computer's own key.
+    pub const DAEMON_SECRETS_SYSTEM_KEY: &str =
+        "Encrypted with a system key. A full disk copy could read them.";
+
+    /// The secrets have only file permissions.
+    pub const DAEMON_SECRETS_PLAIN: &str = "Secrets stored without encryption";
+
+    /// Who can read the plain file.
+    pub const DAEMON_SECRETS_ACCESS: &str = "Only this account can read them.";
+
+    /// The service cannot read its sealed secrets.
+    pub const DAEMON_SECRETS_UNOPENED: &str = "Secrets cannot be opened";
+
+    /// The action for each reason a sealed file cannot be opened.
+    DAEMON_SECRETS_ACTIONS = DaemonSecretsFileUnopened::VARIANTS.iter()
+        .map(|reason| (<&str>::from(*reason), reason.action()))
+        .collect::<std::collections::BTreeMap<_,_>>();
+
+    /// Where each machine key state stands, with its default action.
+    DAEMON_MACHINE_KEY_STATES = DaemonMachineKeyState::VARIANTS.iter()
+        .map(|&state| (<&str>::from(state), serde_json::json!({
+            "description": state.description(),
+            "action": DaemonMachineKey {state, cause: None}.action(),
+        })))
+        .collect::<std::collections::BTreeMap<_,_>>();
+
+    /// The action by cause where the service could not read or create the keys.
+    DAEMON_MACHINE_KEY_ACTIONS = DaemonMachineKeyCause::VARIANTS.iter()
+        .map(|&cause| (<&str>::from(cause), DaemonMachineKey {
+            state: DaemonMachineKeyState::NotMinted, cause: Some(cause),
+        }.action()))
+        .collect::<std::collections::BTreeMap<_,_>>();
 }
 
 /// A text the status carries.
@@ -136,6 +211,18 @@ pub enum DaemonWslDistributionStatus {
     },
 }
 
+/// A distribution that went back to its previous runtime after an upgrade failed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DaemonWslRollback {
+    /// The release that failed to start.
+    pub attempted: ReleaseVersion,
+    /// The release that started instead.
+    pub restored: ReleaseVersion,
+    /// Why the upgrade did not start.
+    pub reason: StatusText,
+}
+
 /// One line of the WSL block: a WSL 2 distribution with a WSL server running or a session in it,
 /// where it stands and how many sessions run in it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -149,6 +236,14 @@ pub struct DaemonWslDistribution {
     pub status: DaemonWslDistributionStatus,
     /// How many sessions run in it.
     pub session_count: SafeInt<0>,
+    /// The last upgrade that fell back, until the intended version starts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DaemonWslRollback")]
+    pub rollback: Option<DaemonWslRollback>,
 }
 
 impl ListKey for DaemonWslDistribution {
@@ -335,7 +430,18 @@ impl DaemonMachineKey {
 }
 
 /// Where the service stands with its keys for other devices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, IntoStaticStr)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum DaemonMachineKeyState {
@@ -350,8 +456,31 @@ pub enum DaemonMachineKeyState {
     Changed,
 }
 
+impl DaemonMachineKeyState {
+    /// Describes the keys without exposing their contents.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Reading => "Still being read",
+            Self::NotMinted => "None could be read or made",
+            Self::Lost => "The key this computer made is gone",
+            Self::Changed => "A different key replaced the one this computer made",
+        }
+    }
+}
+
 /// What stopped the service from reading or making its keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, IntoStaticStr)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum DaemonMachineKeyCause {
@@ -452,8 +581,20 @@ pub enum DaemonSecretsPlainReason {
 }
 
 /// Why the sealed file cannot be opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
 pub enum DaemonSecretsFileUnopened {
     /// systemd's credential service is not running, or cannot open the key form that sealed an
     /// item.
@@ -465,6 +606,22 @@ pub enum DaemonSecretsFileUnopened {
     /// The key the secrets were sealed with is gone: the chip cleared or replaced, the Secure
     /// Boot settings, the account or the machine id changed.
     KeyChanged,
+}
+
+impl DaemonSecretsFileUnopened {
+    /// The next step the person can take to recover access.
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::KeyChanged => "From another device, remove this computer, then link it again.",
+            Self::ChipUnavailable => {
+                "The security chip is off. Turn it on in the firmware settings."
+            }
+            Self::SealServiceMissing => {
+                "Update the system, or relink this computer from another device."
+            }
+            Self::SealServiceFailing => "Secrets cannot be read right now. Restart this computer.",
+        }
+    }
 }
 
 pattern_text! {
@@ -567,6 +724,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DaemonRelayDevice>(),
         Definition::read::<DaemonRelayStatus>(),
         Definition::read::<DaemonWslDistributionStatus>(),
+        Definition::read::<DaemonWslRollback>(),
         Definition::read::<DaemonWslDistribution>(),
         Definition::read::<DaemonSecretsPlainReason>(),
         Definition::read::<DaemonSecretsFileUnopened>(),

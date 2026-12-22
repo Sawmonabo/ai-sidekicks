@@ -121,6 +121,7 @@ pub(crate) async fn register_method_inputs(
         web_address_sender,
     } = attention::prepare(&start);
     let MethodInputsStart {
+        is_isolated: _,
         database,
         repo,
         providers,
@@ -635,6 +636,7 @@ pub(crate) async fn register_method_inputs(
     crate::ipc::handlers::voice::register(builder, voice)?;
     let continued: Arc<dyn ContinuedMessages> = Arc::new(session.queue.delivery());
     let data = build_data_methods(DataMethodsStart {
+        spawner: resource_copy_spawner.clone(),
         reads: &reads,
         read_damaged_from_sequence: &read_damaged_from_sequence,
         payloads: &artifacts.payloads,

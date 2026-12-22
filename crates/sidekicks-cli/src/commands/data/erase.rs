@@ -35,7 +35,7 @@ pub(crate) fn erase_data<Output: Write, ErrorOutput: Write>(
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let prompt = &mut context.stderr;
-    let is_erased = run_offline_command(
+    let outcome = run_offline_command::<()>(
         &context.instance,
         "erase",
         async |cancel: &CancellationToken| {
@@ -43,7 +43,7 @@ pub(crate) fn erase_data<Output: Write, ErrorOutput: Write>(
         },
         DATA_ERASE_MODE.map(OsString::from).to_vec(),
     )?;
-    if is_erased {
+    if outcome.is_some() {
         context
             .stdout
             .write_all(b"Erased everything this app keeps on this computer.\n")?;

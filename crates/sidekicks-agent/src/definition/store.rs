@@ -437,6 +437,23 @@ impl AgentDefinitionStore {
         .await
     }
 
+    /// Reads a single portable record at a time so an export never holds the whole library.
+    pub(super) async fn next_for_export(
+        pool: &DatabaseReadPool,
+        after: String,
+    ) -> Result<Option<StoredDefinition>, AgentDefinitionStoreError> {
+        pool.read(ReadLength::Short, move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {DEFINITION_COLUMNS} FROM agent_definitions
+                 WHERE id > ?1 ORDER BY id LIMIT 1"
+            ))?;
+            Ok(statement
+                .query_row([after], read_definition_row)
+                .optional()?)
+        })
+        .await
+    }
+
     /// Reads one definition by id. Refuses a missing id and propagates database failures.
     pub(in crate::definition) async fn read_existing(
         pool: &DatabaseReadPool,

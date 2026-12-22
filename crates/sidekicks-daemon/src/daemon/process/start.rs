@@ -192,6 +192,8 @@ impl DaemonProcess {
                 store: Arc::new(crate::daemon::wsl::store::Runtimes {
                     pool: Arc::downgrade(&reads),
                     writer: Arc::downgrade(&writer),
+                    events: Arc::downgrade(&database.event_log),
+                    damage: Arc::downgrade(&database.read_damaged_from_sequence),
                 }),
             },
         )
@@ -360,6 +362,7 @@ impl DaemonProcess {
                 .map_err(DaemonStartError::ToolServer)?;
         }
         let backups = Backups::new(BackupDeps {
+            spawner: self.spawner.clone(),
             writer: Arc::clone(&writer),
             event_log: Arc::clone(&event_log),
             reads: Arc::clone(&reads),
@@ -430,6 +433,7 @@ impl DaemonProcess {
             &mut builder,
             Arc::clone(&page_host),
             MethodInputsStart {
+                is_isolated,
                 database: self
                     .database
                     .as_ref()

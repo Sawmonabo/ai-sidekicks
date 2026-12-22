@@ -12,11 +12,12 @@ refuse() {
     echo "The WSL private mount could not be verified at $target."
     exit 1
 }
-# Pin the physical directory before checking it. No target supplied from a user command is
-# resolved again by the launcher after this point.
+command -v mountpoint >/dev/null
 cd -P "$target"
 [ "$(pwd -P)" = "$target" ] || refuse
-command -v mountpoint >/dev/null
+[ "$(stat -c '%u:%a' ..)" = "$uid:700" ] || refuse
+[ -f ../.windows-owner ] && [ ! -L ../.windows-owner ] &&
+    [ "$(cat ../.windows-owner)" = "$7" ] || refuse
 if ! mountpoint -q .; then
     [ "$6" = mount ] || refuse
     [ "$(stat -c '%u:%a' .)" = "$uid:700" ] || refuse
@@ -30,3 +31,8 @@ case "$(stat -c '%u:%g:%a' "./$marker")" in
     "$uid:$gid:600"|"$uid:$gid:700") ;;
     *) refuse ;;
 esac
+if [ "$6" = unmount ]; then
+    cd -P ..
+    [ "$(pwd -P)" = "${target%/*}" ] || refuse
+    umount "./${target##*/}"
+fi

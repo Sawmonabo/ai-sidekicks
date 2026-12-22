@@ -28,16 +28,19 @@ use sidekicks_contracts::daemon::data::{
     DaemonDataEraseResponse, DataEraseSignOutFailure, DataEraseSignedInAccount,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_platforms::Spawner;
+use sidekicks_platforms::wsl::{self, StorageRemoval};
 use sidekicks_provider::account::credential_home::{HomeSignOutError, HomesSignOut};
 use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, RecordedServicesStop};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
+use sidekicks_session::checkpoints::distribution::remove_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, every_volume_folder, owed_folders,
 };
-use sidekicks_session::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
+use sidekicks_session::checkpoints::volume_folders::VolumeFolderRemoval;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::database::connection::setup::open_database_reader;
@@ -46,6 +49,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinError;
 
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
+use crate::daemon::wsl::offline::{OfflineRuntimes, remove_installations};
 
 pub(crate) mod mode;
 
@@ -62,6 +66,8 @@ pub(crate) type AccountsSignOut =
 
 /// What the erase acts on.
 pub(crate) struct DataEraseDeps {
+    /// The running daemon's distribution channels.
+    pub(crate) spawner: Spawner,
     /// The data folder.
     pub(crate) data_folder: PathBuf,
     /// The daemon's secrets, whose items the erase checks and deletes.
@@ -223,7 +229,7 @@ impl DataErase {
             tracing::warn!("a sign-in under way did not settle before the erase");
         }
         let mut response = self.sign_out_accounts().await;
-        match remove_every_volume_folder(&self.deps.data_folder).await {
+        match remove_every_volume_folder(&self.deps.spawner, &self.deps.data_folder).await {
             Ok(left) => {
                 response.volume_folders_left = left
                     .into_iter()
@@ -265,9 +271,13 @@ impl DataErase {
                 "a provider's recorded service did not end before the erase"
             );
         }
-        let erased = erase_data(&self.deps.secret_items, &self.deps.data_folder, || {
-            (self.deps.close_data_folder)()
-        })
+        let erased = erase_data(
+            &self.deps.secret_items,
+            &self.deps.data_folder,
+            &self.deps.spawner,
+            None,
+            || (self.deps.close_data_folder)(),
+        )
         .await;
         match erased {
             DataEraseOutcome::Erased => {}
@@ -353,31 +363,33 @@ pub(crate) async fn stop_every_recorded_service(
 /// still tried. Reads nothing when the daemon never made its database. Fails when the folders
 /// cannot be read, removing none.
 pub(crate) async fn remove_every_volume_folder(
+    spawner: &Spawner,
     data_folder: &Path,
 ) -> Result<Vec<VolumeFolderLeft>, VolumeFoldersReadError> {
     let data_folder = data_folder.to_path_buf();
-    let folders = tokio::task::spawn_blocking(
-        move || -> Result<Vec<VolumeFolderLeft>, Box<dyn Error + Send + Sync>> {
-            Ok(read_volume_folders(&data_folder)?
-                .into_iter()
-                .filter_map(|folder| {
-                    let removal_failure = match remove_volume_folder(&folder) {
-                        Ok(VolumeFolderRemoval::Removed) => return None,
-                        Ok(VolumeFolderRemoval::VolumeAbsent) => None,
-                        Err(failure) => Some(failure),
-                    };
-                    Some(VolumeFolderLeft {
-                        folder: folder.folder,
-                        removal_failure,
-                    })
-                })
-                .collect())
-        },
-    );
-    folders
+    let folders = tokio::task::spawn_blocking(move || read_volume_folders(&data_folder))
         .await
         .map_err(VolumeFoldersReadError::Ended)?
-        .map_err(VolumeFoldersReadError::Read)
+        .map_err(VolumeFoldersReadError::Read)?;
+    let mut left = Vec::new();
+    for folder in folders {
+        let removal_failure = match remove_volume_folder_in(spawner, &folder).await {
+            Ok(VolumeFolderRemoval::Removed) => continue,
+            Ok(VolumeFolderRemoval::VolumeAbsent) => None,
+            Err(failure) => Some(failure),
+        };
+        let path = if let Some(sidekicks_contracts::place::Place::Wsl(place)) = &folder.place {
+            let guest = wsl::host_path(Some(place), Path::new(folder.folder.as_str()));
+            FilesystemPath::new(guest.to_string_lossy().into_owned()).unwrap_or(folder.folder)
+        } else {
+            folder.folder
+        };
+        left.push(VolumeFolderLeft {
+            folder: path,
+            removal_failure,
+        });
+    }
+    Ok(left)
 }
 
 /// Reads the session folders and pending removals on other volumes.
@@ -397,19 +409,33 @@ pub(super) fn read_volume_folders(
     Ok(folders)
 }
 
-/// The erase's last steps: deletes every credential-store item the app made, runs
-/// `close_data_folder` whatever that answered, and only once every item is gone deletes the data
-/// folder but its backups, and the providers' scratch folder where it sits outside it. Never
-/// fails: what stayed is the outcome.
+/// Removes credentials and guest storage before deleting the host folder except for backups.
+/// Always closes the folder and reports any item the erase had to leave behind.
 pub(crate) async fn erase_data(
     secret_items: &SecretItems,
     data_folder: &Path,
+    spawner: &Spawner,
+    offline: Option<&OfflineRuntimes>,
     close_data_folder: impl FnOnce() -> BoxFuture<'static, ()>,
 ) -> DataEraseOutcome {
-    let erased = secret_items.erase_all().await;
-    close_data_folder().await;
-    if let Err(refusal) = erased {
+    if let Err(refusal) = secret_items.erase_all().await {
+        close_data_folder().await;
         return DataEraseOutcome::SecretsKept(refusal);
+    }
+    // Keep the installation records and the host mount's target until every guest lets go.
+    let removed = if wsl::is_host(spawner) {
+        remove_installations(spawner, data_folder, offline, StorageRemoval::Erase).await
+    } else {
+        Ok(())
+    };
+    close_data_folder().await;
+    if let Err(source) = removed {
+        return DataEraseOutcome::FolderNotDeletedWhole(DataFolderLeft {
+            entries: vec![DataFolderEntryLeft {
+                path: data_folder.to_owned(),
+                source,
+            }],
+        });
     }
     let folder = data_folder.to_path_buf();
     let deleted = tokio::task::spawn_blocking(move || {

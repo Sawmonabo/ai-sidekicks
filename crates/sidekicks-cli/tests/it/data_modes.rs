@@ -6,7 +6,9 @@ use std::fs::{self, File};
 use std::path::PathBuf;
 
 use serde_json::json;
-use sidekicks_contracts::daemon::backup::{BACKUP_DATABASE_FILE_NAME, BACKUP_MANIFEST_FILE_NAME};
+use sidekicks_contracts::daemon::backup::{
+    BACKUP_DATABASE_FILE_NAME, BACKUP_HOME_FILE_NAME, BACKUP_MANIFEST_FILE_NAME,
+};
 use sidekicks_contracts::daemon::data::{DAEMON_DATA_FOLDER_NAME, DAEMON_LOCK_FILE_NAME};
 use sidekicks_platforms::create_new_private_folder;
 
@@ -73,6 +75,11 @@ fn a_restore_puts_the_backup_s_store_back_and_exits_0() {
     let backup = folders.home().join("backups").join("backup");
     fs::create_dir_all(&backup).expect("the backup's folder is made");
     fs::copy(&store, backup.join(BACKUP_DATABASE_FILE_NAME)).expect("the store is copied");
+    fs::write(
+        backup.join(BACKUP_HOME_FILE_NAME),
+        serde_json::to_vec(folders.home()).expect("the home serializes"),
+    )
+    .expect("the home is recorded");
     let manifest = json!({
         "backupId": "backup",
         "takenAt": "2026-10-20T03:00:00.000Z",

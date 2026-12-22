@@ -202,7 +202,11 @@ pub fn read_attention_projection(
         );
     }
     snapshot.commit()?;
-    Ok(AttentionProjection { items })
+    Ok(AttentionProjection {
+        items,
+        has_banner_poster: None,
+        banner_delivery: None,
+    })
 }
 
 /// The stored entry `entry_id` as its wire item, with the subject its link opens: its workflow run
@@ -219,16 +223,8 @@ pub(crate) fn read_attention_entry(
     else {
         return Ok(None);
     };
-    let subject = match &entry.workflow_run_id {
-        Some(workflow_run_id) => AppLinkTarget::WorkflowRun {
-            workflow_run_id: WorkflowRunId::new(workflow_run_id.as_str()).map_err(|failure| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    WORKFLOW_RUN_ID_COLUMN,
-                    Type::Text,
-                    Box::new(failure),
-                )
-            })?,
-        },
+    let subject = match entry.workflow_run()? {
+        Some(workflow_run_id) => AppLinkTarget::WorkflowRun { workflow_run_id },
         None => AppLinkTarget::Session {
             session_id: entry.session_id,
         },
@@ -319,6 +315,21 @@ impl StoredEntry {
             is_seen: row.get(15)?,
             session_name: SessionName::of_row(row, 16)?,
         })
+    }
+
+    fn workflow_run(&self) -> rusqlite::Result<Option<WorkflowRunId>> {
+        self.workflow_run_id
+            .as_ref()
+            .map(|id| {
+                WorkflowRunId::new(id.as_str()).map_err(|failure| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        WORKFLOW_RUN_ID_COLUMN,
+                        Type::Text,
+                        Box::new(failure),
+                    )
+                })
+            })
+            .transpose()
     }
 
     /// The trigger of a run's or a session's own moment, `None` for a Notify step's, the one
@@ -414,6 +425,7 @@ fn session_aggregate(
         moment_id,
         session_id,
         run_id: None,
+        workflow_run_id: None,
         trigger,
         severity,
         step_id: None,
@@ -438,6 +450,7 @@ fn item_of(
     workflow_names: &mut HashMap<AttentionId, NonEmptyText>,
     entry: StoredEntry,
 ) -> Result<AttentionItem, AttentionReadError> {
+    let workflow_run_id = entry.workflow_run()?;
     let display_name = match &entry.workflow_run_id {
         Some(workflow_run_id) => workflow_name(reader, workflow_names, workflow_run_id)?,
         None => entry.session_name.display_name(),
@@ -447,10 +460,7 @@ fn item_of(
             entry_id: entry.id.as_str().to_owned(),
             member,
         };
-        let run_id = entry
-            .workflow_run_id
-            .clone()
-            .ok_or_else(|| incomplete("workflow run"))?;
+        let run_id = workflow_run_id.ok_or_else(|| incomplete("workflow run"))?;
         let step_id = entry
             .node_id
             .clone()
@@ -485,6 +495,7 @@ fn item_of(
         moment_id: entry.moment_id,
         session_id: entry.session_id,
         run_id: entry.run_id.or(entry.workflow_run_id),
+        workflow_run_id,
         trigger,
         severity: entry.severity,
         step_id: None,

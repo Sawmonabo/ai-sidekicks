@@ -51,6 +51,7 @@ pub(crate) mod real_path;
 pub(crate) mod recycle_bin;
 pub(crate) mod run_folder;
 pub(crate) mod secret_pipe;
+pub(crate) mod service;
 pub(crate) mod session_child;
 pub(crate) mod shell_folder_start;
 pub(crate) mod shell_start;

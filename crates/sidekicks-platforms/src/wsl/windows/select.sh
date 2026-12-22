@@ -1,35 +1,30 @@
 home=$1
 destination=$2
-previous=$3
+previous=${3:-}
 runtime=$(dirname "$destination")
-check_directory "$destination"
+check_private "$destination"
 check_directory "$destination/bin"
 for directory in "$home/.local" "$home/.local/bin"; do
     [ -d "$directory" ] || mkdir "$directory"
     check_directory "$directory"
 done
-# Reclaim only files owned by a previously staged payload. Keep unknown contents intact.
-for older in "$runtime"/sha256-*; do
-    [ "$older" != "$destination" ] && [ "$older" != "$previous" ] || continue
-    [ -d "$older" ] && [ ! -L "$older" ] || continue
-    [ -f "$older/.bundle-digest" ] && [ ! -L "$older/.bundle-digest" ] || continue
-    [ "$older" = "$runtime/sha256-$(cat "$older/.bundle-digest")" ] || continue
-    check_directory "$older/bin"
-    rm -f "$older/bin/sidekicks" "$older/bin/sidekicks-daemon" \
-        "$older/bin/libgcc_s.so.1" "$older/bin/libpdfium.so" "$older/bin/pdfium-notices.txt" \
-        "$older/.bundle-digest"
-    if [ -z "$(ls -A "$older/bin")" ]; then rmdir "$older/bin"; fi
-    if [ -z "$(ls -A "$older")" ]; then rmdir "$older"; fi
-done
 link=$home/.local/bin/sidekicks
 if [ -L "$link" ]; then
-    case "$(readlink "$link")" in
-        "$destination/bin/sidekicks") exit 0 ;;
-        "$runtime"/sha256-*/bin/sidekicks) ;;
-        *) echo "Another program owns $link"; exit 1 ;;
-    esac
+    target=$(readlink "$link")
+    folder=${target%/bin/sidekicks}
+    [ "$target" != "$folder" ] && [ ! -L "$folder" ] && owned_runtime "$folder" || {
+        echo "Another program owns $link"
+        exit 1
+    }
 elif [ -e "$link" ]; then
     echo "Another program owns $link"
     exit 1
 fi
-ln -sfn "$destination/bin/sidekicks" "$link"
+if [ "${target:-}" != "$destination/bin/sidekicks" ]; then
+    stage=$(mktemp -d "$home/.local/bin/.sidekicks.XXXXXXXX")
+    trap 'rm -f "$stage/sidekicks"; rmdir "$stage"' EXIT
+    ln -s "$destination/bin/sidekicks" "$stage/sidekicks"
+    mv -Tf "$stage/sidekicks" "$link"
+fi
+# Opening the same release again leaves its predecessor available for rollback.
+if [ "$#" = 3 ]; then prune_runtimes "$destination" "$previous"; fi

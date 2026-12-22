@@ -16,16 +16,20 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::daemon::lifecycle::{DAEMON_KILL_GRACE_MS, DAEMON_STOP_DRAIN_BOUND_MS};
+use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::{ReleaseVersion, Sha256Hex};
-
+use sidekicks_contracts::wire::text::FreeFormText;
 use typed_path::{WindowsComponent, WindowsPath, WindowsPrefix};
 
 use crate::path::rules::PathRules;
 
+mod channel;
 mod client;
 mod guest;
 mod interop;
@@ -37,19 +41,22 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use client::woke;
 pub use client::{
-    configure, data_relative, distributions, is_live, observe, open, request, request_if_running,
-    running_distributions, statuses, stop,
+    configure, data_relative, distributions, is_isolated_host, is_live, observe, open, request,
+    request_if_running, rollback, running_distributions, statuses, stop, unavailable_since,
 };
 pub use guest::{
-    GuestRequestHold, guest_environment, guest_folders, hold_guest_request, prepare_guest,
-    runtime_folders, serve, stop_recorded_server,
+    GuestRequestHold, guest_environment, guest_folders, hold_guest_request, is_isolated_home,
+    prepare_guest, runtime_folders, serve, stop_recorded_server,
 };
-pub use interop::start_terminal_bridge;
+pub use interop::{run_host_daemon_command, start_terminal_bridge};
 pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream};
+
+/// Whether this platform can launch a WSL distribution.
+pub const CAN_HOST: bool = cfg!(windows);
 
 /// Whether this spawner can launch distributions on behalf of a configured Windows daemon.
 pub fn is_host(spawner: &crate::Spawner) -> bool {
-    cfg!(windows) && spawner.distributions.host.get().is_some()
+    CAN_HOST && spawner.distributions.host.get().is_some()
 }
 
 /// The path Windows opens for a file in a distribution, unchanged for a native file.
@@ -95,12 +102,61 @@ pub trait RuntimeStore: Send + Sync {
     /// The last successful installation for this distribution.
     fn installed(&self, place: WslPlace) -> BoxFuture<'_, io::Result<Option<InstalledRuntime>>>;
 
+    /// Updates affected sessions and retires records of removed distributions.
+    fn report(&self, change: Availability) -> BoxFuture<'_, io::Result<()>>;
+
     /// Clears the previous installation or records a successful one.
     fn record(
         &self,
         place: WslPlace,
         runtime: Option<InstalledRuntime>,
     ) -> BoxFuture<'_, io::Result<()>>;
+}
+
+/// A change affecting sessions that belong to a distribution.
+pub enum Availability {
+    /// The complete inventory, including stopped distributions.
+    Inventory(Vec<WslPlace>),
+    /// Two consecutive attempts to reach WSL expired.
+    NotAnswering,
+    /// The server exhausted its restart attempts.
+    RestartFailed {
+        /// The affected distribution.
+        place: WslPlace,
+        /// The last launch error, absent when the launch timed out silently.
+        error: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
+    },
+}
+
+/// The files owned by an installation that is being removed.
+#[derive(Clone, Copy, Debug)]
+pub enum StorageRemoval {
+    /// Remove the runtime and its command link, keeping session data.
+    Uninstall,
+    /// Also remove guest data, preserving backups, projects and worktrees.
+    Erase,
+}
+
+/// Unmounts and removes an installation after shutdown. Fails if the guest home or its
+/// Windows owner does not match, or if the platform cannot run the cleanup.
+pub async fn remove_storage(
+    spawner: &crate::Spawner,
+    place: &WslPlace,
+    home: &str,
+    data: &Path,
+    is_isolated: bool,
+    action: StorageRemoval,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        client::check_storage_removal(spawner, data, is_isolated)?;
+        windows::remove_storage(spawner, place, home, data, is_isolated, action).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (spawner, place, home, data, is_isolated, action);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The daemon's private distribution storage and the release it is starting.
@@ -143,6 +199,7 @@ pub struct GuestFolders {
     pub mounted_data: PathBuf,
 }
 
+/// Per-spawner host channels or guest storage, shared by all child launches.
 #[derive(Default)]
 pub(crate) struct Registry {
     host: OnceLock<client::Host>,
@@ -150,6 +207,14 @@ pub(crate) struct Registry {
     guest: OnceLock<(GuestFolders, crate::LoginEnvironment)>,
 }
 
+const ISOLATED_HOME_PREFIX: &str = "/tmp/sidekicks-";
+const ISOLATED_ID_LENGTH: usize = 32;
+const CALL_DEADLINE: Duration = Duration::from_secs(30);
+const DRAIN: Duration = Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS);
+const STOP_SERVER_BOUND: Duration = Duration::from_millis(DAEMON_KILL_GRACE_MS)
+    .saturating_add(crate::pinned_process::KILL_WAIT_BOUND)
+    .saturating_add(Duration::from_secs(2));
+const READY_DEADLINE: Duration = Duration::from_secs(10);
 const STREAM_WINDOW: u32 = 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 16 * STREAM_WINDOW;
 const FRAME_BUDGET: usize = 32 * 1024 * 1024;
@@ -162,6 +227,7 @@ const MOUNT_FOLDER: &str = "windows";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Ready {
     protocol_version: String,
+    release: ReleaseVersion,
     pid: u32,
 }
 

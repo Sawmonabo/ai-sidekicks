@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionExportWriteFailedDetails;
 use sidekicks_contracts::agent::definition::requests::{
@@ -21,12 +21,42 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use tokio_util::sync::CancellationToken;
 
 use super::files::without_accounts;
 use super::write::{available_path, make_file, remove_created};
 use super::{DefinitionRegistry, internal, store_error};
 use crate::definition::file::ours::{own_agent_folder, read_own_agent_file};
 use crate::definition::store::{AgentDefinitionStore, DefinitionOrigin, DefinitionPlace};
+
+/// Writes each saved definition in its portable form without account bindings. The id
+/// distinguishes definitions with the same name in different projects and distributions.
+pub async fn export_library(
+    pool: &DatabaseReadPool,
+    folder: &Path,
+    stop: &CancellationToken,
+) -> Result<(), HandlerError> {
+    let mut after = String::new();
+    while !stop.is_cancelled() {
+        let Some(mut saved) = AgentDefinitionStore::next_for_export(pool, after)
+            .await
+            .map_err(store_error)?
+        else {
+            break;
+        };
+        after = saved.definition_id.text().as_str().to_owned();
+        without_accounts(&mut saved.fields.bindings);
+        make_file(
+            &folder.join(format!("{after}.md")),
+            &saved.fields,
+            AgentDefinitionScope::Global,
+        )
+        .await
+        .map_err(export_error)?;
+    }
+    Ok(())
+}
 
 impl DefinitionRegistry {
     /// Writes one file per chosen definition after checking every id. Returns the operating

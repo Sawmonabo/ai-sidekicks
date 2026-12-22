@@ -27,6 +27,8 @@ pub(crate) mod scan;
 mod transfer;
 pub(crate) mod write;
 
+pub use transfer::export_library;
+
 type Entries = Arc<Vec<AgentDefinitionListEntry>>;
 
 /// The saved agents on this machine, using the skill library's home and project watch.

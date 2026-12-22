@@ -116,6 +116,8 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     // The sign-outs end only once the gate opens, so a second erase arrives while the first runs.
     let (gate, gate_open) = watch::channel(false);
     let erase = Arc::new(DataErase::new(DataEraseDeps {
+        spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("spawner"),
         data_folder: data.clone(),
         secret_items,
         providers,
@@ -271,7 +273,14 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
     // The store stays open once the check opened it, so the refusal is the item's own.
     credentials.refuse_next_call(&secret_service, "deploy");
 
-    let outcome = erase_data(&secret_items, &data, || async {}.boxed()).await;
+    let outcome = erase_data(
+        &secret_items,
+        &data,
+        &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current()).expect("spawner"),
+        None,
+        || async {}.boxed(),
+    )
+    .await;
 
     assert!(matches!(outcome, DataEraseOutcome::SecretsKept(_)));
     assert!(
@@ -291,6 +300,8 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
     let sign_outs = Arc::new(Mutex::new(0_usize));
     let sign_out_count = Arc::clone(&sign_outs);
     let erase = Arc::new(DataErase::new(DataEraseDeps {
+        spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("spawner"),
         data_folder: data,
         secret_items,
         providers: Arc::new(registry_of_first_provider(Arc::new(
@@ -380,6 +391,8 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     let ended = Arc::new(Notify::new());
     let end_signal = Arc::clone(&ended);
     let erase = Arc::new(DataErase::new(DataEraseDeps {
+        spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("spawner"),
         data_folder: data.clone(),
         secret_items: empty_secret_items(&data),
         providers: Arc::new(registry_of_first_provider(Arc::new(driver))),

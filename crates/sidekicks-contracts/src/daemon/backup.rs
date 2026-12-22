@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
+use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::DistroName;
@@ -31,14 +32,19 @@ pub const BACKUP_MANIFEST_FILE_NAME: &str = "manifest.json";
 /// writer, its restore and the daemon's repair of a damaged store all read it there.
 pub const BACKUP_DATABASE_FILE_NAME: &str = "daemon.db";
 
-/// The folder backups go to inside the service's data folder when the person picked none.
-pub const BACKUP_DEFAULT_FOLDER_NAME: &str = "backups";
-
-/// The arguments the daemon's own program is started with to restore a backup with the service
-/// stopped; the backup's folder follows them.
-pub const DATABASE_RESTORE_MODE: [&str; 2] = ["database", "restore"];
+/// The source home in each generation, used to relocate stored paths on another computer.
+pub const BACKUP_HOME_FILE_NAME: &str = "home.json";
 
 ts_constants! {
+    /// The default folder for backups inside the service's data folder.
+    pub const BACKUP_DEFAULT_FOLDER_NAME: &str = "backups";
+    /// Lists the configured backups or those in a chosen folder without opening the database.
+    pub const DATABASE_BACKUPS_MODE: [&str; 2] = ["database", "backups"];
+    /// Restores one backup folder, or one id within a backups folder, with the service stopped.
+    pub const DATABASE_RESTORE_MODE: [&str; 2] = ["database", "restore"];
+    /// The restore result for a part kept because its distribution is missing.
+    pub const BACKUP_MISSING_DISTRIBUTION_MESSAGE: &str =
+        "Restored, except {sessions} in {distro}, which is not on this computer.";
     /// The longest backup id or computer name accepted, in code points.
     pub const BACKUP_LABEL_MAX_LEN: usize = 256;
 }
@@ -127,6 +133,16 @@ pub struct BackupListEntry {
     pub app_version: ReleaseVersion,
     /// The computer that wrote it.
     pub computer_name: FreeFormText<BACKUP_LABEL_MAX_LEN>,
+}
+
+/// The backups available to restore even when the service cannot open the database.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineBackupListing {
+    /// The chosen folder or the default.
+    pub folder: FilesystemPath,
+    /// The backups whose manifests could be read, newest first.
+    pub backups: Vec<BackupListEntry>,
 }
 
 /// How the last backup run ended: `completed`, or `failed` with the service's own words for the
@@ -249,6 +265,14 @@ methods! {
             result: DaemonBackupReadResponse,
             refusals: [],
         },
+        /// Signals on opening and when a run ends, so the list is read only when it changes.
+        DaemonBackupSubscribe = subscription "daemon.backup.subscribe" {
+            mutating: false,
+            params: EmptyPayload,
+            result: SubscribeAcknowledgmentResponse,
+            emission: EmptyPayload,
+            refusals: [],
+        },
         /// Starts a backup run now.
         DaemonBackupStart = mutation "daemon.backup.start" {
             mutating: true,
@@ -265,9 +289,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "Backups of what the person would lose with the disk: where they stand, starting one now, \
           the events a run records, and each backup's manifest.",
     definitions: &[
-        Definition::read::<BackupId>(),
+        Definition::read::<BackupId>().checked(),
         Definition::read::<BackupManifest>(),
         Definition::read::<BackupListEntry>(),
+        Definition::sent::<OfflineBackupListing>(),
         Definition::read::<BackupLastRun>(),
         Definition::read::<DaemonBackupReadResponse>(),
         Definition::read::<DaemonBackupCompletedPayload>(),

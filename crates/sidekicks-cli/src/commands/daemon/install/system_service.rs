@@ -471,7 +471,7 @@ impl Takeover {
         )
         .await?;
         *is_service_left_stopped = !self.was_agent_loaded && ended != DaemonEnd::NotRunning;
-        let moved = run_offline_mode(
+        let moved = run_offline_mode::<()>(
             &sidekicks_platforms::DaemonInstance::Account,
             &self.program,
             secrets_move_arguments(SecretsMoveDestination::LoggedOutServiceFile),
@@ -524,7 +524,7 @@ impl Takeover {
     /// `is_service_left_stopped` as [`Self::restore_agent`] does. Fails as the moves mode or
     /// [`Self::restore_agent`] does.
     async fn put_back(&self, is_service_left_stopped: &mut bool) -> anyhow::Result<()> {
-        run_offline_mode(
+        run_offline_mode::<()>(
             &sidekicks_platforms::DaemonInstance::Account,
             &self.program,
             secrets_move_arguments(SecretsMoveDestination::OperatingSystem),

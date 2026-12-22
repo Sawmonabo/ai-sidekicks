@@ -1,5 +1,5 @@
 //! The app's windowless start for a pending banner: at most one start in flight, none while this
-//! machine holds a machine-wide attention subscription, since that app posts the banner itself.
+//! machine has a banner poster, since that app posts the banner itself.
 
 use std::error::Error;
 use std::io::{self, ErrorKind};
@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use sidekicks_platforms::{Spawner, WindowlessLaunch, launch_app_windowless};
+use sidekicks_platforms::{DesktopBanners, Spawner, WindowlessLaunch, launch_app_windowless};
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::watch;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod counting_starter;
@@ -33,18 +34,17 @@ pub trait WindowlessAppStarter: Send + Sync {
 }
 
 /// Starts the app with no window when a decision wrote a pending banner and no app of this machine
-/// listens: it counts this machine's open machine-wide attention subscriptions and keeps at most
-/// one start in flight.
+/// listens. One desktop at a time holds the poster role, even across separate installs.
 pub struct BannerLauncher {
-    starter: Arc<dyn WindowlessAppStarter>,
+    starter: Option<Arc<dyn WindowlessAppStarter>>,
+    /// Native posting and withdrawal for the service, absent in a test with a recording starter.
+    pub(crate) banners: Option<DesktopBanners>,
     state: Arc<Mutex<LaunchState>>,
 }
 
 // What the launcher knows, changed only in short synchronous steps, never across an await.
-#[derive(Default)]
 struct LaunchState {
-    // This machine's open machine-wide attention subscriptions.
-    local_subscriptions: usize,
+    poster: watch::Sender<bool>,
     // The number of the start in flight, which only its own end or a subscription's open lifts.
     in_flight: Option<u64>,
     // How many starts were made, which numbers the next one.
@@ -55,7 +55,7 @@ struct LaunchState {
     start_failure_episode: FailureEpisode,
 }
 
-/// A machine-wide attention subscription from this machine, counted until it drops.
+/// The local subscription responsible for posting until it drops.
 pub struct LocalSubscriptionHold {
     state: Arc<Mutex<LaunchState>>,
 }
@@ -67,41 +67,68 @@ struct InFlightStart {
 }
 
 impl BannerLauncher {
-    /// A launcher that starts the app through `starter`, with no subscription open and no start in
-    /// flight.
+    /// Only the service in the person's own home has access to the desktop.
+    pub fn for_service(spawner: Option<Spawner>) -> Self {
+        let banners = spawner.clone().map(DesktopBanners::new);
+        let starter = spawner.map(|spawner| Arc::new(spawner) as Arc<dyn WindowlessAppStarter>);
+        Self::with_desktop(starter, banners)
+    }
+
+    /// A launcher over a starter with no system notification server of its own.
     pub fn new(starter: Arc<dyn WindowlessAppStarter>) -> Self {
+        Self::with_desktop(Some(starter), None)
+    }
+
+    fn with_desktop(
+        starter: Option<Arc<dyn WindowlessAppStarter>>,
+        banners: Option<DesktopBanners>,
+    ) -> Self {
         Self {
             starter,
-            state: Arc::new(Mutex::new(LaunchState::default())),
+            banners,
+            state: Arc::new(Mutex::new(LaunchState {
+                poster: watch::Sender::new(false),
+                in_flight: None,
+                starts_made: 0,
+                has_logged_unsupported: false,
+                start_failure_episode: FailureEpisode::default(),
+            })),
         }
     }
 
-    /// Counts a machine-wide attention subscription from this machine until the hold drops, and
-    /// lifts the start in flight, since the subscription is what the start was for.
-    pub fn hold_local_subscription(&self) -> LocalSubscriptionHold {
+    /// Watch a desktop take or release responsibility for this machine's banners.
+    pub fn follow_poster(&self) -> watch::Receiver<bool> {
+        lock(&self.state).poster.subscribe()
+    }
+
+    /// Elects this subscription if the previous desktop has left, lifting a start in flight.
+    pub fn hold_local_subscription(&self) -> Option<LocalSubscriptionHold> {
         let mut state = lock(&self.state);
-        state.local_subscriptions += 1;
-        state.in_flight = None;
-        drop(state);
-        LocalSubscriptionHold {
-            state: Arc::clone(&self.state),
+        if *state.poster.borrow() {
+            return None;
         }
+        state.poster.send_replace(true);
+        state.in_flight = None;
+        Some(LocalSubscriptionHold {
+            state: Arc::clone(&self.state),
+        })
     }
 
     /// Starts the app with no window after a decision wrote a pending banner, unless this machine
-    /// holds a machine-wide attention subscription or a start is in flight. A failed start is
+    /// has a poster or a start is in flight. A failed start is
     /// logged, never answered: the banner stays pending for the app to post.
     pub fn request_start(&self) {
+        let Some(starter) = &self.starter else { return };
         let number = {
             let mut state = lock(&self.state);
-            if state.local_subscriptions > 0 || state.in_flight.is_some() {
+            if *state.poster.borrow() || state.in_flight.is_some() {
                 return;
             }
             state.starts_made += 1;
             state.in_flight = Some(state.starts_made);
             state.starts_made
         };
-        let launch = self.starter.launch_app();
+        let launch = starter.launch_app();
         let in_flight = InFlightStart {
             state: Arc::clone(&self.state),
             number,
@@ -119,7 +146,7 @@ impl WindowlessAppStarter for Spawner {
 
 impl Drop for LocalSubscriptionHold {
     fn drop(&mut self) {
-        lock(&self.state).local_subscriptions -= 1;
+        lock(&self.state).poster.send_replace(false);
     }
 }
 

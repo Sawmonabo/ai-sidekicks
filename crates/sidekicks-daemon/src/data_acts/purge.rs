@@ -69,10 +69,9 @@ use sidekicks_recovery::damaged_history::{
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_recovery::stop_intent::StopIntentFile;
 use sidekicks_session::changes::{SessionChangeError, SessionChanges};
+use sidekicks_session::checkpoints::distribution::remove_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
-use sidekicks_session::checkpoints::volume_folders::{
-    VolumeFolderRemoval, remove_volume_folder, restored_clones_folder,
-};
+use sidekicks_session::checkpoints::volume_folders::{VolumeFolderRemoval, restored_clones_folder};
 use sidekicks_session::conversations::purge::{ConversationPurge, ConversationPurgeError};
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::questions::service::QuestionsService;
@@ -82,7 +81,6 @@ use sidekicks_session::service::SessionService;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -395,7 +393,7 @@ impl SessionPurge {
         remove_tree_awaited(&restored_clones_folder(&deps.data_folder, &session_id))
             .await
             .map_err(SessionPurgeError::VolumeFolder)?;
-        let owed_folders = remove_volume_folders(targets.volume_folders)
+        let owed_folders = remove_volume_folders(deps.packing.spawner(), targets.volume_folders)
             .await
             .map_err(SessionPurgeError::VolumeFolder)?;
         let withdrawn = deps
@@ -503,7 +501,7 @@ impl SessionPurge {
                     .map_err(|error| SessionPurgeError::Read(PurgeReadError::Database(error)))
             })
             .await?;
-        let gone_worktree_ids = gone_worktree_ids(candidates, pending_folders)
+        let gone_worktree_ids = gone_worktree_ids(deps.packing.git(), candidates, pending_folders)
             .await
             .map_err(SessionPurgeError::WorktreeFolders)?;
         let mut has_read_again = false;
@@ -635,22 +633,30 @@ fn stored_sequence(sequence: i64) -> SafeInt<0> {
         .expect("a stored sequence is a safe integer")
 }
 
-// Removes each of `folders` whose volume is mounted, in one task charged to the calling run, and
-// answers those whose volume is absent; fails at the first folder whose removal or volume read
-// fails.
-async fn remove_volume_folders(folders: Vec<VolumeFolder>) -> io::Result<Vec<VolumeFolder>> {
-    run_blocking(move || -> io::Result<Vec<VolumeFolder>> {
-        let mut absent = Vec::new();
-        for folder in folders {
-            match remove_volume_folder(&folder)? {
-                VolumeFolderRemoval::Removed => {}
-                VolumeFolderRemoval::VolumeAbsent => absent.push(folder),
+// Only a missing volume or distribution can be left for the sweep. A failed delete keeps
+// the session marked for a retry.
+async fn remove_volume_folders(
+    spawner: &sidekicks_platforms::Spawner,
+    folders: Vec<VolumeFolder>,
+) -> io::Result<Vec<VolumeFolder>> {
+    let mut absent = Vec::new();
+    for folder in folders {
+        match remove_volume_folder_in(spawner, &folder).await {
+            Ok(VolumeFolderRemoval::Removed) => {}
+            Ok(VolumeFolderRemoval::VolumeAbsent) => absent.push(folder),
+            Err(failure)
+                if failure.kind() == io::ErrorKind::NotFound
+                    && matches!(
+                        folder.place,
+                        Some(sidekicks_contracts::place::Place::Wsl(_))
+                    ) =>
+            {
+                absent.push(folder);
             }
+            Err(failure) => return Err(failure),
         }
-        Ok(absent)
-    })
-    .await
-    .map_err(io::Error::other)?
+    }
+    Ok(absent)
 }
 
 #[cfg(test)]

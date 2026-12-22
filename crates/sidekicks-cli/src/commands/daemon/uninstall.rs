@@ -9,6 +9,8 @@ use std::io::Write;
 
 use anyhow::Context as _;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
+use sidekicks_contracts::daemon::lifecycle::WSL_UNINSTALL_MODE;
+use sidekicks_platforms::service::ScheduledService;
 use sidekicks_platforms::{ServiceOwner, SystemServiceOwner};
 
 use crate::command_context::CommandContext;
@@ -19,6 +21,7 @@ use crate::commands::daemon::uninstall::system_service::{
     LoggedOutServiceUninstall, are_secrets_in_files, finish_moving_secrets_back, put_agent_back,
     uninstall_logged_out_service,
 };
+use crate::commands::data::offline_mode::run_offline_mode;
 use crate::connected_command::run_listening_for_ctrl_c;
 use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, ExitCode};
@@ -88,6 +91,42 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
         "Removed the background service. Your data is kept.\n"
     } else {
         "The background service is not installed.\n"
+    };
+    write_line(context, line)
+}
+
+/// Removes both tasks and the distribution runtimes. A retry after a failed cleanup must
+/// finish the distributions even when neither task remains.
+pub(crate) fn uninstall_scheduled<Output: Write, ErrorOutput: Write>(
+    tasks: &dyn ScheduledService,
+    context: &mut CommandContext<Output, ErrorOutput>,
+) -> anyhow::Result<ExitCode> {
+    let installed = tasks
+        .read()
+        .context("could not read the background service tasks")?;
+    let program = daemon_program(None)?;
+    run_listening_for_ctrl_c(async |ctrl_c| {
+        end_running_daemon(
+            &context.instance,
+            DaemonEndingVerb::Stop,
+            "could not stop the background service before removing it",
+            ctrl_c,
+        )
+        .await?;
+        tasks
+            .uninstall()
+            .context("could not remove the background service")?;
+        run_offline_mode::<()>(
+            &context.instance,
+            &program,
+            WSL_UNINSTALL_MODE.into_iter().map(Into::into).collect(),
+        )
+        .await
+    })?;
+    let line = if installed.owner == ServiceOwner::None {
+        "The background service is not installed.\n"
+    } else {
+        "Removed the background service. Your data is kept.\n"
     };
     write_line(context, line)
 }

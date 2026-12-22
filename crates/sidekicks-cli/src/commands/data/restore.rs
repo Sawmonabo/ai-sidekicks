@@ -9,7 +9,8 @@ use std::path::{self, Path, PathBuf};
 use anyhow::Context as _;
 use clap::Args;
 use sidekicks_contracts::daemon::backup::{
-    BackupManifest, DATABASE_RESTORE_MODE, read_backup_manifest,
+    BACKUP_MISSING_DISTRIBUTION_MESSAGE, BackupManifest, DATABASE_RESTORE_MODE,
+    DaemonBackupRestoredPayload, read_backup_manifest,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +44,7 @@ pub(crate) fn restore_data<Output: Write, ErrorOutput: Write>(
     let mut mode_arguments = DATABASE_RESTORE_MODE.map(OsString::from).to_vec();
     mode_arguments.push(backup.clone().into_os_string());
     let prompt = &mut context.stderr;
-    let is_restored = run_offline_command(
+    let outcome = run_offline_command::<DaemonBackupRestoredPayload>(
         &context.instance,
         "restore",
         async |cancel: &CancellationToken| {
@@ -60,9 +61,22 @@ pub(crate) fn restore_data<Output: Write, ErrorOutput: Write>(
         },
         mode_arguments,
     )?;
-    if is_restored {
-        context.stdout.write_all(
-            b"Restored the backup. Start the background service with sidekicks daemon start.\n",
+    if let Some(restored) = outcome {
+        if let Some(parts) = restored.kept_distribution_parts {
+            for part in parts.as_slice() {
+                let count = part.session_count.get();
+                let noun = if count == 1 { "session" } else { "sessions" };
+                let message = BACKUP_MISSING_DISTRIBUTION_MESSAGE
+                    .replace("{sessions}", &format!("{count} {noun}"))
+                    .replace("{distro}", part.distro.as_str());
+                writeln!(context.stdout, "{message}")?;
+            }
+        } else {
+            write!(context.stdout, "Restored the backup. ")?;
+        }
+        writeln!(
+            context.stdout,
+            "Start the background service with sidekicks daemon start."
         )?;
         context.stdout.flush()?;
     }

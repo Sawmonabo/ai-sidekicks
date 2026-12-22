@@ -20,7 +20,13 @@ use crate::wire::{Never, NullableSchema, literal, nullable};
 use crate::workflow::definition::document::WorkflowNodeId;
 use crate::workflow::run::id::WorkflowRunId;
 
+mod projection;
 pub mod provider_build;
+
+pub use projection::{AttentionProjection, BannerDelivery};
+
+/// Windows history survives both the desktop and the daemon. Notify banners never withdraw.
+pub const NOTIFY_MOMENT_PREFIX: &str = "notify:";
 
 ts_constants! {
     /// The longest id an attention entry carries: its own, its moment's, its run's and its source
@@ -288,6 +294,14 @@ attention_item! {
         )]
         #[schemars(with = "AttentionId")]
         pub run_id: Option<AttentionId>,
+        /// The workflow run this moment opens, even when its agent has a run of its own.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowRunId")]
+        pub workflow_run_id: Option<WorkflowRunId>,
         /// What raised it.
         pub trigger: AttentionMomentTrigger,
         /// Whether it blocks on the person.
@@ -308,7 +322,7 @@ attention_item! {
     /// never counts as waiting on them.
     AttentionNotifyItem {
         /// The run.
-        pub run_id: AttentionId,
+        pub run_id: WorkflowRunId,
         /// Always `workflowNotify`.
         pub trigger: WorkflowNotifyTrigger,
         /// Always `informational`.
@@ -329,15 +343,6 @@ pub enum AttentionItem {
     /// A provider's new build, which belongs to no session; last, so a session's entry never
     /// reads as it.
     ProviderBuild(#[garde(dive)] AttentionProviderBuildItem),
-}
-
-/// The whole projection, as every emission of `attention.subscribe` carries it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttentionProjection {
-    /// Every entry.
-    #[garde(dive)]
-    pub items: Vec<AttentionItem>,
 }
 
 /// How far an `attention.subscribe` that names a session narrows the projection.
@@ -364,6 +369,14 @@ pub enum AttentionSubscribeScope {
     "dependentRequired" = { "scope": ["sessionId"] },
 ))]
 pub struct AttentionSubscribeRequest {
+    /// Requests the single local desktop role that posts and settles machine-wide banners.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub banner_poster: Option<bool>,
     /// The session to narrow to.
     #[serde(
         default,
@@ -833,6 +846,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AttentionWebAddressState>(),
         Definition::read::<AttentionProviderBuild>(),
         Definition::read::<AttentionItem>(),
+        Definition::read::<BannerDelivery>(),
         Definition::read::<AttentionProjection>(),
         Definition::read::<AttentionSubscribeScope>(),
         Definition::read::<AttentionSubscribeRequest>(),

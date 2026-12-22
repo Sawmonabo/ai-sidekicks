@@ -262,6 +262,8 @@ mod tests {
             Arc::clone(&has_erase_acted),
         );
         let erase = Arc::new(DataErase::new(DataEraseDeps {
+            spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("spawner"),
             data_folder: data,
             secret_items,
             providers: Arc::new(registry_of_first_provider(Arc::new(

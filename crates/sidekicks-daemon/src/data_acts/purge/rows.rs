@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use rusqlite::{Connection, named_params};
 use sidekicks_artifact::payload_store::{ContentHash, NotAContentHash};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -37,11 +38,12 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, json_list_value, text_binding,
 };
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{place_column, text_column};
 use sidekicks_store::events::projection::SessionProjection as _;
 use sidekicks_workflow::runs::deletion::workflow_run_deletion_statements;
-use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::folder::usage::earliest_live_holder_sql;
+use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::repo::mount::service::held_folders::{
     HeldManagedFolder, held_managed_folder_guard, held_managed_folder_release_statements,
     read_held_managed_folders,
@@ -178,13 +180,14 @@ static GONE_WORKTREE_PREDICATE: LazyLock<String> = LazyLock::new(|| {
 
 static GONE_WORKTREE_CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, state, fs_root FROM worktrees WHERE {}",
+        "SELECT id, state, fs_root, (SELECT place FROM repo_mounts WHERE id = worktrees.repo_mount_id)
+         FROM worktrees WHERE {}",
         *GONE_WORKTREE_PREDICATE
     )
 });
 
 const PENDING_WORKING_FOLDERS_SQL: &str =
-    "SELECT pending_working_folder FROM sessions WHERE pending_working_folder IS NOT NULL";
+    "SELECT pending_working_folder, place FROM sessions WHERE pending_working_folder IS NOT NULL";
 
 static MARKED_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -348,11 +351,7 @@ pub(super) enum PurgedRow {
 /// manifests name, the managed folders it holds and its own folders on other volumes.
 pub(super) struct PurgeTargets {
     /// The session's workflow runs.
-    pub(super) workflow_runs: Vec<(
-        WorkflowRunId,
-        WorkflowDefinitionId,
-        Option<sidekicks_contracts::place::Place>,
-    )>,
+    pub(super) workflow_runs: Vec<(WorkflowRunId, WorkflowDefinitionId, Option<Place>)>,
     /// The payloads the session's manifests name, and those of every version of each chat folder
     /// it is the last holder of.
     pub(super) payload_hashes: Vec<ContentHash>,
@@ -368,6 +367,13 @@ pub(super) struct GoneWorktreeCandidate {
     id: String,
     is_failed: bool,
     fs_root: PathBuf,
+    place: Option<Place>,
+}
+
+/// A pending move and the filesystem that resolves its target.
+pub(super) struct PendingFolder {
+    path: PathBuf,
+    place: Option<Place>,
 }
 
 /// Why a read of the purge failed.
@@ -433,7 +439,7 @@ pub(super) fn read_purge_targets(
             Ok((
                 text_column(row, 0, |text| WorkflowRunId::new(&text))?,
                 text_column(row, 1, |text| WorkflowDefinitionId::new(&text))?,
-                sidekicks_store::database::stored_column::place_column(row, 2)?,
+                place_column(row, 2)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -491,7 +497,7 @@ pub(super) fn read_range_and_links(
 pub(super) fn read_gone_worktree_candidates(
     connection: &Connection,
     session_id: SessionId,
-) -> rusqlite::Result<(Vec<GoneWorktreeCandidate>, Vec<PathBuf>)> {
+) -> rusqlite::Result<(Vec<GoneWorktreeCandidate>, Vec<PendingFolder>)> {
     let failed = <&'static str>::from(WorktreeState::Failed);
     let candidates = connection
         .prepare_cached(&GONE_WORKTREE_CANDIDATES_SQL)?
@@ -502,13 +508,19 @@ pub(super) fn read_gone_worktree_candidates(
                     id: row.get(0)?,
                     is_failed: row.get::<_, String>(1)? == failed,
                     fs_root: PathBuf::from(row.get::<_, String>(2)?),
+                    place: place_column(row, 3)?,
                 })
             },
         )?
         .collect::<rusqlite::Result<_>>()?;
     let pending = connection
         .prepare_cached(PENDING_WORKING_FOLDERS_SQL)?
-        .query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))?
+        .query_map([], |row| {
+            Ok(PendingFolder {
+                path: PathBuf::from(row.get::<_, String>(0)?),
+                place: place_column(row, 1)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok((candidates, pending))
 }
@@ -517,19 +529,29 @@ pub(super) fn read_gone_worktree_candidates(
 /// row, which its removal needs, a failed one's attempt included, and so does one a pending move
 /// names, the folders compared resolved. Fails when a folder cannot be resolved.
 pub(super) async fn gone_worktree_ids(
+    git: &GitRunner,
     candidates: Vec<GoneWorktreeCandidate>,
-    pending_folders: Vec<PathBuf>,
+    pending_folders: Vec<PendingFolder>,
 ) -> std::io::Result<Vec<String>> {
     let mut pending_keys = HashSet::with_capacity(pending_folders.len());
     for folder in &pending_folders {
-        pending_keys.insert(canonical_folder_path(folder).await?);
+        if candidates.iter().any(|tree| tree.place == folder.place) {
+            pending_keys.insert(folder_key(git, folder.place.as_ref(), &folder.path).await?);
+        }
     }
     let mut gone = Vec::new();
     for candidate in candidates {
-        if pending_keys.contains(&canonical_folder_path(&candidate.fs_root).await?) {
+        let place = candidate.place.as_ref();
+        if !pending_keys.is_empty()
+            && pending_keys.contains(&folder_key(git, place, &candidate.fs_root).await?)
+        {
             continue;
         }
-        if candidate.is_failed && tokio::fs::try_exists(&candidate.fs_root).await? {
+        if candidate.is_failed
+            && sidekicks_workspace::wsl::entry_kind(git, place, &candidate.fs_root)
+                .await?
+                .is_some()
+        {
             continue;
         }
         gone.push(candidate.id);

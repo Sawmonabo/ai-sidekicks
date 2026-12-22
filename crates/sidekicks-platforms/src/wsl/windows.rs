@@ -1,4 +1,4 @@
-//! Native Windows discovery and launch. Only the System32 executable is eligible. Listing
+//! Native Windows discovery and launch through the machine-wide WSL program. Listing
 //! distributions needs neither a Linux boot nor a read of the user's registry.
 
 use std::collections::HashSet;
@@ -11,12 +11,13 @@ use std::sync::LazyLock;
 use alacritty_terminal::vte::{Params, Parser, Perform};
 use regex::Regex;
 use sidekicks_contracts::place::{DistroName, WslPlace};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use super::{Distribution, invalid_data};
+use crate::windows::address_opening::can_reach_display;
 use crate::windows::command_wrapper::capture_command_console;
-use crate::windows::known_folder::system_folder;
+use crate::windows::known_folder::{program_files_folder, system_folder};
 use crate::windows::null_device::NULL_DEVICE_PATH;
 use crate::windows::pipe_child::start_wsl;
 use crate::windows::process_start::environment::command_environment;
@@ -24,7 +25,7 @@ use crate::{LastingCommand, PipeChild, ProcessRecord, Spawner};
 
 mod runtime;
 
-pub(super) use runtime::launch;
+pub(super) use runtime::{launch, remove_storage};
 
 const MAX_OUTPUT: u64 = 1024 * 1024;
 const RUNNING_LIST: &[&str] = &["--list", "--running", "--quiet"];
@@ -43,9 +44,20 @@ pub(super) fn drive_roots() -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+fn wsl_program() -> PathBuf {
+    // The Store redirector in System32 may be unavailable outside a login session.
+    if !can_reach_display(&[]) {
+        let installed = program_files_folder().join("WSL").join("wsl.exe");
+        if installed.is_file() {
+            return installed;
+        }
+    }
+    system_folder().join("wsl.exe")
+}
+
 fn command(arguments: &[&str]) -> Command {
     let system = system_folder();
-    let mut command = Command::new(system.join("wsl.exe"));
+    let mut command = Command::new(wsl_program());
     command
         .current_dir(system)
         .env_remove("WSLENV")
@@ -78,17 +90,35 @@ async fn spawn(spawner: &Spawner, command: Command) -> io::Result<PipeChild> {
 }
 
 async fn capture(spawner: &Spawner, arguments: &[&str]) -> io::Result<(ExitStatus, Vec<u8>)> {
+    capture_input(spawner, arguments, &[]).await
+}
+
+async fn capture_input(
+    spawner: &Spawner,
+    arguments: &[&str],
+    input: &[u8],
+) -> io::Result<(ExitStatus, Vec<u8>)> {
     let PipeChild {
         mut process,
         reader,
-        writer,
+        mut writer,
     } = spawn(spawner, command(arguments)).await?;
-    drop(writer);
-    let mut output = Vec::new();
-    let mut reader = reader.take(MAX_OUTPUT);
-    let (status, _) = tokio::try_join!(process.wait(), reader.read_to_end(&mut output))?;
-    if output.len() as u64 == MAX_OUTPUT {
-        return Err(invalid_data("WSL returned too much output"));
+    let send = async move {
+        let result = writer.write_all(input).await;
+        drop(writer);
+        result
+    };
+    let read = async move {
+        let mut output = Vec::new();
+        reader.take(MAX_OUTPUT).read_to_end(&mut output).await?;
+        if output.len() as u64 == MAX_OUTPUT {
+            return Err(invalid_data("WSL returned too much output"));
+        }
+        Ok(output)
+    };
+    let (status, output, sent) = tokio::try_join!(process.wait(), read, async { Ok(send.await) })?;
+    if status.success() {
+        sent?;
     }
     Ok((status, output))
 }
@@ -101,8 +131,6 @@ pub(super) async fn stop_server(
     executable: &str,
     process: &ProcessRecord,
 ) -> io::Result<()> {
-    use sidekicks_contracts::daemon::lifecycle::DAEMON_KILL_GRACE_MS;
-
     let record = serde_json::to_string(process).map_err(invalid_data)?;
     let arguments = [
         "--cd",
@@ -115,9 +143,8 @@ pub(super) async fn stop_server(
         super::STOP_SERVER,
         &record,
     ];
-    let bound =
-        std::time::Duration::from_millis(DAEMON_KILL_GRACE_MS) + std::time::Duration::from_secs(2);
-    let (status, output) = tokio::time::timeout(bound, capture(spawner, &arguments)).await??;
+    let (status, output) =
+        tokio::time::timeout(super::STOP_SERVER_BOUND, capture(spawner, &arguments)).await??;
     completed(status, decode(&output))?;
     Ok(())
 }
@@ -149,7 +176,15 @@ fn completed(status: ExitStatus, output: String) -> io::Result<String> {
 
 async fn read_list(spawner: &Spawner, arguments: &[&str]) -> io::Result<String> {
     let (status, bytes) = capture(spawner, arguments).await?;
-    let output = completed(status, decode(&bytes))?;
+    let message = decode(&bytes);
+    // Only an explicit empty inventory may retire installation records. A failed list is
+    // never evidence that a distribution was unregistered.
+    if message.contains("has no installed distributions")
+        || message.contains("https://aka.ms/wslstore")
+    {
+        return Ok(String::new());
+    }
+    let output = completed(status, message)?;
     if !output.trim().is_empty() {
         return Ok(output);
     }
@@ -160,7 +195,11 @@ async fn read_list(spawner: &Spawner, arguments: &[&str]) -> io::Result<String> 
     }
     let mut lines = ConsoleLines::default();
     Parser::new().advance(&mut lines, &bytes);
-    completed(status, lines.0)
+    let output = completed(status, lines.0)?;
+    if arguments == VERBOSE_LIST && output.trim().is_empty() {
+        return Err(invalid_data("WSL returned no distribution list"));
+    }
+    Ok(output)
 }
 
 #[derive(Default)]
@@ -201,32 +240,67 @@ impl Perform for ConsoleLines {
 }
 
 pub(super) async fn discover(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
-    if !tokio::fs::try_exists(system_folder().join("wsl.exe")).await? {
+    let result = read_inventory(spawner).await;
+    if super::is_host(spawner)
+        && !super::is_isolated_host(spawner)
+        && let Err(failure) = crate::windows::service::update_wsl_status(result.is_err())
+    {
+        tracing::warn!(%failure, "could not publish the signed-out WSL status");
+    }
+    result
+}
+
+async fn read_inventory(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
+    if !tokio::fs::try_exists(wsl_program()).await? {
         return Ok(Vec::new());
     }
     let verbose = read_list(spawner, VERBOSE_LIST).await?;
+    if verbose.is_empty() {
+        return Ok(Vec::new());
+    }
     let running = read_list(spawner, RUNNING_LIST).await?;
     let running: HashSet<_> = running.lines().map(str::trim).collect();
     static COLUMNS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r" {2,}").expect("a repeated space is a valid pattern"));
     let mut distributions = Vec::new();
-    for line in verbose.lines() {
-        let line = line.trim();
+    let mut rows = verbose
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let header = rows
+        .next()
+        .ok_or_else(|| invalid_data("empty WSL distribution list"))?;
+    if header.starts_with('*')
+        || COLUMNS.split(header).count() != 3
+        || header.ends_with(|character: char| character.is_ascii_digit())
+    {
+        return Err(invalid_data(
+            "WSL returned an unexpected distribution header",
+        ));
+    }
+    let mut seen = HashSet::new();
+    for line in rows {
         let is_default = line.starts_with('*');
         let mut columns = COLUMNS.split(line.trim_start_matches('*').trim());
         let (Some(name), Some(_state), Some(version)) =
             (columns.next(), columns.next(), columns.next())
         else {
-            continue;
+            return Err(invalid_data("WSL returned an incomplete distribution list"));
         };
-        let Ok(version) = version.parse::<u8>() else {
-            continue;
-        };
+        let version = version.parse::<u8>().map_err(invalid_data)?;
+        if columns.next().is_some() || !matches!(version, 1 | 2) {
+            return Err(invalid_data(
+                "WSL returned an unexpected distribution version",
+            ));
+        }
         let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            return Err(invalid_data("WSL returned a duplicate distribution"));
+        }
         if lower.starts_with("docker-desktop") || lower.starts_with("rancher-desktop") {
             continue;
         }
-        if name.contains(['/', '\\']) || matches!(name, "." | "..") || name.starts_with('-') {
+        if !valid_name(name) {
             return Err(invalid_data("WSL listed an invalid distribution name"));
         }
         let distro = DistroName::new(name.to_owned())
@@ -238,6 +312,17 @@ pub(super) async fn discover(spawner: &Spawner) -> io::Result<Vec<Distribution>>
             is_default,
         });
     }
+    if seen.is_empty() {
+        return Err(invalid_data(
+            "WSL returned a distribution header without any entries",
+        ));
+    }
     distributions.sort_by_key(|entry| !entry.is_default);
     Ok(distributions)
+}
+
+fn valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.starts_with('-')
+        && !name.contains(['/', '\\', '\n', '\r', '\0'])
 }

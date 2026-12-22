@@ -90,7 +90,7 @@ const OWN_KEYS: [&str; 10] = [
 ];
 
 /// The product's agent folder in a home or project.
-pub(crate) fn own_agent_folder(scope_root: &Path) -> PathBuf {
+pub fn own_agent_folder(scope_root: &Path) -> PathBuf {
     let mut path = scope_root.to_path_buf();
     path.extend(OWN_AGENTS_FOLDER);
     path

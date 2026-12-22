@@ -3,6 +3,7 @@
 //! canonical shape with every body decoded, then its queue items and interventions as stored;
 //! `files/<session id>/<manifest id>/<name>` each file the session's artifacts hold, every version
 //! of a chat folder it holds among them;
+//! `agents/` the portable agent files, `workflows/` the workflow library,
 //! `accounts.json` each provider account's provider, name and plan, and no credential;
 //! `README.txt` a line for each part. Sessions are read a page of bounded text at a time and
 //! written as they are read, and a body too long for a page is written a frame at a time, so
@@ -78,6 +79,7 @@ const README_LINES: &[&str] = &[
      interventions (\"intervention\") as the app kept them.",
     "files/  Each session's files: a folder per session, and in it a folder per file holding the \
      file under its own name.",
+    "agents/  Each saved sidekick as an importable Markdown file, without account bindings.",
     "workflows/  The latest version of each workflow as a JSON file, with its canvas and package \
      locks. Import a file to open it in the workflow library.",
     "accounts.json  Each provider account's provider, name and plan. No sign-in, token or other \
@@ -157,6 +159,8 @@ enum ExportError {
     Log(#[from] SessionLogReadError),
     #[error("a stored row is not what the app writes")]
     Stored(#[source] Box<dyn Error + Send + Sync>),
+    #[error("the saved agents could not be exported")]
+    Agents(#[source] sidekicks_ipc::registry::HandlerError),
     #[error("the workflow library could not be exported")]
     Workflows(#[source] Box<dyn Error + Send + Sync>),
     #[error("the export's folder could not be written")]
@@ -407,8 +411,8 @@ async fn write_recorded_export(
     Ok(Some((sessions_exported, total_bytes)))
 }
 
-// Writes every session, the workflows, the accounts and the README into `destination`, answering how many
-// sessions it holds; a cancel stops it between sessions.
+// The store owns the artifacts for every session, including those in a distribution.
+// A canceled export retains the files already written.
 async fn write_export(
     deps: &DataExportDeps,
     destination: &Path,
@@ -448,6 +452,16 @@ async fn write_export(
                 write_session_files(connection, &session_id, &files_folder, &payloads)
             })
             .await?;
+    }
+    sidekicks_agent::definition::registry::export_library(
+        &deps.reads,
+        &destination.join("agents"),
+        stop,
+    )
+    .await
+    .map_err(ExportError::Agents)?;
+    if stop.is_cancelled() {
+        return Ok(total);
     }
     let workflows = destination.join("workflows");
     let canceled = stop.clone();
@@ -512,12 +526,7 @@ fn write_session(
             write_streamed_line(&mut file, connection, unloaded)?;
         }
     }
-    for queue_item in read_queue_items(connection, session_id)? {
-        write_line(&mut file, &queue_item)?;
-    }
-    for intervention in read_interventions(connection, session_id)? {
-        write_line(&mut file, &intervention)?;
-    }
+    write_queued_records(connection, session_id, &mut file)?;
     snapshot.commit()?;
     file.into_inner()
         .map_err(io::IntoInnerError::into_error)?
@@ -585,68 +594,44 @@ fn stored_json(text: &str) -> Result<Value, ExportError> {
     serde_json::from_str(text).map_err(|failure| ExportError::Stored(failure.into()))
 }
 
-fn read_queue_items(
+fn write_queued_records(
     connection: &Connection,
     session_id: &SessionId,
-) -> Result<Vec<KeptRecord>, ExportError> {
-    let rows = connection
-        .prepare_cached(QUEUE_ITEMS_SQL)?
-        .query_map([session_id.text().as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|(id, state, payload, created_at, updated_at)| {
-            Ok(KeptRecord::QueueItem {
-                id,
-                state,
-                payload: stored_json(&payload)?,
-                created_at,
-                updated_at,
-            })
-        })
-        .collect()
-}
-
-fn read_interventions(
-    connection: &Connection,
-    session_id: &SessionId,
-) -> Result<Vec<KeptRecord>, ExportError> {
-    let rows = connection
-        .prepare_cached(INTERVENTIONS_SQL)?
-        .query_map([session_id.text().as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(
-            |(id, target_run_id, r#type, state, payload, created_at, resolved_at)| {
-                Ok(KeptRecord::Intervention {
-                    id,
-                    target_run_id,
-                    r#type,
-                    state,
-                    payload: stored_json(&payload)?,
-                    created_at,
-                    resolved_at,
-                })
+    file: &mut BufWriter<File>,
+) -> Result<(), ExportError> {
+    let id = session_id.text();
+    let session = [id.as_str()];
+    let mut items = connection.prepare_cached(QUEUE_ITEMS_SQL)?;
+    let mut rows = items.query(session)?;
+    while let Some(row) = rows.next()? {
+        write_line(
+            file,
+            &KeptRecord::QueueItem {
+                id: row.get(0)?,
+                state: row.get(1)?,
+                payload: stored_json(&row.get::<_, String>(2)?)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
             },
-        )
-        .collect()
+        )?;
+    }
+    let mut interventions = connection.prepare_cached(INTERVENTIONS_SQL)?;
+    let mut rows = interventions.query(session)?;
+    while let Some(row) = rows.next()? {
+        write_line(
+            file,
+            &KeptRecord::Intervention {
+                id: row.get(0)?,
+                target_run_id: row.get(1)?,
+                r#type: row.get(2)?,
+                state: row.get(3)?,
+                payload: stored_json(&row.get::<_, String>(4)?)?,
+                created_at: row.get(5)?,
+                resolved_at: row.get(6)?,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 // Copies each file the session's artifacts hold into `files/<session id>/<manifest id>/`, under
@@ -658,17 +643,16 @@ fn write_session_files(
     files_folder: &Path,
     payloads: &PayloadStore,
 ) -> Result<(), ExportError> {
-    let rows = connection
-        .prepare_cached(&ARTIFACT_FILES_SQL)?
-        .query_map([session_id.text().as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (manifest_id, file_name, content_hash) in rows {
+    let mut statement = connection.prepare_cached(&ARTIFACT_FILES_SQL)?;
+    let rows = statement.query_map([session_id.text().as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (manifest_id, file_name, content_hash) = row?;
         let content_hash = ContentHash::from_stored(content_hash)
             .map_err(|failure| ExportError::Stored(failure.into()))?;
         let name = file_name

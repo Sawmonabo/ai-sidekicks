@@ -11,6 +11,7 @@ use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS;
 use sidekicks_contracts::daemon::service_status::{
     DaemonCannotStart, DaemonCannotStop, DaemonStopping, ServiceStatusFile,
 };
+use sidekicks_contracts::daemon::status;
 use sidekicks_platforms::{DaemonInstance, pin_identified_process};
 
 use crate::commands::daemon::status::ended_lines;
@@ -71,26 +72,18 @@ pub(crate) fn read_cannot_start(
 /// The reason's lines, each ended by a newline: one sentence, or a title over one line.
 pub(crate) fn describe_cannot_start(cannot_start: &DaemonCannotStart) -> String {
     let lines = match cannot_start {
-        DaemonCannotStart::ConnectionNameTaken {} => vec![
-            "The background service cannot start because another program on this computer is \
-             using its connection. Restarting Windows usually clears it."
-                .to_owned(),
-        ],
-        DaemonCannotStart::TurnedOffInLoginItems {} => vec![
-            "The background service cannot start because it is turned off in Login Items. Turn \
-             it on in System Settings, then it starts on its own."
-                .to_owned(),
-        ],
+        DaemonCannotStart::ConnectionNameTaken {} => {
+            vec![status::DAEMON_CONNECTION_NAME_TAKEN.to_owned()]
+        }
+        DaemonCannotStart::TurnedOffInLoginItems {} => {
+            vec![status::DAEMON_LOGIN_ITEMS_DISABLED.to_owned()]
+        }
         DaemonCannotStart::SavedSessionsUnrepaired { aside_folder } => vec![
-            "Saved sessions could not be repaired".to_owned(),
-            "Nothing was changed; restore a backup to go on.".to_owned(),
+            status::DAEMON_REPAIR_FAILED.to_owned(),
+            status::DAEMON_REPAIR_ACTION.to_owned(),
             format!("Folder  {}", aside_folder.as_str()),
         ],
-        DaemonCannotStart::TokenFileMissing {} => vec![
-            "The background service cannot start because it wrote no token file to let the app \
-             in. Restart it with `sidekicks daemon restart`."
-                .to_owned(),
-        ],
+        DaemonCannotStart::TokenFileMissing {} => vec![status::DAEMON_TOKEN_MISSING.to_owned()],
     };
     ended_lines(&lines)
 }
@@ -107,9 +100,10 @@ pub(crate) fn describe_failed_stop(
     let reason = match file {
         ServiceStatusFile::CannotStart(_) => return Ok(None),
         ServiceStatusFile::CannotStop(DaemonCannotStop::StopIntent {}) => {
-            "the background service couldn't save that you stopped it, so it may resume your \
-             sessions when it starts"
-                .to_owned()
+            format!(
+                "the background service {}",
+                status::DAEMON_STOP_INTENT_FAILED
+            )
         }
         ServiceStatusFile::Stopping(stopping) => {
             let is_under_way = reader == StopRecordReader::Status && !is_past_stop_bound(stopping);

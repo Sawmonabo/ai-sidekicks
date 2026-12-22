@@ -122,13 +122,14 @@ pub(super) async fn clear_left_socket(
     entry: SocketPathEntry,
 ) -> Result<(), RunFolderError> {
     match entry {
-        SocketPathEntry::Absent => return Ok(()),
+        // A named pipe leaves no file to clean. Only the exclusive bind is authoritative.
+        SocketPathEntry::Absent | SocketPathEntry::NamedPipe => return Ok(()),
         SocketPathEntry::Other => {
             return Err(RunFolderError::NotASocket {
                 path: path.to_path_buf(),
             });
         }
-        SocketPathEntry::Socket(_) | SocketPathEntry::NamedPipe => {}
+        SocketPathEntry::Socket(_) => {}
     }
     match connect_socket(path).await {
         Ok(_answering) => Err(DaemonAlreadyRunningError {

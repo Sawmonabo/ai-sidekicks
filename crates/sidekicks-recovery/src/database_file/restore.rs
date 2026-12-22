@@ -16,14 +16,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use sidekicks_contracts::daemon::backup::{
-    BACKUP_DATABASE_FILE_NAME, BackupManifestError, DaemonBackupRestoredPayload,
-    read_backup_manifest,
+    BACKUP_DATABASE_FILE_NAME, BackupId, BackupKeptDistributionPart, BackupManifest,
+    BackupManifestError, DaemonBackupRestoredPayload, read_backup_manifest,
 };
 use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME};
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventOccurredAt};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::{PathRules, create_private_folder, real_path, remove_tree};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::clone_or_copy::clone_or_copy;
@@ -146,6 +147,9 @@ pub(crate) enum RestoreError {
         #[source]
         source: MirrorError,
     },
+    /// Stored locations or a distribution's files could not be put back.
+    #[error("the backup's files or locations could not be restored")]
+    Locations(#[source] io::Error),
     /// The restored store did not open.
     #[error("the restored store did not open")]
     Open(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -169,10 +173,28 @@ pub(crate) enum RestoreError {
     },
 }
 
-// One place the restore puts back: the mirror's copy and the place under the home folder.
-struct KeptPlace {
-    copy: PathBuf,
-    place: PathBuf,
+/// A checked native restore destination and the copy to publish there.
+pub struct KeptPlace {
+    /// The mirror's copy, or a relocated copy in the private staging directory.
+    pub copy: PathBuf,
+    /// The destination under the home folder.
+    pub place: PathBuf,
+}
+
+/// Inputs to the daemon's restore of guest files and location records in the private copy.
+pub struct RestoreLocations<'a> {
+    /// The staged database, before publication.
+    pub staged: &'a Path,
+    /// The checked native roots, for staging changes such as a new home in settings.
+    pub kept: &'a mut [KeptPlace],
+    /// The selected generation.
+    pub backup: &'a Path,
+    /// The destination account's home folder.
+    pub home: &'a Path,
+    /// The selected generation's verified manifest.
+    pub manifest: &'a BackupManifest,
+    /// Whether the destination is an isolated instance.
+    pub is_isolated: bool,
 }
 
 /// Runs `database restore` on the account's home or the given test home.
@@ -181,11 +203,20 @@ pub fn run_database_restore(
     arguments: &[OsString],
     schema: &DatabaseSchema,
     isolated_home: Option<&Path>,
+    restore_locations: impl for<'a> AsyncFnOnce(
+        RestoreLocations<'a>,
+    ) -> io::Result<Vec<BackupKeptDistributionPart>>,
+    expected_id: Option<&BackupId>,
 ) -> ExitCode {
     let outcome = match arguments {
-        [backup_folder] => match restore_from_home(Path::new(backup_folder), schema, isolated_home)
-        {
-            Ok(()) => DaemonModeOutcome::Result(()),
+        [backup_folder] => match restore_from_home(
+            Path::new(backup_folder),
+            schema,
+            isolated_home,
+            restore_locations,
+            expected_id,
+        ) {
+            Ok(payload) => DaemonModeOutcome::Result(payload),
             Err(RestoreError::Held(held)) => held.mode_refusal(),
             Err(missing @ RestoreError::Manifest { .. }) => DaemonModeOutcome::refused(
                 RefusalCode::DaemonBackupNotFound,
@@ -202,7 +233,7 @@ pub fn run_database_restore(
         }
     };
     let exit_code = match outcome {
-        DaemonModeOutcome::Result(()) => ExitCode::SUCCESS,
+        DaemonModeOutcome::Result(_) => ExitCode::SUCCESS,
         DaemonModeOutcome::Error(_) => ExitCode::FAILURE,
     };
     if let Err(failure) = write_json_line(&outcome) {
@@ -223,7 +254,11 @@ pub(crate) async fn restore_backup(
     backup_folder: &Path,
     schema: &DatabaseSchema,
     is_isolated: bool,
-) -> Result<(), RestoreError> {
+    restore_locations: impl for<'a> AsyncFnOnce(
+        RestoreLocations<'a>,
+    ) -> io::Result<Vec<BackupKeptDistributionPart>>,
+    expected_id: Option<&BackupId>,
+) -> Result<DaemonBackupRestoredPayload, RestoreError> {
     let data_folder = data_folder(home);
     let locked_folder = data_folder.clone();
     let _lock = tokio::task::spawn_blocking(move || {
@@ -243,27 +278,48 @@ pub(crate) async fn restore_backup(
     let checked_backup = backup_folder.to_path_buf();
     let checked_home = home.to_path_buf();
     let staging_parent = data_folder.clone();
-    let (record, kept, staging) = tokio::task::spawn_blocking(move || {
+    let (manifest, kept, staging) = tokio::task::spawn_blocking(move || {
         check_backup(&checked_backup, &checked_home, &staging_parent)
     })
     .await
     .map_err(interrupted("check of the backup"))??;
     let staged = staging.path().join(STAGED_DATABASE_FILE_NAME);
-    record_restore(&staged, schema, record)
-        .await
-        .map_err(|source| RestoreError::BackupDatabase {
-            path: backup_folder.join(BACKUP_DATABASE_FILE_NAME),
-            source: Box::new(source),
-        })?;
+    if expected_id.is_some_and(|expected| expected != &manifest.backup_id) {
+        return Err(RestoreError::Manifest {
+            backup: backup_folder.to_path_buf(),
+            source: None,
+        });
+    }
     let store = data_folder.join(DAEMON_DATABASE_FILE_NAME);
     check_destination(&store).await?;
-    let kept = check_kept_places(
+    let mut kept = check_kept_places(
         kept,
         &data_folder,
         backup_folder,
         is_isolated.then_some(home),
     )
     .await?;
+    let parts = restore_locations(RestoreLocations {
+        staged: &staged,
+        kept: &mut kept,
+        backup: backup_folder,
+        home,
+        manifest: &manifest,
+        is_isolated,
+    })
+    .await
+    .map_err(RestoreError::Locations)?;
+    let payload = DaemonBackupRestoredPayload {
+        backup_id: manifest.backup_id,
+        kept_distribution_parts: UniqueList::new(parts),
+    };
+    let record = SessionEvent::DaemonBackupRestored(payload.clone());
+    record_restore(&staged, schema, record)
+        .await
+        .map_err(|source| RestoreError::BackupDatabase {
+            path: backup_folder.join(BACKUP_DATABASE_FILE_NAME),
+            source: Box::new(source),
+        })?;
     // The restored store's live runs end as a Stop ends them; the data folder's lock keeps the
     // service from writing the intent beside this one.
     StopIntentFile::new(&store)
@@ -283,14 +339,19 @@ pub(crate) async fn restore_backup(
     tokio::task::spawn_blocking(move || staging.close())
         .await
         .map_err(interrupted("cleaning of the temporary restore folder"))?
-        .map_err(RestoreError::Cleanup)
+        .map_err(RestoreError::Cleanup)?;
+    Ok(payload)
 }
 
 fn restore_from_home(
     backup_folder: &Path,
     schema: &DatabaseSchema,
     isolated_home: Option<&Path>,
-) -> Result<(), RestoreError> {
+    restore_locations: impl for<'a> AsyncFnOnce(
+        RestoreLocations<'a>,
+    ) -> io::Result<Vec<BackupKeptDistributionPart>>,
+    expected_id: Option<&BackupId>,
+) -> Result<DaemonBackupRestoredPayload, RestoreError> {
     let home = isolated_home
         .map(Path::to_path_buf)
         .or_else(std::env::home_dir)
@@ -304,6 +365,8 @@ fn restore_from_home(
             backup_folder,
             schema,
             isolated_home.is_some(),
+            restore_locations,
+            expected_id,
         ))
 }
 
@@ -317,7 +380,7 @@ fn check_backup(
     backup_folder: &Path,
     home: &Path,
     data_folder: &Path,
-) -> Result<(SessionEvent, Vec<KeptPlace>, TempDir), RestoreError> {
+) -> Result<(BackupManifest, Vec<KeptPlace>, TempDir), RestoreError> {
     let missing_manifest = |source| RestoreError::Manifest {
         backup: backup_folder.to_path_buf(),
         source,
@@ -325,10 +388,6 @@ fn check_backup(
     let manifest = read_backup_manifest(backup_folder)
         .map_err(|failure| missing_manifest(Some(failure)))?
         .ok_or_else(|| missing_manifest(None))?;
-    let event = SessionEvent::DaemonBackupRestored(DaemonBackupRestoredPayload {
-        backup_id: manifest.backup_id,
-        kept_distribution_parts: None,
-    });
     let backup_database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
     let staging = stage_database(&backup_database, data_folder).map_err(|source| {
         RestoreError::BackupDatabase {
@@ -340,7 +399,7 @@ fn check_backup(
         Some(backups_folder) => read_kept_places(&backups_folder.join(MIRROR_FOLDER_NAME), home)?,
         None => Vec::new(),
     };
-    Ok((event, kept, staging))
+    Ok((manifest, kept, staging))
 }
 
 fn stage_database(

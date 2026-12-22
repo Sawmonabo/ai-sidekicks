@@ -22,13 +22,14 @@ use sidekicks_contracts::daemon::recovery::{
 };
 use sidekicks_contracts::daemon::service_status::ServiceStatusFile;
 use sidekicks_contracts::daemon::status::{
-    DaemonMachineKey, DaemonMachineKeyState, DaemonProcessState, DaemonRelayDevice,
-    DaemonRelayStatus, DaemonSecretsFile, DaemonSecretsFileUnopened, DaemonStatusRead,
-    DaemonStatusReadResponse, DaemonWslDistribution, DaemonWslDistributionStatus,
+    self, DaemonMachineKey, DaemonProcessState, DaemonRelayDevice, DaemonRelayStatus,
+    DaemonSecretsFile, DaemonSecretsFileUnopened, DaemonStatusRead, DaemonStatusReadResponse,
+    DaemonWslDistribution, DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_platforms::service::{ScheduledStartup, WhileSignedOut, scheduled_service};
 use sidekicks_platforms::{DaemonInstance, service_registration};
 use tokio_util::sync::CancellationToken;
 
@@ -79,12 +80,57 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
         Ok(reply) => reply,
         Err(failure) => return report_not_answering(failure, clock.is_some(), context),
     };
-    let login_line = match clock {
-        Some(_) => read_status_login_start(&context.instance, &mut context.stderr)?
-            .map(|start| start.line(true)),
-        None => None,
+    let login = if clock.is_some() {
+        read_status_login_start(&context.instance, &mut context.stderr)?
+            .map(|login| login.line(true))
+    } else {
+        None
     };
-    write_status(&reply, clock.as_ref(), login_line, &mut context.stdout)
+    write_status(
+        &reply,
+        clock.as_ref(),
+        login.as_deref(),
+        &mut context.stdout,
+    )
+}
+
+// Both lines reflect the same scheduler read, even during a task update.
+struct ServiceLogin {
+    start: LoginStart,
+    notice: Option<&'static str>,
+}
+
+impl ServiceLogin {
+    fn scheduled(task: &ScheduledStartup) -> Self {
+        let start = if matches!(
+            task.while_signed_out,
+            WhileSignedOut::On | WhileSignedOut::WslSessionsWait
+        ) {
+            LoginStart::SystemService {
+                is_turned_off: false,
+            }
+        } else if task.is_login_enabled {
+            LoginStart::Installed
+        } else if task.program.is_some() {
+            LoginStart::TaskDisabled
+        } else {
+            LoginStart::NotInstalled
+        };
+        let notice = match task.while_signed_out {
+            WhileSignedOut::PasswordOutOfDate => Some(status::DAEMON_PASSWORD_OUT_OF_DATE),
+            WhileSignedOut::WslSessionsWait => Some(status::DAEMON_WSL_SESSIONS_WAIT),
+            WhileSignedOut::On | WhileSignedOut::Off => None,
+        };
+        Self { start, notice }
+    }
+
+    fn line(&self, is_answering: bool) -> String {
+        let line = self.start.line(is_answering);
+        match self.notice {
+            None => line.to_owned(),
+            Some(notice) => format!("{line}\n{notice}"),
+        }
+    }
 }
 
 /// Whether the service starts at login, for the text form; `None` on a system with no
@@ -93,20 +139,31 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
 fn read_status_login_start(
     instance: &DaemonInstance,
     stderr: &mut impl Write,
-) -> io::Result<Option<LoginStart>> {
+) -> io::Result<Option<ServiceLogin>> {
     if instance.isolated_home().is_some() {
         return Ok(None);
     }
-    let Some(registration) = service_registration() else {
+    let login = if let Some(tasks) = scheduled_service() {
+        tasks
+            .read()
+            .map(|task| ServiceLogin::scheduled(&task))
+            .map_err(anyhow::Error::new)
+    } else if let Some(registration) = service_registration() {
+        read_login_start(registration)
+            .map(|start| ServiceLogin {
+                start,
+                notice: None,
+            })
+            .map_err(anyhow::Error::new)
+    } else {
         return Ok(None);
     };
-    match read_login_start(registration) {
-        Ok(start) => Ok(Some(start)),
+    match login {
+        Ok(login) => Ok(Some(login)),
         Err(failure) => {
             writeln!(
                 stderr,
-                "warning: could not read whether the background service starts at login: {:#}",
-                anyhow::Error::new(failure)
+                "warning: could not read whether the background service starts at login: {failure:#}"
             )?;
             Ok(None)
         }
@@ -229,15 +286,14 @@ fn report_not_answering<Output: Write, ErrorOutput: Write>(
     if !is_not_answering {
         return Err(failure);
     }
-    if is_text && let Some(start) = read_status_login_start(&context.instance, &mut context.stderr)?
+    if is_text && let Some(login) = read_status_login_start(&context.instance, &mut context.stderr)?
     {
-        let line = start.line(false);
-        if start.is_turned_off() {
-            writeln!(context.stderr, "{line}")?;
+        if login.start.is_turned_off() {
+            writeln!(context.stderr, "{}", status::DAEMON_LOGIN_ITEMS_DISABLED)?;
             context.stderr.flush()?;
             return Ok(ExitCode::Unavailable);
         }
-        writeln!(context.stdout, "{line}")?;
+        writeln!(context.stdout, "{}", login.line(false))?;
         context.stdout.flush()?;
     }
     let file = match read_status_file(&context.instance, &mut context.stderr) {
@@ -440,7 +496,19 @@ fn describe_wsl(distributions: &[DaemonWslDistribution], clock: &LocalClock) -> 
                 format!("not answering since {}", clock.time(since))
             }
         };
-        format!("  {}: {stands}", distribution.distro.as_str())
+        let mut line = format!("  {}: {stands}", distribution.distro.as_str());
+        if let Some(rollback) = &distribution.rollback {
+            use std::fmt::Write as _;
+            write!(
+                line,
+                "\n    Could not start {} · {}\n    Back on {}",
+                rollback.attempted.as_str(),
+                rollback.reason.as_str(),
+                rollback.restored.as_str(),
+            )
+            .expect("writing to a string succeeds");
+        }
+        line
     }));
     lines
 }
@@ -451,22 +519,22 @@ fn describe_secrets_file(secrets_file: &DaemonSecretsFile) -> Vec<String> {
         DaemonSecretsFile::SealedWithChip { path, cannot_open } => (
             sealed_title(*cannot_open),
             cannot_open.map_or(
-                "Encrypted with the security chip. A disk copy cannot read them.",
-                unopened_line,
+                status::DAEMON_SECRETS_CHIP,
+                DaemonSecretsFileUnopened::action,
             ),
             path,
         ),
         DaemonSecretsFile::SealedWithSystemKey { path, cannot_open } => (
             sealed_title(*cannot_open),
             cannot_open.map_or(
-                "Encrypted with a system key. A full disk copy could read them.",
-                unopened_line,
+                status::DAEMON_SECRETS_SYSTEM_KEY,
+                DaemonSecretsFileUnopened::action,
             ),
             path,
         ),
         DaemonSecretsFile::Plain { path, .. } => (
-            "Secrets stored without encryption",
-            "Only this account can read them.",
+            status::DAEMON_SECRETS_PLAIN,
+            status::DAEMON_SECRETS_ACCESS,
             path,
         ),
     };
@@ -479,37 +547,14 @@ fn describe_secrets_file(secrets_file: &DaemonSecretsFile) -> Vec<String> {
 
 fn sealed_title(cannot_open: Option<DaemonSecretsFileUnopened>) -> &'static str {
     match cannot_open {
-        None => "Secrets sealed to this computer",
-        Some(_) => "Secrets cannot be opened",
-    }
-}
-
-/// What the person does while the sealed file cannot be opened, by its cause.
-fn unopened_line(cannot_open: DaemonSecretsFileUnopened) -> &'static str {
-    match cannot_open {
-        DaemonSecretsFileUnopened::KeyChanged => {
-            "From another device, remove this computer, then link it again."
-        }
-        DaemonSecretsFileUnopened::ChipUnavailable => {
-            "The security chip is off. Turn it on in the firmware settings."
-        }
-        DaemonSecretsFileUnopened::SealServiceMissing => {
-            "Update the system, or relink this computer from another device."
-        }
-        DaemonSecretsFileUnopened::SealServiceFailing => {
-            "Secrets cannot be read right now. Restart this computer."
-        }
+        None => status::DAEMON_SECRETS_SEALED,
+        Some(_) => status::DAEMON_SECRETS_UNOPENED,
     }
 }
 
 /// Where this computer's keys for other devices stand, then what the person does about it.
 fn describe_machine_key(machine_key: DaemonMachineKey) -> Vec<String> {
-    let stands = match machine_key.state {
-        DaemonMachineKeyState::Reading => "Still being read",
-        DaemonMachineKeyState::NotMinted => "None could be read or made",
-        DaemonMachineKeyState::Lost => "The key this computer made is gone",
-        DaemonMachineKeyState::Changed => "A different key replaced the one this computer made",
-    };
+    let stands = machine_key.state.description();
     let mut lines = vec![format!("Keys for other devices  {stands}")];
     lines.extend(machine_key.action().map(str::to_owned));
     lines

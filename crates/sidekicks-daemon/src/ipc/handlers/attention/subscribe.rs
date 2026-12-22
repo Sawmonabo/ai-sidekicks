@@ -1,13 +1,13 @@
 //! `attention.subscribe`: the attention projection, live. The first emission is the projection as
 //! the request narrows it, read before the call is answered, and each later one the whole
 //! projection again once its scope's change count moves; a slow reader is sent only the newest.
-//! This machine's own app following every entry holds back the windowless start while it listens.
+//! One desktop at a time posts banners. The bell and a login task are observers.
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::attention::{
-    AttentionProjection, AttentionSubscribe, AttentionSubscribeRequest,
+    AttentionProjection, AttentionSubscribe, AttentionSubscribeRequest, BannerDelivery,
 };
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_ipc::registry::{
@@ -15,7 +15,9 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::{LatestValueFeed, LatestValueOutlet};
-use sidekicks_session::attention::service::AttentionService;
+use sidekicks_session::attention::banner_launcher::LocalSubscriptionHold;
+use sidekicks_session::attention::service::{AttentionService, AttentionServiceError};
+use tokio::sync::watch;
 
 /// Registers `attention.subscribe`, refusing a named session the daemon does not hold with
 /// nothing left open.
@@ -44,26 +46,29 @@ pub(super) fn register_attention_subscribe(
     )
 }
 
-/// Sends the projection `request` asks for through `outlet` now, then again each time its scope's
-/// count moves, until the returned detach runs; with `is_local_app`, the windowless start is held
-/// back for as long as the follow lives. The first read's failure is the subscribe call's; a later
-/// one ends the stream with that failure, and the read pool closing under the daemon's stop ends
-/// it finished.
+/// Sends the whole projection on change. A second desktop waits for the current poster to
+/// disconnect. The login task hears that change too, including a pending entry racing a quit.
 async fn follow_projection(
     attention: Arc<AttentionService>,
     request: AttentionSubscribeRequest,
     is_local_app: bool,
     outlet: LatestValueOutlet<AttentionProjection>,
 ) -> Result<impl FnOnce() + Send, HandlerError> {
-    let hold = is_local_app.then(|| attention.hold_local_subscription());
-    // Taken before the first read, so a raise while it reads makes one more read, never a miss.
     let mut count = attention.follow(request.session_id);
-    outlet.send(attention.read(&request).await?);
+    let mut reader = ProjectionReader {
+        poster: is_local_app.then(|| attention.launcher().follow_poster()),
+        elected: None,
+        attention,
+        request,
+    };
+    outlet.send(reader.read().await?);
     let following = tokio::spawn(async move {
-        // Dropped with the task, at its end or its abort at the detach.
-        let _hold = hold;
-        while count.changed().await.is_ok() {
-            match attention.read(&request).await {
+        loop {
+            tokio::select! {
+                changed = count.changed() => if changed.is_err() { return; },
+                () = reader.poster_changed() => {}
+            }
+            match reader.read().await {
                 Ok(projection) => outlet.send(projection),
                 Err(failure) if failure.is_pool_closed() => return,
                 Err(failure) => {
@@ -74,6 +79,44 @@ async fn follow_projection(
         }
     });
     Ok(move || following.abort())
+}
+
+struct ProjectionReader {
+    poster: Option<watch::Receiver<bool>>,
+    elected: Option<(LocalSubscriptionHold, BannerDelivery)>,
+    attention: Arc<AttentionService>,
+    request: AttentionSubscribeRequest,
+}
+
+impl ProjectionReader {
+    async fn poster_changed(&mut self) {
+        if let Some(poster) = self.poster.as_mut() {
+            poster
+                .changed()
+                .await
+                .expect("the reader holds the launcher");
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    async fn read(&mut self) -> Result<AttentionProjection, AttentionServiceError> {
+        if let Some(poster) = self.poster.as_mut() {
+            let is_held = *poster.borrow_and_update();
+            if !is_held
+                && self.request.banner_poster == Some(true)
+                && self.elected.is_none()
+                && let Some(hold) = self.attention.launcher().hold_local_subscription()
+            {
+                self.elected = Some((hold, self.attention.banner_delivery().await));
+                poster.mark_unchanged();
+            }
+        }
+        let mut projection = self.attention.read(&self.request).await?;
+        projection.has_banner_poster = self.poster.as_ref().map(|poster| *poster.borrow());
+        projection.banner_delivery = self.elected.as_ref().map(|(_, delivery)| *delivery);
+        Ok(projection)
+    }
 }
 
 #[cfg(test)]
@@ -150,7 +193,10 @@ mod tests {
             let mut call_context = context(1);
             call_context.device_id = Some(device(device_id));
             registry.dispatch(
-                request(AttentionSubscribe::DESCRIPTOR.method, Some(&json!({}))),
+                request(
+                    AttentionSubscribe::DESCRIPTOR.method,
+                    Some(&json!({"bannerPoster": true})),
+                ),
                 call_context,
             )
         };

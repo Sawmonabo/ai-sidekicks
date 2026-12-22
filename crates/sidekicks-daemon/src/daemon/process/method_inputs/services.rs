@@ -61,6 +61,8 @@ use tokio_util::sync::CancellationToken;
 
 /// What the method tables' services are built from: what the start opened, read and built first.
 pub(crate) struct MethodInputsStart<'start> {
+    /// A private home must not launch the user's desktop or touch its notifications.
+    pub(crate) is_isolated: bool,
     /// The open database file.
     pub(crate) database: &'start DatabaseFile,
     /// The repository services; the chats' writes and the askpass broker are taken from them.

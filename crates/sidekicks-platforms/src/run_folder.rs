@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
+pub use sidekicks_contracts::daemon::lifecycle::{ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE};
 
 use crate::entry_identity::EntryIdentity;
 #[cfg(unix)]
@@ -17,12 +18,6 @@ use crate::windows::known_folder::native_account_home;
 #[cfg(windows)]
 use crate::windows::run_folder::{account_run_paths, check_isolated_path, isolated_run_folder};
 use crate::{check_private_run_folder, daemon_run_folder, entry_identity, real_path};
-
-/// The process option selecting a daemon home apart from the account.
-pub const ISOLATED_HOME_OPTION: &str = "--isolated-home";
-
-/// The daemon process mode that runs a service on an isolated home.
-pub const ISOLATED_SERVICE_MODE: &str = "isolated-service";
 
 /// The run folder's name, and the start of the names derived from it: the folder in the session's
 /// runtime folder on Linux, the application's folder on Windows, its named pipe, and the user's

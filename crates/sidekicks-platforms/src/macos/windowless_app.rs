@@ -3,7 +3,7 @@
 use std::io;
 use std::process::Stdio;
 
-use sidekicks_contracts::app_identity::APP_BUNDLE_IDENTIFIER;
+use sidekicks_contracts::app_identity::{APP_BUNDLE_IDENTIFIER, BANNER_ARGUMENT};
 use tokio::process::Command;
 
 use crate::spawner::Spawner;
@@ -12,9 +12,6 @@ use crate::windowless_app::WindowlessLaunch;
 // The program that asks LaunchServices for the app, by its full path so no `PATH` entry stands in
 // for it.
 const OPEN_PROGRAM: &str = "/usr/bin/open";
-
-// The argument that starts the app with no window.
-const BANNER_ARGUMENT: &str = "--banner";
 
 /// Starts the app with no window by its bundle identifier, kept from the front, through `open`
 /// started on `spawner`'s thread: `LaunchServices` starts it outside the daemon's tree, or hands

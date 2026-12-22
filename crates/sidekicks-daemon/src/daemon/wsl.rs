@@ -1,7 +1,7 @@
 //! The Linux server serves only the Windows daemon that started it. It owns local processes
 //! and filesystem handles, while the host owns sessions, approvals and durable state.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -25,25 +25,31 @@ use super::terminal_bridge::{GuestBridge, GuestRequest};
 use crate::observability::diagnostic_buckets::expiry::distribution::ExpireDiagnostics;
 use crate::provider_table::table_descriptor_lookup;
 
+pub(crate) mod offline;
 pub(crate) mod store;
+
+pub(crate) use sidekicks_platforms::wsl::is_isolated_home as isolated;
 
 /// Runs the private stdio channel. Blocking standard-input reads cannot hold up idle exit.
 pub(crate) fn run() -> ExitCode {
-    match start() {
+    let mut serving = false;
+    match start(&mut serving) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            write_error_line(&format!("the WSL server stopped: {error}"));
+            // Before the handshake stdout carries launch diagnostics. After it, stdout is HTTP/2.
+            if serving {
+                write_error_line(&format!("the WSL server stopped: {error}"));
+            } else if let Err(write) = writeln!(io::stdout().lock(), "{error}") {
+                write_error_line(&format!(
+                    "the WSL startup failure could not be sent: {write}"
+                ));
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-/// Whether this guest belongs to a temporary isolated home.
-pub(crate) fn isolated(home: &std::path::Path) -> bool {
-    home.starts_with("/tmp")
-}
-
-fn start() -> io::Result<()> {
+fn start(serving: &mut bool) -> io::Result<()> {
     let folders = wsl::runtime_folders()?;
     let home = folders
         .data
@@ -89,10 +95,14 @@ fn start() -> io::Result<()> {
             login: instance.isolated_home().is_none().then_some((sender, home)),
             bridge: GuestBridge::new(instance),
         });
-        wsl::serve(move |service, arguments, stream| {
-            let guest = Arc::clone(&guest);
-            async move { guest.dispatch(&service, arguments, stream).await }
-        })
+        *serving = true;
+        wsl::serve(
+            super::release_version::this_build_release_version(),
+            move |service, arguments, stream| {
+                let guest = Arc::clone(&guest);
+                async move { guest.dispatch(&service, arguments, stream).await }
+            },
+        )
         .await
     });
     runtime.shutdown_background();
@@ -199,6 +209,9 @@ impl Guest {
             }
             sidekicks_workspace::file_watch::wsl::Request::SERVICE => {
                 sidekicks_workspace::file_watch::wsl::serve(&self.spawner, arguments, stream).await
+            }
+            super::backup::distribution::Request::SERVICE => {
+                super::backup::distribution::serve(&self.spawner, arguments, stream).await
             }
             SearchFolder::SERVICE => search_in_distribution(&self.git, arguments, stream).await,
             sidekicks_session::convert::distribution::Request::SERVICE => {

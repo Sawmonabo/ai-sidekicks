@@ -3,6 +3,7 @@
 
 use std::future::poll_fn;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use http::{Method, Response};
 use serde_json::Value;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
+use sidekicks_contracts::release_manifest::ReleaseVersion;
 use tokio::io::{AsyncWriteExt as _, join, stdin, stdout};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -21,7 +23,7 @@ use super::{
     CONNECTION_WINDOW, CONTROL, Control, FRAME_BUDGET, GuestFolders, MOUNT_FOLDER, OBSERVE,
     READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
 };
-use crate::{LoginEnvironment, Spawner};
+use crate::{LoginEnvironment, Spawner, StopRequest, real_path};
 
 // Each guest process runs one connection. A background listener can receive local work
 // without a new foreground request arriving from the host.
@@ -45,6 +47,25 @@ impl Drop for GuestRequestHold {
 
 const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 
+/// Whether a guest home has the private name assigned to an isolated Windows installation.
+pub fn is_isolated_home(home: &Path) -> bool {
+    home.to_str()
+        .and_then(|path| path.strip_prefix(super::ISOLATED_HOME_PREFIX))
+        .is_some_and(|id| {
+            id.len() == super::ISOLATED_ID_LENGTH && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+/// The CLI can identify the guest even after the stopped host has unmounted its data.
+pub(super) fn runtime_data(executable: &Path) -> Option<&Path> {
+    executable
+        .ancestors()
+        .nth(3)
+        .filter(|folder| folder.ends_with("runtime"))?
+        .parent()
+        .filter(|folder| folder.ends_with(DAEMON_DATA_FOLDER_NAME))
+}
+
 /// Identifies the guest data folder by the running binary's immutable runtime path. A
 /// distribution's ordinary or isolated home is the parent of this folder.
 pub fn runtime_folders() -> io::Result<GuestFolders> {
@@ -54,17 +75,10 @@ pub fn runtime_folders() -> io::Result<GuestFolders> {
         ));
     }
     let executable = std::env::current_exe()?;
-    let runtime = executable
-        .ancestors()
-        .nth(3)
-        .filter(|folder| folder.ends_with("runtime"))
+    let data = runtime_data(&executable)
         .ok_or_else(|| invalid_data("the WSL server is outside its runtime"))?;
-    let data = runtime
-        .parent()
-        .filter(|folder| folder.ends_with(DAEMON_DATA_FOLDER_NAME))
-        .ok_or_else(|| invalid_data("the WSL runtime is outside its data folder"))?;
     let mounted_data = data.join(MOUNT_FOLDER);
-    if mounted_data.canonicalize()? != mounted_data || !mounted_data.is_dir() {
+    if real_path(&mounted_data)? != mounted_data || !mounted_data.is_dir() {
         return Err(invalid_data(
             "the WSL data mount does not name its private folder",
         ));
@@ -121,14 +135,16 @@ pub fn guest_folders(spawner: &Spawner) -> io::Result<&GuestFolders> {
 
 /// Runs a single guest connection, dispatching each operation concurrently with the connection
 /// driver so even a request larger than a stream window keeps making progress.
-pub async fn serve<F, T>(dispatch: F) -> io::Result<()>
+pub async fn serve<F, T>(release: ReleaseVersion, dispatch: F) -> io::Result<()>
 where
     F: Fn(String, Value, WslStream) -> T + Send + Sync + 'static,
     T: Future<Output = io::Result<()>> + Send + 'static,
 {
+    let mut stop = StopRequest::listen()?;
     let mut output = stdout();
     let ready = serde_json::to_string(&Ready {
         protocol_version: CURRENT_PROTOCOL_VERSION.to_owned(),
+        release,
         pid: std::process::id(),
     })
     .map_err(invalid_data)?;
@@ -137,14 +153,16 @@ where
         .await?;
     output.flush().await?;
 
-    let mut connection = server::Builder::new()
+    let handshake = server::Builder::new()
         .initial_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
         .data_frame_budget(FRAME_BUDGET)
         .max_local_error_reset_streams(None)
-        .handshake(join(stdin(), output))
-        .await
-        .map_err(io::Error::other)?;
+        .handshake(join(stdin(), output));
+    let mut connection = tokio::select! {
+        () = stop.requested() => return Ok(()),
+        result = timeout(super::READY_DEADLINE, handshake) => result?.map_err(io::Error::other)?,
+    };
     let dispatch = Arc::new(dispatch);
     let mut tasks: JoinSet<(bool, io::Result<()>)> = JoinSet::new();
     let mut foreground = 0_usize;
@@ -157,7 +175,8 @@ where
     tokio::pin!(idle);
     loop {
         tokio::select! {
-            _ = &mut idle, if foreground == 0 && *clients.borrow() == 0 => {
+            () = stop.requested() => return Ok(()),
+            () = &mut idle, if foreground == 0 && *clients.borrow() == 0 => {
                 if !clients.has_changed().expect("the process owns the client count") {
                     return Ok(());
                 }
@@ -168,7 +187,7 @@ where
             }
             command = &mut control => {
                 let mut stream = command?;
-                tasks.shutdown().await;
+                tasks.abort_all();
                 stream.shutdown().await?;
                 connection.graceful_shutdown();
                 timeout(Duration::from_secs(2), poll_fn(|context| connection.poll_closed(context)))
@@ -180,7 +199,9 @@ where
                     .ok_or_else(|| io::Error::other("the WSL task set ended"))?
                     .map_err(io::Error::other)?;
                 if let Err(error) = result {
-                    tracing::warn!(%error, "a WSL operation ended early");
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error, "a WSL operation ended early"
+                    );
                 }
                 if !observing {
                     foreground -= 1;
@@ -193,12 +214,14 @@ where
                 let Some((request, mut respond)) = received.transpose().map_err(io::Error::other)? else {
                     return Ok(());
                 };
-                let service = request.uri().path().trim_start_matches('/').to_owned();
+                let service = request.uri().path().strip_prefix('/').unwrap_or_default().to_owned();
+                let observing = request.uri().query() == Some(OBSERVE);
                 if request.method() != Method::POST || service.is_empty()
+                    || service.contains('/') || request.uri().host() != Some("wsl")
+                    || (request.uri().query().is_some() && (!observing || service == CONTROL))
                     || (service == CONTROL) != start.is_some() {
                     return Err(invalid_data("unexpected WSL request"));
                 }
-                let observing = request.uri().query() == Some(OBSERVE);
                 let body = respond.send_response(Response::new(()), false).map_err(io::Error::other)?;
                 let mut stream = WslStream::new(request.into_body(), body);
                 if service == CONTROL {
@@ -211,7 +234,7 @@ where
                 tasks.spawn(async move {
                     let completion = stream.completion();
                     let operation = async {
-                        let arguments = stream.read_reply().await?;
+                        let arguments = timeout(super::CALL_DEADLINE, stream.read_reply()).await??;
                         handle(service, arguments, stream).await
                     };
                     let result = tokio::select! {
@@ -227,7 +250,9 @@ where
 
 // The connection keeps polling while HTTP/2 assigns the control stream its first write window.
 async fn read_control(incoming: oneshot::Receiver<WslStream>) -> io::Result<WslStream> {
-    let mut stream = incoming.await.map_err(io::Error::other)?;
+    let mut stream = timeout(super::READY_DEADLINE, incoming)
+        .await?
+        .map_err(io::Error::other)?;
     let process = tokio::task::spawn_blocking(|| {
         crate::pin_running_process(std::process::id())?
             .ok_or_else(|| invalid_data("could not pin the WSL server"))?
@@ -244,7 +269,6 @@ async fn read_control(incoming: oneshot::Receiver<WslStream>) -> io::Result<WslS
 /// Ends only the recorded server launched from this WSL runtime. A PID reused by another
 /// process, including one from a later boot, is never signaled.
 pub fn stop_recorded_server(record: &str) -> io::Result<()> {
-    runtime_folders()?;
     #[cfg(target_os = "linux")]
     {
         use sidekicks_contracts::daemon::lifecycle::DAEMON_KILL_GRACE_MS;
@@ -263,7 +287,8 @@ pub fn stop_recorded_server(record: &str) -> io::Result<()> {
             .strip_suffix(&[0])
             .unwrap_or(&command)
             .split(|byte| *byte == 0);
-        if words.next() != Some(executable.as_os_str().as_encoded_bytes())
+        if record.id() == std::process::id()
+            || words.next() != Some(executable.as_os_str().as_encoded_bytes())
             || words.next() != Some(super::SERVER_MODE.as_bytes())
             || words.next().is_some()
         {

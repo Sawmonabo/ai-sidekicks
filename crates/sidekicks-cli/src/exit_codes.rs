@@ -169,6 +169,12 @@ pub(crate) enum CommandFailure {
         "The app's background service is turned off. Turn it on in the app's Settings › Runtime."
     )]
     AppServiceTurnedOff,
+    /// A registered service reported its own cause for failing to start.
+    #[error("{}", describe_cannot_start(reason).trim_end())]
+    RegisteredCannotStart {
+        /// What the service wrote beside its token.
+        reason: DaemonCannotStart,
+    },
     /// The login agent's service did not answer the handshake within the wait after its start; the
     /// system's service manager keeps it, so it was not stopped.
     #[error(
@@ -310,6 +316,7 @@ impl CommandFailure {
             Self::StartTimedOut { .. }
             | Self::DaemonExited { .. }
             | Self::InstalledNotAnswering { .. }
+            | Self::RegisteredCannotStart { .. }
             | Self::RegisteredNotAnswering { .. }
             | Self::SystemServiceNotRunning { .. }
             | Self::SecretsKeychainLocked(_)

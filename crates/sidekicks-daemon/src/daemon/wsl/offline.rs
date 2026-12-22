@@ -1,0 +1,179 @@
+//! An offline mode owns the data lock but must not open a second database writer. Record
+//! launches in memory until the restore publishes them or the erase removes them.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+use futures::future::BoxFuture;
+use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
+use sidekicks_contracts::place::{DistroName, WslPlace};
+use sidekicks_platforms::Spawner;
+use sidekicks_platforms::wsl::{self, InstalledRuntime, RuntimeStore, StorageRemoval};
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::connection::setup::open_database_reader;
+use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+use sidekicks_store::database::stored_column::text_column;
+
+use super::store::installed_runtime;
+use crate::daemon::release_version::this_build_release_version;
+use crate::data_acts::mode_outcome::{hold_data_folder, not_started, run_data_folder_mode};
+
+/// An offline operation cannot write a database that it is replacing or deleting. Keep its
+/// successful launches until it can publish the new records or remove the installations.
+#[derive(Default)]
+pub(crate) struct OfflineRuntimes(Mutex<HashMap<WslPlace, InstalledRuntime>>);
+
+impl OfflineRuntimes {
+    /// Registers distribution storage for this offline operation without starting a guest.
+    pub(crate) fn configure(
+        spawner: &Spawner,
+        data: &Path,
+        is_isolated: bool,
+    ) -> io::Result<Arc<Self>> {
+        let store = Arc::new(Self::default());
+        wsl::configure(
+            spawner,
+            wsl::RuntimeConfig {
+                data: data.to_owned(),
+                is_isolated,
+                version: this_build_release_version(),
+                store: store.clone(),
+            },
+        )?;
+        Ok(store)
+    }
+
+    /// Each guest installation that completed its handshake during the operation.
+    pub(crate) fn installed_runtimes(&self) -> HashMap<WslPlace, InstalledRuntime> {
+        lock(&self.0).clone()
+    }
+}
+
+impl RuntimeStore for OfflineRuntimes {
+    fn installed(&self, place: WslPlace) -> BoxFuture<'_, io::Result<Option<InstalledRuntime>>> {
+        Box::pin(async move { Ok(lock(&self.0).get(&place).cloned()) })
+    }
+
+    fn report(&self, change: wsl::Availability) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            // Availability failures already reach the offline caller through the request.
+            // There is no live session log to receive a notice.
+            if let wsl::Availability::Inventory(places) = change {
+                lock(&self.0).retain(|place, _| places.contains(place));
+            }
+            Ok(())
+        })
+    }
+
+    fn record(
+        &self,
+        place: WslPlace,
+        runtime: Option<InstalledRuntime>,
+    ) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            let mut installed = lock(&self.0);
+            if let Some(runtime) = runtime {
+                installed.insert(place, runtime);
+            } else {
+                installed.remove(&place);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Removes the guest runtimes under the data lock after the host service has stopped.
+pub(crate) fn uninstall() -> ExitCode {
+    run_data_folder_mode("uninstall", None, |folders| async move {
+        let _lock = match hold_data_folder(&folders.data_folder).await {
+            Ok(lock) => lock,
+            Err(outcome) => return outcome,
+        };
+        let spawner = match Spawner::new(tokio::runtime::Handle::current()) {
+            Ok(spawner) => spawner,
+            Err(error) => return not_started("could not start the distribution cleanup", &error),
+        };
+        match remove_installations(
+            &spawner,
+            &folders.data_folder,
+            None,
+            StorageRemoval::Uninstall,
+        )
+        .await
+        {
+            Ok(()) => DaemonModeOutcome::Result(()),
+            Err(error) => DaemonModeOutcome::failed(error.to_string()),
+        }
+    })
+}
+
+/// Unmounts the host folder before deleting its contents. A failed cleanup keeps the host
+/// folder and its runtime records for a retry. Removed distributions no longer have a disk.
+pub(crate) async fn remove_installations(
+    spawner: &Spawner,
+    data: &Path,
+    offline: Option<&OfflineRuntimes>,
+    action: StorageRemoval,
+) -> io::Result<()> {
+    let folder = data.to_owned();
+    let mut installations =
+        tokio::task::spawn_blocking(move || read_installations(&folder)).await??;
+    if let Some(offline) = offline {
+        installations.extend(offline.installed_runtimes());
+    }
+    if installations.is_empty() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    // Discovery after a stop uses a fresh spawner, independent of the stopped host.
+    let cleanup = Spawner::new(tokio::runtime::Handle::current())?;
+    for distribution in wsl::distributions(&cleanup).await? {
+        let place = &distribution.place;
+        if let Some(runtime) = installations.get(place)
+            && let Err(error) = wsl::remove_storage(
+                &cleanup,
+                place,
+                &runtime.home,
+                data,
+                wsl::is_isolated_host(spawner),
+                action,
+            )
+            .await
+        {
+            failures.push(format!("{}: {error}", place.distro.as_str()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "could not remove the distribution storage in {}",
+            failures.join(", ")
+        )))
+    }
+}
+
+/// Reads the live computer's installations under the data lock, without opening a writer.
+pub(crate) fn read_installations(data: &Path) -> io::Result<HashMap<WslPlace, InstalledRuntime>> {
+    let database = data.join(DAEMON_DATABASE_FILE_NAME);
+    if !database.try_exists()? {
+        return Ok(HashMap::new());
+    }
+    let connection = open_database_reader(&database, 0).map_err(io::Error::other)?;
+    let mut query = connection
+        .prepare("SELECT version, digest, home, distro FROM wsl_runtimes")
+        .map_err(io::Error::other)?;
+    query
+        .query_map([], |row| {
+            let distro = text_column(row, 3, |value| {
+                DistroName::new(value).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+            })?;
+            Ok((WslPlace { distro }, installed_runtime(row)?))
+        })
+        .map_err(io::Error::other)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(io::Error::other)
+}

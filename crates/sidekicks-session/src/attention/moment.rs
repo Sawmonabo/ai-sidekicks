@@ -2,7 +2,7 @@
 //! its id, and the subject the banner merge and the seen mark group entries by.
 
 use sidekicks_contracts::attention::{
-    AttentionId, AttentionMomentTrigger, AttentionSeverity, AttentionTrigger,
+    AttentionId, AttentionMomentTrigger, AttentionSeverity, AttentionTrigger, NOTIFY_MOMENT_PREFIX,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -65,7 +65,7 @@ impl AttentionMoment {
                     node_id.as_str(),
                     execution_index.get()
                 );
-                return hashed_moment_id("notify", &key);
+                return hashed_moment_id(NOTIFY_MOMENT_PREFIX, &key);
             }
         };
         FreeFormText::new(id).expect("every moment id is far below the attention id bound")
@@ -76,7 +76,7 @@ impl AttentionMoment {
 /// the 64 bytes a banner's tag holds, however long the key.
 pub(crate) fn hashed_moment_id(prefix: &str, key: &str) -> AttentionId {
     let hash = blake3::hash(key.as_bytes()).to_hex();
-    FreeFormText::new(format!("{prefix}:{}", &hash[..32]))
+    FreeFormText::new(format!("{prefix}{}", &hash[..32]))
         .expect("a hashed moment id is far below the attention id bound")
 }
 

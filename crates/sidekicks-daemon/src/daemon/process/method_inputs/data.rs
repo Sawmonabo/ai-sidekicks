@@ -22,6 +22,8 @@ use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
 /// What the stored data's methods are built from: the start's handles, lent, and the erase's steps
 /// and secrets, owned.
 pub(super) struct DataMethodsStart<'start> {
+    /// The running daemon's distribution channels.
+    pub(super) spawner: sidekicks_platforms::Spawner,
     /// The database's read pool.
     pub(super) reads: &'start Arc<DatabaseReadPool>,
     /// The sequence a damaged session's reads stop before.
@@ -50,6 +52,7 @@ pub(super) struct DataMethodsStart<'start> {
 /// Builds the export and the erase from `start`.
 pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps {
     let DataMethodsStart {
+        spawner,
         reads,
         read_damaged_from_sequence,
         payloads,
@@ -77,6 +80,7 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
             data_folder: data_folder.to_path_buf(),
         })),
         erase: Arc::new(DataErase::new(DataEraseDeps {
+            spawner,
             data_folder: data_folder.to_path_buf(),
             secret_items,
             providers: Arc::clone(providers),

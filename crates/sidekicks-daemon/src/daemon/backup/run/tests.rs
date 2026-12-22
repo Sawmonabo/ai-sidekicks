@@ -52,6 +52,7 @@ pub(crate) fn test_backups(
         )
         .expect("the test writes this machine's row");
     Backups::new(BackupDeps {
+        spawner: test_git_runner().spawner().clone(),
         writer: Arc::clone(&log.writer),
         event_log: Arc::clone(&log.service),
         reads: Arc::new(DatabaseReadPool::new(

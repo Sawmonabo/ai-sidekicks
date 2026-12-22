@@ -76,8 +76,9 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
     Ok(RegularFileOpen::Opened(file))
 }
 
-// Deny a rename of each parent while the target is changed. Refuse a junction as well as a link.
-fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {
+/// Keeps every folder from `root` through the parent of `relative` in place. Refuses junctions
+/// and links, and makes missing parents only when `create` is set.
+pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
