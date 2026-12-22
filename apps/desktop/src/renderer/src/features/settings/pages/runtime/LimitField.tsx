@@ -1,0 +1,124 @@
+import { useId, useRef, useState, type ReactNode } from "react";
+
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
+import type { SettingsControl } from "#renderer/features/settings/types.js";
+import { BYTE_UNIT_LABELS, BYTE_UNIT_STEP } from "#renderer/lib/wire/figures.js";
+import {
+  limitInput,
+  limitRequirement,
+  readSessionLimit,
+  type SessionLimitKind,
+} from "#renderer/lib/wire/limits.js";
+
+/** Edits a nullable bound. An invalid or refused draft stays available for correction. */
+export function LimitField(props: {
+  readonly kind: SessionLimitKind | "size";
+  readonly control: SettingsControl;
+  readonly value: number | null;
+  readonly disabled: boolean;
+  readonly hint?: string;
+  readonly isRequired?: boolean;
+  readonly save: (value: number | null) => Promise<boolean>;
+}): ReactNode {
+  const { kind, control, value, disabled, hint, isRequired, save } = props;
+  const id = useId();
+  const [draft, setDraft] = useState<string>();
+  const [error, setError] = useState<string>();
+  const canceled = useRef(false);
+  const text = kind === "size" ? sizeInput(value) : limitInput(kind, value);
+  const commit = async (): Promise<void> => {
+    if (canceled.current || draft === undefined) return;
+    const next = kind === "size" ? readSize(draft) : readSessionLimit(kind, draft);
+    if (next === undefined || (next === null && isRequired)) {
+      setError(kind === "size" ? "That is not a size." : limitRequirement(kind));
+      return;
+    }
+    setError(undefined);
+    if (next === value || (await save(next))) setDraft(undefined);
+  };
+  return (
+    <PreferenceRow
+      control={control}
+      controlElementId={id}
+      descriptionLines={hint ? [hint] : []}
+      changedFromDefault={
+        value === null || isRequired ? undefined : { defaultDescription: "Unlimited by default" }
+      }
+      renderControl={(description) => (
+        <div>
+          <input
+            className="meridian-form__input"
+            id={id}
+            type="text"
+            inputMode={kind === "size" ? "text" : kind === "spend" ? "decimal" : "numeric"}
+            disabled={disabled}
+            required={isRequired}
+            aria-describedby={description}
+            aria-invalid={error !== undefined}
+            aria-errormessage={error ? id + "-error" : undefined}
+            placeholder={isRequired ? "Size" : "Unlimited"}
+            value={draft ?? text}
+            onFocus={() => {
+              canceled.current = false;
+            }}
+            onChange={(event) => {
+              setDraft(event.currentTarget.value);
+              setError(undefined);
+            }}
+            onKeyDown={(event) => {
+              if (
+                event.nativeEvent.isComposing ||
+                (event.key !== "Escape" && event.key !== "Enter")
+              )
+                return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.key === "Escape") {
+                canceled.current = true;
+                setDraft(undefined);
+                setError(undefined);
+              }
+              event.currentTarget.blur();
+            }}
+            onBlur={() => {
+              void commit();
+            }}
+          />
+          {error && (
+            <div id={id + "-error"}>
+              <AnnouncedLine element="div" words={error} politeness="assertive" />
+            </div>
+          )}
+        </div>
+      )}
+    />
+  );
+}
+
+// Prefer the largest exact unit. Rounded usage figures are never saved as limits.
+function sizeInput(bytes: number | null): string {
+  if (bytes === null) return "";
+  let index = 0;
+  let quantity = bytes;
+  while (index < BYTE_UNIT_LABELS.length - 1 && quantity % BYTE_UNIT_STEP === 0) {
+    index++;
+    quantity /= BYTE_UNIT_STEP;
+  }
+  return String(quantity) + " " + BYTE_UNIT_LABELS[index];
+}
+
+function readSize(input: string): number | null | undefined {
+  const text = input.trim();
+  if (!text) return null;
+  const parts = /^(\d+(?:\.\d+)?|\.\d+)\s*([a-z]+)?$/iu.exec(text);
+  if (!parts) return undefined;
+  const unit = parts[2]?.toLowerCase() ?? "b";
+  const binary = unit.includes("i");
+  const power = BYTE_UNIT_LABELS.findIndex(
+    (label) => (binary ? label : label.replace("i", "")).toLowerCase() === unit,
+  );
+  if (power < 0) return undefined;
+  const bytes = Number(parts[1]) * (binary ? BYTE_UNIT_STEP : 1000) ** power;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+}

@@ -100,6 +100,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
     native: {
       showOpenDialog: () => refuseAbsentCapability("native.showOpenDialog"),
       showSaveDialog: () => refuseAbsentCapability("native.showSaveDialog"),
+      exportData: () => refuseAbsentCapability("native.exportData"),
       getDroppedFileRef: () => refuseAbsentCapability("native.getDroppedFileRef"),
       savePastedImage: () => refuseAbsentCapability("native.savePastedImage"),
       openExternal: async () => {

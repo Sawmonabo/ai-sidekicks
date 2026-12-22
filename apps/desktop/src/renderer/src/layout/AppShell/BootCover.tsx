@@ -7,23 +7,29 @@
 
 import "./BootCover.css";
 
+import type { ReactNode } from "react";
+
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
+import { describeCannotStart } from "#renderer/store/window/main-process-state.js";
+import { NOT_ANSWERING_MESSAGE, type MainProcessState } from "#shared/daemon/status-topic.js";
 import { useDaemonStartAction, type DaemonStartCall } from "./hooks/useDaemonStartAction.js";
 import type { DrawnBootCover } from "./hooks/useBootCover.js";
 
 /** What a window hands its boot cover. */
 export interface BootCoverProps {
   readonly cover: DrawnBootCover;
+  /** Restore controls for saved sessions that prevented startup. */
+  readonly recovery?: ReactNode;
   /** Asks main to start the service again with a full set of attempts: the card's `Retry`. */
   readonly requestStart: DaemonStartCall;
 }
@@ -50,7 +56,11 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
           ) : null}
         </StandingContent>
         {cover.content.kind === "notAnswering" ? (
-          <NotAnsweringCard requestStart={props.requestStart} />
+          <NotAnsweringCard
+            cannotStart={cover.content.cannotStart}
+            recovery={props.recovery}
+            requestStart={props.requestStart}
+          />
         ) : null}
       </LiveAnnouncerProvider>
     </div>
@@ -75,19 +85,34 @@ function WorkingLine(props: {
   );
 }
 
-/** The card in place of an empty console: the service is not answering, `Retry` ending the line. */
-function NotAnsweringCard(props: { readonly requestStart: DaemonStartCall }): React.JSX.Element {
+/** The service's own reason takes the place of a generic connection failure. */
+function NotAnsweringCard(props: {
+  readonly requestStart: DaemonStartCall;
+  readonly cannotStart: MainProcessState["cannotStart"];
+  readonly recovery: ReactNode;
+}): React.JSX.Element {
   const retry = useDaemonStartAction(props.requestStart);
+  const failure =
+    props.cannotStart === undefined ? undefined : describeCannotStart(props.cannotStart);
+  const title = failure?.title ?? NOT_ANSWERING_MESSAGE;
   return (
-    // `Retry` is not read out.
-    <AnnouncedLine
-      element="p"
-      className="meridian-boot-cover__card-line"
-      words={NOT_ANSWERING_MESSAGE}
-      politeness="assertive"
-    >
-      {NOT_ANSWERING_MESSAGE}{" "}
-      <span className="meridian-boot-cover__retry">
+    <div className="meridian-boot-cover__card-line">
+      <AnnouncedLine
+        element="div"
+        words={failure?.detail === undefined ? title : `${title} ${failure.detail}`}
+        politeness="assertive"
+      >
+        {title}
+        {failure?.detail === undefined ? null : <div>{failure.detail}</div>}
+        {failure?.folder === undefined ? null : (
+          <div>
+            Folder <WireFigure value={failure.folder} />
+          </div>
+        )}
+      </AnnouncedLine>
+      {props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null ? (
+        props.recovery
+      ) : (
         <TryAgainButton
           word="Retry"
           onPress={() => {
@@ -96,7 +121,7 @@ function NotAnsweringCard(props: { readonly requestStart: DaemonStartCall }): Re
             });
           }}
         />
-      </span>
-    </AnnouncedLine>
+      )}
+    </div>
   );
 }

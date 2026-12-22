@@ -12,6 +12,7 @@ import { LimitAction } from "./LimitAction.js";
 import { ForkPrompt } from "../../rows/ForkPrompt.js";
 import { ForkedFrom } from "./ForkedFrom.js";
 import { GitCommitReference } from "./GitCommitReference.js";
+import { SweptWorktree } from "./SweptWorktree.js";
 import { FolderRecovery } from "./FolderRecovery.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
@@ -84,6 +85,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
               {systemMessage.label}
             </span>
           </button>
+        )}
+        {systemMessage.sweptFrom === undefined ? null : (
+          <SweptWorktree worktreeId={systemMessage.sweptFrom} />
         )}
         {systemMessage.limit === undefined ? null : (
           <LimitAction limit={systemMessage.limit} session={sessionStore} />

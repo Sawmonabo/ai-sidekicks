@@ -23,7 +23,7 @@ import { MachineSettingRow } from "#renderer/features/settings/components/Machin
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { GENERAL_CONTROLS } from "../controls.js";
-import { useEditorList } from "./hooks/useEditorList.js";
+import { useEditorList } from "#renderer/features/settings/hooks/useEditorList.js";
 
 /** What the editor row is handed. */
 export interface EditorChoiceRowProps {

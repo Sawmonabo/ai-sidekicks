@@ -1,15 +1,18 @@
 // The daemon methods the desktop calls and opens, one list per channel, which every request is held
 // to before the addon sees it: a method off its channel's list, or called as the other kind, is
 // refused as `request.methodNotAllowed`, in the wire's error shape a daemon refusal takes, under
-// the category the contracts file the code in. A window's list is the bindings' tables and holds
-// nothing only main sends: the daemon's lifecycle, which goes through main's supervisor, the app's
-// diagnostics, the machine's settings and the presence heartbeat. The addon checks the params
-// against the method's whole contract.
+// the category the contracts file the code in. A window's list comes from its bindings. Only
+// main changes the service lifecycle, erases data and starts exports to a chosen destination.
+// The addon checks the params against the method's whole contract.
 
 import {
   DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   type DaemonAppDiagnosticMethodTypes,
 } from "@ai-sidekicks/contracts/daemon/app-diagnostic";
+import {
+  DAEMON_DATA_METHOD_DESCRIPTORS,
+  type DaemonDataMethodTypes,
+} from "@ai-sidekicks/contracts/daemon/data";
 import {
   DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   type DaemonLifecycleMethodTypes,
@@ -52,6 +55,7 @@ export type ClientHelperChannelKind = "main" | "window";
  * a window's, and those only main sends.
  */
 export type MainMethodTypes = WindowMethodTypes &
+  DaemonDataMethodTypes &
   DaemonLifecycleMethodTypes &
   DaemonAppDiagnosticMethodTypes &
   MachineSettingsMethodTypes &
@@ -64,11 +68,11 @@ export type MainMethodTypes = WindowMethodTypes &
 const WINDOW_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = WINDOW_METHOD_DESCRIPTORS;
 
 /**
- * Every method main calls or opens: a window's, and those only main sends, the daemon's lifecycle,
- * the app's diagnostics, the machine's settings and the presence heartbeat.
+ * Every method main calls or opens, including the privileged operations it supervises.
  */
 const MAIN_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = Object.freeze({
   ...WINDOW_METHODS,
+  ...DAEMON_DATA_METHOD_DESCRIPTORS,
   ...DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   ...DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   ...MACHINE_SETTINGS_METHOD_DESCRIPTORS,

@@ -1,0 +1,47 @@
+.meridian-settings-projects__fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-settings-projects__line {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-settings-projects__line > .meridian-form__input {
+  flex: 1 1 12ch;
+  min-width: 0;
+}
+
+.meridian-settings-projects__trigger {
+  width: 100%;
+  text-align: start;
+  cursor: pointer;
+}
+
+.meridian-settings-projects__trigger:hover {
+  color: var(--meridian-accent);
+}
+
+.meridian-settings-projects__trigger > :last-child {
+  margin-inline-start: auto;
+}
+
+.meridian-settings-projects__details {
+  margin-block: var(--meridian-space-3);
+  padding-inline-start: var(--meridian-space-4);
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-settings-projects__line [aria-disabled="true"],
+.meridian-settings-projects__details [aria-disabled="true"] {
+  color: var(--meridian-text-faint);
+  cursor: default;
+}

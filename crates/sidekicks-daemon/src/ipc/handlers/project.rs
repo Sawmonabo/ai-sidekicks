@@ -8,12 +8,14 @@ use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::project::{
+    ProjectBranchPatternPreviewRequest, ProjectBranchPatternPreviewResponse,
     ProjectBranchPatternUpdateRequest, ProjectEnvironmentUpdateRequest, ProjectList,
     ProjectRenameRequest, ProjectSetupUpdateRequest, ProjectStateChangeRequest,
 };
 use sidekicks_contracts::repo::methods::{
-    ProjectArchive, ProjectBranchPatternUpdate, ProjectEnvironmentUpdate, ProjectReactivate,
-    ProjectRename, ProjectSetupUpdate, ProjectSubscribe,
+    ProjectArchive, ProjectBranchPatternPreview, ProjectBranchPatternUpdate,
+    ProjectEnvironmentUpdate, ProjectReactivate, ProjectRename, ProjectSetupUpdate,
+    ProjectSubscribe,
 };
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::Feed;
@@ -89,6 +91,18 @@ pub(crate) fn register_project_methods(
                 Ok(projects
                     .update_environment(request.project_id, &request.environment_rows)
                     .await?)
+            }
+            .boxed()
+        },
+    )?;
+    let preview = Arc::clone(&projects);
+    registry.register::<ProjectBranchPatternPreview, _>(
+        move |request: ProjectBranchPatternPreviewRequest, _context: HandlerContext| {
+            let projects = Arc::clone(&preview);
+            async move {
+                Ok(ProjectBranchPatternPreviewResponse {
+                    name: projects.preview_branch_pattern(&request.pattern).await?,
+                })
             }
             .boxed()
         },

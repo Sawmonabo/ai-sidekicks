@@ -62,6 +62,7 @@ import {
 } from "./draft-line/hooks/useComposerSendController.js";
 import { sendCallsOver } from "./draft-line/send/dispatch.js";
 import { LeadWorkingLine } from "./components/LeadWorkingLine.js";
+import { WorktreeSetupCard } from "./components/WorktreeSetupCard.js";
 import { QueuedAnswer } from "./question-card/QueuedQuestions.js";
 import { SessionPrompts } from "./question-card/SessionQuestions.js";
 import { RecoveryQuestion } from "./run/RecoveryQuestion.js";
@@ -211,6 +212,7 @@ function ComposerBody({
   const sendController = cloud.options === undefined ? ordinary : { ...ordinary, send: cloud.send };
   return (
     <ComposerControlsContext value={controls}>
+      <WorktreeSetupCard {...props} />
       <LeadWorkingLine
         {...props}
         dispatchState={leadRunControls.dispatchState}

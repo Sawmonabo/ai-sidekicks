@@ -94,15 +94,25 @@ pub struct RepoMountListResponse {
     pub mounts: Vec<RepoMountListEntry>,
 }
 
-/// A file token's session and path, resolved by the service for opening a native application.
+/// An offered file in a session or a project folder in a distribution, even before a first run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct MachineFolderNativePathRequest {
-    /// The session that named the file.
-    pub session_id: SessionId,
-    /// The file in the session's place.
-    pub path: FilesystemPath,
+pub enum MachineFolderNativePathRequest {
+    /// A file named by the session.
+    Session {
+        /// The session that named the file.
+        session_id: SessionId,
+        /// The file in the session's place.
+        path: FilesystemPath,
+    },
+    /// The folder a mount offered to open in an editor.
+    Project {
+        /// The distribution that holds the project.
+        place: WslPlace,
+        /// Its root in the distribution.
+        path: FilesystemPath,
+    },
 }
 
 /// An editor's target inside a distribution.

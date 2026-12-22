@@ -45,7 +45,7 @@ mod list;
 
 /// The distinct statements the records keep prepared on each read connection; the session
 /// activity port counts its own.
-pub const PROJECT_RECORDS_STATEMENT_CAPACITY: usize = 15;
+pub const PROJECT_RECORDS_STATEMENT_CAPACITY: usize = 16;
 
 // A clone has no mount until it attaches. The mount owns the project's version control.
 static PROJECTS_WITH_MOUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -84,6 +84,9 @@ static PROJECT_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
         *PROJECTS_WITH_MOUNTS_SQL
     )
 });
+
+const NEWEST_SESSION_SQL: &str = "SELECT id, coalesce(name, first_message_preview, '')
+  FROM sessions ORDER BY created_at DESC, id DESC LIMIT 1";
 
 // Every project as a check of the machine's branch pattern reads it, oldest first.
 static PATTERN_PROJECTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -436,6 +439,20 @@ impl ProjectRecords {
                         named_params! { "@project_id": project_id.text().as_str() },
                         project_row,
                     )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// The newest session's id and title words for the branch preview. Fails as the read fails.
+    pub(crate) async fn newest_session(
+        &self,
+    ) -> Result<Option<(String, String)>, ProjectReadError> {
+        self.reads
+            .read(ReadLength::Short, |connection| {
+                Ok(connection
+                    .prepare_cached(NEWEST_SESSION_SQL)?
+                    .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
                     .optional()?)
             })
             .await

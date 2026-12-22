@@ -18,7 +18,6 @@ import { NEVER_SETTLES } from "#test/helpers/abandoned-pass.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_MAIN_PROCESS_STATE } from "#renderer/store/window/main-process-state.js";
 import { settingsPageContextWith } from "#test/helpers/settings-page-mount.js";
-import { DaemonOperationsBlocks } from "./DaemonOperationsBlocks.js";
 import { RuntimePage } from "./RuntimePage.js";
 import type { DaemonOperations } from "./daemon-status-read.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -58,7 +57,12 @@ export function renderRuntimePage(options: {
   readonly holdsControls?: boolean;
 }): MountedRuntimePage {
   const ledger: ControlLedger = { calls: [], statusReads: [] };
-  const { bridge } = createFixtureBridge({ scenario: unscriptedScenario("runtime-page") });
+  const { bridge } = createFixtureBridge({
+    scenario: {
+      ...unscriptedScenario("runtime-page"),
+      replies: [{ call: "provider.terminalSession.list", result: { sessions: [], providers: [] } }],
+    },
+  });
   const clock = new ManualClock();
   const holdOpen = async (): Promise<void> => {
     if (options.holdsControls === true) {
@@ -85,9 +89,7 @@ export function renderRuntimePage(options: {
     const context = settingsPageContextWith(bridge, undefined, { mainProcessState });
     return (
       <PlatformBridgeProvider bridge={bridge} clock={clock}>
-        <RuntimePage context={context}>
-          <DaemonOperationsBlocks context={context} operations={operations} />
-        </RuntimePage>
+        <RuntimePage context={context} operations={operations} />
       </PlatformBridgeProvider>
     );
   };

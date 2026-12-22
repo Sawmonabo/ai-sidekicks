@@ -127,6 +127,7 @@ export class ScriptedService {
     },
     call: (method) => this.#call(method),
     subscribe: () => () => undefined,
+    whileSignedOut: () => Promise.resolve(undefined),
     facts: () =>
       Promise.resolve({
         kind: "helper.started",
@@ -137,6 +138,7 @@ export class ScriptedService {
     endDaemon: (request: DaemonEndingRequest) => this.#ending(request),
     endDaemonProcess: (identity: ProcessIdentity) =>
       this.#ending(`process ${String(identity.processId)}`),
+    waitForDaemonErase: () => Promise.resolve(),
     readProcessIdentity: (processId: number) => Promise.resolve(identityOf(processId)),
   };
 
@@ -345,9 +347,11 @@ export function supervisorOverScriptedService(isExternallyManaged = false): Supe
   });
   const log = { write: vi.fn() };
   const supervisor = new DaemonSupervisor({
+    backups: { list: vi.fn(), restore: vi.fn() },
     link,
     helper: service.helper,
     startService: isExternallyManaged ? undefined : service.startService,
+    finishErase: vi.fn(),
     readServiceStatus: service.readServiceStatus,
     log,
   });

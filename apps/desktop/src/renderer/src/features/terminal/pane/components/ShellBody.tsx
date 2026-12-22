@@ -25,7 +25,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { useOpenWebLink } from "#renderer/services/daemon/session/useOpenWebLink.js";
+import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";

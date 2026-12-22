@@ -13,6 +13,14 @@ import type { DaemonStreamMethod } from "./method-bindings.js";
 /** `Name`, which must be a subscription of the generated tables or the declaration fails. */
 type Subscription<Name extends DaemonStreamMethod> = Name;
 
+/** The two retention periods, on opening and after a change. */
+export const RETENTION_STREAM: Subscription<"daemon.retention.subscribe"> =
+  "daemon.retention.subscribe";
+
+/** A single export job, through its terminal progress report. */
+export const DATA_EXPORT_STREAM: Subscription<"daemon.dataExport.subscribe"> =
+  "daemon.dataExport.subscribe";
+
 /** The open Preview pages and the active tab in a session. */
 export const PREVIEW_PAGE_STREAM: Subscription<"preview.page.subscribe"> = "preview.page.subscribe";
 /** The development servers a session can open in Preview. */
@@ -32,6 +40,10 @@ export const RUN_QUEUE_EVENT_STREAM: Subscription<"agent.queueItem.subscribe"> =
 
 /** The subscription name for the devices connected to this machine; it belongs to the machine. */
 export const PRESENCE_EVENT_STREAM: Subscription<"presence.subscribe"> = "presence.subscribe";
+
+/** A backup outcome was recorded and the list may have changed. */
+export const BACKUP_NOTICE_STREAM: Subscription<"daemon.backup.subscribe"> =
+  "daemon.backup.subscribe";
 
 /** The subscription name for the machine's MCP binding edits and governance events. */
 export const MCP_NOTICE_STREAM: Subscription<"mcp.subscribe"> = "mcp.subscribe";
@@ -72,6 +84,14 @@ export const GIT_ACTION_STREAM: Subscription<"git.action.subscribe"> = "git.acti
 /** A checkout changed under a session. */
 export const WORKING_FOLDER_STREAM: Subscription<"session.workingFolder.subscribe"> =
   "session.workingFolder.subscribe";
+
+/** The live setup card for a new worktree. */
+export const WORKTREE_SETUP_STREAM: Subscription<"worktree.setup.subscribe"> =
+  "worktree.setup.subscribe";
+
+/** Cross-volume copies in progress during worktree removal or restoration. */
+export const WORKTREE_COPY_STREAM: Subscription<"worktree.copy.subscribe"> =
+  "worktree.copy.subscribe";
 
 /** The full state of one project's clone, including progress and any question awaiting an answer. */
 export const PROJECT_CLONE_STREAM: Subscription<"project.clone.subscribe"> =
@@ -145,12 +165,15 @@ export const MACHINE_SETTINGS_STREAM: Extract<
 
 /** One daemon subscription the app opens, each a subscription of the generated method tables. */
 export type DaemonStream =
+  | typeof RETENTION_STREAM
+  | typeof DATA_EXPORT_STREAM
   | typeof PREVIEW_PAGE_STREAM
   | typeof PREVIEW_SERVER_STREAM
   | typeof SESSION_EVENT_STREAM
   | typeof RUN_STATE_EVENT_STREAM
   | typeof RUN_QUEUE_EVENT_STREAM
   | typeof PRESENCE_EVENT_STREAM
+  | typeof BACKUP_NOTICE_STREAM
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
@@ -163,6 +186,8 @@ export type DaemonStream =
   | typeof PROJECT_LIST_STREAM
   | typeof WORKING_FOLDER_STREAM
   | typeof GIT_ACTION_STREAM
+  | typeof WORKTREE_SETUP_STREAM
+  | typeof WORKTREE_COPY_STREAM
   | typeof PROJECT_CLONE_STREAM
   | typeof TERMINAL_LIST_STREAM
   | typeof TERMINAL_OUTPUT_STREAM

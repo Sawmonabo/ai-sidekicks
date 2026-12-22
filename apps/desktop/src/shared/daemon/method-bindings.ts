@@ -57,6 +57,16 @@ import {
   type DaemonConfigMethodTypes,
 } from "@ai-sidekicks/contracts/daemon/config";
 import {
+  DAEMON_DATA_METHOD_DESCRIPTORS,
+  type DaemonDataMethodDescriptors,
+  type DaemonDataMethodTypes,
+} from "@ai-sidekicks/contracts/daemon/data";
+import {
+  DAEMON_RETENTION_METHOD_DESCRIPTORS,
+  type DaemonRetentionMethodDescriptors,
+  type DaemonRetentionMethodTypes,
+} from "@ai-sidekicks/contracts/daemon/retention";
+import {
   DAEMON_STATUS_METHOD_DESCRIPTORS,
   type DaemonStatusMethodDescriptors,
   type DaemonStatusMethodTypes,
@@ -236,6 +246,11 @@ import {
 } from "@ai-sidekicks/contracts/workflow/subscription";
 
 import {
+  DAEMON_BACKUP_METHOD_DESCRIPTORS,
+  type DaemonBackupMethodDescriptors,
+  type DaemonBackupMethodTypes,
+} from "@ai-sidekicks/contracts/daemon/backup";
+import {
   BROWSER_METHOD_DESCRIPTORS,
   type BrowserMethodDescriptors,
   type BrowserMethodTypes,
@@ -245,6 +260,9 @@ import {
   type PreviewMethodDescriptors,
   type PreviewMethodTypes,
 } from "@ai-sidekicks/contracts/preview/methods";
+
+// Main alone chooses an export destination and supervises the erase.
+type WindowDataMethods = "daemon.dataExport.subscribe" | "daemon.dataExport.cancel";
 
 type PageMethods = Extract<
   keyof PreviewMethodTypes,
@@ -256,7 +274,8 @@ const ATTENTION_SUBSCRIBE: AttentionMethodDescriptors["attention.subscribe"] =
   ATTENTION_METHOD_DESCRIPTORS["attention.subscribe"];
 
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
-type WindowMethodTables = BrowserMethodDescriptors &
+type WindowMethodTables = DaemonBackupMethodDescriptors &
+  BrowserMethodDescriptors &
   Pick<PreviewMethodDescriptors, PageMethods> &
   AgentMethodDescriptors &
   Pick<
@@ -270,6 +289,8 @@ type WindowMethodTables = BrowserMethodDescriptors &
   TurnMethodDescriptors &
   CommandMethodDescriptors &
   DaemonConfigMethodDescriptors &
+  Pick<DaemonDataMethodDescriptors, WindowDataMethods> &
+  DaemonRetentionMethodDescriptors &
   DaemonStatusMethodDescriptors &
   GitMethodDescriptors &
   HighlightMethodDescriptors &
@@ -308,7 +329,8 @@ type WindowMethodTables = BrowserMethodDescriptors &
   WorkflowSubscriptionMethodDescriptors;
 
 /** The params, result and emission types of every method a window reaches, by its wire name. */
-export type WindowMethodTypes = BrowserMethodTypes &
+export type WindowMethodTypes = DaemonBackupMethodTypes &
+  BrowserMethodTypes &
   Pick<PreviewMethodTypes, PageMethods> &
   AgentMethodTypes &
   Pick<
@@ -322,6 +344,8 @@ export type WindowMethodTypes = BrowserMethodTypes &
   TurnMethodTypes &
   CommandMethodTypes &
   DaemonConfigMethodTypes &
+  Pick<DaemonDataMethodTypes, WindowDataMethods> &
+  DaemonRetentionMethodTypes &
   DaemonStatusMethodTypes &
   GitMethodTypes &
   HighlightMethodTypes &
@@ -415,6 +439,7 @@ export type DaemonStreamEmission<StreamMethod extends DaemonStreamMethod> =
  */
 export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDescriptor>> =
   Object.freeze({
+    ...DAEMON_BACKUP_METHOD_DESCRIPTORS,
     ...BROWSER_METHOD_DESCRIPTORS,
     ...Object.fromEntries(
       Object.entries(PREVIEW_METHOD_DESCRIPTORS).filter(
@@ -436,6 +461,9 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...TURN_METHOD_DESCRIPTORS,
     ...COMMAND_METHOD_DESCRIPTORS,
     ...DAEMON_CONFIG_METHOD_DESCRIPTORS,
+    "daemon.dataExport.subscribe": DAEMON_DATA_METHOD_DESCRIPTORS["daemon.dataExport.subscribe"],
+    "daemon.dataExport.cancel": DAEMON_DATA_METHOD_DESCRIPTORS["daemon.dataExport.cancel"],
+    ...DAEMON_RETENTION_METHOD_DESCRIPTORS,
     ...DAEMON_STATUS_METHOD_DESCRIPTORS,
     ...GIT_METHOD_DESCRIPTORS,
     ...HIGHLIGHT_METHOD_DESCRIPTORS,

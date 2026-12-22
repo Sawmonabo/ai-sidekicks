@@ -1,43 +1,57 @@
-// The Runtime page: what the frame knows about the background service, one click behind the
-// frame's chip.
-//
-// The frame shows the service's state as a chip; this page shows its detail, read from the
-// supervisor and never editable. Starting a stopped service is a main-process spawn, not a
-// call, so that control lives in the app frame (`layout/AppShell/hooks/useDaemonStartAction.ts`),
-// beside the state that makes it right.
-//
-// The page draws the supervisor's facts from its context. The blocks that call the daemon
-// (`DaemonOperationsBlocks.tsx`) arrive as `children`.
-
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import {
+  DAEMON_PASSWORD_OUT_OF_DATE,
+  DAEMON_SECRETS_PLAIN,
+  DAEMON_WSL_SESSIONS_WAIT,
+} from "@ai-sidekicks/contracts/daemon/status";
 import type { Clock } from "#renderer/lib/clock.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import {
   UNREPORTED_DAEMON_NOTICE,
+  describeCannotStart,
   describeDaemonConnection,
 } from "#renderer/store/window/main-process-state.js";
 import { SettingsFact } from "../../components/SettingsFact.js";
 import type { SettingsPageContext } from "../../types.js";
+import { BackupsBlock } from "./backups/BackupsBlock.js";
+import { DaemonOperationsBlocks } from "./DaemonOperationsBlocks.js";
+import { EraseBlock } from "./data/EraseBlock.js";
+import { ExportBlock } from "./data/ExportBlock.js";
+import { RetentionBlock } from "./data/RetentionBlock.js";
+import { PackageCache } from "./PackageCache.js";
+import { RuntimeLimits } from "./RuntimeLimits.js";
+import { useRuntimeConfig } from "./hooks/useRuntimeResource.js";
 import { WorkflowPort } from "./WorkflowPort.js";
 import { RUNTIME_CONTROLS } from "./controls.js";
+import type { DaemonOperations } from "./daemon-status-read.js";
 import { MountedFoldersBlock } from "./mounted-folders/MountedFoldersBlock.js";
 
 /** What the Runtime page is handed. */
 export interface RuntimePageProps {
   readonly context: SettingsPageContext;
-  /** What sits under the service's facts: the blocks that call the daemon. */
-  readonly children?: ReactNode;
+  /** The status read and main-process operations for this service. */
+  readonly operations?: DaemonOperations;
 }
 
 /** The page: what the supervisor reports about the service, and its folders. */
 export function RuntimePage(props: RuntimePageProps): ReactNode {
   const clock = useClock();
+  const { bridge, mainProcessState } = props.context;
+  const operations = useMemo<DaemonOperations>(
+    () => ({
+      readStatus: async () => unwrapDaemonReply(await callDaemon(bridge, "daemon.status.read", {})),
+      stop: () => bridge.daemon.requestStop(),
+      restart: () => bridge.daemon.requestRestart(),
+    }),
+    [bridge],
+  );
   return (
     <section className="meridian-settings-page" aria-label="Runtime">
       <section className="meridian-settings-page__block">
@@ -49,11 +63,31 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
         </p>
       </section>
 
-      {props.children}
-
-      <WorkflowPort connection={props.context.mainProcessState.connection} />
-      <MountedFoldersBlock />
+      <DaemonOperationsBlocks context={props.context} operations={props.operations ?? operations} />
+      {mainProcessState.connection.kind === "connected" ? (
+        <ConnectedRuntime context={props.context} />
+      ) : (
+        <BackupsBlock context={props.context} />
+      )}
     </section>
+  );
+}
+
+// A reconnect remounts the reads and abandons the old service's replies.
+function ConnectedRuntime({ context }: { readonly context: SettingsPageContext }): ReactNode {
+  const config = useRuntimeConfig();
+  return (
+    <>
+      <MountedFoldersBlock context={context} />
+      <RetentionBlock>
+        <PackageCache config={config} />
+      </RetentionBlock>
+      <BackupsBlock context={context} />
+      <ExportBlock />
+      <EraseBlock />
+      <WorkflowPort connection={context.mainProcessState.connection} />
+      <RuntimeLimits config={config} />
+    </>
   );
 }
 
@@ -65,31 +99,64 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
  * is a union.
  */
 function renderSupervisorFacts(state: MainProcessState, clock: Clock): ReactNode {
-  const { connection } = state;
+  const { connection, whileSignedOut } = state;
+  const failure =
+    state.cannotStart === undefined ? undefined : describeCannotStart(state.cannotStart);
   return (
     <>
       <SettingsFact control={RUNTIME_CONTROLS.state}>
-        {connection.kind === "unreported" ? (
+        {failure !== undefined ? (
+          <>
+            <div>Could not start.</div>
+            <div>{failure.title}</div>
+            {failure.detail === undefined ? null : <div>{failure.detail}</div>}
+          </>
+        ) : connection.kind === "unreported" ? (
           <LoadingNotice clock={clock} placement="inline" title={UNREPORTED_DAEMON_NOTICE.title} />
         ) : (
           <span>{describeDaemonConnection(connection)}</span>
         )}
       </SettingsFact>
-      {connection.kind === "transient_disconnect" ? (
+      {failure?.folder === undefined ? null : (
+        <SettingsFact term="Folder">
+          <WireFigure value={failure.folder} />
+        </SettingsFact>
+      )}
+      {whileSignedOut === "passwordOutOfDate" || whileSignedOut === "wslSessionsWait" ? (
+        <SettingsFact term="While signed out">
+          {whileSignedOut === "passwordOutOfDate"
+            ? DAEMON_PASSWORD_OUT_OF_DATE
+            : DAEMON_WSL_SESSIONS_WAIT}
+        </SettingsFact>
+      ) : null}
+      {whileSignedOut === "turnedOffInLoginItems" ? (
+        <>
+          <SettingsFact term="While logged out">
+            The background service no longer runs while you are logged out, because it is turned off
+            in Login Items &amp; Extensions. Turn it on in System Settings › General › Login Items
+            &amp; Extensions, under App Background Activity.
+          </SettingsFact>
+          <SettingsFact term={DAEMON_SECRETS_PLAIN}>
+            Run sidekicks daemon uninstall to move them to the keychain.
+          </SettingsFact>
+        </>
+      ) : null}
+      {failure === undefined && connection.kind === "transient_disconnect" ? (
         <SettingsFact term="Attempt">
           <span>
             {formatCount(connection.attempt)} of {formatCount(connection.attemptLimit)}
           </span>
         </SettingsFact>
       ) : null}
-      {connection.kind === "degraded" ? (
+      {failure === undefined && connection.kind === "degraded" ? (
         <SettingsFact term="Attempts spent">
           <span>
             {formatCount(connection.attemptLimit)} of {formatCount(connection.attemptLimit)}
           </span>
         </SettingsFact>
       ) : null}
-      {connection.kind === "degraded" || connection.kind === "unknown" ? (
+      {failure === undefined &&
+      (connection.kind === "degraded" || connection.kind === "unknown") ? (
         <SettingsFact term="Last error">
           {connection.lastError === undefined ? (
             <Nothing kind="not-checked" placement="inline" title="No error recorded" />

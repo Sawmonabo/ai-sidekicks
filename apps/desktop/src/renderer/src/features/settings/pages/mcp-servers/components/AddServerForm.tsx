@@ -33,7 +33,7 @@ import {
   attachedProjectsOf,
   ProjectListStatus,
   type ProjectListReading,
-} from "./ProjectListStatus.js";
+} from "#renderer/features/settings/components/ProjectListStatus.js";
 
 /** Retained secrets travel by name only, and only while editing the same binding. */
 export type RetainedValues = Pick<

@@ -15,7 +15,7 @@ import { EMPTY_SERVER_DRAFT, serverDraftOf, type ServerDraft } from "../server-d
 import { AddServerForm, type RetainedValues } from "./AddServerForm.js";
 import { BrowseServers } from "./BrowseServers.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
-import type { ProjectListReading } from "./ProjectListStatus.js";
+import type { ProjectListReading } from "#renderer/features/settings/components/ProjectListStatus.js";
 
 /**
  * `Add a server` and `Browse servers` under the page's one line about them, and whichever of the

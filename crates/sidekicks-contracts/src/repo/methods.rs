@@ -5,6 +5,7 @@ use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::project::{
+    ProjectBranchPatternPreviewRequest, ProjectBranchPatternPreviewResponse,
     ProjectBranchPatternUpdateRequest, ProjectEditResponse, ProjectEnvironmentUpdateRequest,
     ProjectList, ProjectRenameRequest, ProjectSetupUpdateRequest, ProjectStateChangeRequest,
 };
@@ -130,7 +131,7 @@ methods! {
                 MachineFolderTopLevelNotOffered,
             ],
         },
-        /// Resolves a session file for the local file manager or editor.
+        /// Resolves a session file or project folder for the local file manager or editor.
         MachineFolderNativePath = query "machine.folder.nativePath" {
             mutating: false,
             params: MachineFolderNativePathRequest,
@@ -201,6 +202,13 @@ methods! {
             params: ProjectEnvironmentUpdateRequest,
             result: ProjectEditResponse,
             refusals: [ProjectNotFound, ProjectEnvironmentNameRefused],
+        },
+        /// Shows how the latest session's title fills the machine's branch pattern.
+        ProjectBranchPatternPreview = query "project.branchPattern.preview" {
+            mutating: false,
+            params: ProjectBranchPatternPreviewRequest,
+            result: ProjectBranchPatternPreviewResponse,
+            refusals: [],
         },
         /// Sets or clears a project's branch pattern.
         ProjectBranchPatternUpdate = mutation "project.branchPattern.update" {

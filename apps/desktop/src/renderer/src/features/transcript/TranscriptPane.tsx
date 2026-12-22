@@ -7,7 +7,7 @@
 import { useMemo } from "react";
 
 import { OpenWebLink } from "#renderer/components/Markdown/WebLink.js";
-import { useOpenWebLink } from "#renderer/services/daemon/session/useOpenWebLink.js";
+import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
 import { transcriptPageReadThroughDaemon } from "#renderer/services/daemon/transcript/page.js";
 import { routeSessionId, sessionMessageAnchorCursor } from "#renderer/routing/readers.js";

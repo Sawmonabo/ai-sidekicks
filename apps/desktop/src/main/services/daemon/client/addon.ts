@@ -52,11 +52,16 @@ export interface ClientHelperAddon {
       onRepairing: (details: DaemonRepairingDetails) => void,
     ): Promise<ClientHelperConnectAnswer>;
     endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
+    startScheduledService(program: string): Promise<boolean>;
+    whileSignedOut(): Promise<unknown>;
+    withdrawBanner(momentId: string): Promise<void>;
     /** Throws when this instance has no run folder. */
     daemonStatusFilePath(): string;
   };
   /** Takes the identity as the JSON the addon reads. */
   endDaemonProcess(processIdentityJson: string): Promise<DaemonEndingOutcome>;
+  /** Waits for an erasing service without sending any signal. */
+  waitForDaemonErase(processIdentityJson: string): Promise<DaemonEndingOutcome>;
   /** The identity as JSON, or `null` when no process holds the id; throws the system's error. */
   readProcessIdentity(processId: number): string | null;
   readonly HANDSHAKE_DEADLINE_MS: number;

@@ -22,7 +22,7 @@ import {
   REQUEST_UNSENDABLE_MESSAGE,
   type DaemonSubscriptionEnd,
 } from "#shared/daemon/forwarding.js";
-import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
+import { NOT_ANSWERING_MESSAGE, type WhileSignedOut } from "#shared/daemon/status-topic.js";
 
 import type { ClientHelperAnswer } from "#shared/daemon/port-message.js";
 
@@ -172,6 +172,9 @@ export class ClientHelperProcess implements MainDaemonClient {
   #pendingConnect: PromiseWithResolvers<ClientHelperConnectOutcome> | undefined;
   readonly #calls = new Map<number, PendingCall>();
   readonly #streams = new Map<number, OpenStream>();
+  readonly #scheduledStarts = new Map<number, PromiseWithResolvers<boolean>>();
+  readonly #signedOutReads = new Map<number, PromiseWithResolvers<WhileSignedOut | undefined>>();
+  readonly #withdrawals = new Map<number, PromiseWithResolvers<void>>();
   /** The endings main asked for and the helper has yet to answer, by ask id. */
   readonly #endings = new Map<number, PromiseWithResolvers<DaemonEndingOutcome>>();
   /** The process identity reads main asked for and the helper has yet to answer, by ask id. */
@@ -225,6 +228,32 @@ export class ClientHelperProcess implements MainDaemonClient {
     return this.#pendingFacts.promise;
   }
 
+  /** Starts a scheduled account service, returning false when main should start it detached. */
+  public startScheduledService(program: string): Promise<boolean> {
+    return this.#askService(this.#scheduledStarts, (askId) => ({
+      kind: "daemon.startScheduled",
+      askId,
+      program,
+    }));
+  }
+
+  /** Reads the scheduler again after a reconnect so a changed registration reaches Runtime. */
+  public whileSignedOut(): Promise<WhileSignedOut | undefined> {
+    return this.#askService(this.#signedOutReads, (askId) => ({
+      kind: "daemon.whileSignedOut",
+      askId,
+    }));
+  }
+
+  /** Removes a banner left in the account's notification history by an earlier process. */
+  public withdrawBanner(momentId: string): Promise<void> {
+    return this.#askService(this.#withdrawals, (askId) => ({
+      kind: "banner.withdraw",
+      askId,
+      momentId,
+    }));
+  }
+
   /**
    * End the service through the client's one ending: the flush, `request`, the drain bound, then
    * the terminate signal and the kill. Resolves once the service has ended, or with the error.
@@ -236,6 +265,16 @@ export class ClientHelperProcess implements MainDaemonClient {
       request,
       presentsToken: this.#options.presentsToken,
     }));
+  }
+
+  /** Wait until the erasing service has released its data folder. Never signal it. */
+  public async waitForDaemonErase(identity: ProcessIdentity): Promise<void> {
+    const outcome = await this.#askService(this.#endings, (askId) => ({
+      kind: "daemon.waitForErase",
+      askId,
+      identity,
+    }));
+    if (outcome.error !== undefined) throw new Error((outcome.error as JsonRpcError).message);
   }
 
   /**
@@ -480,6 +519,15 @@ export class ClientHelperProcess implements MainDaemonClient {
         pending?.resolve(this.#facts);
         return;
       }
+      case "daemon.scheduled":
+        takeAsk(this.#scheduledStarts, message.askId)?.resolve(message.didStart);
+        return;
+      case "daemon.signedOutStatus":
+        takeAsk(this.#signedOutReads, message.askId)?.resolve(message.status);
+        return;
+      case "banner.withdrawn":
+        takeAsk(this.#withdrawals, message.askId)?.resolve();
+        return;
       case "daemon.ended":
         takeAsk(this.#endings, message.askId)?.resolve(message.outcome);
         return;
@@ -491,7 +539,11 @@ export class ClientHelperProcess implements MainDaemonClient {
         return;
       case "service.askFailed":
         (
-          takeAsk(this.#endings, message.askId) ?? takeAsk(this.#identityReads, message.askId)
+          takeAsk(this.#scheduledStarts, message.askId) ??
+          takeAsk(this.#signedOutReads, message.askId) ??
+          takeAsk(this.#withdrawals, message.askId) ??
+          takeAsk(this.#endings, message.askId) ??
+          takeAsk(this.#identityReads, message.askId)
         )?.reject(new ServiceAskFailed(message.error));
         return;
       case "link.state":
@@ -563,7 +615,16 @@ export class ClientHelperProcess implements MainDaemonClient {
     const pendingFacts = this.#pendingFacts;
     this.#pendingFacts = undefined;
     pendingFacts?.reject(new Error("The client helper exited before it started."));
-    const asks = [...this.#endings.values(), ...this.#identityReads.values()];
+    const asks = [
+      ...this.#scheduledStarts.values(),
+      ...this.#signedOutReads.values(),
+      ...this.#withdrawals.values(),
+      ...this.#endings.values(),
+      ...this.#identityReads.values(),
+    ];
+    this.#scheduledStarts.clear();
+    this.#signedOutReads.clear();
+    this.#withdrawals.clear();
     this.#endings.clear();
     this.#identityReads.clear();
     for (const ask of asks) {

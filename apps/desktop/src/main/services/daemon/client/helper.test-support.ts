@@ -13,9 +13,13 @@ export function scriptedAddon(
     instance: {
       ...answers,
       endDaemon: () => Promise.reject(new Error(NO_ENDING)),
+      startScheduledService: () => Promise.resolve(false),
+      whileSignedOut: () => Promise.resolve(null),
+      withdrawBanner: () => Promise.resolve(),
       daemonStatusFilePath: () => "status.json",
     },
     endDaemonProcess: () => Promise.reject(new Error(NO_ENDING)),
+    waitForDaemonErase: () => Promise.reject(new Error(NO_ENDING)),
     readProcessIdentity: () => {
       throw new Error(NO_ENDING);
     },

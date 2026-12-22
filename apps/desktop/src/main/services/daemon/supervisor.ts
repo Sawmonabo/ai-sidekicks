@@ -4,13 +4,23 @@
 // retries while a started service binds its socket, the flush bound and the ending's signals. Main
 // decides only when to start and how long to back off. It never owns the service's life: a quit
 // sends `daemon.flush` alone and ends the helper, leaving the service, every run and every shell
-// running. Only the person's `Stop` and `Restart` end it, through the client's one ending, which
+// running. The supervisor ends it through the client's one ending, which
 // the helper runs; a service that stopped answering, whose link is down, or that this app started
 // and never answered, is ended by its process identity at once. A service that cannot start over
-// its saved sessions is not started again until the person's `Retry`. What the supervisor knows,
-// the service's status file included, is published on main's `DaemonLink`.
+// its saved sessions is not started again until the person's `Retry`. An erasing service shuts
+// down on its own, so main waits for it to exit before reopening the app. The service's status
+// and what the supervisor knows are published on main's `DaemonLink`.
 
+import type {
+  DaemonDataEraseResponse,
+  DaemonDataStoreUnavailableDetails,
+} from "@ai-sidekicks/contracts/daemon/data";
 import type { DaemonEnded, DaemonEndingOutcome } from "@ai-sidekicks/client-sdk";
+import type {
+  BackupId,
+  DaemonBackupRestoredPayload,
+  OfflineBackupListing,
+} from "@ai-sidekicks/contracts/daemon/backup";
 import {
   DAEMON_REPAIRING_CODE,
   type DaemonRepairingDetails,
@@ -51,12 +61,14 @@ import {
 } from "./client/process.js";
 import type { ClientHelperLinkState } from "./client/messages.js";
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
+import type { OfflineBackups } from "./service/backups.js";
 import type { ServiceExit, StartedService } from "./service/start.js";
 
 const LOG_SOURCE = "main/services/daemon";
 
 /** What the supervisor reaches the service through, and where it records what went wrong. */
 export interface DaemonSupervisorOptions {
+  readonly backups: OfflineBackups;
   /** Where the supervisor publishes the service's state and the connected client. */
   readonly link: DaemonLink;
   /**
@@ -72,12 +84,19 @@ export interface DaemonSupervisorOptions {
     | "call"
     | "subscribe"
     | "facts"
+    | "whileSignedOut"
     | "endDaemon"
     | "endDaemonProcess"
+    | "waitForDaemonErase"
     | "readProcessIdentity"
   >;
-  /** Starts the service detached and rejects on failure. External management leaves it undefined. */
-  readonly startService: (() => Promise<StartedService>) | undefined;
+  /** A scheduled start has no child. External management leaves the whole operation undefined. */
+  readonly startService: (() => Promise<StartedService | undefined>) | undefined;
+  /** Drop this install's desktop data and reopen it after the erasing service has exited. */
+  readonly finishErase: (
+    result: DaemonDataEraseResponse,
+    serviceExit: Promise<void>,
+  ) => Promise<void>;
   /** The fact the service's status file holds; `undefined` when it wrote none. */
   readonly readServiceStatus: () => Promise<ServiceStatusFile | undefined>;
   readonly log: Pick<MainDiagnosticLog, "write">;
@@ -111,6 +130,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   readonly #log: Pick<MainDiagnosticLog, "write">;
   #phase: SupervisorPhase = "idle";
   #current: CurrentLink | undefined;
+  #isRestoring = false;
   /** The service this app started last, while it has not been seen to exit. */
   #startedService: StartedService | undefined;
   /** An ending under way; the next start waits it out, so the service can take the data folder. */
@@ -122,6 +142,8 @@ export class DaemonSupervisor implements ClientHelperListener {
   #isBringingBack = false;
   #lastError: string | undefined;
   #isStopRequested = false;
+  #isErasing = false;
+  #whileSignedOut: MainProcessState["whileSignedOut"];
   /** Why the service cannot start, as its status file or the last connect's failure said. */
   #cannotStart: MainProcessState["cannotStart"];
   /** Why the service cannot start, as the last failed connect of a start said. */
@@ -146,11 +168,67 @@ export class DaemonSupervisor implements ClientHelperListener {
     void this.#attemptStart();
   }
 
+  /** Read the configured backups even when the service cannot open its store. */
+  public async readBackups(folder?: string): Promise<OfflineBackupListing> {
+    if (folder === undefined && this.#current !== undefined) {
+      const { folder: configured, backups } = await this.#helper.call("daemon.backup.read", {});
+      return { folder: configured, backups };
+    }
+    return this.#options.backups.list(folder);
+  }
+
+  /** Stop only for a listed backup. Restart after replacement or a failed restore of a live store. */
+  public async requestRestore(
+    backupId: BackupId,
+    offlineFolder?: string | null,
+  ): Promise<DaemonBackupRestoredPayload> {
+    if (this.#isRestoring || this.#isErasing || this.#ending !== undefined) {
+      throw new Error("The background service is already stopping or replacing its data.");
+    }
+    if (this.#phase !== "linked" && this.#phase !== "degraded" && this.#phase !== "stopped") {
+      throw new Error("Wait for the background service to finish starting, then try again.");
+    }
+    const current = this.#current;
+    if (offlineFolder !== undefined && current !== undefined) {
+      throw new Error("The background service is running again. Choose a backup in Runtime.");
+    }
+    this.#isRestoring = true;
+    let shouldRestart = false;
+    try {
+      const listing = await this.readBackups(offlineFolder ?? undefined);
+      if (listing.backups.filter((entry) => entry.backupId === backupId).length !== 1) {
+        throw new Error("Choose a backup that appears once in the folder.");
+      }
+      if (this.#isLettingGo() || current !== this.#current) {
+        throw new Error("The background service changed while reading the backup. Try again.");
+      }
+      if (current !== undefined) {
+        await this.#endService("daemon.stop");
+        shouldRestart = true;
+        // The ending can answer before the helper reports the lost link.
+        if (this.#current === current) {
+          this.#helper.closeLink();
+          this.#linkLost("stopped for restore");
+        }
+      }
+      if (this.#isLettingGo()) {
+        throw new Error("The app is quitting.");
+      }
+      const restored = await this.#options.backups.restore(listing.folder, backupId);
+      shouldRestart = true;
+      return restored;
+    } finally {
+      this.#isRestoring = false;
+      if (shouldRestart) this.requestStart();
+    }
+  }
+
   /**
    * The boot card's `Retry`: start again at once with a full set of attempts. Does nothing while
    * a start is running or a link is up.
    */
   public requestStart(): void {
+    if (this.#isErasing || this.#isRestoring) return;
     if (this.#phase === "starting" || this.#phase === "linked" || this.#isLettingGo()) {
       return;
     }
@@ -176,6 +254,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     const identity = this.#current?.identity;
     this.#helper.closeLink();
     if (
+      !this.#isErasing &&
       this.#options.startService !== undefined &&
       identity !== undefined &&
       this.#ending === undefined
@@ -208,6 +287,92 @@ export class DaemonSupervisor implements ClientHelperListener {
    * rejects when no link is up, and with a {@link DaemonRefusal} when the ending failed.
    */
   public async endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
+    if (this.#isErasing || this.#isRestoring) {
+      throw new Error("The service is already replacing its data.");
+    }
+    return this.#endService(method);
+  }
+
+  /** Wait for the erase's own shutdown. Killing a disconnected service could interrupt deletion. */
+  public async requestErase(): Promise<DaemonDataEraseResponse> {
+    const identity = this.#current?.identity;
+    if (identity === undefined || this.#phase !== "linked") throw new Error(NOT_CONNECTED_MESSAGE);
+    if (this.#isErasing || this.#isRestoring || this.#ending !== undefined) {
+      throw new Error("The service is already stopping or replacing its data.");
+    }
+    this.#isErasing = true;
+    const request = Promise.resolve().then(() => this.#helper.call("daemon.data.erase", {}));
+    this.#trackEnding(
+      request.then(
+        async (result) => {
+          try {
+            const exit = this.#helper.waitForDaemonErase(identity);
+            await this.#options.finishErase(result, exit);
+          } finally {
+            this.#isErasing = false;
+          }
+        },
+        // The refusal reaches the window below. Resume a link lost during the request.
+        () => {
+          this.#isErasing = false;
+          if (this.#current === undefined) this.requestStart();
+        },
+      ),
+    );
+    try {
+      return await request;
+    } catch (failure) {
+      if (
+        failure instanceof DaemonRefusal &&
+        failure.refusal.data?.type === "daemon.data.storeUnavailable"
+      ) {
+        const fields = failure.refusal.data.fields as unknown as DaemonDataStoreUnavailableDetails;
+        throw new Error(
+          fields.cause === "locked"
+            ? "Unlock the keychain, then try again."
+            : "The keychain cannot be used right now. Nothing was erased.",
+          { cause: failure },
+        );
+      }
+      throw failure;
+    }
+  }
+
+  /**
+   * The quit: send `daemon.flush` alone and wait for its answer, and for an ending still under
+   * way, then let the service go as `dispose` does. A refusal is an answer; with no link up there
+   * is nothing to flush. The quit's own wait bounds both. Nothing starts once the quit begins, so
+   * a `Restart` the quit interrupts leaves no new service.
+   */
+  public async flushAtQuit(): Promise<void> {
+    this.#phase = "quitting";
+    this.#clearRetry();
+    try {
+      if (this.#current !== undefined && !this.#isErasing) {
+        await flushService(this.#helper);
+      }
+    } finally {
+      // The ending's signals are due while main runs, whatever the flush did; a quit before them
+      // would leave a hung service running.
+      await this.#ending;
+      await this.dispose();
+    }
+  }
+
+  /**
+   * Let the service go at quit: stop every timer, cancel a pending start and end the client
+   * helper, which closes main's connection. The service is never signaled, and nothing starts
+   * afterward.
+   */
+  public dispose(): Promise<void> {
+    this.#phase = "disposed";
+    this.#clearRetry();
+    this.#current = undefined;
+    this.#helper.dispose();
+    return Promise.resolve();
+  }
+
+  async #endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
     if (this.#current === undefined) {
       throw new Error(NOT_CONNECTED_MESSAGE);
     }
@@ -239,38 +404,17 @@ export class DaemonSupervisor implements ClientHelperListener {
     return outcome.end;
   }
 
-  /**
-   * The quit: send `daemon.flush` alone and wait for its answer, and for an ending still under
-   * way, then let the service go as `dispose` does. A refusal is an answer; with no link up there
-   * is nothing to flush. The quit's own wait bounds both. Nothing starts once the quit begins, so
-   * a `Restart` the quit interrupts leaves no new service.
-   */
-  public async flushAtQuit(): Promise<void> {
-    this.#phase = "quitting";
-    this.#clearRetry();
+  async #readWhileSignedOut(): Promise<void> {
     try {
-      if (this.#current !== undefined) {
-        await flushService(this.#helper);
-      }
-    } finally {
-      // The ending's signals are due while main runs, whatever the flush did; a quit before them
-      // would leave a hung service running.
-      await this.#ending;
-      await this.dispose();
+      this.#whileSignedOut = await this.#helper.whileSignedOut();
+    } catch (failure) {
+      this.#whileSignedOut = undefined;
+      this.#log.write({
+        level: "warning",
+        source: LOG_SOURCE,
+        message: `Could not read the signed-out setting. ${describeFailure(failure)}`,
+      });
     }
-  }
-
-  /**
-   * Let the service go at quit: stop every timer, cancel a pending start and end the client
-   * helper, which closes main's connection. The service is never signaled, and nothing starts
-   * afterward.
-   */
-  public dispose(): Promise<void> {
-    this.#phase = "disposed";
-    this.#clearRetry();
-    this.#current = undefined;
-    this.#helper.dispose();
-    return Promise.resolve();
   }
 
   async #attemptStart(): Promise<void> {
@@ -287,10 +431,11 @@ export class DaemonSupervisor implements ClientHelperListener {
     try {
       initializeResponse = await this.#connectOrStart();
     } catch (failure) {
-      await this.#readCannotStart();
+      await Promise.all([this.#readCannotStart(), this.#readWhileSignedOut()]);
       this.#startFailed(failure);
       return;
     }
+    await this.#readWhileSignedOut();
     const started = this.#liveStartedService();
     let identity: ProcessIdentity | undefined;
     try {
@@ -371,6 +516,9 @@ export class DaemonSupervisor implements ClientHelperListener {
       this.#reportUnlinked({ kind: "starting" });
     }
     const started = await startService();
+    if (started === undefined) {
+      return this.#linkedOrThrow(await this.#helper.connect(true));
+    }
     this.#startedService = started;
     const exitedFirst = started.whenExited().then((exit) => {
       throw new Error(
@@ -443,7 +591,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (this.#isLettingGo()) {
       return;
     }
-    if (this.#isStopRequested) {
+    if (this.#isStopRequested || this.#isErasing) {
       this.#phase = "stopped";
       this.#link.detach(this.#stateOf({ kind: "stopped" }));
       return;
@@ -617,6 +765,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   #stateOf(connection: DaemonConnection): MainProcessState {
     return {
       ...unlinkedState(connection),
+      whileSignedOut: this.#whileSignedOut,
       cannotStart: this.#cannotStart,
       cannotStop: this.#cannotStop,
     };

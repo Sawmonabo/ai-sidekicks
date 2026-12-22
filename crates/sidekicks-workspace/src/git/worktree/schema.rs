@@ -127,6 +127,7 @@ CREATE UNIQUE INDEX idx_worktrees_active_branch ON worktrees(repo_mount_id, bran
 -- it back into the tree, and what is left of it goes after the answer.
 CREATE TABLE removed_worktrees (
   id              TEXT PRIMARY KEY,
+  original_worktree_id TEXT NOT NULL,           -- the tree a swept session left behind
   mount_id        TEXT NOT NULL REFERENCES repo_mounts(id),
   project_id      TEXT NOT NULL,                -- the project record the worktree belonged to
   -- The session that made the worktree, carried to the tree a put-back makes.

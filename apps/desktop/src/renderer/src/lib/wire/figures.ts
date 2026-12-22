@@ -347,10 +347,16 @@ export function formatClockTime(iso: string, locale: string): string {
  * An instant on the machine's own clock with its day in front unless it is today: `2:20 PM`,
  * `Yesterday 5:31 PM`, `Tomorrow 2:00 AM`, `Mon 9:58 AM` within the week either side, and past
  * that the date, `Sep 12, 2:00 AM`, with the year when it is not this one. The day is counted on
- * this machine's calendar from `nowMilliseconds`, so the same instant reads differently tomorrow;
+ * this machine's calendar from `nowMilliseconds`. A caller may introduce today's time with words.
+ * The same instant reads differently tomorrow, and
  * {@link dayClockChangesAt} says when.
  */
-export function formatDayClock(iso: string, nowMilliseconds: number, locale: string): string {
+export function formatDayClock(
+  iso: string,
+  nowMilliseconds: number,
+  locale: string,
+  todayPrefix = "",
+): string {
   const instant = parseInstant(iso);
   if (instant.kind === "malformed") {
     return UNREADABLE_FIGURE;
@@ -358,7 +364,7 @@ export function formatDayClock(iso: string, nowMilliseconds: number, locale: str
   const atMilliseconds = instant.epochMilliseconds;
   const days = calendarDaysBetween(nowMilliseconds, atMilliseconds);
   if (days === 0) {
-    return dateTimeFormatFor("clockMinute", locale).format(atMilliseconds);
+    return todayPrefix + dateTimeFormatFor("clockMinute", locale).format(atMilliseconds);
   }
   if (Math.abs(days) === 1) {
     const dayWord = relativeTimeFormatFor(locale).format(days, "day");
@@ -412,13 +418,17 @@ export function formatZonedDateTime(iso: string, locale: string, timeZone?: stri
   return dateTimeFormatFor("zonedDateTime", locale, timeZone).format(instant.epochMilliseconds);
 }
 
-/** A calendar day with no time, with the same day fields as {@link formatDateTime}. */
-export function formatDate(iso: string, locale: string): string {
+/** A calendar day, omitting the year on compact rows with the full instant on hover. */
+export function formatDate(
+  iso: string,
+  locale: string,
+  style: "date" | "monthDay" = "date",
+): string {
   const instant = parseInstant(iso);
   if (instant.kind === "malformed") {
     return UNREADABLE_FIGURE;
   }
-  return dateTimeFormatFor("date", locale).format(instant.epochMilliseconds);
+  return dateTimeFormatFor(style, locale).format(instant.epochMilliseconds);
 }
 
 /**

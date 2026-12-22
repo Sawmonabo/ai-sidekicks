@@ -52,11 +52,15 @@ import { DaemonLink } from "./services/daemon/link/status.js";
 import { PreviewPages } from "./services/preview/pages.js";
 import { ClientHelperProcess } from "./services/daemon/client/process.js";
 import { isTokenPresented, startClientHelper } from "./services/daemon/client/start.js";
+import { finishDesktopErase } from "./services/erase.js";
+import { followLogRetention } from "./services/daemon/retention.js";
 import { DaemonSupervisor } from "./services/daemon/supervisor.js";
 import { installQuitFlush } from "./services/daemon/quit-flush.js";
+import { offlineBackups } from "./services/daemon/service/backups.js";
 import { resolveServiceProgram } from "./services/daemon/service/program.js";
 import {
   EXTERNALLY_MANAGED_SERVICE_ENV,
+  isolatedServiceHome,
   startServiceDetached,
 } from "./services/daemon/service/start.js";
 import { readServiceStatusFile } from "./services/daemon/service/status-file.js";
@@ -109,8 +113,9 @@ registerRendererScheme();
 // the install first: a development build and a shipped one never share a lock or a profile.
 keyProfileToInstall(app);
 
-/** The service's data folder; its absence at start means an erase ran while the app was closed. */
-const DAEMON_DATA_FOLDER = path.join(homedir(), DAEMON_DATA_FOLDER_NAME);
+// Startup reads and the log's erase check belong to the same home the service starts with.
+const SERVICE_HOME = isolatedServiceHome(process.env) ?? homedir();
+const DAEMON_DATA_FOLDER = path.join(SERVICE_HOME, DAEMON_DATA_FOLDER_NAME);
 
 // Main's one log, handed to everything that writes it: two logs over one file could interleave a
 // line. Opened before the crash reporter, which records in it a settings file it could not read; a
@@ -122,7 +127,7 @@ const mainLogOpening = openMainLog();
 startCrashReporter(
   createCrashReporterDependencies(
     crashReporter,
-    homedir(),
+    SERVICE_HOME,
     "log" in mainLogOpening ? mainLogOpening.log : STDERR_LOG,
   ),
 );
@@ -356,13 +361,20 @@ function startApplication(): void {
           log.write({ level: "warning", source: "main/client-helper", message });
         },
       });
+      const serviceProgram = resolveServiceProgram(installLocation);
       const supervisor = new DaemonSupervisor({
+        backups: offlineBackups(serviceProgram, process.env),
         link: daemonLink,
         helper: helperProcess,
+        finishErase: (result, exit) => finishDesktopErase(result, exit, DAEMON_DATA_FOLDER, log),
         startService:
           __TEST_TIER_BUILD__ && process.env[EXTERNALLY_MANAGED_SERVICE_ENV] === "1"
             ? undefined
-            : () => startServiceDetached(resolveServiceProgram(installLocation), process.env),
+            : async () => {
+                return (await helperProcess.startScheduledService(serviceProgram.command))
+                  ? undefined
+                  : startServiceDetached(serviceProgram, process.env);
+              },
         readServiceStatus: async () => {
           const { statusFile } = await helperProcess.facts();
           if ("error" in statusFile) {
@@ -432,6 +444,7 @@ function startApplication(): void {
       // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and
       // leaves the service, runs and shells running.
       if (fixtureLaunch === undefined) {
+        followLogRetention(daemonLink, log);
         supervisor.start();
         installQuitFlush(
           app,

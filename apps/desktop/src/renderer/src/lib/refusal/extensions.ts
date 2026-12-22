@@ -21,6 +21,7 @@ import {
   WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE,
 } from "@ai-sidekicks/contracts/workflow/run/control";
 import { PROVIDER_ACCOUNT_IN_USE_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
+import { PROJECT_BRANCH_PATTERN_REFUSED_CODE } from "@ai-sidekicks/contracts/machine/settings";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { readGuardedProperty } from "../wire/errors.js";
 
@@ -74,6 +75,8 @@ export interface RefusalExtensions {
   readonly accountHolders?:
     | { readonly heldBy: "sessions"; readonly sessionIds: readonly string[] }
     | { readonly heldBy: "waitingSteps" };
+  /** The project whose branch clashes with the proposed pattern. */
+  readonly clashingProjectId?: string;
   /** A refused folder or command names the distribution it needs. */
   readonly distro?: string;
   /** The chat's own place when converting to a project across places is refused. */
@@ -127,6 +130,10 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
   const rawCause = readGuardedProperty(source, causeKey);
   const cause = readCause(rawCause);
   const accountHolders = readAccountHolders(code, source);
+  const clashingProjectId =
+    code === PROJECT_BRANCH_PATTERN_REFUSED_CODE
+      ? readCause(readGuardedProperty(source, "projectId"))
+      : undefined;
   const distro = readDistribution(code, source);
   const place = readConversionPlace(code, source);
   const folder = readFolder(code, source);
@@ -158,6 +165,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(providerFailureDetail === undefined ? {} : { providerFailureDetail }),
     ...(reason === undefined ? {} : { reason }),
     ...(holder === undefined ? {} : { holder }),
+    ...(clashingProjectId === undefined ? {} : { clashingProjectId }),
     ...(accountHolders === undefined ? {} : { accountHolders }),
     ...(distro === undefined ? {} : { distro }),
     ...(place === undefined ? {} : { place }),
@@ -395,6 +403,10 @@ const REFUSAL_EXTENSION_READERS: {
 } = {
   accountHolders: (candidate, code) =>
     readAccountHolders(code, readGuardedProperty(candidate, "accountHolders")),
+  clashingProjectId: (candidate, code) =>
+    code === PROJECT_BRANCH_PATTERN_REFUSED_CODE
+      ? readCause(readGuardedProperty(candidate, "clashingProjectId"))
+      : undefined,
   distro: (candidate, code) => readDistribution(code, candidate),
   place: (candidate, code) => readConversionPlace(code, candidate),
   workflowFindings: (candidate, code) => readWorkflowFindings(code, candidate, "workflowFindings"),

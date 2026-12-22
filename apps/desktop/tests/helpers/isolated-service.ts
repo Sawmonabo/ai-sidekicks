@@ -5,14 +5,13 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { DAEMON_READY_LINE } from "@ai-sidekicks/contracts/daemon/lifecycle";
+import { DAEMON_READY_LINE, ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { onTestFinished } from "vitest";
 
 import { resolveDevelopmentServiceProgram } from "#main/services/daemon/service/program.js";
 import {
   EXTERNALLY_MANAGED_SERVICE_ENV,
   ISOLATED_HOME_ENV,
-  ISOLATED_SERVICE_MODE,
 } from "#main/services/daemon/service/start.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { spawnManagedChild } from "./electron/child/spawner.js";

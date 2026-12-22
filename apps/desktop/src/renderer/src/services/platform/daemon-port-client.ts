@@ -293,7 +293,12 @@ export function createDaemonPortWire(preload: DaemonPreload, page: DaemonPortWin
         : client.subscribe(event, params, handler as StreamDelivery, onEnded, onOpened),
     openShellInput: (outputSubscriptionId, onAnswer) =>
       client.openShellInput(outputSubscriptionId, onAnswer),
-    requestStart: () => preload.requestStart(),
+    requestStart: preload.requestStart,
+    requestStop: preload.requestStop,
+    requestRestart: preload.requestRestart,
+    readBackups: preload.readBackups,
+    requestRestore: preload.requestRestore,
+    requestErase: preload.requestErase,
   };
 }
 

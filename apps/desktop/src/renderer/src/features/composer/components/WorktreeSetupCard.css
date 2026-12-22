@@ -1,0 +1,28 @@
+.meridian-composer-worktree-setup {
+  min-width: 0;
+  max-height: 35vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+}
+
+.meridian-composer-worktree-setup ol {
+  margin: 0;
+  padding-inline-start: var(--meridian-space-5);
+}
+
+.meridian-composer-worktree-setup pre {
+  max-height: 9lh;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: var(--meridian-font-mono);
+  color: var(--meridian-text);
+  background: var(--meridian-surface-sunken);
+  padding: var(--meridian-space-2);
+}
+
+.meridian-composer-worktree-setup__actions {
+  display: flex;
+  gap: var(--meridian-space-3);
+}

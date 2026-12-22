@@ -537,6 +537,14 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
         let Some(card) = state.cards.remove(worktree_id) else {
             return;
         };
+        // A failed creation can leave an open subscriber waiting for a tree that never stood.
+        for listener in card.listeners.values() {
+            listener(WorktreeSetupStatus {
+                worktree_id: *worktree_id,
+                state: WorktreeSetupState::NotRun,
+                steps: Vec::new(),
+            });
+        }
         let Some(running) = card.running_command.clone() else {
             return;
         };

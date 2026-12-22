@@ -21,9 +21,15 @@ import {
   type OpenDialogResults,
   type PreloadApi,
   type SaveDialogResult,
+  type StartedDataExport,
 } from "#shared/preload-api.js";
 import { createAppBridge } from "./app.js";
-import { createDaemonPreload, DaemonSubscriptions, type PagePortTarget } from "./daemon.js";
+import {
+  createDaemonPreload,
+  DaemonSubscriptions,
+  settleDaemonCall,
+  type PagePortTarget,
+} from "./daemon.js";
 import { createMachineSettingsBridge } from "./machine-settings.js";
 import { createUpdateBridge } from "./update.js";
 import { createWindowBridge } from "./window.js";
@@ -80,6 +86,9 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
         )) as OpenDialogResults[Purpose],
       showSaveDialog: async (options): Promise<SaveDialogResult> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.showSaveDialog, options)) as SaveDialogResult,
+      exportData: async () =>
+        settleDaemonCall(await ipcRenderer.invoke(BRIDGE_CHANNELS.exportData))
+          .value as StartedDataExport,
       // Only the preload can read a dropped file's path; main checks it and mints the token.
       getDroppedFileRef: async (file): Promise<FilePathRef> =>
         (await ipcRenderer.invoke(

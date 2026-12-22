@@ -10,6 +10,13 @@
 import type { DaemonRepairProgress } from "@ai-sidekicks/contracts/daemon/recovery";
 import { describeDaemonRepairingLine } from "@ai-sidekicks/contracts/daemon/repairing-line";
 import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
+import {
+  DAEMON_CONNECTION_NAME_TAKEN,
+  DAEMON_LOGIN_ITEMS_DISABLED,
+  DAEMON_REPAIR_ACTION,
+  DAEMON_REPAIR_FAILED,
+  DAEMON_TOKEN_MISSING,
+} from "@ai-sidekicks/contracts/daemon/status";
 
 import {
   figurePart,
@@ -87,6 +94,28 @@ export function serviceBootStageOf(connection: DaemonConnection): ServiceBootSta
 export const UNREPORTED_DAEMON_NOTICE: { readonly title: string } = {
   title: "Loading background service…",
 };
+
+/** The start failure on the boot cover and Runtime, with a saved copy's location on its own row. */
+export function describeCannotStart(failure: DaemonCannotStart): {
+  readonly title: string;
+  readonly detail?: string;
+  readonly folder?: string;
+} {
+  switch (failure.reason) {
+    case "connectionNameTaken":
+      return { title: DAEMON_CONNECTION_NAME_TAKEN };
+    case "turnedOffInLoginItems":
+      return { title: DAEMON_LOGIN_ITEMS_DISABLED };
+    case "savedSessionsUnrepaired":
+      return {
+        title: DAEMON_REPAIR_FAILED,
+        detail: DAEMON_REPAIR_ACTION,
+        folder: failure.asideFolder,
+      };
+    case "tokenFileMissing":
+      return { title: DAEMON_TOKEN_MISSING };
+  }
+}
 
 /**
  * One supervisor state in a person's words. Here rather than in `layout/` because the Runtime

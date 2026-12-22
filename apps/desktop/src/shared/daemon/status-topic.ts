@@ -98,18 +98,20 @@ export type DaemonConnection =
 /**
  * Whether the service keeps running while the person is signed out of Windows or logged out of
  * the Mac: `on`, `off`, `passwordOutOfDate` when the Windows task last failed on a changed
- * password, `notOffered` where the machine allows no such service, and on macOS alone
+ * password, `wslSessionsWait` when only Windows work runs while signed out,
+ * `notOffered` where the machine allows no such service, and on macOS alone
  * `turnedOffInLoginItems` once an administrator turns it off in the system's login items.
  */
 export type WhileSignedOut =
   | "on"
   | "off"
   | "passwordOutOfDate"
+  | "wslSessionsWait"
   | "notOffered"
   | "turnedOffInLoginItems";
 
 /**
- * Why the person's last `Stop` did not happen, which Runtime reads as `Couldn't stop.`: the
+ * Why the person's last `Stop` did not happen, which Runtime reads as `Could not stop.`: the
  * service's status file says it could not save that it was stopped (`stopIntent`), or that a step
  * of its stop was still running (`stillStopping`); or the client's own ending failed with `error`,
  * verbatim (`notEnded`).
@@ -130,7 +132,7 @@ export interface MainProcessState {
   readonly negotiation: MainProcessNegotiation | undefined;
   /** Whether this app started the service itself or found one already running. */
   readonly startedByApp: boolean | undefined;
-  /** Windows only; absent elsewhere. */
+  /** Windows and macOS only. */
   readonly whileSignedOut: WhileSignedOut | undefined;
   /** Only while the service has written down in its status file why it cannot start. */
   readonly cannotStart: DaemonCannotStart | undefined;

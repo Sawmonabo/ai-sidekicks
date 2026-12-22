@@ -1,0 +1,73 @@
+// Only the service program reads a backup. Listing reads the manifests without opening the
+// database. Restoring takes its lock and writes the receipt into the replacement store.
+
+import { execFile } from "node:child_process";
+
+import {
+  DATABASE_BACKUPS_MODE,
+  DATABASE_RESTORE_MODE,
+  type BackupId,
+  type DaemonBackupRestoredPayload,
+  type OfflineBackupListing,
+} from "@ai-sidekicks/contracts/daemon/backup";
+import { ISOLATED_HOME_OPTION } from "@ai-sidekicks/contracts/daemon/lifecycle";
+import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
+import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
+
+import { DaemonRefusal } from "../client/process.js";
+import type { ServiceProgram } from "./program.js";
+import { isolatedServiceHome } from "./start.js";
+
+/** The two offline operations the supervisor can run against this installation's store. */
+export interface OfflineBackups {
+  list(folder?: string): Promise<OfflineBackupListing>;
+  restore(folder: string, backupId: BackupId): Promise<DaemonBackupRestoredPayload>;
+}
+
+/** Run the same program and use the same home as a supervised start, including private test homes. */
+export function offlineBackups(
+  program: ServiceProgram,
+  environment: NodeJS.ProcessEnv,
+): OfflineBackups {
+  const home = isolatedServiceHome(environment);
+  const prefix = home === undefined ? program.args : [...program.args, ISOLATED_HOME_OPTION, home];
+  function run<T>(words: readonly string[]): Promise<T> {
+    return new Promise((resolve, reject) => {
+      // A refusal exits with a failure code and still answers on stdout.
+      const child = execFile(
+        program.command,
+        [...prefix, ...words],
+        { env: environment, encoding: "utf8", windowsHide: true, maxBuffer: MAX_MESSAGE_BYTES },
+        (failure, output) => {
+          if (output.length === 0) {
+            reject(failure ?? new Error("The background service did not answer."));
+            return;
+          }
+          try {
+            const reply = JSON.parse(output) as { result: T } | { error: JsonRpcError };
+            if ("error" in reply) {
+              reject(new DaemonRefusal(reply.error));
+            } else if (failure !== null) {
+              reject(failure);
+            } else {
+              resolve(reply.result);
+            }
+          } catch (error) {
+            reject(
+              new Error("The background service's answer could not be read.", { cause: error }),
+            );
+          }
+        },
+      );
+      child.stdin?.end();
+    });
+  }
+  return {
+    list: (folder) =>
+      run<OfflineBackupListing>(
+        folder === undefined ? DATABASE_BACKUPS_MODE : [...DATABASE_BACKUPS_MODE, folder],
+      ),
+    restore: (folder, backupId) =>
+      run<DaemonBackupRestoredPayload>([...DATABASE_RESTORE_MODE, folder, backupId]),
+  };
+}

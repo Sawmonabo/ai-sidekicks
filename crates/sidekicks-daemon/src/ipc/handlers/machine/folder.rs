@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
     MachineFolderListRequest, MachineFolderNativePathRequest,
 };
@@ -27,19 +28,29 @@ pub(crate) fn register_machine_folders(
             let native = Arc::clone(&native);
             let reads = Arc::clone(&reads);
             async move {
-                let result = reads
-                    .read(ReadLength::Short, move |reader| {
-                        Ok::<_, DatabaseReadError>(read_working_folder(reader, &request.session_id))
-                    })
-                    .await
-                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-                let place = match result {
-                    Ok(folder) => folder.place,
-                    Err(WorkingFolderReadError::Refused(refusal)) => return Err(refusal.into()),
-                    Err(error) => return Err(HandlerError::Internal(Box::new(error))),
+                let (place, path) = match request {
+                    MachineFolderNativePathRequest::Project { place, path } => {
+                        (Some(Place::Wsl(place)), path)
+                    }
+                    MachineFolderNativePathRequest::Session { session_id, path } => {
+                        let result = reads
+                            .read(ReadLength::Short, move |reader| {
+                                Ok::<_, DatabaseReadError>(read_working_folder(reader, &session_id))
+                            })
+                            .await
+                            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                        let place = match result {
+                            Ok(folder) => folder.place,
+                            Err(WorkingFolderReadError::Refused(refusal)) => {
+                                return Err(refusal.into());
+                            }
+                            Err(error) => return Err(HandlerError::Internal(Box::new(error))),
+                        };
+                        (place, path)
+                    }
                 };
                 native
-                    .native_path(place.as_ref(), request.path)
+                    .native_path(place.as_ref(), path)
                     .await
                     .map_err(|error| HandlerError::Refused(error.into()))
             }

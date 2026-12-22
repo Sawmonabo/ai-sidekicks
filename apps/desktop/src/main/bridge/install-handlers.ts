@@ -5,6 +5,7 @@
 // policy failed to stop could put another origin in a window.
 
 import path from "node:path";
+import { validateBackupId } from "@ai-sidekicks/contracts/daemon/backup";
 import type { MachineFolderNativePathResponse } from "@ai-sidekicks/contracts/repo/folders";
 
 import { clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
@@ -31,6 +32,7 @@ import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { ClientHelperProcess } from "../services/daemon/client/process.js";
 import type { DaemonLink } from "../services/daemon/link/status.js";
 import type { DaemonSupervisor } from "../services/daemon/supervisor.js";
+import { isPlainObject } from "../services/plain-object.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { MainTopics } from "./daemon.js";
@@ -47,6 +49,7 @@ import { refForDroppedFile, type PastedImages } from "./native/file-intake.js";
 import { readNotificationPermission } from "./native/notification-permission.js";
 import { showOpenDialog } from "./native/open-dialog.js";
 import { pageSafeFailure, pageSafeMessage } from "./page-safe-message.js";
+import { answerServiceCall } from "./service-call.js";
 import { parseWindowDiagnosticReports } from "./window-diagnostics.js";
 import { type ChannelAnswer, windowAnswers, type WindowHandlerContext } from "./window.js";
 
@@ -59,7 +62,10 @@ export interface BridgeHandlerServices {
   readonly filePathRefs: FilePathRefs;
   /** The pictures pasted into the composer, the ones the daemon relay removes once copied. */
   readonly pastedImages: PastedImages;
-  readonly supervisor: Pick<DaemonSupervisor, "requestStart">;
+  readonly supervisor: Pick<
+    DaemonSupervisor,
+    "requestStart" | "endService" | "readBackups" | "requestRestore" | "requestErase"
+  >;
   /** Main's side of the client helper, which each page's port is handed to. */
   readonly helperProcess: Pick<ClientHelperProcess, "adoptWindowPort">;
   readonly daemonLink: Pick<DaemonLink, "client" | "subscribe">;
@@ -101,11 +107,23 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     event: IpcMainInvokeEvent,
     ref: unknown,
   ): Promise<MachineFolderNativePathResponse> {
-    const { path, sessionId } = filePathRefs.requireOpen(event.sender, ref);
-    if (sessionId === undefined) return { path };
+    const { path, location } = filePathRefs.requireOpen(event.sender, ref);
+    if (location === undefined) return { path };
     const client = daemonLink.client;
     if (client === undefined) throw new Error(NOT_ANSWERING_MESSAGE);
-    return client.call("machine.folder.nativePath", { sessionId, path });
+    return client.call(
+      "machine.folder.nativePath",
+      typeof location === "string" ? { sessionId: location, path } : { place: location, path },
+    );
+  }
+  function saveDialog(defaultPath: string) {
+    const owner = windowContext.openWindows.windowUsedLast();
+    return owner === undefined
+      ? dialog.showSaveDialog({ defaultPath })
+      : dialog.showSaveDialog(owner, { defaultPath });
+  }
+  function backupFolder(event: IpcMainInvokeEvent, ref: unknown): string | undefined {
+    return ref === undefined ? undefined : filePathRefs.requirePath(event.sender, ref, "folder");
   }
   const clipboardCopies = new ClipboardCopies(clipboardHostsOn(operatingSystem, clipboard));
   const keyboardMapFile = new KeyboardMapFile({
@@ -163,6 +181,38 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.requestDaemonStart]: () => {
       supervisor.requestStart();
     },
+    [BRIDGE_CHANNELS.requestDaemonStop]: () =>
+      answerServiceCall(() => supervisor.endService("daemon.stop")),
+    [BRIDGE_CHANNELS.requestDaemonRestart]: () =>
+      answerServiceCall(() => supervisor.endService("daemon.restart")),
+    [BRIDGE_CHANNELS.readBackups]: (event, folder) =>
+      answerServiceCall(() => supervisor.readBackups(backupFolder(event, folder))),
+    [BRIDGE_CHANNELS.requestRestore]: (event, request) =>
+      answerServiceCall(async () => {
+        if (!isPlainObject(request) || !validateBackupId(request["backupId"])) {
+          throw new TypeError("Choose a backup to restore.");
+        }
+        const folder = request["folder"];
+        return supervisor.requestRestore(
+          request["backupId"],
+          folder === null ? null : backupFolder(event, folder),
+        );
+      }),
+    [BRIDGE_CHANNELS.requestErase]: () => answerServiceCall(() => supervisor.requestErase()),
+    [BRIDGE_CHANNELS.exportData]: (event) =>
+      answerServiceCall(async () => {
+        const now = new Date();
+        const month = String(now.getMonth() + 1).padStart(2, "0");
+        const day = String(now.getDate()).padStart(2, "0");
+        const chosen = await saveDialog(`sidekicks-export-${now.getFullYear()}-${month}-${day}`);
+        if (chosen.canceled) return null;
+        const client = daemonLink.client;
+        if (client === undefined) throw new Error(NOT_ANSWERING_MESSAGE);
+        const destination = chosen.filePath;
+        const ref = filePathRefs.mint(event.sender, "open", destination);
+        const { jobId } = await client.call("daemon.dataExport.start", { destination });
+        return { jobId, ref };
+      }),
     [BRIDGE_CHANNELS.showOpenDialog]: (
       event,
       options,
@@ -200,10 +250,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       ) {
         throw new TypeError("A save dialog needs a file name.");
       }
-      const owner = windowContext.openWindows.windowUsedLast();
-      const chosen = await (owner === undefined
-        ? dialog.showSaveDialog({ defaultPath })
-        : dialog.showSaveDialog(owner, { defaultPath }));
+      const chosen = await saveDialog(defaultPath);
       return chosen.canceled
         ? null
         : { ref: filePathRefs.mint(event.sender, "export", chosen.filePath) };
@@ -277,7 +324,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       appDiagnosticRelay.reportFromWindow(parseWindowDiagnosticReports(reports));
     },
     ...browserAnswers(services.browser, windowContext.openWindows),
-    ...machineSettingsAnswers(daemonLink),
+    ...machineSettingsAnswers(daemonLink, filePathRefs),
     ...windowAnswers(windowContext, operatingSystem),
   };
   for (const channel of Object.keys(answers) as InvokedBridgeChannel[]) {

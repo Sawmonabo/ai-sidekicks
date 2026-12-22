@@ -221,8 +221,12 @@ class ClientHelper {
           this.#serveWindow(message.windowId, port);
         }
         return;
+      case "daemon.startScheduled":
+      case "daemon.whileSignedOut":
+      case "banner.withdraw":
       case "daemon.end":
       case "daemon.endProcess":
+      case "daemon.waitForErase":
       case "process.identityRead":
         void answerServiceAsk(this.#addon, message).then((answer) => {
           this.#parentPort.postMessage(answer);

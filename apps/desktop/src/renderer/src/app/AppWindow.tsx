@@ -39,6 +39,7 @@ import { screenRegistry } from "#renderer/registries/screens/registry.js";
 import { AppShell } from "#renderer/layout/AppShell/AppShell.js";
 import { BootCover } from "#renderer/layout/AppShell/BootCover.js";
 import { useBootCover } from "#renderer/layout/AppShell/hooks/useBootCover.js";
+import { OfflineRestore } from "#renderer/features/settings/index.js";
 import { SessionDestinationsProvider } from "#renderer/features/sessions/index.js";
 import { AlignmentWorkerProvider } from "#renderer/features/repos/index.js";
 import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
@@ -103,7 +104,11 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
     <>
       <WindowContents {...props} />
       {cover === undefined ? null : (
-        <BootCover cover={cover} requestStart={props.bridge.daemon.requestStart} />
+        <BootCover
+          cover={cover}
+          requestStart={props.bridge.daemon.requestStart}
+          recovery={<OfflineRestore frameStore={frameStore} />}
+        />
       )}
     </>
   );

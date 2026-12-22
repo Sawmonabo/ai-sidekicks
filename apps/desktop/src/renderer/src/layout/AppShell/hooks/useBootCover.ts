@@ -15,7 +15,7 @@ import {
   serviceBootStageOf,
 } from "#renderer/store/window/main-process-state.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import type { DaemonConnection } from "#shared/daemon/status-topic.js";
+import type { DaemonConnection, MainProcessState } from "#shared/daemon/status-topic.js";
 
 /**
  * What the cover holds: the working indicator with the line saying what main is doing, absent
@@ -29,7 +29,7 @@ export type BootCoverContent =
       /** The line as it is said: a repair's words without its count, which moves every second. */
       readonly spokenLine: string | undefined;
     }
-  | { readonly kind: "notAnswering" };
+  | { readonly kind: "notAnswering"; readonly cannotStart: MainProcessState["cannotStart"] };
 
 /** The boot cover as a window draws it now, and what its fade is settled through. */
 export interface DrawnBootCover {
@@ -52,12 +52,12 @@ export function useBootCover(
   hasServiceAnswered: boolean,
 ): DrawnBootCover | undefined {
   const coverRef = useRef<HTMLDivElement | null>(null);
-  const connection = useWindowStore(frameStore, (state) => state.mainProcessState.connection);
+  const service = useWindowStore(frameStore, (state) => state.mainProcessState);
   const [heldCover, setHeldCover] = useState<HeldCover>(() =>
-    hasServiceAnswered ? GONE_COVER : { state: "covering", content: contentOf(connection) },
+    hasServiceAnswered ? GONE_COVER : { state: "covering", content: contentOf(service) },
   );
   // Followed during render, so the cover never draws one commit behind the report.
-  const followed = followService(heldCover, hasServiceAnswered, connection);
+  const followed = followService(heldCover, hasServiceAnswered, service);
   if (followed !== heldCover) {
     setHeldCover(followed);
   }
@@ -118,7 +118,7 @@ const GONE_COVER: HeldCover = { state: "gone" };
 function followService(
   held: HeldCover,
   hasServiceAnswered: boolean,
-  connection: DaemonConnection,
+  service: MainProcessState,
 ): HeldCover {
   if (held.state !== "covering") {
     return held;
@@ -126,7 +126,7 @@ function followService(
   if (hasServiceAnswered) {
     return { state: "fading", content: held.content };
   }
-  const content = contentOf(connection);
+  const content = contentOf(service);
   return contentsAreEqual(held.content, content) ? held : { state: "covering", content };
 }
 
@@ -135,10 +135,10 @@ function followService(
  * latch is still to take, holds the indicator alone. A link this window never saw up is still
  * being connected to, so it reads as connecting rather than reconnecting.
  */
-function contentOf(connection: DaemonConnection): BootCoverContent {
+function contentOf({ connection, cannotStart }: MainProcessState): BootCoverContent {
   switch (serviceBootStageOf(connection)) {
     case "notAnswering":
-      return { kind: "notAnswering" };
+      return { kind: "notAnswering", cannotStart };
     case "answered":
       return { kind: "working", line: undefined, spokenLine: undefined };
     case "awaitingAnswer": {
@@ -161,7 +161,9 @@ function contentOf(connection: DaemonConnection): BootCoverContent {
 function contentsAreEqual(left: BootCoverContent, right: BootCoverContent): boolean {
   return left.kind === "working" && right.kind === "working"
     ? lineWords(left.line) === lineWords(right.line)
-    : left.kind === right.kind;
+    : left.kind === "notAnswering" &&
+        right.kind === "notAnswering" &&
+        left.cannotStart === right.cannotStart;
 }
 
 function lineWords(line: readonly FigureSentencePart[] | undefined): string | undefined {

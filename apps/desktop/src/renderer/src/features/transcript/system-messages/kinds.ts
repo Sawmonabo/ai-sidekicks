@@ -1,3 +1,5 @@
+import type { WorktreeId } from "@ai-sidekicks/contracts/worktree/lifecycle";
+import type { SessionSweptToCheckoutPayload } from "@ai-sidekicks/contracts/worktree/events";
 import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import {
   AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
@@ -69,6 +71,7 @@ export interface SystemMessageContext {
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
+  readonly sweptFrom?: WorktreeId;
   readonly label: string;
   readonly command?: ProviderPlaceRequest;
   readonly parent?: string;
@@ -128,6 +131,7 @@ export type SystemMessageKind =
   | "provider-restarted"
   | "provider-crash-loop"
   | "settings-ignored"
+  | "swept-to-checkout"
   | "worktree-rebuilt"
   | "captures-left-behind"
   | typeof SEND_FAILED_ROW_TYPE;
@@ -487,6 +491,14 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
         label: settingsIgnoredWords(notice, provider, context.places),
         ...(ref === undefined ? {} : { file: { ref, line: notice.line } }),
       };
+    },
+  },
+  "swept-to-checkout": {
+    wireType: "session.sweptToCheckout",
+    tone: "quiet",
+    read: (row) => {
+      const { worktreeId } = row.payload as unknown as SessionSweptToCheckoutPayload;
+      return { label: "Worktree removed · Moved back to the repo root", sweptFrom: worktreeId };
     },
   },
   "worktree-rebuilt": {

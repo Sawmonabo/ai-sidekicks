@@ -1,0 +1,7 @@
+.meridian-folder-removal {
+  display: flex;
+  gap: var(--meridian-space-2);
+  flex-wrap: wrap;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+}

@@ -22,6 +22,15 @@
 
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type {
+  BackupId,
+  DaemonBackupRestoredPayload,
+  OfflineBackupListing,
+} from "@ai-sidekicks/contracts/daemon/backup";
+import type {
+  DaemonDataEraseResponse,
+  DaemonDataExportStartResponse,
+} from "@ai-sidekicks/contracts/daemon/data";
+import type {
   MachineSettings,
   MachineSettingsChange,
   MachineSettingsReading,
@@ -410,6 +419,31 @@ export interface ServedDaemonCall<Value> {
   readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
 }
 
+/** Main supervises these operations even when the service cannot start. */
+interface ServiceControls {
+  /** Begin a fresh start. The status topic reports how it goes. */
+  requestStart(): Promise<void>;
+  requestStop(): Promise<void>;
+  requestRestart(): Promise<void>;
+  /** Read the configured backups or a picked folder without opening the store. */
+  readBackups(folder?: FilePathRef): Promise<OfflineBackupListing>;
+  /**
+   * Replace the store and restart the service. An offline choice names a picked folder or null
+   * for the configured one. It never stops a service that started in the meantime.
+   */
+  requestRestore(
+    backupId: BackupId,
+    offlineFolder?: FilePathRef | null,
+  ): Promise<DaemonBackupRestoredPayload>;
+  /** Erase the service's data and relaunch the app. */
+  requestErase(): Promise<DaemonDataEraseResponse>;
+}
+
+/** A started export and the permission to reveal its destination, or null on cancel. */
+export type StartedDataExport =
+  | (DaemonDataExportStartResponse & { readonly ref: FilePathRef })
+  | null;
+
 /**
  * The daemon's own wire as the page holds it: its calls, its subscriptions, each opened with the
  * request its method registers, and a pane's typing into a shell. A call the daemon or the client
@@ -417,7 +451,7 @@ export interface ServedDaemonCall<Value> {
  * not send with the app's `request-unsendable` error, and any other failed call, one cut off by a
  * helper that exited among them, with an `Error`.
  */
-export interface DaemonWire {
+export interface DaemonWire extends ServiceControls {
   call<M extends RegisteredDaemonMethod>(
     method: M,
     params: DaemonParams<M>,
@@ -453,11 +487,6 @@ export interface DaemonWire {
     outputSubscriptionId: SubscriptionId,
     onAnswer: (answer: ShellWriteAnswer) => void,
   ): ShellInput;
-  /**
-   * Start the background service again with a full set of attempts: the boot card's `Retry`.
-   * Resolves once main has begun; the service's state reports how the start goes.
-   */
-  requestStart(): Promise<void>;
 }
 
 /**
@@ -507,9 +536,9 @@ export interface UnsentShellWrite {
 
 /**
  * The preload's daemon members, from which the page builds its `DaemonWire`: the port to the
- * client helper, main's status topic, and the boot card's `Retry`.
+ * client helper, main's status topic and the supervisor's controls.
  */
-export interface DaemonPreload {
+export interface DaemonPreload extends ServiceControls {
   /**
    * Ask for a new channel to the client helper. The page's end arrives as a window message whose
    * data is `DAEMON_PORT_MESSAGE`, carrying the port; main hands the other end to the helper, or
@@ -518,11 +547,6 @@ export interface DaemonPreload {
   openPort(): void;
   /** Main's `daemon.status` topic: the current state first, then each new one; it never ends. */
   subscribeStatus(handler: (state: MainProcessState) => void): Unsubscribe;
-  /**
-   * Start the background service again with a full set of attempts: the boot card's `Retry`.
-   * Resolves once main has begun; the service's state reports how the start goes.
-   */
-  requestStart(): Promise<void>;
 }
 
 /**
@@ -540,6 +564,8 @@ export interface PreloadApi {
       options: OpenDialogOptions<Purpose>,
     ): Promise<OpenDialogResults[Purpose]>;
     showSaveDialog(options: SaveDialogOptions): Promise<SaveDialogResult>;
+    /** Pick a new folder and ask the service to export to it. */
+    exportData(): Promise<StartedDataExport>;
     /**
      * A token for a file dropped on the composer. Refused for a `File` the page built itself,
      * which has no path, and for a folder.
@@ -747,10 +773,16 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       openPort: () => stubThrow("daemon.openPort"),
       subscribeStatus: () => stubThrow("daemon.subscribeStatus"),
       requestStart: () => stubThrow("daemon.requestStart"),
+      requestStop: () => stubThrow("daemon.requestStop"),
+      requestRestart: () => stubThrow("daemon.requestRestart"),
+      readBackups: () => stubThrow("daemon.readBackups"),
+      requestRestore: () => stubThrow("daemon.requestRestore"),
+      requestErase: () => stubThrow("daemon.requestErase"),
     },
     native: {
       showOpenDialog: () => stubThrow("native.showOpenDialog"),
       showSaveDialog: () => stubThrow("native.showSaveDialog"),
+      exportData: () => stubThrow("native.exportData"),
       getDroppedFileRef: () => stubThrow("native.getDroppedFileRef"),
       savePastedImage: () => stubThrow("native.savePastedImage"),
       openExternal: () => stubThrow("native.openExternal"),

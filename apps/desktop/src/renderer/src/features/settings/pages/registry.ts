@@ -18,6 +18,7 @@ import { generalControlListOn } from "./general/controls.js";
 import { GeneralPage } from "./general/GeneralPage.js";
 import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
 import { KeyboardPage } from "./keyboard/KeyboardPage.js";
+import { PROJECT_CONTROLS } from "./projects/controls.js";
 import { RegisteredBodyPage } from "./RegisteredBodyPage.js";
 import { VOICE_CONTROLS } from "./providers/controls.js";
 import { RUNTIME_CONTROLS } from "./runtime/controls.js";
@@ -236,7 +237,8 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
       note:
         "Where cloned repositories go, every project attached to this computer, what happens " +
         "after a worktree is made, and the environment rows every process starts with.",
-      render: () => createElement(RegisteredBodyPage, { pageId: "projects" }),
+      controls: Object.values(PROJECT_CONTROLS),
+      body: () => import("./projects/ProjectsPage.js"),
     },
     {
       // A loader, so the page and its sheet stay off the initial import graph: the note and

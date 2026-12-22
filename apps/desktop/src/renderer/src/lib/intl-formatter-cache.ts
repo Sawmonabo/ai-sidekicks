@@ -126,6 +126,7 @@ export type DateTimeStyle =
   | "clockTime"
   | "clockMinute"
   | "weekdayClockMinute"
+  | "monthDay"
   | "monthDayClockMinute"
   | "dateTime"
   | "zonedDateTime"
@@ -139,6 +140,7 @@ const DATE_TIME_STYLES: Readonly<Record<DateTimeStyle, Intl.DateTimeFormatOption
   clockTime: { hour: "numeric", minute: "2-digit", second: "2-digit" },
   clockMinute: { hour: "numeric", minute: "2-digit" },
   weekdayClockMinute: { weekday: "short", hour: "numeric", minute: "2-digit" },
+  monthDay: { month: "short", day: "numeric" },
   monthDayClockMinute: { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" },
   dateTime: { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" },
   zonedDateTime: {

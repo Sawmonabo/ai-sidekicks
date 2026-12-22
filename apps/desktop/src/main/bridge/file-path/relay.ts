@@ -12,6 +12,7 @@
 // the verbs `FILE_PATH_METHODS` names, so a window call that carries no path never reaches main,
 // and for a mint on a frame or transcript page only where `mayOfferPathsToOpen` finds one may sit.
 
+import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import nodePath from "node:path";
 
@@ -57,6 +58,7 @@ const FORM_READ = WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.read"].me
 const FORM_FOLDERS: readonly RequestPathMember[] = [
   { location: ["paths", "*", "path"], purpose: "folder" },
 ];
+const MOUNT_READ = REPO_METHOD_DESCRIPTORS["repoMount.read"].method;
 const CLONE_PREVIEW = REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method;
 const CLONE_START = REPO_METHOD_DESCRIPTORS["project.clone.start"].method;
 
@@ -106,6 +108,7 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
 /** The reply members that grant a path for one operation, by verb. */
 const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new Map([
   [CLONE_PREVIEW, [["folder"]]],
+  [MOUNT_READ, [["canonicalRoot"]]],
   [
     PROVIDER_METHOD_DESCRIPTORS["provider.standingRule.list"].method,
     [["ignored", "*", "openPath"]],
@@ -223,13 +226,15 @@ export function mintTokensForPaths(
   const sessionId = isPlainObject(params)
     ? (params["sessionId"] as SessionId | undefined)
     : undefined;
+  const mount = method === MOUNT_READ ? (value as RepoMountReadResponse) : undefined;
+  const location = typeof mount?.place === "object" ? mount.place : sessionId;
   const refsByPath = new Map<string, FilePathRef>();
   for (const path of offeredPaths(method, value)) {
     if (typeof path === "string" && isAbsolutePath(path) && !refsByPath.has(path)) {
       const purpose = method === CLONE_PREVIEW ? "clone" : method === FORM_READ ? "folder" : "open";
       refsByPath.set(
         path,
-        filePathRefs.mint(owner, purpose, path, purpose === "open" ? sessionId : undefined),
+        filePathRefs.mint(owner, purpose, path, purpose === "open" ? location : undefined),
       );
     }
   }

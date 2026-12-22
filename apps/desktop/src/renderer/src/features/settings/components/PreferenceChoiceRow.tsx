@@ -44,6 +44,8 @@ export interface PreferenceChoiceRowProps {
   readonly defaultOption: PreferenceChoiceOption;
   /** True while a write for this key is in flight. The choice stops taking picks. */
   readonly isPending?: boolean | undefined;
+  /** Extra guidance that belongs on the choice itself. */
+  readonly tooltip?: string;
   readonly onChoose: (value: string) => void;
 }
 
@@ -63,6 +65,8 @@ export function PreferenceChoiceRow(props: PreferenceChoiceRowProps): React.JSX.
       renderControl={(describedBy) => (
         <select
           id={selectId}
+          title={props.tooltip}
+          aria-description={props.tooltip}
           className="meridian-form__input"
           aria-describedby={describedBy}
           value={props.value}

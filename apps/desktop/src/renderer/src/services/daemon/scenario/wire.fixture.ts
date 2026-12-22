@@ -30,6 +30,7 @@ import type {
   Unsubscribe,
 } from "#shared/preload-api.js";
 import type { ScenarioEngine } from "../engine.fixture.js";
+import { refuseAbsentCapability } from "../refusal.fixture.js";
 import { resolveScriptedReply } from "../scripted/reply.fixture.js";
 import { subscribeToScenario } from "./subscriptions.fixture.js";
 import {
@@ -140,6 +141,11 @@ export function createFixtureDaemon(scenarioEngine: ScenarioEngine): DaemonWire 
         onAnswer({ kind: "closed" });
       },
     }),
+    requestStop: () => refuseAbsentCapability("daemon.requestStop"),
+    requestRestart: () => refuseAbsentCapability("daemon.requestRestart"),
+    readBackups: () => refuseAbsentCapability("daemon.readBackups"),
+    requestRestore: () => refuseAbsentCapability("daemon.requestRestore"),
+    requestErase: () => refuseAbsentCapability("daemon.requestErase"),
     requestStart: async () => {
       // A scenario's daemon always answers, so there is no service to start.
     },

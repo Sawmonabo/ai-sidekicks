@@ -4,6 +4,7 @@
 
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
+import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
 
 import type { ClientHelperAddon } from "./addon.js";
@@ -16,6 +17,21 @@ export async function answerServiceAsk(
 ): Promise<ClientHelperServiceAnswer> {
   try {
     switch (ask.kind) {
+      case "daemon.startScheduled":
+        return {
+          kind: "daemon.scheduled",
+          askId: ask.askId,
+          didStart: await addon.instance.startScheduledService(ask.program),
+        };
+      case "daemon.whileSignedOut":
+        return {
+          kind: "daemon.signedOutStatus",
+          askId: ask.askId,
+          status: ((await addon.instance.whileSignedOut()) as WhileSignedOut | null) ?? undefined,
+        };
+      case "banner.withdraw":
+        await addon.instance.withdrawBanner(ask.momentId);
+        return { kind: "banner.withdrawn", askId: ask.askId };
       case "daemon.end":
         return {
           kind: "daemon.ended",
@@ -27,6 +43,12 @@ export async function answerServiceAsk(
           kind: "daemon.ended",
           askId: ask.askId,
           outcome: await addon.endDaemonProcess(JSON.stringify(ask.identity)),
+        };
+      case "daemon.waitForErase":
+        return {
+          kind: "daemon.ended",
+          askId: ask.askId,
+          outcome: await addon.waitForDaemonErase(JSON.stringify(ask.identity)),
         };
       case "process.identityRead":
         return processIdentityAnswer(addon, ask.askId, ask.processId);

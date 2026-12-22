@@ -40,6 +40,8 @@ pub struct WorktreeRemovedListRequest {
 pub struct RemovedWorktree {
     /// The kept worktree.
     pub removed_worktree_id: RemovedWorktreeId,
+    /// The tree named on each swept session's flow row.
+    pub original_worktree_id: WorktreeId,
     /// Its project.
     pub project_id: ProjectId,
     /// The tree's name.

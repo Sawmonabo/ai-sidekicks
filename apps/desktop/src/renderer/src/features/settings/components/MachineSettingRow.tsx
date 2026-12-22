@@ -10,6 +10,7 @@ import { useState, type ReactNode } from "react";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { MachineSettingsMember } from "#renderer/services/machine-settings/snapshot.js";
 import type { SettingsControl } from "../types.js";
@@ -30,6 +31,8 @@ export interface MachineSettingRowProps {
   readonly descriptionLines: readonly ReactNode[];
   /** Whether the page's one loading delay has run out, so the unread row reads `Loading…`. */
   readonly isPastLoadingDelay: boolean;
+  /** Include project or place details, when a setting's refusal names one. */
+  readonly renderWriteRefusal?: (refusal: ExtendedRefusal) => ReactNode;
   /** Draws the control's own row, once the file has been read. */
   readonly renderControlRow: () => ReactNode;
 }
@@ -82,7 +85,9 @@ export function MachineSettingRow(props: MachineSettingRowProps): React.JSX.Elem
   return (
     <>
       {props.renderControlRow()}
-      {writeRefusal === undefined ? null : (
+      {writeRefusal === undefined ? null : props.renderWriteRefusal !== undefined ? (
+        props.renderWriteRefusal(writeRefusal)
+      ) : (
         <InlineRefusal
           code={writeRefusal.code}
           detail={writeRefusal.detail}

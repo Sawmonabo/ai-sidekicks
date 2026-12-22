@@ -3,7 +3,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useLayoutEffect, useRef, useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { MICROS_PER_DOLLAR } from "#renderer/lib/wire/figures.js";
+import { limitInput, limitRequirement, readSessionLimit } from "#renderer/lib/wire/limits.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -27,8 +27,7 @@ export function LimitRow({
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const dollars = limit.kind === "spend";
-  const initial =
-    limit.value === null ? "" : String(limit.value / (dollars ? MICROS_PER_DOLLAR : 1));
+  const initial = limitInput(limit.kind, limit.value);
   const [draft, setDraft] = useState<string>();
   const [error, setError] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -62,21 +61,9 @@ export function LimitRow({
 
   const save = async (): Promise<void> => {
     if (draft === undefined || saving) return;
-    const text = draft.trim();
-    const value =
-      text === "" ? null : dollars ? Math.round(Number(text) * MICROS_PER_DOLLAR) : Number(text);
-    if (
-      value !== null &&
-      (!Number.isSafeInteger(value) ||
-        (dollars
-          ? !/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/u.test(text)
-          : !/^\d+$/u.test(text) || value < 1))
-    ) {
-      setError(
-        dollars
-          ? "Enter a dollar amount of zero or more with up to six decimal places"
-          : "Enter a whole number of 1 or more",
-      );
+    const value = readSessionLimit(limit.kind, draft);
+    if (value === undefined) {
+      setError(limitRequirement(limit.kind));
       return;
     }
     setError(undefined);

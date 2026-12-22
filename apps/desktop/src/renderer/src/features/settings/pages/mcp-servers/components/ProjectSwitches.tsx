@@ -19,7 +19,7 @@ import {
   attachedProjectsOf,
   ProjectListStatus,
   type ProjectListReading,
-} from "./ProjectListStatus.js";
+} from "#renderer/features/settings/components/ProjectListStatus.js";
 
 /**
  * A switch under `On in each project` once per project attached to this computer, each named for

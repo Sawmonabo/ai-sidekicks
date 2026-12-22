@@ -36,10 +36,10 @@ use crate::row_guards::COMMON_DIR_METADATA_PATH;
 // it, and no `head_commit` until the copy's state is read.
 const INSERT_PENDING_SQL: &str = "INSERT INTO removed_worktrees (
     id, mount_id, project_id, created_by_session_id, worktree_name, original_path, kept_path,
-    branch, base_ref
+    branch, base_ref, original_worktree_id
   )
   SELECT @id, repo_mounts.id, repo_mounts.project_id, @created_by_session_id, @worktree_name,
-         @original_path, @kept_path, @branch, @base_ref
+         @original_path, @kept_path, @branch, @base_ref, @original_worktree_id
     FROM repo_mounts
    WHERE repo_mounts.id = @mount_id";
 
@@ -99,7 +99,8 @@ const REMOVED_WORKTREE_COLUMNS: &str = "kept.id, kept.mount_id, kept.project_id,
   kept.created_by_session_id, kept.worktree_name, kept.original_path, kept.kept_path, kept.branch,
   kept.is_on_branch, kept.base_ref, kept.head_commit, kept.record_folder, kept.removed_at,
   kept.size_bytes, kept.size_read_at, kept.restored_worktree_id, kept.restoring_to,
-  kept.restoring_record, kept.restoring_branch, kept.restoring_branch_commit, mount.place";
+  kept.restoring_record, kept.restoring_branch, kept.restoring_branch_commit, mount.place,
+  kept.original_worktree_id";
 
 const LISTED_FROM: &str = "FROM removed_worktrees AS kept
   JOIN repo_mounts AS mount ON mount.id = kept.mount_id";
@@ -195,6 +196,8 @@ pub(crate) struct KeptWorktreeRecord {
 pub(crate) struct RemovedWorktreeRow {
     /// The kept copy.
     pub(crate) removed_worktree_id: RemovedWorktreeId,
+    /// The original tree, also named on every session swept out of it.
+    pub(crate) original_worktree_id: WorktreeId,
     /// The mount the discard was made on.
     pub(crate) mount_id: RepoMountId,
     /// Its project.
@@ -260,6 +263,7 @@ pub(crate) fn insert_pending_statement(record: &KeptWorktreeRecord) -> WriteStat
                 "@created_by_session_id",
                 record.worktree.created_by_session_id.text().as_str(),
             ),
+            text_binding("@original_worktree_id", record.worktree.id.text().as_str()),
             text_binding("@worktree_name", &worktree_name),
             text_binding("@original_path", fs_root),
             text_binding("@kept_path", &record.kept_folder.to_string_lossy()),
@@ -581,6 +585,7 @@ fn removed_worktree_of(row: &Row<'_>) -> rusqlite::Result<RemovedWorktreeRow> {
         restored_worktree_id: optional_text_column(row, 15, |text| WorktreeId::new(&text))?,
         put_back_mark,
         place: place_column(row, 20)?,
+        original_worktree_id: text_column(row, 21, |text| WorktreeId::new(&text))?,
     })
 }
 

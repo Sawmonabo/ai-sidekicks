@@ -6,6 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 
+import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { FilePathRef } from "#shared/preload-api.js";
 
@@ -36,20 +37,20 @@ export class FilePathRefs {
     owner: FilePathRefOwner,
     purpose: FilePathPurpose,
     path: string,
-    sessionId?: SessionId,
+    location?: SessionId | WslPlace,
   ): FilePathRef {
     if (owner.isDestroyed()) {
       throw new Error("The window asking for a file reference has closed.");
     }
     const page = this.#pageOf(owner);
-    const key = mintKey(purpose, path, sessionId);
+    const key = JSON.stringify([purpose, location, path]);
     const known = page.refsByMintKey.get(key);
     if (known !== undefined) {
       return known;
     }
     const ref = randomUUID() as FilePathRef;
     page.refsByMintKey.set(key, ref);
-    page.mintsByRef.set(ref, { purpose, path, sessionId });
+    page.mintsByRef.set(ref, { purpose, path, location });
     return ref;
   }
 
@@ -62,11 +63,11 @@ export class FilePathRefs {
     return this.#require(owner, ref, purpose).path;
   }
 
-  /** An offered file belongs to its session's place, even where another holds the same path. */
+  /** An offered path belongs to its session or the distribution of the project that owns it. */
   public requireOpen(
     owner: FilePathRefOwner,
     ref: unknown,
-  ): { readonly path: string; readonly sessionId: SessionId | undefined } {
+  ): { readonly path: string; readonly location: SessionId | WslPlace | undefined } {
     return this.#require(owner, ref, "open");
   }
 
@@ -107,12 +108,7 @@ interface PageTokens {
     {
       readonly purpose: FilePathPurpose;
       readonly path: string;
-      readonly sessionId: SessionId | undefined;
+      readonly location: SessionId | WslPlace | undefined;
     }
   >;
-}
-
-// Neither a purpose nor a session id can contain the separator.
-function mintKey(purpose: FilePathPurpose, path: string, sessionId: SessionId | undefined): string {
-  return `${purpose}\0${sessionId ?? ""}\0${path}`;
 }

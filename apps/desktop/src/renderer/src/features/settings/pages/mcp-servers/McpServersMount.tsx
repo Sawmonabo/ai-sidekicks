@@ -12,11 +12,7 @@ import { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
 import { unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
-import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
-import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
-import { projectLists } from "#renderer/store/projects/list.js";
-import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import { useSettingsProjects } from "../../hooks/useSettingsProjects.js";
 import { McpServersPage, type McpServerOperations } from "./McpServersPage.js";
 
 /** The MCP servers page, its verbs answered by the daemon this window's bridge reaches. */
@@ -24,14 +20,7 @@ export function McpServersMount(): ReactNode {
   const bridge = usePlatformBridge();
   // Held per bridge: the page restarts its inventory read when the operations change.
   const operations = useMemo(() => mcpServerOperationsOver(bridge), [bridge]);
-  const sessionDirectory = useSessionDirectory(sessionDirectoryFeedFor(bridge));
-  const projectListFeed = projectListFeedFor(bridge);
-  const projects = {
-    state: useProjectList(projectListFeed),
-    readAgain: () => {
-      projectLists.reread(projectListFeed);
-    },
-  };
+  const { projects, sessionDirectory } = useSettingsProjects(bridge);
   return (
     <McpServersPage
       bridge={bridge}

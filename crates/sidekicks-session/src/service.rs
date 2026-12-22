@@ -99,6 +99,8 @@ const SELECT_TAGS_SQL: &str =
 // provider warning, whose count the session keeps. A crash loop, a restart and an ignored settings
 // file are rows of the conversation, read from the log like any row.
 static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
+    let worktree_created = SessionEventType::WorktreeCreated.as_str();
+    let readable_tree = readable_event_sql("tree");
     let control_changed = SessionEventType::TerminalControlChanged.as_str();
     let session_created = SessionEventType::SessionCreated.as_str();
     let run_queued = SessionEventType::AgentRunQueued.as_str();
@@ -123,6 +125,12 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
     SELECT sequence
       FROM session_events
      WHERE session_id = @session_id AND type = '{session_created}'
+    UNION ALL
+    SELECT MAX(sequence)
+      FROM session_events AS tree
+     WHERE session_id = @session_id AND type = '{worktree_created}'
+       AND {readable_tree}
+       AND json_extract(payload, '$.restoredFrom') IS NULL
     UNION ALL
     SELECT sequence
       FROM session_events

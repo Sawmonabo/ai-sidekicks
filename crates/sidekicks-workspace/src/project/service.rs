@@ -45,9 +45,11 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::git::branch_name_pattern::{
-    BranchPatternProject, find_machine_branch_pattern_refusal, find_project_branch_pattern_refusal,
+    BranchNamePatternValues, BranchPatternProject, fill_branch_name_pattern,
+    find_machine_branch_pattern_refusal, find_project_branch_pattern_refusal,
 };
 use crate::git::process::{GitError, GitRunner};
+use crate::git::worktree::naming::{short_id_of, suggest_tail_for};
 use crate::machine_settings::MachineSettingsReader;
 use crate::project::list_feed::ProjectListFeed;
 use crate::project::records::{ProjectReadError, ProjectRecords};
@@ -418,6 +420,26 @@ impl ProjectService {
         });
         self.edit_column(project_id, UPDATE_BRANCH_PATTERN_SQL, value)
             .await
+    }
+
+    /// Fills the saved pattern as creation would. Fails if the latest session cannot be read.
+    pub async fn preview_branch_pattern(
+        &self,
+        pattern: &BranchNamePattern,
+    ) -> Result<Option<String>, ProjectServiceError> {
+        let Some((id, words)) = self.records.newest_session().await? else {
+            return Ok(None);
+        };
+        let title = suggest_tail_for(&words);
+        Ok((!title.is_empty()).then(|| {
+            fill_branch_name_pattern(
+                pattern.as_str(),
+                BranchNamePatternValues {
+                    session: &short_id_of(&id),
+                    title: &title,
+                },
+            )
+        }))
     }
 
     /// Why the machine's `pattern` cannot be saved, or `None` when it can: git's branch-name rule

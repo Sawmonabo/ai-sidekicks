@@ -17,6 +17,21 @@
 // while a dispatch is outstanding is not that, since the outstanding dispatch is a fact they
 // hold.
 
+import { DAEMON_STOP_STEP_PHRASES } from "@ai-sidekicks/contracts/daemon/service-status";
+import {
+  DAEMON_MACHINE_KEY_ACTIONS,
+  DAEMON_MACHINE_KEY_STATES,
+  DAEMON_SECRETS_ACCESS,
+  DAEMON_SECRETS_ACTIONS,
+  DAEMON_SECRETS_CHIP,
+  DAEMON_SECRETS_PLAIN,
+  DAEMON_SECRETS_SEALED,
+  DAEMON_SECRETS_SYSTEM_KEY,
+  DAEMON_SECRETS_UNOPENED,
+  DAEMON_STOP_INTENT_FAILED,
+  type DaemonSecretsFile,
+  type DaemonStatusReadResponse,
+} from "@ai-sidekicks/contracts/daemon/status";
 import { Button } from "@base-ui/react/button";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 
@@ -31,7 +46,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { codeWords } from "#renderer/lib/code-words.js";
-import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
+import { NOT_ANSWERING_MESSAGE, type ServiceCannotStop } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_DAEMON_NOTICE } from "#renderer/store/window/main-process-state.js";
 import {
   formatExactPercent,
@@ -43,6 +58,7 @@ import {
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { SettingsFact } from "../../components/SettingsFact.js";
 import type { SettingsPageContext } from "../../types.js";
+import { TerminalDisconnectNotice } from "./TerminalDisconnectNotice.js";
 import type { DaemonOperations, DaemonStatusReading } from "./daemon-status-read.js";
 import { useDaemonStatus } from "./hooks/useDaemonStatus.js";
 import {
@@ -103,9 +119,10 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
     props.operations,
   );
   const { reading, checkAgain } = status;
+  const showsSecretsNotice = mainProcessState.whileSignedOut === "turnedOffInLoginItems";
   const statusRegion = useMemo(
-    () => renderStatusRegion(reading, checkAgain, clock, clockLocale),
-    [checkAgain, clock, clockLocale, reading],
+    () => renderStatusRegion(reading, checkAgain, clock, clockLocale, showsSecretsNotice),
+    [checkAgain, clock, clockLocale, reading, showsSecretsNotice],
   );
   const askToConfirm = (pressed: DaemonControl): void => {
     setControlRefusal(undefined);
@@ -114,10 +131,12 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
 
   return (
     <>
-      <section className="meridian-settings-page__block">
-        <h3 className="meridian-settings-page__section-head">Reported status</h3>
-        {statusRegion}
-      </section>
+      {mainProcessState.cannotStart === undefined ? (
+        <section className="meridian-settings-page__block">
+          <h3 className="meridian-settings-page__section-head">Reported status</h3>
+          {statusRegion}
+        </section>
+      ) : null}
 
       <section className="meridian-settings-page__block">
         <h3 className="meridian-settings-page__section-head">Restart or stop it</h3>
@@ -160,7 +179,15 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
             },
           )
         )}
-        {controlRefusal === undefined ? (
+        {mainProcessState.cannotStop !== undefined ? (
+          <AnnouncedLine
+            element="p"
+            className="meridian-settings-page__state"
+            words={describeFailedStop(mainProcessState.cannotStop)}
+            politeness="assertive"
+            attempt={mainProcessState.cannotStop}
+          />
+        ) : controlRefusal === undefined ? (
           renderControlSettlement(settlement)
         ) : (
           <InlineRefusal {...controlRefusal} />
@@ -181,6 +208,7 @@ function renderStatusRegion(
   checkAgain: () => void,
   clock: Clock,
   clockLocale: string,
+  showsSecretsNotice: boolean,
 ): ReactNode {
   switch (reading.phase) {
     case "reading":
@@ -220,6 +248,7 @@ function renderStatusRegion(
                 clockLocale,
               )}
             </SettingsFact>
+            {renderServiceNotices(reading.status, showsSecretsNotice)}
           </dl>
           <TryAgainButton word="Check again" onPress={checkAgain} />
         </>
@@ -234,6 +263,83 @@ function renderStatusRegion(
         />
       );
   }
+}
+
+function describeFailedStop(failure: ServiceCannotStop): string {
+  switch (failure.reason) {
+    case "stopIntent":
+      return `Could not stop. The background service ${DAEMON_STOP_INTENT_FAILED}.`;
+    case "stillStopping":
+      return `Could not stop. The background service is still ${DAEMON_STOP_STEP_PHRASES[failure.step]}.`;
+    case "notEnded":
+      return `Could not stop. ${failure.error}`;
+  }
+}
+
+function renderServiceNotices(
+  status: DaemonStatusReadResponse,
+  showsSecretsNotice: boolean,
+): ReactNode {
+  const { machineKey, secretsFile } = status;
+  const keys = machineKey === undefined ? undefined : DAEMON_MACHINE_KEY_STATES[machineKey.state];
+  const action =
+    machineKey?.state === "notMinted" && machineKey.cause !== undefined
+      ? DAEMON_MACHINE_KEY_ACTIONS[machineKey.cause]
+      : keys?.action;
+  return (
+    <>
+      {status.appToolsFailure === undefined ? null : (
+        <SettingsFact term="App tools">
+          Couldn&apos;t start · <WireFigure value={status.appToolsFailure} />
+        </SettingsFact>
+      )}
+      {status.wsl?.map(({ distro, rollback }) =>
+        rollback === undefined ? null : (
+          <SettingsFact term={`${distro} (WSL)`} key={distro}>
+            <div>
+              Could not start <WireFigure value={rollback.attempted} /> ·{" "}
+              <WireFigure value={rollback.reason} />
+            </div>
+            <div>
+              Back on <WireFigure value={rollback.restored} />
+            </div>
+          </SettingsFact>
+        ),
+      )}
+      {keys === undefined ? null : (
+        <SettingsFact term="Keys for other devices">
+          {keys.description}
+          {action == null ? null : <div>{action}</div>}
+        </SettingsFact>
+      )}
+      {secretsFile === undefined ? null : (
+        <>
+          {showsSecretsNotice ? null : renderSecretsNotice(secretsFile)}
+          <SettingsFact term="File">
+            <WireFigure value={secretsFile.path} />
+          </SettingsFact>
+        </>
+      )}
+    </>
+  );
+}
+
+function renderSecretsNotice(file: DaemonSecretsFile): ReactNode {
+  if (file.protection === "plain") {
+    return <SettingsFact term={DAEMON_SECRETS_PLAIN}>{DAEMON_SECRETS_ACCESS}</SettingsFact>;
+  }
+  if (file.cannotOpen !== undefined) {
+    return (
+      <SettingsFact term={DAEMON_SECRETS_UNOPENED}>
+        {DAEMON_SECRETS_ACTIONS[file.cannotOpen]}
+      </SettingsFact>
+    );
+  }
+  return (
+    <SettingsFact term={DAEMON_SECRETS_SEALED}>
+      {file.protection === "sealedWithChip" ? DAEMON_SECRETS_CHIP : DAEMON_SECRETS_SYSTEM_KEY}
+    </SettingsFact>
+  );
 }
 
 // The memory reading as `renderUsageReading` takes it: scaled, its whole byte count where scaled.
@@ -290,6 +396,7 @@ function renderControlConfirm(
         <p>{copy.question}</p>
         <p className="meridian-settings-page__aside">{copy.line}</p>
       </AnnouncedLine>
+      {control === "stop" ? <TerminalDisconnectNotice /> : null}
       <div className="meridian-settings-page__actions">
         <Button
           className={

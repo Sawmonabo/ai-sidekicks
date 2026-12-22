@@ -18,10 +18,15 @@ import {
   CLOUD_TASK_STREAM,
   PREVIEW_PAGE_STREAM,
   PREVIEW_SERVER_STREAM,
+  BACKUP_NOTICE_STREAM,
   MCP_NOTICE_STREAM,
   PRESENCE_EVENT_STREAM,
   GIT_ACTION_STREAM,
+  DATA_EXPORT_STREAM,
+  RETENTION_STREAM,
   WORKING_FOLDER_STREAM,
+  WORKTREE_COPY_STREAM,
+  WORKTREE_SETUP_STREAM,
   PROJECT_CLONE_STREAM,
   PROJECT_LIST_STREAM,
   PROVIDER_ACCOUNT_NOTICE_STREAM,
@@ -144,6 +149,7 @@ export type SessionEventStream =
 
 /** A stream that delivers the machine's notices. */
 export type MachineNoticeStreamName =
+  | typeof BACKUP_NOTICE_STREAM
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
@@ -155,7 +161,11 @@ export type MachineNoticeStreamName =
   | typeof ATTENTION_STREAM
   | typeof PROJECT_LIST_STREAM
   | typeof GIT_ACTION_STREAM
+  | typeof RETENTION_STREAM
+  | typeof DATA_EXPORT_STREAM
   | typeof WORKING_FOLDER_STREAM
+  | typeof WORKTREE_SETUP_STREAM
+  | typeof WORKTREE_COPY_STREAM
   | typeof PROJECT_CLONE_STREAM;
 
 /** One stream this table routes: every daemon stream the app opens but the settings feed. */
@@ -167,6 +177,8 @@ export type SessionEventStreamName = Exclude<DaemonStream, typeof MACHINE_SETTIN
  */
 export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, SessionEventStream>> =
   Object.freeze({
+    [RETENTION_STREAM]: Object.freeze({ scope: "machine-notices" } satisfies SessionEventStream),
+    [DATA_EXPORT_STREAM]: Object.freeze({ scope: "machine-notices" } satisfies SessionEventStream),
     [SESSION_EVENT_STREAM]: Object.freeze({
       scope: "whole-session",
     } satisfies SessionEventStream),
@@ -180,6 +192,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     } satisfies SessionEventStream),
     [PRESENCE_EVENT_STREAM]: Object.freeze({
       scope: "machine-presence",
+    } satisfies SessionEventStream),
+    [BACKUP_NOTICE_STREAM]: Object.freeze({
+      scope: "machine-notices",
     } satisfies SessionEventStream),
     [MCP_NOTICE_STREAM]: Object.freeze({
       scope: "machine-notices",
@@ -215,6 +230,12 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [WORKING_FOLDER_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [WORKTREE_SETUP_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [WORKTREE_COPY_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [PROJECT_CLONE_STREAM]: Object.freeze({

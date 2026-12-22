@@ -175,6 +175,7 @@ CREATE UNIQUE INDEX idx_worktrees_active_branch ON worktrees(repo_mount_id, bran
 -- and the pins (Spec-008 §State And Data Implications).
 CREATE TABLE removed_worktrees (
   id              TEXT PRIMARY KEY,
+  original_worktree_id TEXT NOT NULL,        -- identifies a swept session’s copy even if a later tree reuses its path
   mount_id        TEXT NOT NULL REFERENCES repo_mounts(id),
   project_id      TEXT NOT NULL,              -- the project record the worktree belonged to
   created_by_session_id TEXT NOT NULL,        -- the session that made the worktree, carried to the tree a put-back makes

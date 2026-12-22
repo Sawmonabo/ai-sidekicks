@@ -242,6 +242,26 @@ pub struct ProjectEnvironmentUpdateRequest {
     pub environment_rows: Vec<EnvironmentRow>,
 }
 
+/// A machine pattern to illustrate using the most recently created session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProjectBranchPatternPreviewRequest {
+    /// The pattern as saved.
+    pub pattern: BranchNamePattern,
+}
+
+/// The branch the pattern would make, absent until a session has usable title words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProjectBranchPatternPreviewResponse {
+    /// The name before any collision suffix.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<String>")]
+    pub name: Option<String>,
+}
+
 /// `project.branchPattern.update`: the project's own branch pattern, or `null` to return the
 /// project to the machine's pattern. A pattern git refuses, or one that clashes with a branch in
 /// the repository, is refused and nothing is written.
@@ -274,6 +294,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectStateChangeRequest>(),
         Definition::read::<ProjectSetupUpdateRequest>(),
         Definition::read::<ProjectEnvironmentUpdateRequest>(),
+        Definition::read::<ProjectBranchPatternPreviewRequest>(),
+        Definition::read::<ProjectBranchPatternPreviewResponse>(),
         Definition::read::<ProjectBranchPatternUpdateRequest>(),
     ],
     constants: TS_CONSTANTS,

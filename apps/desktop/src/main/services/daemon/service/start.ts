@@ -3,6 +3,7 @@
 // the service, its runs and its shells keep running when the app quits, is killed, or crashes.
 // Main reaches it only through its socket, and ends it only through the client's ending.
 
+import { ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { startDetachedProgram } from "#main/operating-system/detached.js";
 
 import type { ServiceProgram } from "./program.js";
@@ -12,9 +13,6 @@ export const EXTERNALLY_MANAGED_SERVICE_ENV = "SIDEKICKS_SERVICE_EXTERNALLY_MANA
 
 /** The test harness's private service home. Passed separately from account and shell settings. */
 export const ISOLATED_HOME_ENV = "SIDEKICKS_ISOLATED_HOME";
-
-/** The daemon's mode for a temporary home and file-backed credentials. */
-export const ISOLATED_SERVICE_MODE = "isolated-service";
 
 /** A missing home on an externally managed test launch must fail private-home validation. */
 export function isolatedServiceHome(environment: NodeJS.ProcessEnv): string | undefined {

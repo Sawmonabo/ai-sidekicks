@@ -494,6 +494,7 @@ impl RemovedWorktreeStore {
         };
         Ok(Some(RemovedWorktree {
             removed_worktree_id: row.removed_worktree_id,
+            original_worktree_id: row.original_worktree_id,
             project_id: row.project_id,
             name: row.worktree_name,
             branch: row.branch,

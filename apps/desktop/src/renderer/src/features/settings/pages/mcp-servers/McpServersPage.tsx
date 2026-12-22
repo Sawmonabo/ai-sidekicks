@@ -58,7 +58,10 @@ import {
   type SendMcpToolOverride,
   type SendMcpUpsert,
 } from "./mutation.js";
-import { attachedProjectsOf, type ProjectListReading } from "./components/ProjectListStatus.js";
+import {
+  attachedProjectsOf,
+  type ProjectListReading,
+} from "#renderer/features/settings/components/ProjectListStatus.js";
 import type { RetainedValues } from "./components/AddServerForm.js";
 import { ServerAdding } from "./components/ServerAdding.js";
 import { ServerDetail } from "./components/ServerDetail.js";

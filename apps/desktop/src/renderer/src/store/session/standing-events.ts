@@ -1,8 +1,8 @@
 // The newest event of each kind a standing fact is read from, held apart from the window: a shell's
 // newest change of holder, each event that brought an agent into the session, each agent's newest
-// switch of provider binding, a pending working-folder move, each distinct provider warning and
-// the most recent provider update until the next user message. The
-// window lets go of rows far from the reader and the tail detaches, but these facts stand until a
+// switch of provider binding, a pending working-folder move, the latest worktree setup,
+// each distinct provider warning and the most recent provider update until the next user message.
+// The window releases distant rows and the tail detaches, but these facts stand until a
 // newer event of the same kind and subject replaces them, so the store keeps the events and every
 // reader folds them as it would the log.
 //
@@ -112,6 +112,10 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
         ? JSON.stringify([notice.source, notice.text, notice.details])
         : undefined;
     }
+    case "worktree.created":
+      return payloadOf(event, "worktree.created")?.restoredFrom === undefined
+        ? UNNAMED_SUBJECT
+        : undefined;
     case SESSION_CREATED_EVENT_KIND:
     case PENDING_WORKING_FOLDER_EVENT_KIND:
       return UNNAMED_SUBJECT;

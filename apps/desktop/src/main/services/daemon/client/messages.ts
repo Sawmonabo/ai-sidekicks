@@ -12,6 +12,7 @@ import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonr
 import type { PreviewPageHostMethodTypes } from "@ai-sidekicks/contracts/preview/page-host";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
+import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
 
@@ -34,6 +35,9 @@ export interface ClientHelperFacts {
 
 /** Main's asks that end the service or read a process's identity, each answered by its `askId`. */
 export type ClientHelperServiceAsk =
+  | { readonly kind: "daemon.startScheduled"; readonly askId: number; readonly program: string }
+  | { readonly kind: "daemon.whileSignedOut"; readonly askId: number }
+  | { readonly kind: "banner.withdraw"; readonly askId: number; readonly momentId: string }
   | {
       /** End the service through the client's one ending. */
       readonly kind: "daemon.end";
@@ -43,8 +47,8 @@ export type ClientHelperServiceAsk =
       readonly presentsToken: boolean;
     }
   | {
-      /** End the service process `identity` names at once, as one that stopped answering. */
-      readonly kind: "daemon.endProcess";
+      /** Only an unresponsive service is signaled. An erase must finish on its own. */
+      readonly kind: "daemon.endProcess" | "daemon.waitForErase";
       readonly askId: number;
       readonly identity: ProcessIdentity;
     }
@@ -52,6 +56,13 @@ export type ClientHelperServiceAsk =
 
 /** The helper's answer to one of main's service asks. */
 export type ClientHelperServiceAnswer =
+  | { readonly kind: "daemon.scheduled"; readonly askId: number; readonly didStart: boolean }
+  | {
+      readonly kind: "daemon.signedOutStatus";
+      readonly askId: number;
+      readonly status: WhileSignedOut | undefined;
+    }
+  | { readonly kind: "banner.withdrawn"; readonly askId: number }
   | { readonly kind: "daemon.ended"; readonly askId: number; readonly outcome: DaemonEndingOutcome }
   /** Answering the ask threw, with the failure's words. */
   | { readonly kind: "service.askFailed"; readonly askId: number; readonly error: string }

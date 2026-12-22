@@ -1,191 +1,128 @@
 import "./MountedFolderList.css";
 
-import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { WorktreeCopy } from "@ai-sidekicks/contracts/worktree/copy-progress";
+import type { RemovedWorktree } from "@ai-sidekicks/contracts/worktree/removed";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
+import { ProjectRemoval } from "#renderer/features/settings/components/ProjectRemoval.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
-import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
-import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
-import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import type { SettingsPageContext } from "#renderer/features/settings/types.js";
-import { MountedFolderRow } from "./MountedFolderRow.js";
-import { type PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
-import {
-  createMountInventoryRead,
-  type MountInventory,
-  type MountInventoryCalls,
-  type UnreadMounts,
-} from "./mount-inventory/read.js";
+import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
+import type { FolderInventory } from "./inventory.js";
+import { MountedFolderRow, WorktreeRemoval } from "./MountedFolderRow.js";
+import { KeptWorktreeRow } from "./KeptWorktreeRow.js";
 
-/**
- * The list itself: the session's mounts, read and kept current.
- *
- * Its own component because the read's lifetime is this component's: built on the session
- * it reads, started in an effect, and disposed when the pane leaves.
- */
+/** Put each project's kept copies after its live trees. Detached copies stay reachable too. */
 export function MountedFolderList(props: {
-  readonly bridge: SettingsPageContext["bridge"];
-  readonly calls: MountInventoryCalls;
-  readonly sessionId: string;
-  readonly sessionStore: SettingsPageContext["retainedSessionStore"];
+  readonly bridge: PlatformBridge;
+  readonly projects: readonly ProjectListEntry[];
+  readonly sessionDirectory: SessionDirectoryState;
+  readonly inventory: FolderInventory | undefined;
+  readonly canRetryStatus: boolean;
+  readonly canRetrySize: boolean;
+  readonly removed: readonly RemovedWorktree[];
+  readonly copies: readonly WorktreeCopy[];
+  readonly refresh: (message?: string) => void;
 }): ReactNode {
-  const { bridge, calls, sessionId, sessionStore } = props;
-  // The scenario's frozen clock under the fixture, the real one otherwise. It comes from
-  // the window's clock hook, which keeps one identity for the mount, so this read is not
-  // rebuilt around a new clock when the bridge is replaced.
-  const clock = useClock();
-  const ownerWindow = useOwnerWindow();
-  // A press of `Try again` can end in the same words; the count says them again.
-  const [readAgainCount, setReadAgainCount] = useState(0);
-  const inventoryRead = useMemo(
-    () => createMountInventoryRead({ calls, sessionId, clock, sessionStore }),
-    [calls, sessionId, clock, sessionStore],
+  const { bridge, projects, sessionDirectory, inventory, removed, copies, refresh } = props;
+  const byMount = new Map(projects.map((project) => [project.repoMountId, project]));
+  const byProject = Map.groupBy(inventory?.mounts ?? [], ({ origin }) =>
+    origin.kind === "managed" ? undefined : origin.projectId,
   );
-  useEffect(() => {
-    inventoryRead.start();
-    return () => {
-      inventoryRead.dispose();
-    };
-  }, [inventoryRead]);
-  // Focus is the second of the section's three refresh signals: a window that was away may have
-  // missed a mount going unreachable. It goes through the read's scheduler, so a flurry of focus
-  // changes costs one read. The first signal is the session's event stream, bound by the read (see
-  // `features/settings/pages/runtime/mounted-folders/mount-inventory/read.ts`).
-  useEffect(() => {
-    const onWindowFocus = (): void => {
-      inventoryRead.refresh("window-focus");
-    };
-    ownerWindow.addEventListener("focus", onWindowFocus);
-    return () => {
-      ownerWindow.removeEventListener("focus", onWindowFocus);
-    };
-  }, [inventoryRead, ownerWindow]);
-  // Reconnect is the third, and a different fact: a window that never lost focus can still
-  // have had its transport drop and come back, leaving everything read across the gap stale
-  // with nothing on screen saying so. A separate effect from focus because the two release
-  // differently: the focus listener is the window's, the reconnect subscription the
-  // transport's.
-  useEffect(
-    () =>
-      bridge.transportReconnect.subscribe(() => {
-        inventoryRead.refresh("reconnect");
-      }),
-    [bridge, inventoryRead],
+  const kept = Map.groupBy(removed, (copy) => copy.projectId);
+  const copying = new Map(
+    copies.map((copy) => [
+      copy.kind === "removing" ? copy.worktreeId : copy.removedWorktreeId,
+      copy,
+    ]),
   );
-
-  const state = usePushDrivenRead(inventoryRead);
-  // The inventory the first read lands on stands; it is said only if a later refresh settles
-  // differently. The focus refresh re-reads on every return, so the sentence names counts
-  // and nothing that moves on its own.
-  useAnnounceWhenChanged(mountSettlementSentence(state), "polite", { isReadSettlement: true });
-  // The failed lines name no cause the app wrote, so the cause goes to the diagnostic capture,
-  // once per refusal: the whole list's, or the first of the mounts that could not be read.
-  const failedRefusal =
-    state.kind === "failed"
-      ? state.refusal
-      : state.kind === "loaded"
-        ? state.value.unreadMounts?.refusal
-        : undefined;
-  useEffect(() => {
-    if (failedRefusal !== undefined) {
-      recordRejectedRequest(MOUNTED_FOLDERS_SOURCE, "folders-not-read", failedRefusal);
+  const renderCopy = (tree: RemovedWorktree): ReactNode => {
+    const progress = copying.get(tree.removedWorktreeId);
+    return (
+      <li key={tree.removedWorktreeId} className="meridian-mount-list__child">
+        <div hidden={progress !== undefined}>
+          <KeptWorktreeRow
+            bridge={bridge}
+            tree={tree}
+            refresh={refresh}
+            canRetrySize={props.canRetrySize}
+          />
+        </div>
+        {progress === undefined ? null : copyWords(progress)}
+      </li>
+    );
+  };
+  const rows: ReactNode[] = [];
+  for (const [projectId, mounts] of byProject) {
+    const status = projectId === undefined ? undefined : inventory?.statuses.get(projectId);
+    const trees = status?.status === "served" ? status.value.worktrees : [];
+    for (const mount of mounts) {
+      const { origin } = mount;
+      if (origin.kind === "worktree") {
+        const progress = copying.get(origin.worktreeId);
+        const record = trees.find(
+          (tree) => tree.madeBy === "app" && tree.worktreeId === origin.worktreeId,
+        );
+        rows.push(
+          <li key={origin.worktreeId} className="meridian-mount-list__child">
+            <div hidden={progress !== undefined}>
+              <MountedFolderRow mount={mount}>
+                {record?.madeBy === "app" ? (
+                  <WorktreeRemoval
+                    bridge={bridge}
+                    tree={record}
+                    sessionDirectory={sessionDirectory}
+                    refresh={refresh}
+                  />
+                ) : null}
+              </MountedFolderRow>
+            </div>
+            {progress === undefined ? null : copyWords(progress)}
+          </li>,
+        );
+      } else {
+        const project = origin.kind === "attached" ? byMount.get(origin.repoMountId) : undefined;
+        rows.push(
+          <li key={origin.repoMountId} className="meridian-mount-list__item">
+            <MountedFolderRow mount={mount}>
+              {project === undefined ? null : (
+                <ProjectRemoval
+                  bridge={bridge}
+                  project={project}
+                  sessionDirectory={sessionDirectory}
+                  label="Remove"
+                  onRemoved={() => refresh()}
+                />
+              )}
+            </MountedFolderRow>
+          </li>,
+        );
+      }
     }
-  }, [failedRefusal]);
-
-  // `Try again` is offered once the app's own re-reads are spent.
-  const readAgain =
-    state.kind !== "not-loaded" && state.retryStanding === "spent"
-      ? () => {
-          setReadAgainCount((count) => count + 1);
-          inventoryRead.refresh("user-request");
-        }
-      : undefined;
-
-  if (state.kind === "not-loaded") {
-    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
+    if (status?.status === "refused") {
+      rows.push(
+        <li key={projectId} className="meridian-mount-list__child">
+          <InlineRefusal
+            isQuiet
+            code={status.refusal.code}
+            detail="Couldn't load worktrees"
+            onTryAgain={props.canRetryStatus ? () => refresh() : undefined}
+          />
+        </li>,
+      );
+    }
+    if (projectId !== undefined) {
+      rows.push(...(kept.get(projectId) ?? []).map(renderCopy));
+      kept.delete(projectId);
+    }
   }
-  if (state.kind === "failed") {
-    // The app reads the list again by itself on the retry waits; `Try again` joins the line
-    // once those are spent, and a press also re-opens a subscription that could not be opened.
-    return (
-      <InlineRefusal
-        code={state.refusal.code}
-        detail="Couldn't load folders"
-        isQuiet
-        onTryAgain={readAgain}
-        attempt={readAgainCount}
-      />
-    );
-  }
-  const { readings, unreadMounts } = state.value;
-  if (readings.length === 0 && unreadMounts === undefined) {
-    return (
-      <Nothing kind="empty" placement="block" title="This session has mounted no repositories" />
-    );
-  }
-  // Mounts whose read failed are read again by the app itself. Under rows that loaded, their line
-  // waits until those tries are spent; with no row loaded it stands where the rows would be, and
-  // `Try again` joins it once the tries are spent.
-  const isUnreadLineShown =
-    unreadMounts !== undefined && (readings.length === 0 || state.retryStanding === "spent");
-  return (
-    <>
-      {readings.length === 0 ? null : (
-        <ul className="meridian-mount-list">
-          {readings.map((mount) => (
-            <li key={mount.id} className="meridian-mount-list__item">
-              <MountedFolderRow mount={mount} />
-            </li>
-          ))}
-        </ul>
-      )}
-      {isUnreadLineShown ? (
-        <InlineRefusal
-          code={unreadMounts.refusal.code}
-          detail={unreadMountsLine(unreadMounts)}
-          isQuiet
-          onTryAgain={readAgain}
-          attempt={readAgainCount}
-        />
-      ) : null}
-    </>
-  );
+  for (const orphaned of kept.values()) rows.push(...orphaned.map(renderCopy));
+  return rows.length === 0 ? null : <ul className="meridian-mount-list">{rows}</ul>;
 }
 
-/** `Couldn't load <N> mounts`, with the cause every failed read shares after ` · `. */
-function unreadMountsLine(unreadMounts: UnreadMounts): string {
-  const { count } = unreadMounts;
-  const line = `Couldn't load ${formatCount(count)} ${count === 1 ? "mount" : "mounts"}`;
-  return unreadMounts.cause === undefined ? line : `${line} · ${unreadMounts.cause}`;
-}
-
-// The subsystem a refused folder read is recorded under.
-const MOUNTED_FOLDERS_SOURCE = "settings/runtime/mounted-folders";
-
-/**
- * The one sentence this list announces, `undefined` while the read is in flight, or `null` where it
- * failed or read no mount, whose refusal line speaks for itself.
- *
- * The counts are what speech lacks: on screen the rows are the count.
- */
-function mountSettlementSentence(
-  state: PushDrivenReadState<MountInventory>,
-): string | null | undefined {
-  if (state.kind === "not-loaded") {
-    return undefined;
-  }
-  if (state.kind === "failed") {
-    return null;
-  }
-  const { readings, unreadMounts } = state.value;
-  if (readings.length === 0) {
-    return unreadMounts === undefined
-      ? "Mounts read for this session: it has mounted no repositories."
-      : null;
-  }
-  return `Mounts read for this session: ${formatCount(readings.length)}.`;
+function copyWords(copy: WorktreeCopy): string {
+  const label = copy.kind === "removing" ? `Removing ${copy.name}` : `Putting ${copy.name} back`;
+  const copied = formatByteQuantity(copy.copiedBytes).text;
+  return `${label} · ${copied} of ${formatByteQuantity(copy.totalBytes).text}`;
 }

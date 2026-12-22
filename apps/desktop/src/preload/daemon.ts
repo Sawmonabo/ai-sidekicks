@@ -7,6 +7,12 @@
 // error itself as a plain object: an Error would lose the error's code and data crossing to the
 // page.
 
+import type {
+  DaemonBackupRestoredPayload,
+  OfflineBackupListing,
+} from "@ai-sidekicks/contracts/daemon/backup";
+import type { DaemonDataEraseResponse } from "@ai-sidekicks/contracts/daemon/data";
+
 import {
   BRIDGE_CHANNELS,
   DAEMON_PORT_MESSAGE,
@@ -52,6 +58,21 @@ export function createDaemonPreload(
     requestStart: async (): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.requestDaemonStart);
     },
+    requestStop: async () => {
+      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestDaemonStop));
+    },
+    requestRestart: async () => {
+      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestDaemonRestart));
+    },
+    readBackups: async (folder) =>
+      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.readBackups, folder))
+        .value as OfflineBackupListing,
+    requestRestore: async (backupId, folder) =>
+      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestRestore, { backupId, folder }))
+        .value as DaemonBackupRestoredPayload,
+    requestErase: async () =>
+      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestErase))
+        .value as DaemonDataEraseResponse,
   };
 }
 

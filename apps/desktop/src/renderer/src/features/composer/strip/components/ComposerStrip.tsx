@@ -5,14 +5,12 @@ import { useState } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
-import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { canUseProjectFolder, projectFolderLabel } from "#renderer/store/projects/list.js";
-import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { ConvertToProjectForm } from "./ConvertToProjectForm.js";
@@ -43,10 +41,6 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
     props.sessionId,
   );
   const [isConverting, setIsConverting] = useState(false);
-  const sessionNameOf = (sessionId: string): string | undefined => {
-    const entry = listedSessionOf(directory, sessionId);
-    return entry === undefined ? undefined : formatWireString(sessionDisplayTitleOf(entry).text);
-  };
   return (
     <>
       {isConverting && session?.shape === "chat" ? (
@@ -70,7 +64,7 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
                 sessionStore={props.sessionStore}
                 project={project}
                 currentName={session.branch ?? project.name}
-                sessionNameOf={sessionNameOf}
+                sessionNameOf={(id) => listedSessionName(directory, id)}
                 openDetails={props.openDetails}
               />
             ) : null}

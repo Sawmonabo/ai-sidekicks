@@ -119,7 +119,8 @@ interface SessionReadResponse {
   // For live runs keep the latest measured usage.contextWindow.updated (both counts, positive
   // window) and session.context.compacted. Also keep the newest compaction outside a run,
   // terminal.control.changed per shell and without one, session.created, agent.run.queued with
-  // resolvedAgent and each agent's newest agent.providerBinding.changed. Standing notices are
+  // resolvedAgent, the newest worktree.created without restoredFrom for its setup card, and
+  // each agent's newest agent.providerBinding.changed. Standing notices are
   // the latest build change until the next send and distinct provider warnings. Other notices
   // such as session.notice.posted {kind: "capturesLeftBehind", sessionId, path} are log rows.
   standingEvents: Array<{ cursor: EventCursor; event: EventEnvelope }>;

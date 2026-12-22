@@ -3,16 +3,12 @@
 // contract before it reaches the service, the file's one writer.
 
 import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
-import type { DaemonCallOutcome } from "#shared/daemon/forwarding.js";
-import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
-import { DaemonRefusal } from "../services/daemon/client/process.js";
-import type { MainMethodTypes } from "../services/daemon/client/method-allowlist.js";
 import { NOT_CONNECTED_MESSAGE, type DaemonLink } from "../services/daemon/link/status.js";
+import { isPlainObject } from "../services/plain-object.js";
 import type { MainTopicOpener } from "./daemon.js";
-import { pageSafeMessage } from "./page-safe-message.js";
-
-/** One channel's answer, given the asking event and the one request it carried. */
-type MachineSettingsAnswer = (event: unknown, request: unknown) => Promise<DaemonCallOutcome>;
+import type { FilePathRefs } from "./file-path/refs.js";
+import { answerServiceCall } from "./service-call.js";
+import type { ChannelAnswer } from "./window.js";
 
 /** The channels the read and the write ride; the feed rides main's topic channel. */
 type MachineSettingsChannel =
@@ -25,15 +21,42 @@ type MachineSettingsChannel =
  */
 export function machineSettingsAnswers(
   link: Pick<DaemonLink, "client">,
-): Readonly<Record<MachineSettingsChannel, MachineSettingsAnswer>> {
+  filePathRefs: FilePathRefs,
+): Readonly<Record<MachineSettingsChannel, ChannelAnswer>> {
   return {
-    [BRIDGE_CHANNELS.readMachineSettings]: () => callOver(link, "machine.settings.read", {}),
-    [BRIDGE_CHANNELS.writeMachineSettings]: async (_event, change) => {
-      const outcome = await callOver(link, "machine.settings.update", { change });
-      return outcome.outcome === "served"
-        ? { outcome: "served", value: outcome.value.settings }
-        : outcome;
-    },
+    [BRIDGE_CHANNELS.readMachineSettings]: () =>
+      answerServiceCall(async () => {
+        const client = link.client;
+        if (client === undefined) throw new Error(NOT_CONNECTED_MESSAGE);
+        return client.call("machine.settings.read", {});
+      }),
+    [BRIDGE_CHANNELS.writeMachineSettings]: (event, request) =>
+      answerServiceCall(async () => {
+        const client = link.client;
+        if (client === undefined) throw new Error(NOT_CONNECTED_MESSAGE);
+        let change = request;
+        if (isPlainObject(change) && isPlainObject(change["cloneFolder"])) {
+          const folder = change["cloneFolder"];
+          change = {
+            ...change,
+            cloneFolder: { path: filePathRefs.requirePath(event.sender, folder["path"], "folder") },
+          };
+        }
+        // Keep a saved path on a switch change. Every new path must come from the native picker.
+        if (isPlainObject(change) && isPlainObject(change["backup"])) {
+          const backup = change["backup"];
+          const { settings } = await client.call("machine.settings.read", {});
+          if (backup["folder"] !== settings.backup.folder) {
+            const folder = filePathRefs.requirePath(event.sender, backup["folder"], "folder");
+            change = {
+              ...change,
+              backup: { ...backup, automatic: settings.backup.automatic, folder },
+            };
+          }
+        }
+        const { settings } = await client.call("machine.settings.update", { change });
+        return settings;
+      }),
   };
 }
 
@@ -49,26 +72,4 @@ export function machineSettingsFeed(link: Pick<DaemonLink, "client">): MainTopic
       close: client.subscribe("machine.settings.subscribe", params, deliver, onEnded),
     };
   };
-}
-
-/** One call over the link, answered as the page reads it: served, refused, or failed. */
-async function callOver<Method extends keyof MainMethodTypes>(
-  link: Pick<DaemonLink, "client">,
-  method: Method,
-  params: unknown,
-): Promise<
-  | { readonly outcome: "served"; readonly value: MainMethodTypes[Method]["result"] }
-  | Exclude<DaemonCallOutcome, { readonly outcome: "served" }>
-> {
-  const client = link.client;
-  if (client === undefined) {
-    return { outcome: "failed", message: NOT_CONNECTED_MESSAGE };
-  }
-  try {
-    return { outcome: "served", value: await client.call(method, params) };
-  } catch (failure) {
-    return failure instanceof DaemonRefusal
-      ? { outcome: "refused", refusal: failure.refusal }
-      : { outcome: "failed", message: pageSafeMessage(failure, NOT_ANSWERING_MESSAGE) };
-  }
 }

@@ -5,8 +5,8 @@ import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import type { PlatformBridge } from "../../platform/bridge.js";
-import { callDaemon } from "../reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { callDaemon } from "../../reply.js";
 
 /** Output links open local servers in Preview. In a reply the modifier chooses Preview. */
 export function useOpenWebLink(

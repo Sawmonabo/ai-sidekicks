@@ -21,7 +21,7 @@
 // write, so a file is dropped whole past its bound, as the service's own logs are.
 //
 // Neither file is in the service's data folder, so an erase of it run while the app was closed
-// cannot reach them: main, starting with no data folder, deletes both before it writes.
+// cannot reach them. Main deletes both before it writes when no service data remains.
 //
 // A write never throws at its caller and never fails silently: it stops accepting and records
 // why (`lastWriteFailure`), which the quit and exit paths read. The file and its folder are
@@ -30,8 +30,7 @@
 import { appendFile, mkdir, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
-import { DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS } from "@ai-sidekicks/contracts/daemon/retention";
-
+import { hasServiceData } from "./daemon/data-folder.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { isMissingPath } from "./missing-path.js";
 import { OWNER_ONLY_FILE_MODE, OWNER_ONLY_FOLDER_MODE } from "./owner-only-file.js";
@@ -122,7 +121,7 @@ export class MainDiagnosticLog {
   readonly #sink: DiagnosticLogFileSink;
   readonly #minimumRank: number;
   readonly #fileByteCeiling: number;
-  readonly #keepMs: number;
+  #keepMs: number;
   readonly #now: () => Date;
   #writeChain: Promise<void> = Promise.resolve();
   /** `null` until the first queued write reads the file's own size. */
@@ -177,8 +176,9 @@ export class MainDiagnosticLog {
    * starts, once it holds the single-instance lock, so a launch that writes nothing still drops
    * an old file and a second launch never does.
    */
-  public dropPastKeeping(): void {
+  public dropPastKeeping(keepMs?: number): void {
     this.#enqueue(async () => {
+      if (keepMs !== undefined) this.#keepMs = keepMs;
       const now = this.#now();
       if (await this.#isLiveFilePastKeeping(now)) {
         await this.#rotate();
@@ -192,20 +192,32 @@ export class MainDiagnosticLog {
   }
 
   /**
-   * Delete the live and the previous file when `dataFolderPath` names nothing, so an erase of the
-   * service's data made while the app was closed leaves no main log behind. Queued like a write,
-   * so it runs before every write issued after it.
+   * Delete both log files after an offline erase, even if earlier backups remain. Queued like
+   * a write so it runs before every write issued after it.
    */
   public dropWithoutDataFolder(dataFolderPath: string): void {
     this.#enqueue(async () => {
-      if ((await this.#sink.modifiedAtOf(dataFolderPath)) !== null) {
+      if (await hasServiceData(dataFolderPath)) {
         return;
       }
-      await this.#sink.remove(this.#filePath);
-      await this.#sink.remove(rotatedPathFor(this.#filePath));
-      this.#liveFileByteCount = 0;
-      this.#liveFileStartedAt = null;
+      await this.#removeFiles();
     });
+  }
+
+  /** End logging during an erase and remove both files, even after a failed write. */
+  public async erase(): Promise<void> {
+    this.#accepting = false;
+    await this.drain();
+    await this.#removeFiles();
+  }
+
+  async #removeFiles(): Promise<void> {
+    await Promise.all([
+      this.#sink.remove(this.#filePath),
+      this.#sink.remove(rotatedPathFor(this.#filePath)),
+    ]);
+    this.#liveFileByteCount = 0;
+    this.#liveFileStartedAt = null;
   }
 
   // Every file operation runs on one chain, so appends never interleave and the carried counts
@@ -404,8 +416,8 @@ export function createMainDiagnosticLog(
     sink: createFileSystemDiagnosticLogSink(),
     minimumLevel: "notice",
     fileByteCeiling: MAIN_DIAGNOSTIC_LOG_BYTE_CEILING,
-    // The service holds no `Keep diagnostic logs for` setting yet, so its default is the bound.
-    keepMs: DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS,
+    // The service may keep logs longer than the default. Enforce size alone until it reports.
+    keepMs: Number.POSITIVE_INFINITY,
     now: () => new Date(),
   });
   log.dropWithoutDataFolder(dataFolderPath);

@@ -1,3 +1,4 @@
+import type { SessionLimitKind } from "#renderer/lib/wire/limits.js";
 import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SessionCostReceipt } from "@ai-sidekicks/contracts/session/cost";
@@ -15,7 +16,7 @@ export interface CostLine {
 
 /** The three bounds a person can change on the active session. */
 export interface SessionLimit {
-  readonly kind: "steps" | "spend" | "tokens";
+  readonly kind: SessionLimitKind;
   readonly name: string;
   readonly value: number | null;
   readonly label: string;

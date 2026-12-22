@@ -248,10 +248,11 @@ mod tests {
 
         connection
             .execute(
-                "INSERT INTO removed_worktrees (id, mount_id, project_id, created_by_session_id, \
+                "INSERT INTO removed_worktrees (id, original_worktree_id, mount_id, \
+                 project_id, created_by_session_id, \
                  worktree_name, original_path, kept_path, branch, base_ref, restoring_to, \
                  restoring_record, restoring_branch, restoring_branch_commit) \
-                 VALUES ('other', 'mount', 'mount', 'session', 'fix', '/trees/fix', \
+                 VALUES ('other', 'tree', 'mount', 'mount', 'session', 'fix', '/trees/fix', \
                  '/kept/fix', 'fix', 'main', '/trees/fix', ?1, 'fix', ?2)",
                 params!["/repos/app/.git/worktrees/other", "0".repeat(40)],
             )

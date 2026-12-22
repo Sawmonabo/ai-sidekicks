@@ -23,7 +23,7 @@ import type { SessionDirectoryState } from "#renderer/store/session/directory/st
 import { AddServerForm, type RetainedValues } from "./AddServerForm.js";
 import { editServerDraft, type ServerDraft } from "../server-draft.js";
 import { ConfigReadBack } from "./ConfigReadBack.js";
-import type { ProjectListReading } from "./ProjectListStatus.js";
+import type { ProjectListReading } from "#renderer/features/settings/components/ProjectListStatus.js";
 import { ProjectSwitches } from "./ProjectSwitches.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import { RemoveServerConfirm } from "./RemoveServerConfirm.js";
