@@ -110,6 +110,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     guest_calibration: None,
     mcp_connector_group_name: Some("claude.ai"),
     mcp_connector_place_name: Some("claude.ai"),
+    guest_log_expiry: None,
     id: "claude",
     name: "Claude Code",
     // Its own word for its settings files together, as its error report says it (`Invalid

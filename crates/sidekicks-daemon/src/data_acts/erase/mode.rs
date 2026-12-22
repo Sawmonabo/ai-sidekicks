@@ -393,6 +393,7 @@ mod tests {
         .expect("the stand-in is written");
         let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
         let services = HelperModeServices {
+            account_distributions: std::collections::HashMap::new(),
             command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
             spawner,
             data_folder: data.clone(),

@@ -369,12 +369,12 @@ async fn port_over_a_leg(
     // The session is in no project, so its relaunch's leg attributes at no root.
     let (mcp_status, _subscriber, _first_observations) = open_test_tracker().await;
     let mcp_attribution = Arc::new(McpAttributionTable::default());
-    let mcp_store = McpBindingStore::new(Arc::clone(&writer), Arc::clone(&pool));
+    let mcp_store = McpBindingStore::new(writer, Arc::clone(&pool));
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
     let port = SessionDirectoryProviderPort::new(SessionDirectoryProviderPortDeps {
         homes: sidekicks_provider::wsl::DistributionHomes::new(
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
-            writer,
+            Arc::new(PortRegistration::new("provider account registry")),
         ),
         resumed_runs: Arc::new(|_, _, _| unreachable!("this relaunch names no live runs")),
         pool: Arc::clone(&pool),

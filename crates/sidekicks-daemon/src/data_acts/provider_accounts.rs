@@ -2,17 +2,21 @@
 //! connection of the mode's own, the homes an erase deletes, and the bundle their providers'
 //! helper-mode legs read.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use sidekicks_platforms::Spawner;
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_platforms::{Spawner, wsl};
 use sidekicks_provider::account::homes::{
     AccountHome, HomeToErase, homes_to_erase, query_account_homes,
 };
 use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::HelperModeServices;
+use sidekicks_provider::installation::preferred_distribution;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_store::database::connection::setup::open_database_reader;
@@ -40,6 +44,9 @@ pub(crate) enum ModeAccountsError {
     /// The thread the providers' processes start on did not start.
     #[error("the providers' spawner did not start")]
     Spawner(#[source] io::Error),
+    /// The distributions available for offline sign-out could not be listed.
+    #[error("the providers' distributions could not be listed")]
+    Distributions(#[source] io::Error),
     /// The login shell's environment could not be read.
     #[error("the providers' environment could not be read")]
     Environment(#[source] io::Error),
@@ -98,6 +105,15 @@ pub(crate) async fn helper_mode_services(
     folders: &ModeFolders,
 ) -> Result<HelperModeServices, ModeAccountsError> {
     let spawner = Spawner::new(Handle::current()).map_err(ModeAccountsError::Spawner)?;
+    helper_mode_services_with_spawner(folders, spawner).await
+}
+
+/// Resolves provider commands using the mode's own spawner and distribution servers.
+/// Fails if the login environment or provider installations cannot be read.
+pub(crate) async fn helper_mode_services_with_spawner(
+    folders: &ModeFolders,
+    spawner: Spawner,
+) -> Result<HelperModeServices, ModeAccountsError> {
     let base_environment = capture_provider_base_environment(
         &spawner,
         &folders.home_folder,
@@ -111,6 +127,7 @@ pub(crate) async fn helper_mode_services(
         ),
     );
     Ok(HelperModeServices {
+        account_distributions: account_distributions(folders, &spawner).await?,
         command_search: Arc::new(
             ProviderCommandSearch::new(spawner.clone()).with_settings(settings),
         ),
@@ -121,4 +138,34 @@ pub(crate) async fn helper_mode_services(
         base_environment: sidekicks_platforms::LoginEnvironment::fixed(base_environment),
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
     })
+}
+
+// One installation lookup for the whole erase, including homes kept after removal.
+async fn account_distributions(
+    folders: &ModeFolders,
+    spawner: &Spawner,
+) -> Result<HashMap<ProviderId, WslPlace>, ModeAccountsError> {
+    if !wsl::is_host(spawner) {
+        return Ok(HashMap::new());
+    }
+    let distributions = wsl::distributions(spawner)
+        .await
+        .map_err(ModeAccountsError::Distributions)?;
+    let database = folders.data_folder.join(DAEMON_DATABASE_FILE_NAME);
+    tokio::task::spawn_blocking(move || {
+        let mut places = HashMap::new();
+        if !distributions.is_empty() && database.try_exists()? {
+            let reader = open_database_reader(&database, 1)?;
+            for descriptor in PROVIDERS {
+                let provider = descriptor.provider_id();
+                if let Some(place) = preferred_distribution(&reader, &provider, &distributions)? {
+                    places.insert(provider, place);
+                }
+            }
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(places)
+    })
+    .await
+    .map_err(ModeAccountsError::ReadEnded)?
+    .map_err(ModeAccountsError::Read)
 }

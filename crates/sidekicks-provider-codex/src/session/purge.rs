@@ -70,27 +70,21 @@ pub(crate) async fn purge_codex_conversations(
     }
     for conversation in &params.conversations {
         let account = &conversation.provider_account_id;
-        let guest = match services.account_guest(params.place.as_ref(), account).await {
-            Ok(guest) => guest,
-            Err(error) => {
-                failures.push(error);
-                continue;
-            }
-        };
-        let service = match services
-            .conversation_service(
+        let held = match services
+            .purge_service(
+                params.place.as_ref(),
                 account,
                 CodexConversationHome::read(&conversation.runtime_metadata),
-                guest,
             )
             .await
         {
-            Ok(service) => service,
+            Ok(held) => held,
             Err(error) => {
                 failures.push(error);
                 continue;
             }
         };
+        let service = held.service();
         let thread_id = &conversation.resume_handle;
         if restarts.is_restarting(service.id()) {
             failures.push(
@@ -103,14 +97,13 @@ pub(crate) async fn purge_codex_conversations(
                 }
                 .into(),
             );
-            continue;
-        }
-        if let Err(error) = delete_conversation(&service, start_bound, thread_id).await {
-            if error.is_past_deadline() {
-                restarts.restart(&service);
+        } else if let Err(error) = delete_conversation(service, start_bound, thread_id).await {
+            if error.is_past_deadline() && !held.is_transient() {
+                restarts.restart(service);
             }
             failures.push(error.into());
         }
+        held.release().await;
     }
     if failures.is_empty() {
         Ok(())

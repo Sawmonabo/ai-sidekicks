@@ -12,6 +12,7 @@ use std::path::Path;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::create_missing_private_folders;
+use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::{CredentialHome, account_homes_folder};
 
@@ -76,6 +77,22 @@ pub fn read_minted_homes(data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
 /// minted ones.
 pub fn read_removed_homes(data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
     read_marks(REMOVED_MARKS_FOLDER_NAME, data_folder)
+}
+
+/// The provider of a removed account, if marked. A purge may open its kept conversation
+/// folder without admitting the account again. Fails if the mark cannot be read.
+pub async fn removed_provider(
+    data_folder: &Path,
+    account_id: &ProviderAccountId,
+) -> io::Result<Option<ProviderId>> {
+    let mark = data_folder
+        .join(REMOVED_MARKS_FOLDER_NAME)
+        .join(account_id.as_str());
+    if mark.file_name() != Some(std::ffi::OsStr::new(account_id.as_str())) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let provider = tokio::fs::read_to_string(mark).await.none_if_missing()?;
+    Ok(provider.and_then(ProviderId::new))
 }
 
 // Writes `account_id`'s mark naming `provider` into the folder `marks_folder_name` names under

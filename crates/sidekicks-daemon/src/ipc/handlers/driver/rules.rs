@@ -108,6 +108,7 @@ impl RuleMethods {
                 None
             };
             sources.push(RuleSources {
+                registry: Arc::clone(&self.accounts),
                 accounts: accounts
                     .iter()
                     .filter(|account| {

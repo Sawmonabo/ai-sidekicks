@@ -786,6 +786,7 @@ impl DaemonProcess {
             JobDeps {
                 writer,
                 diagnostic_expiry: Arc::new(DiagnosticExpiryDeps {
+                    spawner: self.spawner.clone(),
                     data_folder: data_folder.clone(),
                     live_files: live_diagnostic_files(service_log_files, Arc::clone(&drivers)),
                     configuration,

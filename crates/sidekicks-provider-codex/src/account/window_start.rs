@@ -75,7 +75,7 @@ async fn start_codex_window(
         &dependencies.pool,
         &dependencies.command_search,
         &DESCRIPTOR,
-        Some(&provider_account_id),
+        Some((&provider_account_id, &dependencies.account_registry)),
     )
     .await?
     {

@@ -34,7 +34,10 @@ impl ClaudeDriver {
                     &self.sources.command_search,
                     &DESCRIPTOR,
                     place,
-                    Some(&params.provider_account_id),
+                    Some((
+                        &params.provider_account_id,
+                        &self.sources.ports.provider_account_registry,
+                    )),
                 )
                 .await?,
             ),

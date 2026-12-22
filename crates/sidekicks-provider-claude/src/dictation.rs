@@ -127,15 +127,10 @@ impl ClaudeDriver {
             }
         }
         let session = request.session;
-        let guest = sidekicks_provider::wsl::session_guest(
-            &self.sources.spawner,
-            &self.sources.pool,
-            &self.sources.command_search,
-            &crate::DESCRIPTOR,
-            session,
-            account,
-        )
-        .await?;
+        let guest = self
+            .sources
+            .read_guest(Some(session), Some(account))
+            .await?;
         let folder = self
             .sources
             .pool

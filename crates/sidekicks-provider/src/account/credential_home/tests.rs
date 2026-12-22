@@ -57,7 +57,7 @@ async fn admit_signed_in(registry: &ProviderAccountRegistry) -> RegisteredAccoun
         .expect("the account is admitted")
 }
 
-// A reset signs the account out in the folders it was handed, then empties the home in place:
+// A reset signs the account out in its registered folders, then empties the home in place:
 // the folder stays, its files go, the shared memory behind its link is untouched, and the account
 // reads signed out at a raised generation. Killed by the home's folder deleted rather than
 // emptied, which reads as absent.
@@ -88,7 +88,8 @@ async fn a_reset_leaves_a_husked_home_that_reads_signed_out_and_keeps_its_folder
         &AccountHomeLock::default(),
         &legs,
         account.account_id.clone(),
-        folders.clone(),
+        &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("the spawner starts"),
     )
     .await
     .expect("the home is reset");

@@ -203,6 +203,7 @@ pub(super) async fn start_codex_service(
             }
             CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
+            | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => {
                 start_own_child_service(&service, launch, &cancel, &executable).await
             }
@@ -303,6 +304,7 @@ async fn start_relayed_service(
             | CodexHomeKind::PersonalFolder
             | CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
+            | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => Ok(()),
         }
     }

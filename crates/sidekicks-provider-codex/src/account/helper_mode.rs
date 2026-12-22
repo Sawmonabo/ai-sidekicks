@@ -2,26 +2,25 @@
 //! sign-in to move, and a home's sign-out by a short-lived `codex logout` in place of the running
 //! daemon's request on the home's service.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{KeychainSignIn, Spawner};
+use sidekicks_platforms::KeychainSignIn;
+use sidekicks_provider::account::read_folder::run_in_read_folder;
 use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::{HelperModeServices, ProviderAccountFolders};
 
 use crate::account::sign_out::run_codex_sign_out;
-use crate::service::program::CodexInstalledProgram;
+use crate::service::program::{CodexGuestProgram, CodexInstalledProgram};
 
 /// Codex's helper-mode account legs, over the installed build every Codex process of a home runs
 /// and what starts it.
 pub(crate) struct CodexHelperModeLegs {
     program: CodexInstalledProgram,
-    spawner: Spawner,
-    data_folder: PathBuf,
+    services: HelperModeServices,
 }
 
 impl CodexHelperModeLegs {
@@ -34,8 +33,7 @@ impl CodexHelperModeLegs {
                 services.base_environment.clone(),
                 Arc::clone(&services.reserved_names),
             ),
-            spawner: services.spawner.clone(),
-            data_folder: services.data_folder.clone(),
+            services: services.clone(),
         }
     }
 }
@@ -55,13 +53,41 @@ impl HelperModeAccountLegs for CodexHelperModeLegs {
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        run_codex_sign_out(
-            &self.program,
-            &self.spawner,
-            &self.data_folder,
-            provider_account_id,
-            folders,
-        )
+        async move {
+            let sources = &self.services;
+            let data = &sources.data_folder;
+            let spawner = &sources.spawner;
+            let Some(guest) = sources.sign_out_guest(&crate::DESCRIPTOR).await? else {
+                return run_codex_sign_out(
+                    &self.program,
+                    spawner,
+                    data,
+                    provider_account_id,
+                    folders,
+                )
+                .await;
+            };
+            let codex_home = guest
+                .mounted_path(data, &folders.configuration_folder)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            run_in_read_folder(
+                data,
+                Some(&guest),
+                &[crate::DESCRIPTOR.id, "credential-reads"],
+                async |sqlite| {
+                    let program = CodexGuestProgram {
+                        guest: Arc::clone(&guest),
+                        command_search: Arc::clone(&sources.command_search),
+                        spawner: spawner.clone(),
+                        reserved_names: Arc::clone(&sources.reserved_names),
+                        codex_home,
+                        sqlite_home: Some(sqlite.to_path_buf()),
+                    };
+                    run_codex_sign_out(&program, spawner, data, provider_account_id, folders).await
+                },
+            )
+            .await
+        }
         .boxed()
     }
 }

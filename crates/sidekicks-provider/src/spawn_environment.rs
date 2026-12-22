@@ -414,6 +414,7 @@ mod tests {
     /// A provider that sets, withholds and reserves names of its own.
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         guest_calibration: None,
+        guest_log_expiry: None,
         id: "first",
         name: "First",
         settings_file_word: "settings",

@@ -191,16 +191,25 @@ pub(super) async fn start_claude_sign_in(
     arm: ProviderSignInArm,
 ) -> Result<ProviderSignInHandle, DriverError> {
     let folders = credential_home_folders(Some(&DESCRIPTOR), &home);
-    let command = legs.resolve_account_command(&folders).await?;
+    let guest = legs.account_guest().await?;
+    let command = legs
+        .sources
+        .resolve_account_command(guest, &folders)
+        .await?;
     let executable = &command.executable;
     let (account_home, working_folder) = legs
         .sources
         .command_folders(executable, &folders)
         .await
         .map_err(ClaudeSignInError::WorkingFolder)?;
-    let settings = compose_claude_subcommand_settings(&executable.environment, Some(&account_home))
-        .await
-        .map_err(ClaudeSignInError::SettingsCopy)?;
+    let settings_home = match &executable.guest {
+        Some(guest) => guest.host_path(&account_home),
+        None => account_home,
+    };
+    let settings =
+        compose_claude_subcommand_settings(&executable.environment, Some(&settings_home))
+            .await
+            .map_err(ClaudeSignInError::SettingsCopy)?;
     let SignInProcess {
         child,
         input,

@@ -54,6 +54,8 @@ pub(crate) enum CodexHomeKind {
     /// A folder of the daemon's own that one status read of a pasted API key runs one short-lived
     /// service in.
     TokenStatusRead,
+    /// A kept home opened only to purge a conversation, with no account or stored sign-in.
+    RemovedAccount,
 }
 
 /// The Codex home one service runs on.
@@ -119,6 +121,7 @@ impl CodexServiceHome {
             | CodexHomeKind::PersonalFolder
             | CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
+            | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => None,
         }
     }
@@ -134,6 +137,7 @@ impl CodexConversationHome {
             | CodexHomeKind::PersonalFolder
             | CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
+            | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => Self::Account,
         }
     }

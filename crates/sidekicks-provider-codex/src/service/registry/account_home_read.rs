@@ -25,7 +25,7 @@ use crate::service::registry::transient::{HeldTransientService, TRANSIENT_HOLDS}
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
-/// A started service a caller holds on an account's home: the home's lasting service, which it
+/// A service a caller holds on an account's home: the home's lasting service, which it
 /// leaves running, or the transient service there, which the last holder's release or drop stops.
 pub(crate) struct HeldServiceOnHome(HeldService);
 
@@ -153,7 +153,7 @@ impl CodexServiceRegistry {
             &self.dependencies.pool,
             &self.dependencies.command_search,
             &crate::DESCRIPTOR,
-            account,
+            account.map(|id| (id, self.dependencies.account_registry.as_ref())),
         )
         .await
     }
@@ -274,7 +274,7 @@ impl CodexServiceRegistry {
         service
             .ensure_started(self.dependencies.startup_timeout)
             .await?;
-        Ok(HeldServiceOnHome(HeldService::Lasting(service)))
+        Ok(HeldServiceOnHome::lasting(service))
     }
 
     // Holds `transient` once it is started, the start shared with every holder. Fails as the start
@@ -289,6 +289,11 @@ impl CodexServiceRegistry {
 }
 
 impl HeldServiceOnHome {
+    /// Holds a lasting service without starting it, so a purge can check for a restart first.
+    pub(super) fn lasting(service: Arc<CodexService>) -> Self {
+        Self(HeldService::Lasting(service))
+    }
+
     /// The service held.
     pub(crate) fn service(&self) -> &Arc<CodexService> {
         match &self.0 {

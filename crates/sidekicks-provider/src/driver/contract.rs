@@ -797,18 +797,18 @@ pub trait ProviderDriver:
     /// Provider wording for a wait result, where the provider supports it.
     fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String>;
 
-    /// The provider's own acts on one account's home, one object built with the driver, which
-    /// the account plane runs every provider's account acts through.
+    /// The provider's operations on one account's home, shared by the account services.
     fn account_legs(&self) -> Arc<dyn ProviderAccountLegs>;
 
-    /// Drops what the driver keeps in memory for `provider_account_id`'s account, which has been
-    /// removed; an account it keeps nothing for is left as it is.
-    fn forget_account(&self, provider_account_id: &ProviderAccountId);
+    /// Drops cached state and waits for the account's services to stop in every place without
+    /// signing out or deleting files. Fails if a stop task ends prematurely.
+    fn forget_account(
+        &self,
+        provider_account_id: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Deletes what the provider keeps for its own diagnosis in account home `home` from before
-    /// `cutoff`, beyond the descriptor's folders, which the expiry deletes itself, and answers the
-    /// rows it deleted; blocking. Does nothing unless the provider keeps more; fails when that
-    /// store cannot be read or written.
+    /// Prunes diagnostic rows older than `cutoff` outside the descriptor's log folders.
+    /// Returns the count deleted or the store failure on the caller's blocking thread.
     #[expect(
         unused_variables,
         reason = "the default expires nothing; the generated mock reads both"
@@ -821,9 +821,8 @@ pub trait ProviderDriver:
         Ok(0)
     }
 
-    /// The logs in the daemon's `logs/` folder that the provider's services running now write,
-    /// which the diagnostic-log expiry never deletes; blocking. Empty for a provider that runs no
-    /// service writing one. Fails when a log of a service that may run cannot be named.
+    /// Lists active service logs to preserve during expiry. This blocking read fails when
+    /// a service may be running and its log cannot be identified.
     fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
         Ok(Vec::new())
     }

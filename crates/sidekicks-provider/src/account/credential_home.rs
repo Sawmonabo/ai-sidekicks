@@ -17,7 +17,7 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -29,7 +29,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    create_missing_private_folders, create_new_private_folder, make_folder_link, remove_tree,
+    Spawner, create_missing_private_folders, create_new_private_folder, make_folder_link,
+    real_path, remove_tree, wsl,
 };
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -51,6 +52,9 @@ pub mod test_legs;
 
 // The data folder's folder of account homes, one folder per account named by its id.
 const ACCOUNT_HOMES_FOLDER_NAME: &str = "accounts";
+
+// Concurrent launches and a reset must not replace the same memory link at once.
+static REPAIR: Mutex<()> = Mutex::new(());
 
 /// How long a provider's own sign-out of one account's home may take before the erase, the start's
 /// sweep of new accounts' homes or a new account's removal goes on without it.
@@ -82,7 +86,10 @@ pub enum CredentialHomeResetError {
     /// The provider's own sign-out could not run or was refused, so the home was left as it was.
     #[error("the provider's own sign-out did not complete")]
     SignOut(#[source] DriverError),
-    /// The account could not be read, its home could not be emptied, or its reset not stored.
+    /// The account was signed out and its new health recorded, but a home could not be reset.
+    #[error("the signed-out account's local home could not be cleared")]
+    Cleanup(#[source] ProviderAccountRegistryError),
+    /// The account could not be read, its home prepared or its reset stored.
     #[error(transparent)]
     Registry(#[from] ProviderAccountRegistryError),
 }
@@ -182,7 +189,7 @@ pub fn classify_credential_home(
 /// Whether `folder` is an account's home under `data_folder`, by where the homes are made; looks
 /// at no folder.
 pub fn is_account_home(data_folder: &Path, folder: &Path) -> bool {
-    folder.parent() == Some(&*account_homes_folder(data_folder))
+    folder.file_name().is_some() && folder.parent() == Some(&*account_homes_folder(data_folder))
 }
 
 /// An account's home on a disk holding a provider's local files.
@@ -276,43 +283,107 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
     }
 }
 
-/// Resets `account_id`'s home under its hold on `home_lock`, so no other act runs there meanwhile:
-/// the provider's own sign-out through `legs`, run in `folders`, then every entry of the home
-/// removed and its memory link made again, the folder itself kept, then the reset stored as the
-/// account's next generation with the sign-in gone. A missing home is made first, so the reset
-/// also brings back a home that went missing; a link or file standing in its place is refused,
-/// never emptied through. Answers the generation after it. Fails as [`CredentialHomeResetError`]
-/// says; a failed sign-out empties nothing.
+/// Signs out of the one shared store, then empties the native home and each distribution's
+/// local home under the same account lock. A refused sign-out skips cleanup, and a cleanup
+/// failure is reported after the other homes and the health record are updated.
 pub async fn reset_credential_home(
     registry: &ProviderAccountRegistry,
     home_lock: &AccountHomeLock,
     legs: &dyn ProviderAccountLegs,
     account_id: ProviderAccountId,
-    folders: ProviderAccountFolders,
+    spawner: &Spawner,
 ) -> Result<CredentialGeneration, CredentialHomeResetError> {
-    let _hold = home_lock.hold(account_id.clone()).await;
+    let hold = home_lock.hold(account_id.clone()).await;
     let account = registry.read(account_id.clone()).await?;
-    let data_folder = registry.data_folder().to_path_buf();
-    let home = account.credential_home;
-    let made = home.clone();
-    run_on_blocking_thread(move || make_missing_home(&made).map(drop))
-        .await
-        .map_err(ProviderAccountRegistryError::from)?;
+    if account.credential_home.path() != home_path(registry.data_folder(), &account_id) {
+        return Err(ProviderAccountRegistryError::CredentialHome(
+            io::ErrorKind::InvalidInput.into(),
+        )
+        .into());
+    }
+    let folders = make_missing_credential_home(registry, &account, &hold).await?;
     legs.sign_out_home(account_id.clone(), folders)
         .await
         .map_err(CredentialHomeResetError::SignOut)?;
+
     let descriptor = registry.provider_descriptor(&account.provider);
-    run_on_blocking_thread(move || {
-        for entry in fs::read_dir(home.path())? {
-            remove_tree(&entry?.path())?;
-        }
-        furnish_credential_home(&data_folder, descriptor, &home)
+    let home = account.credential_home;
+    let data = registry.data_folder().to_owned();
+    let mut cleanup = run_on_blocking_thread(move || {
+        empty_home(&data, home.path())?;
+        furnish_credential_home(&data, descriptor, &home)
     })
     .await
-    .map_err(ProviderAccountRegistryError::from)?;
-    Ok(registry
+    .map_err(ProviderAccountRegistryError::from);
+    let request = crate::wsl::Request::ResetHome {
+        provider: account.provider,
+        account: account_id.clone(),
+    };
+    for place in &account.distribution_homes {
+        if let Err(error) = wsl::request::<()>(spawner, place, &request).await {
+            tracing::warn!(
+                distribution = place.distro.as_str(),
+                error = &error as &(dyn std::error::Error + 'static),
+                "the signed-out account's local home could not be emptied"
+            );
+            cleanup = cleanup.and(Err(ProviderAccountRegistryError::CredentialHome(error)));
+        }
+    }
+    let generation = registry
         .record_home_reset(&account_id, &WireInstant::now())
-        .await?)
+        .await?;
+    cleanup.map_err(CredentialHomeResetError::Cleanup)?;
+    Ok(generation)
+}
+
+/// Empties only the distribution's configuration folder. Its memory link points into the
+/// private mount and the credential store there belongs to the native reset.
+pub(crate) fn reset_guest_home(
+    data: &Path,
+    shared_data: &Path,
+    descriptor: &ProviderDescriptor,
+    account: &ProviderAccountId,
+) -> io::Result<()> {
+    let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+    let home = open_guest_home(data, account)?;
+    empty_home(data, &home)?;
+    link_agent_memory(shared_data, Some(descriptor), &home)
+}
+
+/// Makes a distribution's local home with its shared memory link, without making a second
+/// sign-in folder. Fails if an existing folder or link is unsafe to use.
+pub(crate) fn prepare_guest_home(
+    data: &Path,
+    shared_data: &Path,
+    descriptor: &ProviderDescriptor,
+    account: &ProviderAccountId,
+) -> io::Result<PathBuf> {
+    let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+    let home = open_guest_home(data, account)?;
+    link_agent_memory(shared_data, Some(descriptor), &home)?;
+    Ok(home)
+}
+
+fn open_guest_home(data: &Path, account: &ProviderAccountId) -> io::Result<PathBuf> {
+    let home = CredentialHome(home_path(data, account));
+    if home.path().file_name() != Some(std::ffi::OsStr::new(account.as_str())) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    make_missing_home(data, &home)?;
+    Ok(home.0)
+}
+
+fn empty_home(data: &Path, home: &Path) -> io::Result<()> {
+    if !is_account_home(data, home)
+        || !fs::symlink_metadata(account_homes_folder(data))?.is_dir()
+        || !fs::symlink_metadata(home)?.is_dir()
+    {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    for entry in fs::read_dir(home)? {
+        remove_tree(&entry?.path())?;
+    }
+    Ok(())
 }
 
 /// Makes `account`'s home again where it went missing, under its hold on `home_lock` and only
@@ -356,7 +427,7 @@ pub(crate) async fn make_missing_credential_home(
     let data_folder = registry.data_folder().to_path_buf();
     let home = account.credential_home.clone();
     run_on_blocking_thread(move || {
-        if make_missing_home(&home)? {
+        if make_missing_home(&data_folder, &home)? {
             furnish_credential_home(&data_folder, descriptor, &home)?;
         }
         Ok(())
@@ -463,7 +534,8 @@ impl From<CredentialHomeResetError> for HandlerError {
     fn from(error: CredentialHomeResetError) -> Self {
         match error {
             CredentialHomeResetError::SignOut(failure) => failure.into(),
-            CredentialHomeResetError::Registry(failure) => failure.into(),
+            CredentialHomeResetError::Registry(failure)
+            | CredentialHomeResetError::Cleanup(failure) => failure.into(),
         }
     }
 }
@@ -476,7 +548,12 @@ impl fmt::Debug for CredentialHome {
 
 // Makes `home` with the folders above it where it is missing, answering whether it was; a link or
 // file standing in its place is refused, never made into a home.
-fn make_missing_home(home: &CredentialHome) -> io::Result<bool> {
+fn make_missing_home(data: &Path, home: &CredentialHome) -> io::Result<bool> {
+    let homes = account_homes_folder(data);
+    create_missing_private_folders(&homes)?;
+    if !is_account_home(data, home.path()) || !fs::symlink_metadata(homes)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
     let is_missing = match fs::symlink_metadata(home.path()) {
         Ok(_) => false,
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
@@ -510,27 +587,14 @@ pub async fn ensure_agent_memory_link(
     descriptor: &'static ProviderDescriptor,
     home: &Path,
 ) -> Result<(), sidekicks_std::file::BlockingStepError> {
-    ensure_memory_link_in_place(data_folder, data_folder, descriptor, home).await
-}
-
-/// Links a local account home to the single copy of agent memory on the daemon's disk.
-pub(crate) async fn ensure_memory_link_in_place(
-    data_folder: &Path,
-    shared_data: &Path,
-    descriptor: &'static ProviderDescriptor,
-    home: &Path,
-) -> Result<(), sidekicks_std::file::BlockingStepError> {
     let data_folder = data_folder.to_owned();
-    let shared_data = shared_data.to_owned();
     let home = home.to_owned();
     run_on_blocking_thread(move || {
-        // Two simultaneous launches must not both try to replace the same stale link.
-        static REPAIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
         if !is_account_home(&data_folder, &home) || !fs::symlink_metadata(&home)?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        link_agent_memory(&shared_data, Some(descriptor), &home)
+        link_agent_memory(&data_folder, Some(descriptor), &home)
     })
     .await
 }
@@ -557,8 +621,8 @@ fn link_agent_memory(
             if target == shared {
                 return Ok(());
             }
-            match fs::canonicalize(&link) {
-                Ok(actual) if actual == fs::canonicalize(&shared)? => return Ok(()),
+            match real_path(&link) {
+                Ok(actual) if actual == real_path(&shared)? => return Ok(()),
                 Ok(_) => {}
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound

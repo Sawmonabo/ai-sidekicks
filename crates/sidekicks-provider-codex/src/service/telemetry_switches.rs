@@ -102,6 +102,7 @@ pub(crate) fn compose_telemetry_switches(
         }
         CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => Ok(exporters_off()),
         CodexHomeKind::PersonalFolder => Ok(TelemetrySwitches::default()),
     }
@@ -116,6 +117,7 @@ pub(crate) fn compose_command_telemetry_switches(home_kind: &CodexHomeKind) -> V
         | CodexHomeKind::Switching
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => exporters_off_overrides(),
         CodexHomeKind::PersonalFolder => Vec::new(),
     }

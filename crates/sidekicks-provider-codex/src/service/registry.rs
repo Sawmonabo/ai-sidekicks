@@ -472,9 +472,7 @@ impl CodexServiceRegistry {
                     codex_home,
                 ))
                 .is_ok_and(|running| running.is_empty())
-            && runtime
-                .block_on(is_listening(&home_socket_path(codex_home)))
-                .is_ok_and(|is_listened_on| !is_listened_on)
+            && is_home_socket_quiet(codex_home)
     }
 
     /// Starts a second service on `service`'s home, which becomes the home's service once it is
@@ -808,6 +806,7 @@ fn own_service_kind(kind: &CodexHomeKind) -> CodexServiceKind {
         | CodexHomeKind::Switching
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => CodexServiceKind::Account,
     }
 }
@@ -827,6 +826,7 @@ pub(crate) fn home_config_overrides(kind: &CodexHomeKind) -> Vec<String> {
         CodexHomeKind::Account(_) => vec![CODEX_FILE_CREDENTIAL_STORE.to_owned()],
         CodexHomeKind::ApiKeyAccount(_)
         | CodexHomeKind::Switching
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => vec![CODEX_EPHEMERAL_CREDENTIAL_STORE.to_owned()],
         CodexHomeKind::PersonalFolder
         | CodexHomeKind::CapabilityRead
@@ -862,6 +862,14 @@ pub(crate) fn switching_home(data_folder: &Path) -> PathBuf {
 /// The capability read's home: its folder under the daemon's `data_folder`.
 pub(crate) fn capability_read_home(data_folder: &Path) -> PathBuf {
     data_folder.join(CODEX_CAPABILITY_READ_FOLDER)
+}
+
+/// Whether the home's socket has no listener. A failed check leaves its log database
+/// alone. Called from a blocking thread on the same machine as the socket.
+pub(crate) fn is_home_socket_quiet(home: &Path) -> bool {
+    Handle::current()
+        .block_on(is_listening(&home_socket_path(home)))
+        .is_ok_and(|listening| !listening)
 }
 
 /// The home's own control socket.

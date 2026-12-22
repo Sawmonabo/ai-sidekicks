@@ -17,8 +17,9 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_provider::account::credential_home::reset_credential_home;
-use sidekicks_provider::account::resolver::credential_home_folders;
+use sidekicks_provider::account::credential_home::{
+    CredentialHomeResetError, reset_credential_home,
+};
 use sidekicks_provider::account::sign_in::ProviderSignInError;
 
 use super::ProviderAccountMethodSources;
@@ -34,9 +35,8 @@ struct AccountLegsMissing {
 /// Registers `provider.account.credentialHome.reset`: refused as the registry and the reset refuse,
 /// and `provider.account.signInInFlight` while the account has a sign-in, a switch, a session's
 /// start or another reset in flight; a sign-in, a switch or a start asked meanwhile waits until
-/// the reset ends. A provider
-/// the daemon runs with no account legs is the daemon's own failure. Fails the start when the
-/// method is already registered.
+/// the reset ends. The reset retains the hold even if the caller disconnects. Fails the
+/// start when the method is already registered.
 pub(super) fn register_provider_account_credential_home_reset(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<ProviderAccountMethodSources>,
@@ -49,32 +49,37 @@ pub(super) fn register_provider_account_credential_home_reset(
                 let method = ProviderAccountCredentialHomeReset::DESCRIPTOR.method;
                 let device = context.calling_device(method)?;
                 let account = sources.accounts.read(request.account_id).await?;
-                let _in_flight_guard = sources
+                let in_flight = sources
                     .accounts_in_flight
                     .begin(account.account_id.clone())
                     .ok_or(ProviderSignInError::InFlight)?;
-                let legs = sources.account_legs.get(&account.provider).ok_or_else(|| {
-                    HandlerError::Internal(Box::new(AccountLegsMissing {
-                        provider: account.provider.clone(),
-                    }))
-                })?;
-                let descriptor = sources.accounts.provider_descriptor(&account.provider);
-                let folders = credential_home_folders(descriptor, &account.credential_home);
-                let credential_generation = reset_credential_home(
-                    &sources.accounts,
-                    &sources.home_lock,
-                    legs.as_ref(),
-                    account.account_id.clone(),
-                    folders,
-                )
-                .await?;
-                let reset = sources.accounts.read(account.account_id).await?;
-                sources.publish_change(method, &device, &reset);
-                Ok(ProviderAccountCredentialHomeResetResponse {
-                    account_id: reset.account_id,
-                    credential_generation,
-                    health_state: ProviderAccountHealthState::ReauthRequired,
+                tokio::spawn(async move {
+                    let _in_flight = in_flight;
+                    let legs = sources.account_legs.get(&account.provider).ok_or_else(|| {
+                        HandlerError::Internal(Box::new(AccountLegsMissing {
+                            provider: account.provider.clone(),
+                        }))
+                    })?;
+                    let result = reset_credential_home(
+                        &sources.accounts,
+                        &sources.home_lock,
+                        legs.as_ref(),
+                        account.account_id.clone(),
+                        &sources.spawner,
+                    )
+                    .await;
+                    if matches!(result, Ok(_) | Err(CredentialHomeResetError::Cleanup(_))) {
+                        let reset = sources.accounts.read(account.account_id.clone()).await?;
+                        sources.publish_change(method, &device, &reset);
+                    }
+                    Ok::<_, HandlerError>(ProviderAccountCredentialHomeResetResponse {
+                        account_id: account.account_id,
+                        credential_generation: result?,
+                        health_state: ProviderAccountHealthState::ReauthRequired,
+                    })
                 })
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?
             }
             .boxed()
         },

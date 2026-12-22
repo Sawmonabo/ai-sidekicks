@@ -51,6 +51,7 @@ impl CodexService {
             | CodexHomeKind::PersonalFolder
             | CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
+            | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => {
                 CodexAccountTimeline::Fixed(self.home.provider_account_id().cloned())
             }

@@ -4,9 +4,8 @@
 //! and `output-styles` folders linked, a real `skills` folder holding a link to each entry of
 //! theirs but `synced` and `.trash`, and a read-only copy of their `settings.json`, its bytes as
 //! they are except for the installed marketplace revisions. Each account receives the setup
-//! when the daemon starts and before every start of a
-//! process on one, and again to every folder handed over to since the daemon's start whenever the
-//! one watch over their config folder sees their files change. Only what the hand-over makes is
+//! when the daemon starts and before a process starts there. A watch refreshes those folders
+//! on changes until sign-out or removal. Only what the hand-over makes is
 //! removed or replaced: a link at one of those names leading into their folder, a one-line import
 //! of a file there, and the settings copy. Any other file, link or folder at such a name, as a
 //! session or an installer makes one, is left as it stands, and their own folder is never written.
@@ -19,10 +18,12 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
     LeftoverSweep, PathRules, create_file_atomically, is_link_refusal, make_file_link,
     make_folder_link, remove_link,
 };
+use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_std::file::atomic_write::write_and_flush_if_changed;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -117,6 +118,18 @@ impl ClaudeOwnSetup {
             data_folder: services.data_folder.clone(),
             pool: Arc::clone(&services.pool),
             handed_over: tokio::sync::Mutex::default(),
+        }
+    }
+
+    /// Stops updating this account before a reset empties it or removal leaves it behind.
+    /// An ongoing settings copy finishes under the same lock first.
+    pub(crate) async fn forget_account(&self, account: &ProviderAccountId) {
+        let mut folders = self.handed_over.lock().await;
+        folders
+            .account_folders
+            .remove(&home_path(&self.data_folder, account));
+        if folders.account_folders.is_empty() {
+            folders.watch = None;
         }
     }
 

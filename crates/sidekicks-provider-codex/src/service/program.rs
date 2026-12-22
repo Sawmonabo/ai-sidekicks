@@ -206,6 +206,7 @@ fn withheld_on(kind: &CodexHomeKind) -> WithheldEnvironmentNames<'static> {
         | CodexHomeKind::Switching
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => DAEMON_HOME_WITHHELD,
         CodexHomeKind::PersonalFolder => WithheldEnvironmentNames::NONE,
     }

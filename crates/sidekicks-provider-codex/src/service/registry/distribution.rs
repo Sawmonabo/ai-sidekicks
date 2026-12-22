@@ -8,9 +8,12 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::account::credential_home::home_path;
+use sidekicks_provider::account::credential_home::marks::removed_provider;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::{GuestHome, account_guest};
 
+use super::account_home_read::{HeldServiceOnHome, HomeHold};
 use super::{CodexServiceRegistry, home_config_overrides, home_socket_path, switching_home};
 use crate::service::home::{
     CODEX_PERSONAL_HOME_FOLDER_NAME, CodexConversationHome, CodexHomeKind, CodexServiceHome,
@@ -69,11 +72,12 @@ impl CodexServiceRegistry {
         .await
     }
 
-    /// Resolves the account in the given place. Fails if the selected place cannot be reached.
+    /// Resolves an account or the command alone in a given place.
+    /// Fails if the selected place cannot be reached.
     pub(crate) async fn account_guest(
         &self,
         place: Option<&Place>,
-        account: &ProviderAccountId,
+        account: Option<&ProviderAccountId>,
     ) -> Result<Option<Arc<GuestHome>>, DriverError> {
         let dependencies = &self.dependencies;
         match place {
@@ -83,11 +87,55 @@ impl CodexServiceRegistry {
                 &dependencies.command_search,
                 &crate::DESCRIPTOR,
                 place,
-                Some(account),
+                account.map(|id| (id, dependencies.account_registry.as_ref())),
             )
             .await
             .map(Some),
         }
+    }
+
+    /// A purge on a removed account opens the kept home on a short-lived service with
+    /// in-memory credentials. It never loads the old sign-in or makes a new account home.
+    /// Fails if the mark, distribution or service cannot be reached.
+    pub(crate) async fn purge_service(
+        &self,
+        place: Option<&Place>,
+        account: &ProviderAccountId,
+        home: CodexConversationHome,
+    ) -> Result<HeldServiceOnHome, DriverError> {
+        let removed = removed_provider(self.data_folder(), account)
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let guest = self
+            .account_guest(
+                place,
+                (removed.is_none() && home == CodexConversationHome::Account).then_some(account),
+            )
+            .await?;
+        if let Some(provider) = removed {
+            if provider != crate::DESCRIPTOR.provider_id() {
+                return Err(DriverError::Internal(
+                    "the removed account belongs to another provider".into(),
+                ));
+            }
+            let data = guest.as_ref().map_or_else(
+                || self.data_folder().to_owned(),
+                |guest| guest.host_path(&guest.data),
+            );
+            let codex_home = match home {
+                CodexConversationHome::Account => home_path(&data, account),
+                CodexConversationHome::Switching => switching_home(&data),
+            };
+            let home = CodexServiceHome {
+                codex_home,
+                kind: CodexHomeKind::RemovedAccount,
+            };
+            return Ok(self
+                .hold_service(home, None, guest.as_ref(), HomeHold::ServingFirst)
+                .await?);
+        }
+        let service = self.conversation_service(account, home, guest).await?;
+        Ok(HeldServiceOnHome::lasting(service))
     }
 
     /// The daemon's data folder used for mapping its child files into a guest.
@@ -109,7 +157,7 @@ impl CodexServiceRegistry {
             &dependencies.command_search,
             &crate::DESCRIPTOR,
             session_id,
-            account,
+            (account, &dependencies.account_registry),
         )
         .await
     }

@@ -100,14 +100,13 @@ pub(crate) async fn resolve_claude_spawn_context(
             read_stored_output_style(reader, &session_id)
         })
         .await?;
-    let account_folders = if let Some(account) = context
-        .guest
-        .as_ref()
-        .and_then(|guest| guest.account.as_ref())
-    {
-        ClaudeAccountFolders::from(account)
-    } else {
-        ClaudeAccountFolders::from(&context.account_folders)
+    // A relaunch may keep the conversation in its first home. Its sign-in always comes
+    // from the selected account, in the spelling of the place running this process.
+    let account_folders = match &context.guest {
+        Some(guest) => ClaudeAccountFolders::from(guest.account.as_ref().ok_or_else(|| {
+            ClaudeSpawnContextError::Place("the distribution returned no account home".into())
+        })?),
+        None => ClaudeAccountFolders::from(&context.account_folders),
     };
     Ok(ClaudeSpawnContext {
         guest: context.guest,

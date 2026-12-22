@@ -25,10 +25,11 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::ErrorCode;
 use rusqlite::types::{Type, Value};
 use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_ACCOUNT_DISPLAY_LABEL_MAX_LEN,
     ProviderAccountHealthState, ProviderAccountId, ProviderAccountMemoryImportOutcome,
-    ProviderAuthMode,
+    ProviderAccountNotification, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -50,9 +51,10 @@ use crate::account::credential_home::{
 };
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
+use crate::account::sign_in::ProviderAccountNotificationPublisher;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
-use crate::wsl::{DistributionHomes, GuestHome};
+use crate::wsl::{GuestHome, prepare_home};
 
 mod health;
 pub(crate) mod read_hold;
@@ -233,7 +235,7 @@ pub struct RegisteredAccount {
     /// Its credential home.
     pub credential_home: CredentialHome,
     /// Distributions with a local configuration folder, in order of first use.
-    pub distribution_homes: Vec<sidekicks_contracts::place::WslPlace>,
+    pub distribution_homes: Vec<WslPlace>,
     /// Its credential generation.
     pub credential_generation: CredentialGeneration,
     /// How it is charged.
@@ -270,6 +272,7 @@ pub struct ProviderAccountRegistry {
     data_folder: PathBuf,
     observed_auth_modes: Arc<ObservedAuthModes>,
     find_descriptor: ProviderDescriptorLookup,
+    publisher: Option<Arc<dyn ProviderAccountNotificationPublisher>>,
 }
 
 /// A stored value its type refuses: a damaged row, never a caller's input.
@@ -293,7 +296,18 @@ impl ProviderAccountRegistry {
             data_folder,
             observed_auth_modes: Arc::default(),
             find_descriptor,
+            publisher: None,
         }
+    }
+
+    /// Publishes the account's updated home list when a distribution creates its first home.
+    #[must_use]
+    pub fn with_notification_publisher(
+        mut self,
+        publisher: Arc<dyn ProviderAccountNotificationPublisher>,
+    ) -> Self {
+        self.publisher = Some(publisher);
+        self
     }
 
     /// The cached kind of sign-in of each account, which this registry's writes of it drop.
@@ -390,6 +404,44 @@ impl ProviderAccountRegistry {
         self.read(minted.account_id.clone()).await
     }
 
+    /// Records the first successful use in a distribution. Concurrent starts append and
+    /// publish once. Fails if the account was removed while the distribution started.
+    pub(crate) async fn record_distribution_home(
+        &self,
+        account: &RegisteredAccount,
+        place: &WslPlace,
+    ) -> Result<(), ProviderAccountRegistryError> {
+        if account.distribution_homes.contains(place) {
+            return Ok(());
+        }
+        let written = self
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE provider_accounts
+                    SET distribution_homes = json_insert(distribution_homes, '$[#]',
+                                                         json_object('distro', @distro))
+                  WHERE account_id = @account AND removal_intent = 0
+                    AND NOT EXISTS(SELECT 1 FROM json_each(distribution_homes)
+                                    WHERE json_extract(value, '$.distro') = @distro)",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@distro", place.distro.as_str()),
+                    text_binding("@account", account.account_id.as_str()),
+                ]),
+                expected_row_count: None,
+            }])
+            .await?;
+        let updated = self.read(account.account_id.clone()).await?;
+        if written[0].row_count != 0
+            && let Some(publisher) = &self.publisher
+        {
+            publisher.publish(ProviderAccountNotification::AccountChanged {
+                account: updated.to_provider_account(),
+            });
+        }
+        Ok(())
+    }
+
     /// Prepares the installed copies' account homes before copying memory, so account reset
     /// also clears a distribution where no session has run yet. Fails if any home is unreachable.
     pub(super) async fn memory_import_homes(
@@ -407,22 +459,21 @@ impl ProviderAccountRegistry {
                 "No installation was available to read the provider's memory.",
             ));
         }
-        let homes = DistributionHomes::new(spawner.clone(), Arc::clone(&self.writer));
+        let descriptor = self
+            .provider_descriptor(&account.provider)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         let mut destinations = Vec::with_capacity(places.len());
         for place in places {
             let guest = match place {
                 None => None,
                 Some(place) => Some(Arc::new(
-                    homes
-                        .prepare(
-                            &self.reads,
-                            &self.find_descriptor,
-                            &Default::default(),
-                            place,
-                            account.account_id.clone(),
-                        )
-                        .await
-                        .map_err(std::io::Error::other)?,
+                    prepare_home(
+                        spawner,
+                        &place,
+                        descriptor,
+                        Some((self, &account.account_id)),
+                    )
+                    .await?,
                 )),
             };
             destinations.push(guest);

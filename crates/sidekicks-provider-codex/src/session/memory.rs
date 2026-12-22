@@ -242,6 +242,7 @@ async fn compose_codex_memory_read(
         | CodexHomeKind::PersonalFolder
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => SessionMemoryHomeScope::Account,
     };
     Ok(SessionMemoryReadResponse {

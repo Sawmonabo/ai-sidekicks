@@ -1,6 +1,5 @@
 //! The local provider home and the sign-in folder the daemon already owns.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,25 +10,23 @@ use sidekicks_contracts::machine::settings::ProviderCommandPathValues;
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, guest_environment, guest_folders};
-use sidekicks_platforms::{Spawner, create_missing_private_folders};
-
+use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::database::session_place::read_session_place;
 
 use super::{Request, user_home};
-use crate::account::credential_home::{ensure_memory_link_in_place, home_path};
+use crate::account::credential_home::{home_path, prepare_guest_home};
 use crate::account::errors::ProviderAccountRegistryError;
-use crate::account::registry::record::query_registered_account;
+use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::command_search::ProviderCommandSearch;
 use crate::driver::contract::error::DriverError;
-use crate::driver::{AccountFoldersError, ProviderDescriptor, ProviderDescriptorLookup};
+use crate::driver::{AccountFoldersError, ProviderDescriptor};
 use crate::run::posture::{
     CURATED_CREDENTIAL_POLICY_REF, CredentialDenyPath, CredentialDenyPathKind,
     ExecutionPostureService,
 };
-use sidekicks_store::database::session_place::read_session_place;
 
 /// The session's stored distribution without opening it, including during crash recovery.
 pub async fn session_distribution(
@@ -52,6 +49,13 @@ pub async fn session_distribution(
     })
 }
 
+/// An account and the registry that owns its local homes. The port is only needed on a
+/// distribution launch, after the daemon has registered its provider accounts.
+pub type GuestAccountRequest<'a> = (
+    &'a ProviderAccountId,
+    &'a PortRegistration<Arc<ProviderAccountRegistry>>,
+);
+
 /// Resolves an existing conversation's account in its original place. This also works during
 /// purge, when the worktree may already be gone.
 pub async fn session_guest(
@@ -60,7 +64,7 @@ pub async fn session_guest(
     search: &ProviderCommandSearch,
     descriptor: &ProviderDescriptor,
     session_id: SessionId,
-    account: &ProviderAccountId,
+    account: GuestAccountRequest<'_>,
 ) -> Result<Option<Arc<GuestHome>>, DriverError> {
     let place = session_distribution(spawner, pool, session_id).await?;
     match place {
@@ -77,11 +81,19 @@ pub async fn account_guest(
     search: &ProviderCommandSearch,
     descriptor: &ProviderDescriptor,
     place: &WslPlace,
-    account: Option<&ProviderAccountId>,
+    account: Option<GuestAccountRequest<'_>>,
 ) -> Result<Arc<GuestHome>, DriverError> {
     let command = search
         .override_for(&descriptor.provider_id(), Some(&Place::Wsl(place.clone())))
         .await?;
+    let account = account
+        .map(|(id, registry)| {
+            registry
+                .require_port()
+                .map(|registry| (registry.as_ref(), id))
+        })
+        .transpose()
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
     let mut guest = prepare_home(spawner, place, descriptor, account)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -92,65 +104,71 @@ pub async fn account_guest(
 /// Resolves a session's local account folders from the daemon's registered account.
 pub struct DistributionHomes {
     spawner: Spawner,
-    writer: Arc<DatabaseWriter>,
+    accounts: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
 }
 
 impl DistributionHomes {
-    /// Uses the daemon's one server per distribution and its one writer.
-    pub fn new(spawner: Spawner, writer: Arc<DatabaseWriter>) -> Self {
-        Self { spawner, writer }
+    /// Resolves the daemon's registered accounts when the session starts.
+    pub fn new(
+        spawner: Spawner,
+        accounts: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
+    ) -> Self {
+        Self { spawner, accounts }
     }
 
     /// Ensures the account home in the session's distribution, recording it only on success.
-    /// Simultaneous first launches append at most one entry for the distribution.
+    /// Fails if that account is gone or the distribution is unavailable.
     pub async fn prepare(
         &self,
-        pool: &DatabaseReadPool,
-        descriptors: &ProviderDescriptorLookup,
         paths: &ProviderCommandPathValues,
         place: WslPlace,
         account_id: ProviderAccountId,
     ) -> Result<GuestHome, AccountFoldersError> {
-        let account = pool
-            .read(ReadLength::Short, move |reader| {
-                query_registered_account(reader, &account_id)
-                    .map_err(|error| AccountFoldersError::Read(Box::new(error)))?
-                    .ok_or(AccountFoldersError::NotFound)
-            })
-            .await?;
-        let descriptor =
-            descriptors(account.provider.as_str()).ok_or(AccountFoldersError::NotFound)?;
-        let mut home = prepare_home(&self.spawner, &place, descriptor, Some(&account.account_id))
+        let registry = self
+            .accounts
+            .require_port()
+            .map_err(|error| AccountFoldersError::Read(Box::new(error)))?;
+        let account = registry
+            .read(account_id)
+            .await
+            .map_err(|error| match error {
+                ProviderAccountRegistryError::NotFound => AccountFoldersError::NotFound,
+                other => AccountFoldersError::Read(Box::new(other)),
+            })?;
+        let descriptor = registry
+            .provider_descriptor(&account.provider)
+            .ok_or(AccountFoldersError::NotFound)?;
+        let mut home = prepare_registered(&self.spawner, &place, descriptor, registry, &account)
             .await
             .map_err(|error| AccountFoldersError::Read(Box::new(error)))?;
         home.command = crate::installation::command_override(
             paths,
             &account.provider,
-            Some(&Place::Wsl(place.clone())),
+            Some(&Place::Wsl(place)),
         )
         .map(|path| path.as_str().to_owned());
-        if !account.distribution_homes.contains(&place) {
-            self.writer
-                .write(vec![WriteStatement {
-                    sql: Cow::Borrowed(
-                        "UPDATE provider_accounts SET distribution_homes = CASE
-                     WHEN EXISTS(SELECT 1 FROM json_each(distribution_homes)
-                                 WHERE json_extract(value, '$.distro') = @distro)
-                     THEN distribution_homes
-                     ELSE json_insert(distribution_homes, '$[#]', json_object('distro', @distro))
-                     END WHERE account_id = @account AND removal_intent = 0",
-                    ),
-                    bindings: StatementBindings::Named(vec![
-                        text_binding("@distro", place.distro.as_str()),
-                        text_binding("@account", account.account_id.as_str()),
-                    ]),
-                    expected_row_count: Some(1),
-                }])
-                .await
-                .map_err(|error| AccountFoldersError::Read(Box::new(error)))?;
-        }
         Ok(home)
     }
+}
+
+async fn prepare_registered(
+    spawner: &Spawner,
+    place: &WslPlace,
+    descriptor: &ProviderDescriptor,
+    registry: &ProviderAccountRegistry,
+    account: &RegisteredAccount,
+) -> io::Result<GuestHome> {
+    let request = Request::Prepare {
+        place: place.clone(),
+        provider: descriptor.provider_id(),
+        account: Some(account.account_id.clone()),
+    };
+    let home = wsl::request(spawner, place, &request).await?;
+    registry
+        .record_distribution_home(account, place)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(home)
 }
 
 /// The provider's launch paths and base environment in a distribution. Only the mounted
@@ -230,12 +248,19 @@ pub async fn prepare_home(
     spawner: &Spawner,
     place: &WslPlace,
     provider: &ProviderDescriptor,
-    account: Option<&ProviderAccountId>,
+    account: Option<(&ProviderAccountRegistry, &ProviderAccountId)>,
 ) -> io::Result<GuestHome> {
+    if let Some((registry, id)) = account {
+        let account = registry.read(id.clone()).await.map_err(io::Error::other)?;
+        if account.provider != provider.provider_id() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        return prepare_registered(spawner, place, provider, registry, &account).await;
+    }
     let request = Request::Prepare {
         place: place.clone(),
         provider: provider.provider_id(),
-        account: account.cloned(),
+        account: None,
     };
     wsl::request(spawner, place, &request).await
 }
@@ -249,13 +274,12 @@ pub(super) async fn resolve(
     let environment = guest_environment(spawner)?.snapshot();
     let folders = guest_folders(spawner)?;
     let account = if let Some(id) = account {
-        let local = home_path(&folders.data, &id);
-        let folder = local.clone();
-        tokio::task::spawn_blocking(move || create_missing_private_folders(&folder)).await??;
-        ensure_memory_link_in_place(&folders.data, &folders.mounted_data, provider, &local)
-            .await
-            .map_err(io::Error::other)?;
         let mounted = home_path(&folders.mounted_data, &id);
+        let folders = folders.clone();
+        let local = tokio::task::spawn_blocking(move || {
+            prepare_guest_home(&folders.data, &folders.mounted_data, provider, &id)
+        })
+        .await??;
         let store = provider
             .account_home_credential_store_folder
             .iter()

@@ -109,7 +109,7 @@ impl ConversationReader for CodexDriver {
                 ConversationSource::Account(account) => {
                     let guest = self
                         .registry
-                        .account_guest(request.place.as_ref(), account)
+                        .account_guest(request.place.as_ref(), Some(account))
                         .await?;
                     Ok(self
                         .registry

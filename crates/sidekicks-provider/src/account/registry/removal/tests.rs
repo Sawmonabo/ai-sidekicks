@@ -32,7 +32,6 @@ use crate::account::registry::tests::{create_workflow_steps_table, register};
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount, open_test_registry};
 use crate::account::token_custody::ProviderTokenCustody;
 use crate::account::token_custody::tests::snapshot;
-use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::MockProviderDriver;
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::schema::schema_parts;
@@ -280,10 +279,8 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
         &AccountHomeLock::default(),
         &RecordedSignOuts::default(),
         fixture.account_id().clone(),
-        ProviderAccountFolders {
-            configuration_folder: home.clone(),
-            credential_store_folder: home.clone(),
-        },
+        &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("the spawner starts"),
     )
     .await
     .expect("the home is reset");
@@ -313,7 +310,7 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
         .expect_forget_account()
         .withf(move |account_id| *account_id == forgotten)
         .times(1)
-        .return_const(());
+        .returning(|_| Box::pin(async { Ok(()) }));
     let drivers = registry_of_first_provider(Arc::new(driver));
 
     fixture
@@ -357,7 +354,9 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
 async fn a_removal_waits_for_the_account_s_home() {
     let fixture = Fixture::new().await;
     let mut driver = MockProviderDriver::new();
-    driver.expect_forget_account().return_const(());
+    driver
+        .expect_forget_account()
+        .returning(|_| Box::pin(async { Ok(()) }));
     let drivers = registry_of_first_provider(Arc::new(driver));
     let held = fixture.home_lock.hold(fixture.account_id().clone()).await;
 

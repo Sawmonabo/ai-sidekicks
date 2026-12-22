@@ -114,6 +114,7 @@ pub(crate) fn compose_exec_telemetry(
         }
         CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead
         | CodexHomeKind::PersonalFolder => Ok(printed()),
     }

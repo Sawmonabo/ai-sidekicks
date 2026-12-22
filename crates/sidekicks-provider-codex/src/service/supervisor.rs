@@ -154,6 +154,9 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) switching: Arc<CodexSwitchingAccount>,
     /// The accounts reader, which an API-key account's key is read through at each start.
     pub(crate) provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    /// Registers each local configuration folder used by account reads in a distribution.
+    pub(crate) account_registry:
+        Arc<PortRegistration<Arc<sidekicks_provider::account::registry::ProviderAccountRegistry>>>,
     /// Serializes commands that can refresh the same account on different installations.
     pub(crate) account_home_lock:
         Arc<PortRegistration<Arc<sidekicks_provider::account::home_lock::AccountHomeLock>>>,

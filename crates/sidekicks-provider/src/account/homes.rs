@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::stored_column::text_column;
 
 use crate::account::credential_home::marks::{MarkedHome, read_minted_homes, read_removed_homes};
 use crate::account::credential_home::{CredentialHome, HomeSignOut};
@@ -23,7 +25,8 @@ use crate::driver::registry::ProviderRegistry;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
 
 const ACCOUNT_HOMES_SQL: &str =
-    "SELECT account_id, provider, credential_home_path, removal_intent FROM provider_accounts";
+    "SELECT account_id, provider, credential_home_path, removal_intent, distribution_homes
+       FROM provider_accounts";
 
 /// Why the account homes could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +57,8 @@ pub struct AccountHome {
     pub provider: String,
     /// The account's home folder.
     pub home: PathBuf,
+    /// The distributions with a local copy of this registered account's configuration.
+    pub distribution_homes: Vec<WslPlace>,
     /// Whether the account's removal has begun.
     pub has_removal_begun: bool,
 }
@@ -136,6 +141,7 @@ pub fn query_account_homes(
                 provider: row.get(1)?,
                 home: PathBuf::from(row.get::<_, String>(2)?),
                 has_removal_begun: row.get(3)?,
+                distribution_homes: text_column(row, 4, |value| serde_json::from_str(&value))?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -211,6 +217,7 @@ pub fn homes_to_erase(rows: Vec<AccountHome>, data_folder: &Path) -> io::Result<
                 account_id: account_id.as_str().to_owned(),
                 provider: provider.as_str().to_owned(),
                 home: home.path().to_path_buf(),
+                distribution_homes: Vec::new(),
                 has_removal_begun: listing == DataEraseAccountListing::Removed,
             },
             listing,
@@ -219,17 +226,14 @@ pub fn homes_to_erase(rows: Vec<AccountHome>, data_folder: &Path) -> io::Result<
     Ok(homes)
 }
 
-/// The diagnostic folders `provider`'s descriptor in `providers` names, under `home`.
+/// The diagnostic folders in a provider's home, on the same disk as the provider.
 pub fn account_home_diagnostic_folders(
-    providers: &ProviderRegistry,
-    provider: &str,
+    descriptor: &ProviderDescriptor,
     home: &Path,
 ) -> Vec<PathBuf> {
-    descriptor_folders(providers, provider, home, |descriptor| {
-        descriptor.account_home_diagnostic_folders
-    })
-    .map(|(_, folder)| folder)
-    .collect()
+    descriptor_folders(home, descriptor.account_home_diagnostic_folders)
+        .map(|(_, folder)| folder)
+        .collect()
 }
 
 /// The conversation folders `provider`'s descriptor in `providers` names, each with its
@@ -239,28 +243,22 @@ pub fn account_home_conversation_folders(
     provider: &str,
     home: &Path,
 ) -> Vec<(&'static [&'static str], PathBuf)> {
-    descriptor_folders(providers, provider, home, |descriptor| {
-        descriptor.account_home_conversation_folders
-    })
-    .collect()
+    let Some(descriptor) = ProviderId::new(provider.to_owned())
+        .and_then(|provider| providers.descriptor(&provider).ok())
+    else {
+        return Vec::new();
+    };
+    descriptor_folders(home, descriptor.account_home_conversation_folders).collect()
 }
 
-// The folders `folders_of` reads from `provider`'s descriptor, each with its components, under
-// `home`; an account whose provider no driver answers names none.
-fn descriptor_folders<'home>(
-    providers: &ProviderRegistry,
-    provider: &str,
-    home: &'home Path,
-    folders_of: fn(&ProviderDescriptor) -> &'static [&'static [&'static str]],
-) -> impl Iterator<Item = (&'static [&'static str], PathBuf)> + 'home {
-    ProviderId::new(provider.to_owned())
-        .and_then(|provider| providers.descriptor(&provider).ok())
-        .into_iter()
-        .flat_map(folders_of)
-        .map(move |components| {
-            let folder = components
-                .iter()
-                .fold(home.to_path_buf(), |path, part| path.join(part));
-            (*components, folder)
-        })
+fn descriptor_folders(
+    home: &Path,
+    folders: &'static [&'static [&'static str]],
+) -> impl Iterator<Item = (&'static [&'static str], PathBuf)> {
+    folders.iter().map(move |components| {
+        let folder = components
+            .iter()
+            .fold(home.to_path_buf(), |path, part| path.join(part));
+        (*components, folder)
+    })
 }

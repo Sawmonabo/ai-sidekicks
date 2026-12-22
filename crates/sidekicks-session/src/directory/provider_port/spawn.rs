@@ -1,0 +1,174 @@
+//! Session and agent starts read the current account, place and settings together. A relaunch
+//! uses the newly selected account in the session's original distribution.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::agent_run::AgentWorkspace;
+use sidekicks_provider::driver::{
+    ProviderAccountFolders, SessionSpawnContext, SessionSpawnContextResolver,
+};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_workspace::working_folder::read_working_folder;
+use sidekicks_workspace::wsl::distribution_place;
+
+use super::{RunFolder, SessionDirectoryProviderPort, SessionDirectoryProviderPortError};
+use crate::console_state::{
+    read_session_advisor_model, read_session_auto_memory, read_session_max_steps_per_turn,
+};
+
+impl SessionDirectoryProviderPort {
+    // The folders of `provider_account_id`'s account.
+    async fn read_account_folders(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> Result<ProviderAccountFolders, SessionDirectoryProviderPortError> {
+        self.deps
+            .provider_accounts
+            .require_port()?
+            .resolve_account_folders(provider_account_id)
+            .await
+            .map_err(SessionDirectoryProviderPortError::AccountFolders)
+    }
+
+    async fn resolve_spawn_context_of(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        agent_folder: Option<(PathBuf, Option<PathBuf>)>,
+        workspace: Option<Arc<AgentWorkspace>>,
+    ) -> Result<SessionSpawnContext, SessionDirectoryProviderPortError> {
+        let (working_folder, step_bound, advisor_model, auto_memory) = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, SessionDirectoryProviderPortError>((
+                    read_working_folder(reader, &session_id)?,
+                    read_session_max_steps_per_turn(reader, &session_id)?,
+                    read_session_advisor_model(reader, &session_id)?,
+                    read_session_auto_memory(reader, &session_id)?,
+                ))
+            })
+            .await?;
+        let place = workspace
+            .as_ref()
+            .map_or(&working_folder.place, |workspace| &workspace.place);
+        let distribution = distribution_place(place.as_ref()).cloned();
+        let (folder, settings, project_rows, account_folders) = tokio::try_join!(
+            async {
+                if let Some(agent_folder) = agent_folder {
+                    return Ok::<_, SessionDirectoryProviderPortError>(agent_folder);
+                }
+                let (Some(path), Some(repository)) =
+                    (working_folder.working_folder, working_folder.repository)
+                else {
+                    return Err(SessionDirectoryProviderPortError::NoWorkingFolder { session_id });
+                };
+                let folder = RunFolder {
+                    place: working_folder.place,
+                    vcs_type: repository.vcs_type,
+                    path,
+                };
+                let common = self.read_common_folder(&folder).await?;
+                Ok((folder.path, common))
+            },
+            self.read_settings(),
+            async {
+                if let Some(workspace) = workspace {
+                    return Ok(workspace.project_rows.clone());
+                }
+                self.deps
+                    .project_records
+                    .read_environment_rows_of_session(session_id)
+                    .await
+                    .map_err(SessionDirectoryProviderPortError::from)
+            },
+            self.read_account_folders(provider_account_id.clone()),
+        )?;
+        let guest = if let Some(place) = distribution {
+            let home = self
+                .deps
+                .homes
+                .prepare(&settings.provider_command_paths, place, provider_account_id)
+                .await
+                .map_err(SessionDirectoryProviderPortError::AccountFolders)?;
+            Some(Arc::new(home))
+        } else {
+            None
+        };
+        Ok(SessionSpawnContext {
+            guest,
+            working_directory: folder.0,
+            git_common_folder: folder.1,
+            every_project_rows: settings.environment_rows,
+            dictation_language: settings
+                .voice
+                .dictation_language
+                .map(sidekicks_contracts::wire::text::FreeFormText::into_string),
+            project_rows,
+            account_folders,
+            step_bound,
+            advisor_model,
+            auto_memory,
+        })
+    }
+}
+
+impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
+    /// Resolves the session's working folder, settings and account in its own place.
+    /// Fails if the workspace, account, settings or distribution cannot be reached.
+    fn resolve_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.resolve_spawn_context_of(session_id, provider_account_id, None, None)
+                .await
+                .map_err(Into::into)
+        }
+        .boxed()
+    }
+
+    /// Resolves the agent's folder and environment while retaining the session's account.
+    /// Fails if the workspace, account, settings or distribution cannot be reached.
+    fn resolve_agent_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        working_folder: PathBuf,
+        git_common_folder: Option<PathBuf>,
+        workspace: Option<Arc<AgentWorkspace>>,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.resolve_spawn_context_of(
+                session_id,
+                provider_account_id,
+                Some((working_folder, git_common_folder)),
+                workspace,
+            )
+            .await
+            .map_err(Into::into)
+        }
+        .boxed()
+    }
+
+    /// The session's newest live workspace's prepared root, else the folder it was bound to, else
+    /// the checkout that holds it; `None` for a session with no live workspace naming one. Fails
+    /// as the read fails.
+    fn resolve_run_folder(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
+        async move {
+            let read = self.read_run_folder(session_id, None).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|folder| folder.path))
+        }
+        .boxed()
+    }
+}

@@ -818,8 +818,11 @@ impl ProviderDriver for ClaudeDriver {
         Arc::clone(&self.account_legs) as _
     }
 
-    fn forget_account(&self, provider_account_id: &ProviderAccountId) {
-        self.usage_probe_models.forget(provider_account_id);
+    fn forget_account(
+        &self,
+        provider_account_id: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.account_legs.forget_account(provider_account_id)
     }
 
     fn sign_in_with_own_client(

@@ -463,6 +463,7 @@ pub(crate) async fn resolve_command_home<'service>(
         | CodexHomeKind::PersonalFolder
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => Ok(Cow::Borrowed(service.home())),
     }
 }

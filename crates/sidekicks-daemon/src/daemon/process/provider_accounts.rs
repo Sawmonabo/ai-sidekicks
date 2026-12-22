@@ -232,12 +232,16 @@ pub(crate) async fn build_provider_account_plane(
             daemon_program.with_file_name(WAKE_HELPER_PROGRAM_NAME),
         )) as Arc<dyn MachineWakeHelper>
     });
-    let registry = Arc::new(ProviderAccountRegistry::new(
-        Arc::clone(&reads),
-        Arc::clone(&writer),
-        data_folder.to_path_buf(),
-        Arc::clone(&find_descriptor),
-    ));
+    let publisher = Arc::new(ProviderAccountNotifications::new());
+    let registry = Arc::new(
+        ProviderAccountRegistry::new(
+            Arc::clone(&reads),
+            Arc::clone(&writer),
+            data_folder.to_path_buf(),
+            Arc::clone(&find_descriptor),
+        )
+        .with_notification_publisher(Arc::clone(&publisher) as _),
+    );
     let reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
         Arc::clone(&reads),
         Arc::clone(&provider_tokens),
@@ -282,7 +286,6 @@ pub(crate) async fn build_provider_account_plane(
     let home_lock = Arc::new(AccountHomeLock::default());
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let live_turns: Arc<dyn AccountLiveTurns> = Arc::clone(&binding_cursors) as _;
-    let publisher = Arc::new(ProviderAccountNotifications::new());
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
         registry: Arc::clone(&registry),
         account_reader: Arc::clone(&reader),

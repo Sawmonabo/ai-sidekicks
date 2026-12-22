@@ -69,15 +69,10 @@ impl ClaudeDriver {
                 .expect("every Claude Code home names its config folder")
         } else if let Some(recorded) = recorded {
             recorded
-        } else if let Some(guest) = sidekicks_provider::wsl::session_guest(
-            &self.sources.spawner,
-            &self.sources.pool,
-            &self.sources.command_search,
-            &DESCRIPTOR,
-            session_id,
-            &session.provider_account_id,
-        )
-        .await?
+        } else if let Some(guest) = self
+            .sources
+            .read_guest(Some(session_id), Some(&session.provider_account_id))
+            .await?
         {
             guest
                 .account

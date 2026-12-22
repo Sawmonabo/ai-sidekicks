@@ -1,16 +1,14 @@
 //! An account's removal: refused while a session runs on the account or a workflow step waits on
 //! it, naming the sessions or the workflow runs, then its intent marked, the provider's first
-//! account left made current in that same write where the account was current, its sealed token
-//! destroyed, a mark naming its provider written beside the homes, its row deleted with its quota
-//! readings and usage turns, and what each driver keeps in memory for it dropped. Its home stays
-//! on disk as it is. A crash between those writes leaves a marked row holding no mark, which the
-//! start's sweep finishes.
+//! account left made current in that same write where the account was current. Each driver
+//! releases the account before the sealed token is destroyed and the row, quota readings and
+//! usage turns are deleted. A mark beside the homes identifies the kept home without changing
+//! it. The startup sweep finishes an interrupted removal.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::OptionalExtension;
-
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::methods::ProviderAccountInUseDetails;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -36,6 +34,7 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::observer::AccountLiveTurns;
 use crate::account::token_custody::{ProviderTokenCustody, TokenCustodyError};
 use crate::account::usage_turns::sightings::release_account_sightings_statement;
+use crate::driver::contract::error::DriverError;
 use crate::driver::registry::ProviderRegistry;
 
 // Every row, those whose removal has begun included.
@@ -137,6 +136,9 @@ pub enum ProviderAccountRemovalError {
     /// sweep.
     #[error(transparent)]
     TokenCustody(#[from] TokenCustodyError),
+    /// A driver's services could not be retired after the account was marked.
+    #[error(transparent)]
+    Driver(#[from] DriverError),
     /// A step after the write that marked the removal failed, so the marked row is left for the
     /// start's sweep, while the account that write made current keeps the mark.
     #[error("the provider account's removal did not finish")]
@@ -152,10 +154,10 @@ pub enum ProviderAccountRemovalError {
 impl ProviderAccountRegistry {
     /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
-    /// marked with its provider's next account made current, its token in `token_custody`
-    /// destroyed, a mark naming its provider written beside the homes, its row deleted with its
-    /// quota readings and usage turns, and every driver in `drivers` told to forget it; its home
-    /// is left as it is. Answers what it marked: the account's provider and the account made
+    /// marked with its provider's next account made current, its services stopped, its token
+    /// destroyed and a mark naming its provider written beside the homes before deleting its
+    /// row, quota readings and usage turns. Its home stays untouched.
+    /// Answers what it marked: the account's provider and the account made
     /// current. Fails with [`ProviderAccountRemovalError::SessionsRunning`],
     /// [`ProviderAccountRemovalError::StepsWaiting`] or [`ProviderAccountRegistryError::NotFound`]
     /// with nothing written, and with [`ProviderAccountRemovalError::Unfinished`], naming what it
@@ -184,6 +186,9 @@ impl ProviderAccountRegistry {
             }
         };
         let finish = async {
+            for (_, driver) in drivers.drivers() {
+                driver.forget_account(account_id).await?;
+            }
             token_custody.destroy_token(account_id).await?;
             self.delete_marked_account(account_id).await?;
             Ok::<_, ProviderAccountRemovalError>(())
@@ -193,9 +198,6 @@ impl ProviderAccountRegistry {
                 marked,
                 cause: Box::new(cause),
             });
-        }
-        for (_, driver) in drivers.drivers() {
-            driver.forget_account(account_id);
         }
         Ok(marked)
     }
@@ -391,6 +393,7 @@ impl From<ProviderAccountRemovalError> for HandlerError {
                 )
                 .with_detail(ProviderAccountInUseDetails::WaitingSteps { workflow_run_ids }),
             ),
+            ProviderAccountRemovalError::Driver(failure) => failure.into(),
             ProviderAccountRemovalError::Registry(failure) => failure.into(),
             ProviderAccountRemovalError::TokenCustody(failure) => failure.into(),
             ProviderAccountRemovalError::Unfinished { cause, .. } => (*cause).into(),

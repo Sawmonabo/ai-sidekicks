@@ -22,6 +22,7 @@ use super::login_shell_environment::{
 };
 use super::process_tree_usage::{ProcessTreeUsageReader, ReadGuestUsage};
 use super::terminal_bridge::{GuestBridge, GuestRequest};
+use crate::observability::diagnostic_buckets::expiry::distribution::ExpireDiagnostics;
 use crate::provider_table::table_descriptor_lookup;
 
 pub(crate) mod store;
@@ -114,6 +115,11 @@ impl Guest {
         mut stream: WslStream,
     ) -> io::Result<()> {
         match service {
+            ExpireDiagnostics::SERVICE => {
+                let request: ExpireDiagnostics = serde_json::from_value(arguments)?;
+                request.serve(&self.spawner).await?;
+                stream.reply(&()).await
+            }
             RuleFileRequest::SERVICE => {
                 let request: RuleFileRequest = serde_json::from_value(arguments)?;
                 let driver = crate::provider_table::PROVIDER_REGISTRATIONS

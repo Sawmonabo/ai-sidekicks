@@ -17,7 +17,6 @@ use crate::account::{CodexAccountLegs, account_service_home};
 use crate::app_server_protocol::ACCOUNT_LOGOUT_METHOD;
 use crate::service::command::run_codex_command_to_exit;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
-use crate::service::program::CodexInstalledProgram;
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexProgramResolver, CodexService};
@@ -66,7 +65,7 @@ pub(super) async fn sign_out_codex_home(
 /// `DriverError::Internal` naming the exit code or signal, in Codex's words where it printed any,
 /// when the command cannot start or ends in a failure.
 pub(super) async fn run_codex_sign_out(
-    program: &CodexInstalledProgram,
+    program: &dyn CodexProgramResolver,
     spawner: &Spawner,
     data_folder: &Path,
     provider_account_id: ProviderAccountId,

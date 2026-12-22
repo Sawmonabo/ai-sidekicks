@@ -191,7 +191,7 @@ impl ClaudeSpawnSources {
                 &self.command_search,
                 &DESCRIPTOR,
                 session,
-                account,
+                (account, &self.ports.provider_account_registry),
             )
             .await;
         }
@@ -200,7 +200,7 @@ impl ClaudeSpawnSources {
             &self.pool,
             &self.command_search,
             &DESCRIPTOR,
-            account,
+            account.map(|id| (id, self.ports.provider_account_registry.as_ref())),
         )
         .await
     }

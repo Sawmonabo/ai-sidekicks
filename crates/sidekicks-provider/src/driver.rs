@@ -2,6 +2,7 @@
 //! and the shared turn machinery. Each provider's driver is a crate of its own over this one, and
 //! the daemon holds the table that joins them.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::mcp::server::config::{
     McpDeclaredConfigMember, McpTransport, ProviderMcpDeclaration,
 };
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
@@ -121,6 +123,8 @@ const VERSION_TOKEN_MAX_LEN: usize = 256;
 pub struct ProviderDescriptor {
     /// Serves the provider's local calibration endpoint for one measurement inside a distribution.
     pub guest_calibration: Option<crate::wsl::GuestCalibration>,
+    /// Expires a provider's local diagnostic database on the distribution's disk.
+    pub guest_log_expiry: Option<crate::wsl::GuestLogExpiry>,
     /// The provider's id: a lowercase letter, then up to 31 lowercase letters, digits or hyphens.
     pub id: &'static str,
     /// The provider's name as a person reads it.
@@ -401,6 +405,8 @@ pub struct DriverServices {
 /// with no daemon serving and no database pool: only what those legs read, never a driver's.
 #[derive(Clone)]
 pub struct HelperModeServices {
+    /// The installation to use for each offline sign-out without a native command.
+    pub account_distributions: HashMap<ProviderId, WslPlace>,
     /// The one thread the legs' short-lived provider processes are spawned from.
     pub spawner: Spawner,
     /// The daemon's data folder.
@@ -589,6 +595,7 @@ pub type ProviderDescriptorLookup =
 /// serves both; it clones handles and does no I/O.
 pub fn helper_mode_services_over(services: &DriverServices) -> HelperModeServices {
     HelperModeServices {
+        account_distributions: HashMap::new(),
         spawner: services.spawner.clone(),
         data_folder: services.data_folder.clone(),
         provider_scratch_folder: services.provider_scratch_folder.clone(),

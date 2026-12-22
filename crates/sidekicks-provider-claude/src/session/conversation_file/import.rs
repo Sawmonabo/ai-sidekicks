@@ -78,7 +78,7 @@ impl ConversationReader for ClaudeDriver {
                                 &self.sources.command_search,
                                 &DESCRIPTOR,
                                 &place,
-                                Some(&account),
+                                Some((&account, &self.sources.ports.provider_account_registry)),
                             )
                             .await?;
                             guest.host_path(

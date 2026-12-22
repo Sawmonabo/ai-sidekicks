@@ -24,8 +24,8 @@ pub use watch::wait_for_change;
 
 pub use command::{executable, inspect, read_build, run_installer};
 pub use home::{
-    DistributionHomes, GuestAccount, GuestHome, account_guest, prepare_home, session_distribution,
-    session_guest,
+    DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, account_guest, prepare_home,
+    session_distribution, session_guest,
 };
 pub use loopback::ProviderLoopback;
 pub use process::{GuestChild, GuestCommand, GuestFile, launch};
@@ -33,6 +33,10 @@ pub use process::{GuestChild, GuestCommand, GuestFile, launch};
 /// Starts a driver-owned loopback endpoint for a local measurement. It lives until the
 /// caller finishes or the private stream closes.
 pub type GuestCalibration = fn(WslStream) -> futures::future::BoxFuture<'static, io::Result<()>>;
+
+/// A driver's blocking expiry of diagnostic rows on Linux. Returns the number of rows removed.
+pub type GuestLogExpiry =
+    fn(&Path, std::time::SystemTime) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
 /// One operation on the provider channel. Secrets travel only on the open child stream.
 #[derive(Serialize, Deserialize)]
@@ -77,6 +81,13 @@ pub enum Request {
         provider: ProviderId,
         /// An account running in this place, absent for an unauthenticated probe.
         account: Option<ProviderAccountId>,
+    },
+    /// Clear the distribution's local files after the shared account was signed out.
+    ResetHome {
+        /// The driver that names the link to shared memory.
+        provider: ProviderId,
+        /// The account whose local folder is rebuilt.
+        account: ProviderAccountId,
     },
     /// Resolve the actual executable after the driver applied its launch policy.
     Resolve {
@@ -178,6 +189,20 @@ pub async fn serve(
         } => {
             let home = home::resolve(spawner, place, descriptor(&provider)?, account).await?;
             stream.reply(&home).await
+        }
+        Request::ResetHome { provider, account } => {
+            let provider = descriptor(&provider)?;
+            let folders = wsl::guest_folders(spawner)?.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::account::credential_home::reset_guest_home(
+                    &folders.data,
+                    &folders.mounted_data,
+                    provider,
+                    &account,
+                )
+            })
+            .await??;
+            stream.reply(&()).await
         }
         Request::Resolve {
             provider,

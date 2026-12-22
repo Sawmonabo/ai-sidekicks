@@ -374,6 +374,7 @@ pub(crate) fn test_codex_service_dependencies(
         exec_relay,
         switching: Arc::new(CodexSwitchingAccount::new(Arc::clone(&provider_accounts))),
         provider_accounts,
+        account_registry: Arc::new(PortRegistration::new("provider account registry")),
         account_home_lock: Arc::new(PortRegistration::new("account home lock")),
         private_mcp_servers: Arc::new(PortRegistration::new("private MCP servers")),
         telemetry_target: Arc::new(PortRegistration::new("telemetry target")),
@@ -547,6 +548,7 @@ fn start_scripted_codex_service_in(
         | CodexHomeKind::PersonalFolder
         | CodexHomeKind::CapabilityRead
         | CodexHomeKind::McpSignIn
+        | CodexHomeKind::RemovedAccount
         | CodexHomeKind::TokenStatusRead => folder.path().join("home"),
     };
     let (service, script) = script_codex_service(

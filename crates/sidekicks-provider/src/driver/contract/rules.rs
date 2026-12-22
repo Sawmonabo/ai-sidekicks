@@ -35,6 +35,8 @@ pub struct RuleProject {
 
 /// Every project and account home the provider can read in one place.
 pub struct RuleSources {
+    /// Resolves registered account folders in this place.
+    pub registry: Arc<crate::account::registry::ProviderAccountRegistry>,
     /// The accounts that have a home here.
     pub accounts: Vec<ProviderAccountId>,
     /// The active projects here.
@@ -148,9 +150,14 @@ impl RuleSources {
         let Some(id) = account else {
             return Ok(Arc::clone(guest));
         };
-        let mut home = crate::wsl::prepare_home(&self.spawner, &guest.place, descriptor, Some(id))
-            .await
-            .map_err(internal)?;
+        let mut home = crate::wsl::prepare_home(
+            &self.spawner,
+            &guest.place,
+            descriptor,
+            Some((&self.registry, id)),
+        )
+        .await
+        .map_err(internal)?;
         home.command.clone_from(&guest.command);
         Ok(Arc::new(home))
     }

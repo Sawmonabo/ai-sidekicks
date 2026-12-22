@@ -33,7 +33,7 @@ impl CodexDriver {
                 .await?
         } else {
             self.registry
-                .account_guest(params.place.as_ref(), &params.provider_account_id)
+                .account_guest(params.place.as_ref(), Some(&params.provider_account_id))
                 .await?
         };
         let folder = params.working_folder.as_deref();

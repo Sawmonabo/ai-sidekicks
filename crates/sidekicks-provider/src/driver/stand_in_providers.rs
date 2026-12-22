@@ -53,6 +53,7 @@ const STAND_IN_UNKNOWN_INSTALL: InstallKindUpdate = InstallKindUpdate {
 // keeps its agents' memory and its sign-in in folders of each account home.
 const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     guest_calibration: None,
+    guest_log_expiry: None,
     id: "stand-in-a",
     name: "Stand-in A",
     settings_file_word: "settings",
@@ -147,6 +148,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
 // the daemon's relay, keeps no background work, and keeps its sign-in in the home itself.
 const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     guest_calibration: None,
+    guest_log_expiry: None,
     id: "stand-in-b",
     name: "Stand-in B",
     settings_file_word: "config file",

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::ErrorCode;
@@ -18,8 +18,15 @@ use sidekicks_platforms::volume_free_bytes;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 
+use crate::service::registry::is_home_socket_quiet;
+
 // Codex's log database in its home.
 const LOGS_DATABASE_FILE_NAME: &str = "logs_2.sqlite";
+
+// Neither an absent database nor a link is an account log to prune.
+const LOG_DATABASE_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
+    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
 
 // How long a delete waits for Codex's own writer, as long as Codex's own connections wait.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,6 +53,16 @@ struct LogDatabaseStamp {
     length: u64,
     modified: SystemTime,
     log_length: u64,
+}
+
+/// Expires the rows beside their writer, using the guest's own socket to check for a live
+/// service before rebuilding. Fails when the local database cannot be opened or pruned.
+pub(crate) fn expire_guest_logs(
+    home: &Path,
+    cutoff: SystemTime,
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    static EXPIRY: LazyLock<AccountHomeLogExpiry> = LazyLock::new(AccountHomeLogExpiry::default);
+    EXPIRY.expire(home, cutoff, || is_home_socket_quiet(home))
 }
 
 impl AccountHomeLogExpiry {
@@ -97,10 +114,7 @@ impl AccountHomeLogExpiry {
             );
             return Ok(());
         }
-        let connection = Connection::open_with_flags(
-            &database,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let connection = Connection::open_with_flags(&database, LOG_DATABASE_FLAGS)?;
         // A writer that came back after the quiet check is never waited on.
         connection.busy_timeout(Duration::ZERO)?;
         match connection.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
@@ -148,10 +162,7 @@ fn expire_account_home_logs(
         return Ok(0);
     };
     let cutoff_second = i64::try_from(cutoff_second.as_secs())?;
-    let connection = Connection::open_with_flags(
-        &database,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = Connection::open_with_flags(&database, LOG_DATABASE_FLAGS)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "secure_delete", "ON")?;
     let mut delete = connection.prepare(DELETE_OLDER_ROWS_SQL)?;

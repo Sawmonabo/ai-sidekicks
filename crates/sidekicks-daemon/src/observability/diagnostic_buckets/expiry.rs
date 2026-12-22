@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_platforms::atomic_write_target_of;
+use sidekicks_platforms::{Spawner, atomic_write_target_of};
 use sidekicks_provider::account::homes::{
     account_home_diagnostic_folders, read_account_homes, switching_homes,
 };
@@ -45,6 +45,8 @@ use crate::daemon::service_log::{
     CRASH_REPORTS_FOLDER_NAME, ServiceLogFiles, is_service_log_file_name,
 };
 use crate::observability::diagnostic_buckets::recorders::diagnostic_bucket_folders;
+
+pub(crate) mod distribution;
 
 /// How often the expiry runs: hourly, so no log outlives its bound by more than an hour.
 pub(crate) const DIAGNOSTIC_LOG_EXPIRY_INTERVAL: Duration = Duration::from_hours(1);
@@ -89,6 +91,8 @@ pub(crate) type LiveDiagnosticFiles = Arc<dyn Fn() -> io::Result<Vec<PathBuf>> +
 
 /// What the expiry job reads.
 pub(crate) struct DiagnosticExpiryDeps {
+    /// The distribution servers whose provider logs are on Linux filesystems.
+    pub(crate) spawner: Spawner,
     /// The data folder, holding the service's logs, the buckets and the crash files.
     pub(crate) data_folder: PathBuf,
     /// The files each pass leaves alone.
@@ -117,9 +121,15 @@ struct ExpiryCount {
 pub(crate) fn diagnostic_expiry_job(
     deps: Arc<DiagnosticExpiryDeps>,
 ) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
+    let distributions = distribution::follow(&deps);
     metered_job(
         DIAGNOSTIC_EXPIRY_BUDGET,
-        Box::new(move |_stop| run_expiry(Arc::clone(&deps)).boxed()),
+        Box::new(move |_stop| {
+            if let Some(distributions) = &distributions {
+                distributions.request_pass();
+            }
+            run_expiry(Arc::clone(&deps)).boxed()
+        }),
     )
 }
 
@@ -141,14 +151,7 @@ pub(crate) fn live_diagnostic_files(
 async fn run_expiry(
     deps: Arc<DiagnosticExpiryDeps>,
 ) -> MeteredJobOutcome<DiagnosticExpiryWorkUnit> {
-    let days = deps
-        .configuration
-        .current()
-        .retention
-        .keep_diagnostic_logs_days
-        .get();
-    let keep = DAY.saturating_mul(u32::try_from(days).unwrap_or(u32::MAX));
-    let Some(cutoff) = SystemTime::now().checked_sub(keep) else {
+    let Some(cutoff) = cutoff(&deps.configuration) else {
         return Ok(None);
     };
     let live_files = Arc::clone(&deps.live_files);
@@ -165,13 +168,18 @@ async fn run_expiry(
             .map(|switching_home| (switching_home.provider, None, switching_home.home))
             .collect();
     match read_account_homes(&deps.reads).await {
-        Ok(account_homes) => homes.extend(account_homes.into_iter().map(|account_home| {
-            (
-                account_home.provider,
-                Some(account_home.account_id),
-                account_home.home,
-            )
-        })),
+        Ok(account_homes) => homes.extend(
+            account_homes
+                .into_iter()
+                .filter(|home| !home.has_removal_begun)
+                .map(|account_home| {
+                    (
+                        account_home.provider,
+                        Some(account_home.account_id),
+                        account_home.home,
+                    )
+                }),
+        ),
         Err(failure) => tracing::warn!(
             error = &failure as &(dyn Error + 'static),
             "the account homes' diagnostics could not be expired"
@@ -179,17 +187,17 @@ async fn run_expiry(
     }
     let mut driven_homes: Vec<(Arc<dyn ProviderDriver>, Option<String>, PathBuf)> = Vec::new();
     for (home_provider, account_id, home) in homes {
-        folders.extend(account_home_diagnostic_folders(
-            &deps.drivers,
-            &home_provider,
-            &home,
-        ));
         // A home whose provider no driver answers has nothing more to expire.
-        if let Some((_, driver)) = deps
+        if let Some((provider, driver)) = deps
             .drivers
             .drivers()
             .find(|(provider, _)| provider.as_str() == home_provider)
         {
+            let descriptor = deps
+                .drivers
+                .descriptor(provider)
+                .expect("a registered provider has a descriptor");
+            folders.extend(account_home_diagnostic_folders(descriptor, &home));
             driven_homes.push((Arc::clone(driver), account_id, home));
         }
     }
@@ -252,10 +260,27 @@ async fn run_expiry(
             );
         }
     }
-    let mut workload = JobWorkload::of(DiagnosticExpiryWorkUnit::EntriesExamined, count.examined);
-    workload.add(DiagnosticExpiryWorkUnit::FilesDeleted, count.deleted);
-    workload.add(DiagnosticExpiryWorkUnit::RowsDeleted, count.rows_deleted);
-    Ok(Some(workload))
+    Ok(Some(count.workload()))
+}
+
+fn cutoff(configuration: &ConfigurationStore) -> Option<SystemTime> {
+    let days = configuration
+        .current()
+        .retention
+        .keep_diagnostic_logs_days
+        .get();
+    let keep = DAY.saturating_mul(u32::try_from(days).unwrap_or(u32::MAX));
+    SystemTime::now().checked_sub(keep)
+}
+
+impl ExpiryCount {
+    fn workload(&self) -> JobWorkload<DiagnosticExpiryWorkUnit> {
+        let mut workload =
+            JobWorkload::of(DiagnosticExpiryWorkUnit::EntriesExamined, self.examined);
+        workload.add(DiagnosticExpiryWorkUnit::FilesDeleted, self.deleted);
+        workload.add(DiagnosticExpiryWorkUnit::RowsDeleted, self.rows_deleted);
+        workload
+    }
 }
 
 // Deletes each diagnostic log in `logs_folder` last written before `cutoff`, except those named in
@@ -527,6 +552,8 @@ mod tests {
         }
 
         let mut job = diagnostic_expiry_job(Arc::new(DiagnosticExpiryDeps {
+            spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("the spawner starts"),
             data_folder: data.to_path_buf(),
             live_files: Arc::new(|| Ok(Vec::new())),
             configuration,
@@ -573,11 +600,11 @@ mod tests {
         let (mut expired, mut kept_old, mut kept_new) = (Vec::new(), Vec::new(), Vec::new());
         for switching_home in &homes {
             kept_old.push(switching_home.home.join("sessions").join("session.jsonl"));
-            for folder in account_home_diagnostic_folders(
-                &named,
-                &switching_home.provider,
-                &switching_home.home,
-            ) {
+            let descriptor = STAND_IN_PROVIDERS
+                .iter()
+                .find(|descriptor| descriptor.id == switching_home.provider)
+                .expect("the provider is registered");
+            for folder in account_home_diagnostic_folders(descriptor, &switching_home.home) {
                 expired.push(folder.join("old").join("diagnostic"));
                 kept_new.push(folder.join("fresh"));
             }
@@ -612,6 +639,8 @@ mod tests {
         }
 
         let mut job = diagnostic_expiry_job(Arc::new(DiagnosticExpiryDeps {
+            spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("the spawner starts"),
             data_folder: data.to_path_buf(),
             live_files: Arc::new(|| Ok(Vec::new())),
             configuration,
@@ -658,6 +687,8 @@ mod tests {
         }
 
         let mut job = diagnostic_expiry_job(Arc::new(DiagnosticExpiryDeps {
+            spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("the spawner starts"),
             data_folder: data.to_path_buf(),
             live_files: Arc::new(|| Err(io::Error::other("the records cannot be listed"))),
             configuration,

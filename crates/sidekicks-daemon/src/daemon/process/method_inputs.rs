@@ -188,7 +188,7 @@ pub(crate) async fn register_method_inputs(
     let port = build_provider_port(ProviderPortStart {
         homes: sidekicks_provider::wsl::DistributionHomes::new(
             spawner.clone(),
-            Arc::clone(&writer),
+            Arc::clone(&providers.ports.provider_account_registry),
         ),
         registry: Arc::downgrade(&registry),
         reads: Arc::clone(&reads),

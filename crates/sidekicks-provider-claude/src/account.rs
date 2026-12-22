@@ -44,6 +44,7 @@ use crate::spawn::environment::{
     compose_claude_scratch_folder,
 };
 use crate::spawn::launch::ClaudeProcessLauncher;
+use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
 use crate::spawn::own_setup::ClaudeOwnSetup;
 
 pub(super) mod credentials;
@@ -124,17 +125,13 @@ impl ClaudeAccountLegs {
 impl ProviderAccountLegs for ClaudeAccountLegs {
     fn sign_out_home(
         &self,
-        _provider_account_id: ProviderAccountId,
+        provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            let command = self.resolve_account_command(&folders).await?;
-            let answer =
-                sign_out::sign_out_claude_home(&self.sources, &command.executable, &folders).await;
-            if let Some(folder) = command.temporary {
-                folder.remove().await;
-            }
-            answer
+            let guest = self.account_guest().await?;
+            self.sources.sign_out(guest, &folders).await?;
+            self.forget_account(&provider_account_id).await
         }
         .boxed()
     }
@@ -280,6 +277,59 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
 }
 
 impl ClaudeAccountLegs {
+    /// Drops the account's model readings and releases a completed browser command the
+    /// broker no longer needs. A temporary folder belongs to that command alone.
+    pub(crate) fn forget_account(
+        &self,
+        account: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.usage_probe_models.forget(account);
+        let command = sidekicks_std::mutex_lock::lock(&self.finished_sign_ins).remove(account);
+        let account = account.clone();
+        async move {
+            self.own_setup.forget_account(&account).await;
+            if let Some(folder) = command.and_then(|command| command.temporary) {
+                folder.remove().await;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    async fn account_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        let sources = &self.sources.0;
+        preferred_guest(
+            &sources.spawner,
+            &self.pool,
+            &sources.command_search,
+            &DESCRIPTOR,
+            None,
+        )
+        .await
+    }
+
+    // Keep even a throwaway config and debug file local to the provider. The daemon makes and
+    // removes that folder by its host path, while the provider only sees its own spelling.
+    async fn read_on_account_store<Answer>(
+        &self,
+        folders: &ProviderAccountFolders,
+        reads_folder: &[&str],
+        read: impl AsyncFnOnce(&ResolvedProviderExecutable, &Path) -> Result<Answer, DriverError>,
+    ) -> Result<Answer, DriverError> {
+        let guest = self.account_guest().await?;
+        let data = &self.sources.0.data_folder;
+        run_in_read_folder(data, guest.as_deref(), reads_folder, async |folder| {
+            let executable = self
+                .sources
+                .resolve_read_build(guest.as_ref(), folder, folders)
+                .await?;
+            read(&executable, folder).await
+        })
+        .await
+    }
+}
+
+impl ClaudeAccountProcessSources {
     // Resolve the provider and settings in the same place. A distribution uses only its own
     // login environment, with the same protected names and account isolation as a native build.
     async fn resolve_build_on(
@@ -287,7 +337,7 @@ impl ClaudeAccountLegs {
         guest: Option<&Arc<GuestHome>>,
         home: ClaudeProcessHome<'_>,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
-        let sources = &self.sources.0;
+        let sources = &self.0;
         let environment = match guest {
             Some(guest) => compose_claude_process_environment(
                 ClaudeProcessEnvironmentRequest {
@@ -305,38 +355,33 @@ impl ClaudeAccountLegs {
                 &[],
             )
             .map_err(|error| DriverError::Internal(Box::new(error)))?,
-            None => self
-                .sources
-                .environment_sources()
-                .compose_on(home, &[], &[], &[])?,
+            None => self.environment_sources().compose_on(home, &[], &[], &[])?,
         };
-        self.launcher
-            .resolve_session_build(
-                &sources.command_search,
-                &sources.home_folder,
-                guest,
-                environment,
-            )
-            .await
+        if let Some(guest) = guest {
+            return resolve_guest_build(&sources.spawner, guest, &environment).await;
+        }
+        resolve_claude_build(&sources.command_search, &sources.home_folder, environment).await
     }
 
-    async fn account_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {
-        let sources = &self.sources.0;
-        preferred_guest(
-            &sources.spawner,
-            &self.pool,
-            &sources.command_search,
-            &DESCRIPTOR,
-            None,
-        )
-        .await
+    async fn sign_out(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+        folders: &ProviderAccountFolders,
+    ) -> Result<(), DriverError> {
+        let command = self.resolve_account_command(guest, folders).await?;
+        let answer = sign_out::sign_out_claude_home(self, &command.executable, folders).await;
+        if let Some(folder) = command.temporary {
+            folder.remove().await;
+        }
+        answer
     }
 
     async fn resolve_account_command(
         &self,
+        guest: Option<Arc<GuestHome>>,
         folders: &ProviderAccountFolders,
     ) -> Result<ClaudeAccountCommand, DriverError> {
-        let Some(guest) = self.account_guest().await? else {
+        let Some(guest) = guest else {
             let folders = ClaudeAccountFolders::from(folders);
             let executable = self
                 .resolve_build_on(None, ClaudeProcessHome::Account { folders: &folders })
@@ -346,12 +391,8 @@ impl ClaudeAccountLegs {
                 temporary: None,
             });
         };
-        let temporary = ReadFolder::create(
-            &self.sources.0.data_folder,
-            Some(&guest),
-            &["claude", "sign-in"],
-        )
-        .await?;
+        let temporary =
+            ReadFolder::create(&self.0.data_folder, Some(&guest), &["claude", "sign-in"]).await?;
         let executable = self
             .resolve_read_build(Some(&guest), temporary.path(), folders)
             .await?;
@@ -369,10 +410,7 @@ impl ClaudeAccountLegs {
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         let store = match guest {
             Some(guest) => guest
-                .mounted_path(
-                    &self.sources.0.data_folder,
-                    &folders.credential_store_folder,
-                )
+                .mounted_path(&self.0.data_folder, &folders.credential_store_folder)
                 .map_err(|error| DriverError::Internal(Box::new(error)))?,
             None => folders.credential_store_folder.clone(),
         };
@@ -386,37 +424,16 @@ impl ClaudeAccountLegs {
         .await
     }
 
-    // Keep even a throwaway config and debug file local to the provider. The daemon makes and
-    // removes that folder by its host path, while the provider only sees its own spelling.
-    async fn read_on_account_store<Answer>(
-        &self,
-        folders: &ProviderAccountFolders,
-        reads_folder: &[&str],
-        read: impl AsyncFnOnce(&ResolvedProviderExecutable, &Path) -> Result<Answer, DriverError>,
-    ) -> Result<Answer, DriverError> {
-        let guest = self.account_guest().await?;
-        let data = &self.sources.0.data_folder;
-        run_in_read_folder(data, guest.as_deref(), reads_folder, async |folder| {
-            let executable = self
-                .resolve_read_build(guest.as_ref(), folder, folders)
-                .await?;
-            read(&executable, folder).await
-        })
-        .await
-    }
-}
-
-impl ClaudeAccountProcessSources {
-    // The settings reader uses a host path. The working folder is passed to the command.
+    // Both paths use the command's spelling. Only a host settings read translates the home.
     async fn command_folders(
         &self,
         executable: &ResolvedProviderExecutable,
         folders: &ProviderAccountFolders,
     ) -> io::Result<(PathBuf, PathBuf)> {
-        if let Some(guest) = &executable.guest {
+        if executable.guest.is_some() {
             let folder = claude_config_folder(&executable.environment, PathRules::Posix)
                 .expect("the sign-in command has a temporary configuration folder");
-            return Ok((guest.host_path(&folder), folder));
+            return Ok((folder.clone(), folder));
         }
         let scratch = compose_claude_scratch_folder(
             &self.0.provider_scratch_folder,
