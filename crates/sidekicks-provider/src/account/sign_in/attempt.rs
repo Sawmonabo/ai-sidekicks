@@ -225,7 +225,7 @@ impl Attempt {
                 .attempts
                 .get_mut(&self.reservation.attempt_id)
                 .expect("an attempt listed at its reservation stays listed until it settles");
-            attempt.is_one_per_machine = false;
+            attempt.holds_browser = false;
             attempt.stage = AttemptStage::Settling;
             // The person's own cancel wins over a replacement asked beside it.
             attempt.is_replaced && !attempt.is_canceled_by_person
@@ -288,16 +288,12 @@ impl Attempt {
             }
             ProviderSignInEnd::Failed { reason } => (
                 ProviderSignInOutcome::Failed,
-                Some(
-                    reason
-                        .and_then(|words| {
-                            bound_provider_words(&sanitize_sign_in_failure_reason(
-                                words.as_str(),
-                                PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
-                            ))
-                        })
-                        .unwrap_or_else(|| failure_reason_text("The sign-in did not finish")),
-                ),
+                reason.and_then(|words| {
+                    bound_provider_words(&sanitize_sign_in_failure_reason(
+                        words.as_str(),
+                        PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
+                    ))
+                }),
             ),
             ProviderSignInEnd::Expired => (ProviderSignInOutcome::Expired, None),
             ProviderSignInEnd::Canceled if is_replaced => (ProviderSignInOutcome::Failed, None),

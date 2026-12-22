@@ -28,7 +28,7 @@ use crate::driver::contract::account::{
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
 use crate::driver::stand_in_providers::stand_in_descriptor_of;
-use crate::driver::test_registry::second_provider;
+use crate::driver::test_registry::{first_provider, second_provider};
 
 /// Legs whose first start fails as a flow that could not start, and whose every later start runs
 /// as `inner`'s.
@@ -57,14 +57,9 @@ impl ProviderSignInLegs for FirstStartFails {
     ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
         self.inner.observe_sign_in(provider_account_id, home)
     }
-
-    fn is_one_per_machine(&self, arm: ProviderSignInArm) -> bool {
-        self.inner.is_one_per_machine(arm)
-    }
 }
 
-// Scripted legs of the second stand-in provider whose browser sign-ins hold the machine's one
-// slot, each flow started going to the answered receiver.
+// Both providers send their flows to one receiver.
 fn machine_slot_legs() -> (ScriptedLegs, mpsc::UnboundedReceiver<ScriptedFlow>) {
     let (flow_sender, flows) = mpsc::unbounded();
     let legs = ScriptedLegs {
@@ -73,14 +68,11 @@ fn machine_slot_legs() -> (ScriptedLegs, mpsc::UnboundedReceiver<ScriptedFlow>) 
         },
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: true,
     };
     (legs, flows)
 }
 
-// A broker over a fresh registry whose one provider, the second stand-in, signs in through `legs`,
-// with the notifications it publishes and the registry's database and data folder, kept for the
-// test.
+// The two providers share scripted legs so the test can observe cross-provider replacement.
 async fn broker_over(
     legs: Arc<dyn ProviderSignInLegs>,
 ) -> (
@@ -99,7 +91,10 @@ async fn broker_over(
     let (published_sender, published) = mpsc::unbounded();
     let broker = ProviderSignInBroker::new(
         Arc::new(registry),
-        HashMap::from([(second_provider(), legs)]),
+        HashMap::from([
+            (first_provider(), Arc::clone(&legs)),
+            (second_provider(), legs),
+        ]),
         HashMap::new(),
         Arc::new(RecordingPublisher(published_sender)),
         Arc::new(RecordingWatcher::default()),
@@ -128,7 +123,13 @@ async fn a_start_at_this_machine_ends_the_open_one_holding_the_machine_s_slot() 
     let (broker, mut published, _kept) = broker_over(Arc::new(legs)).await;
 
     let open = broker
-        .start(new_account(), SignInOrigin::ThisMachine)
+        .start(
+            ProviderAccountSignInRequest::New(NewAccountSignIn {
+                provider: first_provider(),
+                arm: None,
+            }),
+            SignInOrigin::ThisMachine,
+        )
         .await
         .expect("the first sign-in at this machine starts");
     let open_flow = flows.next().await.expect("the first flow started");
@@ -136,7 +137,7 @@ async fn a_start_at_this_machine_ends_the_open_one_holding_the_machine_s_slot() 
         .start(new_account(), SignInOrigin::AnotherDevice)
         .await
         .expect("a sign-in from another device starts while the slot is held");
-    flows.next().await.expect("the other device's flow started");
+    let _device_flow = flows.next().await.expect("the other device's flow started");
 
     let newer = broker
         .start(new_account(), SignInOrigin::ThisMachine)

@@ -150,7 +150,7 @@ impl Fixture {
 // comparison skipped, by a file rewritten during the read not clearing the count, and by a read
 // the usage server never answered, as with no network, counting a dead renewal.
 #[rstest]
-#[case::a_dead_renewal_twice(EXPIRED, None, true, ProviderObservation::SignInGone)]
+#[case::a_dead_renewal_twice(EXPIRED, None, true, ProviderObservation::SignInGone { reason: None })]
 #[case::a_renewal_written(
     EXPIRED,
     Some(("2026-10-29T19:00:00.5Z", EXPIRED)),
@@ -180,7 +180,15 @@ async fn a_renewal_that_leaves_auth_json_unchanged_twice_reads_as_a_lost_sign_in
     let answers = [limits_refusal, signed_in_account_read()];
 
     let first = fixture.observe(&answers, None).await;
-    let observed_second = fixture.observe(&answers, second_read_renews).await;
+    let mut observed_second = fixture.observe(&answers, second_read_renews).await;
+    if let ProviderObservation::SignInGone { reason } = &mut observed_second {
+        let reason = reason
+            .take()
+            .expect("the refusal reaches the account switch");
+        assert!(reason.as_str().contains("Unauthorized"));
+        assert!(!reason.as_str().contains("https://"));
+        assert!(!reason.as_str().contains("body="));
+    }
 
     assert_eq!(
         (first, observed_second),

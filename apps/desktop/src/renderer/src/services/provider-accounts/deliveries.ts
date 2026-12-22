@@ -1,15 +1,6 @@
-// What arrives on the provider-account tail and the order in which it reaches the fold. Nothing
-// here opens, reads, closes or publishes; it applies frames to the fold it is handed and says when
-// something moved.
-//
-// A frame arriving across the opening read is buffered and released rather than overwritten by the
-// snapshot, and an overflowing hold degrades to a fresh read rather than a drop. A same-window
-// reading below the high-water mark is recorded as a diagnostic, not rendered as a regression.
-// `signInCompleted` is carried without moving the fold: it reports that a brokered sign-in attempt
-// is over, which the view that started it cannot learn otherwise (a refused cancellation
-// establishes nothing), and the daemon publishes `accountChanged` next for the account itself.
-// The newest one is held, correlated by the caller on `attemptId`, never taken as an account
-// verdict.
+// Account and usage frames wait across a registry read so its snapshot cannot overwrite them.
+// Sign-in events go straight to the attempt tracker, even during a read. No registry snapshot
+// carries them, and several attempts can finish before React next renders.
 
 import type {
   ProviderAccountNotification,
@@ -18,6 +9,7 @@ import type {
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
+import { Emitter } from "#renderer/lib/emitter.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import {
   diagnosticStampAt,
@@ -34,6 +26,12 @@ import type { ProviderAccountFold } from "#renderer/store/provider-accounts/fold
 export type ProviderSignInCompletion = Extract<
   ProviderAccountNotification,
   { kind: "signInCompleted" }
+>;
+
+/** A provider prompt, tied to a single attempt. Repeated prompts have separate identities. */
+export type ProviderSignInCodeRequest = Extract<
+  ProviderAccountNotification,
+  { kind: "signInCodeRequested" }
 >;
 
 /** What the reading hands over so a frame can reach a view without this module publishing. */
@@ -61,7 +59,9 @@ export class ProviderAccountDeliveries {
   readonly #sink: ProviderAccountDeliverySink;
   readonly #hold = new ProviderAccountNotificationHold();
   #hasReportedHighWaterDrop = false;
-  #newestSignInCompletion: ProviderSignInCompletion | undefined = undefined;
+  public readonly signIns = new Emitter<ProviderSignInCodeRequest | ProviderSignInCompletion>(
+    "provider sign-in",
+  );
 
   public constructor(
     fold: ProviderAccountFold,
@@ -71,15 +71,6 @@ export class ProviderAccountDeliveries {
     this.#fold = fold;
     this.#sectionOf = sectionOf;
     this.#sink = sink;
-  }
-
-  /**
-   * The newest completion the tail has carried, or `undefined` before any. One, not a list: the
-   * daemon runs one brokered flow at a time and a set would grow for the tail's life with nothing
-   * entitled to prune it.
-   */
-  public get newestSignInCompletion(): ProviderSignInCompletion | undefined {
-    return this.#newestSignInCompletion;
   }
 
   /** Begin holding, for a registry read that is about to go out. */
@@ -102,7 +93,11 @@ export class ProviderAccountDeliveries {
    * read lands.
    */
   public deliver(notification: ProviderAccountNotification): void {
-    if (this.#hold.isHolding) {
+    if (
+      this.#hold.isHolding &&
+      notification.kind !== "signInCodeRequested" &&
+      notification.kind !== "signInCompleted"
+    ) {
       this.#holdAcrossSeedRead(notification);
       return;
     }
@@ -161,14 +156,9 @@ export class ProviderAccountDeliveries {
         this.mergeUsageWindow(notification.window);
         return true;
       case "signInCodeRequested":
-        // A code asked of the person is no reading of an account, and the sign-in is not over.
-        return false;
       case "signInCompleted":
-        // The fold is untouched: a finished sign-in is not a reading of the account, and the
-        // daemon publishes `accountChanged` next for that. It records that the attempt is over and
-        // publishes, so a card does not stay up over a flow the service reported finished.
-        this.#newestSignInCompletion = notification;
-        return true;
+        this.signIns.emit(notification);
+        return false;
     }
   }
 }

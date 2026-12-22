@@ -2,9 +2,8 @@ import type {
   ProviderAccount,
   ProviderReadiness,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
@@ -13,6 +12,7 @@ import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import type { SecretsPlace } from "../secrets-place.js";
 import type { ProviderAccountProbeCall, ProviderAccountRegisterCall } from "../sign-in/flow.js";
+import { RegistrationOutcomeLine } from "./RegistrationOutcomeLine.js";
 import { RemedyLine } from "./RemedyLine.js";
 
 /**
@@ -21,17 +21,10 @@ import { RemedyLine } from "./RemedyLine.js";
  * The remedy is rendered, never computed: the daemon composes it at read time from the same
  * resolution the spawn path performs. An entry with no remedy is the authenticated one and
  * offers nothing; an undecided one says so through its look-again remedy, never as a failure.
- * Readiness blocks nothing (the spawn gate stays the daemon's live check); the one gate on this
- * row's control is the sign-in flow, one brokered flow at a time, which disables the control
- * with its reason.
  */
 export function ReadinessRow(props: {
   readonly readiness: ProviderReadiness;
-  readonly onStartSignIn: (accountId: NonNullable<ProviderReadiness["resolvedAccountId"]>) => void;
-  /** Why this row's start may not be pressed right now, where it may not be. */
-  readonly startBlockedReason: string | undefined;
-  /** The last refusal this row's own start was answered with, where there is one. */
-  readonly startRefusal: Refusal | undefined;
+  readonly signIn: ReactNode;
   /** The account the remedy names, as the registry carries it, where it carries it. */
   readonly remedyAccount: ProviderAccount | undefined;
   readonly register: ProviderAccountRegisterCall;
@@ -41,7 +34,9 @@ export function ReadinessRow(props: {
   /** Where the service keeps a pasted token, which a token remedy's field names. */
   readonly secretsPlace: SecretsPlace | undefined;
 }): ReactNode {
-  const { readiness, onStartSignIn, startBlockedReason, startRefusal } = props;
+  const { readiness } = props;
+  // Keep the confirmation visible when a successful refresh removes the paste field.
+  const [saved, setSaved] = useState<ProviderAccount>();
   const clockLocale = useClockLocale();
   const providerName = useProviderName(readiness.provider);
   return (
@@ -66,17 +61,25 @@ export function ReadinessRow(props: {
           </>
         )}
       </span>
-      {readiness.state === "authenticated" ? null : (
+      {readiness.state === "authenticated" &&
+        saved !== undefined &&
+        readiness.resolvedAccountId === saved.accountId && (
+          <RegistrationOutcomeLine
+            outcome={{ kind: "registered", account: saved }}
+            secretsPlace={props.secretsPlace}
+          />
+        )}
+      {readiness.state !== "authenticated" && (
         <RemedyLine
           remedy={readiness.remedy}
-          state={readiness.state}
-          provider={readiness.provider}
-          onStartSignIn={onStartSignIn}
-          startBlockedReason={startBlockedReason}
-          startRefusal={startRefusal}
+          signIn={props.signIn}
           remedyAccount={props.remedyAccount}
           register={props.register}
           requestRegistryRead={props.requestRegistryRead}
+          onTokenStored={(account) => {
+            setSaved(account);
+            props.requestRegistryRead();
+          }}
           probe={props.probe}
           secretsPlace={props.secretsPlace}
         />

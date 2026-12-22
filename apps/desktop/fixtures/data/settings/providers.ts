@@ -237,7 +237,9 @@ function signInAttemptId(computedReplyOrdinal: number): string {
  * when it comes due, so an attempt canceled in the meantime reports nothing.
  */
 function finishSignIn(request: unknown, answer: unknown): readonly ScenarioNotice[] {
-  const account = scriptedAccountNamedBy(request);
+  const account =
+    scriptedAccountNamedBy(request) ??
+    SCRIPTED_ACCOUNTS.find((candidate) => candidate.provider === readMember(request, "provider"));
   const attemptId = readMember(answer, "attemptId");
   if (account === undefined || typeof attemptId !== "string") {
     return [];
@@ -435,7 +437,7 @@ function readinessOf(
 function signInRemedyFor(account: ProviderAccount): ProviderCredentialRemedy {
   const isPastedCredential =
     account.observedAuthMode === "oauthToken" || account.observedAuthMode === "apiKey";
-  return isPastedCredential && account.healthState === "reauthRequired"
+  return isPastedCredential
     ? { kind: "pasteToken", accountId: account.accountId }
     : { kind: "signIn", accountId: account.accountId };
 }

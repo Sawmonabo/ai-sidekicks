@@ -6,32 +6,35 @@ use std::error::Error;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::methods::ProviderAccountRemedyDetails;
 use sidekicks_contracts::provider::account::record::readiness::ProviderReadiness;
+use sidekicks_contracts::provider::account::record::{
+    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId,
+};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::observer::AccountReadAnswer;
 use sidekicks_provider::account::readiness::{credential_remedy, derive_account_readiness};
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::AccountFoldersError;
+use sidekicks_provider::driver::contract::account::ProviderObservation;
 use sidekicks_provider::driver::contract::error::DriverError;
 
 use super::AccountSwitch;
 
+type FailureReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
+
 impl AccountSwitch {
-    // `account` as its provider reads it now where its stored reading says its sign-in is gone,
-    // asked once through `Check now`'s read, so a sign-in renewed since the observer's last read
-    // is not refused on that reading, `indeterminate` included; the stored reading stands where
-    // the ladder holds the read, a turn, a sign-in or another act in its home keeps it out, or the
-    // read fails, the failure logged. Any other account is answered as it is, nothing read. Fails
-    // as the registry's read of the account fails.
+    // Refresh a stale login before the switch takes the account. Only the provider can
+    // supply a reason. The switch reads the resulting health once the account is held.
     pub(super) async fn read_sign_in_again(
         &self,
-        account: RegisteredAccount,
-    ) -> Result<RegisteredAccount, HandlerError> {
+        account: &RegisteredAccount,
+    ) -> Option<FailureReason> {
         if !matches!(
-            derive_account_readiness(&account),
+            derive_account_readiness(account),
             ProviderReadiness::ReauthRequired { .. }
         ) {
-            return Ok(account);
+            return None;
         }
         match self
             .deps
@@ -39,11 +42,11 @@ impl AccountSwitch {
             .check_now(account.account_id.clone())
             .await
         {
-            // The observer stored the answer, and published the account where it rewrote its row.
-            Ok(AccountReadAnswer::Read(_)) => {
-                Ok(self.deps.accounts.read(account.account_id).await?)
-            }
-            Ok(AccountReadAnswer::Held { .. } | AccountReadAnswer::NotNow { .. }) => Ok(account),
+            Ok(AccountReadAnswer::Read(reading)) => match reading.observation {
+                Some(ProviderObservation::SignInGone { reason }) => reason,
+                _ => None,
+            },
+            Ok(AccountReadAnswer::Held { .. } | AccountReadAnswer::NotNow { .. }) => None,
             Err(error) => {
                 tracing::warn!(
                     account_id = account.account_id.as_str(),
@@ -51,9 +54,20 @@ impl AccountSwitch {
                     "the sign-in of an account a switch names could not be read again, so the \
                      switch goes by its stored reading"
                 );
-                Ok(account)
+                None
             }
         }
+    }
+
+    // The observer or a concurrent sign-in may have changed health since the first read.
+    pub(super) async fn check_switch_target(
+        &self,
+        account_id: &ProviderAccountId,
+        reason: Option<FailureReason>,
+    ) -> Result<RegisteredAccount, HandlerError> {
+        let account = self.deps.accounts.read(account_id.clone()).await?;
+        self.refuse_dead_target(&account, reason).await?;
+        Ok(account)
     }
 
     // Refuses `account` as a target that cannot run: `provider.account.credentialHome.unavailable`
@@ -63,6 +77,7 @@ impl AccountSwitch {
     pub(super) async fn refuse_dead_target(
         &self,
         account: &RegisteredAccount,
+        provider_failure_detail: Option<FailureReason>,
     ) -> Result<(), HandlerError> {
         let folders = self
             .deps
@@ -77,7 +92,10 @@ impl AccountSwitch {
             if is_home_unavailable && let HandlerError::Refused(refusal) = refused {
                 let remedy = credential_remedy(account);
                 refused = refusal
-                    .with_detail(ProviderAccountRemedyDetails { remedy })
+                    .with_detail(ProviderAccountRemedyDetails {
+                        remedy,
+                        provider_failure_detail: None,
+                    })
                     .into();
             }
             return Err(refused);
@@ -88,7 +106,10 @@ impl AccountSwitch {
                 "The provider account's sign-in is gone",
                 RefusalCode::ProviderAccountNotAuthenticated,
             )
-            .with_detail(ProviderAccountRemedyDetails { remedy })
+            .with_detail(ProviderAccountRemedyDetails {
+                remedy,
+                provider_failure_detail,
+            })
             .into());
         }
         Ok(())

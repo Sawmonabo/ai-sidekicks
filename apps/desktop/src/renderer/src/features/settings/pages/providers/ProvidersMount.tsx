@@ -33,6 +33,7 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { ProviderAccountFold } from "#renderer/store/provider-accounts/fold.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerSectionOf } from "#renderer/store/providers/name.js";
+import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSecretsPlace } from "./hooks/useSecretsPlace.js";
 import { ProvidersPage, type AccountListReading, type AccountOperations } from "./ProvidersPage.js";
@@ -65,18 +66,22 @@ export function ProvidersMount(): ReactNode {
   const providerSections = useLatestRef(sections);
   // The bridge is a dependency because the clock forwards to the current bridge, and the ordinal
   // because a person asking again after a refused read opens a fresh one.
-  const { registryRead, fold, deliveries } = useMemo(
+  const {
+    value: { registryRead, fold, deliveries },
+  } = useSubjectScopedResource<AccountRegistry>(
+    bridge,
+    String(openingOrdinal),
     () =>
       createAccountRegistry(bridge, clock, publishFoldChange, (provider) =>
         providerSectionOf(providerSections.current, provider),
       ),
-    [bridge, clock, openingOrdinal],
+    {
+      dispose: ({ registryRead: read }) => read.dispose(),
+      isClosed: ({ registryRead: read }) => read.isDisposed,
+    },
   );
   useEffect(() => {
     registryRead.start();
-    return () => {
-      registryRead.dispose();
-    };
   }, [registryRead]);
   const requestRegistryRead = useCallback(() => {
     registryRead.refresh("terminal-event");
@@ -104,7 +109,7 @@ export function ProvidersMount(): ReactNode {
           accounts: fold.accounts(),
           readiness: state.value.readiness,
           usageWindows: fold.usageWindows(),
-          newestSignInCompletion: deliveries.newestSignInCompletion,
+          signIns: deliveries.signIns,
           secretsPlace,
         };
   return (
@@ -230,11 +235,13 @@ function loadRegistrySnapshot(
   }
 }
 
-/** The five verbs the body drives, over one bridge; a refused reply rejects with the refusal. */
+/** The verbs the body drives, over one bridge; a refused reply rejects with the refusal. */
 function accountOperationsOver(bridge: PlatformBridge): AccountOperations {
   return {
     signIn: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "provider.account.signIn", request)),
+    submitSignInCode: async (request) =>
+      unwrapDaemonReply(await callDaemon(bridge, "provider.account.signInCode.submit", request)),
     cancelSignIn: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "provider.account.signInAttempt.cancel", request)),
     register: async (request) =>

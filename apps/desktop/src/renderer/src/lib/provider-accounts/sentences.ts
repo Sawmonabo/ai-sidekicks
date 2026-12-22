@@ -51,32 +51,26 @@ export const BILLING_MODE_WORDS: Readonly<Record<BillingMode, string>> = {
 type AccountPlaneRemedySentenceKind = ProviderRemedy["kind"] | "signInToEmptyFolder";
 
 /** The one sentence for each remedy, given the name of the provider it is about. */
-export const ACCOUNT_PLANE_REMEDY_SENTENCES: Readonly<
-  Record<AccountPlaneRemedySentenceKind, (providerName: string) => string>
-> = {
+export const ACCOUNT_PLANE_REMEDY_SENTENCES = {
   register: (providerName) => noAccountsSentence(providerName),
   signIn: () =>
     "Sign in again through the provider's own sign-in, against this account's own folder.",
   signInToEmptyFolder: () =>
     "Sign in against this account's own folder to put a credential back in it.",
-  pasteToken: () =>
-    "This account cannot refresh itself. When the token stops working, mint a new one and " +
-    "paste it here. Mint a fresh token at the provider and paste it below.",
-  lookAgain: () =>
-    "Nothing is wrong that can be seen from here. The next check may settle it; pressing " +
-    "Check now asks again.",
-};
+  pasteToken: () => undefined,
+  lookAgain: () => undefined,
+} satisfies Record<AccountPlaneRemedySentenceKind, (providerName: string) => string | undefined>;
 
 /** The remedy sentence for a remedy on a readiness state, worded apart for an empty folder. */
 export function accountPlaneRemedySentence(
   kind: ProviderRemedy["kind"],
   state: ProviderReadinessState,
   providerName: string,
-): string {
+): string | undefined {
   const sentenceKind = kind === "signIn" && state === "homeMissing" ? "signInToEmptyFolder" : kind;
   return ACCOUNT_PLANE_REMEDY_SENTENCES[sentenceKind](providerName);
 }
 
 function noAccountsSentence(providerName: string): string {
-  return `No accounts for ${providerName}. Sign in to run work on this provider.`;
+  return `No accounts for ${providerName}`;
 }

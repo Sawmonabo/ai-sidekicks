@@ -61,6 +61,7 @@ export const FILESYSTEM: McpServerInventoryEntry = {
   serverName: "filesystem",
   keptOutBy: [],
   hasSecretArgs: false,
+  proofOfPossessionRequired: false,
   signInByProvider: false,
   canSignIn: false,
   isSignedIn: false,

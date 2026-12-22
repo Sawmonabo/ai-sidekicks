@@ -333,9 +333,20 @@ impl AccountSwitch {
     ) -> Result<(SwitchPlan, MarkPlaced, Option<Arc<InFlightGuard>>), HandlerError> {
         let account = self.deps.accounts.read(account_id.clone()).await?;
         // Read before the account is put in flight, since the observer reads no account in flight.
-        let account = self.read_sign_in_again(account).await?;
-        self.refuse_dead_target(&account).await?;
+        let reason = self.read_sign_in_again(&account).await;
         let in_flight_guard = self.hold_in_flight(&account_id);
+        let account = if in_flight_guard.is_some() {
+            match self.check_switch_target(&account_id, reason).await {
+                Ok(current) => current,
+                Err(error) => {
+                    self.let_go_in_flight(in_flight_guard);
+                    return Err(error);
+                }
+            }
+        } else {
+            // A sign-in or reset still owns the home. Move the mark now and check once free.
+            account
+        };
         // An account already current keeps the mark, and its sessions still on another move.
         let is_moved = !account.is_default;
         let (account, left) = if account.is_default {
@@ -526,7 +537,7 @@ impl AccountSwitch {
         let checked = if is_following_current {
             Ok(())
         } else {
-            self.refuse_dead_target(&account).await
+            self.refuse_dead_target(&account, None).await
         };
         match checked {
             Ok(()) => {}

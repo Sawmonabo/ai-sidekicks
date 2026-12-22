@@ -56,7 +56,7 @@ async fn limits_reads_update_health_and_throttling_without_moving_the_generation
         (Some(Figures(figures())), Some(Authenticated), 0),
         (Some(SignInRefusedBeforeAnswer), Some(Indeterminate), 1),
         (Some(Figures(figures())), Some(Authenticated), 0),
-        (Some(SignInGone), Some(ReauthRequired), 0),
+        (Some(SignInGone { reason: None }), Some(ReauthRequired), 0),
     ];
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
@@ -230,7 +230,6 @@ async fn a_probe_during_a_sign_in_writes_nothing_and_the_sign_in_saves() {
                 },
                 flows: flow_sender,
                 homes: Mutex::default(),
-                holds_machine_slot: false,
             }) as Arc<dyn ProviderSignInLegs>,
         )]),
         HashMap::new(),

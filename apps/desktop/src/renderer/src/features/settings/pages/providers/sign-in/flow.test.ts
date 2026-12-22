@@ -50,13 +50,11 @@ describe("startProviderSignIn", () => {
   it("answers a live flow carrying the attempt and the account it is for", async () => {
     const state = await startProviderSignIn(
       accountPlaneCalls({ signIn: PROVIDER_SIGN_IN_ATTEMPT }).signIn,
-      ACCOUNT_ID,
+      { accountId: ACCOUNT_ID },
     );
-    // The account rides the outcome so the one-at-a-time rule can say which account is
-    // running when it disables the other rows.
     expect(state).toEqual({
       kind: "live",
-      accountId: ACCOUNT_ID,
+      target: { accountId: ACCOUNT_ID },
       attempt: PROVIDER_SIGN_IN_ATTEMPT,
     });
   });

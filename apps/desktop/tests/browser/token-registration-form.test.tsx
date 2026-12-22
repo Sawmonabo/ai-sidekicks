@@ -63,7 +63,7 @@ describe("browser — the provider-account token field is write-only in the engi
   /** The token input, by the label the form gives it rather than by position. */
   function tokenFieldIn(container: HTMLElement): HTMLInputElement {
     const label = [...container.querySelectorAll("label")].find(
-      (candidate) => candidate.textContent === "Paste the token you minted at the provider.",
+      (candidate) => candidate.textContent === "Paste the token you minted at the provider",
     );
     const field = label === undefined ? null : container.querySelector(`#${label.htmlFor}`);
     if (!(field instanceof HTMLInputElement)) {

@@ -266,6 +266,7 @@ async fn read_section(
         name: declaration_text(descriptor.name),
         command_word: declaration_text(descriptor.command_word()),
         settings_file_word: declaration_text(descriptor.settings_file_word),
+        token_limits_line: descriptor.token_limits_line.map(declaration_text),
         plan_words: UniqueList::new(descriptor.plan_words())
             .expect("the driver declares distinct plan ids"),
         built_in_tools: UniqueList::new(built_in_tools)

@@ -102,15 +102,15 @@ describe("ProvidersMount", () => {
     });
     expect(signInAddressOf(container)).toContain("provider.example.test/device");
     // The code's time left counts down on the window's clock, a second at a time.
-    expect(container.textContent).toContain("This code expires in 15:00.");
+    expect(container.textContent).toContain("Code expires in 15:00");
     await settle(() => {
       fixture.scenarioEngine.advance(1000);
     });
-    expect(container.textContent).toContain("This code expires in 14:59.");
+    expect(container.textContent).toContain("Code expires in 14:59");
     await settle(() => {
       fixture.scenarioEngine.advance(1000);
     });
-    expect(container.textContent).toContain("This code expires in 14:58.");
+    expect(container.textContent).toContain("Code expires in 14:58");
   });
 
   it("says a failed sign-in did not finish, then clears one that finishes", async () => {
@@ -130,15 +130,15 @@ describe("ProvidersMount", () => {
 
     // The first sign-in fails, with the provider's own reason under the line.
     await signInEndsAfterStart();
-    expect(drawnText(container)).toContain("Sign-in did not finish.");
+    expect(drawnText(container)).toContain("Sign-in did not finish");
     expect(drawnText(container)).toContain("The device code expired before it was entered.");
     expect(liveRegionText(container, "assertive")).toBe(
-      "Sign-in did not finish. The device code expired before it was entered.",
+      "Sign-in did not finish The device code expired before it was entered.",
     );
 
     // `Sign in` is still there, and the next attempt finishes and leaves nothing drawn.
     await signInEndsAfterStart();
-    expect(drawnText(container)).not.toContain("Sign-in did not finish.");
+    expect(drawnText(container)).not.toContain("Sign-in did not finish");
   });
 
   it("reports no completion for a sign-in canceled before it finishes", async () => {
@@ -181,9 +181,9 @@ describe("ProvidersMount", () => {
     });
 
     expect(form.querySelector(".meridian-settings-page__state--failed")?.textContent).toBe(
-      "The provider did not accept that token.",
+      "Couldn't register · Token not accepted",
     );
-    expect(liveRegionText(container, "assertive")).toBe("The provider did not accept that token.");
+    expect(liveRegionText(container, "assertive")).toBe("Couldn't register · Token not accepted");
     expect(field.value).toBe("");
     expect(form.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
   });
@@ -215,11 +215,10 @@ describe("ProvidersMount", () => {
     // The token account's login is gone, so the move is refused with its own way back, the
     // remedy the refusal carried rather than one guessed from the code.
     await pressAccountRow("Personal · Claude Code token");
-    const handoff = container.querySelector(".meridian-account-handoff__sentence");
-    expect(handoff?.textContent).toBe(
-      "This account cannot refresh itself. When the token stops working, mint a new one and " +
-        "paste it here. Mint a fresh token at the provider and paste it below.",
+    expect(container.querySelector(".meridian-refusal__message")?.textContent).toBe(
+      "Login expired",
     );
+    expect(container.querySelector(".meridian-accounts__resupply")).not.toBeNull();
   });
 });
 

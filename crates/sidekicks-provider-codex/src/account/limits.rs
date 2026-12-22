@@ -12,14 +12,17 @@
 use std::path::Path;
 
 use jiff::Timestamp;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{
+    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId,
+};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation,
 };
-use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
@@ -43,7 +46,7 @@ enum LimitsRead {
     },
     Refused {
         observation: ProviderObservation,
-        is_sign_in_refused: bool,
+        refusal: Option<String>,
     },
 }
 
@@ -81,7 +84,7 @@ pub(super) async fn observe_codex_limits(
             read_limits(&legs.rate_limits, &service).await
         })
         .await?;
-    let (observation, reset_credits, is_sign_in_refused) = match read {
+    let (observation, reset_credits, refusal) = match read {
         LimitsRead::Read { read, account } if !read.windows.is_empty() => (
             ProviderObservation::Figures(ProviderAccountFigures {
                 identity: name_account(read.plan, account),
@@ -89,17 +92,17 @@ pub(super) async fn observe_codex_limits(
                 windows: read.windows,
             }),
             Some(read.reset_credits_available),
-            false,
+            None,
         ),
         LimitsRead::Read { read, .. } => (
             ProviderObservation::Unanswered,
             Some(read.reset_credits_available),
-            false,
+            None,
         ),
         LimitsRead::Refused {
             observation,
-            is_sign_in_refused,
-        } => (observation, None, is_sign_in_refused),
+            refusal,
+        } => (observation, None, refusal),
     };
     if let Some(reset_credits) = reset_credits {
         legs.accounts()?
@@ -111,23 +114,31 @@ pub(super) async fn observe_codex_limits(
     // hand that fails fails the read, so the account's status says so; the token it did not take
     // still reads as renewed, so the next read hands it again.
     switch::hand_switching_service_again(legs, &provider_account_id, &codex_home).await?;
-    match observation {
-        ProviderObservation::Figures(_) => {
+    match (&observation, refusal) {
+        (ProviderObservation::Figures(_), _) => {
             lock(&legs.dead_renewals).remove(&provider_account_id);
             Ok(observation)
         }
         // Only a refusal of the sign-in the usage server answered judges the renewal; a read it
         // never answered leaves the count as it was.
-        ProviderObservation::RefusedInBand | ProviderObservation::Unanswered
-            if is_sign_in_refused =>
-        {
-            judge_renewal(legs, provider_account_id, &codex_home, before, observation).await
+        (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, Some(message)) => {
+            judge_renewal(
+                legs,
+                provider_account_id,
+                &codex_home,
+                before,
+                observation,
+                &message,
+            )
+            .await
         }
-        ProviderObservation::RefusedInBand
-        | ProviderObservation::Unanswered
-        | ProviderObservation::SignInRefusedBeforeAnswer
-        | ProviderObservation::SignInGone
-        | ProviderObservation::OutOfScope => Ok(observation),
+        (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, None)
+        | (
+            ProviderObservation::SignInRefusedBeforeAnswer
+            | ProviderObservation::SignInGone { .. }
+            | ProviderObservation::OutOfScope,
+            _,
+        ) => Ok(observation),
     }
 }
 
@@ -168,6 +179,7 @@ async fn judge_renewal(
     codex_home: &Path,
     before: Option<CodexAuthFile>,
     observation: ProviderObservation,
+    message: &str,
 ) -> Result<ProviderObservation, DriverError> {
     let Some(before) = before else {
         lock(&legs.dead_renewals).remove(&provider_account_id);
@@ -194,10 +206,23 @@ async fn judge_renewal(
     let count = dead_renewals.entry(provider_account_id).or_default();
     *count = count.saturating_add(1);
     Ok(if *count >= DEAD_RENEWALS_FOR_SIGN_IN_GONE {
-        ProviderObservation::SignInGone
+        sign_in_gone(message)
     } else {
         observation
     })
+}
+
+// Keep the provider's explanation, never an HTTP response body or its request address.
+fn sign_in_gone(message: &str) -> ProviderObservation {
+    let text = message
+        .split_once("; body=")
+        .map_or(message, |(text, _)| text);
+    ProviderObservation::SignInGone {
+        reason: bound_provider_words(&sanitize_sign_in_failure_reason(
+            text,
+            PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
+        )),
+    }
 }
 
 // What Codex's refusal of a limits read carries where the usage server answered it by refusing
@@ -231,7 +256,7 @@ async fn read_limits(
         {
             Ok(LimitsRead::Refused {
                 observation: ProviderObservation::OutOfScope,
-                is_sign_in_refused: false,
+                refusal: None,
             })
         }
         Err(CodexError::ProviderRequest { message, .. }) => {
@@ -239,11 +264,13 @@ async fn read_limits(
                 read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await?;
             Ok(LimitsRead::Refused {
                 observation: match account {
-                    CodexAccountReading::SignedOut => ProviderObservation::SignInGone,
+                    CodexAccountReading::SignedOut => sign_in_gone(&message),
                     CodexAccountReading::SignedIn { .. } => ProviderObservation::RefusedInBand,
                     CodexAccountReading::Unreadable => ProviderObservation::Unanswered,
                 },
-                is_sign_in_refused: message.contains(CODEX_SIGN_IN_REFUSED_STATUS),
+                refusal: message
+                    .contains(CODEX_SIGN_IN_REFUSED_STATUS)
+                    .then_some(message),
             })
         }
         Err(error) => Err(error.into()),

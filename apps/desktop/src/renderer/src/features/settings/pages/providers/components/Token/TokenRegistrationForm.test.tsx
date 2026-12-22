@@ -51,7 +51,7 @@ async function submitRefusedWith(code: string): Promise<HTMLInputElement> {
     throw new Error("the registration form drew no Name field");
   }
   fireEvent.change(nameField, { target: { value: "Metered" } });
-  fireEvent.change(getByLabelText("Paste the token you minted at the provider."), {
+  fireEvent.change(getByLabelText("Paste the token you minted at the provider"), {
     target: { value: "a-token" },
   });
   fireEvent.submit(nameField.form ?? nameField);
@@ -81,7 +81,7 @@ describe("TokenRegistrationForm — a refused name", () => {
   it("negative control: a refused token stays in the slot under the form, not under Name", async () => {
     const nameField = await submitRefusedWith(PROVIDER_ACCOUNT_TOKEN_NOT_ACCEPTED_CODE);
     expect(lineUnderName(nameField)).toBeUndefined();
-    expect(nameField.form?.textContent).toContain("The provider did not accept that token.");
+    expect(nameField.form?.textContent).toContain("Couldn't register · Token not accepted");
   });
 });
 

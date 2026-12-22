@@ -14,9 +14,9 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::account::record::readiness::ProviderCredentialRemedy;
 use crate::provider::account::record::{
-    BillingMode, CredentialGeneration, DisplayLabel, ProviderAccount, ProviderAccountHealthState,
-    ProviderAccountId, ProviderAccountListRequest, ProviderAccountListResponse,
-    ProviderAccountMemoryImportOutcome, ProviderAccountNotification,
+    BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
+    ProviderAccount, ProviderAccountHealthState, ProviderAccountId, ProviderAccountListRequest,
+    ProviderAccountListResponse, ProviderAccountMemoryImportOutcome, ProviderAccountNotification,
 };
 use crate::provider::account::sign_in::{
     ProviderAccountCredentialHomeResetRequest, ProviderAccountCredentialHomeResetResponse,
@@ -258,6 +258,14 @@ pub struct ProviderAccountCurrentUpdateResponse {
 pub struct ProviderAccountRemedyDetails {
     /// The remedy.
     pub remedy: ProviderCredentialRemedy,
+    /// The provider's own reason when its latest check found the login gone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>")]
+    pub provider_failure_detail: Option<FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>>,
 }
 
 /// Checks one account's health now.

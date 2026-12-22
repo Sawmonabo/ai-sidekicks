@@ -35,9 +35,7 @@ export function AccountDefaultControl(props: {
       >
         Set as default
       </button>
-      <p className="meridian-settings-page__aside">
-        New sessions use this account. Running ones switch at their next turn.
-      </p>
+      <p className="meridian-settings-page__aside">Running sessions switch at their next turn</p>
       {isThisAccount && move.kind === "refused" ? (
         // No live role: the refusal announces itself through the app's announcer.
         <div className="meridian-settings-page__state meridian-settings-page__state--failed">

@@ -59,7 +59,7 @@ describe("an account-plane refusal on a console screen", () => {
   it("draws the code's words before what it adds, and reads both out in that order", () => {
     const { shown, announced } = renderRefusal(PROVIDER_ACCOUNT_NOT_REGISTERED_CODE);
     const words = "Provider account not registered";
-    const remedy = "Sign in to run work on this provider.";
+    const remedy = "No accounts for Claude Code";
     const text = shown.textContent;
     expect(text.indexOf(words)).toBe(0);
     expect(text.indexOf(words)).toBeLessThan(text.indexOf(remedy));
@@ -84,8 +84,9 @@ describe("an account-plane refusal on a console screen", () => {
       accountId: "pa-0001" as ProviderAccountId,
     });
     const tokenText = tokenAccount.shown.textContent;
-    expect(tokenText).toContain(ACCOUNT_PLANE_REMEDY_SENTENCES.pasteToken("Claude Code"));
-    expect(tokenText).not.toContain(ACCOUNT_PLANE_REMEDY_SENTENCES.signIn("Claude Code"));
+    expect(tokenText).toContain("Login expired");
+    expect(tokenAccount.shown.querySelector(".meridian-account-handoff__action")).not.toBeNull();
+    expect(tokenText).not.toContain(ACCOUNT_PLANE_REMEDY_SENTENCES.signIn());
     cleanup();
     const uncarried = renderRefusal(PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE);
     expect(uncarried.shown.querySelector(".meridian-account-handoff")).toBeNull();

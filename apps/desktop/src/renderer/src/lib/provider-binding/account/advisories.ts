@@ -26,12 +26,7 @@ const OBSERVED_HEALTH_ADVISORIES: Readonly<
     (observedAt: FigureSentencePart) => readonly FigureSentencePart[]
   >
 > = {
-  authenticated: (observedAt) => [
-    "The observation at ",
-    observedAt,
-    " found a credential in this account's home and nothing local reporting it dead. Whether " +
-      "the provider still accepts it is decided when a run starts.",
-  ],
+  authenticated: () => [],
   reauthRequired: (observedAt) => [
     "The observation at ",
     observedAt,
@@ -58,14 +53,15 @@ const NEVER_OBSERVED_ADVISORY = "This account has never been observed";
 
 /**
  * Every advisory line this account carries: what was stored, then its state and the one remedy
- * that applies, in the Providers page's words. Never empty. The stored instant is a wire figure
+ * that applies, in the Providers page's words. The stored instant is a wire figure
  * written in `locale`, the machine's clock locale.
  */
 export function accountAdvisoriesFor(
   choice: AccountChoice,
   locale: string,
 ): readonly (readonly FigureSentencePart[])[] {
-  const advisories = [storedHealthAdvisoryFor(choice, locale)];
+  const observed = storedHealthAdvisoryFor(choice, locale);
+  const advisories = observed.length === 0 ? [] : [observed];
   const { readiness } = choice;
   if (readiness === undefined) {
     return advisories;

@@ -181,12 +181,6 @@ pub trait ProviderSignInLegs: Send + Sync {
         provider_account_id: ProviderAccountId,
         home: CredentialHome,
     ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>>;
-
-    /// Whether a sign-in on `arm` holds something the machine has only one of, such as a fixed
-    /// callback port, so the broker keeps one such sign-in of this provider open at a time.
-    fn is_one_per_machine(&self, _arm: ProviderSignInArm) -> bool {
-        false
-    }
 }
 
 /// A started sign-in as the provider's flow reported it, parsed into typed fields and never a line
@@ -297,7 +291,10 @@ pub enum ProviderObservation {
     /// way to it, which cannot tell a sign-in revoked early from a throttle.
     SignInRefusedBeforeAnswer,
     /// The provider answered that the account's sign-in is gone.
-    SignInGone,
+    SignInGone {
+        /// The provider's refusal after removing codes, addresses and credentials, if it gave one.
+        reason: Option<FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>>,
+    },
     /// The answer is outside what this read judges for the account, as a pasted token's scope,
     /// which another read takes.
     OutOfScope,

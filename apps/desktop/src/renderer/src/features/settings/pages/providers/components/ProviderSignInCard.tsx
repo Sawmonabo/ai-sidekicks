@@ -9,7 +9,9 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatDuration, formatWireString } from "#renderer/lib/wire/figures.js";
 import { useOpenSignInPage } from "../hooks/useOpenSignInPage.js";
 import { useSignInTimeLeft } from "../hooks/useSignInTimeLeft.js";
-import type { ProviderSignInFlowState } from "../sign-in/flow.js";
+import type { ProviderSignInCodeRequest } from "#renderer/services/provider-accounts/deliveries.js";
+import { SignInCodeForm } from "./SignInCodeForm.js";
+import type { ProviderSignInCodeCall, ProviderSignInFlowState } from "../sign-in/flow.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 
 /**
@@ -25,6 +27,8 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
  */
 export function ProviderSignInCard(props: {
   readonly flow: ProviderSignInFlowState;
+  readonly prompt: ProviderSignInCodeRequest | undefined;
+  readonly submit: ProviderSignInCodeCall;
   readonly onCancel: () => void;
   readonly onSignInAgain: () => void;
 }): ReactNode {
@@ -32,6 +36,7 @@ export function ProviderSignInCard(props: {
   if (flow.kind === "idle" || flow.kind === "starting") {
     return null;
   }
+  if (flow.kind === "expired") return renderTimeLeft(0, onSignInAgain);
   if (flow.kind === "unfinished") {
     return (
       <AnnouncedLine
@@ -55,7 +60,10 @@ export function ProviderSignInCard(props: {
   }
   return (
     <SignInInProgress
+      key={flow.attempt.attemptId}
       attempt={flow.attempt}
+      prompt={props.prompt}
+      submit={props.submit}
       isCanceling={flow.kind === "canceling"}
       onCancel={onCancel}
       onSignInAgain={onSignInAgain}
@@ -67,6 +75,8 @@ export function ProviderSignInCard(props: {
 function SignInInProgress(props: {
   readonly attempt: ProviderAccountSignInResponse;
   readonly isCanceling: boolean;
+  readonly prompt: ProviderSignInCodeRequest | undefined;
+  readonly submit: ProviderSignInCodeCall;
   readonly onCancel: () => void;
   readonly onSignInAgain: () => void;
 }): ReactNode {
@@ -99,6 +109,9 @@ function SignInInProgress(props: {
           <InlineRefusal {...refusal} />
         </p>
       )}
+      {!isCanceling && props.prompt?.attemptId === attempt.attemptId && (
+        <SignInCodeForm prompt={props.prompt} submit={props.submit} />
+      )}
       <button
         type="button"
         className="meridian-settings-page__action meridian-action-button"
@@ -119,7 +132,7 @@ function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain: () => void)
   if (timeLeftMilliseconds > 0) {
     return (
       <p className="meridian-settings-page__aside">
-        This code expires in <DerivedFigure text={formatDuration(timeLeftMilliseconds)} />.
+        Code expires in <DerivedFigure text={formatDuration(timeLeftMilliseconds)} />
       </p>
     );
   }
@@ -136,7 +149,7 @@ function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain: () => void)
 }
 
 /** What a sign-in that ended without signing in says, above the provider's own reason. */
-const SIGN_IN_UNFINISHED_SENTENCE = "Sign-in did not finish.";
+export const SIGN_IN_UNFINISHED_SENTENCE = "Sign-in did not finish";
 
 /** What the line under the code says once the code has run out. */
 const CODE_EXPIRED_SENTENCE = "Code expired";

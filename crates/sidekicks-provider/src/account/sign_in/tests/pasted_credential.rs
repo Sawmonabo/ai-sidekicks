@@ -45,7 +45,6 @@ async fn a_sign_in_on_a_pasted_credential_account_is_refused_before_anything_sta
         },
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: true,
     });
     let (published_sender, _published) = mpsc::unbounded();
     let accounts_in_flight = Arc::new(AccountsInFlight::default());

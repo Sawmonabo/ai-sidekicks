@@ -94,6 +94,7 @@ const SIGN_IN_CAUSES: Readonly<Record<McpServerSignInUnsupportedReason, string>>
   metadataAddressNotHttps: "Sign-in address isn't https",
   addressUnreadable: "Server address isn't a web address",
   metadataAddressUnreadable: "Sign-in address isn't a web address",
+  proofOfPossessionRequired: "Server needs a different kind of sign-in",
   noSignInRoute: "Server offers no sign-in",
   unusableMetadata: "Sign-in type not supported",
   noS256Challenge: "Server doesn't offer PKCE S256",

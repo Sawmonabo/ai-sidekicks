@@ -14,7 +14,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::provider::account::record::{
+    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
+};
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, PROVIDER_SIGN_IN_USER_CODE_MAX_LEN,
     PROVIDER_SIGN_IN_VERIFICATION_URI_MAX_LEN, ProviderSignInArm,
@@ -22,6 +24,7 @@ use sidekicks_contracts::provider::account::sign_in::{
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
@@ -435,7 +438,23 @@ async fn start_login(
 // Codex's refusal of a start, such as its callback port held or device code not turned on,
 // answers `provider.unavailable` with Codex's words as its failure detail, which the person reads
 // under the failure.
-fn read_start_refusal(error: CodexError) -> DriverError {
+fn read_start_refusal(mut error: CodexError) -> DriverError {
+    // The error itself stays in the cause chain. Strip any credentials before retaining it.
+    if let CodexError::ProviderRequest {
+        message,
+        reason,
+        data,
+        ..
+    } = &mut error
+    {
+        *message =
+            sanitize_sign_in_failure_reason(message, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN);
+        if let Some(reason) = reason {
+            *reason =
+                sanitize_sign_in_failure_reason(reason, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN);
+        }
+        *data = None;
+    }
     error
         .refused_as(
             RefusalCode::ProviderUnavailable,

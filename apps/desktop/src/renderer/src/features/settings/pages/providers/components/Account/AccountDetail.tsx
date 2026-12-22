@@ -43,7 +43,7 @@ export function AccountDetail(props: { readonly account: ProviderAccount }): Rea
         <span>
           {account.probeEnabled
             ? "The observer refreshes this account's reading on its own"
-            : "Silenced for this account. Its reading moves only when something asks."}
+            : "Off · updates only when asked"}
         </span>
       ),
     },
@@ -70,8 +70,7 @@ export function AccountDetail(props: { readonly account: ProviderAccount }): Rea
       term: <span>Re-login estimate</span>,
       definition: (
         <span>
-          About <DerivedFigure text={formatWholeDuration(horizonInDays, "day")} /> after sign-in. An
-          estimate from the provider’s published issuance interval, not a set deadline.
+          About <DerivedFigure text={formatWholeDuration(horizonInDays, "day")} /> after sign-in
         </span>
       ),
     });

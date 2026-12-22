@@ -1,5 +1,5 @@
 import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
-import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import {
   IDLE_TOKEN_REGISTRATION,
@@ -7,7 +7,8 @@ import {
   type ProviderAccountRegisterCall,
   type TokenRegistrationOutcome,
 } from "../../sign-in/flow.js";
-import { TOKEN_KEPT_WORDS, type SecretsPlace } from "../../secrets-place.js";
+import { TokenField } from "./TokenField.js";
+import type { SecretsPlace } from "../../secrets-place.js";
 import { RegistrationOutcomeLine } from "../RegistrationOutcomeLine.js";
 import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 
@@ -22,12 +23,11 @@ export function TokenResupplyForm(props: {
   readonly account: ProviderAccount;
   readonly register: ProviderAccountRegisterCall;
   /** Asks for a fresh registry read once the token is stored, so the row reads its new state. */
-  readonly onTokenStored: () => void;
+  readonly onTokenStored: (account: ProviderAccount) => void;
   /** Where the service keeps the token, which the lines under the field name. */
   readonly secretsPlace: SecretsPlace | undefined;
 }): ReactNode {
   const { account, register, onTokenStored, secretsPlace } = props;
-  const tokenFieldId = useId();
   const tokenInput = useRef<HTMLInputElement>(null);
   const [outcome, setOutcome] = useState<TokenRegistrationOutcome>(IDLE_TOKEN_REGISTRATION);
 
@@ -46,29 +46,14 @@ export function TokenResupplyForm(props: {
     }).then((settled) => {
       setOutcome(settled);
       if (settled.kind === "registered") {
-        onTokenStored();
+        onTokenStored(settled.account);
       }
     });
   };
 
   return (
     <form className="meridian-accounts__resupply" onSubmit={onSubmit}>
-      <label htmlFor={tokenFieldId} className="meridian-visually-hidden">
-        Paste the token you minted at the provider.
-      </label>
-      <input
-        className="meridian-form__input"
-        id={tokenFieldId}
-        ref={tokenInput}
-        type="password"
-        placeholder="Paste the token you minted at the provider."
-        autoComplete="off"
-        spellCheck={false}
-        required
-      />
-      {secretsPlace === undefined ? null : (
-        <p className="meridian-settings-page__aside">{TOKEN_KEPT_WORDS[secretsPlace].underField}</p>
-      )}
+      <TokenField provider={account.provider} inputRef={tokenInput} secretsPlace={secretsPlace} />
       <span className="meridian-accounts__resupply-actions">
         <button
           type="submit"

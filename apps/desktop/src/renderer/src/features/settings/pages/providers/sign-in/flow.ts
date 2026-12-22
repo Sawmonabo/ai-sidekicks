@@ -21,61 +21,42 @@ import {
   type ProviderAccountRegisterRequest,
   type ProviderAccountRegisterResponse,
   type ProviderAccountSignInAttemptCancelResponse,
+  type ProviderAccountSignInRequest,
   type ProviderAccountSignInResponse,
+  type ProviderAccountSignInCodeSubmitRequest,
+  type ProviderAccountSignInCodeSubmitResponse,
 } from "@ai-sidekicks/contracts/provider/account/sign-in";
 
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ProviderSignInCompletion } from "#renderer/services/provider-accounts/deliveries.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 
-/**
- * Where a brokered sign-in has got to.
- *
- * The three held arms carry the account, so a disabled row can say which account holds
- * the flow.
- */
-export type ProviderSignInFlowState =
-  | { readonly kind: "idle" }
-  | { readonly kind: "starting"; readonly accountId: ProviderAccountId }
-  | {
-      readonly kind: "live";
-      readonly accountId: ProviderAccountId;
-      readonly attempt: ProviderAccountSignInResponse;
-    }
-  | {
-      readonly kind: "canceling";
-      readonly accountId: ProviderAccountId;
-      readonly attempt: ProviderAccountSignInResponse;
-    }
-  | { readonly kind: "unfinished"; readonly failureReason: string | undefined };
-
-/** The state a flow starts in and returns to. Shared so it has one spelling. */
-export const IDLE_PROVIDER_SIGN_IN_FLOW: ProviderSignInFlowState = { kind: "idle" };
-
-/**
- * Whether the daemon is running a flow of this window's making, per kind.
- *
- * A `Record` over the union's discriminant, so a new arm is a compile error here rather
- * than a control that silently stays pressable.
- */
-const PROVIDER_SIGN_IN_RUNNING_BY_KIND: Readonly<Record<ProviderSignInFlowState["kind"], boolean>> =
-  {
-    idle: false,
-    starting: true,
-    live: true,
-    canceling: true,
-    unfinished: false,
-  };
-
-/**
- * What one start attempt answered: a live flow. It carries the account so the tracker
- * can record it, and it is the only arm because a start that never became a flow raises.
- */
+/** A live sign-in, owned by the control that started it. */
 export interface ProviderSignInStartOutcome {
   readonly kind: "live";
-  readonly accountId: ProviderAccountId;
+  readonly target: ProviderAccountSignInRequest;
   readonly attempt: ProviderAccountSignInResponse;
 }
+
+/** The browser handoff is held only while this window's sign-in is open. */
+export type ProviderSignInFlowState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "starting"; readonly target: ProviderAccountSignInRequest }
+  | ProviderSignInStartOutcome
+  | {
+      readonly kind: "canceling";
+      readonly target: ProviderAccountSignInRequest;
+      readonly attempt: ProviderAccountSignInResponse;
+    }
+  | { readonly kind: "expired"; readonly target: ProviderAccountSignInRequest }
+  | {
+      readonly kind: "unfinished";
+      readonly target: ProviderAccountSignInRequest;
+      readonly failureReason: string | undefined;
+    };
+
+/** The state a flow starts in and returns to. */
+export const IDLE_PROVIDER_SIGN_IN_FLOW: ProviderSignInFlowState = { kind: "idle" };
 
 /** What a token registration did, as far as this page may claim. */
 export type TokenRegistrationOutcome =
@@ -84,77 +65,57 @@ export type TokenRegistrationOutcome =
   | { readonly kind: "registered"; readonly account: ProviderAccountRegisterResponse["account"] }
   | { readonly kind: "refused"; readonly refusal: Refusal };
 
-/**
- * Starts a brokered sign-in for one account.
- */
-export type ProviderAccountSignInCall = (request: {
-  readonly accountId: ProviderAccountId;
-}) => Promise<ProviderAccountSignInResponse>;
+/** Start a provider's own sign-in, for a new account or an existing one. */
+export type ProviderAccountSignInCall = (
+  request: ProviderAccountSignInRequest,
+) => Promise<ProviderAccountSignInResponse>;
 
-/**
- * Cancels a sign-in that is still in flight.
- */
+/** Submit one pasted code for a prompt the service reported. */
+export type ProviderSignInCodeCall = (
+  request: ProviderAccountSignInCodeSubmitRequest,
+) => Promise<ProviderAccountSignInCodeSubmitResponse>;
+
+/** Cancel a pending attempt. */
 export type ProviderAccountSignInCancelCall = (request: {
   readonly attemptId: string;
 }) => Promise<ProviderAccountSignInAttemptCancelResponse>;
 
-/**
- * Registers an account, optionally carrying the one write-only token member.
- */
+/** Register an account or replace the pasted token of an existing one. */
 export type ProviderAccountRegisterCall = (
   request: ProviderAccountRegisterRequest,
 ) => Promise<ProviderAccountRegisterResponse>;
 
-/**
- * Checks one account now. The daemon reads at once when the account's last read is at least a
- * minute old and otherwise answers with that last read, so the reply looks the same either way.
- */
+/** Check the account now, reusing the last read where the service considers it fresh. */
 export type ProviderAccountProbeCall = (request: {
   readonly accountId: ProviderAccountId;
 }) => Promise<ProviderAccountProbeResponse>;
 
-/**
- * Makes one account its provider's default. A refusal carries the account's own remedy where its
- * login is gone, and nothing moves.
- */
+/** Make an account its provider's default. */
 export type ProviderAccountSetCurrentCall = (request: {
   readonly accountId: ProviderAccountId;
 }) => Promise<ProviderAccountCurrentUpdateResponse>;
 
-/** Whether this flow is running. The one reading of the table above. */
-export function isProviderSignInRunning(flow: ProviderSignInFlowState): boolean {
-  return PROVIDER_SIGN_IN_RUNNING_BY_KIND[flow.kind];
+/** A provider registration or an existing account, identified without a credential. */
+export function signInTargetKey(target: ProviderAccountSignInRequest): string {
+  return "accountId" in target ? target.accountId : "provider:" + target.provider;
 }
 
-/**
- * The account this flow is about, where the arm carries one.
- *
- * Reads the union's own arms, so the set of kinds that carry an account is stated once.
- */
-export function readProviderSignInAccountId(
-  flow: ProviderSignInFlowState,
-): ProviderAccountId | undefined {
-  return "accountId" in flow ? flow.accountId : undefined;
-}
-
-/** Start a brokered sign-in for one account. */
+/** Start a brokered sign-in, keeping the request beside the live attempt for a retry. */
 export async function startProviderSignIn(
   signIn: ProviderAccountSignInCall,
-  accountId: ProviderAccountId,
+  target: ProviderAccountSignInRequest,
 ): Promise<ProviderSignInStartOutcome> {
-  return { kind: "live", accountId, attempt: await signIn({ accountId }) };
+  return { kind: "live", target, attempt: await signIn(target) };
 }
 
-/**
- * Where a flow stands once the registry reports its attempt over: a failed attempt did not
- * finish and keeps the provider's own reason; a finished or canceled one leaves nothing to draw,
- * since what became of the account is the registry's to say.
- */
+/** Canceled and successful flows leave no card. The registry alone reports account health. */
 export function flowAfterSignInCompleted(
   completion: Pick<ProviderSignInCompletion, "outcome" | "failureReason">,
+  target: ProviderAccountSignInRequest,
 ): ProviderSignInFlowState {
+  if (completion.outcome === "expired") return { kind: "expired", target };
   return completion.outcome === "failed"
-    ? { kind: "unfinished", failureReason: completion.failureReason }
+    ? { kind: "unfinished", target, failureReason: completion.failureReason }
     : IDLE_PROVIDER_SIGN_IN_FLOW;
 }
 

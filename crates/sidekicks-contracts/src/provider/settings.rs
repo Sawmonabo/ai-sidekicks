@@ -335,6 +335,14 @@ pub struct ProviderSection {
     /// The provider's own word for its settings file, such as `config file`, which the
     /// conversation's ignored-settings line names when the provider's report names no file.
     pub settings_file_word: ProviderDeclarationText,
+    /// The cost of checking a pasted token's limits, shown only when the driver declares one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderDeclarationText")]
+    pub token_limits_line: Option<ProviderDeclarationText>,
     /// The words its plan ids read as, unique by plan id; may be empty.
     #[garde(dive)]
     pub plan_words: UniqueList<ProviderPlanWord, 0, { usize::MAX }>,

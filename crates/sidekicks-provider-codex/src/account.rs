@@ -279,12 +279,6 @@ impl ProviderSignInLegs for CodexAccountLegs {
     ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
         async move { sign_in::observe_codex_sign_in(self, &provider_account_id) }.boxed()
     }
-
-    /// Yes for the browser arm: Codex's browser sign-in calls back on one fixed port the whole
-    /// machine shares, and a second one would end the first's listener.
-    fn is_one_per_machine(&self, arm: ProviderSignInArm) -> bool {
-        arm == ProviderSignInArm::Browser
-    }
 }
 
 impl ProviderSwitchLegs for CodexAccountLegs {

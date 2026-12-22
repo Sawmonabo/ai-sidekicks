@@ -5,11 +5,10 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
-import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
+import { ServerStatusChip } from "./ServerStatusChip.js";
 import { originName, placedOrigins, type ServerPolicy } from "../override-origins.js";
 import { isProjectRoot } from "../project-roots.js";
 import { MCP_SCOPE_WORDS } from "../scope-words.js";
-import { toneForServerStatus } from "../status-tone.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 
@@ -40,6 +39,7 @@ export function ServerListEntry(props: {
   );
   const clockLocale = useClockLocale();
   const providerName = useProviderName(entry.provider);
+  const displayName = entry.displayName ?? entry.serverName;
   return (
     <li>
       <button
@@ -49,12 +49,9 @@ export function ServerListEntry(props: {
         onClick={onSelect}
       >
         <span className="meridian-mcp__entry-identity">
-          <WireFigure value={entry.serverName} />
+          <WireFigure value={displayName} />
           <Chip label={providerName} />
-          <Chip
-            label={MCP_SERVER_STATUS_WORDS[entry.status]}
-            tone={toneForServerStatus(entry.status)}
-          />
+          <ServerStatusChip entry={entry} providerName={providerName} />
           {switchedOffProjects.map((project) => (
             <span key={project.projectId} className="meridian-settings-page__aside">
               · Off in {project.name}
@@ -92,12 +89,12 @@ export function ServerListEntry(props: {
             className="meridian-mcp__entry-note meridian-settings-page__aside"
           >
             Not used in <WireFigure value={originName(origin, attachedProjects)} /> · its own{" "}
-            <WireFigure value={entry.serverName} /> takes its place
+            <WireFigure value={displayName} /> takes its place
           </span>
         ))}
         {!entry.supersededIn?.some((origin) => "managedLayer" in origin) ? null : (
           <span className="meridian-mcp__entry-note meridian-settings-page__aside">
-            Not used · <WireFigure value={entry.serverName} /> in Organization takes its place
+            Not used · <WireFigure value={displayName} /> in Organization takes its place
           </span>
         )}
       </button>

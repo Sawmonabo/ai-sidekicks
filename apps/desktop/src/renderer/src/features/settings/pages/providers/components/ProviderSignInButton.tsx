@@ -1,0 +1,40 @@
+import type { ReactNode } from "react";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { SIGN_IN_UNFINISHED_SENTENCE } from "./ProviderSignInCard.js";
+
+/** The same control starts a new account or renews one the provider signed in before. */
+export function ProviderSignInButton(props: {
+  readonly isSigningIn: boolean;
+  readonly isReplaced: boolean;
+  readonly refusal: Refusal | undefined;
+  readonly onPress: () => void;
+}): ReactNode {
+  const { refusal } = props;
+  return (
+    <div className="meridian-settings-page__state">
+      <button
+        type="button"
+        className="meridian-settings-page__action meridian-settings-page__action--primary meridian-action-button"
+        disabled={props.isSigningIn}
+        onClick={props.onPress}
+      >
+        {props.isSigningIn ? "Signing in…" : "Sign in"}
+      </button>
+      {props.isReplaced ? (
+        <InlineRefusal code="sign-in-unfinished" detail={SIGN_IN_UNFINISHED_SENTENCE} />
+      ) : refusal === undefined ? null : (
+        <InlineRefusal
+          code={refusal.code}
+          isQuiet
+          detail={
+            refusal.code === "provider.account.signInUnsupported"
+              ? "Couldn't sign in · Not available for this account"
+              : refusedActWords(props.isSigningIn ? "cancel sign-in" : "sign in", refusal)
+          }
+        />
+      )}
+    </div>
+  );
+}

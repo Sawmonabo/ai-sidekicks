@@ -36,6 +36,7 @@ const SERVER_TAKEN: McpServerMutationResponse = {
     serverName: "notes",
     keptOutBy: [],
     hasSecretArgs: false,
+    proofOfPossessionRequired: false,
     signInByProvider: false,
     canSignIn: false,
     isSignedIn: false,

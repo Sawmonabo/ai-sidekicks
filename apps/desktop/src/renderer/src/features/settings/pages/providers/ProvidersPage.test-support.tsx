@@ -138,7 +138,7 @@ export const ACCOUNT_REGISTRY: ReadAccountList = {
       observedCredentialGeneration: 3,
     }),
   ],
-  newestSignInCompletion: undefined,
+  signIns: { subscribe: () => () => undefined },
 };
 
 /**
@@ -154,6 +154,7 @@ export function mountAccountsPage(options: {
   const operations: AccountOperations = {
     signIn: () => NEVER_SETTLES,
     cancelSignIn: () => NEVER_SETTLES,
+    submitSignInCode: () => NEVER_SETTLES,
     register: () => NEVER_SETTLES,
     probe: () => NEVER_SETTLES,
     setCurrent: () => NEVER_SETTLES,

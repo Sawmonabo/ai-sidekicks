@@ -114,8 +114,6 @@ pub(crate) struct ScriptedLegs {
     pub(crate) flows: mpsc::UnboundedSender<ScriptedFlow>,
     /// Each home a flow started in.
     pub(crate) homes: Mutex<Vec<PathBuf>>,
-    /// Whether a browser sign-in holds what the machine has only one of.
-    pub(crate) holds_machine_slot: bool,
 }
 
 struct RecordingPublisher(mpsc::UnboundedSender<ProviderAccountNotification>);
@@ -226,10 +224,6 @@ impl ProviderSignInLegs for ScriptedLegs {
             }
         }
         .boxed()
-    }
-
-    fn is_one_per_machine(&self, arm: ProviderSignInArm) -> bool {
-        self.holds_machine_slot && arm == ProviderSignInArm::Browser
     }
 }
 
@@ -388,7 +382,6 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         status,
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: false,
     });
     let (published_sender, mut published) = mpsc::unbounded();
     let watcher = Arc::new(RecordingWatcher::default());
@@ -625,7 +618,6 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
         },
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: false,
     });
     let (published_sender, mut published) = mpsc::unbounded();
     let watcher = Arc::new(RecordingWatcher::default());
@@ -727,7 +719,6 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
         },
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: false,
     });
     let (published_sender, mut published) = mpsc::unbounded();
     let home_lock = Arc::new(AccountHomeLock::default());
@@ -800,7 +791,6 @@ async fn a_sign_in_waits_out_a_renewal_and_marks_its_home_while_the_flow_runs() 
         },
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: false,
     });
     let (published_sender, mut published) = mpsc::unbounded();
     let home_lock = Arc::new(AccountHomeLock::default());

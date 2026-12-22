@@ -12,7 +12,7 @@ import type { ProviderCredentialRemedy } from "@ai-sidekicks/contracts/provider/
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ReactNode } from "react";
 
-import { type Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 import { SETTINGS_PAGE_LABELS } from "../../labels.js";
@@ -22,7 +22,7 @@ import { useProviderName } from "#renderer/store/providers/hooks/useProviderName
 
 /** A refusal line plus, where a console act answers it, a handoff to the settings section. */
 export function AccountPlaneRefusal(props: {
-  readonly refusal: Refusal;
+  readonly refusal: ExtendedRefusal;
   /** The provider the refused request was about, which the remedy sentence names. */
   readonly provider: ProviderId;
   /**
@@ -37,7 +37,7 @@ export function AccountPlaneRefusal(props: {
   readonly openPage?: ((section: SettingsPageId) => void) | undefined;
   /**
    * The section this refusal is rendered on, if any, so the handoff never offers to open the
-   * page a person is already reading. The sentence still renders.
+   * page a person is already reading. Its control is already there.
    */
   readonly currentSection?: SettingsPageId | undefined;
 }): ReactNode {
@@ -46,7 +46,7 @@ export function AccountPlaneRefusal(props: {
   const providerName = useProviderName(props.provider);
   const isAlreadyThere = handoff !== undefined && handoff.section === props.currentSection;
   const remedySentence =
-    handoff === undefined
+    handoff === undefined || isAlreadyThere
       ? undefined
       : ACCOUNT_PLANE_REMEDY_SENTENCES[handoff.remedyKind](providerName);
   return (
@@ -55,12 +55,16 @@ export function AccountPlaneRefusal(props: {
       <InlineRefusal
         code={props.refusal.code}
         detail={props.refusal.detail}
+        providerFailureDetail={props.refusal.providerFailureDetail}
+        attempt={props.refusal}
         remedyWords={remedySentence}
       />
-      {handoff === undefined ? null : (
+      {handoff === undefined || isAlreadyThere ? null : (
         <p className="meridian-account-handoff">
-          <span className="meridian-account-handoff__sentence">{remedySentence}</span>
-          {isAlreadyThere || openPage === undefined ? null : (
+          {remedySentence !== undefined && (
+            <span className="meridian-account-handoff__sentence">{remedySentence}</span>
+          )}
+          {openPage === undefined ? null : (
             <button
               type="button"
               className="meridian-account-handoff__action"

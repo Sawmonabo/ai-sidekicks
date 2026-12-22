@@ -128,6 +128,8 @@ pub struct ProviderDescriptor {
     /// The provider's own word for its settings file, as its own messages name it, which the
     /// conversation's ignored-settings line names when the provider's report names no file.
     pub settings_file_word: &'static str,
+    /// What checking limits costs a person who registers a pasted token, where it costs them.
+    pub token_limits_line: Option<&'static str>,
     /// The address of the provider's official release notes for a version as its command printed
     /// it: that version's own notes where it is a canonical semantic version, else the notes' first
     /// page.

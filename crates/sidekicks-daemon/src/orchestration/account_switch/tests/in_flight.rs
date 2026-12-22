@@ -12,7 +12,7 @@ use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
-use super::{ScriptedMove, actor, fixture};
+use super::{HealthObservation, HealthObserver, ScriptedMove, WireInstant, actor, fixture};
 
 // The longest the test waits for the switch's task.
 const SWITCH_WAIT: Duration = Duration::from_secs(10);
@@ -86,7 +86,7 @@ async fn a_switch_onto_an_account_signing_in_moves_the_mark_at_once() {
         .register(ProviderAccountHealthState::Authenticated)
         .await;
     let to = fixture
-        .register(ProviderAccountHealthState::Authenticated)
+        .register(ProviderAccountHealthState::ReauthRequired)
         .await;
     let session = fixture
         .session(
@@ -122,6 +122,18 @@ async fn a_switch_onto_an_account_signing_in_moves_the_mark_at_once() {
         "a session was moved while the sign-in held the account"
     );
 
+    fixture
+        .accounts
+        .record_health(
+            &to,
+            &HealthObservation {
+                state: ProviderAccountHealthState::Authenticated,
+                observed_at: WireInstant::now(),
+            },
+            HealthObserver::Background,
+        )
+        .await
+        .expect("the login has been renewed");
     drop(sign_in);
     tokio::time::timeout(SWITCH_WAIT, made.settled)
         .await

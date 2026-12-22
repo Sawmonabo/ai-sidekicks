@@ -3,7 +3,8 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { RegistrationOutcomeLine } from "../RegistrationOutcomeLine.js";
-import { TOKEN_KEPT_WORDS, type SecretsPlace } from "../../secrets-place.js";
+import { TokenField } from "./TokenField.js";
+import type { SecretsPlace } from "../../secrets-place.js";
 import {
   IDLE_TOKEN_REGISTRATION,
   nameRefusalLine,
@@ -39,7 +40,6 @@ export function TokenRegistrationForm(props: {
   const providerName = useProviderName(provider);
   const nameFieldId = useId();
   const nameRefusalId = useId();
-  const tokenFieldId = useId();
   const displayLabelInput = useRef<HTMLInputElement>(null);
   const [isOpen, setIsOpen] = useState(false);
   const tokenInput = useRef<HTMLInputElement>(null);
@@ -111,29 +111,7 @@ export function TokenRegistrationForm(props: {
         />
       )}
 
-      <label htmlFor={tokenFieldId} className="meridian-visually-hidden">
-        Paste the token you minted at the provider.
-      </label>
-      <input
-        className="meridian-form__input"
-        id={tokenFieldId}
-        ref={tokenInput}
-        type="password"
-        placeholder="Paste the token you minted at the provider."
-        autoComplete="off"
-        spellCheck={false}
-        required
-      />
-      {provider === "claude" ? (
-        <p className="meridian-settings-page__aside">
-          A pasted Claude token&rsquo;s limits are checked every five minutes with one short message
-          on the smallest model. Each check counts toward this account&rsquo;s spend.
-        </p>
-      ) : null}
-      {secretsPlace === undefined ? null : (
-        <p className="meridian-settings-page__aside">{TOKEN_KEPT_WORDS[secretsPlace].underField}</p>
-      )}
-
+      <TokenField provider={provider} inputRef={tokenInput} secretsPlace={secretsPlace} />
       <span className="meridian-accounts__register-actions">
         <button
           type="submit"

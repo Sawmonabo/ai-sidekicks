@@ -62,6 +62,8 @@ export function AccountAxisField(props: AccountAxisFieldProps): React.JSX.Elemen
   // empty string, so the raw value has two spellings of "pins nothing".
   const pinnedAccountId = isPinned ? value : undefined;
   const advisoryChoice = advisoryChoiceIn(reading, pinnedAccountId);
+  const advisories =
+    advisoryChoice === undefined ? [] : accountAdvisoriesFor(advisoryChoice, props.clockLocale);
   const unresolvedDefaultAdvisory = unresolvedDefaultAdvisoryIn(reading, pinnedAccountId);
   // The root is a `div`, not a `<label>`, and `role="combobox"` takes no name from its content,
   // so the trigger is named explicitly. Minted because two fields can share a window.
@@ -106,13 +108,15 @@ export function AccountAxisField(props: AccountAxisFieldProps): React.JSX.Elemen
               ? `What follows is about ${advisoryChoice.label}, the account this form pins`
               : `Not pinned · runs on ${advisoryChoice.label}`}
           </span>
-          <ul className="meridian-axis-field__advisories">
-            {accountAdvisoriesFor(advisoryChoice, props.clockLocale).map((advisory) => (
-              <li key={joinFigureSentence(advisory)} className="meridian-axis-field__advisory">
-                <FigureSentence parts={advisory} />
-              </li>
-            ))}
-          </ul>
+          {advisories.length > 0 && (
+            <ul className="meridian-axis-field__advisories">
+              {advisories.map((advisory) => (
+                <li key={joinFigureSentence(advisory)} className="meridian-axis-field__advisory">
+                  <FigureSentence parts={advisory} />
+                </li>
+              ))}
+            </ul>
+          )}
         </>
       )}
 

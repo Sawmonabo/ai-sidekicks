@@ -712,7 +712,7 @@ impl ObserverShared {
                 self.registry.clear_read_hold(account_id).await?;
                 (Some((ProviderAccountHealthState::Authenticated, writer)), 0)
             }
-            Some(ProviderObservation::SignInGone) => (
+            Some(ProviderObservation::SignInGone { .. }) => (
                 Some((ProviderAccountHealthState::ReauthRequired, writer)),
                 0,
             ),

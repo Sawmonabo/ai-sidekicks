@@ -6,7 +6,7 @@ import { Chip } from "#renderer/components/Chip/Chip.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
+import { ServerStatusChip } from "./ServerStatusChip.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type {
@@ -29,7 +29,6 @@ import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import { RemoveServerConfirm } from "./RemoveServerConfirm.js";
 import { ServerLegs } from "./ServerLegs.js";
 import type { ServerPolicy } from "../override-origins.js";
-import { toneForServerStatus } from "../status-tone.js";
 import { ToolSettingList } from "./ToolSettingList.js";
 import {
   isSignInUnsupported,
@@ -144,22 +143,30 @@ export function ServerDetail(props: {
       ? binding
       : undefined;
   const { enabled } = entry;
+  const displayName = entry.displayName ?? entry.serverName;
   const sign = entry.isSignedIn ? onSignOut : onSignIn;
   const isFailed = entry.status === "failed";
   return (
     <section className="meridian-mcp__detail" aria-label="Selected server">
       <div className="meridian-mcp__detail-head">
         <h3 className="meridian-mcp__detail-title">
-          <WireFigure value={entry.serverName} />
+          <WireFigure value={displayName} />
         </h3>
-        <Chip
-          label={MCP_SERVER_STATUS_WORDS[entry.status]}
-          tone={toneForServerStatus(entry.status)}
-        />
+        <ServerStatusChip entry={entry} providerName={props.providerName} />
         {"required" in entry.config && entry.config.required === true ? (
           <Chip label="Must start for a run to start" />
         ) : null}
       </div>
+      {entry.description && (
+        <p className="meridian-settings-page__aside">
+          <WireFigure value={entry.description} />
+        </p>
+      )}
+      {entry.proofOfPossessionRequired && (
+        <p className="meridian-settings-page__aside">
+          This server needs a sign-in {props.providerName} cannot carry
+        </p>
+      )}
       {entry.failureReason === undefined ? null : (
         <p className="meridian-settings-page__aside">
           <WireFigure value={entry.failureReason} />
@@ -252,9 +259,9 @@ export function ServerDetail(props: {
         </div>
       )}
 
-      {entry.isSignedIn || entry.canSignIn ? (
+      {entry.isSignedIn || (entry.canSignIn && !entry.proofOfPossessionRequired) ? (
         <div className="meridian-mcp__detail-block">
-          {entry.signInByProvider && (
+          {entry.signInByProvider && !entry.proofOfPossessionRequired && (
             <p className="meridian-settings-page__aside">
               An organization policy has {props.providerName} connect to this server itself, so{" "}
               {props.providerName} keeps its own sign-in
@@ -307,7 +314,7 @@ export function ServerDetail(props: {
         <div className="meridian-mcp__detail-block">
           {isConfirmingRemoval ? (
             <RemoveServerConfirm
-              serverName={entry.serverName}
+              serverName={displayName}
               onCancel={() => {
                 setIsConfirmingRemoval(false);
               }}
@@ -356,7 +363,7 @@ export function ServerDetail(props: {
             outcome={removalOutcome}
             refusalLineFor={(refusal) => ({
               code: "mcp-remove-refused",
-              detail: refusedActWords(`remove ${entry.serverName}`, refusal),
+              detail: refusedActWords(`remove ${displayName}`, refusal),
             })}
             sessionDirectory={sessionDirectory}
             clock={clock}

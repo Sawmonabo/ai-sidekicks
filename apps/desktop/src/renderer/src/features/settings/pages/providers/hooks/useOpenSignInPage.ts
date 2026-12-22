@@ -1,5 +1,5 @@
 import type { ProviderAccountSignInResponse } from "@ai-sidekicks/contracts/provider/account/sign-in";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -23,9 +23,11 @@ export function useOpenSignInPage(attempt: ProviderAccountSignInResponse): {
       setRefusal(SIGN_IN_PAGE_UNOPENED);
     });
   };
+  const opened = useRef<string | undefined>(undefined);
   // Once per attempt: a redraw of the same attempt opens no second browser tab.
   useEffect(() => {
-    if (!isBrowserOpenedByProvider) {
+    if (!isBrowserOpenedByProvider && opened.current !== attemptId) {
+      opened.current = attemptId;
       openSignInPage();
     }
   }, [attemptId]);

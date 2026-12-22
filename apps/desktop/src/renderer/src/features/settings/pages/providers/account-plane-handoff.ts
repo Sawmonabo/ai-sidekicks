@@ -79,9 +79,11 @@ const ACCOUNT_PLANE_HANDOFFS: Readonly<
 > = {
   // Nothing is registered for the provider, so the act is registration.
   [PROVIDER_ACCOUNT_NOT_REGISTERED_CODE]: { section: "providers", remedyKind: "register" },
-  // An account resolved and its home is unusable; `signIn` is the arm the readiness projection
-  // puts on `homeMissing` and the one that names a home.
-  "provider.account.credentialHome.unavailable": { section: "providers", remedyKind: "signIn" },
+  // The missing folder can belong to an account with a pasted token or a browser login.
+  "provider.account.credentialHome.unavailable": {
+    section: "providers",
+    remedyKind: CARRIED_BY_REFUSAL,
+  },
   // A current-account move named an account whose login is gone; an undecided read never
   // raises it. The refusal carries that account's own remedy: the provider's sign-in, or a fresh
   // token on a token or API-key account.
@@ -89,11 +91,10 @@ const ACCOUNT_PLANE_HANDOFFS: Readonly<
     section: "providers",
     remedyKind: CARRIED_BY_REFUSAL,
   },
-  // A brokered sign-in is already running; the act is on the flow on the same page.
-  "provider.account.signInInFlight": { section: "providers", remedyKind: "signIn" },
-  // Brokered sign-in is unavailable for this provider; the remedy is the out-of-band sign-in the
-  // readiness handoff discloses, display-only on the page that shows it.
-  "provider.account.signInUnsupported": { section: "providers", remedyKind: "signIn" },
+  // A reset of a busy home cannot be fixed by another sign-in.
+  "provider.account.signInInFlight": null,
+  // The account cannot run this flow.
+  "provider.account.signInUnsupported": null,
   // No Providers act closes these: an account reference the registry no longer carries is
   // answered where it was pinned, and no default stands in for it; only this machine's client or
   // a linked device may call an account verb, never a session; a lost current-account race is

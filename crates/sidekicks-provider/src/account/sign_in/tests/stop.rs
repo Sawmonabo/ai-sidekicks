@@ -58,7 +58,6 @@ async fn stop_fixture(database: &TestDatabase, data_folder: &Path) -> StopFixtur
         },
         flows: flow_sender,
         homes: Mutex::new(Vec::new()),
-        holds_machine_slot: false,
     });
     let sign_outs = Arc::new(RecordedSignOuts::default());
     let (published_sender, published) = mpsc::unbounded();

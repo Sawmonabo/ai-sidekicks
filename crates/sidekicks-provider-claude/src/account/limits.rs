@@ -133,7 +133,7 @@ async fn observe_claude_limits(
                         ProviderObservation::RefusedInBand
                     }
                 }
-                UsageReading::SignedOut => ProviderObservation::SignInGone,
+                UsageReading::SignedOut => ProviderObservation::SignInGone { reason: None },
                 UsageReading::Unread => ProviderObservation::Unanswered,
             })
         },

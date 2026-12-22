@@ -4,9 +4,8 @@
 //! - The arm is the one the request names, else the browser arm at this machine and the
 //!   device-code arm from another device, whose browser cannot reach a callback here; another
 //!   device naming the browser arm is refused.
-//! - One attempt per account at a time, and one per provider of those that hold what the machine
-//!   has only one of, such as a fixed callback port. A start that meets an open attempt in its way
-//!   ends it through its provider's own cancel, which settles it as failed with no reason, and
+//! - One attempt per account and one browser sign-in on this machine. A new browser sign-in
+//!   ends an open one through its provider's own cancel, which settles it as failed with no reason, and
 //!   starts once it has settled; a start that meets a switch onto the account or its home's reset
 //!   waits for it to let the account go. Nothing refuses a start for either.
 //!   The account's home is held only while the flow starts and while the status read after it is
@@ -39,6 +38,7 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInRequest, ProviderAccountSignInResponse,
+    ProviderSignInArm,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
@@ -183,25 +183,19 @@ struct LiveAttempts {
     attempts: HashMap<AttemptId, LiveAttempt>,
 }
 
-/// One attempt in flight, listed from its reservation until it settles: the account it signs in,
-/// its provider, whether it holds what the machine has only one of, whether a newer start replaced
-/// it, whether the person asked to cancel it, and how far it has come.
+/// An attempt listed until settlement. A device-code attempt occupies only its account.
 struct LiveAttempt {
     account_id: ProviderAccountId,
-    provider: ProviderId,
-    is_one_per_machine: bool,
+    holds_browser: bool,
     is_replaced: bool,
     is_canceled_by_person: bool,
     stage: AttemptStage,
 }
 
-/// A started attempt before its reservation: its id, its provider, whether it holds what the
-/// machine has only one of, the account it signs in with its home, and a new account's minted id
-/// and home.
+/// An attempt awaiting its account and, for an interactive browser login, the machine's browser.
 struct StartingAttempt {
     attempt_id: AttemptId,
-    provider: ProviderId,
-    is_one_per_machine: bool,
+    holds_browser: bool,
     account_id: ProviderAccountId,
     home: CredentialHome,
     minted: Option<MintedAccount>,
@@ -270,8 +264,8 @@ impl ProviderSignInBroker {
 
     /// Starts the provider's own sign-in for `request`'s account, or for a new account whose id
     /// and home it mints, on the arm `request` names or, naming none, the one `origin` calls for,
-    /// and answers what the person needs. An open attempt on the account, or, for a start that
-    /// holds what the machine has only one of, the provider's open attempt holding it, is ended
+    /// and answers what the person needs. An open attempt on that account, or the machine’s
+    /// open browser attempt when another browser sign-in is requested, is ended
     /// first as replaced, and a switch onto the account or its home's reset is waited out; the
     /// start then takes the account once its home is free. A registered account's home that went
     /// missing is made again there, under the home's hold, as its registration made it, since
@@ -307,8 +301,7 @@ impl ProviderSignInBroker {
                 let legs = self.legs_of(&account.provider)?;
                 let starting = StartingAttempt {
                     attempt_id,
-                    is_one_per_machine: legs.is_one_per_machine(arm),
-                    provider: account.provider,
+                    holds_browser: arm == ProviderSignInArm::Browser,
                     account_id: account.account_id,
                     home: account.credential_home,
                     minted: None,
@@ -319,11 +312,10 @@ impl ProviderSignInBroker {
                 let legs = self.legs_of(&new.provider)?;
                 // Minted before anything in the way is ended, so a start that cannot make its home
                 // ends no open attempt.
-                let minted = self.attempt.registry.mint(new.provider.clone())?;
+                let minted = self.attempt.registry.mint(new.provider)?;
                 let starting = StartingAttempt {
                     attempt_id,
-                    is_one_per_machine: legs.is_one_per_machine(arm),
-                    provider: new.provider,
+                    holds_browser: arm == ProviderSignInArm::Browser,
                     account_id: minted.account_id().clone(),
                     home: minted.home().clone(),
                     minted: Some(minted),
@@ -564,11 +556,9 @@ impl AttemptServices {
         if !is_held_by_attempt && self.accounts_in_flight.is_in_flight(&starting.account_id) {
             return None;
         }
-        if let Some(cancels) = live.replace_attempts_in_the_way(
-            &starting.account_id,
-            &starting.provider,
-            starting.is_one_per_machine,
-        ) {
+        if let Some(cancels) =
+            live.replace_attempts_in_the_way(&starting.account_id, starting.holds_browser)
+        {
             drop(live);
             for input in cancels {
                 self.tasks.spawn(async move {
@@ -589,8 +579,7 @@ impl AttemptServices {
             starting.attempt_id.clone(),
             LiveAttempt {
                 account_id: starting.account_id.clone(),
-                provider: starting.provider.clone(),
-                is_one_per_machine: starting.is_one_per_machine,
+                holds_browser: starting.holds_browser,
                 is_replaced: false,
                 is_canceled_by_person: false,
                 stage: AttemptStage::Starting {
@@ -603,21 +592,16 @@ impl AttemptServices {
 }
 
 impl LiveAttempts {
-    // Marks each open attempt a new start on `account_id` meets replaced, and asks each one newly
-    // marked to end as a cancel asks it: the account's own, and, for a start that
-    // `is_one_per_machine`, the provider's open attempt holding what the machine has only one of.
-    // `None` where none is in the way; else the inputs a cancel goes to now.
+    // Cancel each conflicting attempt once, even when multiple new starts are waiting for it.
     fn replace_attempts_in_the_way(
         &mut self,
         account_id: &ProviderAccountId,
-        provider: &ProviderId,
-        is_one_per_machine: bool,
+        holds_browser: bool,
     ) -> Option<Vec<Arc<dyn ProviderSignInInput>>> {
         let mut is_in_the_way = false;
         let mut cancels = Vec::new();
         for attempt in self.attempts.values_mut() {
-            let is_on_machine =
-                is_one_per_machine && attempt.is_one_per_machine && attempt.provider == *provider;
+            let is_on_machine = holds_browser && attempt.holds_browser;
             if attempt.account_id != *account_id && !is_on_machine {
                 continue;
             }

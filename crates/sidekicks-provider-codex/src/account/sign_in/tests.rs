@@ -109,18 +109,6 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
         .expect_err("the read is taken by the first observe");
 }
 
-// Killed by Codex declaring no machine slot, which lets two browser sign-ins collide on Codex's one
-// callback port, and by one declared for the device-code arm, which refuses a device-code start for
-// no reason.
-#[tokio::test(flavor = "multi_thread")]
-async fn only_a_browser_sign_in_holds_the_machine_s_one_callback_port() {
-    let scripted = start_scripted_codex_service();
-    let (legs, _registry) = legs_holding(&scripted).await;
-
-    assert!(legs.is_one_per_machine(ProviderSignInArm::Browser));
-    assert!(!legs.is_one_per_machine(ProviderSignInArm::DeviceCode));
-}
-
 // Killed by a cancel that sends nothing to Codex, which would hold its sign-in until it timed out,
 // and by a cancel of a login Codex had already ended read or answered as canceled (its completion
 // is the end, and the cancel answers `notFound`).

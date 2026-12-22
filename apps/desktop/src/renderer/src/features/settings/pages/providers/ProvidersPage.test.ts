@@ -7,8 +7,13 @@ import type {
   ProviderReadiness,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { Emitter } from "#renderer/lib/emitter.js";
+import type {
+  ProviderSignInCodeRequest,
+  ProviderSignInCompletion,
+} from "#renderer/services/provider-accounts/deliveries.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import {
   ACCOUNT_REGISTRY,
@@ -46,12 +51,12 @@ describe("ProvidersPage", () => {
     }
   });
 
-  // The daemon runs at most one brokered flow at a time; a second start would cost the person
-  // the code they were typing and the way to stop the flow.
-  it("stops offering a start while a sign-in is running, and says what is holding it", async () => {
+  it("disables only the control that started the current sign-in", async () => {
+    const signIns = new Emitter<ProviderSignInCodeRequest | ProviderSignInCompletion>("sign-in");
+    const submitSignInCode = vi.fn(async () => ({ status: "submitted" as const }));
     const { container } = mountAccountsPage({
-      registry: ACCOUNT_REGISTRY,
-      operations: accountPlaneCalls({ signIn: PROVIDER_SIGN_IN_ATTEMPT }),
+      registry: { ...ACCOUNT_REGISTRY, signIns },
+      operations: { ...accountPlaneCalls({ signIn: PROVIDER_SIGN_IN_ATTEMPT }), submitSignInCode },
     });
     expect(startControls(container).some((control) => !control.disabled)).toBe(true);
     await act(async () => {
@@ -62,11 +67,26 @@ describe("ProvidersPage", () => {
     // The flow the press started is on screen, with its code and its way out...
     expect(signInAddressOf(container)).toContain("provider.example.test/device");
     expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
-    // ...and no row offers a second start, with the reason where the control was.
-    for (const control of startControls(container)) {
-      expect(control.disabled).toBe(true);
-    }
-    expect(container.textContent).toContain("already running");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Signing in…" }).disabled).toBe(
+      true,
+    );
+    expect(startControls(container).some((control) => !control.disabled)).toBe(true);
+    expect(container.textContent).not.toContain("already running");
+
+    const prompt = "Paste the code the sign-in page shows";
+    const { attemptId } = PROVIDER_SIGN_IN_ATTEMPT;
+    act(() => signIns.emit({ kind: "signInCodeRequested", attemptId: "another-attempt" }));
+    expect(screen.queryByLabelText(prompt)).toBeNull();
+    act(() => signIns.emit({ kind: "signInCodeRequested", attemptId }));
+    const input = screen.getByLabelText<HTMLInputElement>(prompt);
+    fireEvent.change(input, { target: { value: "pasted-code" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
+      await crossMacrotaskBoundary();
+    });
+    expect(submitSignInCode).toHaveBeenCalledWith({ attemptId, code: "pasted-code" });
+    expect(input.value).toBe("");
+    expect(screen.queryByLabelText(prompt)).toBeNull();
   });
 
   // An expired code is a dead end unless the card offers the way back: ending the old flow and
@@ -91,7 +111,7 @@ describe("ProvidersPage", () => {
     expect(operations.cancelSignIn).toHaveBeenCalledWith({
       attemptId: PROVIDER_SIGN_IN_ATTEMPT.attemptId,
     });
-    // The first `Sign in` is the Claude default's; both starts are for that one account.
+    // Both starts renew the same registered account.
     const [firstStart, secondStart] = operations.signIn.mock.calls.map(([request]) => request);
     expect(operations.signIn).toHaveBeenCalledTimes(2);
     expect(secondStart).toStrictEqual(firstStart);
@@ -128,7 +148,7 @@ describe("ProvidersPage — a fresh token for an expired token account", () => {
       operations: { register },
     });
     const field = screen.getByLabelText<HTMLInputElement>(
-      "Paste the token you minted at the provider.",
+      "Paste the token you minted at the provider",
     );
     fireEvent.change(field, { target: { value: "fresh-token" } });
     await act(async () => {
@@ -147,6 +167,6 @@ describe("ProvidersPage — a fresh token for an expired token account", () => {
       ],
     ]);
     expect(field.value).toBe("");
-    expect(container.textContent).toContain("Token saved. Stored in the keychain.");
+    expect(container.textContent).toContain("Token saved · in the keychain");
   });
 });
