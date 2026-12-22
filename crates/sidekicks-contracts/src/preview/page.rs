@@ -170,6 +170,14 @@ pub struct PreviewPage {
     pub page_id: PreviewPageId,
     /// Its address.
     pub address: PreviewAddress,
+    /// The original port while this page follows a dev server, including a forwarded one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Port")]
+    pub dev_server_port: Option<Port>,
     /// Its host, shown in place of an empty `title`, so it is carried rather than re-parsed.
     pub host: String,
     /// The page's own title; may be empty.

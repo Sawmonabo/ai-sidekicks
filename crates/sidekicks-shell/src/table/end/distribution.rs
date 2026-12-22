@@ -53,6 +53,17 @@ pub fn terminal_process_ids() -> HashSet<u32> {
         .collect()
 }
 
+/// Resolves only the named shells, through the live terminal handles in this distribution.
+pub fn shell_process_ids(ids: &[TerminalId]) -> Vec<u32> {
+    let shells = lock(&SHELLS);
+    ids.iter()
+        .filter_map(|id| {
+            let shell = shells.get(id)?;
+            shell.terminals.upgrade()?.process_id(shell.handle)
+        })
+        .collect()
+}
+
 /// Ends the distribution's descendants working in the folder and identifies live shells inside it.
 pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId>> {
     let mut live = HashMap::new();

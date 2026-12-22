@@ -44,7 +44,7 @@ pub fn read_process_start(_process_id: u32) -> io::Result<Option<ProcessStart>> 
 /// Reads the command line of this pinned process and splits it into arguments, including its
 /// program name. Returns `None` for an ended process or one the system hides. Fails with the
 /// system's error or with `InvalidData` for an invalid result.
-pub(crate) fn read_process_arguments(process: &PinnedProcess) -> io::Result<Option<Vec<String>>> {
+pub fn read_process_arguments(process: &PinnedProcess) -> io::Result<Option<Vec<String>>> {
     if process.wait_for_exit(Duration::ZERO)? {
         return Ok(None);
     }

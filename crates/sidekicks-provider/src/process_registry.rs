@@ -42,6 +42,17 @@ impl ProviderProcessRegistry {
         }
     }
 
+    /// A process whose descendants can be attributed to this session alone. A service shared by
+    /// several sessions cannot establish which one started a command.
+    pub fn exclusive_process_id(&self, session_id: &SessionId) -> Option<u32> {
+        let processes = lock(&self.processes);
+        let identity = processes.get(session_id)?;
+        processes
+            .iter()
+            .all(|(id, other)| id == session_id || other != identity)
+            .then_some(identity.process_id)
+    }
+
     /// The next spawn's place in the daemon's one count, which no later spawn repeats.
     pub fn mint_spawn_sequence(&self) -> u64 {
         self.spawn_count.fetch_add(1, Ordering::Relaxed)

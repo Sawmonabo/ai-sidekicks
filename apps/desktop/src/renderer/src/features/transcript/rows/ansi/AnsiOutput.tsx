@@ -10,6 +10,7 @@
 
 import { memo, useContext, useSyncExternalStore } from "react";
 
+import { renderPrintedLinks } from "#renderer/components/Markdown/WebLink.js";
 import { MeasuringFrames } from "#renderer/components/MeasuringFrames/MeasuringFrames.js";
 import {
   FIRST_UNDRAWN_ITEM_ATTRIBUTE,
@@ -214,7 +215,7 @@ const AnsiChunk = memo(function AnsiChunk(props: AnsiChunkProps): React.JSX.Elem
         // it so a re-parse that shifts a boundary does not reuse a node whose content changed.
         return (
           <span key={`${String(index)}:${span.text}`} className={classNames.join(" ")}>
-            {span.text}
+            {renderPrintedLinks(span.text, true)}
           </span>
         );
       })}

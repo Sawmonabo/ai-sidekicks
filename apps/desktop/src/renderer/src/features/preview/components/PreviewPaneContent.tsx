@@ -119,7 +119,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   const openInSystemBrowser = useCallback((): void => {
     const url = reportedUrl;
     if (url === undefined) {
-      refuseLocally("no-current-page", "There is no page to hand to the system browser.");
+      refuseLocally("no-current-page", "Preview has no page to open in the browser.");
       return;
     }
     runAct(async () => {
@@ -207,7 +207,9 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             onKeyDown={onAddressKeyDown}
             className="meridian-preview-chrome__address"
           />
-          {props.movedFrom === undefined ? null : <small>({props.movedFrom} was in use)</small>}
+          {props.movedFrom === undefined ? null : (
+            <small className="meridian-preview-pane__origin">({props.movedFrom} was in use)</small>
+          )}
           {props.conditions && (props.conditions.size || props.conditions.offline) ? (
             <>
               <Chip
@@ -227,9 +229,9 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             </>
           ) : null}
           {props.marks ? <MarksToolbar marks={props.marks} /> : null}
-          {reported ? (
+          {reported && !reported.released && reportedUrl !== "about:blank" ? (
             <AddressLineButton
-              label="Open externally"
+              label="Open in browser"
               glyph="external"
               onActivate={openInSystemBrowser}
             />

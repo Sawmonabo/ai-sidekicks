@@ -111,14 +111,9 @@ struct InSockInfoV6 {
 
 /// The listening TCP sockets of this user's processes, each with its bound address and the
 /// process holding it; a socket several processes hold is listed once for each. A process that
-/// refuses the read or ends during it is skipped. Blocks on the reads; never `None` here. Fails
+/// refuses the read or ends during it is skipped. Blocks on the reads. Fails
 /// with the system's error when macOS refuses the process list or a read for another reason.
-pub fn read_listening_sockets() -> Option<io::Result<Vec<ListeningSocket>>> {
-    Some(read_sockets())
-}
-
-// The sockets `read_listening_sockets` answers.
-fn read_sockets() -> io::Result<Vec<ListeningSocket>> {
+pub fn read_listening_sockets() -> io::Result<Vec<ListeningSocket>> {
     let mut sockets = Vec::new();
     for process_id in list_user_process_ids()? {
         let pid = system_process_id(process_id)?.get();

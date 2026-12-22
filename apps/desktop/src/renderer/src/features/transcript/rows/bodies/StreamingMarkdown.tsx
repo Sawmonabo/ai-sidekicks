@@ -82,6 +82,7 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
     viewport !== undefined && props.publishedText.length >= WINDOWED_BODY_MIN_CHARACTERS;
   const contexts = useMarkdownRenderContexts(
     blocks.definedFootnoteIdentifiers,
+    blocks.linkAddresses,
     props.isComplete,
     props.offersBlockCopy,
     viewport === undefined ? undefined : renderWindowedTable,

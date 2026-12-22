@@ -24,6 +24,8 @@ import { processEndLine } from "#shared/signal-words.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { useOpenWebLink } from "#renderer/services/daemon/session/useOpenWebLink.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -88,6 +90,8 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const thisDeviceId = useMainProcessState(frameStore).negotiation?.deviceId;
   const output = useShellOutput(bridge, { sessionId, terminalId });
   const clock = useClock();
+  const openLink = useOpenWebLink(bridge, frameStore, sessionStore);
+  const [linkRefusal, setLinkRefusal] = useState<Refusal | undefined>(undefined);
   const [gridSize, setGridSize] = useState<TerminalGridSize | undefined>(undefined);
 
   // The selector returns the stored array, so the fold reruns only when its identity changes.
@@ -142,11 +146,15 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
         isShown={isShown}
         label={TERMINAL_OUTPUT_LABEL}
         clock={clock}
+        onActivateLink={(url) => {
+          void openLink(new URL(url)).then(setLinkRefusal);
+        }}
         onKeystroke={output.typeKeys}
         onPaste={output.pasteText}
         onGridResize={setGridSize}
         openOutput={openOutput}
       />
+      {isShown && linkRefusal ? <InlineRefusal {...linkRefusal} /> : null}
       {isShown && status.state === "exited" ? (
         <p className="meridian-terminal-pane__exit-line">
           {processEndLine({ kind: "exitCode", exitCode: status.exitCode })}

@@ -51,7 +51,7 @@
               `ConvertSidToStringSidW`), the named pipe's server read \
               (`GetNamedPipeServerProcessId`), a Windows AF_UNIX socket's peer read (`WSAIoctl` of \
               `SIO_AF_UNIX_GETPEERPID`) and the mark that lets `async-io` drive it (`IoSafe`), the \
-              loopback listener's exclusive address on Windows (`setsockopt` of \
+              Windows TCP table (`GetExtendedTcpTable`), its exclusive address (`setsockopt` of \
               `SO_EXCLUSIVEADDRUSE`), the \
               run folder's owner and access list (`GetSecurityInfo`, `GetAce`, `IsWellKnownSid`), \
               Windows' path reads of an open file or folder (`GetFinalPathNameByHandleW`), \
@@ -131,8 +131,6 @@ mod process_containment;
 mod process_identity;
 mod process_start;
 mod process_tree;
-#[cfg(not(target_os = "macos"))]
-mod process_working_folder;
 mod program_install_folders;
 mod program_link;
 mod program_start;
@@ -251,6 +249,8 @@ pub use linux::caller_process::{
 pub use linux::descriptor_path::read_descriptor_path;
 #[cfg(target_os = "linux")]
 pub use linux::input_wait::{may_wait_for_input, read_input_wait};
+#[cfg(target_os = "linux")]
+pub use linux::listening_sockets::read_listening_sockets;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use linux::memory::process_footprint;
 #[cfg(target_os = "linux")]
@@ -290,8 +290,6 @@ pub use linux::{SHOULD_MEMORY_MAP_READS, machine_name, windows_drive_mounts};
 #[cfg(target_os = "linux")]
 pub use linux::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 pub use listening_socket::ListeningSocket;
-#[cfg(not(target_os = "macos"))]
-pub use listening_socket::read_listening_sockets;
 pub use machine_name::MachineNameError;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use macos::SHELL_FOLDER_PROBES;
@@ -486,8 +484,10 @@ pub use relayed_terminal::{
     RelayedTerminalStop, TerminalWrapperRestart,
 };
 // The daemon's own socket on macOS and Linux is AF_UNIX too, so one dial serves both.
+#[cfg(target_os = "linux")]
+pub use linux::processes::read_process_working_folder;
 #[cfg(unix)]
-pub use posix::process::inspection::pin_process_for_inspection;
+pub use posix::process::inspection::{pin_process_for_inspection, read_process_arguments};
 #[cfg(unix)]
 pub use posix::socket::connection::{
     UnixDomainStream, connect_unix_domain_socket, connect_unix_domain_socket as connect_socket,
@@ -544,8 +544,6 @@ pub use process_containment::{
 pub use process_identity::{pin_identified_process, process_identity};
 pub use process_start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
 pub use process_tree::{end_processes, process_table, tree_under};
-#[cfg(not(target_os = "macos"))]
-pub use process_working_folder::read_process_working_folder;
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
@@ -599,6 +597,10 @@ pub use system_folder::{
     LinuxSystemFolder, MacosSystemFolder, PerSystem, SystemFolder, SystemFolders,
     WindowsSystemFolder,
 };
+#[cfg(windows)]
+pub use windows::listening_sockets::read_listening_sockets;
+#[cfg(windows)]
+pub use windows::processes::read_process_working_folder;
 // The hour cycle an `HourField` names.
 pub use icu_locale_core::preferences::extensions::unicode::keywords::HourCycle;
 pub use system_locale::{HourField, LocaleCategory};
@@ -741,7 +743,7 @@ pub use windows::private_folder::{
     create_missing_private_folders, create_new_private_folder, create_private_folder,
 };
 #[cfg(target_os = "windows")]
-pub use windows::process_start::read_process_start;
+pub use windows::process_start::{read_process_arguments, read_process_start};
 #[cfg(target_os = "windows")]
 pub use windows::processes::list_user_process_ids;
 #[cfg(target_os = "windows")]

@@ -1,6 +1,6 @@
 // Maps mdast nodes to React elements; own-built because the libraries considered render raw HTML
 // by default. `html` nodes render as literal text (nothing is parsed as markup, so no sanitizer
-// is on this path), links render as their text with no anchor, and math, inline or display, and
+// is on this path), only a web link can open, and math, inline or display, and
 // mermaid diagrams show their source until `isSettled`, then draw as a formula or a picture.
 
 import "./MarkdownNodes.css";
@@ -32,6 +32,7 @@ import { useHeldTableRows } from "./hooks/useHeldTableRows.js";
 import type { CodeSpanReader } from "./highlight/code-span-reader.js";
 import { CodeBlock } from "./highlight/CodeBlock.js";
 import { FootnoteReference } from "./footnotes/FootnoteReference.js";
+import { WebLink, renderPrintedLinks } from "./WebLink.js";
 import { MathBlock } from "./MathBlock.js";
 
 /** Everything the mapper needs that is not the node itself. */
@@ -41,6 +42,10 @@ export interface MarkdownRenderContext {
    * which are wrong when fed a prefix.
    */
   readonly isSettled: boolean;
+  /** Prevents an address in a link's own label from becoming another link. */
+  readonly isLinkLabel?: boolean;
+  /** Link destinations from the message, including definitions in other blocks. */
+  readonly linkAddresses?: ReadonlyMap<string, string>;
   /**
    * Which footnote identifiers this message defined. A set, not the registry, so the mapper
    * stays a pure function of the parse and never reads or writes state during render.
@@ -90,7 +95,7 @@ function renderNode(
 ): React.ReactNode {
   switch (node.type) {
     case "text":
-      return node.value;
+      return context.isLinkLabel ? node.value : renderPrintedLinks(node.value, false);
     case "html":
       // Model HTML renders as literal text.
       return node.value;
@@ -171,13 +176,15 @@ function renderNode(
     case "code":
       return renderFence(node.value, node.lang ?? null, context);
     case "link":
-    case "linkReference":
-      // No path links. The text always survives; the anchor is what is withheld.
-      return (
-        <span className="meridian-markdown__link--inert">
-          {renderChildren(node.children, context)}
-        </span>
+    case "linkReference": {
+      const address = node.type === "link" ? node.url : context.linkAddresses?.get(node.identifier);
+      const label = renderChildren(node.children, { ...context, isLinkLabel: true });
+      return address === undefined ? (
+        <span className="meridian-markdown__link--inert">{label}</span>
+      ) : (
+        <WebLink address={address}>{label}</WebLink>
       );
+    }
     case "image":
     case "imageReference":
       // An image is a fetch of a URL a message chose, the same trust question as a link. The

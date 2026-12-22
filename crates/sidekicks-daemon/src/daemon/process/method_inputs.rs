@@ -491,6 +491,16 @@ pub(crate) async fn register_method_inputs(
         })
         .await?,
     );
+    let shell_roots = Arc::downgrade(&shells);
+    let provider_roots = Arc::clone(&providers.processes);
+    browser.follow_processes(move |id| {
+        let (terminals, mut roots) = shell_roots
+            .upgrade()
+            .map(|table| table.process_roots(id))
+            .unwrap_or_default();
+        roots.extend(provider_roots.exclusive_process_id(id));
+        (terminals, roots)
+    });
     let driver_set_names = providers.reserved_names.names().to_vec();
     let projects = Arc::new(ProjectService::new(ProjectServiceDeps {
         writer: Arc::clone(&writer),

@@ -89,10 +89,6 @@
   font-size: var(--meridian-text-sm);
 }
 
-/*
- * A link with no anchor: underlined to keep the author's intent, not tinted with the accent,
- * which marks the one thing you can act on.
- */
 .meridian-markdown__link--inert {
   text-decoration: underline dotted;
   text-underline-offset: 2px;

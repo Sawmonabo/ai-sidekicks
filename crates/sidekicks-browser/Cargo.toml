@@ -11,7 +11,6 @@ publish.workspace = true
 ignored-paths = [
   # Each module's doc names what it will hold, for the browser tools and the preview.
   "src/choosers.rs",
-  "src/dev_servers.rs",
   "src/input_owner.rs",
   "src/screencast.rs",
 ]

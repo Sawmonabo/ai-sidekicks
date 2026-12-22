@@ -55,7 +55,6 @@ fn listeners_are_read_with_their_owner_and_address_until_closed() {
 fn own_listening_addresses() -> Vec<SocketAddr> {
     let process_id = std::process::id();
     read_listening_sockets()
-        .expect("macOS reads listening sockets")
         .expect("the sockets read")
         .into_iter()
         .filter(|socket: &ListeningSocket| socket.process_id == process_id)

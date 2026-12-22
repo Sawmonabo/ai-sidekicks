@@ -6,6 +6,8 @@
 
 import { useMemo } from "react";
 
+import { OpenWebLink } from "#renderer/components/Markdown/WebLink.js";
+import { useOpenWebLink } from "#renderer/services/daemon/session/useOpenWebLink.js";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
 import { transcriptPageReadThroughDaemon } from "#renderer/services/daemon/transcript/page.js";
 import { routeSessionId, sessionMessageAnchorCursor } from "#renderer/routing/readers.js";
@@ -50,6 +52,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
   const isServiceUnreachable =
     connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered";
   const { bridge } = context;
+  const openLink = useOpenWebLink(bridge, context.frameStore, context.sessionStore);
   const readTranscriptPage = useMemo(() => transcriptPageReadThroughDaemon(bridge), [bridge]);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
 
@@ -61,20 +64,22 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       // sheet's neutral fallback applies.
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
-      <WorkflowWindow value={context.frameStore}>
-        <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
-          <TranscriptPaneBody
-            rowRenderer={registeredTranscriptRowRenderer()}
-            sessionStore={context.sessionStore}
-            messageAnchorCursor={sessionMessageAnchorCursor(route)}
-            routeWriteCount={routeWriteCount}
-            goneSessionTarget={goneSessionTarget}
-            readTranscriptPage={readTranscriptPage}
-            readTranscriptBody={readTranscriptBody}
-            isServiceUnreachable={isServiceUnreachable}
-          />
-        </CloudTasksProvider>
-      </WorkflowWindow>
+      <OpenWebLink value={openLink}>
+        <WorkflowWindow value={context.frameStore}>
+          <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
+            <TranscriptPaneBody
+              rowRenderer={registeredTranscriptRowRenderer()}
+              sessionStore={context.sessionStore}
+              messageAnchorCursor={sessionMessageAnchorCursor(route)}
+              routeWriteCount={routeWriteCount}
+              goneSessionTarget={goneSessionTarget}
+              readTranscriptPage={readTranscriptPage}
+              readTranscriptBody={readTranscriptBody}
+              isServiceUnreachable={isServiceUnreachable}
+            />
+          </CloudTasksProvider>
+        </WorkflowWindow>
+      </OpenWebLink>
     </PaneFrame>
   );
 }
@@ -82,24 +87,27 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
 /** The same feed at pane scale. Only the child expansion can page this log. */
 export function ChildTranscript(props: ChildConversationProps): React.JSX.Element {
   const { frameStore, bridge } = props.context;
+  const openLink = useOpenWebLink(bridge, frameStore, props.sessionStore);
   const { connection } = useMainProcessState(frameStore);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
   return (
-    <WorkflowWindow value={frameStore}>
-      <TranscriptFeed
-        child={props.child}
-        isActive={props.isFocused}
-        rowRenderer={registeredTranscriptRowRenderer()}
-        feedLabel={props.child.head.agentName ?? "Sidekick"}
-        sessionStore={props.sessionStore}
-        messageAnchorCursor={props.messageAnchorCursor}
-        readChildPage={props.readChildPage}
-        readTranscriptBody={readTranscriptBody}
-        isServiceUnreachable={
-          connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
-        }
-      />
-    </WorkflowWindow>
+    <OpenWebLink value={openLink}>
+      <WorkflowWindow value={frameStore}>
+        <TranscriptFeed
+          child={props.child}
+          isActive={props.isFocused}
+          rowRenderer={registeredTranscriptRowRenderer()}
+          feedLabel={props.child.head.agentName ?? "Sidekick"}
+          sessionStore={props.sessionStore}
+          messageAnchorCursor={props.messageAnchorCursor}
+          readChildPage={props.readChildPage}
+          readTranscriptBody={readTranscriptBody}
+          isServiceUnreachable={
+            connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
+          }
+        />
+      </WorkflowWindow>
+    </OpenWebLink>
   );
 }
 

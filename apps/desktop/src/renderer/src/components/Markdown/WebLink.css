@@ -1,0 +1,15 @@
+.meridian-web-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--meridian-accent);
+  font: inherit;
+  white-space: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.meridian-web-link--inert {
+  color: var(--meridian-text-muted);
+}

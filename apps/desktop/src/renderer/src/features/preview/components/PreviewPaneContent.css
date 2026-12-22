@@ -53,8 +53,14 @@
 .meridian-preview-pane__body {
   display: grid;
   justify-items: start;
+  max-block-size: 100%;
+  overflow: auto;
   gap: var(--meridian-space-2);
   padding: var(--meridian-space-3);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
+}
+
+.meridian-preview-pane__origin {
+  color: var(--meridian-text-muted);
 }

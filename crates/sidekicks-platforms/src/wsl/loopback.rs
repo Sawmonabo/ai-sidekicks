@@ -11,6 +11,22 @@ use tokio::net::TcpStream;
 use super::{Operation, WslStream};
 use crate::Spawner;
 
+/// Checks whether Windows already routes the guest listener. Otherwise reserves an exclusive
+/// loopback socket, returning its bind error when no port remains.
+pub async fn reserve_forward(address: SocketAddr) -> io::Result<Option<tokio::net::TcpListener>> {
+    #[cfg(windows)]
+    {
+        crate::windows::loopback_listener::reserve_forward(address).await
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("No distribution host for {address}"),
+        ))
+    }
+}
+
 /// One local port. A missing IP tries the IPv6 and IPv4 loopbacks without consulting DNS.
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -30,7 +46,11 @@ pub async fn open(
     port: u16,
 ) -> io::Result<WslStream> {
     let mut stream = super::open(spawner, place, &Request { address, port }).await?;
-    stream.read_reply::<()>().await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream.read_reply::<()>(),
+    )
+    .await??;
     Ok(stream)
 }
 

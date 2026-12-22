@@ -39,15 +39,9 @@ pub fn list_user_process_ids() -> io::Result<Vec<u32>> {
     list_process_ids(PROC_UID_ONLY, nix::unistd::getuid().as_raw())
 }
 
-/// The working folder of process `process_id`, read through `PROC_PIDVNODEPATHINFO`; never `None`
-/// here, where the read exists. Blocks on the read; fails with `InvalidInput` for an id of 0 or
-/// past `i32::MAX`, `EPERM` for another user's process and `ESRCH` for one that is gone.
-pub fn read_process_working_folder(process_id: u32) -> Option<io::Result<PathBuf>> {
-    Some(read_working_folder(process_id))
-}
-
-// The working folder of process `process_id`, as `read_process_working_folder` answers it.
-fn read_working_folder(process_id: u32) -> io::Result<PathBuf> {
+/// The process's current folder from `PROC_PIDVNODEPATHINFO`. Fails for an invalid id,
+/// an exited process or an inaccessible folder.
+pub fn read_process_working_folder(process_id: u32) -> io::Result<PathBuf> {
     let pid = system_process_id(process_id)?.get();
     let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
     let length =

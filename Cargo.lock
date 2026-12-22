@@ -9228,6 +9228,7 @@ dependencies = [
  "plist",
  "polling",
  "process-wrap",
+ "procfs-core",
  "regex",
  "rstest",
  "rustix-openpty",

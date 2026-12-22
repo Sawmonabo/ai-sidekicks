@@ -23,7 +23,7 @@ use sidekicks_workspace::working_folder::read_working_folder;
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{Connection, Page, Result, field};
-use crate::host::Browser;
+use crate::host::{Browser, OpenPage};
 use crate::page_link::PageLink;
 use crate::pages::{self, Session};
 use output::Output;
@@ -305,10 +305,10 @@ impl<L: PageLink + 'static> Browser<L> {
         if name == "browser_navigate" {
             let url = pages::address(field(&args, "url")?)?;
             let page_id = current(&session).map_or_else(new_id, |tab| tab.page_id);
-            self.load(id, page_id, url.clone(), "load", None).await?;
+            let loaded = self.load(id, page_id, url, OpenPage::Tool).await?;
             output.code(format!(
                 "await page.goto({});",
-                output::quoted(url.as_str())
+                output::quoted(loaded.address.as_str())
             ));
         } else if name == "browser_navigate_back" {
             let tab = current(&session).ok_or("No page is open.")?;
@@ -456,7 +456,7 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         if action == "new" {
             if let Some(url) = args["url"].as_str() {
-                self.load(session.id, new_id(), pages::address(url)?, "load", None)
+                self.load(session.id, new_id(), pages::address(url)?, OpenPage::Tool)
                     .await?;
             } else {
                 self.blank(session, new_id()).await?;

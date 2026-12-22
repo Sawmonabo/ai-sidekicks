@@ -30,16 +30,35 @@ fn programs() -> impl Iterator<Item = PathBuf> {
 
 #[cfg(windows)]
 fn programs() -> impl Iterator<Item = PathBuf> {
+    use crate::windows::known_folder::{
+        known_folder, native_local_application_data, program_files_folder,
+    };
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFilesX86;
+
+    let mut folders = vec![program_files_folder()];
+    for folder in [
+        known_folder(&FOLDERID_ProgramFilesX86),
+        native_local_application_data(),
+    ] {
+        match folder {
+            Ok(path) => folders.push(path),
+            Err(error) => tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "Couldn't read a browser installation folder"
+            ),
+        }
+    }
     [
         "Google/Chrome/Application/chrome.exe",
         "Microsoft/Edge/Application/msedge.exe",
+        "Chromium/Application/chrome.exe",
     ]
     .into_iter()
-    .flat_map(|program| {
-        ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+    .flat_map(move |program| {
+        folders
+            .clone()
             .into_iter()
-            .filter_map(std::env::var_os)
-            .map(move |folder| PathBuf::from(folder).join(program))
+            .map(move |folder| folder.join(program))
     })
 }
 

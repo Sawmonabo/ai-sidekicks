@@ -143,6 +143,14 @@ impl Guest {
                 .await
             }
             wsl::loopback::Request::SERVICE => wsl::loopback::serve(arguments, stream).await,
+            sidekicks_browser::dev_servers::ReadListeners::SERVICE => {
+                sidekicks_browser::dev_servers::serve(
+                    arguments,
+                    stream,
+                    sidekicks_shell::wsl::shell_process_ids,
+                )
+                .await
+            }
             GuestRequest::SERVICE => self.bridge.serve(arguments, stream).await,
             sidekicks_provider::wsl::Request::SERVICE => {
                 let refresh = async {

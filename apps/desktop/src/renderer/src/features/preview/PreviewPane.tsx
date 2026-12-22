@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
   PREVIEW_ZOOM_FACTORS,
   type PreviewPageTarget,
@@ -9,6 +9,9 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { usePreview } from "#renderer/hooks/usePreview.js";
 import {
   callDaemon,
@@ -45,6 +48,11 @@ function SessionPreview({
   const { bridge, paneId } = context;
   const sessionId = session.sessionId as SessionId;
   const reading = usePreview(bridge, session);
+  const { project } = useSessionProject(
+    sessionDirectoryFeedFor(bridge),
+    projectListFeedFor(bridge),
+    sessionId,
+  );
   const pages: PageListReading =
     reading.pages === undefined
       ? { kind: "reading" }
@@ -59,9 +67,6 @@ function SessionPreview({
   const { run } = paneActs;
   const native = useNativePage(bridge, paneId, sessionId, visible, paneActs.refuseLocally);
   const marks = usePageMarks(bridge, session, visible, native, paneActs);
-  const [movement, setMovement] = useState<
-    { id: PreviewPageId; address: string; port: number } | undefined
-  >();
   const report = useCallback(
     (operation: () => Promise<DaemonReply<unknown>>) => {
       run(async () => {
@@ -73,7 +78,7 @@ function SessionPreview({
             detail:
               reply.refusal.reason === "scheme"
                 ? "Preview can only open web addresses."
-                : "That’s not a web address.",
+                : "Preview does not search. Type an address, not words.",
           };
         return reply.refusal;
       }, CALL_REJECTED_FALLBACK);
@@ -82,20 +87,27 @@ function SessionPreview({
   );
   const open = useCallback(
     (target: PreviewPageTarget) => {
-      report(async () => {
-        const reply = await callDaemon(bridge, "preview.page.open", { sessionId, target });
-        if (reply.status === "served") {
-          const { pageId: id, address, movedFrom } = reply.value;
-          setMovement(movedFrom === null ? undefined : { id, address, port: movedFrom });
-        }
-        return reply;
-      });
+      report(() => callDaemon(bridge, "preview.page.open", { sessionId, target }));
     },
     [bridge, report, sessionId],
   );
+  const selectPage = useCallback(
+    (id: PreviewPageId) => {
+      report(() => callDaemon(bridge, "preview.page.activate", { sessionId, pageId: id }));
+    },
+    [bridge, report, sessionId],
+  );
+  const restoring = useRef<PreviewPageId | undefined>(undefined);
+  const releasedId = page?.released ? page.pageId : undefined;
+  useEffect(() => {
+    if (restoring.current === releasedId) return;
+    restoring.current = releasedId;
+    if (releasedId) selectPage(releasedId);
+  }, [releasedId, selectPage]);
   const automatic = useRef(false);
   useEffect(() => {
     if (reading.pages?.pages.length) automatic.current = true;
+    else if (reading.servers?.length === 0) automatic.current = false;
     if (automatic.current || !reading.pages || reading.servers?.length !== 1) return;
     const server = reading.servers[0];
     if (server) {
@@ -108,14 +120,7 @@ function SessionPreview({
       if (to.kind === "address") open(to);
       return;
     }
-    report(async () => {
-      const reply = await callDaemon(bridge, "preview.page.navigate", { sessionId, pageId, to });
-      if (reply.status === "served") {
-        const { address, movedFrom } = reply.value;
-        setMovement(movedFrom === null ? undefined : { id: pageId, address, port: movedFrom });
-      }
-      return reply;
-    });
+    report(() => callDaemon(bridge, "preview.page.navigate", { sessionId, pageId, to }));
   };
   const perform = (action: "stop" | "inspect" | "fill"): void => {
     run(async () => {
@@ -139,9 +144,7 @@ function SessionPreview({
     stopLoading: () => {
       perform("stop");
     },
-    selectPage: (id) => {
-      report(() => callDaemon(bridge, "preview.page.activate", { sessionId, pageId: id }));
-    },
+    selectPage,
     closePage: (id) => {
       report(() => callDaemon(bridge, "preview.page.close", { sessionId, pageId: id }));
     },
@@ -169,6 +172,12 @@ function SessionPreview({
         }),
       );
   };
+  const location = page?.devServerPort === undefined ? undefined : URL.parse(page.address);
+  const displayedPort = location?.port
+    ? Number(location.port)
+    : location?.protocol === "https:"
+      ? 443
+      : 80;
   return (
     <PreviewPaneContent
       {...context}
@@ -189,11 +198,7 @@ function SessionPreview({
         perform("inspect");
       }}
       zoom={zoom}
-      movedFrom={
-        movement && movement.id === pageId && movement.address === page?.address
-          ? movement.port
-          : undefined
-      }
+      movedFrom={page?.devServerPort === displayedPort ? undefined : page?.devServerPort}
       marks={marks}
     >
       {page && failed ? (
@@ -205,10 +210,10 @@ function SessionPreview({
         <div className="meridian-preview-pane__body">
           {reading.servers === null || reading.pages === null
             ? "Preview couldn’t reconnect."
-            : !reading.servers || !reading.pages
+            : !reading.servers || !reading.pages || (releasedId && !paneActs.refusal)
               ? "Looking for pages…"
               : reading.servers.length === 0
-                ? "No dev server is running in this project."
+                ? `No dev server is running in ${project?.name ?? "this project"}`
                 : reading.servers.map((server) => (
                     <button
                       type="button"
@@ -218,8 +223,12 @@ function SessionPreview({
                         open({ kind: "devServer", port: server.port });
                       }}
                     >
-                      {server.name ?? server.framework ?? "localhost"}:{server.port}
-                      {server.startedHere ? " · Started here" : ""}
+                      {server.name ? `${server.name} · ` : ""}
+                      {server.framework ? `${server.framework} · ` : ""}
+                      <code>localhost:{server.port}</code>
+                      {server.startedHere ? (
+                        <span className="meridian-preview-pane__origin"> · started here</span>
+                      ) : null}
                     </button>
                   ))}
         </div>

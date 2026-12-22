@@ -595,6 +595,7 @@ export class MarkdownBodyBlocks {
       tailNodes: drawn.tailNodes,
       volatileTailDefinitions: tailDefinitions.footnotes,
       definedFootnoteIdentifiers: definitions.definedFootnoteIdentifiers,
+      linkAddresses: drawn.view.linkAddresses,
       definitionPreamble: definitions.commonPreamble,
       readBlockSource: (index) => generation.readBlockSource(index),
       readBlockTree: (index) => this.#treeOf(drawn, index, true),

@@ -17,9 +17,10 @@ use sidekicks_contracts::browser::{
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
+use sidekicks_contracts::preview::dev_server::PreviewDevServerListFrame;
 use sidekicks_contracts::preview::methods::{
-    PreviewPageActivate, PreviewPageClose, PreviewPageNavigate, PreviewPageOpen,
-    PreviewPageReorder, PreviewPageSubscribe, PreviewPageZoomUpdate,
+    PreviewDevServerSubscribe, PreviewPageActivate, PreviewPageClose, PreviewPageNavigate,
+    PreviewPageOpen, PreviewPageReorder, PreviewPageSubscribe, PreviewPageZoomUpdate,
 };
 use sidekicks_contracts::preview::page::{PreviewAddressRefusedDetails, PreviewPageListFrame};
 use sidekicks_contracts::preview::page_host::{
@@ -49,6 +50,36 @@ impl Feed for Pages {
                 return Ok(None);
             }
             Ok(Some(self.0.borrow_and_update().clone()))
+        }
+        .boxed()
+    }
+}
+
+struct Servers(watch::Receiver<sidekicks_browser::dev_servers::ServerReading>);
+
+impl Feed for Servers {
+    type Emission = PreviewDevServerListFrame;
+
+    fn next<'a>(
+        &'a mut self,
+        gate: &'a dyn SendGate,
+    ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
+        async move {
+            while self.0.changed().await.is_ok() {
+                if self.0.borrow().is_none() {
+                    continue;
+                }
+                if gate.ready().await.is_err() {
+                    return Ok(None);
+                }
+                return self
+                    .0
+                    .borrow_and_update()
+                    .clone()
+                    .transpose()
+                    .map_err(|kind| HandlerError::Internal(std::io::Error::from(kind).into()));
+            }
+            Ok(None)
         }
         .boxed()
     }
@@ -107,6 +138,23 @@ pub(crate) fn register(
                     .await
                     .map_err(failure)?;
                 let feed: Box<dyn Feed<Emission = PreviewPageListFrame>> = Box::new(Pages(pages));
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
+        },
+    )?;
+
+    let servers = Arc::clone(&browser);
+    registry.register_subscription::<PreviewDevServerSubscribe, _>(
+        move |request, _, subscription_id| {
+            let browser = Arc::clone(&servers);
+            async move {
+                let updates = browser
+                    .subscribe_servers(request.session_id)
+                    .await
+                    .map_err(failure)?;
+                let feed: Box<dyn Feed<Emission = PreviewDevServerListFrame>> =
+                    Box::new(Servers(updates));
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()

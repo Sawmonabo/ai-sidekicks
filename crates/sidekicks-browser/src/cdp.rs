@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 /// A browser operation can fail at either host, in transit or in the page itself.
 pub type Result<T> = std::result::Result<T, sidekicks_workflow::engine::ports::PortError>;
 const PIPE_MESSAGE_LIMIT: usize = 100 * 1024 * 1024;
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for a debugger operation and its completion event.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 type Reply = std::result::Result<Box<RawValue>, String>;
 /// Sends one complete debugger message, without its transport framing.
 pub(crate) type SendFrame = dyn Fn(String) -> BoxFuture<'static, Result<()>> + Send + Sync;
@@ -337,6 +338,7 @@ impl Connection {
         });
         lock(&self.routing.loads).insert(session.clone(), Arc::downgrade(&load));
         let page = Page {
+            server_ports: Mutex::default(),
             connection: Arc::clone(self),
             session,
             target,
@@ -390,6 +392,8 @@ async fn read_pipe(reader: PipeChildReader, routing: &Routing) -> Result<()> {
 
 /// A single attached target. Only typed page operations get access to the command channel.
 pub(crate) struct Page {
+    /// Guest ports keyed only by entries still present in Chromium's history.
+    pub(crate) server_ports: Mutex<HashMap<i64, sidekicks_contracts::wire::integer::Port>>,
     /// Underlying debugger used for commands targeting a child frame.
     pub(crate) connection: Arc<Connection>,
     /// Target id associated with this page on its host.

@@ -31,6 +31,8 @@ export interface ReadDefinitions {
 export interface DefinitionsView {
   /** Every footnote identifier the body declares: the same set until one is added or removed. */
   readonly definedFootnoteIdentifiers: ReadonlySet<string>;
+  /** The first address defined for each link label across the whole message. */
+  readonly linkAddresses: ReadonlyMap<string, string>;
   /** The settled blocks that define a footnote, ascending. */
   readonly definingBlocks: readonly number[];
   /**
@@ -211,6 +213,7 @@ function viewOf(
   const blockPreambles = new Map<number, string>();
   return {
     definedFootnoteIdentifiers,
+    linkAddresses: new Map(allLinks.map(({ identifier, url }) => [identifier, url] as const)),
     definingBlocks: settled.definingBlocks,
     commonPreamble,
     tailPreamble:

@@ -52,3 +52,8 @@ fn real_user_id(status: &str) -> Option<u32> {
         .parse()
         .ok()
 }
+
+/// The kernel's current folder for a process, or its read error if the process ended or hid it.
+pub fn read_process_working_folder(process_id: u32) -> io::Result<std::path::PathBuf> {
+    fs::read_link(format!("/proc/{process_id}/cwd"))
+}

@@ -26,6 +26,8 @@ export interface MarkdownBodyBlocksSnapshot {
   readonly volatileTailDefinitions: readonly FootnoteDefinition[];
   /** Every identifier the body defines: the same set until one is added or removed. */
   readonly definedFootnoteIdentifiers: ReadonlySet<string>;
+  /** The first address defined for each link label across the whole message. */
+  readonly linkAddresses: ReadonlyMap<string, string>;
   /** The preamble a block defining none of the body's first link definitions is parsed after. */
   readonly definitionPreamble: string;
   /** Drawn block `index`'s text, cut from the body's text for a reader that lets it go. */

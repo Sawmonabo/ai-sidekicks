@@ -185,6 +185,27 @@ impl ShellTable {
         }
     }
 
+    /// Live shell roots for a process-tree read. A distribution resolves its own terminal ids
+    /// because the host has no process handles for those shells.
+    pub fn process_roots(&self, session_id: &SessionId) -> (Vec<TerminalId>, Vec<u32>) {
+        let sessions = self.shared.lock_sessions();
+        let Some(session) = sessions.get(session_id) else {
+            return Default::default();
+        };
+        let mut terminals = Vec::new();
+        let mut roots = Vec::new();
+        for (id, shell) in &session.shells {
+            if let Some(handle) = shell.handle() {
+                if let Some(root) = self.shared.deps.terminals.process_id(handle) {
+                    roots.push(root);
+                } else {
+                    terminals.push(id.clone());
+                }
+            }
+        }
+        (terminals, roots)
+    }
+
     /// Follows a session's shells: `outlet` gets the whole list now and after every change.
     /// Refuses a session this daemon does not hold `session.notFound`. Answers the unfollow.
     pub async fn follow_list(

@@ -10,7 +10,7 @@ use crate::{PinnedProcess, pin_running_process};
 
 /// The arguments of this pinned process, including its program name. Returns `None` if the
 /// process has ended or the system hides its arguments. Fails with the error of the read.
-pub(crate) fn read_process_arguments(process: &PinnedProcess) -> io::Result<Option<Vec<String>>> {
+pub fn read_process_arguments(process: &PinnedProcess) -> io::Result<Option<Vec<String>>> {
     let Some(identity) = process.record()? else {
         return Ok(None);
     };

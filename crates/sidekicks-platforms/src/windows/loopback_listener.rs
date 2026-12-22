@@ -3,7 +3,7 @@
 //! (`SO_REUSEADDR`), which on Windows lets a later socket bind a port another socket holds.
 
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket as _;
 
 use tokio::net::{TcpListener, TcpSocket};
@@ -27,17 +27,30 @@ pub fn bind_loopback_listener(
     port: u16,
     _passes_closing_connections: bool,
 ) -> io::Result<TcpListener> {
-    if port != 0 {
-        drop(bind_alone((Ipv4Addr::UNSPECIFIED, port).into())?);
+    listen((Ipv4Addr::LOCALHOST, port).into())
+}
+
+fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    if address.port() != 0 {
+        let wildcard = if address.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, address.port()))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, address.port()))
+        };
+        drop(bind_alone(wildcard)?);
     }
-    bind_alone((Ipv4Addr::LOCALHOST, port).into())?.listen(LISTEN_BACKLOG)
+    bind_alone(address)?.listen(LISTEN_BACKLOG)
 }
 
 // A socket bound at `address` for that address alone. Another account's holder refuses the bind
 // with `WSAEACCES` where the same account's would answer `WSAEADDRINUSE`, so both read as
 // `AddrInUse`.
 fn bind_alone(address: SocketAddr) -> io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
+    let socket = if address.is_ipv6() {
+        TcpSocket::new_v6()?
+    } else {
+        TcpSocket::new_v4()?
+    };
     // `SOCKET` is pointer-sized, so on the 64-bit Windows the daemon builds for every handle fits.
     let handle = SOCKET::try_from(socket.as_raw_socket())
         .expect("a socket handle fits in the system's socket type");
@@ -65,4 +78,45 @@ fn bind_alone(address: SocketAddr) -> io::Result<TcpSocket> {
         }
     })?;
     Ok(socket)
+}
+
+/// Uses Windows' existing route only after confirming a WSL relay or mirrored loopback.
+/// Otherwise reserves the requested port, or the next free number in its family.
+pub(crate) async fn reserve_forward(address: SocketAddr) -> io::Result<Option<TcpListener>> {
+    use std::time::Duration;
+
+    use super::listening_sockets::{Owner, owner};
+
+    if !address.ip().is_loopback() || address.port() == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let read_owner = || tokio::task::spawn_blocking(move || owner(address));
+    let before = read_owner().await??;
+    // A mirrored socket can accept connections without any entry in the Windows TCP table.
+    // Never send data to a conflicting Windows program, even for a mirrored ignored port.
+    if before != Owner::Other
+        && tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
+        .is_ok_and(|attempt| attempt.is_ok())
+        && read_owner().await?? == before
+    {
+        return Ok(None);
+    }
+    let mut candidate = address;
+    loop {
+        match listen(candidate) {
+            Ok(listener) => return Ok(Some(listener)),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                let Some(next) = candidate.port().checked_add(1) else {
+                    return Err(error);
+                };
+                candidate.set_port(next);
+                tokio::task::yield_now().await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }

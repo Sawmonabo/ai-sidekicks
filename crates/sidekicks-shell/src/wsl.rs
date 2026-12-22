@@ -29,7 +29,7 @@ use crate::start::{ShellStartInput, plan_shell_start};
 use crate::table::end::distribution;
 use crate::table::{ShellSettings, ShellTableDeps};
 
-pub use crate::table::end::distribution::terminal_process_ids;
+pub use crate::table::end::distribution::{shell_process_ids, terminal_process_ids};
 
 /// The distribution prepares its nonce folder once for all its terminals.
 static STARTUP: OnceCell<ShellStartupFolders> = OnceCell::const_new();

@@ -19,6 +19,7 @@ export interface MarkdownRenderContexts {
  */
 export function useMarkdownRenderContexts(
   definedFootnoteIdentifiers: ReadonlySet<string>,
+  linkAddresses: ReadonlyMap<string, string>,
   isComplete: boolean,
   offersBlockCopy: boolean,
   renderTable: ((offer: MarkdownTableOffer) => React.ReactNode) | undefined,
@@ -29,21 +30,30 @@ export function useMarkdownRenderContexts(
     () => ({
       isSettled: true,
       definedFootnoteIdentifiers,
+      linkAddresses,
       codeSpanReader,
       renderCopy,
       renderTable,
     }),
-    [definedFootnoteIdentifiers, codeSpanReader, renderCopy, renderTable],
+    [definedFootnoteIdentifiers, linkAddresses, codeSpanReader, renderCopy, renderTable],
   );
   const volatile = useMemo<MarkdownRenderContext>(
     () => ({
       isSettled: isComplete,
       definedFootnoteIdentifiers,
+      linkAddresses,
       codeSpanReader,
       renderCopy,
       renderTable,
     }),
-    [isComplete, definedFootnoteIdentifiers, codeSpanReader, renderCopy, renderTable],
+    [
+      isComplete,
+      definedFootnoteIdentifiers,
+      linkAddresses,
+      codeSpanReader,
+      renderCopy,
+      renderTable,
+    ],
   );
   return useMemo(() => ({ settled, volatile }), [settled, volatile]);
 }

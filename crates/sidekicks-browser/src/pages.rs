@@ -15,7 +15,7 @@ use sidekicks_contracts::preview::page::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::web_address::web_address_fault;
-use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::integer::{Port, SafeInt};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -60,6 +60,8 @@ pub(crate) struct LivePage {
 
 /// A session owns one serialized tab directory and its live page handles.
 pub(crate) struct Session {
+    /// Listeners and active local routes for the session.
+    pub(crate) servers: crate::dev_servers::Servers,
     /// Completed downloads awaiting a tool result.
     pub(crate) saved: Arc<crate::saves::SavedFiles>,
     /// Network routes and offline emulation, shared only within this session.
@@ -121,6 +123,7 @@ impl Store {
                         || entry.session.get().is_some_and(|session| {
                             Arc::strong_count(session) > 1
                                 || session.updates.receiver_count() > 0
+                                || session.servers.active()
                                 || !session.live.try_lock().is_ok_and(|live| live.is_empty())
                         })
                 });
@@ -163,6 +166,7 @@ impl Store {
             page.released = true;
         }
         Ok(Arc::new(Session {
+            servers: Default::default(),
             saved: Arc::default(),
             network: Arc::default(),
             id,
@@ -182,7 +186,12 @@ impl Store {
     }
 
     /// Publishes only after the directory write succeeds.
-    pub(crate) async fn save(&self, session: &Session, frame: PreviewPageListFrame) -> Result<()> {
+    pub(crate) async fn save(
+        &self,
+        session: &Session,
+        mut frame: PreviewPageListFrame,
+    ) -> Result<()> {
+        session.servers.retain(&mut frame);
         let written = serde_json::to_string(&frame)?;
         self.writer
             .write(vec![WriteStatement {
@@ -222,21 +231,19 @@ pub(crate) fn index(frame: &PreviewPageListFrame, id: &PreviewPageId) -> Result<
 /// Resolves a typed address before enforcing the shared web scheme rule.
 pub(crate) fn address(text: &str) -> Result<Url> {
     let text = text.trim();
-    let unparsed = || {
-        Refusal::Address(PreviewAddressRefusedReason::Unparsed(
-            PreviewUnparsedAddress::NotAnAddress,
-        ))
-    };
-    if let Ok(port) = text.parse::<u16>()
-        && port != 0
-    {
-        return Ok(Url::parse(&format!("http://localhost:{port}"))?);
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        let port = text
+            .parse::<u16>()
+            .ok()
+            .and_then(Port::new)
+            .ok_or_else(unparsed)?;
+        return Ok(Url::parse(&format!("http://localhost:{}", port.get()))?);
     }
     let host = text.split(['/', '?', '#']).next().unwrap_or_default();
     let bare_port = host
         .rsplit_once(':')
         .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
-    let url = if !host.contains(':') || bare_port {
+    let url = if !host.contains(':') || host.starts_with('[') || bare_port {
         let scheme = if bare_port || matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
             "http"
         } else {
@@ -247,10 +254,43 @@ pub(crate) fn address(text: &str) -> Result<Url> {
         Url::parse(text)
     }
     .map_err(|_invalid| unparsed())?;
+    if url.port() == Some(0) {
+        return Err(unparsed().into());
+    }
     if let Some(fault) = web_address_fault(&url) {
         return Err(Refusal::Address(PreviewAddressRefusedReason::Fault(fault)).into());
     }
     Ok(url)
+}
+
+fn unparsed() -> Refusal {
+    Refusal::Address(PreviewAddressRefusedReason::Unparsed(
+        PreviewUnparsedAddress::NotAnAddress,
+    ))
+}
+
+/// Resolves a page path only when it keeps the current web origin.
+pub(crate) fn location(current: &PreviewPage, text: &str) -> Result<(Url, Option<Port>)> {
+    let base = Url::parse(current.address.as_str())?;
+    let text = text.trim();
+    let url = if text.starts_with('/') {
+        let path = base.join(text).map_err(|_invalid| unparsed())?;
+        if text.starts_with("//")
+            || path.origin() != base.origin()
+            || web_address_fault(&path).is_some()
+        {
+            return Err(unparsed().into());
+        }
+        path
+    } else {
+        address(text)?
+    };
+    let original = if base.origin() == url.origin() {
+        current.dev_server_port
+    } else {
+        None
+    };
+    Ok((url, original))
 }
 
 fn public_address(mut url: Url) -> Result<PreviewAddress> {
@@ -271,6 +311,7 @@ pub(crate) fn opening(page_id: PreviewPageId, url: Url) -> Result<PreviewPage> {
         page_id,
         host: url.host_str().unwrap_or_default().to_owned(),
         address: public_address(url)?,
+        dev_server_port: None,
         title: String::new(),
         favicon: None,
         load_state: PreviewPageLoadState::Loading { progress: None },
@@ -303,8 +344,8 @@ impl Page {
         Ok(origins)
     }
 
-    /// Uses Chromium’s own history entry ids.
-    pub(crate) async fn history(&self, offset: i64) -> Result<()> {
+    /// Reads Chromium's own entry id and the guest port that served it, if any.
+    pub(crate) async fn history(&self, offset: i64) -> Result<(i64, Url, Option<Port>)> {
         let history = self.send("Page.getNavigationHistory", json!({})).await?;
         let index = history["currentIndex"]
             .as_i64()
@@ -312,15 +353,33 @@ impl Page {
             .and_then(|value| usize::try_from(value).ok())
             .ok_or("No history in this direction.")?;
         let entry = &history["entries"][index];
-        if entry["url"] == "about:blank" || entry["id"].is_null() {
-            return Err("No history in this direction.".into());
-        }
-        self.send(
-            "Page.navigateToHistoryEntry",
-            json!({"entryId":entry["id"]}),
-        )
-        .await?;
-        Ok(())
+        let id = entry["id"]
+            .as_i64()
+            .ok_or("No history in this direction.")?;
+        let url = address(field(entry, "url")?)?;
+        let port = lock(&self.server_ports).get(&id).copied();
+        Ok((id, url, port))
+    }
+
+    /// Waits for the actual entry change before the previous URL can discard the new route.
+    pub(crate) async fn go_to_entry(&self, id: i64) -> Result<()> {
+        let mut changes = self.changes();
+        self.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
+            .await?;
+        tokio::time::timeout(crate::cdp::CALL_TIMEOUT, async {
+            loop {
+                let history = self.send("Page.getNavigationHistory", json!({})).await?;
+                let index = history["currentIndex"]
+                    .as_u64()
+                    .and_then(|at| usize::try_from(at).ok())
+                    .ok_or("No current history entry.")?;
+                if history["entries"][index]["id"] == id {
+                    return Ok(());
+                }
+                changes.changed().await?;
+            }
+        })
+        .await?
     }
 
     /// Reads the actual address, title and history depths after navigation.
@@ -334,9 +393,18 @@ impl Page {
         let entry = entries.get(current).ok_or("No current page.")?;
         let url = field(entry, "url")?;
         if url == "about:blank" {
+            page.released = false;
             return Ok(());
         }
         let url = address(url)?;
+        let mut ports = lock(&self.server_ports);
+        ports.retain(|id, _| entries.iter().any(|entry| entry["id"] == *id));
+        if let Some(port) = page.dev_server_port
+            && Url::parse(page.address.as_str())?.origin() == url.origin()
+            && let Some(id) = entry["id"].as_i64()
+        {
+            ports.insert(id, port);
+        }
         page.host = url.host_str().unwrap_or_default().to_owned();
         page.address = public_address(url)?;
         page.title = field(entry, "title")?.to_owned();

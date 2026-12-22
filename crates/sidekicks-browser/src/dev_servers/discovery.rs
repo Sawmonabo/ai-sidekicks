@@ -1,0 +1,304 @@
+//! Only this user's project listeners are probed. The guest keeps process arguments and
+//! working directories local and returns the same small reading as a native scan.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures::{StreamExt as _, stream};
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::preview::dev_server::PreviewDevServer;
+use sidekicks_contracts::terminal::TerminalId;
+use sidekicks_contracts::wire::integer::Port;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_platforms::wsl::{Operation, WslStream};
+use sidekicks_platforms::{
+    ParentProcess, PathRules, pin_process_for_inspection, read_listening_sockets,
+    read_parent_process, read_process_arguments, read_process_working_folder,
+};
+
+/// One scan of a distribution for all the active sessions with projects there.
+#[derive(Serialize, Deserialize)]
+pub struct ReadListeners(pub(super) Vec<Scope>);
+
+impl Operation for ReadListeners {
+    const SERVICE: &'static str = "dev-servers";
+}
+
+/// The project and session process roots to match against a single listener reading.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Scope {
+    pub(super) folders: Vec<PathBuf>,
+    pub(super) terminals: Vec<TerminalId>,
+    pub(super) roots: Vec<u32>,
+    pub(super) requested: Vec<Port>,
+    pub(super) known: Vec<Candidate>,
+}
+
+/// A bound address plus the identity of the process that started listening.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub(super) struct Endpoint {
+    pub(super) address: SocketAddr,
+    process: u32,
+    started: u64,
+}
+
+/// A discovered server, or a requested port whose listener the browser is following.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Candidate {
+    pub(super) endpoint: Endpoint,
+    pub(super) server: Option<PreviewDevServer>,
+    http: Option<bool>,
+}
+
+/// Answers a distribution request using that distribution's process tree and network namespace.
+pub async fn serve(
+    arguments: serde_json::Value,
+    mut stream: WslStream,
+    shell_process_ids: fn(&[TerminalId]) -> Vec<u32>,
+) -> io::Result<()> {
+    let mut query: ReadListeners = serde_json::from_value(arguments)?;
+    for scope in &mut query.0 {
+        scope.roots.extend(shell_process_ids(&scope.terminals));
+    }
+    stream.reply(&query.read().await?).await
+}
+
+type Probes = HashMap<Endpoint, Option<bool>>;
+
+impl ReadListeners {
+    /// Reads one local process table and probes each new project listener once.
+    pub(super) async fn read(self) -> io::Result<Vec<Vec<Candidate>>> {
+        let (mut groups, mut probes) =
+            tokio::task::spawn_blocking(move || self.inspect()).await??;
+        if probes.values().any(Option::is_none) {
+            // A local response of any status proves HTTP. No cookies, proxies, follow-up
+            // requests or page contents are needed, even for a redirect to another service.
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_millis(600))
+                .pool_max_idle_per_host(0)
+                .build()
+                .map_err(io::Error::other)?;
+            let pending: Vec<_> = probes
+                .iter()
+                .filter_map(|(&endpoint, answer)| answer.is_none().then_some(endpoint))
+                .collect();
+            let mut answers = stream::iter(pending)
+                .map(|endpoint| {
+                    let request = client.head(format!("http://{}/", endpoint.address));
+                    async move { (endpoint, request.send().await.is_ok()) }
+                })
+                .buffer_unordered(8);
+            while let Some((endpoint, answered)) = answers.next().await {
+                probes.insert(endpoint, Some(answered));
+            }
+        }
+        for candidate in groups.iter_mut().flatten() {
+            if candidate.server.is_some() {
+                candidate.http = probes[&candidate.endpoint];
+                if candidate.http != Some(true) {
+                    candidate.server = None;
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    fn inspect(&self) -> io::Result<(Vec<Vec<Candidate>>, Probes)> {
+        let mut groups = vec![Vec::new(); self.0.len()];
+        let mut probes: HashMap<_, _> = self
+            .0
+            .iter()
+            .flat_map(|scope| &scope.known)
+            .filter_map(|known| Some((known.endpoint, Some(known.http?))))
+            .collect();
+        let mut processes = HashMap::new();
+        for socket in read_listening_sockets()? {
+            let Some(address) = loopback(socket.address) else {
+                continue;
+            };
+            let Some(port) = Port::new(address.port()) else {
+                continue;
+            };
+            if socket.process_id == std::process::id() {
+                continue;
+            }
+            let owner = processes.entry(socket.process_id).or_insert_with(|| {
+                match Owner::read(socket.process_id, &self.0) {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        tracing::debug!(
+                            error = &error as &dyn std::error::Error,
+                            "Couldn't inspect a listening process"
+                        );
+                        None
+                    }
+                }
+            });
+            let Some(owner) = owner else {
+                continue;
+            };
+            let endpoint = Endpoint {
+                address,
+                process: socket.process_id,
+                started: owner.started,
+            };
+            for ((scope, group), &membership) in
+                self.0.iter().zip(&mut groups).zip(&owner.membership)
+            {
+                if membership.is_none() && !scope.requested.contains(&port) {
+                    continue;
+                }
+                let server = membership.map(|started_here| {
+                    probes.entry(endpoint).or_default();
+                    let name = owner.framework.and_then(|_| {
+                        owner
+                            .folder
+                            .as_ref()?
+                            .file_name()?
+                            .to_str()
+                            .and_then(|name| NonEmptyText::new(name.to_owned()))
+                    });
+                    PreviewDevServer {
+                        port,
+                        started_here,
+                        name,
+                        framework: owner
+                            .framework
+                            .and_then(|name| NonEmptyText::new(name.to_owned())),
+                    }
+                });
+                group.push(Candidate {
+                    endpoint,
+                    server,
+                    http: None,
+                });
+            }
+        }
+        for group in &mut groups {
+            group.sort_unstable_by_key(|row| {
+                let endpoint = row.endpoint;
+                (
+                    endpoint.address.port(),
+                    endpoint.address.is_ipv4(),
+                    endpoint.process,
+                )
+            });
+            group.dedup_by_key(|row| row.endpoint);
+        }
+        Ok((groups, probes))
+    }
+}
+
+fn loopback(address: SocketAddr) -> Option<SocketAddr> {
+    let ip = match address.ip().to_canonical() {
+        IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(ip),
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, address.port()))
+}
+
+struct Owner {
+    started: u64,
+    folder: Option<PathBuf>,
+    framework: Option<&'static str>,
+    // Each session gets a started-here mark, or nothing when this isn't its project.
+    membership: Vec<Option<bool>>,
+}
+
+impl Owner {
+    fn read(id: u32, scopes: &[Scope]) -> io::Result<Option<Self>> {
+        let Some(process) = pin_process_for_inspection(id)? else {
+            return Ok(None);
+        };
+        let Some(record) = process.record()? else {
+            return Ok(None);
+        };
+        let mut ancestors = vec![id];
+        let mut current = process.clone();
+        while let ParentProcess::Pinned(parent) = read_parent_process(&current)? {
+            if parent.id() == std::process::id() || ancestors.contains(&parent.id()) {
+                break;
+            }
+            ancestors.push(parent.id());
+            current = parent;
+        }
+        let folder = match read_process_working_folder(id) {
+            Ok(path) => Some(path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let components = folder
+            .as_deref()
+            .map(|path| PathRules::NATIVE.comparable_components(path));
+        let membership: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                let started_here = ancestors.iter().any(|id| scope.roots.contains(id));
+                let belongs = started_here
+                    || components.as_ref().is_some_and(|components| {
+                        scope.folders.iter().any(|folder| {
+                            folder.is_absolute()
+                                && components
+                                    .starts_with(&PathRules::NATIVE.comparable_components(folder))
+                        })
+                    });
+                belongs.then_some(started_here)
+            })
+            .collect();
+        let framework = if membership.iter().any(Option::is_some) {
+            read_process_arguments(&process)?
+                .iter()
+                .flatten()
+                .find_map(|argument| framework(argument))
+        } else {
+            None
+        };
+        if process.record()?.as_ref() != Some(&record) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            started: record.start(),
+            folder,
+            framework,
+            membership,
+        }))
+    }
+}
+
+fn framework(argument: &str) -> Option<&'static str> {
+    let command = Path::new(argument).file_stem()?.to_str()?;
+    Some(match command {
+        "vite" => "Vite",
+        "next" | "next-server" => "Next.js",
+        "nuxt" | "nuxi" => "Nuxt",
+        "astro" => "Astro",
+        "webpack" | "webpack-dev-server" => "webpack",
+        "remix" => "Remix",
+        "svelte-kit" | "sveltekit" => "SvelteKit",
+        "react-scripts" => "Create React App",
+        "ng" => "Angular",
+        "gatsby" => "Gatsby",
+        "flask" => "Flask",
+        "uvicorn" => "Uvicorn",
+        "rails" => "Rails",
+        "manage" => "Django",
+        _ if command.starts_with("next-server (v") => "Next.js",
+        _ => return None,
+    })
+}

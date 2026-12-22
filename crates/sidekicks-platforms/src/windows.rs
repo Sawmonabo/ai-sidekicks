@@ -29,6 +29,7 @@ pub(crate) mod input_wait;
 pub(crate) mod keep_awake;
 pub(crate) mod known_folder;
 pub(crate) mod lasting_child;
+pub(crate) mod listening_sockets;
 pub(crate) mod login_shell;
 pub(crate) mod loopback_listener;
 pub(crate) mod machine_name;
