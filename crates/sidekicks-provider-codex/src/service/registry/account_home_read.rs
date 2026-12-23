@@ -191,6 +191,11 @@ impl CodexServiceRegistry {
             if let Some(transient) = self.join_shared_transient(&home)
                 && (hold == HomeHold::Credentials || !transient.service().uses_mounted_home())
             {
+                if hold == HomeHold::Credentials
+                    && let Some(guest) = &transient.service().dependencies().guest
+                {
+                    self.check_mounted_home(guest, &home).await?;
+                }
                 return self.hold_transient(transient).await;
             }
             let Some(home_hold) = take_home(&home, &mut waiting, notified).await else {
@@ -223,6 +228,7 @@ impl CodexServiceRegistry {
                 None
             };
             let sqlite = if let Some(guest) = &mounted {
+                self.check_mounted_home(guest, &home).await?;
                 let sqlite = ReadFolder::create(
                     &self.dependencies.data_folder,
                     Some(guest),
@@ -242,6 +248,20 @@ impl CodexServiceRegistry {
             )?;
             return self.hold_transient(transient).await;
         }
+    }
+
+    async fn check_mounted_home(
+        &self,
+        guest: &GuestHome,
+        home: &CodexServiceHome,
+    ) -> Result<(), CodexError> {
+        if let Some(account) = home.provider_account_id() {
+            guest
+                .check_account_home(&self.dependencies.spawner, &crate::DESCRIPTOR, account)
+                .await
+                .map_err(CodexError::Driver)?;
+        }
+        Ok(())
     }
 
     /// The home of `provider_account_id`'s account now. Fails as the home's resolve fails.

@@ -25,6 +25,8 @@ ts_constants! {
     /// The service's data folder, inside the person's home folder: its database, the machine's
     /// settings and every other file it keeps.
     pub const DAEMON_DATA_FOLDER_NAME: &str = ".ai-sidekicks";
+    /// A completed erase leaves this empty file until the desktop clears its profile and logs.
+    pub const DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME: &str = ".erase-desktop-logs";
 }
 
 /// The lock file in the data folder, which the service, or a mode of its program, holds for as long

@@ -97,7 +97,7 @@ pub struct InstalledRuntime {
     pub home: String,
 }
 
-/// The host's durable runtime records. Replacement clears the old entry before staging bytes.
+/// The host's last verified runtime in each distribution, also used by offline operations.
 pub trait RuntimeStore: Send + Sync {
     /// The last successful installation for this distribution.
     fn installed(&self, place: WslPlace) -> BoxFuture<'_, io::Result<Option<InstalledRuntime>>>;
@@ -105,12 +105,8 @@ pub trait RuntimeStore: Send + Sync {
     /// Updates affected sessions and retires records of removed distributions.
     fn report(&self, change: Availability) -> BoxFuture<'_, io::Result<()>>;
 
-    /// Clears the previous installation or records a successful one.
-    fn record(
-        &self,
-        place: WslPlace,
-        runtime: Option<InstalledRuntime>,
-    ) -> BoxFuture<'_, io::Result<()>>;
+    /// Replaces the record only after a successful handshake and CLI selection.
+    fn record(&self, place: WslPlace, runtime: InstalledRuntime) -> BoxFuture<'_, io::Result<()>>;
 }
 
 /// A change affecting sessions that belong to a distribution.
@@ -130,11 +126,18 @@ pub enum Availability {
 
 /// The files owned by an installation that is being removed.
 #[derive(Clone, Copy, Debug)]
-pub enum StorageRemoval {
+pub enum StorageRemoval<'a> {
     /// Remove the runtime and its command link, keeping session data.
     Uninstall,
-    /// Also remove guest data, preserving backups, projects and worktrees.
-    Erase,
+    /// Also remove only the service's own guest storage.
+    Erase {
+        /// Top-level folders owned by the service and its registered drivers.
+        folders: &'a [String],
+        /// The file identifying a backup destination, even after a settings change.
+        backup_lock: &'a str,
+        /// The folder where the service itself creates a repository per chat.
+        workspaces: &'a str,
+    },
 }
 
 /// Unmounts and removes an installation after shutdown. Fails if the guest home or its
@@ -145,7 +148,7 @@ pub async fn remove_storage(
     home: &str,
     data: &Path,
     is_isolated: bool,
-    action: StorageRemoval,
+    action: StorageRemoval<'_>,
 ) -> io::Result<()> {
     #[cfg(windows)]
     {

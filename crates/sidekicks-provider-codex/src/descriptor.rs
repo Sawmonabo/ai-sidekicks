@@ -252,6 +252,16 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     account_home_memory_folder: None,
     // The home of the one service every session that follows the current account runs in.
     switching_home_folder: Some(CODEX_SWITCHING_HOME_FOLDER),
+    storage_folders: &[
+        "codex",
+        crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME,
+        crate::calibration::measurement::CALIBRATION_FOLDER_NAME,
+        crate::service::record::RECORD_FOLDER_NAME,
+        crate::service::supervisor::start::CODEX_SERVICE_WORKING_FOLDER,
+        crate::service::registry::CODEX_CAPABILITY_READ_FOLDER,
+        crate::service::registry::CODEX_MCP_SIGN_IN_FOLDER,
+        crate::service::registry::personal_folder::read::CODEX_ABSENT_FOLDER_READ_FOLDER,
+    ],
     // `auth.json` sits in the home `CODEX_HOME` names.
     account_home_credential_store_folder: &[],
     shell_prefix_command: None,

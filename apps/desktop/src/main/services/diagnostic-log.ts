@@ -7,12 +7,7 @@
 // The file operations are injected, so a test drives real rotation in a temporary directory
 // and a failure case drives a sink that throws.
 //
-// The size ceiling belongs to the file, not the process: main appends to the same path every
-// launch, so the byte count is seeded from the file on the first queued write. The seeded count
-// is still per process, so two processes appending would rotate the file out from under each
-// other. A second launch writes only while it fails to start or finds the first holding the
-// single-instance lock (`index.ts`), and only the lock's holder drops old files as it starts; a
-// live file already gone when a rotation comes is nothing to rotate, so the log goes on.
+// Seed the size from disk on the first write. Only the single-instance lock holder opens the log.
 //
 // The age rule keeps the app's diagnostic-log retention without a sweeper of its own, since the
 // service's expiry never reaches the folder this log is in: the live file rotates once its first
@@ -21,7 +16,8 @@
 // write, so a file is dropped whole past its bound, as the service's own logs are.
 //
 // Neither file is in the service's data folder, so an erase of it run while the app was closed
-// cannot reach them. Main deletes both before it writes when no service data remains.
+// cannot reach them. Main clears both before the first new line and acknowledges the erase only
+// once the rest of the profile is clean.
 //
 // A write never throws at its caller and never fails silently: it stops accepting and records
 // why (`lastWriteFailure`), which the quit and exit paths read. The file and its folder are
@@ -30,8 +26,8 @@
 import { appendFile, mkdir, open, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
-import { hasServiceData } from "./daemon/data-folder.js";
 import { describeFailure } from "#shared/failure-message.js";
+import type { EraseState } from "./daemon/data-folder.js";
 import { isMissingPath } from "./missing-path.js";
 import { OWNER_ONLY_FILE_MODE, OWNER_ONLY_FOLDER_MODE } from "./owner-only-file.js";
 
@@ -191,33 +187,14 @@ export class MainDiagnosticLog {
     });
   }
 
-  /**
-   * Delete both log files after an offline erase, even if earlier backups remain. Queued like
-   * a write so it runs before every write issued after it.
-   */
-  public dropWithoutDataFolder(dataFolderPath: string): void {
+  /** Delete both earlier logs on the write chain before the first entry of this launch. */
+  public dropAfterErase(): void {
     this.#enqueue(async () => {
-      if (await hasServiceData(dataFolderPath)) {
-        return;
-      }
-      await this.#removeFiles();
+      await this.#sink.remove(this.#filePath);
+      await this.#sink.remove(rotatedPathFor(this.#filePath));
+      this.#liveFileByteCount = 0;
+      this.#liveFileStartedAt = null;
     });
-  }
-
-  /** End logging during an erase and remove both files, even after a failed write. */
-  public async erase(): Promise<void> {
-    this.#accepting = false;
-    await this.drain();
-    await this.#removeFiles();
-  }
-
-  async #removeFiles(): Promise<void> {
-    await Promise.all([
-      this.#sink.remove(this.#filePath),
-      this.#sink.remove(rotatedPathFor(this.#filePath)),
-    ]);
-    this.#liveFileByteCount = 0;
-    this.#liveFileStartedAt = null;
   }
 
   // Every file operation runs on one chain, so appends never interleave and the carried counts
@@ -403,13 +380,13 @@ export const MAIN_DIAGNOSTIC_LOG_FILE_NAME = "main.jsonl";
 
 /**
  * Build main's log under `logDirectory`, its files deleted before the first write when the
- * service's data folder at `dataFolderPath` is gone; the instance holding the single-instance lock
+ * service completed an erase or its data folder is gone. The single-instance lock holder
  * then drops what it holds past `Keep diagnostic logs for`. `notice` is the floor because main
  * writes few lines and they are the only record of a process that may not have produced a window.
  */
 export function createMainDiagnosticLog(
   logDirectory: string,
-  dataFolderPath: string,
+  eraseState: EraseState,
 ): MainDiagnosticLog {
   const log = new MainDiagnosticLog({
     filePath: path.join(logDirectory, MAIN_DIAGNOSTIC_LOG_FILE_NAME),
@@ -420,7 +397,7 @@ export function createMainDiagnosticLog(
     keepMs: Number.POSITIVE_INFINITY,
     now: () => new Date(),
   });
-  log.dropWithoutDataFolder(dataFolderPath);
+  if (eraseState !== "present") log.dropAfterErase();
   return log;
 }
 

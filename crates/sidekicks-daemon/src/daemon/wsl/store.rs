@@ -48,7 +48,7 @@ CREATE TABLE wsl_runtimes (
 pub(crate) struct Runtimes {
     /// Reads before the first launch after a start or an idle exit.
     pub(crate) pool: Weak<DatabaseReadPool>,
-    /// Writes surrounding installation.
+    /// Records a successful installation.
     pub(crate) writer: Weak<DatabaseWriter>,
     /// Publishes each failure in the transcript of the sessions it stops.
     pub(crate) events: Weak<EventLogService>,
@@ -197,32 +197,25 @@ impl RuntimeStore for Runtimes {
         })
     }
 
-    fn record(
-        &self,
-        place: WslPlace,
-        runtime: Option<InstalledRuntime>,
-    ) -> BoxFuture<'_, io::Result<()>> {
+    fn record(&self, place: WslPlace, runtime: InstalledRuntime) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            let mut bindings = vec![text_binding("@distro", place.distro.as_str())];
-            let sql = if let Some(runtime) = runtime {
-                bindings.extend([
-                    text_binding("@version", runtime.version.as_str()),
-                    text_binding("@digest", runtime.digest.as_str()),
-                    text_binding("@home", &runtime.home),
-                ]);
-                "INSERT INTO wsl_runtimes (distro, version, digest, home)
-                   VALUES (@distro, @version, @digest, @home)
-                 ON CONFLICT(distro) DO UPDATE SET
-                   version = excluded.version, digest = excluded.digest, home = excluded.home"
-            } else {
-                "DELETE FROM wsl_runtimes WHERE distro = @distro"
-            };
             self.writer
                 .upgrade()
                 .ok_or_else(closing)?
                 .write(vec![WriteStatement {
-                    sql: Cow::Borrowed(sql),
-                    bindings: StatementBindings::Named(bindings),
+                    sql: Cow::Borrowed(
+                        "INSERT INTO wsl_runtimes (distro, version, digest, home)
+                           VALUES (@distro, @version, @digest, @home)
+                         ON CONFLICT(distro) DO UPDATE SET
+                           version = excluded.version, digest = excluded.digest,
+                           home = excluded.home",
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@distro", place.distro.as_str()),
+                        text_binding("@version", runtime.version.as_str()),
+                        text_binding("@digest", runtime.digest.as_str()),
+                        text_binding("@home", &runtime.home),
+                    ]),
                     expected_row_count: None,
                 }])
                 .await

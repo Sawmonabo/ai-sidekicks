@@ -57,7 +57,7 @@ mod lead;
 mod mcp_sign_in;
 
 /// The folder under the daemon's data folder the capability read runs on.
-const CLAUDE_CAPABILITY_READ_FOLDER: &str = "claude-capability-read";
+pub(crate) const CLAUDE_CAPABILITY_READ_FOLDER: &str = "claude-capability-read";
 
 impl ClaudeDriver {
     /// Reads the same mode and available levels as the picker, in the folder where the

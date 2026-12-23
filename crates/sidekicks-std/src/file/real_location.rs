@@ -23,28 +23,29 @@ pub async fn resolve_real_path(path: &Path) -> io::Result<PathBuf> {
 /// the bounded read's ceiling. Fails with any other resolve's failure, and `TimedOut` when the file
 /// system gives no answer in time.
 pub async fn resolve_real_location(path: &Path) -> io::Result<PathBuf> {
-    read_within_ceiling(path, |path| {
-        let mut missing_names = Vec::new();
-        let mut existing = path;
-        loop {
-            match real_path(existing) {
-                Ok(resolved) => {
-                    return Ok(missing_names
-                        .into_iter()
-                        .rev()
-                        .fold(resolved, |resolved, name| resolved.join(name)));
-                }
-                Err(failure) if is_missing_entry(&failure) => {
-                    let (Some(parent), Some(name)) = (existing.parent(), existing.file_name())
-                    else {
-                        return Ok(path.to_path_buf());
-                    };
-                    missing_names.push(name.to_os_string());
-                    existing = parent;
-                }
-                Err(failure) => return Err(failure),
+    read_within_ceiling(path, real_location).await
+}
+
+/// Resolves the existing prefix of a path on a blocking worker, retaining any missing names.
+pub fn real_location(path: &Path) -> io::Result<PathBuf> {
+    let mut missing_names = Vec::new();
+    let mut existing = path;
+    loop {
+        match real_path(existing) {
+            Ok(resolved) => {
+                return Ok(missing_names
+                    .into_iter()
+                    .rev()
+                    .fold(resolved, |resolved, name| resolved.join(name)));
             }
+            Err(failure) if is_missing_entry(&failure) => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Ok(path.to_path_buf());
+                };
+                missing_names.push(name.to_os_string());
+                existing = parent;
+            }
+            Err(failure) => return Err(failure),
         }
-    })
-    .await
+    }
 }

@@ -27,7 +27,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    create_missing_private_folders, flush_file, remove_tree, rename_replacing,
+    create_missing_private_folders, entry_identity, flush_file, flush_folder, remove_tree,
+    rename_replacing,
 };
 use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
 use sidekicks_std::file::time_precision::probe_time_precision;
@@ -335,7 +336,8 @@ pub fn mirror_roots(
 /// [`probe_time_precision`] measured where the copy is, or more, copied, and each copy whose source
 /// is gone deleted, each git folder by the routine [`mirror_roots`] copies one with, its objects
 /// before the files that name them; a source that is gone leaves no copy. Checks `stop` before
-/// each entry. Blocking. Fails as [`mirror_roots`] does.
+/// each entry. Blocking. Rejects links or special files in the archive and flushes every
+/// copied directory before publication. Otherwise fails as [`mirror_roots`] does.
 pub fn bring_level(
     source: &Path,
     copy: &Path,
@@ -343,6 +345,7 @@ pub fn bring_level(
     stop: &CancellationToken,
 ) -> Result<MirrorReport, MirrorError> {
     let mut report = MirrorReport::default();
+    check_restore_tree(source, false, stop)?;
     level_with_git_folders(
         source,
         copy,
@@ -352,7 +355,48 @@ pub fn bring_level(
         stop,
         &mut report,
     )?;
+    check_restore_tree(copy, true, stop)?;
     Ok(report)
+}
+
+fn check_restore_tree(
+    root: &Path,
+    flush: bool,
+    stop: &CancellationToken,
+) -> Result<(), MirrorError> {
+    let failed = |source| MirrorError::Io {
+        path: root.to_owned(),
+        source,
+    };
+    if fs::symlink_metadata(root)
+        .none_if_missing()
+        .map_err(failed)?
+        .is_none()
+    {
+        return Ok(());
+    }
+    for item in WalkDir::new(root)
+        .follow_root_links(false)
+        .contents_first(flush)
+    {
+        if stop.is_cancelled() {
+            return Err(MirrorError::Stopped);
+        }
+        let item = item.map_err(|error| failed(error.into()))?;
+        let path = item.path();
+        if item.file_type().is_dir() {
+            if flush {
+                flush_folder(path).map_err(failed)?;
+            } else if !entry_identity(path).map_err(failed)?.is_folder {
+                return Err(failed(io::Error::other("a mirror directory is a link")));
+            }
+        } else if !item.file_type().is_file() {
+            return Err(failed(io::Error::other(
+                "a mirror entry is a link or a special file",
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl TryFrom<ListedMirrorRoot> for MirrorRoot {
@@ -502,7 +546,7 @@ impl Leveling<'_> {
         {
             return Ok(());
         }
-        let mut walk = WalkDir::new(source).into_iter();
+        let mut walk = WalkDir::new(source).follow_root_links(false).into_iter();
         while let Some(entry) = walk.next() {
             self.check_stop()?;
             let entry = entry.map_err(|failure| self.walk_failed(source, failure))?;

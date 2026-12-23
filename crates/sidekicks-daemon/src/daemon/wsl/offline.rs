@@ -27,13 +27,14 @@ use crate::data_acts::mode_outcome::{hold_data_folder, not_started, run_data_fol
 pub(crate) struct OfflineRuntimes(Mutex<HashMap<WslPlace, InstalledRuntime>>);
 
 impl OfflineRuntimes {
-    /// Registers distribution storage for this offline operation without starting a guest.
+    /// Starts with this computer's installations so an offline launch can roll back too.
     pub(crate) fn configure(
         spawner: &Spawner,
         data: &Path,
         is_isolated: bool,
+        installed: HashMap<WslPlace, InstalledRuntime>,
     ) -> io::Result<Arc<Self>> {
-        let store = Arc::new(Self::default());
+        let store = Arc::new(Self(Mutex::new(installed)));
         wsl::configure(
             spawner,
             wsl::RuntimeConfig {
@@ -46,7 +47,7 @@ impl OfflineRuntimes {
         Ok(store)
     }
 
-    /// Each guest installation that completed its handshake during the operation.
+    /// The current installations, including those this operation did not need to start.
     pub(crate) fn installed_runtimes(&self) -> HashMap<WslPlace, InstalledRuntime> {
         lock(&self.0).clone()
     }
@@ -68,18 +69,9 @@ impl RuntimeStore for OfflineRuntimes {
         })
     }
 
-    fn record(
-        &self,
-        place: WslPlace,
-        runtime: Option<InstalledRuntime>,
-    ) -> BoxFuture<'_, io::Result<()>> {
+    fn record(&self, place: WslPlace, runtime: InstalledRuntime) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            let mut installed = lock(&self.0);
-            if let Some(runtime) = runtime {
-                installed.insert(place, runtime);
-            } else {
-                installed.remove(&place);
-            }
+            lock(&self.0).insert(place, runtime);
             Ok(())
         })
     }
@@ -116,14 +108,14 @@ pub(crate) async fn remove_installations(
     spawner: &Spawner,
     data: &Path,
     offline: Option<&OfflineRuntimes>,
-    action: StorageRemoval,
+    action: StorageRemoval<'_>,
 ) -> io::Result<()> {
-    let folder = data.to_owned();
-    let mut installations =
-        tokio::task::spawn_blocking(move || read_installations(&folder)).await??;
-    if let Some(offline) = offline {
-        installations.extend(offline.installed_runtimes());
-    }
+    let installations = if let Some(offline) = offline {
+        offline.installed_runtimes()
+    } else {
+        let folder = data.to_owned();
+        tokio::task::spawn_blocking(move || read_installations(&folder)).await??
+    };
     if installations.is_empty() {
         return Ok(());
     }

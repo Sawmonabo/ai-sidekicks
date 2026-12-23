@@ -2,17 +2,20 @@
 // into it. Each comes back to the page as a token, so page code never holds a path. A dropped
 // file's path is read by the preload from the dropped `File`; a pasted picture is written by main
 // to a file in its own folder, readable only by the person, and removed once the service has copied
-// it into its store, or when the document that pasted it is replaced or goes. The folder is emptied
-// at each start, so a picture a quit left behind lasts no longer than the next start.
+// it into its store, or when the document that pasted it is replaced or goes. A picture a quit
+// left behind lasts no longer than the next start.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, opendir, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+
+import * as z from "zod/mini";
 
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { MainDiagnosticLog } from "../../services/diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { isMissingPath } from "../../services/missing-path.js";
+import { readOwnedPath } from "../../operating-system/ownership.js";
 import { OWNER_ONLY_FILE_MODE, OWNER_ONLY_FOLDER_MODE } from "../../services/owner-only-file.js";
 import type { FilePathRefOwner, FilePathRefs } from "../file-path/refs.js";
 
@@ -21,6 +24,7 @@ export const PASTED_IMAGES_FOLDER_NAME = "pasted-images";
 
 /** The prefix of every pasted picture's file name; the rest is a fresh id. */
 const PASTED_IMAGE_FILE_PREFIX = "pasted-image-";
+const pastedImageIdSchema = z.uuidv4();
 
 const LOG_SOURCE = "main/bridge/native/file-intake";
 
@@ -45,7 +49,7 @@ export async function refForDroppedFile(
 
 /** Where pasted pictures are written, and where a failed cleanup is recorded. */
 export interface PastedImagesOptions {
-  /** Main's own folder for pasted pictures, under the profile; emptied at construction. */
+  /** The profile folder whose earlier pictures are cleared at startup. */
   readonly folder: string;
   readonly filePathRefs: FilePathRefs;
   readonly log: Pick<MainDiagnosticLog, "write">;
@@ -60,22 +64,19 @@ export class PastedImages {
   readonly #filePathRefs: FilePathRefs;
   readonly #log: Pick<MainDiagnosticLog, "write">;
   readonly #pathsByOwner = new Map<number, string[]>();
-  /** The folder being emptied and made, or made; a failed one is made again at the next paste. */
+  /** A failed preparation is tried again at the next paste. */
   #folderReady: Promise<void> | undefined;
 
-  /**
-   * Empties the folder at once, as an earlier run's pictures open nothing now; a failure there,
-   * and a file that cannot be removed, is recorded in `log`.
-   */
+  /** Begin clearing earlier pictures before any new paste can be saved. */
   public constructor(options: PastedImagesOptions) {
     this.#folder = options.folder;
     this.#filePathRefs = options.filePathRefs;
     this.#log = options.log;
-    this.#prepareFolderAgain().catch((failure: unknown) => {
+    this.prepare().catch((failure: unknown) => {
       this.#log.write({
         level: "error",
         source: LOG_SOURCE,
-        message: `The pasted pictures' folder could not be emptied: ${describeFailure(failure)}`,
+        message: `Old pasted pictures could not be removed: ${describeFailure(failure)}`,
       });
     });
   }
@@ -91,7 +92,7 @@ export class PastedImages {
       throw new TypeError("A pasted picture arrives as its bytes, and never empty.");
     }
     // A paste during the start's preparation waits on it and fails with it.
-    await (this.#folderReady ?? this.#prepareFolderAgain());
+    await this.prepare();
     const filePath = path.join(this.#folder, `${PASTED_IMAGE_FILE_PREFIX}${randomUUID()}`);
     // `wx` refuses to follow or replace anything already at the path.
     await writeFile(filePath, new Uint8Array(bytes), { mode: OWNER_ONLY_FILE_MODE, flag: "wx" });
@@ -118,8 +119,9 @@ export class PastedImages {
     }
   }
 
-  /** Start emptying and making the folder, held until it fails, so a failure is tried again. */
-  #prepareFolderAgain(): Promise<void> {
+  /** Wait for startup to clear earlier pictures. An erase must succeed here before it completes. */
+  public prepare(): Promise<void> {
+    if (this.#folderReady !== undefined) return this.#folderReady;
     const preparing = this.#prepareFolder();
     this.#folderReady = preparing;
     preparing.catch(() => {
@@ -130,9 +132,24 @@ export class PastedImages {
     return preparing;
   }
 
-  /** Empty the folder and make it readable only by the person. */
   async #prepareFolder(): Promise<void> {
-    await rm(this.#folder, { recursive: true, force: true });
+    if (readOwnedPath(this.#folder, "folder") !== undefined) {
+      // Never follow links or descend into a folder someone else put here, such as a backup.
+      let hasOtherEntries = false;
+      for await (const entry of await opendir(this.#folder)) {
+        if (
+          entry.isFile() &&
+          entry.name.startsWith(PASTED_IMAGE_FILE_PREFIX) &&
+          pastedImageIdSchema.safeParse(entry.name.slice(PASTED_IMAGE_FILE_PREFIX.length)).success
+        ) {
+          const image = path.join(this.#folder, entry.name);
+          if (readOwnedPath(image, "privateFile") !== undefined) await unlink(image);
+        } else {
+          hasOtherEntries = true;
+        }
+      }
+      if (!hasOtherEntries) await rmdir(this.#folder);
+    }
     await mkdir(this.#folder, { recursive: true, mode: OWNER_ONLY_FOLDER_MODE });
   }
 

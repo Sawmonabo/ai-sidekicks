@@ -2,9 +2,12 @@ private() {
     [ -d "$1" ] || mkdir "$1"
     check_private "$1"
 }
-home=$HOME
+home=${1:-$HOME}
+if [ -n "$7" ] && [ "$home" != "$7" ]; then
+    echo "The WSL installation changed homes."
+    exit 1
+fi
 if [ -n "$1" ]; then
-    home=$1
     private "$home"
 fi
 check_directory "$home"

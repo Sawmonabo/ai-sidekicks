@@ -116,6 +116,7 @@ pub async fn remove_database_damage(database_path: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-fn damage_record_path(database_path: &Path) -> PathBuf {
+/// The durable damage report kept beside this database.
+pub fn damage_record_path(database_path: &Path) -> PathBuf {
     sibling_path(database_path, DAMAGE_RECORD_SUFFIX)
 }

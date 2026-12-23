@@ -18,6 +18,7 @@ use sidekicks_std::keyed_lock::HeldWorkEnd;
 use subtle::ConstantTimeEq as _;
 
 pub(crate) mod file;
+pub use file::ITEMS_FILE_NAME;
 pub mod items;
 pub mod os;
 pub mod place;

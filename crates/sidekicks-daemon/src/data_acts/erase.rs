@@ -3,12 +3,11 @@
 //! signs out through its provider's own sign-out, listed, removed and unfinished ones alike, while
 //! the services still serve, every session's own folder on another volume is removed, its user
 //! folder with it once empty, and the erase answers naming each account left signed in and each
-//! such folder left, since no row names it once the data folder is gone. Then, in order, every run
+//! such folder left, since no row names it once the store is gone. Then, in order, every run
 //! and shell stops as Runtime's `Stop` stops them, every provider service ends, every
 //! credential-store item the app made is deleted, everything that holds a file in the data folder
-//! closes, the data folder goes with the account homes in it, and the process ends so its caller
-//! starts it again, empty. The default `backups/` folder stays, since a backup taken earlier keeps
-//! its copy, and no project folder is touched. An item the store refuses to delete leaves the data
+//! closes and the erase deletes the app's own entries under the data lock. Backups, projects
+//! and worktrees stay. An item the store refuses to delete leaves the data
 //! folder whole, so the erase can run again. An account that does not sign out stops nothing. One
 //! erase runs at a time: a second sent while it runs is refused and starts nothing. The program's
 //! `data erase` mode, run with the service stopped, shares the bound on each account's sign-out,
@@ -16,14 +15,12 @@
 //! the last steps, the secrets' delete and then the data folder's.
 
 use std::error::Error;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::daemon::backup::BACKUP_DEFAULT_FOLDER_NAME;
 use sidekicks_contracts::daemon::data::{
     DaemonDataEraseResponse, DataEraseSignOutFailure, DataEraseSignedInAccount,
 };
@@ -35,7 +32,6 @@ use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, RecordedServicesStop};
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_session::checkpoints::distribution::remove_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, every_volume_folder, owed_folders,
@@ -43,6 +39,7 @@ use sidekicks_session::checkpoints::store::shadows::{
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderRemoval;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::SecretItems;
+use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use tokio::sync::oneshot;
@@ -52,12 +49,14 @@ use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 use crate::daemon::wsl::offline::{OfflineRuntimes, remove_installations};
 
 pub(crate) mod mode;
+pub(crate) mod storage;
 
 // The two statements the read of the sessions' folders on other volumes prepares.
 const VOLUME_FOLDERS_STATEMENTS: usize = 2;
 
-/// One step of the erase that the running daemon carries out.
-pub(crate) type EraseStep = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+/// A step run by the daemon, failing if shutdown intervenes or the step fails.
+pub(crate) type EraseStep<T = ()> =
+    Arc<dyn Fn() -> BoxFuture<'static, io::Result<T>> + Send + Sync>;
 
 /// Signs every account home the erase deletes out, answering each account that did not sign out
 /// with why and whether a row could not be named; fails when the homes cannot be read.
@@ -80,10 +79,9 @@ pub(crate) struct DataEraseDeps {
     /// Ends every sign-in under way, its new account's home signed out and removed, before the
     /// homes are read, answering whether every one settled.
     pub(crate) end_sign_ins: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
-    /// Stops every run and shell as Runtime's `Stop` does, once the erase's reply is written.
-    pub(crate) stop_work: EraseStep,
-    /// Closes everything that holds a file in the data folder: the read pool and the writer, the
-    /// run folder, the service log's file, the data-folder lock and the crash monitor.
+    /// Stops every run and shell and transfers the daemon's exclusive hold to the erase.
+    pub(crate) stop_work: EraseStep<DataFolderLock>,
+    /// Closes the service's files, leaving the erase in sole possession of the lock.
     pub(crate) close_data_folder: EraseStep,
     /// Ends the process once the erase's reply is written, as the daemon's stop waits for the
     /// reply that asked for it; its caller starts it again.
@@ -107,6 +105,9 @@ pub(crate) enum DataEraseFailure {
     /// The erase did not start.
     #[error(transparent)]
     Refused(#[from] DataEraseRefusal),
+    /// A project, backup or mount could be lost, or ownership could not be checked.
+    #[error("service storage could not be erased safely")]
+    Storage(#[source] io::Error),
     /// The erase ended before it answered, as when a provider's sign-out panicked: a failure
     /// inside the service. Sign-ins stay ended until the service restarts, and another erase
     /// start finishes the job.
@@ -119,7 +120,7 @@ pub(crate) enum DataEraseFailure {
 
 /// What the erase's last steps left: everything gone, or what stayed and why.
 pub(crate) enum DataEraseOutcome {
-    /// Every secret and the data folder but its backups are gone.
+    /// Every secret and every app-owned entry are gone.
     Erased,
     /// The keychain refused an item, so the data folder stays whole and the erase can run again.
     SecretsKept(KeychainRefusal),
@@ -215,16 +216,25 @@ impl DataErase {
         answered.await.map_err(|_ended| {
             self.is_running.store(false, Ordering::Release);
             DataEraseFailure::Ended
-        })
+        })?
     }
 
-    // Ends every sign-in under way, signs every account out, removes the sessions' folders on
-    // other volumes and answers `answer` with the accounts and folders left, then erases
-    // everything and ends the process. Never fails: a sign-in that does not settle, an account
-    // that does not sign out, a folder that is not removed, a provider service that does not end
-    // and a data-folder entry that cannot be deleted are told in the service log, and a store that
-    // refuses an item keeps the data folder whole.
-    async fn erase(&self, answer: oneshot::Sender<DaemonDataEraseResponse>) {
+    // Check ownership before sign-out. Once the reply names the accounts and folders left,
+    // the service log is the only place to report a failure.
+    async fn erase(
+        &self,
+        answer: oneshot::Sender<Result<DaemonDataEraseResponse, DataEraseFailure>>,
+    ) {
+        if let Err(error) = storage::prepare(&self.deps.data_folder).await {
+            self.is_running.store(false, Ordering::Release);
+            if let Err(Err(failure)) = answer.send(Err(DataEraseFailure::Storage(error))) {
+                tracing::warn!(
+                    error = &failure as &dyn Error,
+                    "the caller left before the erase was refused"
+                );
+            }
+            return;
+        }
         if !(self.deps.end_sign_ins)().await {
             tracing::warn!("a sign-in under way did not settle before the erase");
         }
@@ -255,10 +265,20 @@ impl DataErase {
                 response.is_volume_folder_list_unread = true;
             }
         }
-        if answer.send(response).is_err() {
+        if answer.send(Ok(response)).is_err() {
             tracing::info!("the erase's caller left before its answer; the erase goes on");
         }
-        (self.deps.stop_work)().await;
+        let lock = match (self.deps.stop_work)().await {
+            Ok(lock) => lock,
+            Err(error) => {
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    "the service could not hand the data folder to the erase"
+                );
+                (self.deps.end_process)();
+                return;
+            }
+        };
         let deadline = tokio::time::Instant::now() + DAEMON_STOP_DRAIN_BOUND;
         for (_, driver) in self.deps.providers.drivers() {
             driver.shutdown(DaemonStopIntent::Stop, deadline).await;
@@ -274,6 +294,7 @@ impl DataErase {
         let erased = erase_data(
             &self.deps.secret_items,
             &self.deps.data_folder,
+            lock,
             &self.deps.spawner,
             None,
             || (self.deps.close_data_folder)(),
@@ -409,48 +430,64 @@ pub(super) fn read_volume_folders(
     Ok(folders)
 }
 
-/// Removes credentials and guest storage before deleting the host folder except for backups.
-/// Always closes the folder and reports any item the erase had to leave behind.
+/// Removes credentials, guest storage and managed files under the same exclusive hold.
+/// Reports any item the erase had to leave behind.
 pub(crate) async fn erase_data(
     secret_items: &SecretItems,
     data_folder: &Path,
+    lock: DataFolderLock,
     spawner: &Spawner,
     offline: Option<&OfflineRuntimes>,
-    close_data_folder: impl FnOnce() -> BoxFuture<'static, ()>,
+    close_data_folder: impl FnOnce() -> BoxFuture<'static, io::Result<()>>,
 ) -> DataEraseOutcome {
-    if let Err(refusal) = secret_items.erase_all().await {
-        close_data_folder().await;
+    let secrets = secret_items.erase_all().await;
+    let closed = close_data_folder().await;
+    if let Err(refusal) = secrets {
+        if let Err(error) = closed {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the service also failed to close its files"
+            );
+        }
         return DataEraseOutcome::SecretsKept(refusal);
     }
     // Keep the installation records and the host mount's target until every guest lets go.
-    let removed = if wsl::is_host(spawner) {
-        remove_installations(spawner, data_folder, offline, StorageRemoval::Erase).await
-    } else {
-        Ok(())
-    };
-    close_data_folder().await;
-    if let Err(source) = removed {
-        return DataEraseOutcome::FolderNotDeletedWhole(DataFolderLeft {
-            entries: vec![DataFolderEntryLeft {
-                path: data_folder.to_owned(),
-                source,
-            }],
-        });
+    let prepared = async {
+        closed?;
+        let folders = storage::after_stop(data_folder).await?;
+        if wsl::is_host(spawner) {
+            remove_installations(
+                spawner,
+                data_folder,
+                offline,
+                StorageRemoval::Erase {
+                    folders: &folders,
+                    backup_lock: crate::daemon::backup::run::BACKUP_LOCK_FILE_NAME,
+                    workspaces:
+                        sidekicks_workspace::managed::service::MANAGED_WORKSPACES_FOLDER_NAME,
+                },
+            )
+            .await?;
+        }
+        Ok(folders)
     }
+    .await;
+    let folders = match prepared {
+        Ok(folders) => folders,
+        Err(source) => {
+            return DataEraseOutcome::FolderNotDeletedWhole(DataFolderLeft {
+                entries: vec![DataFolderEntryLeft {
+                    path: data_folder.to_owned(),
+                    source,
+                }],
+            });
+        }
+    };
     let folder = data_folder.to_path_buf();
     let deleted = tokio::task::spawn_blocking(move || {
-        let scratch_left = delete_provider_scratch_folder(&folder).err();
-        match delete_data_folder(&folder) {
-            Ok(()) => scratch_left.map_or(Ok(()), |entry| {
-                Err(DataFolderLeft {
-                    entries: vec![entry],
-                })
-            }),
-            Err(mut left) => {
-                left.entries.extend(scratch_left);
-                Err(left)
-            }
-        }
+        // A canceled waiter does not stop blocking work. The worker must own the lock.
+        let _lock = lock;
+        storage::delete(&folder, &folders)
     })
     .await
     .unwrap_or_else(|ended| {
@@ -474,73 +511,6 @@ fn sign_out_failure(failure: &HomeSignOutError) -> DataEraseSignOutFailure {
         HomeSignOutError::SignOut(_) => DataEraseSignOutFailure::Refused,
         HomeSignOutError::Overran => DataEraseSignOutFailure::TimedOut,
     }
-}
-
-// Deletes the providers' scratch folder of the daemon whose data folder is `data_folder`, kept in
-// the session's runtime folder where the system has one; one inside the data folder goes with it,
-// and one already gone is no failure. A link is deleted as a link, never followed.
-fn delete_provider_scratch_folder(data_folder: &Path) -> Result<(), DataFolderEntryLeft> {
-    let scratch_folder = provider_scratch_folder(data_folder);
-    if scratch_folder.starts_with(data_folder) {
-        return Ok(());
-    }
-    match fs::remove_dir_all(&scratch_folder) {
-        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(DataFolderEntryLeft {
-            path: scratch_folder,
-            source,
-        }),
-        Ok(()) | Err(_) => Ok(()),
-    }
-}
-
-// Deletes every entry of `data_folder` but the default backups folder, then the folder itself
-// once nothing is left in it. A link is deleted as a link, never followed. Each entry is tried,
-// one that cannot be listed or read among them, and every entry left is answered once all were
-// tried; a listing that fails and a folder that cannot be removed are named by the folder.
-fn delete_data_folder(data_folder: &Path) -> Result<(), DataFolderLeft> {
-    let folder_left = |source| DataFolderEntryLeft {
-        path: data_folder.to_path_buf(),
-        source,
-    };
-    let listing = fs::read_dir(data_folder).map_err(|source| DataFolderLeft {
-        entries: vec![folder_left(source)],
-    })?;
-    let mut entries = Vec::new();
-    for entry in listing {
-        let (path, deleted) = match entry {
-            Ok(entry) if entry.file_name() == BACKUP_DEFAULT_FOLDER_NAME => continue,
-            Ok(entry) => {
-                let path = entry.path();
-                let deleted = entry.file_type().and_then(|file_type| {
-                    if file_type.is_dir() {
-                        fs::remove_dir_all(&path)
-                    } else {
-                        fs::remove_file(&path)
-                    }
-                });
-                (path, deleted)
-            }
-            // An entry that cannot be listed is named by its folder.
-            Err(failure) => (data_folder.to_path_buf(), Err(failure)),
-        };
-        if let Err(source) = deleted {
-            entries.push(DataFolderEntryLeft { path, source });
-        }
-    }
-    if entries.is_empty() {
-        // The backups folder, when there is one, keeps the folder.
-        let removed = fs::read_dir(data_folder).and_then(|mut rest| match rest.next() {
-            None => fs::remove_dir(data_folder),
-            Some(_) => Ok(()),
-        });
-        if let Err(source) = removed {
-            entries.push(folder_left(source));
-        }
-    }
-    if entries.is_empty() {
-        return Ok(());
-    }
-    Err(DataFolderLeft { entries })
 }
 
 #[cfg(test)]

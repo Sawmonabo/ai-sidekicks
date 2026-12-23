@@ -8,14 +8,14 @@ use futures::future::BoxFuture;
 use rusqlite::params;
 use secrecy::SecretString;
 use sidekicks_contracts::daemon::data::{
-    DaemonDataEraseResponse, DataEraseAccountListing, DataEraseSignOutFailure,
-    DataEraseSignedInAccount,
+    DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME, DAEMON_LOCK_FILE_NAME, DaemonDataEraseResponse,
+    DataEraseAccountListing, DataEraseSignOutFailure, DataEraseSignedInAccount,
 };
 use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_platforms::{CredentialStore, read_volume, real_path};
+use sidekicks_platforms::{CredentialStore, read_volume, real_path, volume_user_folder_name};
 use sidekicks_provider::account::credential_home::{
     HomeLeftSignedIn, HomeSignOutError, HomesSignOut,
 };
@@ -28,6 +28,7 @@ use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart, os
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::credential_store::place::{record_path, write_record};
 use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, open_database,
 };
@@ -48,7 +49,7 @@ type SignOutAnswer = Result<HomesSignOut, AccountHomesReadError>;
 // naming the account left signed in and that a home row could not be named, so the account list
 // could not all be read; then the work stops while the data folder is whole, each
 // provider's services end, the keychain's items go before the data folder closes, and the process
-// ends last; the data folder goes but for an earlier backup, and a project folder is untouched. An
+// ends last. Backups, worktrees and project folders survive. An
 // account that does not sign out stops nothing. A second erase sent while the accounts sign out is
 // refused and starts nothing. Killed by the sign-ins' end run after the sign-outs, after the answer
 // or not at all, by the sign-out moved after the answer or after the work stops, by the account
@@ -71,6 +72,19 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         .join("2026-10-20")
         .join("manifest.json");
     write_file(&backup);
+    let preserved = [
+        data.join("worktrees/sample/branch/uncommitted.rs"),
+        data.join("projects/sample/main.rs"),
+        data.join("other-project/src/new.rs"),
+        data.join("other-backups/snapshot/manifest.json"),
+    ];
+    for path in &preserved {
+        write_file(path);
+    }
+    let notice = data.join(DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME);
+    fs::write(&notice, b"").expect("the previous erase awaits desktop cleanup");
+    let repair_copy = data.join(format!("{DAEMON_DATABASE_FILE_NAME}.backup-read"));
+    write_file(&repair_copy);
     let project_file = project.path().join("src").join("main.rs");
     write_file(&project_file);
     let credentials = CredentialStore::in_memory();
@@ -124,7 +138,8 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         stop_work: Arc::new(move || {
             let whole = stop_data.join("daemon.db").exists();
             record(&stop_calls, format!("work stops (folder whole: {whole})"));
-            async {}.boxed()
+            let lock = DataFolderLock::take(&stop_data).map_err(std::io::Error::other);
+            async move { lock }.boxed()
         }),
         end_sign_ins: Arc::new(move || {
             let whole = sign_in_data.join("accounts").exists();
@@ -169,7 +184,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
                 .expect("the store reads")
                 .is_some();
             record(&close_calls, format!("folder closes (item held: {held})"));
-            async {}.boxed()
+            async { Ok(()) }.boxed()
         }),
         end_process: Arc::new(move || {
             record(&end_calls, "process ends".to_owned());
@@ -182,6 +197,10 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         async move { erase.begin().await }
     });
     sign_out_signal.notified().await;
+    assert!(
+        notice.is_file(),
+        "the previous erase must still be acknowledged"
+    );
     assert!(matches!(
         erase.begin().await,
         Err(DataEraseFailure::Refused(DataEraseRefusal::Running))
@@ -229,18 +248,23 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
             "process ends".to_owned(),
         ]
     );
-    let left: Vec<_> = fs::read_dir(&data)
-        .expect("the backups keep the folder")
-        .map(|entry| entry.expect("an entry lists").file_name())
-        .collect();
-    assert_eq!(left, ["backups"]);
+    for removed in ["logs", "accounts", DAEMON_DATABASE_FILE_NAME] {
+        assert!(!data.join(removed).exists());
+    }
+    for path in &preserved {
+        assert!(path.is_file(), "{} was lost", path.display());
+    }
+    assert!(data.join(DAEMON_LOCK_FILE_NAME).is_file());
+    assert!(notice.is_file());
+    assert!(!repair_copy.exists());
+    DataFolderLock::take(&data).expect("the erase released the data folder");
     assert!(backup.is_file(), "an earlier backup keeps its copy");
     assert!(project_file.is_file(), "a project folder is untouched");
 }
 
 // An item the keychain refuses after the check passed keeps the secrets and the whole data folder,
 // answered as kept, so the erase can run again. Killed by a refusal answered as erased, which the
-// command line would print as everything erased, and by the data folder deleted after a refusal.
+// command line would print as everything erased, and by the service files deleted after a refusal.
 #[tokio::test]
 async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
     let data_folder = tempfile::tempdir().expect("the data folder is made");
@@ -276,9 +300,10 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
     let outcome = erase_data(
         &secret_items,
         &data,
+        DataFolderLock::take(&data).expect("the erase holds the data folder"),
         &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current()).expect("spawner"),
         None,
-        || async {}.boxed(),
+        || async { Ok(()) }.boxed(),
     )
     .await;
 
@@ -296,6 +321,7 @@ async fn a_refused_item_keeps_the_data_folder_and_is_answered_as_kept() {
 async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
     let data_folder = tempfile::tempdir().expect("the data folder is made");
     let data = data_folder.path().join(".ai-sidekicks");
+    fs::create_dir(&data).expect("the service folder is made");
     let secret_items = empty_secret_items(&data);
     let sign_outs = Arc::new(Mutex::new(0_usize));
     let sign_out_count = Arc::clone(&sign_outs);
@@ -312,12 +338,8 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
             panic!("a provider's sign-out panics")
         }),
         end_sign_ins: Arc::new(|| async { true }.boxed()),
-        stop_work: Arc::new(|| -> BoxFuture<'static, ()> {
-            unreachable!("an erase that did not answer stops no work")
-        }),
-        close_data_folder: Arc::new(|| -> BoxFuture<'static, ()> {
-            unreachable!("an erase that did not answer closes nothing")
-        }),
+        stop_work: Arc::new(|| unreachable!("an erase that did not answer stops no work")),
+        close_data_folder: Arc::new(|| unreachable!("an erase that did not answer closes nothing")),
         end_process: Arc::new(|| unreachable!("an erase that did not answer ends no process")),
     }));
 
@@ -340,9 +362,14 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     let data = root.path().join(".ai-sidekicks");
     let connection = make_database(&data);
     let volumes = real_path(root.path()).expect("the scratch folder resolves");
+    let user = volume_user_folder_name().expect("the volume folder has this user's name");
+    let clone_name = mint_uuid_v7().to_string();
     let make_folder = |user_folder: &str| {
-        let folder = volumes.join(user_folder).join(mint_uuid_v7().to_string());
-        write_file(&folder.join("clone"));
+        let folder = volumes
+            .join(user_folder)
+            .join(&user)
+            .join(mint_uuid_v7().to_string());
+        write_file(&folder.join(&clone_name));
         folder
     };
     let (first, second, owed, absent) = (
@@ -406,8 +433,11 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
             .boxed()
         }),
         end_sign_ins: Arc::new(|| async { true }.boxed()),
-        stop_work: Arc::new(|| async {}.boxed()),
-        close_data_folder: Arc::new(|| async {}.boxed()),
+        stop_work: Arc::new(move || {
+            let lock = DataFolderLock::take(&data).map_err(std::io::Error::other);
+            async move { lock }.boxed()
+        }),
+        close_data_folder: Arc::new(|| async { Ok(()) }.boxed()),
         end_process: Arc::new(move || end_signal.notify_one()),
     }));
 
@@ -423,12 +453,12 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     }
     for user_folder in ["user-a", "user-b"] {
         assert!(
-            !volumes.join(user_folder).exists(),
+            !volumes.join(user_folder).join(&user).exists(),
             "the emptied {user_folder} is left"
         );
     }
     assert!(
-        absent.join("clone").exists(),
+        absent.join(&clone_name).exists(),
         "a folder whose volume is not connected stays"
     );
     tokio::time::timeout(Duration::from_secs(10), ended.notified())

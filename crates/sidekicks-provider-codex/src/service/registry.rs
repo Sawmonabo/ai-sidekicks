@@ -69,7 +69,7 @@ const CODEX_HOME_SOCKET_NAME: &str = "app-server-control.sock";
 
 /// The folder under the daemon's data folder the capability read's service runs in as its home,
 /// made empty before each read and removed after it.
-const CODEX_CAPABILITY_READ_FOLDER: &str = "codex-capability-read";
+pub(crate) const CODEX_CAPABILITY_READ_FOLDER: &str = "codex-capability-read";
 
 /// The folder under the daemon's data folder the switching service runs in as its home, apart
 /// from every account home.
@@ -77,7 +77,7 @@ pub(crate) const CODEX_SWITCHING_HOME_FOLDER: &str = "codex-switching";
 
 /// The folder under the daemon's data folder each MCP sign-in through Codex's own client makes
 /// its own folder in, removed after the sign-in.
-const CODEX_MCP_SIGN_IN_FOLDER: &str = "codex-sign-in";
+pub(crate) const CODEX_MCP_SIGN_IN_FOLDER: &str = "codex-sign-in";
 
 /// Resolves an account's Codex folder and the native terminal's personal folder.
 pub(crate) trait CodexHomeResolver: Send + Sync {

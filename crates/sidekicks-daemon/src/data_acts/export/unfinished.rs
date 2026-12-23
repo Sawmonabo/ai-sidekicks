@@ -19,7 +19,7 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 pub(super) const UNFINISHED_MARKER_FILE_NAME: &str = ".sidekicks-export-unfinished";
 
 // The file in the data folder that names the running export's folder.
-pub(super) const RUNNING_EXPORT_RECORD_FILE_NAME: &str = "running-export.json";
+pub(crate) const RUNNING_EXPORT_RECORD_FILE_NAME: &str = "running-export.json";
 
 // The marker and the record are the service's own, read by no one else.
 const PRIVATE_FILE_MODE: u32 = 0o600;

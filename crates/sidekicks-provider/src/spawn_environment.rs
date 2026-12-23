@@ -491,6 +491,7 @@ mod tests {
         account_home_conversation_folders: &[],
         account_home_memory_folder: None,
         switching_home_folder: None,
+        storage_folders: &[],
         account_home_credential_store_folder: &[],
         shell_prefix_command: None,
         terminal_resume_command: "first resume",

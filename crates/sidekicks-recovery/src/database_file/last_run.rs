@@ -28,7 +28,7 @@ const RUNNING_RECORD: &str = "running";
 const CLEAN_PREFIX: &str = "clean ";
 
 // The record's file beside the database file.
-const LAST_RUN_SUFFIX: &str = ".last-run";
+pub(super) const LAST_RUN_SUFFIX: &str = ".last-run";
 
 // The record is the person's alone.
 const LAST_RUN_RECORD_MODE: u32 = 0o600;

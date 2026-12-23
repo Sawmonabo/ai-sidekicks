@@ -65,8 +65,8 @@ use crate::daemon::service_log::CRASH_REPORTS_FOLDER_NAME;
 /// A report's file extension in the crash reports folder.
 pub(crate) const REPORT_EXTENSION: &str = "json";
 
-// The key the ids in reports are hashed with, in the data folder, readable by the person alone.
-const REPORT_KEY_FILE_NAME: &str = "crash-report.key";
+/// The key the ids in reports are hashed with, in the data folder, readable by the person alone.
+pub(crate) const REPORT_KEY_FILE_NAME: &str = "crash-report.key";
 const REPORT_KEY_LENGTH: usize = 32;
 const REPORT_FILE_MODE: u32 = 0o600;
 

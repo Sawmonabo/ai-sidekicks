@@ -17,7 +17,10 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_ipc::domain_error::refusal_fields;
-use sidekicks_platforms::{create_private_folder, secret_store_offer};
+use sidekicks_platforms::{
+    create_missing_private_folders, create_private_folder, entry_identity, secret_store_offer,
+};
+use sidekicks_recovery::database_file::restore::check_restore_settled;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_std::standard_output::write_json_line;
@@ -89,13 +92,13 @@ pub(crate) fn write_mode_outcome<T: Serialize>(
 }
 
 /// Makes `data_folder` when it is missing and takes its lock. Fails with `daemon.dataFolder.held`
-/// while a service or another mode holds it, and with an internal error naming the step otherwise.
+/// while held and with an internal error for a linked folder or an unfinished restore.
 pub(crate) async fn hold_data_folder(
     data_folder: &Path,
 ) -> Result<DataFolderLock, DaemonModeOutcome<()>> {
     let locked_folder = data_folder.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        create_private_folder(&locked_folder).map_err(|failure| {
+        create_missing_private_folders(&locked_folder).map_err(|failure| {
             not_started(
                 &format!(
                     "the data folder {} could not be made",
@@ -104,12 +107,24 @@ pub(crate) async fn hold_data_folder(
                 &failure,
             )
         })?;
-        DataFolderLock::take(&locked_folder).map_err(|failure| match failure {
+        let entry = entry_identity(&locked_folder)
+            .map_err(|error| not_started("the data folder could not be checked", &error))?;
+        if !entry.is_folder {
+            return Err(DaemonModeOutcome::failed(
+                "The data folder must be a directory with no link.".to_owned(),
+            ));
+        }
+        create_private_folder(&locked_folder)
+            .map_err(|error| not_started("the data folder could not be made private", &error))?;
+        let lock = DataFolderLock::take(&locked_folder).map_err(|failure| match failure {
             DataFolderLockError::Held(held) => held.mode_refusal(),
             DataFolderLockError::Lock { .. } | DataFolderLockError::RecordProcessId { .. } => {
                 not_started("the data folder could not be held", &failure)
             }
-        })
+        })?;
+        check_restore_settled(&locked_folder)
+            .map_err(|error| not_started("the restore has not finished", &error))?;
+        Ok(lock)
     })
     .await
     .unwrap_or_else(|ended| {

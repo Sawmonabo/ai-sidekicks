@@ -72,7 +72,7 @@ pub(crate) fn restore_from_folder(
         &[path],
         &schema_parts().into_schema(),
         isolated_home,
-        distribution::restore,
+        distribution::Restore::default(),
         expected_id.as_ref(),
     )
 }

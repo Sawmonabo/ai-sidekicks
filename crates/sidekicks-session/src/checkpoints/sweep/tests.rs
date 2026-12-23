@@ -7,7 +7,7 @@ use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_platforms::{read_volume, real_path};
+use sidekicks_platforms::{read_volume, real_path, volume_user_folder_name};
 use sidekicks_provider::port::command_capture::{
     CommandCapture as _, CommandWindowEnd, CommandWindowId as PortWindowId,
 };
@@ -67,10 +67,15 @@ async fn an_owed_folder_goes_once_its_volume_is_back_and_one_on_an_absent_volume
     let fixture = Fixture::with_repository(&[]).await;
     let home = tempfile::tempdir().expect("the test makes its folder");
     let home = real_path(home.path()).expect("the folder resolves");
+    let user = volume_user_folder_name().expect("the volume folder has this user's name");
+    let clone_name = mint_uuid_v7().to_string();
     let [mounted, absent] = ["mounted-user", "absent-user"].map(|user_folder| {
-        let folder = home.join(user_folder).join("session");
+        let folder = home
+            .join(user_folder)
+            .join(&user)
+            .join(mint_uuid_v7().to_string());
         fs::create_dir_all(&folder).expect("the owed folder is made");
-        fs::write(folder.join("clone"), "clone").expect("a clone is written");
+        fs::write(folder.join(&clone_name), "clone").expect("a clone is written");
         folder
     });
     let row = |folder: &Path, volume_id: String| VolumeFolder {
@@ -95,7 +100,7 @@ async fn an_owed_folder_goes_once_its_volume_is_back_and_one_on_an_absent_volume
 
     assert!(!mounted.exists(), "the mounted volume's folder goes");
     assert!(
-        absent.join("clone").exists(),
+        absent.join(&clone_name).exists(),
         "the absent volume's folder stays"
     );
     assert_eq!(

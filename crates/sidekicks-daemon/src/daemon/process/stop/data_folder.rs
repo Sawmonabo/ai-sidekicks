@@ -9,14 +9,6 @@ use crate::daemon::process::database::close_database_file;
 use crate::daemon::process::stop::{DaemonStopFailure, TaskStopFailure, wait_within};
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 
-/// Closes everything that holds a file in the data folder, as `close_data_folder_contents` does,
-/// then lets the data folder's lock go last. Answers each step's failure, every step having run.
-pub(crate) async fn close_data_folder(process: &mut DaemonProcess) -> Vec<DaemonStopFailure> {
-    let failures = close_data_folder_contents(process).await;
-    drop(process.data_folder_lock.take());
-    failures
-}
-
 /// Closes everything that holds a file in the data folder but its lock, within what is left of the
 /// latest stop's drain bound, recorded as one step of a begun stop. Answers each step's failure,
 /// every step having run.

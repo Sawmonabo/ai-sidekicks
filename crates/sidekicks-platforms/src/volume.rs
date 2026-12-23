@@ -9,6 +9,33 @@ use std::str::FromStr;
 
 use crate::run_folder::RUN_FOLDER_NAME;
 
+/// Refuses a mount at or below a real folder before moving or removing its contents.
+/// Windows volume mount points are junctions, which the tree remover never follows.
+pub fn check_no_nested_mounts(folder: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_entries};
+
+        // Comparing devices would miss a bind mount from the same volume.
+        let table = std::fs::read_to_string(MOUNT_INFO_PATH)?;
+        if mount_entries(&table).any(|entry| entry.mount_point.starts_with(folder)) {
+            return Err(io::Error::other("the folder contains a mount point"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for entry in walkdir::WalkDir::new(folder).follow_root_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_dir()
+            && crate::macos::volume::read_mount_point(entry.path())? == entry.path()
+        {
+            return Err(io::Error::other("the folder contains a mount point"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let _ = folder;
+    Ok(())
+}
+
 /// The volume holding a path, as [`read_volume`](crate::read_volume) reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
@@ -83,6 +110,15 @@ pub fn create_volume_folder(volume: &Volume, checkout: &Path) -> io::Result<Opti
 
 /// The name of this user's own folder on a volume, `.ai-sidekicks-<user>`, where `user` is the user
 /// as the system writes it: the numeric id on macOS and Linux, the SID text on Windows.
+pub fn volume_user_folder_name() -> io::Result<String> {
+    #[cfg(unix)]
+    let user = nix::unistd::getuid();
+    #[cfg(windows)]
+    let user = crate::windows::process_user::read_user_sid_text()?;
+    Ok(user_folder_name(user))
+}
+
+/// The name used when creating a volume folder for the given system user.
 pub(crate) fn user_folder_name(user: impl fmt::Display) -> String {
     format!(".{RUN_FOLDER_NAME}-{user}")
 }

@@ -20,6 +20,7 @@ use sidekicks_recovery::stop_intent::StopIntentError;
 use sidekicks_session::search::index::live::LiveIndexCloseError;
 use sidekicks_std::scheduler::SchedulerStopError;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
+use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_workspace::clone::askpass::broker::AskpassBrokerError;
 use sidekicks_workspace::git::worktree::setup::WorktreeSetupError;
 use tokio::sync::oneshot;
@@ -28,7 +29,7 @@ use tokio::task::{JoinError, JoinHandle};
 use crate::daemon::process::database::{DatabaseFileCloseFailure, DatabaseFileOpenError};
 use crate::daemon::process::providers::{ProvidersRegistrationStopFailure, shut_down_drivers};
 use crate::daemon::process::start::error::DaemonStartError;
-use crate::daemon::process::stop::data_folder::{close_data_folder, close_data_folder_contents};
+use crate::daemon::process::stop::data_folder::close_data_folder_contents;
 use crate::daemon::process::stop::mcp::{stop_mcp_settle, stop_mcp_sign_ins};
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::stop_drain::describe_drain;
@@ -137,9 +138,9 @@ pub(crate) struct TaskStopFailure {
 
 /// A step of the erase the process runs on the task that owns it, answering once the step ran.
 pub(super) enum DaemonCommand {
-    /// Ends the daemon's work as the stop does.
-    StopWork(oneshot::Sender<()>),
-    /// Closes everything that holds a file in the data folder.
+    /// Ends the daemon's work and passes its exclusive hold to the erase.
+    StopWork(oneshot::Sender<DataFolderLock>),
+    /// Closes the store and the other files under that hold.
     CloseDataFolder(oneshot::Sender<()>),
 }
 
@@ -739,8 +740,8 @@ impl DaemonProcess {
         })
     }
 
-    /// The erase's step that ends the daemon's work as the stop does.
-    pub(crate) fn stop_work_step(&self) -> EraseStep {
+    /// Stops work and transfers ownership of the data folder until the erase ends.
+    pub(crate) fn stop_work_step(&self) -> EraseStep<DataFolderLock> {
         self.command_step(DaemonCommand::StopWork)
     }
 
@@ -749,21 +750,21 @@ impl DaemonProcess {
         self.command_step(DaemonCommand::CloseDataFolder)
     }
 
-    // An erase step that sends the command `command` makes to the task that owns the process and
-    // waits until it ran. Once the stop has begun, the stop closes these parts instead, and the
-    // erase's later steps race the runtime's end.
-    fn command_step(&self, command: fn(oneshot::Sender<()>) -> DaemonCommand) -> EraseStep {
+    // A competing stop must never let the erase continue without its exclusive hold.
+    fn command_step<T: Send + 'static>(
+        &self,
+        command: fn(oneshot::Sender<T>) -> DaemonCommand,
+    ) -> EraseStep<T> {
         let commands = self.command_sender.clone();
         Arc::new(move || {
             let commands = commands.clone();
             async move {
                 let (reply, replied) = oneshot::channel();
-                if commands.send(command(reply)).await.is_err() || replied.await.is_err() {
-                    tracing::info!(
-                        "the daemon's stop had begun before the erase's step, so the stop closes \
-                         those parts"
-                    );
-                }
+                commands
+                    .send(command(reply))
+                    .await
+                    .map_err(io::Error::other)?;
+                replied.await.map_err(io::Error::other)
             }
             .boxed()
         })
@@ -801,14 +802,13 @@ impl DaemonProcess {
         }
     }
 
-    // Runs one of the erase's steps, logging each failure, and answers that it ran.
+    // A failed drain or close leaves the files in place for a retry.
     async fn run_command(&mut self, command: DaemonCommand) {
-        let (failures, reply) = match command {
-            DaemonCommand::StopWork(reply) => (
-                stop_work(self, DaemonStopReason::Erase, DAEMON_STOP_DRAIN_BOUND).await,
-                reply,
-            ),
-            DaemonCommand::CloseDataFolder(reply) => (close_data_folder(self).await, reply),
+        let failures = match &command {
+            DaemonCommand::StopWork(_) => {
+                stop_work(self, DaemonStopReason::Erase, DAEMON_STOP_DRAIN_BOUND).await
+            }
+            DaemonCommand::CloseDataFolder(_) => close_data_folder_contents(self).await,
         };
         for failure in &failures {
             tracing::error!(
@@ -816,7 +816,20 @@ impl DaemonProcess {
                 "a step of the erase's stop failed"
             );
         }
-        if reply.send(()).is_err() {
+        if !failures.is_empty() {
+            return;
+        }
+        let answered = match command {
+            DaemonCommand::StopWork(reply) => {
+                let lock = self
+                    .data_folder_lock
+                    .take()
+                    .expect("a started service owns the lock");
+                reply.send(lock).is_ok()
+            }
+            DaemonCommand::CloseDataFolder(reply) => reply.send(()).is_ok(),
+        };
+        if !answered {
             tracing::debug!("the erase ended before its step answered");
         }
     }
@@ -830,7 +843,7 @@ impl DaemonProcess {
         mut self,
         reason: DaemonStopReason,
     ) -> Result<(), SettleFailures<DaemonStopFailure>> {
-        // An erase's step let the lock go already, so this stop records nothing after it.
+        // Once the erase owns the lock, this stop must make no more writes.
         if self.data_folder_lock.is_some() {
             self.stop_record.begin();
         }

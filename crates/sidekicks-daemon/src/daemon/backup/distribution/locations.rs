@@ -13,10 +13,15 @@ use sidekicks_contracts::machine::settings::{
     MachineSettings, ProviderCommandPathValues, ProviderCommandPaths,
 };
 use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::InstalledRuntime;
+use sidekicks_provider::account::homes::query_account_homes;
+use sidekicks_recovery::database_file::restore::check_restore_path;
 use sidekicks_std::file::atomic_write::write_and_flush;
+use sidekicks_store::data_folder::data_folder;
 
+use crate::daemon::backup::roots::account_folder;
 use crate::daemon::backup::run::BACKUP_FILE_MODE;
 
 const PLACE: &str = "json_extract(nullif(place, ''), '$.distro')";
@@ -92,7 +97,9 @@ pub(super) fn restore(
     settings_copy: Option<&Path>,
     staged: &Path,
 ) -> Result<Option<PathBuf>, Box<dyn Error + Send + Sync>> {
-    let previous: String = serde_json::from_slice(&fs::read(backup.join(BACKUP_HOME_FILE_NAME))?)?;
+    let origin = backup.join(BACKUP_HOME_FILE_NAME);
+    check_restore_path(backup, &origin)?;
+    let previous: String = serde_json::from_slice(&fs::read(origin)?)?;
     let current = home
         .to_str()
         .ok_or("the destination home folder is not text")?;
@@ -125,6 +132,16 @@ pub(super) fn restore(
                 settings.as_mut(),
             )?;
         }
+    }
+    // A restored row can later direct account sign-out and removal. Require the same
+    // destination the local account registry would have assigned to that id.
+    let data = data_folder(home);
+    for account in query_account_homes(&transaction)? {
+        let id = ProviderAccountId::new(account.account_id).ok_or("an account id is missing")?;
+        if account_folder(&data, &id).as_ref() != Some(&account.home) {
+            return Err("an account in the backup has an unmanaged credential home".into());
+        }
+        check_restore_path(&data, &account.home)?;
     }
     // Preserve installations on the destination even if no restored session uses them.
     // Never import the source computer's runtime ownership records.

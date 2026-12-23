@@ -56,11 +56,8 @@ use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, store_folder};
 /// The fresh file a repair recovers into, beside the database file.
 pub const FRESH_FILE_SUFFIX: &str = ".recovered";
 
-// The marker that says the fresh file is ready to replace the database file.
-const READY_MARKER_SUFFIX: &str = ".recovered-ready";
-
-// The rollback journal each step that readies the fresh file keeps beside it while it writes.
-const FRESH_FILE_JOURNAL_SUFFIX: &str = ".recovered-journal";
+/// The marker that says the fresh file is ready to replace the database file.
+pub(super) const READY_MARKER_SUFFIX: &str = ".recovered-ready";
 
 // The copy of the newest backup's database the repair reads, beside the database file.
 const BACKUP_COPY_SUFFIX: &str = ".backup-read";
@@ -345,6 +342,15 @@ pub(crate) async fn replace_database_file(
         let replaced = database_path.to_path_buf();
         run_file_call(move || rename_replacing(&fresh_path, &replaced)).await?;
     }
+    finish_database_replacement(database_path, index_folder_path).await
+}
+
+/// Clears the old database's companions after a durable replacement. A restore retry may
+/// resume here after the ready marker itself was already removed.
+pub(super) async fn finish_database_replacement(
+    database_path: &Path,
+    index_folder_path: &Path,
+) -> Result<(), DatabaseFileRepairError> {
     // Keep the original WAL until the new file's rename is durable. The ready marker prevents
     // startup from opening the new file until its predecessor's journals and search index are gone.
     flush_store_folder(database_path).await?;
@@ -368,6 +374,7 @@ pub(crate) async fn replace_database_file(
         .map_err(DatabaseFileRepairError::Damage)?;
     tokio::fs::remove_file(sibling_path(database_path, READY_MARKER_SUFFIX))
         .await
+        .none_if_missing()
         .map_err(DatabaseFileRepairError::File)?;
     flush_store_folder(database_path).await
 }
@@ -551,25 +558,18 @@ fn stopped_repair(leftovers: Vec<LeftoverFile>) -> DatabaseFileRepair {
     DatabaseFileRepair::Stopped { leftovers }
 }
 
-// The files a repair writes beside the database file before its marker, by their suffixes: the
-// fresh file and its journal, and the newest backup's copy with the companions SQLite may keep
-// beside it.
-fn repair_file_suffixes() -> impl Iterator<Item = String> {
-    let backup_copy = std::iter::once("")
-        .chain(DATABASE_COMPANION_FILE_SUFFIXES)
-        .map(|companion| format!("{BACKUP_COPY_SUFFIX}{companion}"));
-    [FRESH_FILE_SUFFIX, FRESH_FILE_JOURNAL_SUFFIX]
+/// The private copies a repair can leave beside the store, including their SQLite sidecars.
+pub(super) fn repair_files(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    [FRESH_FILE_SUFFIX, BACKUP_COPY_SUFFIX]
         .into_iter()
-        .map(str::to_owned)
-        .chain(backup_copy)
+        .flat_map(|suffix| super::sqlite_files(sibling_path(database, suffix)))
 }
 
 // Removes each of the repair's files that exists beside the database file, answering every one
 // that could not be removed.
 async fn remove_repair_files(database_path: &Path) -> Vec<LeftoverFile> {
     let mut leftovers = Vec::new();
-    for suffix in repair_file_suffixes() {
-        let path = sibling_path(database_path, &suffix);
+    for path in repair_files(database_path) {
         if let Err(error) = tokio::fs::remove_file(&path).await.none_if_missing() {
             leftovers.push(LeftoverFile { path, error });
         }

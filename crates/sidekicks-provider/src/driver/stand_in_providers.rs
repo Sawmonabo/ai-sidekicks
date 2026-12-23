@@ -135,6 +135,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     account_home_conversation_folders: &[&["projects"]],
     account_home_memory_folder: Some(&["agent-memory"]),
     switching_home_folder: None,
+    storage_folders: &[],
     account_home_credential_store_folder: &["store"],
     shell_prefix_command: Some(ShellPrefixCommand {
         variable: "STAND_IN_A_SHELL_PREFIX",
@@ -222,6 +223,7 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     account_home_conversation_folders: &[&["sessions"]],
     account_home_memory_folder: None,
     switching_home_folder: Some("stand-in-b-switching"),
+    storage_folders: &[],
     account_home_credential_store_folder: &[],
     shell_prefix_command: None,
     terminal_resume_command: "stand-in-b resume",

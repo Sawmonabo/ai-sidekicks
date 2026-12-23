@@ -28,7 +28,7 @@ use sidekicks_provider::service_log::provider_home_key;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 /// The folder in the data folder that holds the lasting services' records.
-const RECORD_FOLDER_NAME: &str = "codex-services";
+pub(crate) const RECORD_FOLDER_NAME: &str = "codex-services";
 
 /// The end of a record file's name, after the socket's own name.
 const RECORD_FILE_SUFFIX: &str = ".json";

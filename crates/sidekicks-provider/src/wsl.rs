@@ -82,6 +82,13 @@ pub enum Request {
         /// An account running in this place, absent for an unauthenticated probe.
         account: Option<ProviderAccountId>,
     },
+    /// Check the guest and mounted homes without creating either before a credential operation.
+    CheckAccountHome {
+        /// The driver naming the sign-in folder.
+        provider: ProviderId,
+        /// The account whose home must be under the distribution's own account root.
+        account: ProviderAccountId,
+    },
     /// Clear the distribution's local files after the shared account was signed out.
     ResetHome {
         /// The driver that names the link to shared memory.
@@ -189,6 +196,18 @@ pub async fn serve(
         } => {
             let home = home::resolve(spawner, place, descriptor(&provider)?, account).await?;
             stream.reply(&home).await
+        }
+        Request::CheckAccountHome { provider, account } => {
+            let provider = descriptor(&provider)?;
+            let folders = wsl::guest_folders(spawner)?.clone();
+            tokio::task::spawn_blocking(move || {
+                for data in [&folders.data, &folders.mounted_data] {
+                    crate::account::credential_home::check_guest_home(data, provider, &account)?;
+                }
+                Ok::<(), io::Error>(())
+            })
+            .await??;
+            stream.reply(&()).await
         }
         Request::ResetHome { provider, account } => {
             let provider = descriptor(&provider)?;

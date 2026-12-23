@@ -130,6 +130,11 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
             let guest = self.account_guest().await?;
+            if let Some(guest) = &guest {
+                guest
+                    .check_account_home(&self.sources.0.spawner, &DESCRIPTOR, &provider_account_id)
+                    .await?;
+            }
             self.sources.sign_out(guest, &folders).await?;
             self.forget_account(&provider_account_id).await
         }

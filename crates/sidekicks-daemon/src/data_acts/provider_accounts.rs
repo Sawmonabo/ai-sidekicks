@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::login_shell_environment::capture_provider_base_environment;
 use crate::data_acts::mode_outcome::ModeFolders;
-use crate::provider_table::PROVIDERS;
+use crate::provider_table::{PROVIDERS, table_descriptor_lookup};
 
 // The one statement the read of the account homes prepares.
 const ACCOUNT_HOMES_STATEMENTS: usize = 1;
@@ -79,21 +79,27 @@ pub(crate) async fn read_homes_to_erase(
     data_folder: &Path,
 ) -> Result<Vec<HomeToErase>, ModeAccountsError> {
     let data_folder = data_folder.to_path_buf();
-    tokio::task::spawn_blocking(
-        move || -> Result<Vec<HomeToErase>, Box<dyn Error + Send + Sync>> {
-            let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
-            let rows = if database_path.try_exists()? {
-                let connection = open_database_reader(&database_path, ACCOUNT_HOMES_STATEMENTS)?;
-                query_account_homes(&connection)?
-            } else {
-                Vec::new()
-            };
-            Ok(homes_to_erase(rows, &data_folder)?)
-        },
-    )
-    .await
-    .map_err(ModeAccountsError::ReadEnded)?
-    .map_err(ModeAccountsError::Read)
+    tokio::task::spawn_blocking(move || load_homes_to_erase(&data_folder))
+        .await
+        .map_err(ModeAccountsError::ReadEnded)?
+        .map_err(|error| ModeAccountsError::Read(Box::new(error)))
+}
+
+/// Checks the same rows, marks and folders the erase will use, before it ends any sign-in.
+pub(crate) fn validate_account_homes(data: &Path) -> io::Result<()> {
+    load_homes_to_erase(data).map(drop)
+}
+
+fn load_homes_to_erase(data: &Path) -> io::Result<Vec<HomeToErase>> {
+    let database = data.join(DAEMON_DATABASE_FILE_NAME);
+    let rows = if database.try_exists()? {
+        let connection =
+            open_database_reader(&database, ACCOUNT_HOMES_STATEMENTS).map_err(io::Error::other)?;
+        query_account_homes(&connection).map_err(io::Error::other)?
+    } else {
+        Vec::new()
+    };
+    homes_to_erase(rows, data, &table_descriptor_lookup())
 }
 
 /// What the providers' helper-mode legs read: a spawner of their own on the mode's runtime, the

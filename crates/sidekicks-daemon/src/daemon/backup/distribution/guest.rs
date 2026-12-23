@@ -1,5 +1,5 @@
 //! Enumerate only ordinary files and directories. A restore builds a private tree before
-//! bringing the destination level, so a broken channel never publishes a partial file.
+//! exchanging any live files. The host's durable decision covers all its guests.
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
@@ -8,17 +8,18 @@ use std::path::{Component, Path};
 use serde_json::Value;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{
-    RegularFileOpen, Spawner, create_missing_private_folders, create_new_file, file_mode_of,
-    open_regular_file,
+    RegularFileOpen, Spawner, create_new_file, create_new_private_folder, file_mode_of,
+    flush_folder, open_regular_file,
+};
+use sidekicks_recovery::database_file::restore::{
+    RestoreChange, RestoreReplacement, check_restore_path,
 };
 use sidekicks_session::checkpoints::volume_folders::{VolumeFolderState, read_volume_folder_state};
+use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::file::real_location::resolve_real_location;
-use sidekicks_std::file::time_precision::probe_time_precision;
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_store::backup_mirror::bring_level;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::runtime::Handle;
-use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use super::{CHUNK_BYTES, Entry, Request, Root, Work, chunk_size};
@@ -59,7 +60,12 @@ pub(crate) async fn serve(
                 }
                 Work::Check(root) => {
                     let destination = root.resolve(&folders)?;
+                    check_restore_path(root.storage(&folders), &destination)?;
                     check_location(&destination).await?;
+                    crate::data_acts::erase::storage::check_folder_contents(
+                        root.storage(&folders),
+                        vec![destination.clone()],
+                    )?;
                     let mut ancestor = destination.as_path();
                     while fs::symlink_metadata(ancestor).none_if_missing()?.is_none() {
                         ancestor = ancestor.parent().ok_or_else(|| {
@@ -69,27 +75,62 @@ pub(crate) async fn serve(
                     tempfile::NamedTempFile::new_in(ancestor)?.close()?;
                     stream.reply(&()).await
                 }
-                Work::Write(root) => {
+                Work::Stage(root, id) => {
+                    let data = root.storage(&folders);
                     let destination = root.resolve(&folders)?;
-                    check_location(&destination).await?;
-                    let staging = tempfile::tempdir_in(&folders.data)?;
-                    receive_tree(staging.path(), &mut stream).await?;
-                    let parent = destination.parent().expect("a backup root has a parent");
-                    create_missing_private_folders(parent)?;
-                    check_location(&destination).await?;
-                    let report = bring_level(
-                        staging.path(),
-                        &destination,
-                        probe_time_precision(parent)?,
-                        &CancellationToken::new(),
-                    )
-                    .map_err(io::Error::other)?;
-                    if !report.skipped_folders.is_empty() {
-                        return Err(io::Error::other(
-                            "a distribution folder could not be restored",
-                        ));
+                    check_restore_path(data, &destination)?;
+                    let stage = data.join(format!(".restore-{id:016x}"));
+                    create_new_private_folder(&stage)?;
+                    let replacement = RestoreReplacement::tree(data, destination, &stage);
+                    replacement.mark_staging_folder()?;
+                    let lock = fs::File::create_new(stage.join("lock"))?;
+                    lock.try_lock().map_err(io::Error::other)?;
+                    create_new_private_folder(replacement.staged_tree())?;
+                    receive_tree(replacement.staged_tree(), &mut stream).await?;
+                    flush_folder(&stage)?;
+                    flush_folder(data)?;
+                    drop(lock);
+                    stream.reply(&()).await
+                }
+                Work::Change(root, id, change) => {
+                    let data = root.storage(&folders);
+                    let destination = root.resolve(&folders)?;
+                    let stage = data.join(format!(".restore-{id:016x}"));
+                    let replacement = RestoreReplacement::tree(data, destination.clone(), &stage);
+                    if matches!(change, RestoreChange::Discard) && !replacement.needs_discard()? {
+                        return stream.reply(&()).await;
                     }
-                    staging.close()?;
+                    // A disconnected request may still be finishing a rename in this guest.
+                    // Never race it with a rollback on a replacement channel.
+                    let lock_file = stage.join("lock");
+                    check_restore_path(data, &lock_file)?;
+                    let lock = fs::File::options()
+                        .create(matches!(change, RestoreChange::Discard))
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(lock_file)?;
+                    lock.try_lock().map_err(io::Error::other)?;
+                    // An earlier request can also be queued before this lock. Fence off a
+                    // late publish as soon as rollback has started, even for an untouched tree.
+                    let canceled = stage.join("canceled");
+                    match change {
+                        RestoreChange::Rollback => {
+                            write_and_flush(&canceled, b"", 0o600).map_err(io::Error::other)?;
+                        }
+                        RestoreChange::Publish if canceled.try_exists()? => {
+                            return Err(io::Error::other("the restore has been rolled back"));
+                        }
+                        RestoreChange::Publish | RestoreChange::Discard => {}
+                    }
+                    if matches!(change, RestoreChange::Publish) {
+                        crate::data_acts::erase::storage::check_folder_contents(
+                            data,
+                            vec![destination.clone()],
+                        )?;
+                    }
+                    replacement.change(change)?;
+                    drop(lock);
                     stream.reply(&()).await
                 }
             }
@@ -188,8 +229,15 @@ async fn receive_tree(staging: &Path, stream: &mut WslStream) -> io::Result<()> 
                 remaining -= count as u64;
             }
             file.set_modified(entry.modified)?;
+            file.sync_all()?;
         } else {
             fs::create_dir(&path)?;
+        }
+    }
+    for entry in WalkDir::new(staging).contents_first(true) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            flush_folder(entry.path())?;
         }
     }
     Ok(())

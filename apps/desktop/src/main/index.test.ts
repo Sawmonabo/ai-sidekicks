@@ -146,9 +146,9 @@ describe("main-process startup composition", () => {
     }
     const instanceLock = beforeReady.indexOf("app.requestSingleInstanceLock");
     const crashReporter = beforeReady.indexOf("crashReporter.start");
-    expect(beforeReady.indexOf("app.getPath:logs")).toBeGreaterThan(-1);
+    expect(instanceLock).toBeGreaterThan(-1);
+    expect(beforeReady.indexOf("app.getPath:logs")).toBeGreaterThan(instanceLock);
     expect(crashReporter).toBeGreaterThan(beforeReady.indexOf("app.getPath:logs"));
-    expect(instanceLock).toBeGreaterThan(crashReporter);
     expect(beforeReady.indexOf("log.dropPastKeeping")).toBeGreaterThan(instanceLock);
     expect(electronMock.operations).not.toContain("protocol.handle");
     expect(openHiddenWindow).not.toHaveBeenCalled();

@@ -2,9 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::json;
-use sidekicks_platforms::real_path;
-use sidekicks_store::data_folder::data_folder;
+use sidekicks_platforms::{make_folder_link, real_path, remove_link};
+use sidekicks_store::backup_mirror::MirrorRoot;
 use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::{agent_memory_folder, data_folder};
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, open_database,
 };
@@ -77,7 +78,7 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &invalid_backup,
         &schema,
         false,
-        native_locations,
+        NativeLocations,
         None,
     )
     .await;
@@ -103,11 +104,11 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &backups,
         &json!([{ "name": "agent-memory", "source": data_folder_name }]),
     );
-    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
+    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
     assert!(matches!(refused, Err(RestoreError::MirrorList(_))));
     assert!(!sibling_path(&store, STOP_INTENT_SUFFIX).exists());
     let held = DataFolderLock::take(&data_folder).expect("the test holds the data folder");
-    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
+    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
     assert!(matches!(refused, Err(RestoreError::Held(_))));
     drop(held);
     fs::write(home.join("blocked"), b"a file where a folder goes").expect("written");
@@ -115,9 +116,9 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         &backups,
         &json!([{ "name": "agent-memory", "source": "blocked/agent-memory" }]),
     );
-    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
+    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
     assert!(
-        matches!(refused, Err(RestoreError::Place { .. })),
+        matches!(refused, Err(RestoreError::MirrorList(_))),
         "{refused:?}"
     );
     assert_eq!(
@@ -128,14 +129,81 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
 
     write_mirror_list(
         &backups,
-        &json!([{ "name": "agent-memory", "source": ".agent/agent-memory" }]),
+        &json!([{ "name": "agent-memory", "source": format!("{}/agent-memory", data_folder_name.expect("data folder name")) }]),
     );
+    let memory = agent_memory_folder(&data_folder);
+    let project = home.join("project");
+    fs::create_dir(&project).expect("the person's folder is made");
+    fs::write(project.join("work.md"), b"unmanaged").expect("the work is saved");
+    make_folder_link(&project, &memory).expect("a managed name leads to a project");
+    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
+    assert!(matches!(refused, Err(RestoreError::MirrorList(_))));
+    assert_eq!(
+        fs::read(project.join("work.md")).expect("project left alone"),
+        b"unmanaged"
+    );
+    remove_link(&memory).expect("the fixture link is removed");
+    fs::create_dir(&memory).expect("the live memory folder is made");
+    fs::write(memory.join("current.md"), b"current").expect("the original is written");
+    let stage = super::restore_staging_folder(&data_folder);
+    fs::create_dir(&stage).expect("an unrelated folder occupies the restore path");
+    let custom = stage.join("backup.db");
+    fs::write(&custom, b"another backup").expect("the backup is saved");
+    assert!(
+        restore_backup(&home, &backup, &schema, false, NativeLocations, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(&custom).expect("the backup survives"),
+        b"another backup"
+    );
+    fs::remove_file(custom).expect("the fixture is removed");
+
+    // Stop after publishing the first tree by withholding the staged stop intent.
+    super::mark_staging_folder(&stage).expect("the restore owns this folder");
+    let next = super::native_copy(&stage, 0);
+    fs::create_dir_all(&next).expect("the candidate folder is made");
+    fs::write(next.join("notes.md"), b"candidate").expect("the candidate is written");
+    let journal = super::Journal {
+        native: vec![
+            MirrorRoot::under_home("agent-memory".to_owned(), &home, &memory)
+                .expect("the memory folder is managed"),
+        ],
+        guests: Vec::new(),
+    };
+    let held = DataFolderLock::take(&data_folder).expect("the test holds the data folder");
+    assert!(
+        super::publish(&mut NativeLocations, &home, false, &journal)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(memory.join("notes.md")).expect("the tree moved"),
+        b"candidate"
+    );
+    assert!(super::check_restore_settled(&data_folder).is_err());
+    super::settle_restore(&mut NativeLocations, &home, false)
+        .await
+        .expect("startup rolls back the interrupted publication");
+    assert_eq!(
+        fs::read(memory.join("current.md")).expect("the original is back"),
+        b"current"
+    );
+    assert!(!memory.join("notes.md").exists());
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::read(&wal).expect("the live log remains"),
+        b"the store's pending log"
+    );
+    drop(held);
+
     let prior_repair = scratch.path().join("prior-repair.db");
     fs::write(&prior_repair, b"an old replacement waiting to be installed").expect("written");
     mark_staged_database_ready(prior_repair, &store)
         .await
         .expect("an earlier repair was interrupted before publication");
-    restore_backup(&home, &backup, &schema, false, native_locations, None)
+    restore_backup(&home, &backup, &schema, false, NativeLocations, None)
         .await
         .expect("the restore runs");
     assert!(!index.exists());
@@ -177,7 +245,8 @@ async fn a_restore_is_refused_while_held_and_records_itself_in_the_restored_stor
         json!({ "backupId": "restored-backup" })
     );
     assert_eq!(
-        fs::read(home.join(".agent/agent-memory/notes.md")).expect("the kept file is back"),
+        fs::read(agent_memory_folder(&data_folder).join("notes.md"))
+            .expect("the kept file is back"),
         b"learned"
     );
 }
@@ -201,9 +270,9 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::create_dir_all(&intent_path).expect("a folder stands at the intent's path");
     fs::write(intent_path.join("held"), b"a file in the way").expect("written");
 
-    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
+    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
     assert!(
-        matches!(refused, Err(RestoreError::StopIntent(_))),
+        matches!(refused, Err(RestoreError::Destination { .. })),
         "{refused:?}"
     );
     assert_eq!(
@@ -221,7 +290,7 @@ async fn a_restore_writes_the_stop_intent_before_it_replaces_the_store() {
     fs::write(&wal, b"committed pages").expect("the log is present");
     fs::write(&shm, b"shared memory").expect("the shared-memory file is present");
     fs::write(&journal, b"rollback journal").expect("the rollback journal is present");
-    let refused = restore_backup(&home, &backup, &schema, false, native_locations, None).await;
+    let refused = restore_backup(&home, &backup, &schema, false, NativeLocations, None).await;
     assert!(
         matches!(refused, Err(RestoreError::Destination { .. })),
         "{refused:?}"
@@ -318,9 +387,41 @@ fn write_mirror_list(backups: &Path, roots: &serde_json::Value) {
     .expect("written");
 }
 
-async fn native_locations(
-    locations: super::RestoreLocations<'_>,
-) -> std::io::Result<Vec<sidekicks_contracts::daemon::backup::BackupKeptDistributionPart>> {
-    assert!(locations.manifest.distribution_parts.is_none());
-    Ok(Vec::new())
+struct NativeLocations;
+
+impl super::RestoreFiles for NativeLocations {
+    type Guest = ();
+
+    fn permits(home: &Path, root: &MirrorRoot) -> bool {
+        root.name() == "agent-memory" && root.place(home) == agent_memory_folder(&data_folder(home))
+    }
+
+    async fn prepare(
+        &mut self,
+        locations: super::RestoreLocations<'_>,
+        _: &mut Vec<()>,
+    ) -> std::io::Result<Vec<sidekicks_contracts::daemon::backup::BackupKeptDistributionPart>> {
+        assert!(locations.manifest.distribution_parts.is_none());
+        Ok(Vec::new())
+    }
+
+    async fn stage(&mut self, guests: &[()]) -> std::io::Result<()> {
+        assert!(guests.is_empty());
+        Ok(())
+    }
+
+    async fn change(
+        &mut self,
+        _: &Path,
+        _: bool,
+        guests: &[()],
+        _: super::RestoreChange,
+    ) -> std::io::Result<()> {
+        assert!(guests.is_empty());
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

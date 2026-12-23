@@ -17,7 +17,7 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
-use sidekicks_platforms::{read_volume, real_path};
+use sidekicks_platforms::{read_volume, real_path, volume_user_folder_name};
 use sidekicks_recovery::damaged_history::{SessionDeletePurge as _, SessionDeletion};
 use sidekicks_recovery::status::RECOVERY_STATUS_STATEMENT_CAPACITY;
 use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, owed_folders};
@@ -370,10 +370,12 @@ async fn a_purge_removes_a_sessions_other_volume_folders_and_owes_an_absent_one(
     std::fs::create_dir_all(&restored_clones).expect("the restored clones' folder is made");
     std::fs::write(restored_clones.join("clone"), MARKER).expect("a restored copy is written");
     let home = real_path(fixture.home.path()).expect("the home resolves");
+    let user = volume_user_folder_name().expect("the volume folder has this user's name");
+    let clone_name = mint_uuid_v7().to_string();
     let [mounted, absent] = ["mounted-user", "absent-user"].map(|user_folder| {
-        let folder = home.join(user_folder).join(session.as_str());
+        let folder = home.join(user_folder).join(&user).join(session.as_str());
         std::fs::create_dir_all(&folder).expect("the session's folder is made");
-        std::fs::write(folder.join("clone"), MARKER).expect("a clone is written");
+        std::fs::write(folder.join(&clone_name), MARKER).expect("a clone is written");
         folder
     });
     let row = |folder: &Path, volume_id: &str| VolumeFolder {
@@ -414,11 +416,11 @@ async fn a_purge_removes_a_sessions_other_volume_folders_and_owes_an_absent_one(
     );
     assert!(!mounted.exists(), "the mounted volume's folder goes");
     assert!(
-        !home.join("mounted-user").exists(),
+        !home.join("mounted-user").join(&user).exists(),
         "its emptied user folder goes"
     );
     assert!(
-        absent.join("clone").exists(),
+        absent.join(&clone_name).exists(),
         "the absent volume's folder stays"
     );
     assert_eq!(

@@ -32,9 +32,9 @@ use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeSh
 use crate::spawn::launch::installed_build::has_managed_mcp_file;
 use crate::spawn::settings::{ClaudeConfigSwitchSettings, ClaudeLaunchSettings};
 
-// The data folder's empty folder the switch's process takes as its credential store, so it signs
-// in nowhere.
-const CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER: &str = "claude-config-switch-store";
+/// The data folder's empty folder the switch's process takes as its credential store, so it signs
+/// in nowhere.
+pub(crate) const CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER: &str = "claude-config-switch-store";
 
 // The address the stand-in server is declared at: the discard port on the loopback, where nothing
 // answers, so no connection the switch makes reaches anything.

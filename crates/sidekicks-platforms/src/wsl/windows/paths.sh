@@ -21,15 +21,18 @@ check_private() {
 }
 # A retry after erasure can find only the folders deliberately kept. Do not adopt
 # another service's data by adding a Windows ownership marker to it.
-check_unowned() {
+only_preserved_folders() {
     for entry in "$data"/* "$data"/.[!.]* "$data"/..?*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         case "${entry##*/}" in
-            "$1"|projects|worktrees) continue ;;
+            "$1"|projects|worktrees|.windows-owner) continue ;;
         esac
-        echo "Cannot verify who owns $data."
-        exit 1
+        return 1
     done
+    return 0
+}
+check_unowned() {
+    only_preserved_folders "$1" || { echo "Cannot verify who owns $data."; exit 1; }
 }
 check_owner() {
     [ -f "$data/.windows-owner" ] && [ ! -L "$data/.windows-owner" ] &&

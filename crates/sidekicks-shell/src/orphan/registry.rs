@@ -14,7 +14,7 @@ use sidekicks_std::file::atomic_write::{AtomicWriteError, write_file_atomically}
 use tokio::sync::Mutex;
 
 /// The registry's file name in the data folder.
-const ORPHAN_REGISTRY_FILE_NAME: &str = "orphan-registry.json";
+pub const ORPHAN_REGISTRY_FILE_NAME: &str = "orphan-registry.json";
 
 // The registry file is the person's alone.
 const REGISTRY_FILE_MODE: u32 = 0o600;

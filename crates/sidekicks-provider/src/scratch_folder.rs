@@ -15,8 +15,8 @@ const SCRATCH_FOLDER_KEY_HEX_DIGITS: usize = 6;
 // The start of the name of a daemon's folder in the session's runtime folder.
 const RUNTIME_SCRATCH_FOLDER_PREFIX: &str = "sk";
 
-// The folder in the data folder that holds the scratch folders where no runtime folder is kept.
-const DATA_SCRATCH_FOLDER_NAME: &str = "provider-scratch";
+/// The folder in the data folder that holds the scratch folders where no runtime folder is kept.
+pub const DATA_SCRATCH_FOLDER_NAME: &str = "provider-scratch";
 
 /// The folder the providers of the daemon whose data folder is `data_folder` keep their homes'
 /// scratch folders in: in the session's runtime folder where the system keeps one, `sk` and the

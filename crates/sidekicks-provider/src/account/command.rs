@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::ProviderInstallation;
 use sidekicks_platforms::{Spawner, wsl};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -60,12 +61,16 @@ impl HelperModeServices {
     pub async fn sign_out_guest(
         &self,
         descriptor: &ProviderDescriptor,
+        account: &ProviderAccountId,
     ) -> Result<Option<Arc<GuestHome>>, DriverError> {
         let Some(place) = self.account_distributions.get(&descriptor.provider_id()) else {
             return Ok(None);
         };
-        account_guest(&self.spawner, &self.command_search, descriptor, place, None)
-            .await
-            .map(Some)
+        let guest =
+            account_guest(&self.spawner, &self.command_search, descriptor, place, None).await?;
+        guest
+            .check_account_home(&self.spawner, descriptor, account)
+            .await?;
+        Ok(Some(guest))
     }
 }

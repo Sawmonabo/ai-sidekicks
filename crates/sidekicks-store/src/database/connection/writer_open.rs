@@ -155,7 +155,8 @@ fn create_schema_once(
     Ok(transaction.commit()?)
 }
 
-fn has_schema(connection: &Connection) -> Result<bool, DatabaseOpenError> {
+/// Distinguish a new database from the service's store. Reject unrelated user tables.
+pub fn has_schema(connection: &Connection) -> Result<bool, DatabaseOpenError> {
     let (has_event_log, has_user_objects): (bool, bool) =
         connection.query_row(SCHEMA_PRESENCE_SQL, [SESSION_EVENTS_TABLE], |row| {
             Ok((row.get(0)?, row.get(1)?))

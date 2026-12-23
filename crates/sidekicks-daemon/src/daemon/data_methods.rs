@@ -150,7 +150,9 @@ fn unknown_export() -> HandlerError {
 fn erase_failure(failure: DataEraseFailure) -> HandlerError {
     match failure {
         DataEraseFailure::Refused(refusal) => erase_refusal(refusal),
-        ended @ DataEraseFailure::Ended => HandlerError::Internal(Box::new(ended)),
+        ended @ (DataEraseFailure::Ended | DataEraseFailure::Storage(_)) => {
+            HandlerError::Internal(Box::new(ended))
+        }
     }
 }
 
@@ -271,7 +273,7 @@ mod tests {
             ))),
             stop_work: Arc::new(move || {
                 stopped.store(true, Ordering::SeqCst);
-                async {}.boxed()
+                async { Err(std::io::Error::other("the test service holds no lock")) }.boxed()
             }),
             sign_out_accounts: Arc::new(move || {
                 signed_out.store(true, Ordering::SeqCst);
@@ -287,7 +289,7 @@ mod tests {
                 sign_ins_ended.store(true, Ordering::SeqCst);
                 async { true }.boxed()
             }),
-            close_data_folder: Arc::new(|| async {}.boxed()),
+            close_data_folder: Arc::new(|| async { Ok(()) }.boxed()),
             end_process: Arc::new(|| {}),
         }));
         let mut builder = MethodRegistryBuilder::new();

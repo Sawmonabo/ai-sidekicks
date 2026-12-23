@@ -12,6 +12,7 @@ use sidekicks_artifact::payload_store::ContentHash;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
 use sidekicks_client::transport::local_socket::connect_local_socket;
 use sidekicks_contracts::daemon::config::{DaemonConfigUpdate, DaemonConfigUpdateRequest};
+use sidekicks_contracts::daemon::data::DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME;
 use sidekicks_contracts::daemon::lifecycle::DaemonRestart;
 use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
 use sidekicks_contracts::daemon::status::{DaemonProcessState, DaemonStatusRead};
@@ -287,7 +288,7 @@ async fn a_start_whose_crash_monitor_never_answers_is_ready_and_its_stop_ends_it
 }
 
 // An erase over a started daemon runs the stop's two steps on the task that owns the process: the
-// socket and the crash monitor's socket are gone and the data folder deleted once the erase ends
+// socket and the crash monitor's socket are gone and service data is deleted once the erase ends
 // the process, and the stop that follows finds nothing left and fails nothing. Killed by an erase
 // step that never reaches the process, by a step that does not close what it names, and by a
 // stop that closes a part the erase already closed again.
@@ -344,7 +345,13 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
         !home.monitor_socket_path().exists(),
         "the crash monitor's socket is gone"
     );
-    assert!(!home.data_folder().exists(), "the data folder is deleted");
+    assert!(!home.data_folder().join(DAEMON_DATABASE_FILE_NAME).exists());
+    assert!(
+        home.data_folder()
+            .join(DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME)
+            .is_file()
+    );
+    DataFolderLock::take(&home.data_folder()).expect("the erase released the data folder");
     assert!(!home.run_folder.status_path.exists());
     // A new start can take the released lock and publish its own failure before the old stop ends.
     let aside_folder = home.data_folder().join("damaged-copy");

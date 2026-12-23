@@ -25,8 +25,8 @@ const PROGRAM_LINK_FOLDER_NAME: &str = "bin";
 // The folder in the data folder that holds each session's own storage folder.
 const SESSION_STORAGE_FOLDER_NAME: &str = "sessions";
 
-// The folder in the data folder that holds each workflow's runs' own folders.
-const WORKFLOWS_FOLDER_NAME: &str = "workflows";
+/// The folder in the data folder that holds each workflow's runs' own folders.
+pub const WORKFLOWS_FOLDER_NAME: &str = "workflows";
 
 // The folder in a workflow's folder that holds its runs' own folders.
 const WORKFLOW_RUNS_FOLDER_NAME: &str = "runs";

@@ -29,11 +29,12 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    Spawner, create_missing_private_folders, create_new_private_folder, make_folder_link,
-    real_path, remove_tree, wsl,
+    Spawner, create_missing_private_folders, create_new_private_folder, entry_identity,
+    make_folder_link, real_path, remove_tree, wsl,
 };
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
@@ -50,8 +51,8 @@ pub mod marks;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_legs;
 
-// The data folder's folder of account homes, one folder per account named by its id.
-const ACCOUNT_HOMES_FOLDER_NAME: &str = "accounts";
+/// The data folder's folder of account homes, one folder per account named by its id.
+pub const ACCOUNT_HOMES_FOLDER_NAME: &str = "accounts";
 
 // Concurrent launches and a reset must not replace the same memory link at once.
 static REPAIR: Mutex<()> = Mutex::new(());
@@ -202,6 +203,63 @@ fn account_homes_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(ACCOUNT_HOMES_FOLDER_NAME)
 }
 
+// The same opaque id is a single name on both the native disk and a mounted copy.
+fn account_name(account_id: &ProviderAccountId) -> io::Result<&str> {
+    let name = account_id.as_str();
+    if name.contains(['/', '\\', ':', '\0'])
+        || name.ends_with(['.', ' '])
+        || Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid account home name",
+        ));
+    }
+    Ok(name)
+}
+
+/// A missing folder can be made later. A link, junction or file is never a managed folder.
+pub(super) fn has_folder(path: &Path) -> io::Result<bool> {
+    match entry_identity(path).none_if_missing()? {
+        None => Ok(false),
+        Some(entry) if entry.is_folder => Ok(true),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a managed account folder is a link or a file",
+        )),
+    }
+}
+
+/// Checks the stored path against the account's generated location and rejects redirected
+/// account or credential folders, including on the distribution's mounted disk.
+pub(crate) fn check_managed_home(
+    data: &Path,
+    id: &ProviderAccountId,
+    home: &Path,
+    descriptor: Option<&ProviderDescriptor>,
+) -> io::Result<bool> {
+    account_name(id)?;
+    if home.as_os_str() != home_path(data, id).as_os_str() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the account home is outside its managed location",
+        ));
+    }
+    if !has_folder(data)? || !has_folder(&account_homes_folder(data))? || !has_folder(home)? {
+        return Ok(false);
+    }
+    if let Some(provider) = descriptor {
+        let mut store = home.to_owned();
+        for component in provider.account_home_credential_store_folder {
+            store.push(component);
+            if !has_folder(&store)? {
+                break;
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Makes `account_id`'s home under `data_folder`, readable by its owner alone from the moment it
 /// exists, with the folder of homes above it where that is missing, and the memory link and
 /// credential store folder its provider's `descriptor` names in it, none where none is given.
@@ -212,8 +270,11 @@ pub(super) fn create_credential_home(
     descriptor: Option<&ProviderDescriptor>,
     account_id: &ProviderAccountId,
 ) -> io::Result<CredentialHome> {
+    account_name(account_id)?;
+    has_folder(data_folder)?;
     let homes = account_homes_folder(data_folder);
     create_missing_private_folders(&homes)?;
+    has_folder(&homes)?;
     let home = CredentialHome(home_path(data_folder, account_id));
     create_new_private_folder(home.path())?;
     if let Err(error) = furnish_credential_home(data_folder, descriptor, &home) {
@@ -229,13 +290,22 @@ pub(super) fn create_credential_home(
 pub async fn remove_unadmitted_home<S: BuildHasher>(
     account_id: &ProviderAccountId,
     provider: &ProviderId,
-    descriptor: Option<&ProviderDescriptor>,
+    descriptor: Option<&'static ProviderDescriptor>,
     home: &CredentialHome,
     legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>>,
     bound: Duration,
 ) -> bool {
-    let path = home.path().to_path_buf();
-    let is_made = match tokio::fs::try_exists(&path).await {
+    let path = home.path().to_owned();
+    let id = account_id.clone();
+    let check = move || {
+        // A mint and a mark both derive this path from the daemon's own data folder.
+        let data = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        check_managed_home(data, &id, &path, descriptor)
+    };
+    let is_made = match run_on_blocking_thread(check.clone()).await {
         Ok(is_made) => is_made,
         Err(error) => {
             tracing::warn!(
@@ -270,7 +340,16 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
             }
         }
     }
-    match run_on_blocking_thread(move || remove_tree(&path)).await {
+    let path = home.path().to_owned();
+    match run_on_blocking_thread(move || {
+        if check()? {
+            sidekicks_platforms::check_no_nested_mounts(&real_path(&path)?)?;
+            remove_tree(&path)?;
+        }
+        Ok(())
+    })
+    .await
+    {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(
@@ -295,12 +374,6 @@ pub async fn reset_credential_home(
 ) -> Result<CredentialGeneration, CredentialHomeResetError> {
     let hold = home_lock.hold(account_id.clone()).await;
     let account = registry.read(account_id.clone()).await?;
-    if account.credential_home.path() != home_path(registry.data_folder(), &account_id) {
-        return Err(ProviderAccountRegistryError::CredentialHome(
-            io::ErrorKind::InvalidInput.into(),
-        )
-        .into());
-    }
     let folders = make_missing_credential_home(registry, &account, &hold).await?;
     legs.sign_out_home(account_id.clone(), folders)
         .await
@@ -350,6 +423,20 @@ pub(crate) fn reset_guest_home(
     link_agent_memory(shared_data, Some(descriptor), &home)
 }
 
+/// Checks the path as the guest sees it, where a link or a bind mount can hide the host's home.
+pub(crate) fn check_guest_home(
+    data: &Path,
+    descriptor: &ProviderDescriptor,
+    account: &ProviderAccountId,
+) -> io::Result<()> {
+    check_managed_home(data, account, &home_path(data, account), Some(descriptor))?;
+    let homes = account_homes_folder(data);
+    if has_folder(&homes)? {
+        sidekicks_platforms::check_no_nested_mounts(&real_path(&homes)?)?;
+    }
+    Ok(())
+}
+
 /// Makes a distribution's local home with its shared memory link, without making a second
 /// sign-in folder. Fails if an existing folder or link is unsafe to use.
 pub(crate) fn prepare_guest_home(
@@ -359,27 +446,28 @@ pub(crate) fn prepare_guest_home(
     account: &ProviderAccountId,
 ) -> io::Result<PathBuf> {
     let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+    check_guest_home(shared_data, descriptor, account)?;
     let home = open_guest_home(data, account)?;
     link_agent_memory(shared_data, Some(descriptor), &home)?;
     Ok(home)
 }
 
 fn open_guest_home(data: &Path, account: &ProviderAccountId) -> io::Result<PathBuf> {
+    account_name(account)?;
     let home = CredentialHome(home_path(data, account));
-    if home.path().file_name() != Some(std::ffi::OsStr::new(account.as_str())) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     make_missing_home(data, &home)?;
     Ok(home.0)
 }
 
 fn empty_home(data: &Path, home: &Path) -> io::Result<()> {
     if !is_account_home(data, home)
-        || !fs::symlink_metadata(account_homes_folder(data))?.is_dir()
-        || !fs::symlink_metadata(home)?.is_dir()
+        || !has_folder(data)?
+        || !has_folder(&account_homes_folder(data))?
+        || !has_folder(home)?
     {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+    sidekicks_platforms::check_no_nested_mounts(&real_path(home)?)?;
     for entry in fs::read_dir(home)? {
         remove_tree(&entry?.path())?;
     }
@@ -426,7 +514,9 @@ pub(crate) async fn make_missing_credential_home(
     let descriptor = registry.provider_descriptor(&account.provider);
     let data_folder = registry.data_folder().to_path_buf();
     let home = account.credential_home.clone();
+    let account_id = account.account_id.clone();
     run_on_blocking_thread(move || {
+        check_managed_home(&data_folder, &account_id, home.path(), descriptor)?;
         if make_missing_home(&data_folder, &home)? {
             furnish_credential_home(&data_folder, descriptor, &home)?;
         }
@@ -498,16 +588,17 @@ pub async fn sign_out_every_home<S: BuildHasher>(
     bound: Duration,
 ) -> Result<HomesSignOut, AccountHomesReadError> {
     let data_folder = data_folder.to_path_buf();
+    let lookup = Arc::clone(find_descriptor);
     let homes = reads
         .read(ReadLength::Short, move |connection| {
             let rows = query_account_homes(connection)?;
-            homes_to_erase(rows, &data_folder).map_err(AccountHomesReadError::Marks)
+            homes_to_erase(rows, &data_folder, &lookup).map_err(AccountHomesReadError::Homes)
         })
         .await?;
     let mut has_unnamed_home = false;
     let mut accounts = Vec::new();
     for home in homes {
-        match home.sign_out(find_descriptor) {
+        match home.sign_out() {
             Ok(account) => accounts.push(account),
             Err(unnamed) => {
                 tracing::warn!(
@@ -549,18 +640,15 @@ impl fmt::Debug for CredentialHome {
 // Makes `home` with the folders above it where it is missing, answering whether it was; a link or
 // file standing in its place is refused, never made into a home.
 fn make_missing_home(data: &Path, home: &CredentialHome) -> io::Result<bool> {
+    has_folder(data)?;
     let homes = account_homes_folder(data);
     create_missing_private_folders(&homes)?;
-    if !is_account_home(data, home.path()) || !fs::symlink_metadata(homes)?.is_dir() {
+    if !is_account_home(data, home.path()) || !has_folder(&homes)? {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let is_missing = match fs::symlink_metadata(home.path()) {
-        Ok(_) => false,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => return Err(error),
-    };
+    let is_missing = !has_folder(home.path())?;
     create_missing_private_folders(home.path())?;
-    if fs::symlink_metadata(home.path())?.is_dir() {
+    if has_folder(home.path())? {
         Ok(is_missing)
     } else {
         Err(io::ErrorKind::NotADirectory.into())
@@ -591,7 +679,11 @@ pub async fn ensure_agent_memory_link(
     let home = home.to_owned();
     run_on_blocking_thread(move || {
         let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
-        if !is_account_home(&data_folder, &home) || !fs::symlink_metadata(&home)?.is_dir() {
+        if !is_account_home(&data_folder, &home)
+            || !has_folder(&data_folder)?
+            || !has_folder(&account_homes_folder(&data_folder))?
+            || !has_folder(&home)?
+        {
             return Err(io::ErrorKind::NotADirectory.into());
         }
         link_agent_memory(&data_folder, Some(descriptor), &home)

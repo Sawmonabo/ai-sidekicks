@@ -18,20 +18,25 @@ use futures::FutureExt as _;
 use sidekicks_agent::definition::file::ours::own_agent_folder;
 use sidekicks_agent::skill::OWN_ROOT;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::account::homes::{
     account_home_conversation_folders, read_account_homes, switching_homes,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, every_volume_folder};
 use sidekicks_session::checkpoints::volume_folders::{
-    VolumeFolderState, read_volume_folder_state, restored_clone_folder,
+    VolumeFolderState, read_volume_folder_state, restored_clone_folder, restored_clones_folder,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::backup_mirror::{MirrorRoot, MirrorRootError};
 use sidekicks_store::data_folder::{
     agent_memory_folder, data_folder, read_workflow_run_folders, session_storage_root,
+    workflow_run_folder,
 };
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -42,6 +47,7 @@ use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use crate::daemon::artifact_methods::ARTIFACTS_FOLDER_NAME;
 use crate::daemon::backup::run::MirrorRootsReader;
 use crate::daemon::machine_settings::file::machine_settings_file_path;
+use crate::provider_table::PROVIDERS;
 
 /// A place the mirror would keep that is no root under the home folder.
 #[derive(Debug, thiserror::Error)]
@@ -81,13 +87,9 @@ pub(crate) fn mirror_roots_reader(
     })
 }
 
-async fn read_mirror_roots(
-    home_folder: &Path,
-    reads: &DatabaseReadPool,
-    providers: &ProviderRegistry,
-) -> io::Result<Vec<MirrorRoot>> {
+fn fixed_places(home_folder: &Path) -> Vec<(String, PathBuf)> {
     let data_folder = data_folder(home_folder);
-    let mut places = vec![
+    vec![
         (
             "machine-settings".to_owned(),
             machine_settings_file_path(home_folder),
@@ -104,7 +106,84 @@ async fn read_mirror_roots(
             data_folder.join(ARTIFACTS_FOLDER_NAME),
         ),
         ("sessions".to_owned(), session_storage_root(&data_folder)),
-    ];
+    ]
+}
+
+/// Derives the home of a managed account. Its id must name one folder on either system.
+pub(super) fn account_folder(data: &Path, account: &ProviderAccountId) -> Option<PathBuf> {
+    let id = account.as_str();
+    if id.contains(['/', '\\', ':']) || id.ends_with(['.', ' ']) {
+        return None;
+    }
+    Some(home_path(data, account))
+}
+
+/// The mirror can outlive an account or a run in a particular database generation. Derive
+/// destinations from the same owners as the writer, without trusting stored paths.
+pub(super) fn permits_restore(home: &Path, root: &MirrorRoot) -> bool {
+    let place = root.place(home);
+    let name = root.name();
+    if fixed_places(home)
+        .iter()
+        .any(|(key, path)| key == name && *path == place)
+    {
+        return true;
+    }
+    let data = data_folder(home);
+    let text_at = |depth| place.ancestors().nth(depth)?.file_name()?.to_str();
+    if let (Some(definition), Some(run)) = (text_at(3), text_at(1))
+        && let (Ok(definition), Ok(run)) = (
+            WorkflowDefinitionId::new(definition),
+            WorkflowRunId::new(run),
+        )
+        && name == format!("workflow-captures-{definition}-{run}")
+    {
+        return place == workflow_run_folder(&data, &definition, &run).join(CAPTURES_SEGMENT);
+    }
+    if let (Some(session), Some(volume)) = (text_at(1), text_at(0))
+        && let Ok(session) = SessionId::new(session)
+        && volume.len() == 64
+        && volume
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && name == format!("restored-clones-{}-{volume}", session.text().as_str())
+    {
+        return place == restored_clones_folder(&data, &session).join(volume);
+    }
+    for provider in PROVIDERS {
+        for parts in provider.account_home_conversation_folders {
+            if parts.is_empty() {
+                continue;
+            }
+            let mut folder = if let Some(account) = text_at(parts.len())
+                && name == format!("account-{account}-{}", parts.join("-"))
+                && let Some(id) = ProviderAccountId::new(account.to_owned())
+                && let Some(folder) = account_folder(&data, &id)
+            {
+                folder
+            } else if let Some(folder) = provider.switching_home_folder
+                && name == format!("switching-{}-{}", provider.id, parts.join("-"))
+            {
+                data.join(folder)
+            } else {
+                continue;
+            };
+            folder.extend(parts.iter().copied());
+            if place == folder {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn read_mirror_roots(
+    home_folder: &Path,
+    reads: &DatabaseReadPool,
+    providers: &ProviderRegistry,
+) -> io::Result<Vec<MirrorRoot>> {
+    let data_folder = data_folder(home_folder);
+    let mut places = fixed_places(home_folder);
     for account_home in read_account_homes(reads).await.map_err(io::Error::other)? {
         for (components, folder) in
             account_home_conversation_folders(providers, &account_home.provider, &account_home.home)

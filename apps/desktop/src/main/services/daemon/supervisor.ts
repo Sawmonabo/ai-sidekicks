@@ -92,9 +92,11 @@ export interface DaemonSupervisorOptions {
   >;
   /** A scheduled start has no child. External management leaves the whole operation undefined. */
   readonly startService: (() => Promise<StartedService | undefined>) | undefined;
-  /** Drop this install's desktop data and reopen it after the erasing service has exited. */
+  /** Verify the preceding erase has been acknowledged before sending another. */
+  readonly prepareErase: () => Promise<void>;
+  /** Reopen for profile cleanup only once the erasing service has exited. */
   readonly finishErase: (
-    result: DaemonDataEraseResponse,
+    result: DaemonDataEraseResponse | undefined,
     serviceExit: Promise<void>,
   ) => Promise<void>;
   /** The fact the service's status file holds; `undefined` when it wrote none. */
@@ -219,7 +221,8 @@ export class DaemonSupervisor implements ClientHelperListener {
       return restored;
     } finally {
       this.#isRestoring = false;
-      if (shouldRestart) this.requestStart();
+      if (shouldRestart || (current !== undefined && this.#current === undefined))
+        this.requestStart();
     }
   }
 
@@ -301,23 +304,34 @@ export class DaemonSupervisor implements ClientHelperListener {
       throw new Error("The service is already stopping or replacing its data.");
     }
     this.#isErasing = true;
+    try {
+      await this.#options.prepareErase();
+      if (this.#isLettingGo() || this.#current?.identity !== identity) {
+        throw new Error("The background service changed before the erase. Try again.");
+      }
+    } catch (failure) {
+      this.#isErasing = false;
+      if (this.#current === undefined) this.requestStart();
+      throw failure;
+    }
     const request = Promise.resolve().then(() => this.#helper.call("daemon.data.erase", {}));
     this.#trackEnding(
-      request.then(
-        async (result) => {
-          try {
-            const exit = this.#helper.waitForDaemonErase(identity);
-            await this.#options.finishErase(result, exit);
-          } finally {
-            this.#isErasing = false;
-          }
-        },
-        // The refusal reaches the window below. Resume a link lost during the request.
-        () => {
+      request
+        .then(
+          (result) => this.#options.finishErase(result, this.#helper.waitForDaemonErase(identity)),
+          (failure: unknown) => {
+            if (failure instanceof DaemonRefusal && !mayHaveLostReply(failure.refusal)) {
+              this.#isErasing = false;
+              if (this.#current === undefined) this.requestStart();
+              return;
+            }
+            // A lost reply can race the erase. Never signal or replace the service in this case.
+            return this.#options.finishErase(undefined, this.#helper.waitForDaemonErase(identity));
+          },
+        )
+        .finally(() => {
           this.#isErasing = false;
-          if (this.#current === undefined) this.requestStart();
-        },
-      ),
+        }),
     );
     try {
       return await request;
@@ -591,7 +605,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (this.#isLettingGo()) {
       return;
     }
-    if (this.#isStopRequested || this.#isErasing) {
+    if (this.#isStopRequested || this.#isErasing || this.#isRestoring) {
       this.#phase = "stopped";
       this.#link.detach(this.#stateOf({ kind: "stopped" }));
       return;
@@ -846,7 +860,12 @@ async function flushService(helper: DaemonSupervisorOptions["helper"]): Promise<
   }
 }
 
-// No socket answers where the service listens.
+// Only an explicit failure before sending is proof that a lost connection prevented the erase.
+function mayHaveLostReply(refusal: JsonRpcError): boolean {
+  const reason = refusal.data?.fields?.["reason"];
+  return isNoService(refusal) && (reason === undefined || reason === "unreachable");
+}
+
 function isNoService(refusal: JsonRpcError): boolean {
   return refusal.data?.type === CONNECTION_UNAVAILABLE_CODE;
 }

@@ -262,6 +262,8 @@ pub struct ProviderDescriptor {
     /// account; `None` where the provider runs no such service. A backup and the diagnostic expiry
     /// treat it as they treat an account home.
     pub switching_home_folder: Option<&'static str>,
+    /// Other top-level folders in service storage that this driver owns and erase can remove.
+    pub storage_folders: &'static [&'static str],
     /// The folder, as components under an account home, the provider keeps the account's sign-in
     /// in, apart from the configuration folder a session reads; empty where the home is both.
     pub account_home_credential_store_folder: &'static [&'static str],

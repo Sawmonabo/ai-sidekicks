@@ -20,8 +20,8 @@ use tokio::sync::watch;
 use crate::daemon::configuration::{ConfigurationStore, DaemonConfiguration};
 use crate::observability::diagnostic_buckets::daily_file::DailyFileBucket;
 
-// The folder in the data folder that holds every diagnostic bucket's own folder.
-const DIAGNOSTICS_FOLDER_NAME: &str = "diagnostics";
+/// The folder in the data folder that holds every diagnostic bucket's own folder.
+pub(crate) const DIAGNOSTICS_FOLDER_NAME: &str = "diagnostics";
 
 const WORKFLOW_ENGINE_EVENTS_FOLDER_NAME: &str = "workflow-engine-events";
 

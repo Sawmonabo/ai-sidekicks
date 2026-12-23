@@ -10,11 +10,12 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::VolumeId;
 use sidekicks_platforms::wsl::{GuestFolders, Operation};
-use sidekicks_provider::account::credential_home::home_path;
+use sidekicks_recovery::database_file::restore::RestoreChange;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_session::checkpoints::volume_folders::restored_clone_folder;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
 
+use super::roots::account_folder;
 use crate::provider_table::descriptor_of;
 
 mod guest;
@@ -22,8 +23,8 @@ mod locations;
 mod mirror;
 
 pub(crate) use guest::serve;
+pub(crate) use mirror::Restore;
 pub(super) use mirror::backup;
-pub(crate) use mirror::restore;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -43,12 +44,13 @@ impl Operation for Request {
 enum Work {
     Read(Root, Option<VolumeFolder>),
     Check(Root),
-    Write(Root),
+    Stage(Root, u64),
+    Change(Root, u64, RestoreChange),
 }
 
 // A backup may only target a known workspace, conversation folder or session's clone store.
 // In particular the archive never chooses an arbitrary path in a credential home.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Root {
     Workspaces,
     Conversations {
@@ -60,6 +62,13 @@ enum Root {
 }
 
 impl Root {
+    fn storage<'a>(&self, folders: &'a GuestFolders) -> &'a Path {
+        match self {
+            Self::Clones(..) => &folders.mounted_data,
+            Self::Workspaces | Self::Conversations { .. } => &folders.data,
+        }
+    }
+
     fn resolve(&self, folders: &GuestFolders) -> io::Result<PathBuf> {
         let invalid = || io::Error::other("the backup names an unknown distribution folder");
         match self {
@@ -73,14 +82,7 @@ impl Root {
             } => {
                 let descriptor = descriptor_of(provider).ok_or_else(invalid)?;
                 let mut folder = match account {
-                    Some(account)
-                        if Path::new(account.as_str())
-                            .file_name()
-                            .is_some_and(|name| name == account.as_str()) =>
-                    {
-                        home_path(&folders.data, account)
-                    }
-                    Some(_) => return Err(invalid()),
+                    Some(account) => account_folder(&folders.data, account).ok_or_else(invalid)?,
                     None => folders
                         .data
                         .join(descriptor.switching_home_folder.ok_or_else(invalid)?),

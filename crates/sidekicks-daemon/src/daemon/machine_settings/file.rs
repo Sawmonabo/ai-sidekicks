@@ -42,10 +42,10 @@ use tokio::sync::watch;
 // Readable and writable by the person alone: an environment row's value can carry a proxy's
 // credentials.
 const SETTINGS_FILE_MODE: u32 = 0o600;
-// Added to the file's name for the copy each save leaves beside it.
-const LAST_GOOD_COPY_EXTENSION: &str = "last-good";
-// Added to the file's name: the broken file a repair keeps beside it, replacing an older one.
-const BROKEN_FILE_EXTENSION: &str = "bad";
+/// Added to the file's name for the copy each save leaves beside it.
+pub(crate) const LAST_GOOD_COPY_EXTENSION: &str = "last-good";
+/// Added to the file's name: the broken file a repair keeps beside it, replacing an older one.
+pub(crate) const BROKEN_FILE_EXTENSION: &str = "bad";
 
 /// Why the settings file could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +56,9 @@ pub(crate) enum MachineSettingsFileError {
     /// The file's folder could not be made private.
     #[error("the machine settings file's folder could not be made")]
     Folder(#[source] io::Error),
+    /// The requested destination could overwrite the service's own files.
+    #[error("the backup folder cannot be used: {0}")]
+    BackupFolder(io::Error),
     /// The file could not be written.
     #[error(transparent)]
     Write(#[from] AtomicWriteError),
@@ -169,6 +172,21 @@ impl MachineSettingsFile {
         &self,
         change: MachineSettingsChange,
     ) -> Result<MachineSettings, MachineSettingsFileError> {
+        if let MachineSettingsChange::Backup(backup) = &change
+            && let Some(destination) = &backup.folder
+        {
+            let data = self
+                .file_path
+                .parent()
+                .expect("the settings have a data folder")
+                .to_owned();
+            sidekicks_std::file::bounded_read::read_within_ceiling(
+                Path::new(destination.as_str()),
+                move |folder| crate::data_acts::erase::storage::check_backup_folder(&data, folder),
+            )
+            .await
+            .map_err(MachineSettingsFileError::BackupFolder)?;
+        }
         self.write_change(|settings| apply_change(settings, change))
             .await
     }
@@ -501,8 +519,10 @@ impl MachineSettingsReader for MachineSettingsFile {
     }
 }
 
-// The file's bytes as settings, or why they are broken.
-fn parse_settings_file(file_text: &[u8]) -> Result<MachineSettings, SettingsFileRepairCause> {
+/// Reads the file as settings without repairing a broken file or creating a missing one.
+pub(crate) fn parse_settings_file(
+    file_text: &[u8],
+) -> Result<MachineSettings, SettingsFileRepairCause> {
     match serde_json::from_slice(file_text) {
         Err(_) => Err(SettingsFileRepairCause::Unparsable),
         Ok(file_json) => match parse_machine_settings_file(file_json) {

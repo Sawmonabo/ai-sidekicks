@@ -3,12 +3,14 @@
 // preparation and a failed one is tried again, and nothing the page builds itself becomes a path
 // main hands out.
 
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { OWNER_ONLY_FILE_MODE } from "../../services/owner-only-file.js";
 import { FilePathRefs } from "../file-path/refs.js";
 import { pageOwner } from "../file-path/refs.test-support.js";
 import { PastedImages, refForDroppedFile } from "./file-intake.js";
@@ -104,17 +106,20 @@ describe("a pasted picture", () => {
     await expect(readdir(folder)).resolves.toStrictEqual([]);
   });
 
-  it("clears what an earlier run left in its folder at start, before any paste", async () => {
+  it("clears only earlier pasted pictures at start, before any paste", async () => {
     const folder = path.join(scratch, "pasted");
     await mkdir(folder);
-    const leftOver = path.join(folder, "pasted-image-from-an-earlier-run");
-    await writeFile(leftOver, "old", "utf8");
+    const leftOver = path.join(folder, `pasted-image-${randomUUID()}`);
+    const other = path.join(folder, "pasted-image-notes");
+    await writeFile(leftOver, "old", { mode: OWNER_ONLY_FILE_MODE });
+    await writeFile(other, "keep", "utf8");
+    await mkdir(path.join(folder, "backup"));
 
-    pastedImagesIn(folder, new FilePathRefs());
+    await pastedImagesIn(folder, new FilePathRefs()).prepare();
 
-    await vi.waitFor(async () => {
-      await expect(stat(leftOver)).rejects.toMatchObject({ code: "ENOENT" });
-    });
+    await expect(stat(leftOver)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(other, "utf8")).toBe("keep");
+    expect((await stat(path.join(folder, "backup"))).isDirectory()).toBe(true);
   });
 
   // Windows keeps no POSIX mode bits to lock a folder with.

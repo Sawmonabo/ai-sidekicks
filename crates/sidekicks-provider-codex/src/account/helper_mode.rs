@@ -57,7 +57,10 @@ impl HelperModeAccountLegs for CodexHelperModeLegs {
             let sources = &self.services;
             let data = &sources.data_folder;
             let spawner = &sources.spawner;
-            let Some(guest) = sources.sign_out_guest(&crate::DESCRIPTOR).await? else {
+            let Some(guest) = sources
+                .sign_out_guest(&crate::DESCRIPTOR, &provider_account_id)
+                .await?
+            else {
                 return run_codex_sign_out(
                     &self.program,
                     spawner,

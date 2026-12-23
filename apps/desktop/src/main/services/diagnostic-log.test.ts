@@ -7,9 +7,12 @@ import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME } from "@ai-sidekicks/contracts/daemon/data";
 import { DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS } from "@ai-sidekicks/contracts/daemon/retention";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { acknowledgeErase, readEraseState } from "./daemon/data-folder.js";
+import { OWNER_ONLY_FILE_MODE } from "./owner-only-file.js";
 import {
   createFileSystemDiagnosticLogSink,
   createMainDiagnosticLog,
@@ -294,7 +297,7 @@ describe("main diagnostic log", () => {
   });
 });
 
-describe("a start with no data folder", () => {
+describe("the first launch after a service erase", () => {
   let directory = "";
 
   beforeEach(async () => {
@@ -316,7 +319,8 @@ describe("a start with no data folder", () => {
   });
 
   it("deletes main.jsonl and main.jsonl.1 before the first write", async () => {
-    const log = createMainDiagnosticLog(directory, join(directory, "erased-data-folder"));
+    const state = readEraseState(join(directory, "erased-data-folder"));
+    const log = createMainDiagnosticLog(directory, state);
     log.write({ level: "error", source: "main/test", message: "after the erase" });
     await log.drain();
 
@@ -326,13 +330,28 @@ describe("a start with no data folder", () => {
     await expect(stat(join(directory, "main.jsonl.1"))).rejects.toThrow();
   });
 
-  it("negative control: with the data folder there, both files are kept", async () => {
-    const log = createMainDiagnosticLog(directory, directory);
+  it("keeps both logs until the service marks its erase complete", async () => {
+    const log = createMainDiagnosticLog(directory, readEraseState(directory));
     log.write({ level: "error", source: "main/test", message: "after the start" });
     await log.drain();
 
     expect(await readFile(join(directory, "main.jsonl"), "utf8")).toContain("before the erase");
     expect(await readFile(join(directory, "main.jsonl.1"), "utf8")).toContain("older");
+
+    const marker = join(directory, DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME);
+    await writeFile(marker, "unexpected", { mode: OWNER_ONLY_FILE_MODE });
+    expect(() => readEraseState(directory)).toThrow("invalid");
+    await writeFile(marker, "");
+    const state = readEraseState(directory);
+    if (typeof state === "string") throw new Error("The marker did not survive the erase.");
+    const reopened = createMainDiagnosticLog(directory, state);
+    await reopened.drain();
+    for (const file of [join(directory, "main.jsonl"), join(directory, "main.jsonl.1")]) {
+      await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect((await stat(marker)).isFile()).toBe(true);
+    acknowledgeErase(directory, state);
+    await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 

@@ -27,6 +27,9 @@ use sidekicks_provider::command::askpass::command_askpass_program_path;
 use sidekicks_provider::command::wrapper::command_wrapper_program_path;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_recovery::database_file::repair::FRESH_FILE_SUFFIX;
+use sidekicks_recovery::database_file::restore::{
+    RestoreFiles, check_restore_path, settle_restore,
+};
 use sidekicks_recovery::database_file::{
     ROLLBACK_JOURNAL_SUFFIX, SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX,
 };
@@ -96,6 +99,9 @@ pub(super) enum ServiceStartError {
     /// The data folder's lock could not be taken or its holder's record written.
     #[error(transparent)]
     Lock(DataFolderLockError),
+    /// Interrupted file exchanges must finish before the service reads settings or SQLite.
+    #[error("the last restore could not be finished")]
+    Restore(#[source] io::Error),
     /// The service log could not be installed.
     #[error("the service log could not be installed")]
     Log(#[source] tracing_subscriber::util::TryInitError),
@@ -275,6 +281,9 @@ fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
     if matches!(start, ServiceStart::Isolated(_)) {
         check_isolated_data_folder(&data_folder).map_err(folder_error)?;
     }
+    for name in [DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME] {
+        check_restore_path(&data_folder, &data_folder.join(name)).map_err(folder_error)?;
+    }
     create_missing_private_folders(&data_folder).map_err(folder_error)?;
     // Before the log opens, so a second start writes nothing to the first one's log.
     let data_folder_lock = DataFolderLock::take(&data_folder).map_err(|error| match error {
@@ -329,6 +338,14 @@ fn run_daemon(
         .run_folder()
         .map_err(ServiceStartError::RunFolder)?;
     let is_isolated = matches!(start, ServiceStart::Isolated(_));
+    runtime
+        .block_on(async {
+            let mut files = crate::daemon::backup::distribution::Restore::default();
+            let resolved = settle_restore(&mut files, &home_folder, is_isolated).await;
+            let stopped = files.stop().await;
+            resolved.and(stopped)
+        })
+        .map_err(ServiceStartError::Restore)?;
     let process_identity = process_identity(std::process::id())
         .map_err(ServiceStartError::ProcessIdentity)?
         .ok_or_else(|| {

@@ -5,8 +5,10 @@
 //! stops a recovery whose shells have stalled, and the offline restore from a backup. Every child
 //! it starts is the daemon's own program in a mode, ended at once by a stop.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use sidekicks_store::database::{damage::damage_record_path, sibling_path};
 
 pub mod aside_copy;
 pub mod check;
@@ -41,4 +43,24 @@ pub(crate) fn store_folder(database_path: &Path) -> &Path {
     database_path
         .parent()
         .expect("the database file's path names its folder")
+}
+
+fn sqlite_files(database: PathBuf) -> impl Iterator<Item = PathBuf> {
+    aside_copy::DATABASE_COMPANION_FILE_SUFFIXES
+        .into_iter()
+        .chain([ROLLBACK_JOURNAL_SUFFIX, ""])
+        .map(move |suffix| sibling_path(&database, suffix))
+}
+
+/// All files belonging to the active store and its repair copies after settling any restore.
+pub fn database_files(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    [
+        damage_record_path(database),
+        sibling_path(database, last_run::LAST_RUN_SUFFIX),
+        sibling_path(database, repair::READY_MARKER_SUFFIX),
+        sibling_path(database, crate::stop_intent::STOP_INTENT_SUFFIX),
+    ]
+    .into_iter()
+    .chain(repair::repair_files(database))
+    .chain(sqlite_files(database.to_owned()))
 }

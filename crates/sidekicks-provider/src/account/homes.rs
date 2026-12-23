@@ -19,7 +19,9 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::text_column;
 
 use crate::account::credential_home::marks::{MarkedHome, read_minted_homes, read_removed_homes};
-use crate::account::credential_home::{CredentialHome, HomeSignOut};
+use crate::account::credential_home::{
+    CredentialHome, HomeSignOut, check_managed_home, has_folder,
+};
 use crate::account::resolver::credential_home_folders;
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
@@ -37,9 +39,9 @@ pub enum AccountHomesReadError {
     /// The query failed.
     #[error("the account homes could not be queried")]
     Query(#[from] rusqlite::Error),
-    /// The marks kept beside the homes could not be read.
-    #[error("the marks beside the account homes could not be read")]
-    Marks(#[source] io::Error),
+    /// An account home or one of the marks beside it could not be verified.
+    #[error("the account homes and marks could not be verified")]
+    Homes(#[source] io::Error),
     /// A row's account id or provider is no valid id, so the folders in its home are not known and
     /// it cannot be signed out.
     #[error("the home of provider account {account_id} names no valid account or provider id")]
@@ -74,10 +76,10 @@ pub struct SwitchingHome {
 
 /// One home an erase signs out before it deletes it, and how its account stood on the list.
 pub struct HomeToErase {
-    /// The account's home.
-    pub home: AccountHome,
+    home: AccountHome,
     /// How the account stood on the list.
     pub listing: DataEraseAccountListing,
+    descriptor: Option<&'static ProviderDescriptor>,
 }
 
 impl AccountHome {
@@ -149,13 +151,14 @@ pub fn query_account_homes(
 }
 
 impl HomeToErase {
-    /// The home's sign-out, its account and provider read as ids, in the folders its provider's
-    /// descriptor, found through `find_descriptor`, names. Fails with
+    /// The account's verified home and the ids used to report a sign-out failure.
+    pub fn home(&self) -> &AccountHome {
+        &self.home
+    }
+
+    /// The home's sign-out in the verified folders its provider's descriptor names. Fails with
     /// [`AccountHomesReadError::UnnamedHome`] when the row's account id or provider is no valid id.
-    pub fn sign_out(
-        self,
-        find_descriptor: &ProviderDescriptorLookup,
-    ) -> Result<HomeSignOut, AccountHomesReadError> {
+    pub fn sign_out(&self) -> Result<HomeSignOut, AccountHomesReadError> {
         let home = &self.home;
         let (Some(account_id), Some(provider)) = (
             ProviderAccountId::new(home.account_id.clone()),
@@ -164,7 +167,7 @@ impl HomeToErase {
             return Err(home.unnamed());
         };
         Ok(HomeSignOut {
-            folders: home.folders_of(find_descriptor(provider.as_str())),
+            folders: home.folders_of(self.descriptor),
             account_id,
             provider,
             listing: self.listing,
@@ -176,22 +179,37 @@ impl HomeToErase {
 /// `data_folder`: each row, listed or, once its removal has begun, removed; then each removed
 /// account's home no row names; then each home minted for a sign-in that did not finish that no
 /// row names. One entry per account, a row winning; a marked home whose folder is gone is left
-/// out. Reads on the calling thread. Fails with the system's error.
-pub fn homes_to_erase(rows: Vec<AccountHome>, data_folder: &Path) -> io::Result<Vec<HomeToErase>> {
+/// out. Fails before any provider runs if a home or sign-in folder is redirected.
+pub fn homes_to_erase(
+    rows: Vec<AccountHome>,
+    data_folder: &Path,
+    find_descriptor: &ProviderDescriptorLookup,
+) -> io::Result<Vec<HomeToErase>> {
+    if has_folder(data_folder)? {
+        has_folder(&data_folder.join(crate::account::credential_home::ACCOUNT_HOMES_FOLDER_NAME))?;
+    }
     let removed = read_removed_homes(data_folder)?;
     let minted = read_minted_homes(data_folder)?;
     let mut named: HashSet<String> = rows.iter().map(|row| row.account_id.clone()).collect();
-    let mut homes: Vec<HomeToErase> = rows
-        .into_iter()
-        .map(|home| HomeToErase {
+    let mut homes = Vec::with_capacity(rows.len());
+    for home in rows {
+        let descriptor = find_descriptor(&home.provider);
+        // A malformed id is reported as unnamed and never handed to a provider.
+        if let Some(id) = ProviderAccountId::new(home.account_id.clone())
+            && ProviderId::new(home.provider.clone()).is_some()
+        {
+            check_managed_home(data_folder, &id, &home.home, descriptor)?;
+        }
+        homes.push(HomeToErase {
+            descriptor,
             listing: if home.has_removal_begun {
                 DataEraseAccountListing::Removed
             } else {
                 DataEraseAccountListing::Listed
             },
             home,
-        })
-        .collect();
+        });
+    }
     let marked = (removed
         .into_iter()
         .map(|home| (home, DataEraseAccountListing::Removed)))
@@ -209,10 +227,14 @@ pub fn homes_to_erase(rows: Vec<AccountHome>, data_folder: &Path) -> io::Result<
         listing,
     ) in marked
     {
-        if !named.insert(account_id.as_str().to_owned()) || !home.path().try_exists()? {
+        let descriptor = find_descriptor(provider.as_str());
+        if !named.insert(account_id.as_str().to_owned())
+            || !check_managed_home(data_folder, &account_id, home.path(), descriptor)?
+        {
             continue;
         }
         homes.push(HomeToErase {
+            descriptor,
             home: AccountHome {
                 account_id: account_id.as_str().to_owned(),
                 provider: provider.as_str().to_owned(),

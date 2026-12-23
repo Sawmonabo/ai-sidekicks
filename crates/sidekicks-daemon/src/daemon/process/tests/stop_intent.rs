@@ -13,7 +13,7 @@ use super::restart::{SeededCodexRun, stand_in_test, stored_run_state};
 use super::{STOP_WAIT, TestHome};
 use crate::daemon::process::database::DatabaseFileOpenError;
 use crate::daemon::process::start::error::DaemonStartError;
-use crate::daemon::process::stop::data_folder::close_data_folder;
+use crate::daemon::process::stop::data_folder::close_data_folder_contents;
 use crate::daemon::process::stop::{DaemonStopFailure, DaemonStopReason, stop_work};
 use crate::daemon::start_stopped_error::DaemonStartStoppedError;
 
@@ -169,7 +169,7 @@ async fn only_a_persons_stop_writes_the_intent_and_drains(#[case] case: Case) {
         IntentLeft::Whole
     };
     if let Some(mut process) = process {
-        drop(close_data_folder(&mut process).await);
+        drop(close_data_folder_contents(&mut process).await);
     }
 
     let (intent, state) = match case {

@@ -48,6 +48,7 @@ use sidekicks_shell::orphan::guard::OrphanGuard;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::credential_store::items::SecretItems;
+use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_store::machine::local::LocalMachine;
 use sidekicks_workspace::clone::service::CloneService;
@@ -137,7 +138,7 @@ pub(crate) struct MethodInputsStart<'start> {
     /// The intent the person's Stop writes, which the recovery pass reads and a purge drops from.
     pub(crate) stop_intent: Arc<StopIntentFile>,
     /// The erase's step that ends the daemon's work as the stop does.
-    pub(crate) stop_work: EraseStep,
+    pub(crate) stop_work: EraseStep<DataFolderLock>,
     /// The erase's step that closes everything that holds a file in the data folder.
     pub(crate) close_data_folder: EraseStep,
     /// The daemon's stop, which refuses every provider start once begun.

@@ -31,8 +31,8 @@ use crate::database_file::{SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX, store_f
 pub(crate) const DATABASE_COMPANION_FILE_SUFFIXES: [&str; 2] =
     [WRITE_AHEAD_LOG_SUFFIX, SHARED_MEMORY_SUFFIX];
 
-// The folder inside the data folder that holds each copy, one folder per copy.
-const ASIDE_FOLDER_NAME: &str = "damaged";
+/// The folder inside the data folder that holds each copy, one folder per copy.
+pub const ASIDE_FOLDER_NAME: &str = "damaged";
 
 // The record beside each copy's files, the person's alone.
 const RECORD_FILE_NAME: &str = "copy.json";

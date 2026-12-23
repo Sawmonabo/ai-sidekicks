@@ -28,7 +28,7 @@ use crate::service::command::CodexCatalogOwner;
 use crate::service::supervisor::CodexService;
 
 mod log_reading;
-mod measurement;
+pub(crate) mod measurement;
 mod process;
 mod stand_in;
 pub(crate) use stand_in::serve_endpoint;

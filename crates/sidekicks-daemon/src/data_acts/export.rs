@@ -62,7 +62,9 @@ use unfinished::{
 
 mod unfinished;
 
-pub(crate) use unfinished::{CutShortExport, set_aside_cut_short_export};
+pub(crate) use unfinished::{
+    CutShortExport, RUNNING_EXPORT_RECORD_FILE_NAME, set_aside_cut_short_export,
+};
 
 const SESSIONS_FOLDER_NAME: &str = "sessions";
 

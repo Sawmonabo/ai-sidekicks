@@ -6,8 +6,8 @@
 //! an account that does not sign out is named with why, and the erase goes on. It then ends what
 //! a stopped or crashed service left running, the children the orphan registry names and each
 //! provider's recorded services, removes every session's own folder on another volume, naming
-//! each it leaves, deletes every credential-store item the app made, and then the data folder but
-//! its backups. The mode installs no log, so its answer, one JSON object on its standard output,
+//! each it leaves, deletes every credential-store item the app made, then its managed files.
+//! The mode installs no log, so its answer, one JSON object on its standard output,
 //! names every failure.
 
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ use sidekicks_store::credential_store::os::PlainItemsFile;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
-use crate::daemon::wsl::offline::OfflineRuntimes;
+use crate::daemon::wsl::offline::{OfflineRuntimes, read_installations};
 use crate::data_acts::erase::{
     DataEraseOutcome, erase_data, remove_every_volume_folder, stop_every_recorded_service,
 };
@@ -44,7 +44,7 @@ use crate::data_acts::mode_outcome::{
 use crate::data_acts::provider_accounts::{
     ModeAccountsError, helper_mode_services_with_spawner, read_homes_to_erase,
 };
-use crate::provider_table::{PROVIDER_REGISTRATIONS, descriptor_of, table_descriptor_lookup};
+use crate::provider_table::{PROVIDER_REGISTRATIONS, descriptor_of};
 
 /// Runs the `data erase` mode. Writes its outcome on standard output and exits 0 once every account
 /// signed out and everything is erased; exits 1 with `daemon.dataFolder.held` while the data folder
@@ -68,10 +68,21 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
         Ok(spawner) => spawner,
         Err(error) => return not_started("could not start the erase's spawner", &error),
     };
-    let runtimes = match OfflineRuntimes::configure(&spawner, &folders.data_folder, is_isolated) {
-        Ok(runtimes) => runtimes,
-        Err(error) => return not_started("could not prepare the distribution cleanup", &error),
+    let installed = if wsl::CAN_HOST {
+        let folder = folders.data_folder.clone();
+        match tokio::task::spawn_blocking(move || read_installations(&folder)).await {
+            Ok(Ok(installed)) => installed,
+            Ok(Err(error)) => return not_started("could not read the WSL installations", &error),
+            Err(error) => return not_started("the WSL installation read was interrupted", &error),
+        }
+    } else {
+        HashMap::new()
     };
+    let runtimes =
+        match OfflineRuntimes::configure(&spawner, &folders.data_folder, is_isolated, installed) {
+            Ok(runtimes) => runtimes,
+            Err(error) => return not_started("could not prepare the distribution cleanup", &error),
+        };
     if is_isolated {
         if let Err(error) = check_isolated_data_state(&folders.data_folder).await {
             return not_started("the isolated erase was refused", error.as_ref());
@@ -81,6 +92,9 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
                 Ok(secret_items) => secret_items,
                 Err(outcome) => return outcome,
             };
+        if let Err(error) = super::storage::prepare(&folders.data_folder).await {
+            return not_started("service storage could not be erased safely", &error);
+        }
         return finish_erase(
             &folders.data_folder,
             lock,
@@ -121,6 +135,9 @@ async fn erase_held_data_folder(
         return store_unavailable(refusal);
     }
 
+    if let Err(error) = super::storage::prepare(data_folder).await {
+        return not_started("service storage could not be erased safely", &error);
+    }
     let mut failures = sign_out_account_homes(data_folder, account_services).await;
     let not_ended = |failure: &(dyn Error + 'static)| {
         format!(
@@ -139,7 +156,7 @@ async fn erase_held_data_folder(
     for failure in stop_every_recorded_service(recorded_stops, data_folder).await {
         failures.push(not_ended(&failure));
     }
-    // No row names a session's folder on another volume once the data folder is gone.
+    // No row names a session's folder on another volume once the store is gone.
     match remove_every_volume_folder(spawner, data_folder).await {
         Ok(left) => failures.extend(left.into_iter().map(|left| match left.removal_failure {
             None => format!(
@@ -161,7 +178,7 @@ async fn erase_held_data_folder(
     finish_erase(data_folder, lock, secret_items, spawner, runtimes, failures).await
 }
 
-// Releases the lock before deleting its containing folder and reports anything the erase left.
+// Keeps the data lock through the final removal and reports anything the erase left.
 async fn finish_erase(
     data_folder: &Path,
     lock: DataFolderLock,
@@ -174,16 +191,13 @@ async fn finish_erase(
         failures.push(format!("could not stop the distribution servers: {error}"));
         return DaemonModeOutcome::failed(failures.join("; "));
     }
-    let close_data_folder = move || {
-        drop(lock);
-        async {}.boxed()
-    };
     match erase_data(
         secret_items,
         data_folder,
+        lock,
         spawner,
         Some(runtimes),
-        close_data_folder,
+        || async { Ok(()) }.boxed(),
     )
     .await
     {
@@ -243,21 +257,15 @@ async fn sign_out_account_homes(
             )
         })
         .collect();
-    let find_descriptor = table_descriptor_lookup();
     let mut failures = Vec::new();
     let mut accounts = Vec::new();
     for home in homes {
-        let (provider, account_id, listing) = (
-            home.home.provider.clone(),
-            home.home.account_id.clone(),
-            home.listing,
-        );
-        match home.sign_out(&find_descriptor) {
+        match home.sign_out() {
             Ok(account) => accounts.push(account),
             Err(unnamed) => failures.push(left_signed_in(
-                provider_name(&provider),
-                &account_id,
-                listing,
+                provider_name(&home.home().provider),
+                &home.home().account_id,
+                home.listing,
                 &unnamed,
             )),
         }
@@ -354,7 +362,7 @@ mod tests {
     // With two Claude Code accounts registered, a third removed from the list with its home kept
     // and a fourth minted by a sign-in that did not finish, the erase runs `claude auth logout`,
     // after the settings document, in each home while it still holds its files, and only then
-    // deletes the data folder with the homes in it; the second's, third's and fourth's sign-outs
+    // deletes the homes; the second's, third's and fourth's sign-outs
     // exit 1, so the erase deletes every home and fails naming each as left signed in, the third
     // as removed from the list and the fourth as from a sign-in that did not finish. Killed by the
     // sign-out skipped, by the sign-out run after the delete, by an early return on a failed

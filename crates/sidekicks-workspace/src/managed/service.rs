@@ -42,7 +42,8 @@ use crate::managed::write_watcher::{ManagedWorkspaceReport, ManagedWorkspaceWrit
 use crate::repo::mount::service::{RepoMountService, RepoMountServiceError};
 use crate::wsl::distribution_place;
 
-pub(super) const MANAGED_WORKSPACES_FOLDER_NAME: &str = "workspaces";
+/// The folder in service storage that holds the chats' own repositories.
+pub const MANAGED_WORKSPACES_FOLDER_NAME: &str = "workspaces";
 
 // `git init` writes a handful of files; a slow disk still finishes well inside this.
 const GIT_INIT_TIMEOUT: Duration = Duration::from_secs(10);

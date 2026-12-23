@@ -24,7 +24,7 @@ use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
 /// The folder under the daemon's data folder a read runs in while the person has no Codex folder.
-const CODEX_ABSENT_FOLDER_READ_FOLDER: &str = "codex-personal-read";
+pub(crate) const CODEX_ABSENT_FOLDER_READ_FOLDER: &str = "codex-personal-read";
 
 /// What a read on the person's own Codex folder is, which decides the service it runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

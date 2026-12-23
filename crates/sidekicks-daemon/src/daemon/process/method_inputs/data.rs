@@ -10,6 +10,7 @@ use sidekicks_provider::account::credential_home::{ACCOUNT_SIGN_OUT_BOUND, sign_
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::credential_store::items::SecretItems;
+use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
@@ -42,7 +43,7 @@ pub(super) struct DataMethodsStart<'start> {
     /// The daemon's secrets, which the erase removes.
     pub(super) secret_items: Arc<SecretItems>,
     /// Stops every run and shell once the erase's reply is written.
-    pub(super) stop_work: EraseStep,
+    pub(super) stop_work: EraseStep<DataFolderLock>,
     /// Closes everything that holds a file in the data folder.
     pub(super) close_data_folder: EraseStep,
     /// Stops the daemon, which the erase's end asks for.

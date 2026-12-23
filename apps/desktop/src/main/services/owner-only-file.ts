@@ -9,13 +9,15 @@ import {
   closeSync,
   fsyncSync,
   mkdirSync,
+  opendirSync,
   openSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { mkdir, open, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { readOwnedPath } from "../operating-system/ownership.js";
 
 /** What a write takes from the operating system it runs on. */
 export interface OwnerOnlyFileOperatingSystem {
@@ -31,6 +33,24 @@ export const OWNER_ONLY_FILE_MODE = 0o600;
 
 /** The mode of a folder main makes: opened by the person alone. */
 export const OWNER_ONLY_FOLDER_MODE = 0o700;
+
+const TEMPORARY_NAME_BYTES = 8;
+const temporarySuffix = new RegExp(`\\.[a-f0-9]{${String(TEMPORARY_NAME_BYTES * 2)}}\\.tmp$`, "u");
+
+/** Remove the named records and any unfinished writes to them before opening those records. */
+export function clearOwnerOnlyFiles(folder: string, names: readonly string[]): void {
+  if (readOwnedPath(folder, "folder") === undefined) return;
+  const directory = opendirSync(folder);
+  try {
+    for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
+      if (!names.includes(entry.name.replace(temporarySuffix, ""))) continue;
+      const file = join(folder, entry.name);
+      if (readOwnedPath(file, "privateFile") !== undefined) rmSync(file, { force: true });
+    }
+  } finally {
+    directory.closeSync();
+  }
+}
 
 /**
  * Write `value` as pretty-printed JSON to `filePath`, atomically and readable only by the
@@ -120,7 +140,7 @@ function leftBehind(writeFailure: unknown, cleanupFailure: unknown): AggregateEr
 }
 
 function temporaryPathFor(filePath: string): string {
-  return `${filePath}.${randomBytes(8).toString("hex")}.tmp`;
+  return `${filePath}.${randomBytes(TEMPORARY_NAME_BYTES).toString("hex")}.tmp`;
 }
 
 function jsonText(value: unknown): string {

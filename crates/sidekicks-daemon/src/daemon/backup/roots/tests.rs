@@ -11,7 +11,7 @@ use sidekicks_session::checkpoints::volume_folders::{VolumeFolderState, restored
 use sidekicks_store::backup_mirror::MirrorRoot;
 use sidekicks_store::data_folder::data_folder;
 
-use super::{volume_clone_root, workflow_capture_roots};
+use super::{permits_restore, volume_clone_root, workflow_capture_roots};
 
 const SESSION: &str = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0e";
 
@@ -49,7 +49,7 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
     #[case] expected: ExpectedSource,
 ) {
     let home = Path::new("/home/person");
-    let data_folder = home.join(".sidekicks");
+    let data_folder = data_folder(home);
     let session_id = SessionId::new(SESSION).expect("a session id");
     let volume_folder = volume_folder("disk-volume");
 
@@ -81,7 +81,7 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
 #[case::windows(r"\\?\Volume{0a1b2c3d-0000-0000-0000-000000000000}\")]
 fn a_clone_root_is_one_plain_name_under_the_home_folder(#[case] volume_id: &str) {
     let home = Path::new("/home/person");
-    let data_folder = home.join(".sidekicks");
+    let data_folder = data_folder(home);
     let session_id = SessionId::new(SESSION).expect("a session id");
     let volume_folder = volume_folder(volume_id);
 
@@ -116,6 +116,10 @@ fn a_clone_root_is_one_plain_name_under_the_home_folder(#[case] volume_id: &str)
     let listed = serde_json::to_value(&root).expect("the root serializes");
     let read_back: MirrorRoot = serde_json::from_value(listed).expect("a restore reads the root");
     assert_eq!(read_back.place(home), place);
+    assert!(permits_restore(home, &read_back));
+    let outside = MirrorRoot::under_home(root.name().to_owned(), home, &home.join("projects"))
+        .expect("a relative path inside the home");
+    assert!(!permits_restore(home, &outside));
 }
 
 // A data folder holding a run with a capture folder, a run with only a working file, and a
@@ -127,8 +131,11 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let home = scratch.path();
     let data_folder = data_folder(home);
-    let workflow = data_folder.join("workflows/d");
-    let capture_folder = workflow.join("runs/r1/captures").join("a".repeat(64));
+    let definition = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0e";
+    let run = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0f";
+    let workflow = data_folder.join("workflows").join(definition);
+    let run_folder = workflow.join("runs").join(run);
+    let capture_folder = run_folder.join("captures").join("a".repeat(64));
     fs::create_dir_all(&capture_folder).expect("the capture folder is made");
     fs::write(capture_folder.join("HEAD"), "ref: refs/heads/main\n").expect("written");
     fs::create_dir_all(workflow.join("runs/r2")).expect("the second run's folder is made");
@@ -140,12 +147,16 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
     let roots = workflow_capture_roots(home, &data_folder).expect("the roots are listed");
 
     let expected = MirrorRoot::under_home(
-        "workflow-captures-d-r1".to_owned(),
+        format!("workflow-captures-{definition}-{run}"),
         home,
-        &workflow.join("runs/r1/captures"),
+        &run_folder.join("captures"),
     )
     .expect("a root");
     assert_eq!(roots, [expected]);
+    assert!(permits_restore(home, &roots[0]));
+    let too_wide = MirrorRoot::under_home(roots[0].name().to_owned(), home, &run_folder)
+        .expect("a relative path inside the home");
+    assert!(!permits_restore(home, &too_wide));
 }
 
 fn volume_folder(volume_id: &str) -> VolumeFolder {

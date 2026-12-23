@@ -36,7 +36,7 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::launch::ClaudeProcessLauncher;
 
-mod config_switch;
+pub(crate) mod config_switch;
 
 /// The list and switch of the person's own servers for every Claude Code session.
 pub(crate) struct ClaudeProjectServers {

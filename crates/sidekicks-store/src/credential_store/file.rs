@@ -46,7 +46,8 @@ use zeroize::Zeroizing;
 use crate::credential_store::seal::SecretSeal;
 use crate::credential_store::{KeychainRefusal, SecretKeychain};
 
-const ITEMS_FILE_NAME: &str = "secrets.json";
+/// The file holding this installation's credential-store items in file mode.
+pub const ITEMS_FILE_NAME: &str = "secrets.json";
 
 const ITEMS_FILE_MODE: u32 = 0o600;
 

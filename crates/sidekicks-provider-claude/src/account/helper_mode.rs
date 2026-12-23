@@ -52,11 +52,15 @@ impl HelperModeAccountLegs for ClaudeHelperModeLegs {
 
     fn sign_out_home(
         &self,
-        _provider_account_id: ProviderAccountId,
+        provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            let guest = self.sources.0.sign_out_guest(&DESCRIPTOR).await?;
+            let guest = self
+                .sources
+                .0
+                .sign_out_guest(&DESCRIPTOR, &provider_account_id)
+                .await?;
             self.sources.sign_out(guest, &folders).await
         }
         .boxed()

@@ -83,7 +83,7 @@ use crate::spawn::own_setup::ClaudeOwnSetup;
 use crate::telemetry::ClaudeExports;
 
 mod apart;
-mod controls;
+pub(crate) mod controls;
 mod held_calls;
 mod inspector;
 mod runs;

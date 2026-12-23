@@ -421,7 +421,8 @@ impl Backups {
         trigger: BackupTrigger,
     ) -> Result<Option<WrittenBackup>, BackupRunError> {
         let locked_folder = folder.to_path_buf();
-        let _lock = run_blocking(move || take_folder_lock(&locked_folder))
+        let data = self.data_folder();
+        let _lock = run_blocking(move || take_folder_lock(&data, &locked_folder))
             .await
             .map_err(BackupRunError::Interrupted)??;
         let id = mint_uuid_v7().to_string();
@@ -749,8 +750,12 @@ fn read_unfinished_backups(folder: &Path) -> io::Result<Vec<PathBuf>> {
 
 // Takes the backups folder's lock, making each missing folder on its way owner-only first and
 // leaving one that exists as it is; the lock goes when the file drops.
-fn take_folder_lock(folder: &Path) -> Result<File, BackupRunError> {
+fn take_folder_lock(data: &Path, folder: &Path) -> Result<File, BackupRunError> {
+    let check =
+        || crate::data_acts::erase::storage::check_backup_folder(data, folder).map_err(at(folder));
+    check()?;
     create_missing_private_folders(folder).map_err(at(folder))?;
+    check()?;
     let lock_path = folder.join(BACKUP_LOCK_FILE_NAME);
     let file = File::options()
         .read(true)

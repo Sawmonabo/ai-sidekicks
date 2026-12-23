@@ -41,7 +41,7 @@ const PRICE_LIST_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
 /// The held list's folder in the data folder.
-const PRICE_LIST_FOLDER_NAME: &str = "price-list";
+pub(crate) const PRICE_LIST_FOLDER_NAME: &str = "price-list";
 
 /// Registers the target before any service starts or rejoins, so its launch uses this port.
 pub(crate) fn register_telemetry_target(

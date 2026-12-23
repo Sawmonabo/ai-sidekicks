@@ -1,8 +1,8 @@
 // Electron main-process entrypoint. Startup order is load-bearing: a release build's refusal of the
 // remote-debugging switches first, then the renderer scheme's registration at module top level,
-// before `app.ready`, then the profile keyed to the install, main's log, the crash reporter, the
-// refusal's log line, the link to the background service with the relay of app diagnostics
-// over it, and the single-instance lock, then the operating system module, the kept
+// before `app.ready`, then the profile keyed to the install, the single-instance lock, main's log,
+// the crash reporter, the refusal's log line, the link to the background service with the relay of
+// app diagnostics over it, then the operating system module, the kept
 // appearance, the registry of windows and its lifecycle, and the `sidekicks://` link handler, so a
 // second launch or a link arriving during start, a link that launches the app among them, is
 // heard; inside `whenReady()`, in order, `installRendererProtocol`, `installApplicationMenu`, the
@@ -53,7 +53,12 @@ import { DaemonLink } from "./services/daemon/link/status.js";
 import { PreviewPages } from "./services/preview/pages.js";
 import { ClientHelperProcess } from "./services/daemon/client/process.js";
 import { isTokenPresented, startClientHelper } from "./services/daemon/client/start.js";
-import { finishDesktopErase } from "./services/erase.js";
+import { readEraseState, type EraseState } from "./services/daemon/data-folder.js";
+import {
+  completeDesktopErase,
+  finishDesktopErase,
+  prepareDesktopProfile,
+} from "./services/erase.js";
 import { followLogRetention } from "./services/daemon/retention.js";
 import { DaemonSupervisor } from "./services/daemon/supervisor.js";
 import { installQuitFlush } from "./services/daemon/quit-flush.js";
@@ -122,7 +127,8 @@ const DAEMON_DATA_FOLDER = path.join(SERVICE_HOME, DAEMON_DATA_FOLDER_NAME);
 // Main's one log, handed to everything that writes it: two logs over one file could interleave a
 // line. Opened before the crash reporter, which records in it a settings file it could not read; a
 // logs folder that cannot be resolved fails the startup below, and until then stderr stands in.
-const mainLogOpening = openMainLog();
+const gotTheLock = app.requestSingleInstanceLock();
+const mainLogOpening = gotTheLock ? openMainLog() : { failure: "Another instance is running." };
 
 // Next and ahead of everything else, so a crash anywhere later in startup is kept. It touches no
 // network and reads one value of the machine's settings file.
@@ -191,8 +197,6 @@ async function resolveFixtureLaunch(): Promise<FixtureLaunch | undefined> {
 
 // One instance owns the profile and its state; a second launch quits, and the first routes the link
 // it carries, or, carrying none, brings its window used last forward (`installAppLinkHandler`).
-const gotTheLock = app.requestSingleInstanceLock();
-
 if (!gotTheLock) {
   app.quit();
 } else {
@@ -204,10 +208,13 @@ if (!gotTheLock) {
   startApplication();
 }
 
-/** Main's log, or why its folder could not be resolved. */
-function openMainLog(): { readonly log: MainDiagnosticLog } | { readonly failure: unknown } {
+function openMainLog():
+  | { readonly log: MainDiagnosticLog; readonly eraseState: EraseState }
+  | { readonly failure: unknown } {
   try {
-    return { log: createMainDiagnosticLog(app.getPath("logs"), DAEMON_DATA_FOLDER) };
+    const logDirectory = app.getPath("logs");
+    const eraseState = prepareDesktopProfile(DAEMON_DATA_FOLDER, logDirectory);
+    return { log: createMainDiagnosticLog(logDirectory, eraseState), eraseState };
   } catch (failure) {
     return { failure };
   }
@@ -249,6 +256,7 @@ function startApplication(): void {
   // below.
   const windowsReading = new Promise<{
     readonly log: MainDiagnosticLog;
+    readonly eraseState: EraseState;
     readonly operatingSystem: MainOperatingSystem;
     readonly appearance: KeptAppearance;
     readonly openWindows: OpenWindows;
@@ -256,7 +264,7 @@ function startApplication(): void {
     if ("failure" in mainLogOpening) {
       throw mainLogOpening.failure;
     }
-    const { log } = mainLogOpening;
+    const { log, eraseState } = mainLogOpening;
     const operatingSystem = selectMainOperatingSystem(process.platform);
     operatingSystem.configureNotifications?.(app);
     const appearance = new KeptAppearance({
@@ -284,10 +292,10 @@ function startApplication(): void {
     // macOS hands the link that launched the app to `open-url` before ready; a second launch can
     // arrive while the app starts.
     installAppLinkHandler({ app, windows: openWindows, log, openConsole });
-    resolve({ log, operatingSystem, appearance, openWindows });
+    resolve({ log, eraseState, operatingSystem, appearance, openWindows });
   });
   Promise.all([windowsReading, app.whenReady()])
-    .then(async ([{ log, operatingSystem, appearance, openWindows }]) => {
+    .then(async ([{ log, eraseState, operatingSystem, appearance, openWindows }]) => {
       const installLocation: InstallLocation = {
         isPackaged: app.isPackaged,
         mainBundleFolder: import.meta.dirname,
@@ -295,6 +303,20 @@ function startApplication(): void {
       };
       // First, so a launch this build cannot play stops before anything is installed.
       const fixtureLaunch = await resolveFixtureLaunch();
+
+      // One table of the file tokens handed to the pages: the native members mint them and the
+      // daemon relay swaps them for paths.
+      const filePathRefs = new FilePathRefs();
+      // The pictures pasted into the composer: the native member writes them, and the daemon
+      // relay removes each once the service has copied it.
+      const pastedImages = new PastedImages({
+        folder: path.join(app.getPath("userData"), PASTED_IMAGES_FOLDER_NAME),
+        filePathRefs,
+        log,
+      });
+      if (typeof eraseState === "object") {
+        await completeDesktopErase(DAEMON_DATA_FOLDER, eraseState, log, pastedImages);
+      }
 
       // Test builds only, and only when the harness asked: the system's activation policy for an
       // app that never activates must be in place before the first reveal could activate it.
@@ -343,16 +365,6 @@ function startApplication(): void {
           log.write({ level: "warning", source: "main/presence-heartbeat", message });
         },
       });
-      // One table of the file tokens handed to the pages: the native members mint them and the
-      // daemon relay swaps them for paths.
-      const filePathRefs = new FilePathRefs();
-      // The pictures pasted into the composer: the native member writes them, and the daemon
-      // relay removes each once the service has copied it.
-      const pastedImages = new PastedImages({
-        folder: path.join(app.getPath("userData"), PASTED_IMAGES_FOLDER_NAME),
-        filePathRefs,
-        log,
-      });
       const previewPages = new PreviewPages({
         link: daemonLink,
         windows: openWindows,
@@ -377,7 +389,13 @@ function startApplication(): void {
         backups: offlineBackups(serviceProgram, process.env),
         link: daemonLink,
         helper: helperProcess,
-        finishErase: (result, exit) => finishDesktopErase(result, exit, DAEMON_DATA_FOLDER, log),
+        prepareErase: async () => {
+          await log.drain();
+          if (readEraseState(DAEMON_DATA_FOLDER) !== "present") {
+            throw new Error("Reopen the app to finish clearing the previous data first.");
+          }
+        },
+        finishErase: (result, exit) => finishDesktopErase(result, exit, DAEMON_DATA_FOLDER),
         startService:
           __TEST_TIER_BUILD__ && process.env[EXTERNALLY_MANAGED_SERVICE_ENV] === "1"
             ? undefined
@@ -539,10 +557,8 @@ function startApplication(): void {
       // reported to stderr.
       console.error("[ai-sidekicks/desktop] startup failed:", startupFailure);
       try {
-        const startupLog =
-          "log" in mainLogOpening
-            ? mainLogOpening.log
-            : createMainDiagnosticLog(app.getPath("logs"), DAEMON_DATA_FOLDER);
+        if ("failure" in mainLogOpening) return;
+        const startupLog = mainLogOpening.log;
         startupLog.write({
           level: "error",
           source: "main/index",

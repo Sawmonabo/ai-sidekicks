@@ -66,32 +66,35 @@ where
 {
     let place = &distribution.place;
     let distro = place.distro.as_str();
+    let installed = storage.store.installed(place.clone()).await?;
     let source = private_source(&storage.data, storage.is_isolated).await?;
     let bound = if distribution.is_running {
         READY_DEADLINE
     } else {
         COLD_DEADLINE
     };
-    let profile = timeout(bound, prepare(spawner, distro, &source)).await??;
-    let archive = archive(&profile.library).await?;
+    let previous_home = installed
+        .as_ref()
+        .map_or("", |runtime| runtime.home.as_str());
+    let profile = timeout(bound, prepare(spawner, distro, &source, previous_home)).await??;
     let mount = format!("{}/{DAEMON_DATA_FOLDER_NAME}/{MOUNT_FOLDER}", profile.home);
     let action = if profile.mounted { "verify" } else { "mount" };
     mount_private(spawner, distro, &source, &profile, &mount, action).await?;
-    let installed = storage.store.installed(place.clone()).await?;
-    let current = InstalledRuntime {
-        version: storage.version.clone(),
-        digest: archive.digest.clone(),
-        home: profile.home.clone(),
-    };
-    let replacing = installed.as_ref() != Some(&current);
-    let previous = installed.filter(|old| old.home == current.home && old.digest != current.digest);
-    let folder = runtime_folder(&current);
-    if replacing {
-        storage.store.record(place.clone(), None).await?;
-    }
-    // The first script also checks an existing payload, so a reset distribution can recover
-    // even when the host's installation record still matches the release.
+    // Digest folders are immutable. Keep the last working record through every failed step,
+    // including cancellation while the distribution starts.
+    let archive = archive(&profile.library).await;
+    let previous = installed.as_ref().filter(|old| match &archive {
+        Ok(archive) => old.digest != archive.digest,
+        Err(_) => old.version != storage.version,
+    });
     let attempt = async {
+        let archive = archive?;
+        let current = InstalledRuntime {
+            version: storage.version.clone(),
+            digest: archive.digest.clone(),
+            home: profile.home.clone(),
+        };
+        let folder = runtime_folder(&current);
         let bytes = fs::metadata(&archive.path).await?.len();
         let copy_time = Duration::from_secs(bytes.div_ceil(4 * 1024 * 1024));
         timeout(
@@ -100,15 +103,22 @@ where
         )
         .await??;
         let (child, executable) = start(spawner, distro, &current).await?;
-        handshake(child, executable, current.version.clone()).await
+        let channel = handshake(child, executable, current.version.clone()).await?;
+        Ok::<_, io::Error>((channel, current))
     }
     .await;
-    let (channel, ready, keep, rollback) = match (attempt, previous.as_ref()) {
-        (Ok(channel), previous) => (channel, &current, previous, None),
-        (Err(error), None) => return Err(error),
+    match (attempt, previous) {
+        (Ok((channel, current)), previous) => {
+            timeout(READY_DEADLINE, select(spawner, distro, &current, previous)).await??;
+            if installed.as_ref() != Some(&current) {
+                storage.store.record(place.clone(), current).await?;
+            }
+            Ok((channel, None))
+        }
+        (Err(error), None) => Err(error),
         (Err(error), Some(previous)) => {
             tracing::warn!(
-                %distro, error = &error as &dyn std::error::Error, version = current.version.as_str(),
+                %distro, error = &error as &dyn std::error::Error, version = storage.version.as_str(),
                 fallback = previous.version.as_str(), "the new WSL runtime did not start"
             );
             let reason = if error.kind() == io::ErrorKind::TimedOut {
@@ -122,7 +132,7 @@ where
                     .collect()
             };
             let rollback = DaemonWslRollback {
-                attempted: current.version.clone(),
+                attempted: storage.version.clone(),
                 restored: previous.version.clone(),
                 reason: BoundedText::new(reason).unwrap_or_else(|| {
                     BoundedText::new("The new version did not start.".to_owned())
@@ -147,21 +157,10 @@ where
             .await??;
             let (child, executable) = start(spawner, distro, previous).await?;
             let channel = handshake(child, executable, previous.version.clone()).await?;
-            (channel, previous, Some(&current), Some(rollback))
+            timeout(READY_DEADLINE, select(spawner, distro, previous, None)).await??;
+            Ok((channel, Some(rollback)))
         }
-    };
-    timeout(
-        READY_DEADLINE,
-        select(spawner, distro, ready, keep, replacing),
-    )
-    .await??;
-    if replacing {
-        storage
-            .store
-            .record(place.clone(), Some(ready.clone()))
-            .await?;
     }
-    Ok((channel, rollback))
 }
 
 fn runtime_folder(runtime: &InstalledRuntime) -> String {
@@ -199,13 +198,12 @@ async fn select(
     distro: &str,
     current: &InstalledRuntime,
     previous: Option<&InstalledRuntime>,
-    replacing: bool,
 ) -> io::Result<()> {
     let folder = runtime_folder(current);
-    let previous = previous.map(runtime_folder).unwrap_or_default();
+    let previous = previous.map(runtime_folder);
     let mut parameters = vec![current.home.as_str(), folder.as_str()];
-    if replacing {
-        parameters.push(&previous);
+    if let Some(previous) = previous.as_deref() {
+        parameters.push(previous);
     }
     script(spawner, distro, SELECT, &parameters).await?;
     Ok(())
@@ -279,7 +277,12 @@ async fn run_script(
     String::from_utf8(bytes).map_err(invalid_data)
 }
 
-async fn prepare(spawner: &Spawner, distro: &str, source: &Source) -> io::Result<Profile> {
+async fn prepare(
+    spawner: &Spawner,
+    distro: &str,
+    source: &Source,
+    previous_home: &str,
+) -> io::Result<Profile> {
     let output = script(
         spawner,
         distro,
@@ -291,6 +294,7 @@ async fn prepare(spawner: &Spawner, distro: &str, source: &Source) -> io::Result
             &source.owner,
             BACKUP_DATABASE_FILE_NAME,
             BACKUP_DEFAULT_FOLDER_NAME,
+            previous_home,
         ],
     )
     .await?;
@@ -379,7 +383,7 @@ pub(in crate::wsl) async fn remove_storage(
     home: &str,
     data: &Path,
     is_isolated: bool,
-    action: StorageRemoval,
+    action: StorageRemoval<'_>,
 ) -> io::Result<()> {
     let distro = place.distro.as_str();
     if !valid_name(distro) {
@@ -396,7 +400,7 @@ pub(in crate::wsl) async fn remove_storage(
         home,
         match action {
             StorageRemoval::Uninstall => "uninstall",
-            StorageRemoval::Erase => "erase",
+            StorageRemoval::Erase { .. } => "erase",
         },
         BACKUP_DATABASE_FILE_NAME,
         BACKUP_DEFAULT_FOLDER_NAME,
@@ -415,6 +419,17 @@ pub(in crate::wsl) async fn remove_storage(
     }
     let mut removal = args.to_vec();
     removal.push("remove");
+    if let StorageRemoval::Erase {
+        folders,
+        backup_lock,
+        workspaces,
+    } = action
+    {
+        removal.push(backup_lock);
+        removal.push(workspaces);
+        removal.extend(folders.iter().map(String::as_str));
+        removal.push("private");
+    }
     timeout(COLD_DEADLINE, script(spawner, distro, REMOVE, &removal)).await??;
     Ok(())
 }

@@ -9,14 +9,18 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{VolumeId, read_volume, real_path, remove_tree};
-use sidekicks_std::missing_entry::is_gone;
+use sidekicks_contracts::wire::id::UuidTextForm;
+use sidekicks_platforms::{
+    VolumeId, check_no_nested_mounts, entry_identity, is_owned_by_user, read_volume, real_path,
+    remove_regular_file, volume_user_folder_name,
+};
+use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 
 use crate::checkpoints::store::shadows::VolumeFolder;
 
 /// The data folder's folder that holds, per session, the clones a restore brought back from other
 /// volumes.
-const RESTORED_CLONES_SEGMENT: &str = "restored-clones";
+pub const RESTORED_CLONES_SEGMENT: &str = "restored-clones";
 
 /// Whether a session's folder on another volume can be reached.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +52,22 @@ pub fn read_volume_folder_state(folder: &VolumeFolder) -> io::Result<VolumeFolde
     read_state(&mut NativeVolumeFolderFiles, folder)
 }
 
-/// Removes `folder` and everything in it when its volume is mounted, then its user folder when
-/// nothing else is left in it; a folder already gone is removed. Removes nothing when the volume
-/// is absent, as [`read_volume_folder_state`] reads it. Blocks on the file system. Fails as that
-/// read does, and with the removals' errors.
+/// Removes the session's clones on a mounted volume, then both folders if empty.
+/// Rejects paths outside the current user's volume folder and leaves unknown entries intact.
 pub fn remove_volume_folder(folder: &VolumeFolder) -> io::Result<VolumeFolderRemoval> {
+    let path = Path::new(folder.folder.as_str());
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid session folder on a volume");
+    let user_folder = path.parent().ok_or_else(invalid)?;
+    if !path.is_absolute()
+        || !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| SessionId::new(name).is_ok())
+        || user_folder.file_name().and_then(|name| name.to_str())
+            != Some(volume_user_folder_name()?.as_str())
+    {
+        return Err(invalid());
+    }
     remove_folder(&mut NativeVolumeFolderFiles, folder)
 }
 
@@ -88,8 +103,8 @@ trait VolumeFolderFiles {
     /// The id of the volume holding `path`, read from its real path.
     fn read_volume_id(&mut self, path: &Path) -> io::Result<VolumeId>;
 
-    /// Removes `path` and everything under it; a path already gone is `Ok`.
-    fn remove_tree(&mut self, path: &Path) -> io::Result<()>;
+    /// Removes the session's clones, then the empty folder.
+    fn remove_clones(&mut self, path: &Path) -> io::Result<()>;
 
     /// Removes the folder at `path` only when it is empty.
     fn remove_empty_folder(&mut self, path: &Path) -> io::Result<()>;
@@ -107,11 +122,35 @@ impl VolumeFolderFiles for NativeVolumeFolderFiles {
         Ok(read_volume(&real_path(path)?)?.id)
     }
 
-    fn remove_tree(&mut self, path: &Path) -> io::Result<()> {
-        remove_tree(path)
+    fn remove_clones(&mut self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().expect("the volume folder was checked");
+        if real_path(path)? != path || !is_owned_by_user(parent)? || !is_owned_by_user(path)? {
+            return Err(io::Error::other(
+                "the session's folder on a volume changed owners or paths",
+            ));
+        }
+        check_no_nested_mounts(path)?;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file()
+                && name
+                    .to_str()
+                    .is_some_and(|name| UuidTextForm::new(name).is_ok())
+            {
+                remove_regular_file(path, Path::new(&name)).none_if_missing()?;
+            }
+        }
+        fs::remove_dir(path)
     }
 
     fn remove_empty_folder(&mut self, path: &Path) -> io::Result<()> {
+        if !entry_identity(path)?.is_folder || real_path(path)? != path || !is_owned_by_user(path)?
+        {
+            return Err(io::Error::other(
+                "the user folder on a volume changed owners or paths",
+            ));
+        }
         fs::remove_dir(path)
     }
 }
@@ -167,7 +206,7 @@ fn remove_folder(
     };
     let path = Path::new(folder.folder.as_str());
     if is_present {
-        files.remove_tree(path)?;
+        files.remove_clones(path)?;
     }
     let user_folder = path
         .parent()
@@ -240,7 +279,7 @@ mod tests {
             }
         }
 
-        fn remove_tree(&mut self, path: &Path) -> io::Result<()> {
+        fn remove_clones(&mut self, path: &Path) -> io::Result<()> {
             self.removals.push(Removal::Tree(path.to_path_buf()));
             Ok(())
         }

@@ -69,7 +69,7 @@ mod unreadable_record;
 
 /// The folder under the daemon's data folder every Codex service the daemon starts runs in, empty,
 /// since Codex takes its process folder as the project when a request names none.
-const CODEX_SERVICE_WORKING_FOLDER: &str = "codex-service";
+pub(crate) const CODEX_SERVICE_WORKING_FOLDER: &str = "codex-service";
 
 /// The most conversations one `thread/loaded/list` page answers.
 const LOADED_THREADS_PAGE_LIMIT: u32 = 100;

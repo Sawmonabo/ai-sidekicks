@@ -39,7 +39,7 @@ use crate::transport::socket::{CodexSocketWait, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// The folder under the daemon's data folder that holds the runs' scratch folder.
-const CALIBRATION_FOLDER_NAME: &str = "codex-calibration";
+pub(crate) const CALIBRATION_FOLDER_NAME: &str = "codex-calibration";
 
 /// The scratch folder every run takes in turn, inside the calibration folder.
 const SCRATCH_FOLDER_NAME: &str = "run";

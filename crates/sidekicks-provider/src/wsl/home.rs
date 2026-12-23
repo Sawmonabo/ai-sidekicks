@@ -223,6 +223,23 @@ impl fmt::Debug for GuestHome {
 }
 
 impl GuestHome {
+    /// Checks this distribution's local and mounted account folders before using a shared
+    /// sign-in. An unfinished or removed account need not have a local folder or registry row.
+    pub async fn check_account_home(
+        &self,
+        spawner: &Spawner,
+        provider: &ProviderDescriptor,
+        account: &ProviderAccountId,
+    ) -> Result<(), DriverError> {
+        let request = Request::CheckAccountHome {
+            provider: provider.provider_id(),
+            account: account.clone(),
+        };
+        wsl::request::<()>(spawner, &self.place, &request)
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
     /// The host spelling of a guest path, for readers which open a file from the daemon.
     pub fn host_path(&self, path: &Path) -> PathBuf {
         wsl::host_path(Some(&self.place), path)

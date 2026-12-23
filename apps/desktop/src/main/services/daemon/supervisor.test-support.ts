@@ -351,6 +351,7 @@ export function supervisorOverScriptedService(isExternallyManaged = false): Supe
     link,
     helper: service.helper,
     startService: isExternallyManaged ? undefined : service.startService,
+    prepareErase: vi.fn(async () => undefined),
     finishErase: vi.fn(),
     readServiceStatus: service.readServiceStatus,
     log,

@@ -336,6 +336,12 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // Each agent's user-scope memory, which every account's agents share with the daemon's own.
     account_home_memory_folder: Some(&["agent-memory"]),
     switching_home_folder: None,
+    storage_folders: &[
+        "claude",
+        "terminal-plugins",
+        crate::lifecycle::controls::CLAUDE_CAPABILITY_READ_FOLDER,
+        crate::mcp::project_servers::config_switch::CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER,
+    ],
     // The sign-in's own folder, which `CLAUDE_SECURESTORAGE_CONFIG_DIR` names.
     account_home_credential_store_folder: &["store"],
     shell_prefix_command: Some(CLAUDE_SHELL_PREFIX_COMMAND),

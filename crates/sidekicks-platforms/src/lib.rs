@@ -624,7 +624,8 @@ pub use tool_memory_cap::{ToolMemoryCap, limit_tool_memory, tool_memory_cap_enfo
 #[cfg(not(target_os = "linux"))]
 pub use user_namespace::can_create_user_namespace;
 pub use volume::{
-    NotAVolumeId, Volume, VolumeId, VolumeIdentity, create_volume_folder, read_volume_identity,
+    NotAVolumeId, Volume, VolumeId, VolumeIdentity, check_no_nested_mounts, create_volume_folder,
+    read_volume_identity, volume_user_folder_name,
 };
 pub use wake_helper::message::{UnknownWakeMessage, WakeRefusal, WakeReply, WakeRequest};
 #[cfg(not(target_os = "macos"))]
