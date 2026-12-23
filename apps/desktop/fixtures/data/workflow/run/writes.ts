@@ -204,9 +204,10 @@ export function withoutWait(
     resumeAt: _resume,
     waitDeadlineAt: _deadline,
     question: _question,
+    prompt: _prompt,
     processExit: _exit,
     ...rest
-  } = step;
+  }: WorkflowStep & { prompt?: string } = step;
   return { ...rest, status };
 }
 

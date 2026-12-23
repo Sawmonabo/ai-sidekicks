@@ -169,6 +169,12 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
     json_extract(context.review_pauses_json, '$."' || step.execution_index || '"') AS review_pause_json,
     child.id AS child_run_id, agents.configuration AS resolved_configuration,
     answers.kind AS answer_kind, answers.at AS answer_at,
+    CASE WHEN step.wait_cause IN ('approval', 'form') THEN (
+      SELECT asked.payload -> '$.prompt' FROM session_events AS asked
+      WHERE asked.session_id = selected.run_session_id AND asked.workflow_run_id = selected.run_id
+        AND asked.type = 'workflow.phase.suspended'
+        AND json_extract(asked.payload, '$.waitId') = step.wait_id
+      ORDER BY asked.sequence DESC LIMIT 1) END AS person_prompt,
     CASE WHEN step.wait_cause = 'reply' THEN (
       SELECT json_object('questionId', json_extract(question.payload, '$.questionId'),
           'waitId', step.wait_id,

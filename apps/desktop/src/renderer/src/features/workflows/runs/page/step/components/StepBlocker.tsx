@@ -1,3 +1,5 @@
+import { useId } from "react";
+
 import type { WorkflowNodeKindId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
@@ -41,6 +43,7 @@ export interface StepBlockerProps {
 export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
   const { run, step } = props;
   const clockLocale = useClockLocale();
+  const promptId = useId();
   const { reviewPause } = step;
   const { receipt, isWindowClock, holdDaemonAnswer } = useStepAnswer(
     step,
@@ -67,8 +70,13 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
   switch (step.waitCause) {
     case "approval":
       return (
-        <div className="meridian-workflow-step__approval">
-          <WaitingEyebrow words="Waiting for you" />
+        <div className="meridian-workflow-step__approval" role="group" aria-labelledby={promptId}>
+          <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
+            Waiting for you
+          </span>
+          <p className="meridian-workflow-step__prompt" id={promptId}>
+            {step.prompt}
+          </p>
           <ApprovalAnswer step={step} bridge={props.bridge} onAnswered={holdDaemonAnswer} />
           {reviewPause === undefined ? null : (
             <OpenInReview
@@ -115,12 +123,4 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
     case undefined:
       return null;
   }
-}
-
-function WaitingEyebrow(props: { readonly words: string }): React.JSX.Element {
-  return (
-    <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
-      {props.words}
-    </span>
-  );
 }

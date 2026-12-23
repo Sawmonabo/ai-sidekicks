@@ -53,6 +53,8 @@
 
 .meridian-workflow-step__prompt {
   margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-size: var(--meridian-text-sm);
   color: var(--meridian-text);
 }

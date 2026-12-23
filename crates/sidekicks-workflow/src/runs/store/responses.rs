@@ -253,7 +253,7 @@ pub(super) fn step_response(
 ) -> Result<WorkflowStep, ReadError> {
     macro_rules! record {
         ($record:ident, $account:expr, $resume:expr, $deadline:expr, $question:expr,
-            $process:expr, $resolution:expr $(, $cause:expr)?) => {
+            $process:expr, $resolution:expr $(, $name:ident: $value:expr)?) => {
             $record {
                 workflow_run_id: step.workflow_run_id,
                 node_id: step.node_id,
@@ -277,7 +277,7 @@ pub(super) fn step_response(
                 total_memory_wait_ms: step.total_memory_wait_ms,
                 wait_account: $account, resume_at: $resume, wait_deadline_at: $deadline,
                 question: $question, process_exit: $process, resolution: $resolution,
-                $(wait_cause: $cause,)?
+                $($name: $value,)?
             }
         };
     }
@@ -291,7 +291,7 @@ pub(super) fn step_response(
                 None,
                 None,
                 step.resolution,
-                None
+                wait_cause: None
             )
         };
     }
@@ -326,24 +326,23 @@ pub(super) fn step_response(
                         None
                     ))
                 }
-                WorkflowWaitCause::Approval => WorkflowWaitingStep::Approval(record!(
-                    WorkflowPersonWaitingStep,
-                    None,
-                    None,
-                    step.wait_deadline_at,
-                    None,
-                    None,
-                    None
-                )),
-                WorkflowWaitCause::Form => WorkflowWaitingStep::Form(record!(
-                    WorkflowPersonWaitingStep,
-                    None,
-                    None,
-                    step.wait_deadline_at,
-                    None,
-                    None,
-                    None
-                )),
+                cause @ (WorkflowWaitCause::Approval | WorkflowWaitCause::Form) => {
+                    let waiting = record!(
+                        WorkflowPersonWaitingStep,
+                        None,
+                        None,
+                        step.wait_deadline_at,
+                        None,
+                        None,
+                        None,
+                        prompt: step.person_prompt.ok_or(ReadError::Invalid("missing wait prompt"))?
+                    );
+                    if cause == WorkflowWaitCause::Approval {
+                        WorkflowWaitingStep::Approval(waiting)
+                    } else {
+                        WorkflowWaitingStep::Form(waiting)
+                    }
+                }
                 WorkflowWaitCause::Reply => WorkflowWaitingStep::Reply(record!(
                     WorkflowReplyWaitingStep,
                     None,
@@ -372,7 +371,7 @@ pub(super) fn step_response(
             None,
             step.process_exit,
             step.resolution,
-            None
+            wait_cause: None
         )),
         WorkflowStepStatus::Pending => WorkflowStep::Pending(settled!()),
         WorkflowStepStatus::Running => WorkflowStep::Running(settled!()),

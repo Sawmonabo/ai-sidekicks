@@ -45,7 +45,7 @@ export function ApprovalAnswer(props: {
     },
   });
   return (
-    <div className="meridian-workflow-step__answer" role="group" aria-label="Answer this approval">
+    <div className="meridian-workflow-step__answer">
       <ActionButton
         disabled={isSending}
         onClick={() => {

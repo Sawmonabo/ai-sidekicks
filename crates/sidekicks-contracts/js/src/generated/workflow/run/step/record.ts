@@ -676,6 +676,10 @@ export type WorkflowStep =
            */
           totalMemoryWaitMs: number;
           /**
+           * The prompt as evaluated for this wait.
+           */
+          prompt: string;
+          /**
            * Never present: only an account wait names an account.
            */
           waitAccount?: never;
@@ -785,6 +789,10 @@ export type WorkflowStep =
            * every hold; `0` where it was never held.
            */
           totalMemoryWaitMs: number;
+          /**
+           * The prompt as evaluated for this wait.
+           */
+          prompt: string;
           /**
            * Never present: only an account wait names an account.
            */

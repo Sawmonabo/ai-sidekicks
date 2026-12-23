@@ -90,6 +90,7 @@ import {
 } from "./run/records.js";
 import {
   WORKFLOW_FIX_SESSION,
+  WORKFLOW_FORM_PROMPT,
   WORKFLOW_OWN_SESSION,
   WORKFLOW_SPENT_ACCOUNT,
   type WorkflowRunRecord,
@@ -507,7 +508,7 @@ function answerFormRead(
   const formState = readMember(lastDraft, "formState");
   const paths = readMember(lastDraft, "paths");
   return {
-    prompt: "Write the release notes for this version.",
+    prompt: WORKFLOW_FORM_PROMPT,
     fields: [
       { id: "version", label: "Version", type: "string", required: true },
       {

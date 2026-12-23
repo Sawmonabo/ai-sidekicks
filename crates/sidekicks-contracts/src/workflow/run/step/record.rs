@@ -541,6 +541,8 @@ workflow_step! {
     /// A step waiting on a person's approval or form: where the node sets a `Timeout`, the instant
     /// the wait gives up.
     pub struct WorkflowPersonWaitingStep {
+        /// The prompt as evaluated for this wait.
+        pub prompt: ComposedText,
         /// Never present: only an account wait names an account.
         #[serde(
             default,

@@ -566,6 +566,10 @@
   align-items: flex-start;
 }
 
+.meridian-workflow-step__approval .meridian-workflow-step__prompt {
+  flex-basis: 100%;
+}
+
 .meridian-workflow-step__tabs {
   display: flex;
   gap: var(--meridian-space-1);

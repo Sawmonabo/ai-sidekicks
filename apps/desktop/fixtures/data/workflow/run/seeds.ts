@@ -50,6 +50,9 @@ import { WORK_ACCOUNT } from "../../settings/providers.js";
 import { minutesAgo } from "../clock.js";
 import { SAVED_WORKFLOWS, workflowVersionIdOf } from "../definitions.js";
 
+/** The release form asks the same question on the waiting step and in the form read. */
+export const WORKFLOW_FORM_PROMPT = "Write the release notes for this version.";
+
 /** The session every unattended run of these workflows lives in. */
 export const WORKFLOW_OWN_SESSION = "019b7a00-0280-75e5-8510-ada11a5a3001" as SessionId;
 
@@ -174,6 +177,7 @@ type StepStatus = WorkflowStep extends infer Arm
         | "resumeAt"
         | "waitDeadlineAt"
         | "question"
+        | ("prompt" & keyof Arm)
         | "processExit"
         | "resolution"
       >
@@ -223,9 +227,14 @@ function statusOfStep(seed: StepSeed): StepStatus {
       }
       return { status: "waiting", waitCause: "reply", question: seed.question, ...deadline };
     case "approval":
-      return { status: "waiting", waitCause: "approval", ...deadline };
+      return {
+        status: "waiting",
+        waitCause: "approval",
+        prompt: "Approve this release?",
+        ...deadline,
+      };
     case "form":
-      return { status: "waiting", waitCause: "form", ...deadline };
+      return { status: "waiting", waitCause: "form", prompt: WORKFLOW_FORM_PROMPT, ...deadline };
     case "chain":
       return { status: "waiting", waitCause: "chain" };
     default:

@@ -194,8 +194,8 @@ const WAITING_STEPS: readonly (readonly [string, Readonly<Record<string, unknown
       },
     },
   ],
-  ["approval", { waitCause: "approval" }],
-  ["form", { waitCause: "form" }],
+  ["approval", { waitCause: "approval", prompt: "Approve the release?" }],
+  ["form", { waitCause: "form", prompt: "Enter a version." }],
   ["chain", { waitCause: "chain" }],
 ];
 

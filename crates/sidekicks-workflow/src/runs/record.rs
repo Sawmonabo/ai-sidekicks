@@ -149,6 +149,8 @@ pub(crate) struct StoredWorkflowStep {
     pub(crate) resume_at: Option<WireInstant>,
     /// The instant a wait on a person gives up, where its `Timeout` set one.
     pub(crate) wait_deadline_at: Option<WireInstant>,
+    /// The evaluated approval or form prompt for the open wait.
+    pub(crate) person_prompt: Option<ComposedText>,
     /// The number of items on each output, from the engine's settlement.
     pub(crate) output_item_counts: Vec<SafeInt<0>>,
     /// The configuration the queue admitted for this agent attempt.
@@ -550,6 +552,7 @@ pub(crate) fn stored_step_from_row(
         })?,
         process_exit: optional_json_column(row, "process_exit_json")?,
         review_pause: optional_json_column(row, "review_pause_json")?,
+        person_prompt: optional_json_column(row, "person_prompt")?,
         question: optional_json_column(row, "reply_question")?,
         resolution: step_resolution(row)?,
     })
