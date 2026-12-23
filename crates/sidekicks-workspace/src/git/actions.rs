@@ -80,7 +80,7 @@ enum Kind {
     Commit,
     Push,
     Pull,
-    Create,
+    Create(&'static str),
 }
 
 impl Checkout {
@@ -144,7 +144,10 @@ impl Checkout {
                 if original_steps.map_or(!branch.pushed, |count| count == 2) {
                     step(Kind::Push, push()?);
                 }
-                step(Kind::Create, host.create_command(&branch.head, form_values));
+                step(
+                    Kind::Create(host.create_action()),
+                    host.create_command(&branch.head, form_values),
+                );
             }
         }
         let commands = steps
@@ -207,7 +210,7 @@ impl Plan {
 
     /// The folder identity shared by all sessions working in this checkout.
     pub fn folder(&self) -> (Option<&Place>, &Path) {
-        (self.checkout.place.as_ref(), &self.checkout.root)
+        self.checkout.folder()
     }
 
     /// The session receiving this action's events.
@@ -222,8 +225,7 @@ impl Plan {
             Kind::Commit | Kind::Stage => "Commit",
             Kind::Push => "Push",
             Kind::Pull => "Pull",
-            Kind::Create if step.command[0] == "glab" => "Open merge request",
-            Kind::Create => "Open pull request",
+            Kind::Create(name) => name,
         };
         NonEmptyText::new(action.to_owned()).expect("every action has a name")
     }
@@ -236,7 +238,7 @@ impl Plan {
             .map(String::as_str)
             .collect::<Vec<_>>();
         let checkout = &self.checkout;
-        if matches!(step.kind, Kind::Create) {
+        if matches!(step.kind, Kind::Create(_)) {
             let host = checkout
                 .hosting()
                 .await
@@ -305,7 +307,7 @@ impl Plan {
                 commit_id: GitObjectId::new(checkout.read(&["rev-parse", "HEAD"]).await?)
                     .ok_or(ActionError::Invalid)?,
             },
-            Kind::Create => {
+            Kind::Create(_) => {
                 let host = checkout.hosting().await?;
                 let created = host.created(branch.as_str(), output).await?;
                 GitSettledPayload::PullRequestOpened {

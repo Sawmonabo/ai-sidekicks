@@ -8,6 +8,7 @@
 // cleared waits here the same way, so the session's composer draws it whenever it is in view,
 // until the person's next key or edit in its line or its next act.
 
+import type { FilePathRef } from "#shared/preload-api.js";
 import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
@@ -17,6 +18,15 @@ import type { UnansweredSend } from "./sent-messages.js";
 import type { HeldValues } from "./held-values.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+
+/** An explicit checkout comparison from the composer, the held notes, or an open request. */
+export type ReviewDestination =
+  | {
+      readonly value: GitDiffReadResponse;
+      readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
+    }
+  | "notes"
+  | { readonly requestNumber: number };
 
 /**
  * What a send took out of the held draft: the extras it carried, the staged files they name, and
@@ -98,7 +108,7 @@ export interface ComposerRequestHandlers {
  */
 export class ComposerRequests {
   readonly #reviewChanges = new Emitter<void>("checkout review");
-  #review: GitDiffReadResponse | undefined;
+  #review: ReviewDestination | undefined;
 
   /** The visible transcript resolves commands in the same window as the composer. */
   public transcript:
@@ -127,14 +137,14 @@ export class ComposerRequests {
   /** Watch which waiting message the draft is editing, and the late refusal. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
-  /** Hand the comparison that opened Review to the mounted or next pane. */
-  public review(changes: GitDiffReadResponse): void {
+  /** Hand the comparison or Notes tab that opened Review to the mounted or next pane. */
+  public review(changes: ReviewDestination): void {
     this.#review = changes;
     this.#reviewChanges.emit();
   }
 
   /** Consume the pending comparison exactly once, leaving reloads to ask the daemon. */
-  public takeReview(): GitDiffReadResponse | undefined {
+  public takeReview(): ReviewDestination | undefined {
     const changes = this.#review;
     this.#review = undefined;
     return changes;

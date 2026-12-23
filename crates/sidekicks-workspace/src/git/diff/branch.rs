@@ -10,8 +10,8 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
-use super::{DiffError, FilePatch, OPTIONS, files};
-use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use super::{DiffError, FilePatch, OPTIONS, files, one_id};
+use crate::git::process::{GitCall, GitRunner, background_read};
 use crate::git::worktree::reads::{
     read_branch_figures, read_current_branch, read_remote_default_branch,
 };
@@ -34,23 +34,12 @@ pub struct BranchPair {
 
 /// Changes and the full commit picker even when one commit is selected.
 pub struct BranchChanges {
+    /// The merge base or first parent that the files were compared against.
+    pub base_commit_id: GitObjectId,
     /// Newest first, each with its run if named by the commit.
     pub history: Vec<(DiffCommit, Option<RunId>)>,
     /// Changes since the fork point or since the selected commit's parent.
     pub files: Vec<FilePatch>,
-}
-
-async fn one_id(
-    git: &GitRunner,
-    place: Option<&Place>,
-    root: &Path,
-    args: &[&str],
-) -> Result<GitObjectId, DiffError> {
-    let answer = git
-        .run(place, GitCall::read(background_read(root, args)))
-        .await?;
-    GitObjectId::new(std::str::from_utf8(&strip_line_end(answer.stdout))?.to_owned())
-        .ok_or(DiffError::Incomplete)
 }
 
 async fn commit(
@@ -197,8 +186,57 @@ pub async fn read_branch(
     let changes = git
         .run(place, GitCall::read(background_read(root, &arguments)))
         .await?;
+    let mut files = files(&changes.stdout)?;
+    if !files.is_empty()
+        && to == head
+        && super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit)
+    {
+        super::editor::offer_paths(git, place, root, &mut files).await?;
+        retain_matching_blobs(git, place, root, &mut files).await?;
+    }
     Ok(BranchChanges {
+        base_commit_id: from,
         history,
-        files: files(&changes.stdout)?,
+        files,
     })
+}
+
+// Ask Git for the actual working blobs, including any clean filters. Index metadata alone
+// can miss local edits in files marked assume-unchanged.
+async fn retain_matching_blobs(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    files: &mut [FilePatch],
+) -> Result<(), DiffError> {
+    let mut input = Vec::new();
+    for file in files.iter().filter(|file| file.open_path.is_some()) {
+        // --stdin-paths takes one C-quoted name per line, including names with a newline.
+        input.push(b'"');
+        for byte in file.path.bytes() {
+            match byte {
+                b'"' | b'\\' => input.extend([b'\\', byte]),
+                b'\n' => input.extend_from_slice(b"\\n"),
+                b'\r' => input.extend_from_slice(b"\\r"),
+                _ => input.push(byte),
+            }
+        }
+        input.extend([b'"', b'\n']);
+    }
+    if input.is_empty() {
+        return Ok(());
+    }
+    let call = GitCall::read(background_read(root, &["hash-object", "--stdin-paths"]));
+    let answer = git.run(place, call.with_input(input)).await?;
+    let mut ids = std::str::from_utf8(&answer.stdout)?.lines();
+    for file in files.iter_mut().filter(|file| file.open_path.is_some()) {
+        let id = ids.next().ok_or(DiffError::Incomplete)?;
+        if file.new_blob_id.as_ref().map(GitObjectId::as_str) != Some(id) {
+            file.open_path = None;
+        }
+    }
+    if ids.next().is_some() {
+        return Err(DiffError::Incomplete);
+    }
+    Ok(())
 }

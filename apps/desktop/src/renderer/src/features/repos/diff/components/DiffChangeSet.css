@@ -52,3 +52,30 @@
   flex: 1 1 auto;
   min-block-size: 0;
 }
+
+.meridian-diff-pane__measure {
+  position: absolute;
+  inline-size: 0;
+  block-size: 0;
+  visibility: hidden;
+  overflow: hidden;
+}
+
+.meridian-diff-pane__measure > span {
+  display: inline-block;
+  white-space: pre;
+  padding-inline: var(--meridian-space-3);
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-diff-pane__column {
+  position: relative;
+  display: flex;
+  flex: none;
+  min-inline-size: 0;
+}
+
+.meridian-diff-pane__column .meridian-diff-files {
+  inline-size: 100%;
+}

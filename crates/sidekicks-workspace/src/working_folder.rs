@@ -92,6 +92,15 @@ pub struct WorkingFolderRepository {
     pub checkout_root: Option<PathBuf>,
 }
 
+impl WorkingFolderRepository {
+    /// The session's own checkout, falling back to the mount for an in-place workspace.
+    pub fn checkout(&self) -> &std::path::Path {
+        self.checkout_root
+            .as_deref()
+            .unwrap_or(&self.repository_root)
+    }
+}
+
 /// Why a session's working folder could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkingFolderReadError {

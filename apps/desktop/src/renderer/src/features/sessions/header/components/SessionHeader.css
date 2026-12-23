@@ -28,6 +28,7 @@
   align-items: center;
   min-width: 0;
   min-height: 1lh;
+  margin-inline-end: auto;
 }
 
 .meridian-session-header__session-title {
@@ -44,8 +45,8 @@
   font-weight: 500;
 }
 
-.meridian-session-header__preview {
-  margin-inline-start: auto;
+.meridian-session-header__pane {
+  white-space: nowrap;
   color: var(--meridian-text);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
@@ -53,6 +54,13 @@
   padding: var(--meridian-space-1) var(--meridian-space-2);
   font: inherit;
 }
-.meridian-session-header__preview[aria-disabled="true"] {
+.meridian-session-header__pane[aria-disabled="true"] {
   color: var(--meridian-text-muted);
+}
+
+.meridian-session-header__added {
+  color: var(--meridian-diff-insert-sign);
+}
+.meridian-session-header__removed {
+  color: var(--meridian-diff-delete-sign);
 }

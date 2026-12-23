@@ -3,6 +3,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { ReviewAnnotations } from "../review.js";
 import type { DiffModel } from "../model.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
@@ -12,10 +13,12 @@ export function ComparisonChanges({
   state,
   readAgain,
   empty,
+  review,
 }: {
   readonly state: PushDrivenReadState<DiffModel>;
   readonly readAgain: () => void;
   readonly empty: string;
+  readonly review?: ReviewAnnotations;
 }): React.JSX.Element {
   const clock = useClock();
   if (state.kind === "not-loaded") {
@@ -31,7 +34,7 @@ export function ComparisonChanges({
         <Nothing
           kind="error"
           placement="block"
-          title="Couldn't load changes"
+          title={review ? "Couldn't load working folder" : "Couldn't load changes"}
           detail={refusalCause(state.refusal.code, state.refusal.reason, state.refusal.detail)}
           action={<TryAgainButton onPress={readAgain} />}
           attempt={state.refusal}
@@ -46,5 +49,5 @@ export function ComparisonChanges({
       </div>
     );
   }
-  return <DiffChangeSet diff={state.value} />;
+  return <DiffChangeSet diff={state.value} review={review} />;
 }

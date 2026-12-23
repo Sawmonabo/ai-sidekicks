@@ -49,6 +49,7 @@ pub(crate) enum Work {
     Managed(crate::managed::Task),
     Clone(crate::clone::storage::Task),
     Changes(crate::git::diff::working::Query),
+    ReviewFiles(PathBuf, Vec<FilesystemPath>),
     Translate(PathBuf),
     NativePath(PathBuf),
     List(MachineFolderListFolderRequest),
@@ -108,6 +109,11 @@ pub async fn serve(
             crate::git::apply::serve(git, &path, stream).await
         }
         Work::Git(command) => transport::serve(git, command, stream).await,
+        Work::ReviewFiles(root, paths) => {
+            require_absolute(&root)?;
+            let checks = crate::git::diff::editor::local_files(&root, paths).await?;
+            stream.reply(&checks).await
+        }
         Work::NativePath(path) => {
             require_absolute(&path)?;
             let (translated, account) = tokio::try_join!(

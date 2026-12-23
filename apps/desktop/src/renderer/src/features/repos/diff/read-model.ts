@@ -14,39 +14,47 @@ import type {
   TranscriptPatchListResponse,
 } from "@ai-sidekicks/contracts/transcript/operations";
 
+import type { FilePathRef } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
-import type { ComposerRequests } from "#renderer/store/session/composer-requests.js";
 import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
 import { parseUnifiedPatch, type ComparedStates } from "./patch-parse.js";
 
-/** Read one comparison, consuming a command's earlier read once when it supplied one. */
+/** A comparison refreshed by the window that owns it. */
 export function createComparisonRead(
   bridge: PlatformBridge,
   clock: Clock,
   request: GitDiffReadRequest,
-  requests?: ComposerRequests,
 ): PushDrivenRead<DiffModel> {
   return new PushDrivenRead({
     clock,
     origin: "review",
-    read: async (signal) =>
-      diffModelFromRead(
-        requests?.takeReview() ??
-          unwrapDaemonReply(await callDaemon(bridge, "git.diff.read", request, { signal })),
-      ),
-    subscribe: (signal) => requests?.onReview(signal) ?? (() => undefined),
+    read: async (signal) => {
+      const response = unwrapDaemonReply(
+        await callDaemon(bridge, "git.diff.read", request, { signal }),
+      );
+      return diffModelFromRead(response);
+    },
+    subscribe: () => () => undefined,
   });
 }
 
 /** The model one `git.diff.read` reply draws, its two ends named as the daemon named them. */
-export function diffModelFromRead(response: GitDiffReadResponse): DiffModel {
+export function diffModelFromRead(
+  response: GitDiffReadResponse,
+  fileRefs?: Readonly<Record<string, FilePathRef>>,
+): DiffModel {
   const comparedStates: ComparedStates = { baseRef: response.base, headRef: response.head };
   return {
     ...comparedStates,
-    files: response.files.map((file) => diffFileFromWire(file, comparedStates)),
+    baseCommitId: response.baseCommitId,
+    commits: response.commits,
+    files: response.files.map((file) => ({
+      ...diffFileFromWire(file, comparedStates),
+      fileRef: file.openPath ? fileRefs?.[file.openPath] : undefined,
+    })),
   };
 }
 
@@ -72,6 +80,9 @@ function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): D
   return {
     path: file.path,
     change: changeOf(file),
+    newestTurn: file.newestTurn,
+    workingBlobId: file.newBlobId ?? file.oldBlobId,
+    counts: { insertions: file.additions, deletions: file.deletions },
     ...(file.modeChanged === true ? { modeChanged: true } : {}),
     ...(file.binary === true ? { binary: true } : {}),
     ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),

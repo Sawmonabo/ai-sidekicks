@@ -3,8 +3,15 @@
 
 import "./DiffChangeSet.css";
 
-import { useMemo } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import type { ReviewAnnotations } from "../review.js";
 
+import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
+import { usePaneControls } from "#renderer/components/PaneFrame/usePaneControls.js";
+import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
+import { observeElementResize } from "#renderer/lib/element-resize.js";
+import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -18,32 +25,168 @@ import { useDiffModelViewState } from "../hooks/useDiffModelViewState.js";
 /** What one change set is drawn from. */
 export interface DiffChangeSetProps {
   readonly diff: DiffModel;
+  readonly review?: ReviewAnnotations | undefined;
 }
 
 /** The toolbar, changed-file list and rows of one diff, with the view state that diff owns. */
 export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
-  const { diff } = props;
+  const { diff, review } = props;
+  const content = useRef<HTMLDivElement>(null);
+  const columnId = useId();
+  const columnTitleId = useId();
+  const probe = useRef<HTMLSpanElement>(null);
+  const column = usePaneControls()?.fileColumn;
+  const [filesPreference, setFilesPreference] = useState<boolean>();
+  const [liveWidth, setLiveWidth] = useState<number>();
+  const [paneWidth, setPaneWidth] = useState(0);
+  const [defaultWidth, setDefaultWidth] = useState(0);
+  const rootSize = useRootFontSizePx();
+  const longestEntry = useMemo(
+    () =>
+      diff.files.reduce((longest, file) => {
+        const text = file.counts
+          ? `${file.path} +${file.counts.insertions} −${file.counts.deletions}`
+          : file.path;
+        return text.length > longest.length ? text : longest;
+      }, ""),
+    [diff],
+  );
+  useLayoutEffect(() => {
+    if (!content.current || !probe.current) return;
+    const releasePane = observeElementResize(content.current, ([entry]) => {
+      if (entry) setPaneWidth(entry.contentRect.width);
+    });
+    const releaseProbe = observeElementResize(probe.current, ([entry]) => {
+      if (entry) setDefaultWidth(entry.borderBoxSize[0]?.inlineSize ?? entry.contentRect.width);
+    });
+    return () => {
+      releasePane();
+      releaseProbe();
+    };
+  }, []);
+  const maximumPx = paneWidth * 0.3;
+  const minimumPx = Math.min(maximumPx, 8 * rootSize);
+  const sizePx = Math.min(maximumPx, Math.max(minimumPx, column?.widthPx ?? defaultWidth));
+  const measureColumn = useCallback(
+    () => ({ sizePx, minimumPx, maximumPx }),
+    [sizePx, minimumPx, maximumPx],
+  );
+  const autoFold = review !== undefined && paneWidth > 0 && paneWidth - sizePx < 28 * rootSize;
+  const showFiles = filesPreference ?? !autoFold;
+  const { value: folded, publish: setFolded } = useSubjectScopedState<ReadonlySet<string>>(
+    diff,
+    undefined,
+    () =>
+      new Set(
+        diff.files
+          .filter((file) =>
+            /(?:^|\/)(?:[^/]+\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb)$/iu.test(
+              file.path,
+            ),
+          )
+          .map((file) => file.path),
+      ),
+  );
+  const target = review?.target;
   const viewControls = useDiffViewControls();
   // The selected file and gap expansion belong to the model and are dropped with it, so a stale
   // selected path cannot narrow the rows to nothing. The split toggle is the pane's and is not
   // reset with them.
   const modelViewState = useDiffModelViewState(diff);
   const clock = useBridgeClock();
-  const { selectedFilePath } = modelViewState;
+  const { selectedFilePath, selectFilePath } = modelViewState;
+  useLayoutEffect(() => {
+    if (!target || !diff.files.some((file) => file.path === target.path)) return;
+    selectFilePath(target.path);
+    setFolded((previous) => {
+      const next = new Set(previous);
+      next.delete(target.path);
+      return next;
+    });
+  }, [diff, target, setFolded, selectFilePath]);
+  function toggleFile(path: string): void {
+    setFolded((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+  function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (
+      !review ||
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      isEditableTarget(event.target)
+    )
+      return;
+    if (event.key !== "j" && event.key !== "k") return;
+    const index = diff.files.findIndex((file) => file.path === selectedFilePath);
+    const next =
+      index < 0
+        ? event.key === "j"
+          ? 0
+          : diff.files.length - 1
+        : index + (event.key === "j" ? 1 : -1);
+    const file = diff.files[next];
+    if (file) selectFilePath(file.path);
+    event.preventDefault();
+  }
   const subject = useMemo(() => ({ diff, selectedFilePath }), [diff, selectedFilePath]);
   const isSingleFile = selectedFilePath !== undefined || diff.files.length === 1;
 
   return (
     // Its own column inside the chrome's body box: the toolbar, then the list-and-rows pair
     // filling the remaining height.
-    <div className="meridian-diff-pane">
-      <DiffToolbar controls={viewControls} />
-      <div className="meridian-diff-pane__content">
-        <DiffFileList
-          diff={diff}
-          selectedFilePath={selectedFilePath}
-          onSelectFilePath={modelViewState.selectFilePath}
-        />
+    <div className="meridian-diff-pane" onKeyDown={moveFile}>
+      <DiffToolbar
+        controls={viewControls}
+        showFiles={showFiles}
+        toggleFiles={() => setFilesPreference(showFiles ? false : autoFold ? true : undefined)}
+        folded={folded.size === diff.files.length}
+        toggleAll={() =>
+          setFolded(
+            folded.size === diff.files.length
+              ? new Set()
+              : new Set(diff.files.map((file) => file.path)),
+          )
+        }
+      />
+      <div ref={content} className="meridian-diff-pane__content">
+        <div className="meridian-diff-pane__measure" aria-hidden="true">
+          <span ref={probe}>{longestEntry}</span>
+        </div>
+        {showFiles && (
+          <div
+            id={columnId}
+            className="meridian-diff-pane__column"
+            style={{ width: liveWidth ?? (sizePx || undefined) }}
+          >
+            <span id={columnTitleId} className="meridian-visually-hidden">
+              Changed files
+            </span>
+            <DiffFileList
+              diff={diff}
+              selectedFilePath={selectedFilePath}
+              onSelectFilePath={selectFilePath}
+            />
+            {column && sizePx > 0 && (
+              <PaneEdge
+                controls={columnId}
+                labelledBy={columnTitleId}
+                growKey="ArrowRight"
+                measure={measureColumn}
+                onPreview={setLiveWidth}
+                onSet={column.setWidth}
+                onResizingChange={column.onResizingChange}
+              />
+            )}
+          </div>
+        )}
         <ErrorBoundary
           clock={clock}
           subjectKey={subject}
@@ -52,6 +195,9 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
         >
           <DiffRenderer
             model={diff}
+            review={review}
+            folded={folded}
+            toggleFile={toggleFile}
             shownFilePath={selectedFilePath}
             viewMode={viewControls.viewMode}
             expansion={modelViewState.expansion}

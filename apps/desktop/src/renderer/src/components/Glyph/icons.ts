@@ -45,6 +45,7 @@ import TranscriptFace from "~icons/signature/transcript";
 import TerminalFace from "~icons/signature/terminal";
 // A container, for the reason `terminal` is one.
 import PreviewFace from "~icons/signature/preview";
+import GlobeFace from "~icons/tabler/world";
 // Two containers and a connector; Tabler's `sitemap` rounds every node with an explicit radius.
 import WorkflowFace from "~icons/signature/workflow";
 // A container with a split; Tabler's layout frames round corners with an explicit radius.
@@ -149,6 +150,7 @@ export const GLYPH_ICONS: Readonly<Record<GlyphName, GlyphIcon>> = {
   transcript: TranscriptFace,
   terminal: TerminalFace,
   browser: PreviewFace,
+  globe: GlobeFace,
   workflow: WorkflowFace,
   inspector: InspectorFace,
   diff: DiffFace,

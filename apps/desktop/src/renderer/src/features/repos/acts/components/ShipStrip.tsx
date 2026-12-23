@@ -10,25 +10,20 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { requestWords } from "#renderer/lib/change-request.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
-import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
-import { isLiveRunState, readRunState } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
-import { canUseProjectFolder, projectOfSession } from "#renderer/store/projects/list.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
-import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
-import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import type { SessionStore } from "#renderer/store/session/store.js";
-import { useBranchContext } from "../hooks/useBranchContext.js";
+import type { useBranchContext } from "../hooks/useBranchContext.js";
 import { usePreview, useShipAction } from "../hooks/useShipAction.js";
 import { ShipForm } from "./ShipForm.js";
 
 interface ShipStripProps {
   readonly bridge: PlatformBridge;
-  readonly session: SessionStore;
+  readonly sessionId: SessionId;
+  readonly isLive: boolean;
+  readonly repoMountId: RepoMountId;
+  readonly branch: ReturnType<typeof useBranchContext>;
 }
 
 type FormAction = "commit" | "openChangeRequest";
@@ -36,57 +31,20 @@ type Action = GitActionPreviewRequest["act"];
 type Progress = ReturnType<typeof useShipAction>;
 const WAIT_REASON = "Wait for the run to finish";
 
-/** A plain folder has changes to review but no Git status or actions. */
-export function ShipStrip({ bridge, session }: ShipStripProps): React.JSX.Element | null {
-  const directory = useSessionDirectory(sessionDirectoryFeedFor(bridge));
-  const entry = listedSessionOf(directory, session.sessionId);
-  const projects = useProjectList(projectListFeedFor(bridge));
-  const project = projectOfSession(projects, entry);
-  if (
-    entry?.shape !== "project" ||
-    entry.workflowDefinitionId !== undefined ||
-    project?.vcsType !== "git" ||
-    project.repoMountId === null ||
-    !canUseProjectFolder(project)
-  )
-    return null;
-  return (
-    <BranchActions
-      key={project.repoMountId}
-      bridge={bridge}
-      session={session}
-      sessionId={entry.sessionId}
-      hasWork={entry.workStartedAt !== undefined}
-      repoMountId={project.repoMountId}
-    />
-  );
-}
-
-function BranchActions({
+/** Only offer actions on a successfully read Git checkout. */
+export function ShipStrip({
   bridge,
-  session,
   sessionId,
   repoMountId,
-  hasWork,
-}: ShipStripProps & {
-  readonly hasWork: boolean;
-  readonly sessionId: SessionId;
-  readonly repoMountId: RepoMountId;
-}): React.JSX.Element | null {
-  const { read, state } = useBranchContext(bridge, session, sessionId);
+  isLive,
+  branch: { read, state },
+}: ShipStripProps): React.JSX.Element {
   const clock = useClock();
-  const runs = useSessionPartition(session, "run");
-  const isLive =
-    hasWork ||
-    Object.values(runs).some((run) => {
-      const current = run.state === undefined ? undefined : readRunState(run.state);
-      return current !== undefined && isLiveRunState(current);
-    });
   const [form, setForm] = useState<FormAction>();
   const refresh = useCallback(
     (success: boolean) => {
       if (success) setForm(undefined);
-      read.refresh("user-request");
+      read?.refresh("user-request");
     },
     [read],
   );
@@ -97,7 +55,8 @@ function BranchActions({
     return (
       <div className="meridian-ship">
         <div className="meridian-ship__line">
-          Couldn't load git status <TryAgainButton onPress={() => refresh(false)} />
+          Couldn't load git status
+          {state.retryStanding !== "retrying" && <TryAgainButton onPress={() => refresh(false)} />}
         </div>
         {progress.active && <Commands progress={progress} isLive={isLive} />}
       </div>
@@ -175,9 +134,7 @@ function BranchActions({
         </div>
       )}
       {context.changeRequests.some((item) => item.state === "open") && (
-        <span>
-          Merge from {context.hostKind === "gitlab" ? "GitLab" : "GitHub"} when checks are green.
-        </span>
+        <span>Merge from {requestWords(context.hostKind).service} when checks are green.</span>
       )}
     </section>
   );
@@ -200,7 +157,8 @@ function branchActions(context: GitBranchContextReadResponse): {
     unpushedCommitCount,
     hostKind,
   } = context;
-  const request = hostKind === "gitlab" ? "merge request" : "pull request";
+  const words = requestWords(hostKind);
+  const request = words.name.toLowerCase();
   if (pendingOperation !== undefined)
     return {
       request,
@@ -234,8 +192,7 @@ function branchActions(context: GitBranchContextReadResponse): {
     );
   else if (primary === "push") facts.push("Everything committed · not pushed");
   else if (primary === "openChangeRequest") facts.push(`Pushed · no ${request}`);
-  if (existing !== undefined)
-    facts.push(`${hostKind === "gitlab" ? "MR !" : "PR #"}${existing.number} open`);
+  if (existing !== undefined) facts.push(`${words.short} ${words.prefix}${existing.number} open`);
   return {
     request,
     sentence: facts.join(" · ") || "Everything committed",

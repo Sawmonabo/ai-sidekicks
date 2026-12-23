@@ -6,6 +6,10 @@ import { diffFileChangeNotes, diffFileUnshownReason, type DiffViewMode } from ".
 import type { DiffRow } from "../rows/model.js";
 import type { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
+import type { ReviewAnnotations } from "../review.js";
+import type { useLineNotes } from "../hooks/useLineNotes.js";
+import { LineNotes } from "./LineNotes.js";
+import { DiffFileHeader } from "./DiffFileHeader.js";
 import { DiffSplitCell } from "./DiffSplitCell.js";
 import { DiffGutter } from "./DiffGutter.js";
 import { DiffLineText } from "./DiffLineText.js";
@@ -21,6 +25,11 @@ import { DIFF_SKIPPED_LINES_LABEL, DIFF_SKIPPED_LINES_MARK } from "../rows/row-t
 export type DiffRowLook =
   | {
       readonly look: "review";
+      readonly review?: ReviewAnnotations | undefined;
+      readonly editor?: ReturnType<typeof useLineNotes> | undefined;
+      readonly folded?: boolean | undefined;
+      readonly toggleFile?: ((path: string) => void) | undefined;
+      readonly highlighted?: boolean;
       /** Reveal one more band of this row's gap. Only a `gap` row calls it. */
       readonly onExpandGap: (fileIndex: number, hunkIndex: number) => void;
       /** Figures each line-number column of this row's file is wide. */
@@ -76,8 +85,18 @@ export const DiffRowView: React.MemoExoticComponent<
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--file">
         <span className="meridian-diff__file-path" role="cell">
-          <Glyph name="diff" size={GLYPH_SIZE_ROW} />
-          {file?.path ?? ""}
+          {file && props.look === "review" && props.toggleFile ? (
+            <DiffFileHeader
+              file={file}
+              folded={props.folded === true}
+              toggle={() => props.toggleFile?.(file.path)}
+            />
+          ) : (
+            <>
+              <Glyph name="diff" size={GLYPH_SIZE_ROW} />
+              {file?.path ?? ""}
+            </>
+          )}
           {file?.stepName === undefined ? null : <DiffStepMark stepName={file.stepName} />}
           {changeNotes.length === 0 ? null : (
             <span className="meridian-diff__file-change">{changeNotes.join(", ")}</span>
@@ -100,6 +119,7 @@ export const DiffRowView: React.MemoExoticComponent<
     if (props.look === "flow") {
       return <FlowSeparatorRow rowProps={rowProps} />;
     }
+    if (props.review) return <FlowSeparatorRow rowProps={rowProps} />;
     const hunk = index.model.files[row.fileIndex]?.hunks[row.hunkIndex];
     return (
       <div {...rowProps} className="meridian-diff__row meridian-diff__row--hunk">
@@ -155,6 +175,16 @@ export const DiffRowView: React.MemoExoticComponent<
   const gutterStyle = {
     "--meridian-diff-gutter-digits": String(props.gutterDigitCount),
   } as React.CSSProperties;
+  const file = index.model.files[row.fileIndex];
+  const annotations = file && props.review && props.editor && (
+    <LineNotes
+      file={file}
+      review={props.review}
+      editor={props.editor}
+      line={line}
+      paired={index.pairedLineFor(row)}
+    />
+  );
   if (props.viewMode === "split") {
     // The flattening paired the row: a deletion fills the base side and carries its paired
     // insertion, if any, on the head side; an unpaired insertion fills the head alone; context
@@ -170,6 +200,7 @@ export const DiffRowView: React.MemoExoticComponent<
       <div
         {...rowProps}
         className="meridian-diff__row meridian-diff__row--line"
+        data-highlight={props.highlighted}
         style={gutterStyle}
       >
         <DiffSplitCell
@@ -182,12 +213,18 @@ export const DiffRowView: React.MemoExoticComponent<
           reading={line.kind === "delete" ? pairedReading : reading}
           side="head"
         />
+        {annotations}
       </div>
     );
   }
 
   return (
-    <div {...rowProps} className="meridian-diff__row meridian-diff__row--line" style={gutterStyle}>
+    <div
+      {...rowProps}
+      className="meridian-diff__row meridian-diff__row--line"
+      data-highlight={props.highlighted}
+      style={gutterStyle}
+    >
       {/* One cell, not three: `role="row"` admits only cells, and the gutters belong to the
           line. */}
       <span
@@ -202,6 +239,7 @@ export const DiffRowView: React.MemoExoticComponent<
         <DiffGutter line={line} side="head" />
         <DiffLineText line={line} reading={reading} look="review" />
       </span>
+      {annotations}
     </div>
   );
 });

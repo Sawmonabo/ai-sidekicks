@@ -38,19 +38,20 @@ export class FilePathRefs {
     purpose: FilePathPurpose,
     path: string,
     location?: SessionId | WslPlace,
+    review = false,
   ): FilePathRef {
     if (owner.isDestroyed()) {
       throw new Error("The window asking for a file reference has closed.");
     }
     const page = this.#pageOf(owner);
-    const key = JSON.stringify([purpose, location, path]);
+    const key = JSON.stringify([purpose, location, path, review]);
     const known = page.refsByMintKey.get(key);
     if (known !== undefined) {
       return known;
     }
     const ref = randomUUID() as FilePathRef;
     page.refsByMintKey.set(key, ref);
-    page.mintsByRef.set(ref, { purpose, path, location });
+    page.mintsByRef.set(ref, { purpose, path, location, review });
     return ref;
   }
 
@@ -67,7 +68,11 @@ export class FilePathRefs {
   public requireOpen(
     owner: FilePathRefOwner,
     ref: unknown,
-  ): { readonly path: string; readonly location: SessionId | WslPlace | undefined } {
+  ): {
+    readonly path: string;
+    readonly review: boolean;
+    readonly location: SessionId | WslPlace | undefined;
+  } {
     return this.#require(owner, ref, "open");
   }
 
@@ -108,6 +113,7 @@ interface PageTokens {
     {
       readonly purpose: FilePathPurpose;
       readonly path: string;
+      readonly review: boolean;
       readonly location: SessionId | WslPlace | undefined;
     }
   >;

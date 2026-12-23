@@ -38,9 +38,9 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
     () => "",
   );
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const isScrolling = props.diff.files.length > DIFF_FILE_LIST_SCROLL_THRESHOLD;
-  // A list under the threshold never scrolls, so it attaches no bar.
-  const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef, { isEnabled: isScrolling });
+  const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef, {
+    isEnabled: props.diff.files.length > DIFF_FILE_LIST_SCROLL_THRESHOLD,
+  });
   const clock = useBridgeClock();
 
   const { entries, matchCount } = useMemo(
@@ -79,7 +79,7 @@ export function DiffFileList(props: DiffFileListProps): React.JSX.Element {
   });
 
   return (
-    <div className={`meridian-diff-files${isScrolling ? " meridian-diff-files--scrolling" : ""}`}>
+    <div className="meridian-diff-files">
       <label className="meridian-diff-files__filter" htmlFor={filterId}>
         <Glyph name="search" size={GLYPH_SIZE_ROW} />
         <span className="meridian-visually-hidden">Filter changed files</span>

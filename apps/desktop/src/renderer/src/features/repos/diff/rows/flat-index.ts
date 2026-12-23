@@ -49,6 +49,7 @@ export class DiffRowIndex {
     viewMode: DiffViewMode = "unified",
     /** Each failed file occupies one measured row in place of its whole diff. */
     failedFiles?: ReadonlySet<number>,
+    folded?: ReadonlySet<string>,
   ) {
     this.#model = model;
     // The mode is not held: it only shapes the flattening done here.
@@ -60,7 +61,7 @@ export class DiffRowIndex {
         return;
       }
       const startRowIndex = rowCursor;
-      if (failedFiles?.has(fileIndex) === true) {
+      if (failedFiles?.has(fileIndex) === true || folded?.has(file.path)) {
         fileSpans.push({
           fileIndex,
           startRowIndex,

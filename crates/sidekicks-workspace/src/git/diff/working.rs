@@ -5,27 +5,26 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::git::local::{DiffFileUnreadableReason, GitDiffSummaryResponse};
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_store::data_folder::session_storage_folder;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitError};
-use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
-use crate::wsl::{Request, Work, require_absolute};
-
-use sidekicks_contracts::git::local::DiffFileUnreadableReason;
-use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::GitObjectId;
-
-use super::{DiffError, FilePatch, OPTIONS, files};
+use super::{DiffError, FilePatch, OPTIONS, SUMMARY_OPTIONS, files, summary};
 use crate::git::index_objects::read_stage_entry;
-use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use crate::git::process::{
+    GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read, strip_line_end,
+};
+use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
 use crate::git::turn_snapshot::refs::build_session_start_ref;
 use crate::git::worktree::reads::{read_current_branch, read_tree_git_folder};
+use crate::wsl::{Request, Work, require_absolute};
 
-/// The working folder and the exact commit the private index compared against.
+/// The working folder and the exact commit it was compared against.
 pub struct WorkingChanges {
     /// The current branch or the session start for a plain folder.
     pub base: String,
@@ -58,6 +57,13 @@ impl PlainCapture {
 pub(crate) struct Query {
     root: PathBuf,
     plain: Option<PlainCapture>,
+    summary_only: bool,
+}
+
+struct Comparison {
+    head: Option<GitObjectId>,
+    output: Vec<u8>,
+    unreadable: Vec<FilePatch>,
 }
 
 /// Read the working folder on the disk that owns the index. Plain projects supply the
@@ -72,6 +78,7 @@ pub async fn read_changes(
         let request = Request(Work::Changes(Query {
             root: root.to_owned(),
             plain: plain.map(|(_, capture)| capture),
+            summary_only: false,
         }));
         let mut stream = wsl::open(git.spawner(), place, &request).await?;
         let (base, head, count): (String, Option<GitObjectId>, usize) = stream.read_reply().await?;
@@ -94,12 +101,38 @@ pub async fn read_changes(
     local_read_changes(git, place, root, capture.as_deref()).await
 }
 
-/// Send the metadata of each file separately and stream the patch bytes. Binary patches
-/// and large comparisons never need to fit in one JSON frame.
+/// Reads the working comparison's totals without generating or transferring patches.
+/// Returns the same checkout and Git errors as [`read_changes`].
+pub async fn read_summary(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    plain: Option<(&Path, PlainCapture)>,
+) -> Result<GitDiffSummaryResponse, DiffError> {
+    if let Some(Place::Wsl(place)) = place {
+        let request = Request(Work::Changes(Query {
+            root: root.to_owned(),
+            plain: plain.map(|(_, capture)| capture),
+            summary_only: true,
+        }));
+        return Ok(wsl::request(git.spawner(), place, &request).await?);
+    }
+    let capture = plain.map(|(data, capture)| capture.folder(data));
+    local_summary(git, place, root, capture.as_deref()).await
+}
+
+/// Answers with counts alone or streams each patch separately so the whole diff never
+/// has to fit in one JSON frame. Fails if the checkout or stream cannot be read.
 pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) -> io::Result<()> {
     require_absolute(&query.root)?;
     let data = &wsl::guest_folders(git.spawner())?.data;
     let folder = query.plain.map(|capture| capture.folder(data));
+    if query.summary_only {
+        let counts = local_summary(git, None, &query.root, folder.as_deref())
+            .await
+            .map_err(io::Error::other)?;
+        return stream.reply(&counts).await;
+    }
     let changes = local_read_changes(git, None, &query.root, folder.as_deref())
         .await
         .map_err(io::Error::other)?;
@@ -119,11 +152,68 @@ async fn local_read_changes(
     root: &Path,
     plain: Option<&Path>,
 ) -> Result<WorkingChanges, DiffError> {
-    let scratch = tempfile::tempdir()?;
-    let index = scratch.path().join("index");
-    let private = |arguments: &[&str]| {
-        let mut call = GitCall::read(background_read(root, arguments))
-            .with_environment("GIT_INDEX_FILE", &index);
+    let base = if plain.is_some() {
+        "Session start".to_owned()
+    } else {
+        read_current_branch(git, place, root)
+            .await?
+            .unwrap_or_else(|| "HEAD".to_owned())
+    };
+    let comparison = compare(git, place, root, plain, OPTIONS).await?;
+    let mut changes = files(&comparison.output)?;
+    if !comparison.unreadable.is_empty() {
+        changes.extend(comparison.unreadable);
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+    }
+    Ok(WorkingChanges {
+        base,
+        head: comparison.head,
+        files: changes,
+    })
+}
+
+async fn local_summary(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    plain: Option<&Path>,
+) -> Result<GitDiffSummaryResponse, DiffError> {
+    let comparison = compare(git, place, root, plain, SUMMARY_OPTIONS).await?;
+    summary(&comparison.output, comparison.unreadable.len())
+}
+
+async fn compare(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    plain: Option<&Path>,
+    options: &[&str],
+) -> Result<Comparison, DiffError> {
+    // A tracked-only comparison never writes an index, so it needs no scratch copy.
+    let untracked = if plain.is_none() {
+        let list = GitCall::read(background_read(
+            root,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+        ));
+        Some(git.run(place, list).await?.stdout)
+    } else {
+        None
+    };
+    let scratch = if untracked.as_ref().is_some_and(Vec::is_empty) {
+        None
+    } else {
+        Some(
+            tokio::task::spawn_blocking(tempfile::tempdir)
+                .await
+                .map_err(io::Error::other)??,
+        )
+    };
+    let index = scratch.as_ref().map(|folder| folder.path().join("index"));
+    let command = |arguments: &[&str]| {
+        let mut call = GitCall::read(background_read(root, arguments));
+        if let Some(index) = &index {
+            call = call.with_environment("GIT_INDEX_FILE", index);
+        }
         if let Some(folder) = plain {
             call = call
                 .with_environment("GIT_DIR", folder)
@@ -131,71 +221,60 @@ async fn local_read_changes(
         }
         call
     };
-    let (base, revision, head) = if plain.is_some() {
+    let (revision, head) = if plain.is_some() {
         let revision = build_session_start_ref();
-        git.run(place, private(&["read-tree", &revision])).await?;
-        ("Session start".to_owned(), revision, None)
+        git.run(place, command(&["read-tree", &revision])).await?;
+        (revision, None)
     } else {
-        let folder = read_tree_git_folder(git, place, root).await?;
-        let current = folder.join("index");
-        if tokio::fs::try_exists(&current).await? {
-            tokio::fs::copy(&current, &index).await?;
-        }
-        let answer = git
-            .run(
-                place,
-                private(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
-            )
-            .await;
-        let (hash, has_commit) = match answer {
-            Ok(answer) => (answer.stdout, true),
-            // An unborn branch compares to Git's empty tree in this repository's object format.
-            Err(error) if error.exit_code() == Some(1) => {
-                let empty = git
-                    .run(
-                        place,
-                        private(&["hash-object", "-t", "tree", "--stdin"]).with_input(Vec::new()),
-                    )
-                    .await?;
-                (empty.stdout, false)
+        if let Some(index) = &index {
+            let folder = read_tree_git_folder(git, place, root).await?;
+            let current = folder.join("index");
+            if tokio::fs::try_exists(&current).await? {
+                tokio::fs::copy(&current, index).await?;
             }
-            Err(error) => return Err(error.into()),
+        }
+        let head = super::checkout_head(git, place, root).await?;
+        let revision = if let Some(head) = &head {
+            head.as_str().to_owned()
+        } else {
+            // An unborn branch compares to Git's empty tree in this repository's object format.
+            let empty = git
+                .run(
+                    place,
+                    command(&["hash-object", "-t", "tree", "--stdin"]).with_input(Vec::new()),
+                )
+                .await?;
+            std::str::from_utf8(&strip_line_end(empty.stdout))?.to_owned()
         };
-        let name = read_current_branch(git, place, root)
-            .await?
-            .unwrap_or_else(|| "HEAD".to_owned());
-        let revision = std::str::from_utf8(&strip_line_end(hash))?.to_owned();
-        let head = has_commit
-            .then(|| GitObjectId::new(revision.clone()).ok_or(DiffError::Incomplete))
-            .transpose()?;
-        (name, revision, head)
+        (revision, head)
     };
     let mut excludes = Vec::new();
-    let conflicts = git
-        .run(place, private(&["ls-files", "--unmerged", "-z"]))
-        .await?;
-    for row in conflicts
-        .stdout
-        .split(|&byte| byte == 0)
-        .filter(|row| !row.is_empty())
-    {
-        let entry = read_stage_entry(row).ok_or(DiffError::Incomplete)?;
-        let path = std::str::from_utf8(entry.path)?;
-        let skip = format!(":(top,literal,exclude){path}");
-        if excludes.last() != Some(&skip) {
-            excludes.push(skip);
+    // Plain projects have no conflicts and their session capture includes ignored paths.
+    let others = if let Some(others) = untracked {
+        let conflicts = git
+            .run(place, command(&["ls-files", "--unmerged", "-z"]))
+            .await?;
+        for row in conflicts
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|row| !row.is_empty())
+        {
+            let entry = read_stage_entry(row).ok_or(DiffError::Incomplete)?;
+            let path = std::str::from_utf8(entry.path)?;
+            let skip = format!(":(top,literal,exclude){path}");
+            if excludes.last() != Some(&skip) {
+                excludes.push(skip);
+            }
         }
-    }
-    let others = git
-        .run(
-            place,
-            private(&["ls-files", "-z", "--others", "--exclude-standard"]),
-        )
-        .await?;
+        others
+    } else {
+        git.run(place, command(&["ls-files", "-z", "--others"]))
+            .await?
+            .stdout
+    };
     let mut new_paths = Vec::new();
     let mut unreadable = Vec::new();
     for name in others
-        .stdout
         .split(|&byte| byte == 0)
         .filter(|name| !name.is_empty())
     {
@@ -208,23 +287,21 @@ async fn local_read_changes(
         }
     }
     if !new_paths.is_empty() {
-        let add = private(&[
-            "--literal-pathspecs",
-            "add",
-            "--intent-to-add",
-            "--pathspec-file-nul",
-            "--pathspec-from-file=-",
-        ])
-        .with_input(new_paths);
+        let mut arguments = vec!["--literal-pathspecs", "add", "--intent-to-add"];
+        if plain.is_some() {
+            arguments.push("--force");
+        }
+        arguments.extend(["--pathspec-file-nul", "--pathspec-from-file=-"]);
+        let add = command(&arguments).with_input(new_paths);
         git.run(place, add).await?;
     }
     let comparison = |options: &[&str], skip: &[String]| {
         let mut arguments = options.to_vec();
         arguments.extend([revision.as_str(), "--"]);
         arguments.extend(skip.iter().map(String::as_str));
-        private(&arguments)
+        command(&arguments)
     };
-    let output = match git.run(place, comparison(OPTIONS, &excludes)).await {
+    let output = match git.run(place, comparison(options, &excludes)).await {
         Ok(output) => output,
         Err(error) if error.exit_code().is_some() => {
             let names = git
@@ -246,19 +323,14 @@ async fn local_read_changes(
             if held == excludes.len() {
                 return Err(error.into());
             }
-            git.run(place, comparison(OPTIONS, &excludes)).await?
+            git.run(place, comparison(options, &excludes)).await?
         }
         Err(error) => return Err(error.into()),
     };
-    let mut changes = files(&output.stdout)?;
-    if !unreadable.is_empty() {
-        changes.extend(unreadable);
-        changes.sort_by(|left, right| left.path.cmp(&right.path));
-    }
-    Ok(WorkingChanges {
-        base,
+    Ok(Comparison {
         head,
-        files: changes,
+        output: output.stdout,
+        unreadable,
     })
 }
 
@@ -287,6 +359,8 @@ async fn problem(file: &Path) -> Result<Option<DiffFileUnreadableReason>, std::i
 fn unread_path(path: &str, status: u8, reason: DiffFileUnreadableReason) -> FilePatch {
     FilePatch {
         path: path.to_owned(),
+        regular: false,
+        open_path: None,
         status,
         old_path: None,
         patch: Vec::new(),

@@ -19,12 +19,16 @@ use futures::future::BoxFuture;
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use serde_json::json;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::hosting::ReviewNoteFailure;
+use sidekicks_contracts::git::local::GitSettledPayload;
+use sidekicks_contracts::git::shared::ChangeRequestNumber;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::{
-    CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteSet,
-    ReviewNoteSide, SessionReviewNoteAddRequest, SessionReviewNoteDeleteRequest,
+    CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteScope,
+    ReviewNoteSet, ReviewNoteSide, SessionReviewNoteAddRequest, SessionReviewNoteDeleteRequest,
     SessionReviewNoteDeleteResponse, SessionReviewNoteResponse, SessionReviewNoteUpdateRequest,
     WorkingTreeReviewNoteComparison,
 };
@@ -36,6 +40,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -47,6 +52,9 @@ use sidekicks_store::database::stored_column::{
     text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::session::appender::{
+    SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
+};
 
 use crate::directory::lookups::{
     SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, session_exists, write_while_session_exists,
@@ -71,9 +79,10 @@ macro_rules! select_notes {
 }
 
 const SELECT_NOTES_SQL: &str =
-    select_notes!("WHERE session_id = @sessionId ORDER BY created_at, note_id");
+    select_notes!("WHERE sent = 0 AND session_id = @sessionId ORDER BY created_at, note_id");
 
-const SELECT_NOTE_SQL: &str = select_notes!("WHERE session_id = @sessionId AND note_id = @noteId");
+const SELECT_NOTE_SQL: &str =
+    select_notes!("WHERE sent = 0 AND session_id = @sessionId AND note_id = @noteId");
 
 // A note added again under its id is kept as held.
 const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, note_id, scope, base,
@@ -85,10 +94,10 @@ const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, not
 
 const UPDATE_BODY_SQL: &str =
     "UPDATE session_review_notes SET body = @body, updated_at = @updatedAt
-  WHERE session_id = @sessionId AND note_id = @noteId";
+  WHERE sent = 0 AND session_id = @sessionId AND note_id = @noteId";
 
 const DELETE_NOTES_SQL: &str = "DELETE FROM session_review_notes
-  WHERE session_id = @sessionId AND note_id IN (SELECT value FROM json_each(@noteIds))
+  WHERE sent = 0 AND session_id = @sessionId AND note_id IN (SELECT value FROM json_each(@noteIds))
   RETURNING note_id";
 
 /// Stops following a session's working folder when called.
@@ -203,6 +212,8 @@ pub struct SessionReviewNoteStore {
     folders: Arc<dyn ReviewNoteFolders>,
     /// Each followed session's followers, woken after each of its note changes.
     followers: SessionFollowerWakes,
+    // Editing and discarding cannot race the host accepting this session's drafts.
+    changes: KeyedLock<SessionId>,
 }
 
 impl SessionReviewNoteStore {
@@ -218,6 +229,7 @@ impl SessionReviewNoteStore {
             writer,
             folders,
             followers: SessionFollowerWakes::default(),
+            changes: KeyedLock::new(),
         }
     }
 
@@ -230,6 +242,7 @@ impl SessionReviewNoteStore {
         request: SessionReviewNoteAddRequest,
     ) -> Result<SessionReviewNoteResponse, ReviewNoteStoreError> {
         let session_id = request.session_id;
+        let _change = self.changes.acquire(session_id).await;
         let note_id = request.note_id;
         let mut line_reader = self.folders.open_line_reader(session_id).await?;
         if let Some(held) = self.read_note(session_id, note_id).await? {
@@ -271,6 +284,7 @@ impl SessionReviewNoteStore {
             note_id,
             body,
         } = request;
+        let _change = self.changes.acquire(session_id).await;
         let updated_at = WireInstant::now();
         let change = WriteStatement {
             sql: Cow::Borrowed(UPDATE_BODY_SQL),
@@ -308,6 +322,7 @@ impl SessionReviewNoteStore {
         request: SessionReviewNoteDeleteRequest,
     ) -> Result<SessionReviewNoteDeleteResponse, ReviewNoteStoreError> {
         let session_id = request.session_id;
+        let _change = self.changes.acquire(session_id).await;
         let note_ids: Vec<String> = request
             .note_ids
             .as_slice()
@@ -332,6 +347,36 @@ impl SessionReviewNoteStore {
             .map(|row| returned_parsed(row, 0, ReviewNoteId::new))
             .collect::<rusqlite::Result<_>>()?;
         Ok(SessionReviewNoteDeleteResponse { removed_note_ids })
+    }
+
+    /// Reserves this session's drafts until the host answers. Only committed, unstranded notes
+    /// belonging to this request are eligible. Fails if the draft read fails.
+    pub async fn begin_review(
+        &self,
+        session_id: SessionId,
+        number: ChangeRequestNumber,
+    ) -> Result<HeldReview<'_>, ReviewNoteStoreError> {
+        let hold = self.changes.acquire(session_id).await;
+        let ReviewNoteSet { mut notes } = self.read_notes(session_id).await?;
+        notes.retain(|note| {
+            let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
+                return false;
+            };
+            !note.stranded
+                && match comparison.scope {
+                    ReviewNoteScope::Changes => false,
+                    ReviewNoteScope::Branch => comparison.request_number.is_none(),
+                    ReviewNoteScope::ChangeRequest => comparison
+                        .request_number
+                        .is_some_and(|id| id.get() == number.get()),
+                }
+        });
+        Ok(HeldReview {
+            hold,
+            number,
+            store: self,
+            notes,
+        })
     }
 
     /// Sends the session's notes through `outlet` now, then again after each note change and each
@@ -444,6 +489,102 @@ impl SessionReviewNoteStore {
         let result = write_while_session_exists(&self.writer, &session_id, change).await?;
         self.followers.wake(session_id);
         Ok(result)
+    }
+}
+
+/// One host submission. Its snapshot remains held against concurrent edits until settlement.
+pub struct HeldReview<'a> {
+    hold: KeyHold<'a, SessionId>,
+    number: ChangeRequestNumber,
+    store: &'a SessionReviewNoteStore,
+    notes: Vec<ReviewNote>,
+}
+
+impl HeldReview<'_> {
+    /// The eligible notes, oldest first.
+    pub fn notes(&self) -> &[ReviewNote] {
+        &self.notes
+    }
+
+    /// A different target branch can put different text under a removed line even at the
+    /// same head. Keep those drafts in the store and report them separately to the caller.
+    pub async fn check_removed_lines(
+        &mut self,
+        base: GitObjectId,
+        head: GitObjectId,
+    ) -> Result<Vec<ReviewNoteFailure>, ReviewNoteStoreError> {
+        let mut reader = self
+            .store
+            .folders
+            .open_line_reader(*self.hold.key())
+            .await?;
+        let comparison = ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
+            scope: ReviewNoteScope::ChangeRequest,
+            base: NonEmptyText::new(base.as_str().to_owned()).expect("a commit id"),
+            head_commit_id: head,
+            request_number: SafeInt::new(self.number.get()),
+        });
+        let mut failures = Vec::new();
+        for note in std::mem::take(&mut self.notes) {
+            if note.side == ReviewNoteSide::Removed {
+                let location = NoteLocation {
+                    comparison: &comparison,
+                    path: &note.path,
+                    old_path: note.old_path.as_ref(),
+                    side: note.side,
+                    line: note.line,
+                };
+                let text = match &mut reader {
+                    Some(reader) => reader.read(&location).await?,
+                    None => None,
+                };
+                if text.as_deref() != Some(note.quote.as_str()) {
+                    failures.push(ReviewNoteFailure {
+                        note_id: note.note_id,
+                        reason: NonEmptyText::new(
+                            "The removed line differs in this request.".to_owned(),
+                        )
+                        .expect("a nonempty explanation"),
+                    });
+                    continue;
+                }
+            }
+            self.notes.push(note);
+        }
+        Ok(failures)
+    }
+
+    /// Records the outcome and retires only accepted drafts in the same write. A failed append
+    /// leaves the drafts intact and returns the storage error.
+    pub async fn settle(
+        self,
+        appender: &SessionEventAppender,
+        event: GitSettledPayload,
+        posted: &[ReviewNoteId],
+    ) -> Result<(), SessionEventEmitError> {
+        let session = *self.hold.key();
+        let draft = SessionEventDraft::of_session(session, &SessionEvent::GitSettled(event))?;
+        let mut linkage = SessionEventLinkage::default();
+        if !posted.is_empty() {
+            // Keep the ids for idempotence and release the private draft text.
+            linkage.transactional_prelude.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE session_review_notes SET sent=1, body='', quote=''
+                    WHERE session_id=@sessionId AND sent=0
+                    AND note_id IN (SELECT value FROM json_each(@noteIds))",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@sessionId", session.text().as_str()),
+                    text_binding("@noteIds", &json!(posted).to_string()),
+                ]),
+                expected_row_count: Some(posted.len()),
+            });
+        }
+        appender.append(draft, linkage).await?;
+        if !posted.is_empty() {
+            self.store.followers.wake(session);
+        }
+        Ok(())
     }
 }
 

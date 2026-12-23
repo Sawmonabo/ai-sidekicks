@@ -80,6 +80,7 @@ export const GLYPH_NAMES = [
   "transcript",
   "terminal",
   "browser",
+  "globe",
   "workflow",
   "inspector",
   "diff",

@@ -269,6 +269,11 @@ function ComposerBody({
         {staging === undefined ? null : (
           <ComposerAttachmentStrip
             sessionStore={props.sessionStore}
+            review={
+              editor === undefined && props.sessionStore.snapshot().shape === "project"
+                ? props
+                : undefined
+            }
             files={reading.files}
             staging={staging.staging}
             snapshot={staging.snapshot}

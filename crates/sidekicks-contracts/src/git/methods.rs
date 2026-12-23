@@ -13,7 +13,7 @@ use crate::git::local::{
     GitActFrame, GitActionExecuteRequest, GitActionExecuteResponse, GitActionPreviewRequest,
     GitActionPreviewResponse, GitActionSubscribeRequest, GitBranchContextReadResponse,
     GitChangeRequestTextGenerateResponse, GitCommitMessageGenerateResponse, GitDiffReadRequest,
-    GitDiffReadResponse,
+    GitDiffReadResponse, GitDiffSummaryResponse,
 };
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -56,6 +56,13 @@ methods! {
             mutating: false,
             params: GitDiffReadRequest,
             result: GitDiffReadResponse,
+            refusals: [SessionNotFound, GitReadFailed],
+        },
+        /// The working folder's file and line counts for Review.
+        GitDiffSummary = query "git.diff.summary" {
+            mutating: false,
+            params: GitSessionRequest,
+            result: GitDiffSummaryResponse,
             refusals: [SessionNotFound, GitReadFailed],
         },
         /// The exact commands a ship act will run.
@@ -139,21 +146,21 @@ methods! {
             mutating: true,
             params: GitReviewSubmitRequest,
             result: GitReviewSubmitResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed],
         },
         /// Resolves a review thread.
         GitReviewThreadResolve = mutation "git.reviewThread.resolve" {
             mutating: true,
             params: GitReviewThreadResolveRequest,
             result: GitReviewThreadResolveResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed],
         },
         /// Replies to a review thread.
         GitReviewThreadReply = mutation "git.reviewThread.reply" {
             mutating: true,
             params: GitReviewThreadReplyRequest,
             result: GitReviewThreadReplyResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed],
         },
         /// The end of a check's log.
         GitCheckLogRead = query "git.checkLog.read" {

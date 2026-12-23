@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -35,16 +34,23 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_session::review_note::store::SessionReviewNoteStore;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
+use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_workspace::git::actions::{ActionError, Checkout, Plan};
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::process::hosting::HostingError;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
 use tokio::sync::watch;
+
+mod requests;
+mod review;
 
 const RECENT_ACTIONS: usize = 32;
 const CHANGED: &str = "The working folder changed. Check the branch and try again.";
@@ -54,6 +60,7 @@ struct Actions {
     reads: Arc<DatabaseReadPool>,
     appender: Arc<SessionEventAppender>,
     recent: Mutex<VecDeque<Progress>>,
+    requests: requests::Readers,
 }
 
 struct Progress {
@@ -72,13 +79,18 @@ pub(crate) fn register(
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
     appender: Arc<SessionEventAppender>,
+    notes: Arc<SessionReviewNoteStore>,
+    followers: Arc<SessionEventFollowers>,
 ) -> Result<(), RegistrationError> {
     let service = Arc::new(Actions {
         git,
         reads,
         appender,
         recent: Mutex::default(),
+        requests: requests::Readers::default(),
     });
+    requests::register(builder, &service, followers)?;
+    review::register(builder, &service, notes)?;
     let actions = Arc::clone(&service);
     builder.register::<GitBranchContextRead, _>(
         move |request: GitSessionRequest, context: HandlerContext| {
@@ -98,7 +110,9 @@ pub(crate) fn register(
         async move {
             let checkout = actions.checkout(request.session_id).await?;
             let host = checkout.hosting().await.map_err(read_failure)?;
-            let labels = host.labels().await.map_err(read_failure)?;
+            let labels = read_with_one_retry(|| host.labels(), HostingError::is_retryable)
+                .await
+                .map_err(read_failure)?;
             Ok(GitLabelListResponse { labels })
         }
         .boxed()
@@ -111,7 +125,10 @@ pub(crate) fn register(
                 let checkout = actions.checkout(request.session_id).await?;
                 let host = checkout.hosting().await.map_err(read_failure)?;
                 let query = request.query.as_ref().map_or("", NonEmptyText::as_str);
-                let reviewers = host.reviewers(query).await.map_err(read_failure)?;
+                let reviewers =
+                    read_with_one_retry(|| host.reviewers(query), HostingError::is_retryable)
+                        .await
+                        .map_err(read_failure)?;
                 Ok(GitReviewerListResponse { reviewers })
             }
             .boxed()
@@ -174,14 +191,15 @@ impl Actions {
         session: SessionId,
     ) -> Result<GitBranchContextReadResponse, HandlerError> {
         let checkout = self.checkout(session).await?;
-        match checkout.context().await {
-            Ok(context) => Ok(context),
-            Err(ActionError::Git(_) | ActionError::Hosting(_) | ActionError::Read(_)) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                checkout.context().await.map_err(read_failure)
-            }
-            Err(error) => Err(read_failure(error)),
-        }
+        read_with_one_retry(
+            || checkout.context(),
+            |error| match error {
+                ActionError::Hosting(cause) => cause.is_retryable(),
+                _ => matches!(error, ActionError::Git(_) | ActionError::Read(_)),
+            },
+        )
+        .await
+        .map_err(read_failure)
     }
 
     async fn plan(
@@ -374,13 +392,17 @@ impl Actions {
             .await;
             let done = success && stored.is_ok();
             if let Err(error) = stored {
-                tracing::error!(error = %error, "could not record Git outcome");
+                tracing::error!(
+                    error = &*error as &(dyn std::error::Error + 'static),
+                    "could not record Git outcome"
+                );
                 let message = if success {
                     "Command succeeded, but its result could not be recorded."
                 } else {
                     "Could not record the failure."
                 };
-                output.push_str(&format!("\n{message}"));
+                output.push('\n');
+                output.push_str(message);
             }
             steps[index].output = (!output.is_empty()).then_some(output);
             steps[index].state = if done {
@@ -397,6 +419,7 @@ impl Actions {
                 break;
             }
         }
+        self.requests.refresh(plan.folder());
     }
 }
 

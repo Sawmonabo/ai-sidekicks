@@ -110,13 +110,15 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     event: IpcMainInvokeEvent,
     ref: unknown,
   ): Promise<MachineFolderNativePathResponse> {
-    const { path, location } = filePathRefs.requireOpen(event.sender, ref);
+    const { path, location, review } = filePathRefs.requireOpen(event.sender, ref);
     if (location === undefined) return { path };
     const client = daemonLink.client;
     if (client === undefined) throw new Error(NOT_ANSWERING_MESSAGE);
     return client.call(
       "machine.folder.nativePath",
-      typeof location === "string" ? { sessionId: location, path } : { place: location, path },
+      typeof location === "string"
+        ? { sessionId: location, path, ...(review ? { review: true as const } : {}) }
+        : { place: location, path },
     );
   }
   function saveDialog(defaultPath: string) {

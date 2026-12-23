@@ -9,6 +9,7 @@ import {
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
+import { useReviewMenu } from "./header/hooks/useReviewMenu.js";
 import { usePreview } from "#renderer/hooks/usePreview.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type Clock } from "#renderer/lib/clock.js";
@@ -158,6 +159,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     () => sessionStore?.snapshot().workflowDefinitionId ?? entry?.workflowDefinitionId,
   );
   const isWorkflow = workflowDefinitionId !== undefined;
+  const review = useReviewMenu(props.bridge, props.frameStore, layout, sessionStore, entry);
   const WorkflowSession = workflowSession.renderer();
   const composer = findComposerRenderers();
 
@@ -184,9 +186,11 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const screen = (
     <SessionFrame
       sessionId={sessionId}
+      review={isWorkflow ? undefined : review}
       previewReason={previewReason}
       panes={{
         openPreview,
+        toggleReview: isWorkflow ? undefined : review.toggle,
         layout,
         registry,
         paneContextFor,

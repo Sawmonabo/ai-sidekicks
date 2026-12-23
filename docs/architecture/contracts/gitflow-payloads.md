@@ -11,8 +11,8 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // read answers before any run, and it carries everything the change-request form opens with — the
 // base, the head, whether the act pushes first (`neverLeftMachine`) and the hosting service's
 // request word — so no separate prepare call exists. It is re-read after every git act, on each
-// `git.settled`, and when the working tree changes. The request of git.branchContext.read,
-// git.commitMessage.generate, git.changeRequest.text.generate and git.label.list: the session.
+// `git.settled`, and when the working tree changes. The same request also serves git.diff.summary,
+// git.commitMessage.generate, git.changeRequest.text.generate and git.label.list.
 interface GitSessionRequest {
   sessionId: SessionId;
 }
@@ -27,24 +27,26 @@ interface GitBranchContextReadResponse {
   unpushedCommitCount: number;
   neverLeftMachine: boolean; // the branch has never been pushed, so opening a change request pushes first
   pendingOperation?: { kind: "merge" | "rebase" | "bisect"; endCommand: string }; // a git operation left half-done, with the command that ends it
-  changeRequests: Array<{
-    number: number;
-    url: string;
-    state: "open" | "merged" | "closed";
-    mergeable?: "mergeable" | "conflicting" | "unknown";
-    reviewDecision?: "approved" | "changesRequested" | "reviewRequired";
-  }>; // newest open first
-  hosting?: { serviceName: string; requestWord: "pullRequest" | "mergeRequest" }; // absent where no hosting service answers for the remote
+  changeRequests: ChangeRequestSummary[]; // newest open first
+  hostKind?: "github" | "gitlab";
+  hasRemote: boolean;
+  proposedTitle: string;
+  proposedDescription: string;
+  countsAsOf?: string;
 }
 
-// GitDiffRead — Review's diff. A pane read that is retried and re-read, so it mints nothing and
-// stores nothing. Three scopes — the working changes against the last commit, untracked files
-// included; the branch against a base (absent: the daemon's default base), narrowable to one of its
-// commits; and one of the branch's change requests — plus a `workflowRun` arm that diffs two
-// snapshot points of one workflow run, read from that run's own capture folder with the
-// repository's objects as an alternate. One entry per path, composed into a single patch however
-// many edits touched it; an untracked file the repository does not ignore reads as added. The reply
-// is always the whole diff: the daemon never cuts a patch at a size.
+// GitDiffSummary gives the session header the totals for the Changes tab, including untracked
+// files. A binary change or a rename can enable Review even with both line counts at zero.
+interface GitDiffSummaryResponse {
+  additions: number;
+  deletions: number;
+  files: number;
+}
+
+// GitDiffRead returns a full comparison, one patch per file. Working changes compare against
+// HEAD or a plain project's first session capture and include untracked files. Branch and change
+// request comparisons can narrow to one commit. A workflow run compares two snapshot points
+// using its own capture folder with the repository's objects as an alternate.
 type WorkflowRunSnapshotPoint =
   | { epoch: number; point: "start" }
   | { epoch: number; point: "pause"; pauseNumber: number } // an approval pause, counted from 1; epoch counted from 0
@@ -52,7 +54,7 @@ type WorkflowRunSnapshotPoint =
 type GitDiffReadRequest =
   | { sessionId: SessionId; scope: "changes" }
   | { sessionId: SessionId; scope: "branch"; base?: string; commitId?: string } // commitId narrows to one commit
-  | { sessionId: SessionId; scope: "changeRequest"; changeRequestNumber: number }
+  | { sessionId: SessionId; scope: "changeRequest"; changeRequestNumber: number; commitId?: string }
   | {
       sessionId: SessionId;
       scope: "workflowRun";
@@ -63,9 +65,13 @@ type GitDiffReadRequest =
 interface GitDiffReadResponse {
   head: string;
   base: string;
+  baseCommitId?: string; // merge base or first parent used in the branch or request comparison
   files: Array<{
     path: string;
     oldPath?: string; // present exactly on a rename
+    // A regular file in the session checkout, in that disk's absolute form. Branch and request
+    // comparisons require the checked-out tip and matching blob. Workflow snapshots omit it.
+    openPath?: string;
     kind: "added" | "deleted" | "renamed" | "modified"; // a copy reads `added`
     modeChanged?: boolean;
     binary?: boolean;
@@ -84,7 +90,7 @@ interface GitDiffReadResponse {
     // shows, per file and never per line
     step?: { nodeId: WorkflowNodeId; nodeName: string };
   }>;
-  // The branch scope's commits; `agent` names the agent whose run made a commit, read from its run
+  // Branch or change request commits. `agent` names the agent whose run made a commit, read from its run
   // trailer, and a commit without one is the person's.
   commits?: Array<{
     commitId: string;
@@ -195,39 +201,44 @@ interface GitChangeRequestSubscribeRequest {
   sessionId: SessionId;
   depth: "summary" | "full";
 }
-interface ChangeRequestFrame {
-  requests: Array<{
-    number: number;
-    url: string;
-    state: "open" | "merged" | "closed";
-    isDraft: boolean;
-    mergeable?: "mergeable" | "conflicting" | "unknown";
-    reviewDecision?: "approved" | "changesRequested" | "reviewRequired";
-    headCommitId: string;
-    // Present at `full` depth only.
-    author?: string;
-    description?: string;
-    reviews?: Array<{ reviewer: string; verdict: "comment" | "approve" | "requestChanges" }>;
-    requestedReviewers?: string[];
-    threads?: Array<{
-      threadId: string; // the hosting service's own thread handle, carried verbatim
-      path?: string;
-      line?: number;
-      side?: "added" | "removed";
-      state: "open" | "resolved" | "outdated";
-      author: string;
-      replies: Array<{ author: string; body: string }>;
-    }>;
-    checks?: Array<{
-      checkId: string;
-      name: string;
-      status: "pending" | "success" | "failure";
-      runUrl: string;
-    }>;
-  }>;
-  readAt: string;
-  lastReadFailedAt?: string;
+interface ChangeRequestSummary {
+  number: number;
+  url?: string;
+  state: "open" | "merged" | "closed";
+  isDraft: boolean;
+  mergeable?: "mergeable" | "conflicting";
+  reviewDecision?: "approved" | "changesRequested" | "reviewRequired";
 }
+interface ChangeRequestDetail extends ChangeRequestSummary {
+  headCommitId: string;
+  author: string;
+  viewerIsAuthor: boolean;
+  description?: string;
+  reviews: Array<{ reviewer: string; verdict: "commented" | "approved" | "changesRequested" }>;
+  requestedReviewers: string[];
+  threads: Array<{
+    threadId: string;
+    path?: string;
+    line?: number;
+    side?: "old" | "new";
+    state: "open" | "resolved" | "outdated";
+    comments: Array<{ commentId: string; author: string; body: string; createdAt: string }>;
+  }>;
+  checks: Array<{
+    checkId: string;
+    name: string;
+    status: "pending" | "success" | "failure";
+    runUrl?: string;
+  }>;
+}
+type ChangeRequestFrame = {
+  hostKind?: "github" | "gitlab";
+  readAt?: string; // absent until the first successful read
+  lastReadFailedAt?: string;
+} & (
+  | { depth: "summary"; requests: ChangeRequestSummary[] }
+  | { depth: "full"; requests: ChangeRequestDetail[] }
+);
 
 // GitReviewerList / GitLabelList — the candidates the change-request form offers.
 interface GitReviewerListRequest {
@@ -249,11 +260,13 @@ interface GitLabelListResponse {
 interface GitReviewSubmitRequest {
   sessionId: SessionId;
   changeRequestNumber: number;
+  headCommitId: string; // refuse if the request has advanced since the reader viewed it
   verdict: "comment" | "approve" | "requestChanges";
   body?: string;
 }
 interface GitReviewSubmitResponse {
-  reviewUrl?: string; // absent when no review was created because every comment failed
+  reviewUrl?: string;
+  verdictFailure?: string; // comments can publish before the host refuses the verdict
   postedNoteIds: string[];
   failures: Array<{ noteId: string; reason: string }>; // `reason` is the hosting service's own words
 }
@@ -277,7 +290,7 @@ interface GitReviewThreadReplyRequest {
 }
 interface GitReviewThreadReplyResponse {
   commentId: string;
-  url: string;
+  url?: string;
 }
 
 // GitCheckLogRead — the tail of a failing check's raw log; how much of the tail is read comes from
@@ -291,7 +304,7 @@ interface GitCheckLogReadResponse {
   text: string;
   truncated: boolean;
   totalBytes: number;
-  runUrl: string;
+  runUrl?: string;
 }
 
 // Self-hosted git hosts. A host is one name with no kind to pick: the service asks each installed tool,
@@ -300,6 +313,7 @@ interface GitCheckLogReadResponse {
 interface GitHost {
   host: string;
   kind: "github" | "gitlab";
+  addedAt: string;
 }
 interface GitHostListResponse {
   hosts: GitHost[];
@@ -314,7 +328,7 @@ interface GitHostRemoveRequest {
   host: string;
 }
 interface GitHostRemoveResponse {
-  host: string;
+  removed: boolean;
 }
 
 // The held-note store's shapes (the `session.reviewNote.*` verbs below). A note records the
@@ -339,9 +353,8 @@ interface ReviewNote {
   stranded: boolean; // that line is gone from that side's file, or no longer says what `quote` holds
   createdAt: string; // RFC 3339 UTC
   updatedAt: string; // RFC 3339 UTC; the last edit of `body`
-  // `git.review.submit` adds `state: "held" | "sent"` to this shape when it is built: `sent` once
-  // a posted review carried the note, drawn `sent` and never offered again, so a second press after
-  // a part-way failure posts only what is still `held`. Until then the schema refuses the member.
+  // The subscription carries only held notes. Posting retires each accepted id and releases its
+  // private draft text in the same write that records the review.
 }
 interface SessionReviewNoteAddRequest {
   sessionId: SessionId;
@@ -402,6 +415,7 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | --- | --- | --- | --- |
 | `git.branchContext.read` | `query` | `GitSessionRequest` | `GitBranchContextReadResponse` |
 | `git.diff.read` | `query` | `GitDiffReadRequest` | `GitDiffReadResponse` |
+| `git.diff.summary` | `query` | `GitSessionRequest` | `GitDiffSummaryResponse` |
 | `git.action.preview` | `query` | `GitActionPreviewRequest` | `GitActionPreviewResponse` |
 | `git.action.execute` | `mutation` | `GitActionExecuteRequest` | `GitActionExecuteResponse` |
 | `git.action.subscribe` | `subscription` | `GitActionSubscribeRequest` | `GitActFrame` (stream) |

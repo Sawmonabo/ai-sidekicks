@@ -111,6 +111,7 @@ CREATE TABLE session_review_notes (
   side                  TEXT NOT NULL CHECK (side IN ({review_note_sides})),
   line                  INTEGER NOT NULL CHECK (line >= 1),
   start_line            INTEGER CHECK (start_line IS NULL OR start_line BETWEEN 1 AND line),
+  sent                  INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
   quote                 TEXT NOT NULL,          -- the line's text when the note was added
   body                  TEXT NOT NULL,
   created_at            TEXT NOT NULL,          -- RFC 3339 UTC, ms precision

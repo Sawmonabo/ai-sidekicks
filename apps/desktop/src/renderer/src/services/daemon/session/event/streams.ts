@@ -22,6 +22,8 @@ import {
   MCP_NOTICE_STREAM,
   PRESENCE_EVENT_STREAM,
   GIT_ACTION_STREAM,
+  CHANGE_REQUEST_STREAM,
+  REVIEW_NOTE_STREAM,
   DATA_EXPORT_STREAM,
   RETENTION_STREAM,
   WORKING_FOLDER_STREAM,
@@ -161,6 +163,8 @@ export type MachineNoticeStreamName =
   | typeof ATTENTION_STREAM
   | typeof PROJECT_LIST_STREAM
   | typeof GIT_ACTION_STREAM
+  | typeof CHANGE_REQUEST_STREAM
+  | typeof REVIEW_NOTE_STREAM
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
   | typeof WORKING_FOLDER_STREAM
@@ -224,6 +228,12 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [PROJECT_LIST_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [CHANGE_REQUEST_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [REVIEW_NOTE_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [GIT_ACTION_STREAM]: Object.freeze({

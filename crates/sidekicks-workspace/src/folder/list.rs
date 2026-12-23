@@ -99,6 +99,35 @@ impl FolderListService {
         Self { home_folder, git }
     }
 
+    /// Recheck the offered file against the live workspace before translating its path.
+    /// Refuses a stale target or a file no longer reachable inside this checkout.
+    pub async fn review_path(
+        &self,
+        folder: &crate::working_folder::SessionWorkingFolder,
+        path: FilesystemPath,
+    ) -> Result<MachineFolderNativePathResponse, RepoRefusal> {
+        let unavailable = RepoRefusal::RootResolutionFailed {
+            reason: RepoMountRootResolutionReason::NotReadable,
+            detail: None,
+        };
+        let Some(repository) = folder.repository.as_ref().filter(|repo| repo.is_project) else {
+            return Err(unavailable);
+        };
+        let place = folder.place.as_ref();
+        let checks = crate::git::diff::editor::check_files(
+            &self.git,
+            place,
+            repository.checkout(),
+            vec![path.clone()],
+        )
+        .await
+        .map_err(|error| refusal_of_filesystem_failure(&error))?;
+        if checks != [true] {
+            return Err(unavailable);
+        }
+        self.native_path(place, path).await
+    }
+
     /// Resolve the native path for a local editor or file manager in the session's place.
     pub async fn native_path(
         &self,

@@ -55,6 +55,8 @@ export interface SessionPaneSlotProps {
   /** The stacked terminal's height and its limits, for the divider between it and the row. */
   readonly measureTerminalHeight: () => PaneEdgeReading;
   readonly previewTerminalHeight: (heightPx: number | undefined) => void;
+  readonly fileColumnWidthPx: number | undefined;
+  readonly onSetFileColumnWidth: (widthPx: number | undefined) => void;
   readonly onSetWidth: (kind: BlockPaneKind, widthPx: number | undefined) => void;
   readonly onSetTerminalHeight: (heightPx: number | undefined) => void;
   readonly onResizingChange: (isResizing: boolean) => void;
@@ -89,6 +91,15 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
     const controls = useMemo<PaneControls>(
       () => ({
         titleId,
+        ...(pane.kind === "diff"
+          ? {
+              fileColumn: {
+                widthPx: props.fileColumnWidthPx,
+                setWidth: props.onSetFileColumnWidth,
+                onResizingChange: props.onResizingChange,
+              },
+            }
+          : {}),
         onClose: () => {
           onClose(pane.paneId);
         },
@@ -108,6 +119,10 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
       }),
       [
         onClose,
+        pane.kind,
+        props.fileColumnWidthPx,
+        props.onSetFileColumnWidth,
+        props.onResizingChange,
         onToggleFullWidth,
         pane.paneId,
         props.registerDragHandle,

@@ -137,6 +137,11 @@ import {
   type RepoMethodTypes,
 } from "@ai-sidekicks/contracts/repo/methods";
 import {
+  REVIEW_NOTE_METHOD_DESCRIPTORS,
+  type ReviewNoteMethodDescriptors,
+  type ReviewNoteMethodTypes,
+} from "@ai-sidekicks/contracts/review-note";
+import {
   RUN_CONTROL_METHOD_DESCRIPTORS,
   type RunControlMethodDescriptors,
   type RunControlMethodTypes,
@@ -305,6 +310,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   ProviderMethodDescriptors &
   QuestionMethodDescriptors &
   Omit<RepoMethodDescriptors, "machine.folder.nativePath"> &
+  ReviewNoteMethodDescriptors &
   RunControlMethodDescriptors &
   SessionControlMethodDescriptors &
   SessionDirectoryMethodDescriptors &
@@ -360,6 +366,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   ProviderMethodTypes &
   QuestionMethodTypes &
   Omit<RepoMethodTypes, "machine.folder.nativePath"> &
+  ReviewNoteMethodTypes &
   RunControlMethodTypes &
   SessionControlMethodTypes &
   SessionDirectoryMethodTypes &
@@ -479,6 +486,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...PROVIDER_METHOD_DESCRIPTORS,
     ...QUESTION_METHOD_DESCRIPTORS,
     ...WINDOW_REPO_METHOD_DESCRIPTORS,
+    ...REVIEW_NOTE_METHOD_DESCRIPTORS,
     ...RUN_CONTROL_METHOD_DESCRIPTORS,
     ...SESSION_CONTROL_METHOD_DESCRIPTORS,
     ...SESSION_DIRECTORY_METHOD_DESCRIPTORS,

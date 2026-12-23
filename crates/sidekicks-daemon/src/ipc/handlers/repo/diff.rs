@@ -4,15 +4,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::FutureExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
+use sidekicks_contracts::git::hosting::GitSessionRequest;
 use sidekicks_contracts::git::local::{
-    DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, WorkflowRunSnapshotPoint,
+    DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, GitDiffSummaryResponse,
+    WorkflowRunSnapshotPoint,
 };
-use sidekicks_contracts::git::methods::GitDiffRead;
+use sidekicks_contracts::git::methods::{GitDiffRead, GitDiffSummary};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,8 +27,10 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_session::checkpoints::command_windows::versions::checkout_path;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::checkout::read_run_checkout;
+use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -33,7 +38,8 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_workflow::runs::files::read_step_files;
 use sidekicks_workspace::git::diff::branch::{BranchPair, local_branches, read_branch};
-use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes};
+use sidekicks_workspace::git::diff::editor::offer_paths;
+use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes, read_summary};
 use sidekicks_workspace::git::diff::{DiffError, FilePatch};
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::process::hosting::{GitHosting, HostingError};
@@ -41,15 +47,32 @@ use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::run_refs::RunDiffError;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+use sidekicks_workspace::wsl;
 
 /// The recorded branch, newest checkpoint by path, run's owning session and pinned definition.
 pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 4;
+
+const WORKING_FOLDER_FAILURE: &str = "Couldn't load working folder";
 
 struct Review {
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
     snapshots: Arc<TurnSnapshotService>,
     data_folder: PathBuf,
+}
+
+struct Project<'a> {
+    root: PathBuf,
+    place: Option<Place>,
+    capture: Option<(&'a Path, PlainCapture)>,
+}
+
+struct Comparison {
+    head: String,
+    base: String,
+    base_commit_id: Option<GitObjectId>,
+    commits: Option<Vec<DiffCommit>>,
+    patches: Vec<FilePatch>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,7 +95,7 @@ enum ReviewError {
     Unavailable,
 }
 
-/// Registers whole comparisons, retrying a transient read once after Git's lock window.
+/// Registers Review's comparisons and the session header's working change counts.
 pub(crate) fn register_git_diff(
     builder: &mut MethodRegistryBuilder,
     git: GitRunner,
@@ -86,51 +109,98 @@ pub(crate) fn register_git_diff(
         snapshots,
         data_folder,
     });
+    let review = Arc::clone(&service);
     builder.register::<GitDiffRead, _>(
         move |request: GitDiffReadRequest, context: HandlerContext| {
-            let service = Arc::clone(&service);
+            let review = Arc::clone(&review);
             async move {
-                tokio::select! {
-                    () = context.cancellation.cancelled()=>Err(HandlerError::Canceled),
-                    result=service.read(&request)=>result,
-                }
+                let message = match request {
+                    GitDiffReadRequest::Changes { .. } => WORKING_FOLDER_FAILURE,
+                    GitDiffReadRequest::Branch { .. } => "Couldn't load branch",
+                    GitDiffReadRequest::ChangeRequest { .. } => "Couldn't load change request",
+                    GitDiffReadRequest::WorkflowRun { .. } => "Couldn't load changes",
+                };
+                read(context, message, || review.comparison(&request)).await
+            }
+            .boxed()
+        },
+    )?;
+    builder.register::<GitDiffSummary, _>(
+        move |request: GitSessionRequest, context: HandlerContext| {
+            let review = Arc::clone(&service);
+            async move {
+                read(context, WORKING_FOLDER_FAILURE, || {
+                    review.summary(request.session_id)
+                })
+                .await
             }
             .boxed()
         },
     )
 }
 
-impl Review {
-    async fn read(
-        &self,
-        request: &GitDiffReadRequest,
-    ) -> Result<GitDiffReadResponse, HandlerError> {
-        let mut result = self.comparison(request).await;
-        if matches!(
-            &result,
-            Err(ReviewError::Git(DiffError::Git(_) | DiffError::Read(_))
-                | ReviewError::Snapshot(_)
-                | ReviewError::Hosting(
-                    HostingError::Run(_) | HostingError::Refused | HostingError::Git(_)
-                ))
-        ) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            result = self.comparison(request).await;
+async fn read<T, F>(
+    context: HandlerContext,
+    message: &'static str,
+    operation: impl FnMut() -> F,
+) -> Result<T, HandlerError>
+where
+    F: Future<Output = Result<T, ReviewError>>,
+{
+    let retryable = |error: &ReviewError| {
+        matches!(
+            error,
+            ReviewError::Git(DiffError::Git(_) | DiffError::Read(_)) | ReviewError::Snapshot(_)
+        ) || matches!(error, ReviewError::Hosting(host) if host.is_retryable())
+    };
+    let result = tokio::select! {
+        () = context.cancellation.cancelled() => return Err(HandlerError::Canceled),
+        result = read_with_one_retry(operation, retryable) => result,
+    };
+    result.map_err(|error| {
+        if let ReviewError::Folder(WorkingFolderReadError::Refused(refusal)) = error {
+            return HandlerError::from(refusal);
         }
-        result.map_err(|error| {
-            if let ReviewError::Folder(WorkingFolderReadError::Refused(refusal)) = error {
-                return HandlerError::from(refusal);
-            }
-            let message = match request {
-                GitDiffReadRequest::Changes { .. } => "Couldn't load working folder",
-                GitDiffReadRequest::Branch { .. } => "Couldn't load branch",
-                GitDiffReadRequest::ChangeRequest { .. } => "Couldn't load change request",
-                GitDiffReadRequest::WorkflowRun { .. } => "Couldn't load changes",
-            };
-            DomainError::new(message, RefusalCode::GitReadFailed)
-                .with_source(error)
-                .into()
+        DomainError::new(message, RefusalCode::GitReadFailed)
+            .with_source(error)
+            .into()
+    })
+}
+
+impl Review {
+    async fn project(&self, session_id: SessionId) -> Result<Project<'_>, ReviewError> {
+        let folder = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                read_working_folder(reader, &session_id).map_err(ReviewError::from)
+            })
+            .await?;
+        let repository = folder
+            .repository
+            .filter(|repo| repo.is_project)
+            .ok_or(ReviewError::Unavailable)?;
+        Ok(Project {
+            root: repository.checkout().to_owned(),
+            place: folder.place,
+            capture: (repository.vcs_type == VcsType::None).then_some((
+                self.data_folder.as_path(),
+                PlainCapture {
+                    session_id,
+                    lineage_id: repository.lineage_id,
+                },
+            )),
         })
+    }
+
+    async fn summary(&self, session_id: SessionId) -> Result<GitDiffSummaryResponse, ReviewError> {
+        let project = self.project(session_id).await?;
+        Ok(read_summary(
+            &self.git,
+            project.place.as_ref(),
+            &project.root,
+            project.capture,
+        )
+        .await?)
     }
 
     async fn comparison(
@@ -148,42 +218,30 @@ impl Review {
                 to,
             } => return self.workflow(session_id, workflow_run_id, from, to).await,
         };
-        let folder = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                read_working_folder(reader, &session_id).map_err(ReviewError::from)
-            })
-            .await?;
-        let repository = folder
-            .repository
-            .filter(|repo| repo.is_project)
-            .ok_or(ReviewError::Unavailable)?;
-        let root = repository
-            .checkout_root
-            .as_deref()
-            .unwrap_or(&repository.repository_root);
-        let place = folder.place.as_ref();
-        let plain = repository.vcs_type == VcsType::None;
-        let (head, base, commits, patches) = match request {
+        let project = self.project(session_id).await?;
+        let root = project.root.as_path();
+        let place = project.place.as_ref();
+        let Comparison {
+            head,
+            base,
+            base_commit_id,
+            commits,
+            patches,
+        } = match request {
             GitDiffReadRequest::Changes { .. } => {
-                let capture = plain.then_some((
-                    self.data_folder.as_path(),
-                    PlainCapture {
-                        session_id,
-                        lineage_id: repository.lineage_id,
-                    },
-                ));
-                let changes = read_changes(&self.git, place, root, capture).await?;
-                (
-                    "Working folder".to_owned(),
-                    changes.base,
-                    None,
-                    changes.files,
-                )
+                let mut changes = read_changes(&self.git, place, root, project.capture).await?;
+                offer_paths(&self.git, place, root, &mut changes.files).await?;
+                Comparison {
+                    head: "Working folder".to_owned(),
+                    base: changes.base,
+                    base_commit_id: None,
+                    commits: None,
+                    patches: changes.files,
+                }
             }
             GitDiffReadRequest::Branch {
                 base, commit_id, ..
-            } if !plain => {
+            } if project.capture.is_none() => {
                 let base = if let Some(base) = base {
                     Some(base.as_str().to_owned())
                 } else {
@@ -212,7 +270,7 @@ impl Review {
                 change_request_number,
                 commit_id,
                 ..
-            } if !plain => {
+            } if project.capture.is_none() => {
                 let host = GitHosting::open(&self.git, place, root, &self.reads).await?;
                 let pair = host.comparison(*change_request_number).await?;
                 self.branch(root, place, pair, commit_id.as_ref()).await?
@@ -221,26 +279,46 @@ impl Review {
             | GitDiffReadRequest::Branch { .. }
             | GitDiffReadRequest::ChangeRequest { .. } => return Err(ReviewError::Unavailable),
         };
-        let absolute = patches
-            .iter()
-            .map(|patch| root.join(&patch.path))
-            .collect::<Vec<_>>();
-        let files=self.reads.read(ReadLength::Long,move|reader|{
-            let mut newest=reader.prepare_cached("SELECT checkpoint.turn_number
-                FROM checkpoint_versions v
-                JOIN session_checkpoints checkpoint ON checkpoint.checkpoint_id=v.checkpoint_id
-                WHERE checkpoint.session_id=?1 AND v.path=?2 AND checkpoint.run_id<>checkpoint.checkpoint_id
-                ORDER BY v.recorded_at DESC,checkpoint.message_sequence DESC LIMIT 1")?;
-            let mut files=Vec::with_capacity(patches.len());
-            for (file,path) in patches.into_iter().zip(absolute){
-                let turn=newest.query_row(params![session_id.text().as_str(),path.to_string_lossy()],|row|row.get::<_,u64>(0)).optional()?;
-                files.push(file.into_file(turn.and_then(SafeInt::new),None)?);
-            }
-            Ok::<_,ReviewError>(files)
-        }).await?;
+        let files = self
+            .reads
+            .read(ReadLength::Long, move |reader| {
+                let mut newest = reader.prepare_cached(
+                    "SELECT checkpoint.turn_number
+                   FROM checkpoint_versions v
+                   JOIN session_checkpoints checkpoint ON checkpoint.checkpoint_id=v.checkpoint_id
+                  WHERE checkpoint.session_id=?1 AND v.path=?2
+                    AND checkpoint.run_id<>checkpoint.checkpoint_id
+                  ORDER BY v.recorded_at DESC,checkpoint.message_sequence DESC LIMIT 1",
+                )?;
+                let mut files = Vec::with_capacity(patches.len());
+                let guest = wsl::distribution_place(project.place.as_ref()).is_some();
+                for file in patches {
+                    // The checkpoint key uses the separators of the checkout's own system.
+                    let path = if guest {
+                        Some(wsl::join(project.place.as_ref(), &project.root, &file.path))
+                    } else {
+                        checkout_path(&project.root, Path::new(&file.path))
+                            .map(|path| PathBuf::from(path.as_str()))
+                    };
+                    let turn = if let Some(path) = path {
+                        newest
+                            .query_row(
+                                params![session_id.text().as_str(), path.to_string_lossy()],
+                                |row| row.get::<_, u64>(0),
+                            )
+                            .optional()?
+                    } else {
+                        None
+                    };
+                    files.push(file.into_file(turn.and_then(SafeInt::new), None)?);
+                }
+                Ok::<_, ReviewError>(files)
+            })
+            .await?;
         Ok(GitDiffReadResponse {
             head: label(head)?,
             base: label(base)?,
+            base_commit_id,
             files,
             commits,
         })
@@ -249,10 +327,10 @@ impl Review {
     async fn branch(
         &self,
         root: &Path,
-        place: Option<&sidekicks_contracts::place::Place>,
+        place: Option<&Place>,
         pair: BranchPair,
-        selected: Option<&sidekicks_contracts::repo::git_reads::GitObjectId>,
-    ) -> Result<(String, String, Option<Vec<DiffCommit>>, Vec<FilePatch>), ReviewError> {
+        selected: Option<&GitObjectId>,
+    ) -> Result<Comparison, ReviewError> {
         let comparison = read_branch(&self.git, place, root, &pair, selected).await?;
         let commits = self
             .reads
@@ -260,12 +338,13 @@ impl Review {
                 history(reader, comparison.history)
             })
             .await?;
-        Ok((
-            pair.head.name,
-            pair.base.name,
-            Some(commits),
-            comparison.files,
-        ))
+        Ok(Comparison {
+            head: pair.head.name,
+            base: pair.base.name,
+            base_commit_id: Some(comparison.base_commit_id),
+            commits: Some(commits),
+            patches: comparison.files,
+        })
     }
 
     async fn workflow(
@@ -275,16 +354,27 @@ impl Review {
         from: WorkflowRunSnapshotPoint,
         to: WorkflowRunSnapshotPoint,
     ) -> Result<GitDiffReadResponse, ReviewError> {
-        let (definition,checkout)=self.reads.read(ReadLength::Short,move|reader|{
-            let definition=reader.prepare_cached("SELECT version.definition_id
-              FROM workflow_runs run JOIN workflow_versions version ON version.id=run.workflow_version_id
-              WHERE run.id=? AND run.session_id=?")?
-              .query_row(params![run.text().as_str(),session_id.text().as_str()],
-               |row| text_column(row,0,|text|WorkflowDefinitionId::new(&text))).optional()?
-               .ok_or(ReviewError::Unavailable)?;
-            let checkout=read_run_checkout(reader,RunContextKey::from(run))?.ok_or(ReviewError::Unavailable)?;
-            Ok::<_,ReviewError>((definition,checkout))
-        }).await?;
+        let (definition, checkout) = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let definition = reader
+                    .prepare_cached(
+                        "SELECT version.definition_id
+                   FROM workflow_runs run
+                   JOIN workflow_versions version ON version.id=run.workflow_version_id
+                  WHERE run.id=? AND run.session_id=?",
+                    )?
+                    .query_row(
+                        params![run.text().as_str(), session_id.text().as_str()],
+                        |row| text_column(row, 0, |text| WorkflowDefinitionId::new(&text)),
+                    )
+                    .optional()?
+                    .ok_or(ReviewError::Unavailable)?;
+                let checkout = read_run_checkout(reader, RunContextKey::from(run))?
+                    .ok_or(ReviewError::Unavailable)?;
+                Ok::<_, ReviewError>((definition, checkout))
+            })
+            .await?;
         let owner = workflow_run_folder(&self.data_folder, &definition, &run);
         let compared = self
             .snapshots
@@ -301,13 +391,15 @@ impl Review {
             .patches
             .into_iter()
             .map(|file| {
-                let step = steps.remove(&checkout.checkout_root.join(&file.path));
+                let path = wsl::join(checkout.place.as_ref(), &checkout.checkout_root, &file.path);
+                let step = steps.remove(&path);
                 file.into_file(None, step)
             })
             .collect::<Result<_, _>>()?;
         Ok(GitDiffReadResponse {
             head: point_name(to),
             base: point_name(from),
+            base_commit_id: None,
             files,
             commits: None,
         })

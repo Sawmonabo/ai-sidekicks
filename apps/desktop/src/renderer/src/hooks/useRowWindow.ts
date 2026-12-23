@@ -17,7 +17,7 @@ export interface RowWindow {
   /** The library's window, scrolled by a `<div>` and measuring whatever element each row draws. */
   readonly virtualizer: Virtualizer<HTMLDivElement, HTMLElement>;
   /** Scroll the least distance that brings a row into view, as a row reveal. */
-  readonly revealRow: (rowIndex: number) => void;
+  readonly revealRow: (rowIndex: number, align?: "start" | "auto") => void;
 }
 
 /** What one list's window is built over. */
@@ -127,8 +127,8 @@ export function useRowWindow(options: RowWindowOptions): RowWindow {
   useStopObservingRemovedItems(virtualizer);
 
   const revealRow = useCallback(
-    (rowIndex: number) => {
-      virtualizer.scrollToIndex(rowIndex, { align: "auto" });
+    (rowIndex: number, align: "start" | "auto" = "auto") => {
+      virtualizer.scrollToIndex(rowIndex, { align });
     },
     [virtualizer],
   );

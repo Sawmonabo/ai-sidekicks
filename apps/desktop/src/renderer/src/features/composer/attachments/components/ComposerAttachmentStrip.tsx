@@ -6,6 +6,9 @@
 
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import { useReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
+import { ReviewNoteChip } from "./ReviewNoteChip.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
 import { attachmentName } from "#renderer/lib/attachment-name.js";
@@ -26,6 +29,7 @@ import "./ComposerAttachmentStrip.css";
 /** What the strip draws: the held draft's staged files and the staging beside them. */
 export interface ComposerAttachmentStripProps {
   readonly sessionStore?: SessionStore | undefined;
+  readonly review?: ComposerProps | undefined;
   readonly files: readonly MessageAttachmentSummary[];
   readonly staging: ComposerStaging;
   readonly snapshot: ComposerStagingSnapshot;
@@ -38,8 +42,11 @@ export function ComposerAttachmentStrip(
   props: ComposerAttachmentStripProps,
 ): React.JSX.Element | null {
   const clock = useClock();
-  const { files, snapshot, staging } = props;
+  const { files, snapshot, staging, review } = props;
+  const held = useReviewNotes(review?.sessionStore, review?.bridge);
   if (
+    held.notes.length === 0 &&
+    !held.failed &&
     files.length === 0 &&
     snapshot.pending.length === 0 &&
     snapshot.refusals.length === 0 &&
@@ -70,6 +77,11 @@ export function ComposerAttachmentStrip(
             />
           </li>
         ))}
+        {review !== undefined && (held.notes.length > 0 || held.failed) && (
+          <li>
+            <ReviewNoteChip key={review.sessionStore.sessionId} composer={review} held={held} />
+          </li>
+        )}
         {snapshot.pending.map((pending) => (
           <li key={pending.clientStagingId}>
             <AttachmentChip

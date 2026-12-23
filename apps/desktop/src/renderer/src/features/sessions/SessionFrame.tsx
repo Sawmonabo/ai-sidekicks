@@ -1,5 +1,6 @@
 import "./SessionFrame.css";
 
+import type { ReviewMenu } from "./header/hooks/useReviewMenu.js";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import type { ReactNode } from "react";
 
@@ -15,6 +16,7 @@ import {
 /** The conversation, with side panes only once there is a session to open them on. */
 export interface SessionFrameProps {
   readonly sessionId: string | undefined;
+  readonly review?: ReviewMenu | undefined;
   readonly previewReason?: string | undefined;
   readonly draftShape?: SessionShape;
   readonly transcript: ReactNode;
@@ -40,6 +42,7 @@ export function SessionFrame(props: SessionFrameProps): React.JSX.Element {
             sessionId={props.sessionId}
             draftShape={props.draftShape}
             openPreview={props.panes?.openPreview}
+            review={props.review}
             previewReason={props.previewReason}
           />
         </ErrorBoundary>

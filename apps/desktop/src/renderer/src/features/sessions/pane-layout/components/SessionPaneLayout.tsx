@@ -46,6 +46,7 @@ import { SessionPaneSlot, paneSlotSelector, type PaneSlotPlacement } from "./Ses
 /** What the pane layout needs: its store, its registry, each pane's context, the conversation. */
 export interface SessionPaneLayoutProps {
   readonly layout: PaneLayoutStore;
+  readonly toggleReview?: (() => void) | undefined;
   readonly openPreview?: (() => void) | undefined;
   /** Where pane bodies come from. Passed rather than reached for, so a host picks its own. */
   readonly registry: PaneRegistry;
@@ -118,12 +119,13 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       paneLayoutActsOn(layout, announce, {
         focusPane: focusPaneFrame,
         openPreview: props.openPreview,
+        toggleReview: props.toggleReview,
         readInspectedCheckout: async () =>
           sessionId === undefined
             ? { status: "served", value: undefined }
             : readSessionWorkspace(bridge, sessionId),
       }),
-    [layout, announce, focusPaneFrame, bridge, sessionId, props.openPreview],
+    [layout, announce, focusPaneFrame, bridge, sessionId, props.openPreview, props.toggleReview],
   );
   useMountedPaneLayout(acts);
 
@@ -250,6 +252,15 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         event.preventDefault();
         return;
       }
+      if (
+        isUnclaimedEscape(event) &&
+        !isEditableTarget(event.target) &&
+        state.panes.some((pane) => pane.paneId === focusedPaneId && pane.kind === "diff")
+      ) {
+        acts.closeFocusedPane();
+        event.preventDefault();
+        return;
+      }
       // `Alt` alone, so nothing collides with the palette's `$mod` chords or the window's
       // `Alt+Shift` moves.
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
@@ -283,7 +294,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
           return;
       }
     },
-    [acts, layout, fullWidthPaneId, focusedPaneId],
+    [acts, layout, fullWidthPaneId, focusedPaneId, state.panes],
   );
 
   const focusPane = useCallback(
@@ -357,6 +368,8 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         measureWidthCeilingPx={measureWidthCeilingPx}
         measureTerminalHeight={measureTerminalHeight}
         previewTerminalHeight={previewTerminalHeight}
+        fileColumnWidthPx={pane.kind === "diff" ? sizes.fileColumnWidthPx : undefined}
+        onSetFileColumnWidth={sizes.setFileColumnWidth}
         onSetWidth={setPaneWidth}
         onSetTerminalHeight={setTerminalHeight}
         onResizingChange={setIsResizing}

@@ -26,6 +26,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::scheduler::{
     JobCondition, ScheduleError, ScheduledJobHandle, Scheduler, WakeSignal,
 };
+use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
@@ -238,6 +239,7 @@ pub(crate) fn build_repo_services(
         scheduler: Arc::clone(&scheduler),
     }));
     let live_folders = Arc::new(LiveSessionFolders::new(LiveSessionFoldersDeps {
+        data_folder: data_folder(&home_folder),
         reads: Arc::clone(&reads),
         git: git.clone(),
         watcher: Arc::clone(&folder_watch),

@@ -1,0 +1,116 @@
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { useLineNotes } from "../hooks/useLineNotes.js";
+import type { DiffFile, DiffLine } from "../model.js";
+import { threadLine, type ReviewAnnotations, type ReviewLine } from "../review.js";
+import { HeldNote } from "./HeldNote.js";
+import { ReviewThreadCard } from "./ReviewThreadCard.js";
+
+/** Match both sides of a split row to one annotation area below its right half. */
+export function LineNotes({
+  review,
+  file,
+  line,
+  paired,
+  editor,
+}: {
+  readonly review: ReviewAnnotations;
+  readonly file: DiffFile;
+  readonly line: DiffLine;
+  readonly paired: DiffLine | undefined;
+  readonly editor: ReturnType<typeof useLineNotes>;
+}): React.JSX.Element {
+  const { draft, act } = editor;
+  const { hosted, target } = review;
+  const head = paired ?? line;
+  const number = head.headLineNumber ?? line.baseLineNumber;
+  const added = head.headLineNumber !== undefined;
+  function matches(anchor: ReviewLine | undefined): boolean {
+    return (
+      anchor?.path === file.path &&
+      anchor.line === (anchor.side === "added" ? head.headLineNumber : line.baseLineNumber)
+    );
+  }
+  const editing = draft && matches(draft) ? draft : undefined;
+  const notes = review.notes.filter((note) => !note.stranded && matches(note));
+  const threads = hosted?.request.threads.filter((thread) => matches(threadLine(thread)));
+  const canAdd =
+    (review.comparison.scope !== "changes" || file.workingBlobId !== undefined) &&
+    number !== undefined;
+  return (
+    <>
+      {canAdd && (
+        <span role="cell" className="meridian-review__gutter">
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-label={`Add note on ${file.path} line ${number}`}
+            disabled={draft !== undefined}
+            onClick={() =>
+              editor.begin(file, {
+                path: file.path,
+                line: number,
+                side: added ? "added" : "removed",
+              })
+            }
+          >
+            +
+          </button>
+        </span>
+      )}
+      {editing || notes.length > 0 || threads?.length ? (
+        <div role="cell" className="meridian-review__annotations">
+          {editing && (
+            <form
+              className="meridian-review__card"
+              onSubmit={(event) => {
+                event.preventDefault();
+                editor.save();
+              }}
+            >
+              <textarea
+                aria-label="Review note"
+                value={editing.body}
+                disabled={act.pending}
+                className="meridian-form__input"
+                ref={(element) => {
+                  if (element && !editing.body) element.focus();
+                }}
+                onChange={(event) => editor.write({ ...editing, body: event.currentTarget.value })}
+              />
+              <div className="meridian-review__line">
+                <button
+                  type="submit"
+                  className="meridian-clickable-word"
+                  disabled={act.pending || !editing.body.trim()}
+                >
+                  Add note
+                </button>
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  disabled={act.pending}
+                  onClick={() => editor.write(undefined)}
+                >
+                  Cancel
+                </button>
+              </div>
+              {act.reading.status === "refused" && <InlineRefusal {...act.reading.refusal} />}
+            </form>
+          )}
+          {notes.map((note) => (
+            <HeldNote key={note.noteId} review={review.session} note={note} />
+          ))}
+          {hosted &&
+            threads?.map((thread) => (
+              <ReviewThreadCard
+                review={hosted}
+                key={thread.threadId}
+                thread={thread}
+                selected={target?.threadId === thread.threadId}
+              />
+            ))}
+        </div>
+      ) : null}
+    </>
+  );
+}

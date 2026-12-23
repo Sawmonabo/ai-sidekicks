@@ -100,7 +100,7 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
       ) : diff !== undefined ? (
         <DiffChangeSet diff={diff} />
       ) : context.sessionStore !== undefined ? (
-        <CheckoutReview bridge={context.bridge} session={context.sessionStore} />
+        <CheckoutReview key={sessionId} bridge={context.bridge} session={context.sessionStore} />
       ) : (
         <div className="meridian-diff-pane__empty-state">
           <Nothing

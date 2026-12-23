@@ -105,7 +105,7 @@ export function mountedActions(
     const changes = await callDaemon(bridge, "git.diff.read", { sessionId, scope: "changes" });
     if (changes.status === "refused") return changes;
     if (changes.value.files.length === 0) return AS_TYPED;
-    sessionStore.composerRequests.review(changes.value);
+    sessionStore.composerRequests.review(changes);
     input.frameStore.paneOpenRequests.request({
       sessionId,
       address: { kind: "diff", entity: workspace.value },

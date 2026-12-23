@@ -7,10 +7,11 @@ import { type BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { KeptPaneSizes, type PaneSizes } from "../kept-sizes.js";
 
-/** What a pane layout holds of the kept sizes: the sizes, the last refusal and the two sets. */
+/** What a pane layout holds of the kept sizes: the sizes, the last refusal and their setters. */
 export interface KeptPaneSizesBinding extends PaneSizes {
   readonly lastRefusal: Refusal | undefined;
   readonly setPaneWidth: (kind: BlockPaneKind, widthPx: number | undefined) => void;
+  readonly setFileColumnWidth: (widthPx: number | undefined) => void;
   readonly setTerminalHeight: (heightPx: number | undefined) => void;
 }
 
@@ -59,5 +60,11 @@ export function useKeptPaneSizes(store: UiStateStore): KeptPaneSizesBinding {
     },
     [acquire],
   );
-  return { ...sizes, lastRefusal, setPaneWidth, setTerminalHeight };
+  const setFileColumnWidth = useCallback(
+    (widthPx: number | undefined) => {
+      acquire().setFileColumnWidth(widthPx);
+    },
+    [acquire],
+  );
+  return { ...sizes, lastRefusal, setPaneWidth, setTerminalHeight, setFileColumnWidth };
 }

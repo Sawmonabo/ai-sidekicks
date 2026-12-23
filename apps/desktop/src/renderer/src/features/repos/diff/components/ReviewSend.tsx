@@ -1,0 +1,215 @@
+import { useState } from "react";
+import type {
+  GitHostKind,
+  GitReviewSubmitResponse,
+  ReviewSubmitVerdict,
+} from "@ai-sidekicks/contracts/git/hosting";
+import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { requestWords } from "#renderer/lib/change-request.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useReviewAct } from "../hooks/useReviewAct.js";
+import { noteLocation, type HostedReview, type ReviewSession } from "../review.js";
+import { HostingLink } from "./HostingLink.js";
+
+const VERDICTS = [
+  ["comment", "Comment"],
+  ["approve", "Approve"],
+  ["requestChanges", "Request changes"],
+] as const satisfies readonly (readonly [ReviewSubmitVerdict, string])[];
+
+/** Hand the notes to the composer first. If deletion fails, retry only that step. */
+export function SteerWithNotes({
+  review,
+  notes,
+}: {
+  readonly review: ReviewSession;
+  readonly notes: readonly ReviewNote[];
+}): React.JSX.Element | null {
+  const { session, bridge, sessionId, isLive } = review;
+  const [placed, setPlaced] = useState<readonly ReviewNote[]>();
+  const { pending, reading, run } = useReviewAct(session, sessionId);
+  const [first, ...rest] = placed ?? notes;
+  if (!first) return null;
+  const disabled = isLive && placed === undefined;
+  return (
+    <div className="meridian-review__line">
+      <HoverLabel
+        textRole="description"
+        text={disabled ? "Send from the chat box while the sidekick is working" : undefined}
+      >
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          aria-disabled={disabled}
+          disabled={pending}
+          onClick={() => {
+            if (disabled) return;
+            run(
+              async () => {
+                if (placed === undefined) {
+                  const words = [
+                    "Address these review notes:",
+                    ...notes.map((note) => `${noteLocation(note)} · ${note.body}`),
+                  ].join("\n");
+                  const caret = {
+                    selectionStart: words.length,
+                    selectionEnd: words.length,
+                    textLength: words.length,
+                  };
+                  const refusal = await session.composerRequests.returnToDraft({ words, caret });
+                  if (refusal) return { status: "refused", refusal } as const;
+                  setPlaced(notes);
+                }
+                return callDaemon(bridge, "session.reviewNote.delete", {
+                  sessionId,
+                  noteIds: [first.noteId, ...rest.map((note) => note.noteId)],
+                });
+              },
+              () => setPlaced(undefined),
+            );
+          }}
+        >
+          {placed ? "Clear notes added to the draft" : "Steer the sidekick"}
+        </button>
+      </HoverLabel>
+      {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}
+    </div>
+  );
+}
+
+/** Keep the send result with its original locations after posted notes leave the session. */
+export function ReviewSend({
+  review,
+  notes,
+  kind,
+  posted,
+  enabled,
+  headCommitId,
+}: {
+  readonly review: HostedReview;
+  readonly notes: readonly ReviewNote[];
+  readonly kind: GitHostKind | undefined;
+  readonly posted: () => void;
+  readonly enabled: boolean;
+  readonly headCommitId: HostedReview["request"]["headCommitId"];
+}): React.JSX.Element {
+  const { bridge, request, sessionId } = review;
+  const words = requestWords(kind);
+  const [verdict, setVerdict] = useState<ReviewSubmitVerdict>("comment");
+  const [summary, setSummary] = useState("");
+  const [result, setResult] = useState<{
+    readonly response: GitReviewSubmitResponse;
+    readonly locations: ReadonlyMap<string, string>;
+  }>();
+  const { pending, reading, run } = useReviewAct(bridge, String(request.number));
+  const selfApproval = request.viewerIsAuthor && verdict === "approve";
+  const hasNotes = notes.some(
+    (note) =>
+      !note.stranded &&
+      "headCommitId" in note.comparison &&
+      (note.comparison.requestNumber === undefined ||
+        note.comparison.requestNumber === request.number),
+  );
+  const canPost =
+    enabled &&
+    !pending &&
+    !selfApproval &&
+    (verdict !== "comment" || summary.trim() !== "" || hasNotes);
+  const response = result?.response;
+  return (
+    <div className="meridian-review__send">
+      <details>
+        <summary>
+          Post to {words.short} review · {words.prefix}
+          {request.number}
+        </summary>
+        <div className="meridian-review__line">
+          {VERDICTS.map(([value, label]) => {
+            const disabled = value === "approve" && request.viewerIsAuthor;
+            return (
+              <HoverLabel
+                key={value}
+                textRole="description"
+                text={
+                  disabled
+                    ? `The forge refuses a self-approval: you opened this ${words.name.toLowerCase()}.`
+                    : undefined
+                }
+              >
+                <button
+                  type="button"
+                  className="meridian-diff-pane__toggle"
+                  disabled={pending}
+                  aria-disabled={disabled}
+                  aria-pressed={value === verdict}
+                  onClick={() => {
+                    if (!disabled) setVerdict(value);
+                  }}
+                >
+                  {label}
+                </button>
+              </HoverLabel>
+            );
+          })}
+        </div>
+        <textarea
+          className="meridian-form__input"
+          aria-label="Review summary"
+          placeholder="Review summary"
+          value={summary}
+          disabled={pending}
+          onChange={(event) => setSummary(event.currentTarget.value)}
+        />
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          disabled={!canPost}
+          onClick={() =>
+            run(
+              () =>
+                callDaemon(bridge, "git.review.submit", {
+                  sessionId,
+                  changeRequestNumber: request.number,
+                  headCommitId,
+                  verdict,
+                  ...(summary.trim() ? { body: summary } : {}),
+                }),
+              (answer) => {
+                setResult({
+                  response: answer,
+                  locations: new Map(notes.map((note) => [note.noteId, noteLocation(note)])),
+                });
+                const complete =
+                  answer.verdictFailure === undefined && answer.failures.length === 0;
+                if (answer.reviewUrl || complete) setSummary("");
+                if (answer.verdictFailure === undefined && (answer.reviewUrl || complete)) {
+                  setVerdict("comment");
+                }
+                if (complete) posted();
+              },
+            )
+          }
+        >
+          Submit review
+        </button>
+      </details>
+      {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}
+      {response?.postedNoteIds.map((id) => (
+        <div key={id}>{result?.locations.get(id) ?? "Note"} · sent</div>
+      ))}
+      {response?.failures.map(({ noteId, reason }) => (
+        <div role="alert" key={noteId}>
+          {result?.locations.get(noteId) ?? "Note"} · {reason}
+        </div>
+      ))}
+      {response?.verdictFailure !== undefined && <div role="alert">{response.verdictFailure}</div>}
+      {response && response.failures.length === 0 && response.verdictFailure === undefined && (
+        <div role="status">
+          Review posted <HostingLink label="Open in browser" url={response.reviewUrl} />
+        </div>
+      )}
+    </div>
+  );
+}

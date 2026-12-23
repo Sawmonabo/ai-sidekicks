@@ -81,6 +81,14 @@ export const PROJECT_LIST_STREAM: Subscription<"project.subscribe"> = "project.s
 /** The complete command list for one Git action, including a retry. */
 export const GIT_ACTION_STREAM: Subscription<"git.action.subscribe"> = "git.action.subscribe";
 
+/** The branch's requests at the depth the open comparison needs. */
+export const CHANGE_REQUEST_STREAM: Subscription<"git.changeRequest.subscribe"> =
+  "git.changeRequest.subscribe";
+
+/** Every held note in the session, including stranded notes. */
+export const REVIEW_NOTE_STREAM: Subscription<"session.reviewNote.subscribe"> =
+  "session.reviewNote.subscribe";
+
 /** A checkout changed under a session. */
 export const WORKING_FOLDER_STREAM: Subscription<"session.workingFolder.subscribe"> =
   "session.workingFolder.subscribe";
@@ -186,6 +194,8 @@ export type DaemonStream =
   | typeof PROJECT_LIST_STREAM
   | typeof WORKING_FOLDER_STREAM
   | typeof GIT_ACTION_STREAM
+  | typeof CHANGE_REQUEST_STREAM
+  | typeof REVIEW_NOTE_STREAM
   | typeof WORKTREE_SETUP_STREAM
   | typeof WORKTREE_COPY_STREAM
   | typeof PROJECT_CLONE_STREAM

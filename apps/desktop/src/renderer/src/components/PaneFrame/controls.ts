@@ -26,6 +26,12 @@ export interface PaneControls {
   readonly registerDragHandle?: (element: HTMLElement | null) => void;
   /** Whether this pane holds the whole width, and the toggle; absent where it cannot take it. */
   readonly fullWidth?: PaneFullWidthControl;
+  /** A file column the pane layout remembers beside the pane widths. */
+  readonly fileColumn?: {
+    readonly widthPx: number | undefined;
+    readonly setWidth: (widthPx: number | undefined) => void;
+    readonly onResizingChange: (isResizing: boolean) => void;
+  };
   /** The id the pane's own name carries, which names the host's resize edges for this pane. */
   readonly titleId?: string;
 }

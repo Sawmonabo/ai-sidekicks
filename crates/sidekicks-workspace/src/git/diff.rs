@@ -1,18 +1,53 @@
-//! Whole file patches. Git names both ends in its NUL-delimited raw records and prints the
-//! patches in that order. Paths need no unquoting and a patch remains usable as bytes.
+//! File counts and whole patches. Git names both ends in its NUL-delimited raw records and
+//! prints patches in that order. Paths need no unquoting and a patch remains usable as bytes.
 
 use std::path::Path;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
+use sidekicks_contracts::git::local::{
+    DiffFile, DiffFileStep, DiffFileUnreadableReason, GitDiffSummaryResponse,
+};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
 
-use super::process::{GitCall, GitError, GitRunner, background_read};
+use super::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 
 pub mod branch;
+pub mod editor;
 pub mod working;
+
+// The same path and content rules apply to statistics and patches.
+macro_rules! diff_options {
+    ($($format:literal),+) => {
+        &[
+            "diff",
+            $($format,)+
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--submodule=short",
+            "--diff-filter=ADMRT",
+            "-z",
+            "--end-of-options",
+        ]
+    };
+}
+
+/// The same patch headers and paths for checkout and stored trees.
+pub(crate) const OPTIONS: &[&str] = diff_options!(
+    "--raw",
+    "--patch",
+    "--binary",
+    "--no-abbrev",
+    "--full-index",
+    "--src-prefix=a/",
+    "--dst-prefix=b/"
+);
+
+const SUMMARY_OPTIONS: &[&str] = diff_options!("--numstat");
 
 /// Why a whole comparison could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -20,7 +55,7 @@ pub enum DiffError {
     /// Git could not read the two sides.
     #[error(transparent)]
     Git(#[from] GitError),
-    /// Git's raw file list and patches disagree.
+    /// Git returned an incomplete file list, patch or line count.
     #[error("Git returned an incomplete comparison")]
     Incomplete,
     /// The selected commit is no longer on this branch.
@@ -50,6 +85,9 @@ pub struct FilePatch {
     /// Whether Git identified binary data.
     pub binary: bool,
     status: u8,
+    regular: bool,
+    #[serde(skip)]
+    open_path: Option<FilesystemPath>,
     mode_changed: bool,
     old_blob_id: Option<GitObjectId>,
     new_blob_id: Option<GitObjectId>,
@@ -95,6 +133,7 @@ impl FilePatch {
                 DiffFile::$kind {
                     path,
                     old_path: $old,
+                    open_path: self.open_path,
                     mode_changed: self.mode_changed.then_some(true),
                     binary: self.binary.then_some(true),
                     unreadable: self.unreadable,
@@ -120,6 +159,38 @@ impl FilePatch {
     }
 }
 
+async fn one_id(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    args: &[&str],
+) -> Result<GitObjectId, DiffError> {
+    let answer = git
+        .run(place, GitCall::read(background_read(root, args)))
+        .await?;
+    GitObjectId::new(std::str::from_utf8(&strip_line_end(answer.stdout))?.to_owned())
+        .ok_or(DiffError::Incomplete)
+}
+
+async fn checkout_head(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+) -> Result<Option<GitObjectId>, DiffError> {
+    match one_id(
+        git,
+        place,
+        root,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .await
+    {
+        Ok(commit) => Ok(Some(commit)),
+        Err(DiffError::Git(error)) if error.exit_code() == Some(1) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn blob(text: &str) -> Result<Option<GitObjectId>, DiffError> {
     let id = GitObjectId::new(text.to_owned()).ok_or(DiffError::Incomplete)?;
     Ok((!text.bytes().all(|byte| byte == b'0')).then_some(id))
@@ -130,6 +201,38 @@ fn field<'a>(remaining: &mut &'a [u8]) -> Result<&'a str, DiffError> {
     let value = std::str::from_utf8(&remaining[..end])?;
     *remaining = &remaining[end + 1..];
     Ok(value)
+}
+
+fn summary(mut remaining: &[u8], unreadable: usize) -> Result<GitDiffSummaryResponse, DiffError> {
+    let mut files = unreadable;
+    let mut additions = 0_u64;
+    let mut deletions = 0_u64;
+    while !remaining.is_empty() {
+        let record = field(&mut remaining)?;
+        let (added, rest) = record.split_once('\t').ok_or(DiffError::Incomplete)?;
+        let (deleted, path) = rest.split_once('\t').ok_or(DiffError::Incomplete)?;
+        // A rename has an empty path followed by two separate NUL-terminated names.
+        if path.is_empty() {
+            field(&mut remaining)?;
+            field(&mut remaining)?;
+        }
+        files += 1;
+        if (added, deleted) != ("-", "-") {
+            additions = add_lines(additions, added)?;
+            deletions = add_lines(deletions, deleted)?;
+        }
+    }
+    Ok(GitDiffSummaryResponse {
+        additions: SafeInt::new(additions).ok_or(DiffError::Incomplete)?,
+        deletions: SafeInt::new(deletions).ok_or(DiffError::Incomplete)?,
+        files: SafeInt::from_usize(files),
+    })
+}
+
+fn add_lines(total: u64, count: &str) -> Result<u64, DiffError> {
+    canonical_index(count)
+        .and_then(|lines| total.checked_add(lines))
+        .ok_or(DiffError::Incomplete)
 }
 
 fn take_patch<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], DiffError> {
@@ -166,6 +269,8 @@ pub(crate) fn files(mut remaining: &[u8]) -> Result<Vec<FilePatch>, DiffError> {
             patch: Vec::new(),
             binary: false,
             status,
+            regular: matches!(new_mode, "100644" | "100755"),
+            open_path: None,
             mode_changed: !matches!(status, b'A' | b'D') && old_mode != new_mode,
             old_blob_id,
             new_blob_id,
@@ -205,30 +310,10 @@ pub(crate) fn files(mut remaining: &[u8]) -> Result<Vec<FilePatch>, DiffError> {
     Ok(files)
 }
 
-/// The same patch headers and paths for checkout and stored trees.
-pub(crate) const OPTIONS: &[&str] = &[
-    "diff",
-    "--raw",
-    "--patch",
-    "--no-color",
-    "--binary",
-    "--no-abbrev",
-    "--full-index",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--find-renames",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "--submodule=short",
-    "--diff-filter=ADMRT",
-    "-z",
-    "--end-of-options",
-];
-
 /// Reads two Git revisions in one call. Dropping the future stops the read.
 pub async fn read_patches(
     git: &GitRunner,
-    place: Option<&sidekicks_contracts::place::Place>,
+    place: Option<&Place>,
     folder: &Path,
     from: &str,
     to: &str,

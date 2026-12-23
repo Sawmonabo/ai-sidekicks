@@ -105,6 +105,14 @@ pub enum MachineFolderNativePathRequest {
         session_id: SessionId,
         /// The file in the session's place.
         path: FilesystemPath,
+        /// Recheck that an editor target from Review still belongs to this checkout.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        review: Option<True>,
     },
     /// The folder a mount offered to open in an editor.
     Project {

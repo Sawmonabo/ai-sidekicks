@@ -35,7 +35,7 @@ const PANE_MOVE_COMMAND_IDS = {
 /** The clause the four move chords are live under: focus in one of the session's panes. */
 const WHEN_PANE_FOCUSED = "sessionActive && paneFocused";
 
-/** The id of the command that opens the inspector, bound to `$mod+i`. */
+const TOGGLE_REVIEW_COMMAND_ID = "paneLayout.toggleReview";
 const OPEN_PREVIEW_COMMAND_ID = "paneLayout.openPreview";
 const OPEN_INSPECTOR_COMMAND_ID = "paneLayout.openInspector";
 
@@ -61,6 +61,7 @@ const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
     commandId: PANE_MOVE_COMMAND_IDS.moveTerminalDown,
     when: WHEN_PANE_FOCUSED,
   },
+  { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
   { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
   { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
 ];
@@ -131,6 +132,15 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       run: acts.moveTerminalDown,
     },
     {
+      id: TOGGLE_REVIEW_COMMAND_ID,
+      title: "Review",
+      description: "Shows or hides the review pane beside the transcript.",
+      group: PANE_LAYOUT_COMMAND_GROUP,
+      when: WHEN_SESSION_ACTIVE,
+      keywords: ["pane", "diff", "git", "changes"],
+      run: acts.toggleReview,
+    },
+    {
       id: OPEN_PREVIEW_COMMAND_ID,
       title: "Preview",
       name: "Open Preview",
@@ -195,6 +205,9 @@ function actsOnTheMountedPaneLayout(mountedLayouts: MountedPaneLayouts): PaneLay
     },
     moveTerminalDown: () => {
       perform("moveTerminalDown");
+    },
+    toggleReview: () => {
+      perform("toggleReview");
     },
     openPreview: () => {
       perform("openPreview");

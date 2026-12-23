@@ -284,6 +284,14 @@ macro_rules! diff_file {
                 $($own)*
                 /// The path.
                 path: FilesystemPath,
+                /// An editor target on the session's disk, only for a present checkout file.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "FilesystemPath")]
+                open_path: Option<FilesystemPath>,
                 /// Whether its mode changed.
                 #[serde(
                     default,
@@ -435,7 +443,7 @@ pub struct DiffCommit {
 }
 
 /// The `git.diff.read` result, always the whole diff: the daemon never cuts a patch at a size.
-/// `head` and `base` name the two ends; `commits` is present on the branch comparison.
+/// `head` and `base` name the two ends. Branch and change request comparisons include commits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -444,6 +452,14 @@ pub struct GitDiffReadResponse {
     pub head: NonEmptyText,
     /// The base end.
     pub base: NonEmptyText,
+    /// The actual merge base or the selected commit's first parent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "GitObjectId")]
+    pub base_commit_id: Option<GitObjectId>,
     /// The changed files.
     pub files: Vec<DiffFile>,
     /// The branch's commits.
@@ -455,6 +471,21 @@ pub struct GitDiffReadResponse {
     #[schemars(with = "Vec<DiffCommit>")]
     #[garde(dive)]
     pub commits: Option<Vec<DiffCommit>>,
+}
+
+/// Working changes for the session header. A file can change without any text edits.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitDiffSummaryResponse {
+    /// Lines added.
+    pub additions: SafeInt<0>,
+    /// Lines deleted.
+    pub deletions: SafeInt<0>,
+    /// Changed files, including binary and unreadable files.
+    pub files: SafeInt<0>,
 }
 
 /// The commit form. The subject has no length limit: its counter past 72 is a reading, never a
@@ -774,6 +805,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DiffCommitAgent>(),
         Definition::read::<DiffCommit>(),
         Definition::read::<GitDiffReadResponse>(),
+        Definition::read::<GitDiffSummaryResponse>(),
         Definition::read::<CommitFormValues>(),
         Definition::read::<ChangeRequestFormValues>(),
         Definition::read::<GitActRetryPoint>(),

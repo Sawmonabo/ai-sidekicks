@@ -22,3 +22,13 @@ pub const GITLINK_MODE: &str = "160000";
 /// The `.git` entry at the top of a work tree: the repository's folder in a main tree, and in a
 /// linked tree the `gitdir:` file that names its record.
 pub const GIT_ENTRY_NAME: &str = ".git";
+
+/// Whether a file name stays relative to its checkout and outside Git's own metadata.
+pub(crate) fn is_checkout_path(path: &std::path::Path) -> bool {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    !path.as_os_str().is_empty() && path.components().all(|part| {
+        matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(OsStr::new(GIT_ENTRY_NAME)))
+    })
+}

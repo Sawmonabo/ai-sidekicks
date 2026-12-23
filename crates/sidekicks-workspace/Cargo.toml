@@ -13,10 +13,13 @@ doctest = false
 [dependencies]
 base16ct.workspace = true
 bytes.workspace = true
+diffy.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 # Read repository remotes without launching git when a person opens the session menu.
 gix-config.workspace = true
+httparse.workspace = true
+httpdate.workspace = true
 icu_collator.workspace = true
 ignore.workspace = true
 interprocess.workspace = true
@@ -26,8 +29,10 @@ memchr.workspace = true
 notify = { workspace = true, features = ["serde"] }
 regex.workspace = true
 rusqlite.workspace = true
+semver.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 shlex.workspace = true
 sidekicks-contracts.workspace = true

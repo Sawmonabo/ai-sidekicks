@@ -13,6 +13,8 @@
 // and for a mint on a frame or transcript page only where `mayOfferPathsToOpen` finds one may sit.
 
 import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders";
+import { GIT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/git/methods";
+import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import nodePath from "node:path";
 
@@ -58,6 +60,7 @@ const FORM_READ = WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.read"].me
 const FORM_FOLDERS: readonly RequestPathMember[] = [
   { location: ["paths", "*", "path"], purpose: "folder" },
 ];
+const DIFF_READ = GIT_METHOD_DESCRIPTORS["git.diff.read"].method;
 const MOUNT_READ = REPO_METHOD_DESCRIPTORS["repoMount.read"].method;
 const CLONE_PREVIEW = REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method;
 const CLONE_START = REPO_METHOD_DESCRIPTORS["project.clone.start"].method;
@@ -109,6 +112,7 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
 const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new Map([
   [CLONE_PREVIEW, [["folder"]]],
   [MOUNT_READ, [["canonicalRoot"]]],
+  [DIFF_READ, [["files", "*", "openPath"]]],
   [
     PROVIDER_METHOD_DESCRIPTORS["provider.standingRule.list"].method,
     [["ignored", "*", "openPath"]],
@@ -169,6 +173,13 @@ export function mayOfferPathsToOpen(method: string, json: string): boolean {
     json.includes(`"${NOTICE}"`) &&
     json.includes(`"${SETTINGS_IGNORED}"`)
   );
+}
+
+/** Main needs only paths to grant a review file. Leave the patch in the client helper. */
+export function replyFileOffers(method: string, value: unknown): unknown {
+  if (method !== DIFF_READ) return value;
+  const diff = value as GitDiffReadResponse;
+  return { files: diff.files.flatMap(({ openPath }) => (openPath ? [{ openPath }] : [])) };
 }
 
 /** Keep transcript bodies out of the helper's mint request to main. */
@@ -234,7 +245,13 @@ export function mintTokensForPaths(
       const purpose = method === CLONE_PREVIEW ? "clone" : method === FORM_READ ? "folder" : "open";
       refsByPath.set(
         path,
-        filePathRefs.mint(owner, purpose, path, purpose === "open" ? location : undefined),
+        filePathRefs.mint(
+          owner,
+          purpose,
+          path,
+          purpose === "open" ? location : undefined,
+          method === DIFF_READ,
+        ),
       );
     }
   }

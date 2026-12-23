@@ -20,6 +20,7 @@ use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::Connection;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -35,6 +36,7 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::git::diff::working::PlainCapture;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::fetch::{BackgroundFetch, FetchHold, FetchedRepository};
 use sidekicks_workspace::git::worktree::watch::{
@@ -70,6 +72,8 @@ const SESSIONS_IN_STATE_SQL: &str = "SELECT id FROM sessions WHERE state = ? ORD
 pub struct LiveSessionFoldersDeps<W = RecommendedWatcher> {
     /// The pool sessions and their working folders are read on.
     pub reads: Arc<DatabaseReadPool>,
+    /// The daemon's session storage root for the first snapshot of a plain project.
+    pub data_folder: PathBuf,
     /// The daemon's git, for the review notes' line reads.
     pub git: GitRunner,
     /// The working-folder watch each live folder is held on.
@@ -107,7 +111,7 @@ struct HeldFolder {
 struct LiveFolder {
     target: WatchTarget,
     repository_root: PathBuf,
-    is_git_project: bool,
+    project: Option<(PathBuf, RepoMountId)>,
 }
 
 /// Why the live sessions, or a session's folder, could not be read, synced or followed.
@@ -256,7 +260,8 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         }
         // The new folder is held before the old one goes, so what both share keeps running.
         let watch = self.deps.watcher.hold(&live.target).await?;
-        let fetch = live.is_git_project.then(|| {
+        let is_git_project = live.project.is_some() && live.target.vcs_type == VcsType::Git;
+        let fetch = is_git_project.then(|| {
             self.deps.fetch.keep_fresh(FetchedRepository {
                 repo_mount_id: live.target.repo_mount_id,
                 repository_root: live.repository_root,
@@ -324,24 +329,36 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<NotedLineReader>, ReviewNoteFolderError>> {
         async move {
-            // A chat's managed folder is no repository, so it has no diff to read.
             let Some(live) = self
                 .read_folder(session_id)
                 .await
                 .map_err(review_note_folder_error)?
-                .filter(|live| live.is_git_project)
             else {
                 return Ok(None);
             };
-            match resolve_real_path(&live.target.folder).await {
-                Ok(_resolved) => Ok(Some(NotedLineReader::new(
-                    self.deps.git.clone(),
-                    live.target.place,
-                    live.target.folder,
-                ))),
-                Err(error) if is_gone(&error) => Ok(None),
-                Err(error) => Err(ReviewNoteFolderError(Box::new(error))),
+            let Some((root, lineage_id)) = live.project else {
+                return Ok(None);
+            };
+            // A guest reads its own paths. A Windows path of the same spelling is unrelated.
+            if !matches!(live.target.place, Some(Place::Wsl(_)))
+                && let Err(error) = resolve_real_path(&root).await
+            {
+                if is_gone(&error) {
+                    return Ok(None);
+                }
+                return Err(ReviewNoteFolderError(Box::new(error)));
             }
+            let mut reader = NotedLineReader::new(self.deps.git.clone(), live.target.place, root);
+            if live.target.vcs_type == VcsType::None {
+                reader.use_plain_capture(
+                    self.deps.data_folder.clone(),
+                    PlainCapture {
+                        session_id,
+                        lineage_id,
+                    },
+                );
+            }
+            Ok(Some(reader))
         }
         .boxed()
     }
@@ -400,8 +417,10 @@ fn live_folder_of(working: SessionWorkingFolder) -> Option<LiveFolder> {
             vcs_type: repository.vcs_type,
             place: working.place,
         },
+        project: repository
+            .is_project
+            .then(|| (repository.checkout().to_owned(), repository.lineage_id)),
         repository_root: repository.repository_root,
-        is_git_project: repository.is_project && repository.vcs_type == VcsType::Git,
     })
 }
 

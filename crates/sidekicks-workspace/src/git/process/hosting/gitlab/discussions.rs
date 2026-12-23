@@ -1,0 +1,183 @@
+//! Merge request discussions. Standalone activity and system messages are not review threads.
+
+use serde::Deserialize;
+use serde_json::json;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::hosting::{
+    DiffSide, GitReviewThreadReplyRequest, GitReviewThreadReplyResponse,
+    GitReviewThreadResolveRequest, ReviewThread, ReviewThreadComment, ReviewThreadState,
+};
+use sidekicks_contracts::git::shared::{HostHandle, HostingAddress};
+use sidekicks_contracts::web_address::WebAddress;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::list::BoundedVec;
+
+use super::{DiffRefs, GitHosting, HostingError, User, handle, read, request_path};
+
+#[derive(Deserialize)]
+struct Discussion {
+    id: HostHandle,
+    individual_note: bool,
+    notes: Vec<Note>,
+}
+
+#[derive(Deserialize)]
+struct Note {
+    id: u64,
+    system: bool,
+    author: User,
+    body: String,
+    created_at: String,
+    position: Option<Position>,
+    resolvable: bool,
+    resolved: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Position {
+    #[serde(flatten)]
+    refs: DiffRefs,
+    old_path: Option<FilesystemPath>,
+    new_path: Option<FilesystemPath>,
+    old_line: Option<SafeInt<1>>,
+    new_line: Option<SafeInt<1>>,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    id: u64,
+}
+
+/// Reads all discussions at the current head. A malformed anchor or comment fails the read.
+pub(super) async fn threads(
+    host: &GitHosting<'_>,
+    path: &str,
+    refs: Option<&DiffRefs>,
+) -> Result<Vec<ReviewThread>, HostingError> {
+    let discussions: Vec<Discussion> = host.api_pages(&format!("{path}/discussions")).await?;
+    discussions
+        .into_iter()
+        .filter(|discussion| !discussion.individual_note)
+        .filter_map(|discussion| discussion.into_thread(refs).transpose())
+        .collect()
+}
+
+/// Adds a reply under the selected merge request, returning GitLab's refusal on failure.
+pub(in super::super) async fn reply(
+    host: &GitHosting<'_>,
+    request: &GitReviewThreadReplyRequest,
+) -> Result<GitReviewThreadReplyResponse, HostingError> {
+    let path = request_path(host, request.change_request_number);
+    let discussion = discussion_path(&path, &request.thread_id)?;
+    let merge_request = read(host, request.change_request_number).await?;
+    let reply: Reply = host
+        .api(
+            "POST",
+            &format!("{discussion}/notes"),
+            Some(&json!({"body": request.body})),
+        )
+        .await?;
+    let url = WebAddress::new(&format!(
+        "{}#note_{}",
+        merge_request.web_url.0.as_str(),
+        reply.id
+    ));
+    Ok(GitReviewThreadReplyResponse {
+        comment_id: handle(reply.id),
+        url: url.map(HostingAddress),
+    })
+}
+
+/// Resolves a discussion once, returning the host's refusal if it stays open.
+pub(in super::super) async fn resolve(
+    host: &GitHosting<'_>,
+    request: &GitReviewThreadResolveRequest,
+) -> Result<(), HostingError> {
+    let path = request_path(host, request.change_request_number);
+    let path = discussion_path(&path, &request.thread_id)?;
+    let current: Discussion = host.api("GET", &path, None).await?;
+    if current.is_resolved() {
+        return Ok(());
+    }
+    let updated: Discussion = host
+        .api("PUT", &path, Some(&json!({"resolved": true})))
+        .await?;
+    if !updated.is_resolved() {
+        return Err(HostingError::Host("GitLab left the thread open.".into()));
+    }
+    Ok(())
+}
+
+fn discussion_path(path: &str, id: &HostHandle) -> Result<String, HostingError> {
+    // Only a GitLab discussion digest may occupy this URL segment.
+    if !id.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(HostingError::Refused);
+    }
+    Ok(format!("{path}/discussions/{}", id.as_str()))
+}
+
+impl Discussion {
+    fn is_resolved(&self) -> bool {
+        let mut resolvable = self.notes.iter().filter(|note| note.resolvable).peekable();
+        resolvable.peek().is_some() && resolvable.all(|note| note.resolved == Some(true))
+    }
+
+    fn into_thread(
+        mut self,
+        refs: Option<&DiffRefs>,
+    ) -> Result<Option<ReviewThread>, HostingError> {
+        self.notes.retain(|note| !note.system);
+        let resolved = self.is_resolved();
+        let Some(first) = self.notes.first_mut() else {
+            return Ok(None);
+        };
+        let position = first.position.take();
+        let state = if resolved {
+            ReviewThreadState::Resolved
+        } else if position
+            .as_ref()
+            .zip(refs)
+            .is_some_and(|(position, refs)| &position.refs != refs)
+        {
+            ReviewThreadState::Outdated
+        } else {
+            ReviewThreadState::Open
+        };
+        let (path, line, side) = match position {
+            Some(position) if position.new_line.is_some() => {
+                (position.new_path, position.new_line, Some(DiffSide::New))
+            }
+            Some(position) if position.old_line.is_some() => {
+                (position.old_path, position.old_line, Some(DiffSide::Old))
+            }
+            Some(position) => (position.new_path.or(position.old_path), None, None),
+            None => (None, None, None),
+        };
+        let comments = self
+            .notes
+            .into_iter()
+            .map(Note::into_comment)
+            .collect::<Result<_, _>>()?;
+        Ok(Some(ReviewThread {
+            thread_id: self.id,
+            path,
+            line,
+            side,
+            state,
+            comments: BoundedVec::new(comments).expect("the opening note is present"),
+        }))
+    }
+}
+
+impl Note {
+    fn into_comment(self) -> Result<ReviewThreadComment, HostingError> {
+        Ok(ReviewThreadComment {
+            comment_id: handle(self.id),
+            author: self.author.username,
+            body: self.body,
+            created_at: WireInstant::try_from(self.created_at)
+                .map_err(|error| HostingError::Host(error.to_string()))?,
+        })
+    }
+}

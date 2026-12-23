@@ -1,9 +1,8 @@
-// Each pane kind's width and the stacked terminal's height as a person last set them, kept for
+// Pane and file column widths and the stacked terminal's height as a person last set them, kept for
 // this install: a width dragged in one session is the width that pane opens at in every other,
 // and after a restart. One durable record in the global partition under the `layout` class,
-// `{ <kind>: { widthPx }, terminal: { widthPx, stackedHeightPx } }`, written on each set, which
-// an edge makes on pointer-up. A read that failed opens every pane at its opening width and
-// keeps the refusal, so the session screen says so in one line.
+// written when an edge is released. A failed read opens panes at their default widths and
+// keeps the refusal for the session screen.
 
 import {
   recordRefusedMemberPaths,
@@ -22,6 +21,9 @@ const KEPT_PANE_SIZES_KEY = "pane-sizes";
 /** The member a kind's width is kept under. */
 const WIDTH_MEMBER = "widthPx";
 
+/** The width set inside Review, independent of the width of the pane. */
+const FILE_COLUMN_MEMBER = "fileColumnWidthPx";
+
 /** The member the stacked terminal's height is kept under, beside the terminal's width. */
 const STACKED_HEIGHT_MEMBER = "stackedHeightPx";
 
@@ -29,6 +31,8 @@ const STACKED_HEIGHT_MEMBER = "stackedHeightPx";
 export interface PaneSizes {
   /** Each kind's width a person set, in CSS px; absent at its opening width. */
   readonly widthsPx: Readonly<Partial<Record<BlockPaneKind, number>>>;
+  /** The changed-file column's width, absent at its measured width. */
+  readonly fileColumnWidthPx?: number;
   /** The stacked terminal's height a person set, in CSS px; `undefined` at its third. */
   readonly terminalHeightPx: number | undefined;
 }
@@ -88,6 +92,11 @@ export class KeptPaneSizes {
     this.#setMember(kind, WIDTH_MEMBER, widthPx);
   }
 
+  /** Keeps the changed-file column width or restores its measured width. */
+  public setFileColumnWidth(widthPx: number | undefined): void {
+    this.#setMember("diff", FILE_COLUMN_MEMBER, widthPx);
+  }
+
   /** Keeps the stacked terminal's height in CSS px, or returns it to a third with `undefined`. */
   public setTerminalHeight(heightPx: number | undefined): void {
     this.#setMember("terminal", STACKED_HEIGHT_MEMBER, heightPx);
@@ -124,7 +133,12 @@ function sizesOf(record: KeptPaneSizesRecord): PaneSizes {
       widthsPx[kind] = widthPx;
     }
   }
-  return { widthsPx, terminalHeightPx: record["terminal"]?.[STACKED_HEIGHT_MEMBER] };
+  const fileColumnWidthPx = record["diff"]?.[FILE_COLUMN_MEMBER];
+  return {
+    widthsPx,
+    terminalHeightPx: record["terminal"]?.[STACKED_HEIGHT_MEMBER],
+    ...(fileColumnWidthPx === undefined ? {} : { fileColumnWidthPx }),
+  };
 }
 
 /**
@@ -147,7 +161,9 @@ function narrowKeptPaneSizes(raw: unknown): KeptPaneSizesRecord | undefined {
     const sizes: Record<string, number> = {};
     for (const [member, sizePx] of Object.entries(kindSizes)) {
       const isKeptMember =
-        member === WIDTH_MEMBER || (kind === "terminal" && member === STACKED_HEIGHT_MEMBER);
+        member === WIDTH_MEMBER ||
+        (kind === "diff" && member === FILE_COLUMN_MEMBER) ||
+        (kind === "terminal" && member === STACKED_HEIGHT_MEMBER);
       if (!isKeptMember || typeof sizePx !== "number" || !Number.isFinite(sizePx) || sizePx <= 0) {
         setAside.push({ path: [kind, member] });
         continue;

@@ -146,9 +146,6 @@
         // Worktree details and state in the runtime settings page's attached folders.
         "src/renderer/src/features/repos/mounts/components/WorktreeCard.tsx",
         "src/renderer/src/features/repos/mounts/execution-roots/state-tones.ts",
-        // What the git host reports about a pull request, for the Pull request tab's header,
-        // check rows and review list.
-        "src/renderer/src/features/repos/mounts/hosting-status.ts",
         // A footnote's definition at the foot of its reply.
         "src/renderer/src/features/transcript/rows/markdown/footnotes/DefinitionBody.tsx"
       ]

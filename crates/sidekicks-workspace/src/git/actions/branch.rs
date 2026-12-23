@@ -1,7 +1,7 @@
 //! Session checkout and branch facts. Only Git's local tracking refs answer how far behind
 //! the branch is. Refreshing Review never starts its own fetch.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension as _;
@@ -18,7 +18,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::ActionError;
-use crate::git::process::hosting::{GitHosting, HostingError};
+use crate::git::process::hosting::{GitHosting, HostingError, preferred_remote};
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
 use crate::git::worktree::fetch::read_counts_as_of;
 use crate::git::worktree::reads::{
@@ -94,6 +94,11 @@ impl Checkout {
         .await
     }
 
+    /// The folder identity shared by sessions working in this checkout.
+    pub fn folder(&self) -> (Option<&Place>, &Path) {
+        (self.place.as_ref(), &self.root)
+    }
+
     /// Opens the configured tool on this session's side of the platform boundary.
     pub async fn hosting(&self) -> Result<GitHosting<'_>, HostingError> {
         GitHosting::open(&self.git, self.place.as_ref(), &self.root, &self.pool).await
@@ -109,7 +114,7 @@ impl Checkout {
             },)?;
         let mut change_requests = Vec::new();
         let mut host_kind = None;
-        if branch.remote.as_deref() == Some("origin") && branch.head != "HEAD" {
+        if branch.remote.is_some() && branch.head != "HEAD" {
             let requests = async {
                 let host = self.hosting().await?;
                 Ok::<_, HostingError>((host.kind(), host.summaries(&branch.head).await?))
@@ -194,11 +199,7 @@ impl Checkout {
             None => head.clone(),
         };
         let base = self.base.clone().unwrap_or_else(|| default.clone());
-        let remote = remotes
-            .lines()
-            .find(|name| *name == "origin")
-            .or_else(|| remotes.lines().next())
-            .map(str::to_owned);
+        let remote = preferred_remote(&remotes);
         let remote_name = remote.as_deref().unwrap_or("origin");
         let head_ref = format!("refs/heads/{head}");
         let base_ref = format!("refs/heads/{base}");

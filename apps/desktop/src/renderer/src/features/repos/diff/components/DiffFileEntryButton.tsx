@@ -49,6 +49,7 @@ export function DiffFileEntryButton({
 
 /** A row's words and figures: the reset's file count, or one file's path, notes and counts. */
 function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
+  const split = entry.kind === "file" ? entry.path.lastIndexOf("/") + 1 : 0;
   return entry.kind === "all-files" ? (
     <>
       <span className="meridian-diff-files__path">All files</span>
@@ -56,8 +57,11 @@ function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
     </>
   ) : (
     <>
-      {/* Wire-verbatim path, truncated at the measure. */}
-      <span className="meridian-diff-files__path">{entry.path}</span>
+      <span className="meridian-diff-files__path">
+        <bdi className="meridian-diff-files__folder">{entry.path.slice(0, split)}</bdi>
+        <bdi>{entry.path.slice(split)}</bdi>
+      </span>
+      {entry.newestTurn === undefined ? null : <span>turn {formatCount(entry.newestTurn)}</span>}
       {entry.stepName === undefined ? null : <DiffStepMark stepName={entry.stepName} />}
       {entry.changeNotes.length === 0 ? null : (
         <HoverLabel text={entry.changeNotes.join(", ")} textRole="visible-text">

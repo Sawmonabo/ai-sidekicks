@@ -3,12 +3,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::git::hosting::GitHostKind;
+use sidekicks_contracts::git::hosting::{
+    ChangeRequestDetail, ChangeRequestState, GitCheckLogReadRequest, GitCheckLogReadResponse,
+    GitHostKind, GitReviewSubmitRequest, GitReviewSubmitResponse, GitReviewThreadReplyRequest,
+    GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
+    ResolvedThreadState,
+};
 use sidekicks_contracts::git::shared::ChangeRequestNumber;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::review_note::ReviewNote;
+use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_platforms::find_executables;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_std::child_run::{ChildRunError, run_child_to_end};
@@ -19,10 +27,15 @@ use sidekicks_store::database::connection::read_pool::{
 use super::{GitCall, GitError, GitRunner, background_read};
 use crate::clone::destination::repository_key_of;
 use crate::git::diff::branch::{BranchPair, ComparisonEnd};
-
 use crate::git::hosting::read_kind;
 
+mod api;
+mod github;
+mod gitlab;
+mod log;
 mod requests;
+
+pub use requests::SummaryCache;
 
 /// Why the hosting operation could not be completed.
 #[derive(Debug, thiserror::Error)]
@@ -45,12 +58,44 @@ pub enum HostingError {
     /// The hosting tool refused a request.
     #[error("The hosting tool could not read this request")]
     Refused,
+    /// The host refused a request with a public explanation.
+    #[error("{0}")]
+    Host(String),
+    /// A read has to wait until the host's next permitted request.
+    #[error("{message}")]
+    Limited {
+        /// The host's explanation.
+        message: String,
+        /// Minimum wait before a retry.
+        wait: Duration,
+    },
     /// An expected field was absent or unreadable.
     #[error("The hosting tool's reply could not be read")]
     Reply(#[from] serde_json::Error),
-    /// The repository address cannot be read.
-    #[error("The repository address could not be read")]
+    /// A connection failed or the host reported a transient error.
+    #[error("{0}")]
+    Connection(String),
+    /// The tool returned invalid HTTP header lines.
+    #[error("The hosting tool's headers could not be read")]
+    Headers(#[from] httparse::Error),
+    /// Reading the repository address or hosting tool's output failed.
+    #[error("Could not read from the repository or hosting tool")]
     Address(#[from] std::io::Error),
+}
+
+impl HostingError {
+    /// Whether retrying a read immediately could clear the failure.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Git(_)
+                | Self::Run(_)
+                | Self::Address(_)
+                | Self::Reply(_)
+                | Self::Connection(_)
+                | Self::Headers(_)
+        )
+    }
 }
 
 /// Whether the host's CLI is installed and reports a signed-in account for this host.
@@ -59,19 +104,28 @@ pub async fn signed_in(
     kind: GitHostKind,
     host: &str,
 ) -> Result<bool, HostingError> {
-    match run(
-        git,
-        kind,
-        None,
-        None,
-        &["auth", "status", "--hostname", host],
-    )
-    .await
-    {
+    match account_status(git, kind, None, host).await {
         Ok(_) => Ok(true),
         Err(HostingError::NotAvailable | HostingError::Refused) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+async fn account_status(
+    git: &GitRunner,
+    kind: GitHostKind,
+    place: Option<&Place>,
+    host: &str,
+) -> Result<(), HostingError> {
+    run(
+        git,
+        kind,
+        place,
+        None,
+        &["auth", "status", "--hostname", host],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// One invocation of the hosting tool installed in the checkout's distribution.
@@ -80,6 +134,8 @@ pub struct Request {
     kind: GitHostKind,
     root: Option<PathBuf>,
     args: Vec<String>,
+    input: Option<String>,
+    is_log: bool,
 }
 
 impl Operation for Request {
@@ -89,7 +145,8 @@ impl Operation for Request {
 #[derive(Serialize, Deserialize)]
 enum Output {
     Missing,
-    Refused(String),
+    Refused { detail: String, response: String },
+    Log { text: String, total_bytes: u64 },
     Success(String),
 }
 
@@ -112,7 +169,7 @@ pub async fn serve(
     ) {
         return Err(std::io::Error::other("Unsupported hosting operation"));
     }
-    let result = local_run(git, request.kind, request.root.as_deref(), &args)
+    let result = local_run(git, &request)
         .await
         .map_err(std::io::Error::other)?;
     stream.reply(&result).await
@@ -125,15 +182,8 @@ async fn invoke(
     root: Option<&Path>,
     args: &[&str],
 ) -> Result<Output, HostingError> {
-    if let Some(Place::Wsl(place)) = place {
-        let request = Request {
-            kind,
-            root: root.map(Path::to_owned),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        };
-        return Ok(wsl::request(git.spawner(), place, &request).await?);
-    }
-    local_run(git, kind, root, args).await
+    let request = Request::new(kind, root, args);
+    request.send(git, place).await
 }
 
 async fn run(
@@ -146,8 +196,28 @@ async fn run(
     match invoke(git, kind, place, root, args).await? {
         Output::Success(text) => Ok(text.into_bytes()),
         Output::Missing => Err(HostingError::NotAvailable),
-        Output::Refused(_) => Err(HostingError::Refused),
+        Output::Refused { .. } | Output::Log { .. } => Err(HostingError::Refused),
     }
+}
+
+/// Recognizes a hosting write in the command a driver reported for a tool call.
+pub fn changes_request(command: &str) -> bool {
+    [
+        "gh pr create",
+        "glab mr create",
+        "gh pr review",
+        "glab mr approve",
+        "git push",
+    ]
+    .iter()
+    .any(|operation| command.contains(operation))
+}
+
+fn request_order(
+    state: ChangeRequestState,
+    number: ChangeRequestNumber,
+) -> (bool, std::cmp::Reverse<ChangeRequestNumber>) {
+    (state != ChangeRequestState::Open, std::cmp::Reverse(number))
 }
 
 fn tool_name(kind: GitHostKind) -> &'static str {
@@ -157,15 +227,40 @@ fn tool_name(kind: GitHostKind) -> &'static str {
     }
 }
 
-async fn local_run(
-    git: &GitRunner,
-    kind: GitHostKind,
-    root: Option<&Path>,
-    args: &[&str],
-) -> Result<Output, HostingError> {
+impl Request {
+    fn new(kind: GitHostKind, root: Option<&Path>, args: &[&str]) -> Self {
+        Self {
+            kind,
+            root: root.map(Path::to_owned),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            input: None,
+            is_log: false,
+        }
+    }
+
+    async fn send(&self, git: &GitRunner, place: Option<&Place>) -> Result<Output, HostingError> {
+        if let Some(Place::Wsl(place)) = place {
+            return Ok(wsl::request(git.spawner(), place, self).await?);
+        }
+        local_run(git, self).await
+    }
+}
+
+fn refusal(stderr: &[u8]) -> String {
+    let message = strip_url_queries(&scrub_credentials(
+        &String::from_utf8_lossy(stderr).replace('\0', ""),
+    ));
+    if message.trim().is_empty() {
+        HostingError::Refused.to_string()
+    } else {
+        message.trim().to_owned()
+    }
+}
+
+async fn local_run(git: &GitRunner, request: &Request) -> Result<Output, HostingError> {
     let login = git.login_environment.snapshot();
     let search = std::sync::Arc::clone(&login);
-    let name = tool_name(kind);
+    let name = tool_name(request.kind);
     let Some(executable) = tokio::task::spawn_blocking(move || {
         find_executables(name, &search, Path::new(""), &[]).find(|path| path.is_absolute())
     })
@@ -177,34 +272,63 @@ async fn local_run(
     let mut command = GitRunner::git_command(
         &executable,
         &login,
-        args.iter().map(std::ffi::OsString::from).collect(),
+        request.args.iter().map(std::ffi::OsString::from).collect(),
         Vec::new(),
-        false,
+        request.input.is_some(),
         Stdio::piped(),
     );
-    if let Some(root) = root {
+    if let Some(root) = &request.root {
         command.current_dir(root);
     }
     command
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GLAB_NO_PROMPT", "1");
+    if request.is_log {
+        return log::read(git, command).await;
+    }
     let output = run_child_to_end(
         &git.spawner,
         move || Ok(command),
-        None,
+        request
+            .input
+            .as_deref()
+            .map(|text| text.as_bytes().to_vec()),
         git.limits.timeout,
         git.limits.output_bytes,
         Some(&git.tree_ends),
     )
     .await?;
+    // Account status is a yes/no probe. Keep its text on the machine that made it.
+    if request.args.first().is_some_and(|arg| arg == "auth") {
+        return Ok(if output.status.success() {
+            Output::Success(String::new())
+        } else {
+            Output::Refused {
+                detail: String::new(),
+                response: String::new(),
+            }
+        });
+    }
     if !output.status.success() {
-        return Ok(Output::Refused(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
+        return Ok(Output::Refused {
+            detail: refusal(&output.stderr),
+            response: String::from_utf8_lossy(&output.stdout).into_owned(),
+        });
     }
     Ok(Output::Success(
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
+}
+
+/// The destination shared by the branch, push and hosting commands.
+pub(crate) fn preferred_remote(remotes: &str) -> Option<String> {
+    remotes
+        .lines()
+        .find(|name| *name == "origin")
+        .or_else(|| remotes.lines().next())
+        .map(str::to_owned)
 }
 
 /// The installed signed-in command for one repository.
@@ -214,6 +338,7 @@ pub struct GitHosting<'repo> {
     place: Option<&'repo Place>,
     kind: GitHostKind,
     repository: String,
+    remote: String,
 }
 
 impl<'repo> GitHosting<'repo> {
@@ -224,12 +349,24 @@ impl<'repo> GitHosting<'repo> {
         root: &'repo Path,
         pool: &DatabaseReadPool,
     ) -> Result<Self, HostingError> {
-        let read = GitCall::read(background_read(root, &["remote", "get-url", "origin"]));
+        let read = GitCall::read(background_read(root, &["remote"]));
+        let remotes = git.run(place, read).await?;
+        let remote = preferred_remote(&String::from_utf8_lossy(&remotes.stdout))
+            .ok_or(HostingError::NotAvailable)?;
+        let read = GitCall::read(background_read(root, &["remote", "get-url", "--", &remote]));
         let output = git.run(place, read).await?;
         let repository = repository_key_of(&String::from_utf8_lossy(&output.stdout))?;
-        let (host, _) = repository
+        let (host, path) = repository
             .split_once('/')
             .ok_or(HostingError::NotAvailable)?;
+        if path
+            .split('/')
+            .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+            || path.contains(['?', '#', '{', '}', '\\'])
+            || path.chars().any(char::is_control)
+        {
+            return Err(HostingError::NotAvailable);
+        }
         let kind = match host {
             "github.com" => GitHostKind::Github,
             "gitlab.com" => GitHostKind::Gitlab,
@@ -248,6 +385,7 @@ impl<'repo> GitHosting<'repo> {
             place,
             kind,
             repository,
+            remote,
         })
     }
 
@@ -256,15 +394,105 @@ impl<'repo> GitHosting<'repo> {
         self.kind
     }
 
+    fn address(&self) -> (&str, &str) {
+        self.repository
+            .split_once('/')
+            .expect("open split the remote")
+    }
+
+    /// Rejects a write or log read that no longer belongs to the active branch.
+    pub async fn require_request(&self, number: ChangeRequestNumber) -> Result<(), HostingError> {
+        let branch = self.branch().await?.ok_or(HostingError::NotAvailable)?;
+        if self
+            .summaries(&branch)
+            .await?
+            .iter()
+            .any(|row| row.number == number)
+        {
+            Ok(())
+        } else {
+            Err(HostingError::Host(
+                "The request no longer belongs to this branch.".into(),
+            ))
+        }
+    }
+
+    /// The current branch for this remote. Detached checkouts have no request list.
+    pub async fn branch(&self) -> Result<Option<String>, HostingError> {
+        Ok(
+            crate::git::worktree::reads::read_current_branch(self.git, self.place, self.root)
+                .await?,
+        )
+    }
+
+    /// Reads every request on the branch with its reviews, threads and checks.
+    pub async fn details(&self, branch: &str) -> Result<Vec<ChangeRequestDetail>, HostingError> {
+        let mut requests = match self.kind {
+            GitHostKind::Github => github::details(self, branch).await?,
+            GitHostKind::Gitlab => gitlab::details(self, branch).await?,
+        };
+        requests.sort_by_key(|row| request_order(row.state, row.number));
+        Ok(requests)
+    }
+
+    /// Posts one verdict and the eligible notes, reporting partial failures by note.
+    pub async fn submit(
+        &self,
+        request: &GitReviewSubmitRequest,
+        notes: &[ReviewNote],
+    ) -> Result<GitReviewSubmitResponse, HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::submit(self, request, notes).await,
+            GitHostKind::Gitlab => gitlab::submit(self, request, notes).await,
+        }
+    }
+
+    /// Replies to a thread of this repository's request, returning the posted comment.
+    pub async fn reply(
+        &self,
+        request: &GitReviewThreadReplyRequest,
+    ) -> Result<GitReviewThreadReplyResponse, HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::reply(self, request).await,
+            GitHostKind::Gitlab => gitlab::reply(self, request).await,
+        }
+    }
+
+    /// Marks the selected thread resolved. An already resolved thread succeeds too.
+    pub async fn resolve(
+        &self,
+        request: &GitReviewThreadResolveRequest,
+    ) -> Result<GitReviewThreadResolveResponse, HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::resolve(self, request).await?,
+            GitHostKind::Gitlab => gitlab::resolve(self, request).await?,
+        }
+        Ok(GitReviewThreadResolveResponse {
+            thread_id: request.thread_id.clone(),
+            state: ResolvedThreadState::Value,
+        })
+    }
+
+    /// Reads a check's log tail only after matching the check to the requested head.
+    pub async fn check_log(
+        &self,
+        request: &GitCheckLogReadRequest,
+    ) -> Result<GitCheckLogReadResponse, HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::check_log(self, request).await,
+            GitHostKind::Gitlab => gitlab::check_log(self, request).await,
+        }
+    }
+
     /// Resolves the exact base and head the host reports. Missing objects are fetched without
     /// moving local or tracking refs or replacing the person's FETCH_HEAD.
     pub async fn comparison(
         &self,
         number: ChangeRequestNumber,
     ) -> Result<BranchPair, HostingError> {
-        let number = number.get().to_string();
         let pair = match self.kind {
             GitHostKind::Github => {
+                let number = number.get().to_string();
                 let output = run(
                     self.git,
                     self.kind,
@@ -294,31 +522,16 @@ impl<'repo> GitHosting<'repo> {
                 }
             }
             GitHostKind::Gitlab => {
-                let output = run(
-                    self.git,
-                    self.kind,
-                    self.place,
-                    Some(self.root),
-                    &[
-                        "mr",
-                        "view",
-                        &number,
-                        "--repo",
-                        &self.repository,
-                        "--output",
-                        "json",
-                    ],
-                )
-                .await?;
-                let request: MergeRequest = serde_json::from_slice(&output)?;
+                let request = gitlab::read(self, number).await?;
+                let refs = request.diff_refs.ok_or(HostingError::Refused)?;
                 BranchPair {
                     head: ComparisonEnd {
                         name: request.source_branch,
-                        commit: request.diff_refs.head_sha,
+                        commit: refs.head_sha,
                     },
                     base: ComparisonEnd {
                         name: request.target_branch,
-                        commit: request.diff_refs.base_sha,
+                        commit: refs.base_sha,
                     },
                 }
             }
@@ -330,7 +543,8 @@ impl<'repo> GitHosting<'repo> {
             "--no-recurse-submodules",
             "--no-auto-maintenance",
             "--refmap=",
-            "origin",
+            "--",
+            &self.remote,
         ];
         let initial = fetch.len();
         for commit in [&pair.base.commit, &pair.head.commit] {
@@ -365,15 +579,9 @@ struct PullRequest {
     base_ref_oid: GitObjectId,
 }
 
-#[derive(Deserialize)]
-struct MergeRequest {
-    source_branch: String,
-    target_branch: String,
-    diff_refs: DiffRefs,
-}
-
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct DiffRefs {
+    start_sha: GitObjectId,
     head_sha: GitObjectId,
     base_sha: GitObjectId,
 }

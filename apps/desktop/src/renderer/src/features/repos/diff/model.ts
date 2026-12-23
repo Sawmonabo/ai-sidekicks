@@ -5,9 +5,11 @@
 
 import type {
   DiffFile as WireDiffFile,
+  DiffCommit,
   DiffFileUnreadableReason,
 } from "@ai-sidekicks/contracts/git/local";
 
+import type { FilePathRef } from "#shared/preload-api.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 
 /** The three things a line in a unified diff can be. Closed. */
@@ -93,6 +95,12 @@ export interface DiffFile {
   /** Wire-verbatim path, rendered as received and never re-rooted. */
   readonly path: string;
   readonly change: DiffFileChange;
+  /** Main's editor grant for a current file in this checkout. */
+  readonly fileRef?: FilePathRef | undefined;
+  /** The working file's content identity for held notes, including the old side of deletions. */
+  readonly workingBlobId?: WireDiffFile["newBlobId"];
+  readonly newestTurn?: number | undefined;
+  readonly counts?: DiffFileChangeCounts;
   /** True where the file's mode changed, whether or not it has lines to draw. */
   readonly modeChanged?: boolean;
   /** True where the patch states the two sides differ and carries no text for it. */
@@ -114,6 +122,8 @@ export interface DiffFile {
 /** A whole diff, as the pane and the inline card render it. */
 export interface DiffModel {
   /** Wire-verbatim compared states. */
+  readonly baseCommitId?: DiffCommit["commitId"] | undefined;
+  readonly commits?: readonly DiffCommit[] | undefined;
   readonly baseRef: string;
   readonly headRef: string;
   readonly files: readonly DiffFile[];
@@ -150,6 +160,7 @@ export function diffLineText(line: DiffLine): string {
  * context, so counting it would make totals depend on how much of the gaps a reader expanded.
  */
 export function diffFileChangeCounts(file: DiffFile): DiffFileChangeCounts {
+  if (file.counts) return file.counts;
   let insertions = 0;
   let deletions = 0;
   for (const hunk of file.hunks) {

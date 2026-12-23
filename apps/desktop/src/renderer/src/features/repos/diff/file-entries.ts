@@ -28,6 +28,7 @@ export interface ChangedFileEntry {
   readonly changeNotes: readonly string[];
   /** On a workflow run's comparison, the step that changed the file. */
   readonly stepName?: string;
+  readonly newestTurn?: number;
 }
 
 /** One row of the changed-file list. Narrow on `kind`. */
@@ -68,6 +69,7 @@ export function diffFileListReading(diff: DiffModel, filterText: string): DiffFi
         path: file.path,
         ...(file.hunks.length === 0 ? {} : { counts: diffFileChangeCounts(file) }),
         changeNotes: diffFileChangeNotes(file, "row"),
+        ...(file.newestTurn === undefined ? {} : { newestTurn: file.newestTurn }),
         ...(file.stepName === undefined ? {} : { stepName: file.stepName }),
       })),
     ],

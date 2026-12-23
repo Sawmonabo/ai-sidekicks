@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::folder::canonical_path::folder_key;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -13,8 +13,8 @@ use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use tempfile::TempDir;
 
-use crate::git::GIT_ENTRY_NAME;
 use crate::git::index_objects::read_stage_entry;
+use crate::git::is_checkout_path;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::turn_snapshot::held_checkout::read_live_top_level;
 use crate::git::worktree::reads::{read_tree_git_folder, unquote_git_text};
@@ -281,9 +281,7 @@ fn destinations(stats: &[u8]) -> Result<BTreeSet<FilesystemPath>, PatchError> {
 
 fn path_of(bytes: &[u8]) -> Result<FilesystemPath, PatchError> {
     let name = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-    if !Path::new(name).components().all(|part| {
-        matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(std::ffi::OsStr::new(GIT_ENTRY_NAME)))
-    }) {
+    if !is_checkout_path(Path::new(name)) {
         return Err(PatchError::Path);
     }
     Ok(FilesystemPath::new(name.to_owned())?)

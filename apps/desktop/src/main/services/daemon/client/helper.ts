@@ -30,6 +30,7 @@ import type {
 
 import {
   eventFileOffers,
+  replyFileOffers,
   FILE_PATH_METHODS,
   mayOfferPathsToOpen,
 } from "#main/bridge/file-path/relay.js";
@@ -608,7 +609,7 @@ class ClientHelper {
       windowId: channel.windowId,
       method,
       params,
-      value: JSON.parse(reply.json),
+      value: replyFileOffers(method, JSON.parse(reply.json)),
     });
     return { ...served, fileRefs: minted.fileRefs };
   }

@@ -1,5 +1,6 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { GitBranchContextReadResponse } from "@ai-sidekicks/contracts/git/local";
+import type { WorkingTreeChange } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { WORKING_FOLDER_STREAM } from "#shared/daemon/streams.js";
@@ -10,7 +11,7 @@ import { openReopeningSubscription } from "#renderer/services/transport/reopenin
 import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
 import {
   useWindowTriggeredRead,
-  type AlwaysOpenWindowTriggeredReadHold,
+  type WindowTriggeredReadHold,
 } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
@@ -21,39 +22,54 @@ export function useBranchContext(
   bridge: PlatformBridge,
   session: SessionStore,
   sessionId: SessionId,
-): AlwaysOpenWindowTriggeredReadHold<GitBranchContextReadResponse> {
+  enabled: boolean,
+): WindowTriggeredReadHold<GitBranchContextReadResponse> & {
+  readonly change: WorkingTreeChange | undefined;
+} {
+  const [change, setChange] = useState<WorkingTreeChange>();
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
-    sessionId,
+    enabled ? sessionId : undefined,
     () =>
-      new PushDrivenRead<GitBranchContextReadResponse>({
-        clock,
-        origin: "git-status",
-        read: async (signal) =>
-          unwrapDaemonReply(
-            await callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal }),
-          ),
-        subscribe: (changed) =>
-          openReopeningSubscription({
-            signal: bridge.transportReconnect,
-            subject: WORKING_FOLDER_STREAM,
+      !enabled
+        ? undefined
+        : new PushDrivenRead<GitBranchContextReadResponse>({
             clock,
-            open: (deliver, ended) =>
-              bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended),
-            onFrame: changed,
-            onReopened: changed,
+            origin: "git-status",
+            read: async (signal) =>
+              unwrapDaemonReply(
+                await callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal }),
+              ),
+            shouldRetryFailedReads: true,
+            subscribe: () => () => undefined,
           }),
+  );
+  useEffect(
+    () =>
+      openReopeningSubscription<WorkingTreeChange>({
+        signal: bridge.transportReconnect,
+        subject: WORKING_FOLDER_STREAM,
+        clock,
+        firstOpenFailure: "refuseAndRetry",
+        open: (deliver, ended) =>
+          bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended),
+        onFrame: (frame) => {
+          setChange(frame);
+          read?.refresh("terminal-event");
+        },
+        onReopened: () => read?.refresh("reconnect"),
       }),
+    [bridge, sessionId, clock, read],
   );
   const triggers = useMemo<ReadTriggerTarget>(
     () => ({
       triggeringEventKinds: new Set(["git.settled"]),
-      requestRead: (reason) => read.refresh(reason),
+      requestRead: (reason) => read?.refresh(reason),
     }),
     [read],
   );
   useSessionReadTriggers(triggers, session);
-  return { read, state };
+  return { read, state, change };
 }

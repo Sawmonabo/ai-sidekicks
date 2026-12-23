@@ -32,7 +32,11 @@ pub(crate) fn register_machine_folders(
                     MachineFolderNativePathRequest::Project { place, path } => {
                         (Some(Place::Wsl(place)), path)
                     }
-                    MachineFolderNativePathRequest::Session { session_id, path } => {
+                    MachineFolderNativePathRequest::Session {
+                        session_id,
+                        path,
+                        review,
+                    } => {
                         let result = reads
                             .read(ReadLength::Short, move |reader| {
                                 Ok::<_, DatabaseReadError>(read_working_folder(reader, &session_id))
@@ -40,6 +44,12 @@ pub(crate) fn register_machine_folders(
                             .await
                             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
                         let place = match result {
+                            Ok(folder) if review.is_some() => {
+                                return native
+                                    .review_path(&folder, path)
+                                    .await
+                                    .map_err(|error| HandlerError::Refused(error.into()));
+                            }
                             Ok(folder) => folder.place,
                             Err(WorkingFolderReadError::Refused(refusal)) => {
                                 return Err(refusal.into());

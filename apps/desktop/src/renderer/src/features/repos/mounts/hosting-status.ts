@@ -23,8 +23,6 @@ export interface StatusPresentation {
 
 /**
  * Total over `ChangeRequestState` by construction.
- *
- * @consumedBy the pull request tab's state pill
  */
 export const CHANGE_REQUEST_STATE_PRESENTATION: Readonly<
   Record<ChangeRequestState, StatusPresentation>
@@ -36,8 +34,6 @@ export const CHANGE_REQUEST_STATE_PRESENTATION: Readonly<
 
 /**
  * Total over `ChangeRequestMergeability` by construction; an unsettled answer is absent.
- *
- * @consumedBy the pull request tab's header
  */
 export const MERGEABILITY_PRESENTATION: Readonly<
   Record<ChangeRequestMergeability, StatusPresentation>
@@ -54,8 +50,6 @@ export const MERGEABILITY_PRESENTATION: Readonly<
 
 /**
  * Total over `ChangeRequestCheckStatus` by construction.
- *
- * @consumedBy the pull request tab's checks
  */
 export const CHECK_STATUS_PRESENTATION: Readonly<
   Record<ChangeRequestCheckStatus, StatusPresentation>
@@ -68,8 +62,6 @@ export const CHECK_STATUS_PRESENTATION: Readonly<
 /**
  * Total over `ChangeRequestReviewDecision` by construction. "Nobody decided" is an absence,
  * not a fourth value, so the console cannot assert a verdict the host never gave.
- *
- * @consumedBy the pull request tab's header
  */
 export const CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION: Readonly<
   Record<ChangeRequestReviewDecision, StatusPresentation>
@@ -87,8 +79,6 @@ export const CHANGE_REQUEST_REVIEW_DECISION_PRESENTATION: Readonly<
 
 /**
  * Total over `ReviewerVerdict` by construction.
- *
- * @consumedBy the pull request tab's review list
  */
 export const REVIEWER_VERDICT_PRESENTATION: Readonly<Record<ReviewerVerdict, StatusPresentation>> =
   {
@@ -102,7 +92,5 @@ export const REVIEWER_VERDICT_PRESENTATION: Readonly<Record<ReviewerVerdict, Sta
 
 /**
  * What the review list says where no reviewer has given a verdict yet.
- *
- * @consumedBy the pull request tab's review list
  */
 export const NO_REVIEWER_VERDICT_COPY = "No review yet";

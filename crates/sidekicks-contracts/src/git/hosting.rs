@@ -384,6 +384,8 @@ change_request! {
     /// asked and have not answered; `headCommitId` is what the host holds now, so a request that
     /// moved past the loaded diff can be told apart.
     pub struct ChangeRequestDetail {
+        /// The author on the hosting service.
+        pub author: NonEmptyText,
         /// Whether the person wrote it.
         pub viewer_is_author: bool,
         /// Its description.
@@ -424,9 +426,24 @@ pub enum ChangeRequestFrame {
         /// The change requests.
         #[garde(dive)]
         requests: Vec<ChangeRequestSummary>,
-        /// The last successful read.
+        /// The service that supplied the request vocabulary.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitHostKind")]
+        #[garde(skip)]
+        host_kind: Option<GitHostKind>,
+        /// The last successful read, absent while the first read keeps failing.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WireInstant")]
         #[garde(dive)]
-        read_at: WireInstant,
+        read_at: Option<WireInstant>,
         /// The last failed read since.
         #[serde(
             default,
@@ -442,9 +459,24 @@ pub enum ChangeRequestFrame {
         /// The change requests.
         #[garde(dive)]
         requests: Vec<ChangeRequestDetail>,
-        /// The last successful read.
+        /// The service that supplied the request vocabulary.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitHostKind")]
+        #[garde(skip)]
+        host_kind: Option<GitHostKind>,
+        /// The last successful read, absent while the first read keeps failing.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WireInstant")]
         #[garde(dive)]
-        read_at: WireInstant,
+        read_at: Option<WireInstant>,
         /// The last failed read since.
         #[serde(
             default,
@@ -534,6 +566,8 @@ pub struct GitReviewSubmitRequest {
     pub session_id: SessionId,
     /// The change request.
     pub change_request_number: ChangeRequestNumber,
+    /// The head the reader reviewed. A newer head requires a fresh review.
+    pub head_commit_id: GitObjectId,
     /// The verdict.
     pub verdict: ReviewSubmitVerdict,
     /// The summary.
@@ -571,6 +605,14 @@ pub struct GitReviewSubmitResponse {
     )]
     #[schemars(with = "HostingAddress")]
     pub review_url: Option<HostingAddress>,
+    /// The host could not apply the verdict. Already published notes remain posted.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub verdict_failure: Option<NonEmptyText>,
     /// The notes posted.
     pub posted_note_ids: Vec<ReviewNoteId>,
     /// The notes refused.

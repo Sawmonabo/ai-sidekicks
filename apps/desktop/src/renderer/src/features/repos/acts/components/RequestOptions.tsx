@@ -1,10 +1,10 @@
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import type { ChangeRequestFormValues } from "@ai-sidekicks/contracts/git/local";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { BasePicker } from "./BasePicker.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
@@ -22,13 +22,6 @@ export function RequestOptions({
   readonly options: Options;
   readonly change: (options: Options) => void;
 }): React.JSX.Element {
-  const branches = useChoices(
-    bridge,
-    repoMountId,
-    "branch list",
-    (signal) => callDaemon(bridge, "project.branch.list", { repoMountId }, { signal }),
-    (value) => value.branches.map((branch) => branch.name),
-  );
   const reviewers = useChoices(
     bridge,
     sessionId,
@@ -48,7 +41,8 @@ export function RequestOptions({
       <div className="meridian-ship__line">
         <BasePicker
           base={options.base}
-          choices={branches.choices}
+          bridge={bridge}
+          repoMountId={repoMountId}
           change={(base) => change({ ...options, base })}
         />
         <label>
@@ -60,7 +54,6 @@ export function RequestOptions({
           Open as draft
         </label>
       </div>
-      {branches.failure}
       <Selections
         label="Reviewers"
         choices={reviewers.choices}
@@ -163,119 +156,6 @@ function Selections({
           {item} ×
         </button>
       ))}
-    </div>
-  );
-}
-
-const BRANCH_ROWS = 8;
-
-function BasePicker({
-  base,
-  choices,
-  change,
-}: {
-  readonly base: string;
-  readonly choices: readonly string[] | undefined;
-  readonly change: (base: string) => void;
-}): React.JSX.Element {
-  const [filter, setFilter] = useState<string>();
-  const [index, setIndex] = useState(0);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const filtered =
-    filter === undefined
-      ? []
-      : (choices?.filter((choice) => choice.toLowerCase().includes(filter.toLowerCase())) ?? []);
-  const first = Math.max(0, index - BRANCH_ROWS + 1);
-  const visible = filtered.slice(first, first + BRANCH_ROWS);
-  const list = useId();
-  function close(branch?: string): void {
-    if (branch !== undefined) change(branch);
-    setFilter(undefined);
-    trigger.current?.focus();
-  }
-  return (
-    <div
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setFilter(undefined);
-      }}
-    >
-      <button
-        type="button"
-        ref={trigger}
-        className="meridian-clickable-word"
-        disabled={choices === undefined}
-        aria-expanded={filter !== undefined}
-        onClick={() => {
-          setFilter(filter === undefined ? "" : undefined);
-          setIndex(0);
-        }}
-      >
-        Base · {base}
-      </button>
-      {filter !== undefined && (
-        <div>
-          <input
-            ref={(element) => {
-              if (element !== null && filter === "") element.focus();
-            }}
-            role="combobox"
-            aria-label="Filter branches"
-            aria-controls={list}
-            aria-expanded="true"
-            aria-activedescendant={filtered[index] === undefined ? undefined : `${list}-${index}`}
-            value={filter}
-            className="meridian-form__input"
-            onChange={(event) => {
-              setFilter(event.currentTarget.value);
-              setIndex(0);
-            }}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              switch (event.key) {
-                case "ArrowDown":
-                  setIndex(Math.max(0, Math.min(filtered.length - 1, index + 1)));
-                  break;
-                case "ArrowUp":
-                  setIndex(Math.max(0, index - 1));
-                  break;
-                case "Enter":
-                  if (filtered[index] !== undefined) close(filtered[index]);
-                  break;
-                case "Escape":
-                  close();
-                  break;
-                default:
-                  return;
-              }
-              event.preventDefault();
-              event.stopPropagation();
-            }}
-          />
-          <div id={list} role="listbox" aria-label="Base branch">
-            {visible.map((item, offset) => (
-              <button
-                type="button"
-                key={item}
-                id={`${list}-${first + offset}`}
-                className="meridian-clickable-word"
-                role="option"
-                tabIndex={-1}
-                aria-selected={first + offset === index}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => close(item)}
-              >
-                {item}
-              </button>
-            ))}
-          </div>
-          {filtered.length === 0 && <span>No matching branches</span>}
-          {filtered.length > visible.length && (
-            <span>
-              Showing {formatCount(visible.length)} of {formatCount(filtered.length)} branches
-            </span>
-          )}
-        </div>
-      )}
     </div>
   );
 }

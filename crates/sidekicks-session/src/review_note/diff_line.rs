@@ -4,7 +4,8 @@
 //!
 //! - The uncommitted changes compare `HEAD` with the working tree; a working file counts only when
 //!   git lists it, tracked or untracked and not ignored.
-//! - The branch compares `HEAD`, and a pull request its head commit, with where it left its base.
+//! - A branch or request compares the displayed commit with the base pinned when it was read.
+//! - A plain project reads the same comparison against its first capture that the pane draws.
 //! - Each file is read through git, so a symbolic link reads as its target's name and a file git
 //!   calls binary has no lines. A file too large for git's output bound reads as having none.
 //! - A path that leads outside the working folder is never read, so its note reads stranded.
@@ -25,6 +26,8 @@ use sidekicks_contracts::review_note::{ReviewNoteComparison, ReviewNoteScope, Re
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::{PathRules, resolve_path, resolve_path_against};
 use sidekicks_std::missing_entry::is_gone;
+use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes};
+use sidekicks_workspace::git::diff::{DiffError, FilePatch};
 use sidekicks_workspace::git::process::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read,
 };
@@ -82,6 +85,9 @@ pub enum NotedLineError {
     /// The noted file's entry in the working tree could not be read.
     #[error("the noted file's entry could not be read")]
     File(#[source] io::Error),
+    /// The private index comparison was unavailable.
+    #[error(transparent)]
+    Comparison(#[from] DiffError),
     /// git's diff of the noted file did not parse.
     #[error("git's diff of the noted file could not be read")]
     Patch(#[source] PatchSetParseError),
@@ -105,6 +111,8 @@ pub(crate) struct NotedLineReader {
     merge_bases: HashMap<(String, String), Option<String>>,
     file_lines: HashMap<(FileSource, String), Option<Vec<String>>>,
     empty_tree: Option<String>,
+    plain: Option<(PathBuf, PlainCapture)>,
+    changes: Option<Vec<FilePatch>>,
 }
 
 impl NotedLineReader {
@@ -118,18 +126,36 @@ impl NotedLineReader {
             merge_bases: HashMap::new(),
             file_lines: HashMap::new(),
             empty_tree: None,
+            plain: None,
+            changes: None,
         }
+    }
+
+    /// Read a plain project against its session start, never a repository in a parent folder.
+    pub(crate) fn use_plain_capture(&mut self, data_folder: PathBuf, capture: PlainCapture) {
+        self.plain = Some((data_folder, capture));
     }
 
     /// The text of `location`'s line in the file on its side of its comparison, or `None` when
     /// that file or that line is not there now, or the path leads outside the working folder.
-    /// Fails with `Git` when git fails otherwise (`WslPlace` for a project in a WSL 2
-    /// distribution), `Path` when the path cannot be resolved, `File` when the working file's
-    /// entry cannot be read, and `Patch` when git's diff does not parse.
+    /// Fails with `Git` or `Comparison` on a failed Git read, `Path` on resolution failure,
+    /// `File` on a directory entry read error and `Patch` when Git's diff does not parse.
     pub(crate) async fn read(
         &mut self,
         location: &NoteLocation<'_>,
     ) -> Result<Option<String>, NotedLineError> {
+        if self.plain.is_some() || matches!(self.place, Some(Place::Wsl(_))) {
+            let scope = match location.comparison {
+                ReviewNoteComparison::WorkingTree(note) => note.scope,
+                ReviewNoteComparison::Committed(note) => note.scope,
+            };
+            if scope == ReviewNoteScope::Changes {
+                return self.read_change(location).await;
+            }
+            if self.plain.is_some() {
+                return Ok(None);
+            }
+        }
         let Some(source) = self.source_of(location.comparison, location.side).await? else {
             return Ok(None);
         };
@@ -150,6 +176,46 @@ impl NotedLineReader {
             .zip(index)
             .and_then(|(lines, index)| lines.get(index))
             .cloned())
+    }
+
+    // Use the private index on the machine that owns the checkout, once for this set of notes.
+    async fn read_change(
+        &mut self,
+        location: &NoteLocation<'_>,
+    ) -> Result<Option<String>, NotedLineError> {
+        let files = if let Some(files) = &self.changes {
+            files
+        } else {
+            let plain = self.plain.as_ref().map(|(data, capture)| {
+                (
+                    data.as_path(),
+                    PlainCapture {
+                        session_id: capture.session_id,
+                        lineage_id: capture.lineage_id,
+                    },
+                )
+            });
+            let changes = read_changes(&self.git, self.place.as_ref(), &self.folder, plain).await?;
+            self.changes.insert(changes.files)
+        };
+        let Some(file) = files
+            .iter()
+            .find(|file| file.path == location.path.as_str())
+        else {
+            return Ok(None);
+        };
+        if file.binary || file.is_unreadable() || file.patch.is_empty() {
+            return Ok(None);
+        }
+        if location.side == ReviewNoteSide::Removed
+            && file.old_path.as_deref() != location.old_path.map(FilesystemPath::as_str)
+        {
+            return Ok(None);
+        }
+        let Ok(number) = usize::try_from(location.line.get()) else {
+            return Ok(None);
+        };
+        line_of_change(&file.patch, location.side, number)
     }
 
     // The commit or working tree a side reads its file from, or `None` when it names no commit.
@@ -177,8 +243,9 @@ impl NotedLineReader {
                     }
                 };
             }
-            ReviewNoteScope::Branch => "HEAD",
-            ReviewNoteScope::ChangeRequest => head_commit_id.map_or("HEAD", GitObjectId::as_str),
+            ReviewNoteScope::Branch | ReviewNoteScope::ChangeRequest => {
+                head_commit_id.map_or("HEAD", GitObjectId::as_str)
+            }
         };
         let Some(head) = self.commit_of(head_revision).await? else {
             return Ok(None);
@@ -204,6 +271,15 @@ impl NotedLineReader {
         source: &FileSource,
         path: &str,
     ) -> Result<Option<Vec<String>>, NotedLineError> {
+        if let FileSource::Commit(commit_id) = source
+            && matches!(self.place, Some(Place::Wsl(_)))
+        {
+            // Git tree paths have no root or parent component, independent of the host OS.
+            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                return Ok(None);
+            }
+            return self.read_committed_lines(commit_id, path).await;
+        }
         let Some(contained_path) = self.contained_path(path)? else {
             return Ok(None);
         };
@@ -401,6 +477,43 @@ impl NotedLineReader {
     fn run_read(&self, arguments: &[&str]) -> GitCall {
         GitCall::read(background_read(&self.folder, arguments))
     }
+}
+
+// Git ranges are one-based. Context advances both counters, a change only its own.
+fn line_of_change(
+    patch: &[u8],
+    side: ReviewNoteSide,
+    number: usize,
+) -> Result<Option<String>, NotedLineError> {
+    for file in PatchSet::parse_bytes(patch, ParseOptions::gitdiff()) {
+        let file = file.map_err(NotedLineError::Patch)?;
+        let PatchKind::Text(text) = file.patch() else {
+            continue;
+        };
+        for hunk in text.hunks() {
+            let range = match side {
+                ReviewNoteSide::Added => hunk.new_range(),
+                ReviewNoteSide::Removed => hunk.old_range(),
+            };
+            let Some(index) = number.checked_sub(range.start()) else {
+                continue;
+            };
+            if index >= range.len() {
+                continue;
+            }
+            let line = hunk
+                .lines()
+                .iter()
+                .filter_map(|line| match line {
+                    Line::Context(text) => Some(*text),
+                    Line::Insert(text) => (side == ReviewNoteSide::Added).then_some(*text),
+                    Line::Delete(text) => (side == ReviewNoteSide::Removed).then_some(*text),
+                })
+                .nth(index);
+            return Ok(line.map(line_text_of));
+        }
+    }
+    Ok(None)
 }
 
 // The answer to a diff that exited 1 printing nothing and naming a failure: no lines when the

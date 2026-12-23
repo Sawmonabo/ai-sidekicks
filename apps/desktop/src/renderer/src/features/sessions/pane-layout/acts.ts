@@ -32,13 +32,14 @@ export interface PaneLayoutActs {
   readonly moveFocusedPaneRight: () => void;
   readonly moveTerminalUp: () => void;
   readonly moveTerminalDown: () => void;
-  /** Opens the inspector on the session's workspace beside the focused pane. */
+  readonly toggleReview: () => void;
   readonly openPreview: () => void;
   readonly openInspector: () => void;
 }
 
 /** What the acts reach beyond the layout: the view's focus and the session's workspace. */
 export interface PaneLayoutActReach {
+  readonly toggleReview?: (() => void) | undefined;
   readonly openPreview?: (() => void) | undefined;
   /** Moves DOM focus into a pane and brings it into view; the layout follows the focus. */
   readonly focusPane: (paneId: string) => void;
@@ -135,6 +136,9 @@ export function paneLayoutActsOn(
     },
     moveTerminalDown: () => {
       placeTerminal("below");
+    },
+    toggleReview: () => {
+      reach.toggleReview?.();
     },
     openPreview: () => {
       reach.openPreview?.();

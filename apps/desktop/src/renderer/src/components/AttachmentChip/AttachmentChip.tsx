@@ -5,9 +5,10 @@ import { LoadingNotice } from "../LoadingNotice/LoadingNotice.js";
 import { WireFigure } from "../WireFigure/WireFigure.js";
 import "./AttachmentChip.css";
 
-/** A picked or staged file, removable in the box and read-only on a message. */
+/** A file or held review, removable in the box and read-only on a message. */
 export function AttachmentChip(props: {
   readonly name: string;
+  readonly open?: () => void;
   readonly markCount?: number | undefined;
   readonly sizeBytes: number | undefined;
   readonly copying?: Clock | undefined;
@@ -19,8 +20,16 @@ export function AttachmentChip(props: {
       : formatByteQuantity(props.sizeBytes);
   return (
     <span className="meridian-attachment-chip">
-      <Glyph name={props.markCount === undefined ? "artifact" : "comment"} />
-      <WireFigure value={props.name} />
+      <Glyph
+        name={props.markCount === undefined && props.open === undefined ? "artifact" : "comment"}
+      />
+      {props.open === undefined ? (
+        <WireFigure value={props.name} />
+      ) : (
+        <button type="button" className="meridian-clickable-word" onClick={props.open}>
+          {props.name}
+        </button>
+      )}
       {size === undefined ? null : props.copying === undefined ? (
         <WireFigure value={size.text} hoverLabel={size.exactText} />
       ) : (

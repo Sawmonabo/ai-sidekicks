@@ -1,0 +1,139 @@
+.meridian-review {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--meridian-text-xs);
+}
+.meridian-review__line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+}
+.meridian-review__tabs,
+.meridian-review__facts {
+  padding: var(--meridian-space-2) var(--meridian-space-4);
+  border-block-end: 1px solid var(--meridian-edge);
+}
+.meridian-review__tabs {
+  flex: none;
+}
+.meridian-review__facts {
+  flex: 0 1 auto;
+  max-block-size: 40%;
+  min-block-size: 0;
+  color: var(--meridian-text-muted);
+  overflow: auto;
+}
+.meridian-review__facts[data-notes="true"] {
+  flex: 1 1 auto;
+  max-block-size: none;
+}
+.meridian-review__facts:empty {
+  display: none;
+}
+.meridian-review__facts > * + * {
+  margin-block-start: var(--meridian-space-2);
+}
+.meridian-review__facts summary,
+.meridian-review__card summary {
+  cursor: pointer;
+}
+.meridian-review__facts [role="option"] {
+  display: block;
+  inline-size: 100%;
+  text-align: start;
+}
+.meridian-review__facts [aria-selected="true"] {
+  background: var(--meridian-surface-raised);
+  color: var(--meridian-accent-text);
+}
+.meridian-review__summary,
+.meridian-review__quote {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.meridian-review__card {
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface);
+  color: var(--meridian-text-muted);
+  font-family: var(--meridian-font-sans);
+  white-space: normal;
+}
+.meridian-review__comment,
+.meridian-review__words,
+.meridian-review textarea {
+  margin-block: var(--meridian-space-2);
+}
+.meridian-review textarea {
+  display: block;
+  inline-size: 100%;
+  min-block-size: 3lh;
+  resize: vertical;
+}
+.meridian-review__words,
+.meridian-review__log {
+  white-space: pre-wrap;
+  color: var(--meridian-text);
+}
+.meridian-review__log {
+  overflow: auto;
+  max-block-size: 12lh;
+  font-family: var(--meridian-font-mono);
+  background: var(--meridian-surface-sunken);
+}
+.meridian-review__added {
+  color: var(--meridian-diff-insert-sign);
+}
+.meridian-review__removed {
+  color: var(--meridian-diff-delete-sign);
+}
+.meridian-review .meridian-diff__file-path,
+.meridian-review .meridian-diff__row--line {
+  flex-wrap: wrap;
+  position: relative;
+  min-inline-size: 0;
+}
+.meridian-review .meridian-diff__side--base .meridian-diff__gutter {
+  display: none;
+}
+.meridian-review__gutter {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  inline-size: var(--meridian-diff-row-height);
+  block-size: var(--meridian-diff-row-height);
+  padding: 0;
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  color: var(--meridian-accent-text);
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .meridian-diff__row--line:not(:hover, :focus-within) .meridian-review__gutter {
+    opacity: 0;
+  }
+}
+.meridian-diff--split .meridian-review__gutter {
+  inset-inline-start: 50%;
+}
+.meridian-review__annotations {
+  flex: 0 0 100%;
+  min-inline-size: 0;
+}
+.meridian-diff--split .meridian-review__annotations {
+  margin-inline-start: 50%;
+  flex-basis: 50%;
+}
+.meridian-review [data-highlight="true"] {
+  animation: meridian-review-highlight var(--meridian-motion-settle) ease-out;
+}
+@keyframes meridian-review-highlight {
+  from {
+    background: var(--meridian-accent);
+  }
+}
