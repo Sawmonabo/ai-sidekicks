@@ -9,6 +9,7 @@ use serde_json::Value;
 use sidekicks_platforms::wsl::{self, Operation as _, WslStream};
 use sidekicks_platforms::{
     DaemonInstance, LoginEnvironment, LoginEnvironmentSender, Spawner, contain_daemon_descendants,
+    isolated_service_environment,
 };
 use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileRequest};
 use sidekicks_session::search::files::service::{SearchFolder, search_in_distribution};
@@ -75,10 +76,7 @@ fn start(serving: &mut bool) -> io::Result<()> {
         let spawner = Spawner::new(Handle::current())?;
         orphans.reap(spawner.clone())?;
         let environment: Arc<[(String, String)]> = if let Some(home) = instance.isolated_home() {
-            Arc::from([
-                ("HOME".to_owned(), home.to_string_lossy().into_owned()),
-                ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
-            ])
+            isolated_service_environment(home).into()
         } else {
             capture_provider_base_environment(&spawner, &home, &CancellationToken::new())
                 .await?

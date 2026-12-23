@@ -1,4 +1,27 @@
 import { spawn } from "node:child_process";
+import path from "node:path";
+
+/** Give a private service and its helpers system tools without account settings or credentials. */
+export function privateServiceEnvironment(home: string): Record<string, string> {
+  if (process.platform !== "win32") {
+    return { HOME: home, TMPDIR: home, PATH: "/usr/local/bin:/usr/bin:/bin" };
+  }
+  const systemRoot = process.env["SystemRoot"];
+  if (!systemRoot) throw new Error("The Windows system folder is unavailable.");
+  const system = path.join(systemRoot, "System32");
+  return {
+    SystemRoot: systemRoot,
+    WINDIR: systemRoot,
+    ComSpec: path.join(system, "cmd.exe"),
+    PATH: [system, systemRoot].join(path.delimiter),
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: home,
+    LOCALAPPDATA: home,
+    TEMP: home,
+    TMP: home,
+  };
+}
 
 /** Start a program that can outlive the app. Reject on startup failure and resolve with its pid. */
 export function startDetachedProgram(

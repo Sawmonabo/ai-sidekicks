@@ -5,7 +5,10 @@
 
 import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
-import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
+import type {
+  DaemonCannotStart,
+  ServiceStatusFile,
+} from "@ai-sidekicks/contracts/daemon/service-status";
 import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
@@ -22,19 +25,18 @@ import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/por
  */
 export type ClientHelperLinkState = "open" | "quiet" | "reconnecting" | "silent" | "down";
 
-/** The daemon client's fixed bounds and the status file's place, reported once at start. */
+/** The daemon client's fixed bounds, reported once at start. */
 export interface ClientHelperFacts {
   readonly kind: "helper.started";
   /** How long a connect waits for a daemon that is starting, in milliseconds. */
   readonly handshakeDeadlineMs: number;
   /** How long a flush may take before a quit goes ahead without it, in milliseconds. */
   readonly flushWaitMs: number;
-  /** The service's status file in this machine's run folder, or why this system has none. */
-  readonly statusFile: { readonly path: string } | { readonly error: string };
 }
 
 /** Main's asks that end the service or read a process's identity, each answered by its `askId`. */
 export type ClientHelperServiceAsk =
+  | { readonly kind: "daemon.readStatusFile"; readonly askId: number }
   | { readonly kind: "daemon.startScheduled"; readonly askId: number; readonly program: string }
   | { readonly kind: "daemon.whileSignedOut"; readonly askId: number }
   | { readonly kind: "banner.withdraw"; readonly askId: number; readonly momentId: string }
@@ -56,6 +58,11 @@ export type ClientHelperServiceAsk =
 
 /** The helper's answer to one of main's service asks. */
 export type ClientHelperServiceAnswer =
+  | {
+      readonly kind: "daemon.statusFile";
+      readonly askId: number;
+      readonly status: ServiceStatusFile | undefined;
+    }
   | { readonly kind: "daemon.scheduled"; readonly askId: number; readonly didStart: boolean }
   | {
       readonly kind: "daemon.signedOutStatus";

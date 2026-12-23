@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use sidekicks_contracts::daemon::lifecycle::DAEMON_READY_LINE;
 use sidekicks_platforms::{
-    DaemonInstance, DaemonRunFolder, ISOLATED_SERVICE_MODE, PathRules, Spawner,
-    create_new_private_folder, short_socket_folder,
+    DaemonInstance, DaemonRunFolder, ISOLATED_SERVICE_MODE, Spawner, create_new_private_folder,
+    isolated_service_environment, short_socket_folder,
 };
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::Child;
@@ -73,10 +73,8 @@ fn start_service(home: &ServiceHome) -> Child {
     tokio::process::Command::new(DAEMON_PROGRAM)
         .arg(ISOLATED_SERVICE_MODE)
         .arg(home.path())
-        .env(PathRules::NATIVE.home_environment_name(), home.path())
-        .env_remove("XDG_RUNTIME_DIR")
-        // zsh reads its startup files from the test's home, never the person's own `ZDOTDIR`.
-        .env_remove("ZDOTDIR")
+        .env_clear()
+        .envs(isolated_service_environment(home.path()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

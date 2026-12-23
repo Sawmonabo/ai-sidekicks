@@ -64,12 +64,7 @@ import { DaemonSupervisor } from "./services/daemon/supervisor.js";
 import { installQuitFlush } from "./services/daemon/quit-flush.js";
 import { offlineBackups } from "./services/daemon/service/backups.js";
 import { resolveServiceProgram } from "./services/daemon/service/program.js";
-import {
-  EXTERNALLY_MANAGED_SERVICE_ENV,
-  isolatedServiceHome,
-  startServiceDetached,
-} from "./services/daemon/service/start.js";
-import { readServiceStatusFile } from "./services/daemon/service/status-file.js";
+import { resolveIsolatedService, startServiceDetached } from "./services/daemon/service/start.js";
 import {
   createMainDiagnosticLog,
   reportUnwrittenDiagnostics,
@@ -118,10 +113,11 @@ registerRendererScheme();
 
 // The lock, the crash reports and the logs all live under the profile folder, so it is keyed to
 // the install first: a development build and a shipped one never share a lock or a profile.
-keyProfileToInstall(app);
+const isolatedService = resolveIsolatedService(process.env, app.isPackaged);
+keyProfileToInstall(app, isolatedService?.home);
 
 // Startup reads and the log's erase check belong to the same home the service starts with.
-const SERVICE_HOME = isolatedServiceHome(process.env) ?? homedir();
+const SERVICE_HOME = isolatedService?.home ?? homedir();
 const DAEMON_DATA_FOLDER = path.join(SERVICE_HOME, DAEMON_DATA_FOLDER_NAME);
 
 // Main's one log, handed to everything that writes it: two logs over one file could interleave a
@@ -374,7 +370,7 @@ function startApplication(): void {
       // The one connection to the service, held in its own utility process for main and every
       // window; the supervisor forks it again after it exits.
       const helperProcess = new ClientHelperProcess({
-        start: startClientHelper,
+        start: () => startClientHelper(isolatedService),
         presentsToken: isTokenPresented(),
         answerPageRequest: (request) => previewPages.answer(request),
         answerFilePathAsk: (window, ask) =>
@@ -385,7 +381,7 @@ function startApplication(): void {
       });
       const serviceProgram = resolveServiceProgram(installLocation);
       const supervisor = new DaemonSupervisor({
-        backups: offlineBackups(serviceProgram, process.env),
+        backups: offlineBackups(serviceProgram, isolatedService),
         link: daemonLink,
         helper: helperProcess,
         prepareErase: async () => {
@@ -395,21 +391,14 @@ function startApplication(): void {
           }
         },
         finishErase: (result, exit) => finishDesktopErase(result, exit, DAEMON_DATA_FOLDER),
-        startService:
-          __TEST_TIER_BUILD__ && process.env[EXTERNALLY_MANAGED_SERVICE_ENV] === "1"
-            ? undefined
-            : async () => {
-                return (await helperProcess.startScheduledService(serviceProgram.command))
-                  ? undefined
-                  : startServiceDetached(serviceProgram, process.env);
-              },
-        readServiceStatus: async () => {
-          const { statusFile } = await helperProcess.facts();
-          if ("error" in statusFile) {
-            throw new Error(statusFile.error);
-          }
-          return readServiceStatusFile(statusFile.path);
-        },
+        startService: isolatedService?.isExternallyManaged
+          ? undefined
+          : async () => {
+              if (await helperProcess.startScheduledService(serviceProgram.command)) {
+                return undefined;
+              }
+              return startServiceDetached(serviceProgram, isolatedService);
+            },
         log,
       });
       if (app.isPackaged) {

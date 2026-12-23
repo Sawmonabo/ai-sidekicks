@@ -7,6 +7,7 @@ import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
 
+import { readServiceStatusFile } from "../service/status-file.js";
 import type { ClientHelperAddon } from "./addon.js";
 import type { ClientHelperServiceAnswer, ClientHelperServiceAsk } from "./messages.js";
 
@@ -17,6 +18,12 @@ export async function answerServiceAsk(
 ): Promise<ClientHelperServiceAnswer> {
   try {
     switch (ask.kind) {
+      case "daemon.readStatusFile":
+        return {
+          kind: "daemon.statusFile",
+          askId: ask.askId,
+          status: await readServiceStatusFile(addon.instance.daemonStatusFilePath()),
+        };
       case "daemon.startScheduled":
         return {
           kind: "daemon.scheduled",

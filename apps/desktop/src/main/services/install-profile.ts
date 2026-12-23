@@ -28,7 +28,7 @@ export interface InstallProfileApp extends Pick<
  * build's logs into its profile. Call before `app.requestSingleInstanceLock()` and before anything
  * reads either folder.
  */
-export function keyProfileToInstall(app: InstallProfileApp): void {
+export function keyProfileToInstall(app: InstallProfileApp, isolatedHome?: string): void {
   if (app.isPackaged) {
     return;
   }
@@ -36,7 +36,7 @@ export function keyProfileToInstall(app: InstallProfileApp): void {
     const checkout = createHash("sha256").update(app.getAppPath()).digest("hex").slice(0, 12);
     app.setPath(
       "userData",
-      path.join(app.getPath("appData"), `${app.getName()} development ${checkout}`),
+      path.join(isolatedHome ?? app.getPath("appData"), `${app.getName()} development ${checkout}`),
     );
   }
   app.setAppLogsPath(path.join(app.getPath("userData"), PROFILE_LOGS_FOLDER_NAME));

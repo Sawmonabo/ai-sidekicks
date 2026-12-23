@@ -58,17 +58,21 @@ describe("the install's profile", () => {
     const shipped = installApp({ isPackaged: true, appPath: "/Applications/AI Sidekicks.app" });
     const checkoutA = installApp({ isPackaged: false, appPath: "/src/a/apps/desktop" });
     const checkoutB = installApp({ isPackaged: false, appPath: "/src/b/apps/desktop" });
+    const isolated = installApp({ isPackaged: false, appPath: checkoutA.getAppPath() });
 
     keyProfileToInstall(shipped);
     keyProfileToInstall(checkoutA);
     keyProfileToInstall(checkoutB);
+    keyProfileToInstall(isolated, "/private-home");
 
     expect(chosenUserData(shipped)).toBeUndefined();
     expect(chosenLogs(shipped)).toBeUndefined();
-    const folderA = chosenUserData(checkoutA);
-    expect(folderA).toMatch(/^\/appData-root\/appData\/AI Sidekicks development [0-9a-f]{12}$/);
-    expect(chosenLogs(checkoutA)).toBe(path.join(String(folderA), PROFILE_LOGS_FOLDER_NAME));
+    const folderA = chosenUserData(checkoutA) ?? expect.fail("The checkout needs its own profile.");
+    expect(path.dirname(folderA)).toBe(path.normalize("/appData-root/appData"));
+    expect(path.basename(folderA)).toMatch(/^AI Sidekicks development [0-9a-f]{12}$/);
+    expect(chosenLogs(checkoutA)).toBe(path.join(folderA, PROFILE_LOGS_FOLDER_NAME));
     expect(chosenUserData(checkoutB)).not.toBe(folderA);
+    expect(chosenUserData(isolated)).toBe(path.join("/private-home", path.basename(folderA)));
   });
 
   it("keeps a folder the launch names", () => {

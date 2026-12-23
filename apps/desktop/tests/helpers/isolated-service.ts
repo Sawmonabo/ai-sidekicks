@@ -8,6 +8,7 @@ import path from "node:path";
 import { DAEMON_READY_LINE, ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { onTestFinished } from "vitest";
 
+import { privateServiceEnvironment } from "#main/operating-system/detached.js";
 import { resolveDevelopmentServiceProgram } from "#main/services/daemon/service/program.js";
 import {
   EXTERNALLY_MANAGED_SERVICE_ENV,
@@ -59,16 +60,11 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
     path.join(realpathSync(process.platform === "darwin" ? "/tmp" : tmpdir()), "aisk-"),
   );
   const homeDirectory = path.join(root, "home");
-  const runtimeDirectory = path.join(homeDirectory, "run");
-  const environment = {
-    HOME: homeDirectory,
-    XDG_RUNTIME_DIR: runtimeDirectory,
-    [ISOLATED_HOME_ENV]: homeDirectory,
-  };
+  let environment: Record<string, string>;
   const removeRoot = (): void => rmSync(root, { recursive: true, force: true });
   try {
     mkdirSync(homeDirectory, { mode: 0o700 });
-    mkdirSync(runtimeDirectory, { mode: 0o700 });
+    environment = privateServiceEnvironment(homeDirectory);
   } catch (failure) {
     removeRoot();
     throw failure;
@@ -78,15 +74,7 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
     command,
     args: [...args, ISOLATED_SERVICE_MODE, homeDirectory],
     cwd: root,
-    // The daemon passes its environment to providers. Keep account credentials and tool
-    // configuration out while leaving system tools such as Git available.
-    env: {
-      HOME: homeDirectory,
-      TMPDIR: root,
-      ...(process.platform === "win32"
-        ? { SystemRoot: process.env["SystemRoot"], TEMP: root, TMP: root }
-        : { PATH: "/usr/bin:/bin" }),
-    },
+    env: environment,
     releaseAfterTermination: removeRoot,
   });
 
@@ -143,7 +131,15 @@ export async function startIsolatedService(readyWithinMs: number): Promise<Isola
       throw new Error(`The isolated service exited while the test was running (${exitAfterReady})`);
     }
   });
-  return { environment: { ...environment, [EXTERNALLY_MANAGED_SERVICE_ENV]: "1" } };
+  return {
+    environment: {
+      ...environment,
+      // The Electron shim needs the worker's Node executable.
+      PATH: [path.dirname(process.execPath), environment["PATH"]].join(path.delimiter),
+      [ISOLATED_HOME_ENV]: homeDirectory,
+      [EXTERNALLY_MANAGED_SERVICE_ENV]: "1",
+    },
+  };
 }
 
 /**

@@ -16,7 +16,7 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 
 import { DaemonRefusal } from "../client/process.js";
 import type { ServiceProgram } from "./program.js";
-import { isolatedServiceHome } from "./start.js";
+import type { IsolatedService } from "./start.js";
 
 /** The two offline operations the supervisor can run against this installation's store. */
 export interface OfflineBackups {
@@ -27,10 +27,11 @@ export interface OfflineBackups {
 /** Run the same program and use the same home as a supervised start, including private test homes. */
 export function offlineBackups(
   program: ServiceProgram,
-  environment: NodeJS.ProcessEnv,
+  isolated: IsolatedService | undefined,
 ): OfflineBackups {
-  const home = isolatedServiceHome(environment);
-  const prefix = home === undefined ? program.args : [...program.args, ISOLATED_HOME_OPTION, home];
+  const environment = isolated?.environment ?? process.env;
+  const prefix =
+    isolated === undefined ? program.args : [...program.args, ISOLATED_HOME_OPTION, isolated.home];
   function run<T>(words: readonly string[]): Promise<T> {
     return new Promise((resolve, reject) => {
       // A refusal exits with a failure code and still answers on stdout.

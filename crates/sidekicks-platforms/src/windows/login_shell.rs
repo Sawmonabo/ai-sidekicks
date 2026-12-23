@@ -10,9 +10,46 @@ use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 
 use crate::session_child::SessionCommand;
+use crate::windows::known_folder::{program_files_folder, system_folder};
 use crate::windows::pinned_process::current_process;
 use crate::windows::process_user::open_process_token;
 use crate::windows::wide_text::read_wide_string;
+
+/// A private service's command environment with system tools and no account variables.
+pub fn isolated_service_environment(home: &Path) -> Vec<(String, String)> {
+    let home = home.to_string_lossy().into_owned();
+    let system = system_folder();
+    let root = system.parent().expect("the system folder has a parent");
+    let programs = program_files_folder();
+    let search_path = std::env::join_paths([
+        system.as_path(),
+        root,
+        &system.join(r"WindowsPowerShell\v1.0"),
+        &programs.join(r"Git\cmd"),
+        &programs.join(r"Git\bin"),
+        &programs.join(r"PowerShell\7"),
+    ])
+    .expect("Windows folder names cannot contain double quotes");
+    let root = root.to_string_lossy().into_owned();
+    vec![
+        ("SystemRoot".to_owned(), root.clone()),
+        ("WINDIR".to_owned(), root),
+        (
+            "ComSpec".to_owned(),
+            system.join("cmd.exe").to_string_lossy().into_owned(),
+        ),
+        (
+            "PATH".to_owned(),
+            search_path.to_string_lossy().into_owned(),
+        ),
+        ("HOME".to_owned(), home.clone()),
+        ("USERPROFILE".to_owned(), home.clone()),
+        ("APPDATA".to_owned(), home.clone()),
+        ("LOCALAPPDATA".to_owned(), home.clone()),
+        ("TEMP".to_owned(), home.clone()),
+        ("TMP".to_owned(), home),
+    ]
+}
 
 /// The account's login shell: always `None`, since Windows names none. Never fails.
 pub fn login_shell() -> io::Result<Option<PathBuf>> {

@@ -27,6 +27,24 @@ pub enum RegularFileOpen {
     Gone,
 }
 
+/// Requires an isolated service file to be absent or a regular file with no other names.
+/// Fails if a link, shared file, special entry or unreadable file occupies the path.
+pub fn check_isolated_file(folder: &Path, relative: &Path) -> io::Result<()> {
+    match crate::open_regular_file(folder, relative)? {
+        RegularFileOpen::Gone => Ok(()),
+        RegularFileOpen::Opened(file) if crate::file_facts_of(&file)?.link_count == 1 => Ok(()),
+        RegularFileOpen::Opened(_) | RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the isolated service entry {} is not a private regular file",
+                    folder.join(relative).display()
+                ),
+            ))
+        }
+    }
+}
+
 /// Refuses with `InvalidInput` a `relative` that could leave the folder it is opened under: an
 /// absolute one, one naming a drive, or one holding a `..`.
 pub(crate) fn check_stays_beneath(relative: &Path) -> io::Result<()> {

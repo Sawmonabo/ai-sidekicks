@@ -4,25 +4,40 @@
 // Main reaches it only through its socket, and ends it only through the client's ending.
 
 import { ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
-import { startDetachedProgram } from "#main/operating-system/detached.js";
+import {
+  privateServiceEnvironment,
+  startDetachedProgram,
+} from "#main/operating-system/detached.js";
+import { privateServiceHome } from "#main/operating-system/ownership.js";
 
 import type { ServiceProgram } from "./program.js";
 
 /** Test launch switch that leaves the service lifecycle with the harness. */
 export const EXTERNALLY_MANAGED_SERVICE_ENV = "SIDEKICKS_SERVICE_EXTERNALLY_MANAGED";
 
-/** The test harness's private service home. Passed separately from account and shell settings. */
+/** A private service home for an unpackaged launch, independent of account and shell settings. */
 export const ISOLATED_HOME_ENV = "SIDEKICKS_ISOLATED_HOME";
 
-/** A missing home on an externally managed test launch must fail private-home validation. */
-export function isolatedServiceHome(environment: NodeJS.ProcessEnv): string | undefined {
-  if (!__TEST_TIER_BUILD__) {
-    return undefined;
+/** One private launch shared by the client, the service and its offline commands. */
+export interface IsolatedService {
+  readonly home: string;
+  readonly environment: Record<string, string>;
+  readonly isExternallyManaged: boolean;
+}
+
+/** Select the instance before opening the profile. Never fall back to the account on bad input. */
+export function resolveIsolatedService(
+  environment: NodeJS.ProcessEnv,
+  isPackaged: boolean,
+): IsolatedService | undefined {
+  const requestedHome = environment[ISOLATED_HOME_ENV];
+  const isExternallyManaged = environment[EXTERNALLY_MANAGED_SERVICE_ENV] === "1";
+  if (requestedHome === undefined && !isExternallyManaged) return undefined;
+  if (isPackaged || requestedHome === undefined) {
+    throw new Error("A private background service needs an unpackaged app and an absolute home.");
   }
-  return (
-    environment[ISOLATED_HOME_ENV] ??
-    (environment[EXTERNALLY_MANAGED_SERVICE_ENV] === "1" ? "" : undefined)
-  );
+  const home = privateServiceHome(requestedHome);
+  return { home, environment: privateServiceEnvironment(home), isExternallyManaged };
 }
 
 /**
@@ -50,17 +65,16 @@ export interface StartedService {
  */
 export async function startServiceDetached(
   program: ServiceProgram,
-  environment: NodeJS.ProcessEnv,
+  isolated: IsolatedService | undefined,
 ): Promise<StartedService> {
-  const home = isolatedServiceHome(environment);
   const args = [...program.args];
-  if (home !== undefined) args.push(ISOLATED_SERVICE_MODE, home);
+  if (isolated !== undefined) args.push(ISOLATED_SERVICE_MODE, isolated.home);
   let hasExited = false;
   const exited = Promise.withResolvers<ServiceExit>();
   const processId = await startDetachedProgram(
     program.command,
     args,
-    environment,
+    isolated?.environment,
     (code, signal) => {
       hasExited = true;
       exited.resolve({ code, signal });

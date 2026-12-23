@@ -437,7 +437,7 @@ pub use posix::file_system::{
     rename_replacing, replace_regular_file,
 };
 #[cfg(unix)]
-pub use posix::login_shell::{login_shell, name_as_login_shell};
+pub use posix::login_shell::{isolated_service_environment, login_shell, name_as_login_shell};
 #[cfg(unix)]
 pub use posix::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(unix)]
@@ -555,7 +555,7 @@ pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
 pub use recreate_link::recreate_link;
-pub use regular_file_open::{RegularFileOpen, ReplacementMode};
+pub use regular_file_open::{RegularFileOpen, ReplacementMode, check_isolated_file};
 pub use run_folder::{
     DaemonInstance, DaemonRunFolder, ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE,
     IsolatedDaemonHome, RunFolderRefused, askpass_socket_path,
@@ -727,7 +727,7 @@ pub use windows::input_wait::{may_wait_for_input, read_input_wait};
 #[cfg(target_os = "windows")]
 pub use windows::lasting_child::{spawn_isolated_lasting_child, spawn_lasting_child};
 #[cfg(target_os = "windows")]
-pub use windows::login_shell::{login_shell, name_as_login_shell};
+pub use windows::login_shell::{isolated_service_environment, login_shell, name_as_login_shell};
 #[cfg(target_os = "windows")]
 pub use windows::loopback_listener::{NEEDS_LOOPBACK_HOLDER_PROBE, bind_loopback_listener};
 #[cfg(target_os = "windows")]

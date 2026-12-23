@@ -41,12 +41,13 @@ describe("the person's Stop and Restart", () => {
     await linkToStartedService(under);
 
     const stopping = supervisor.endService("daemon.stop");
-    // The service drains and closes its link before its process ends.
+    // Losing a socket normally starts the client's reconnect window.
     service.connectAnswer = { kind: "absent" };
-    service.loseLink();
+    supervisor.linkStateChanged("reconnecting");
     await vi.advanceTimersByTimeAsync(ENDING_MS);
 
     await expect(stopping).resolves.toBe("exited");
+    expect(service.links[0]?.isClosedByMain()).toBe(true);
     // The ending under way is the only one: the loss ends nothing more.
     expect(service.endings).toStrictEqual([{ at: 0, ending: "stop" }]);
     await vi.advanceTimersByTimeAsync(60_000);
@@ -60,14 +61,16 @@ describe("the person's Stop and Restart", () => {
 
     const restarting = supervisor.endService("daemon.restart");
     service.connectAnswer = { kind: "absent" };
-    service.loseLink();
+    supervisor.linkStateChanged("reconnecting");
     await vi.advanceTimersByTimeAsync(ENDING_MS - 1);
     expect(service.startTimes).toStrictEqual([]);
     await vi.advanceTimersByTimeAsync(1);
     await restarting;
 
     expect(service.endings).toStrictEqual([{ at: 0, ending: "restart" }]);
-    expect(service.startTimes).toStrictEqual([ENDING_MS]);
+    expect(service.links[0]?.isClosedByMain()).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(service.startTimes).toStrictEqual([ENDING_MS + 100]);
     expect(link.state).toMatchObject({ connection: { kind: "connected" }, startedByApp: true });
   });
 

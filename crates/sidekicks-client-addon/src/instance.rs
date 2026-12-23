@@ -31,7 +31,7 @@ pub struct DaemonInstance {
 impl DaemonInstance {
     /// Pins the identity of a supplied private home. A refusal stays with this helper so that
     /// every operation reports it and none can fall through to the account's daemon.
-    #[napi(constructor)]
+    #[napi(constructor, catch_unwind)]
     pub fn new(isolated_home: Option<String>) -> Self {
         let instance = match isolated_home.map(std::path::PathBuf::from) {
             Some(home) => Instance::isolated(&home).map_err(|error| error.to_string()),
@@ -184,21 +184,21 @@ impl DaemonInstance {
     /// for its clients to read while it is not answering. Fails when this system has no run folder.
     #[napi(catch_unwind)]
     pub fn daemon_status_file_path(&self) -> napi::Result<String> {
-        let run_folder = self.run_folder().map_err(|error| {
-            napi::Error::from_reason(format!(
-                "This system has no run folder for the service: {error}"
-            ))
-        })?;
+        let run_folder = self
+            .instance()
+            .and_then(Instance::run_folder)
+            .map_err(|error| {
+                napi::Error::from_reason(format!(
+                    "This system has no run folder for the service: {error}"
+                ))
+            })?;
         Ok(run_folder.status_path.to_string_lossy().into_owned())
     }
 
     fn endpoint(&self, presents_token: bool) -> Result<DaemonEndpoint, Value> {
-        self.run_folder()
-            .map(|folder| {
-                DaemonEndpoint::new(folder).presenting_token(
-                    presents_token || matches!(&self.instance, Ok(Instance::Isolated(_))),
-                )
-            })
+        self.instance()
+            .and_then(DaemonEndpoint::for_instance)
+            .map(|endpoint| endpoint.presenting_token(presents_token))
             .map_err(|error| {
                 wire_value(&JsonRpcError::internal(format!(
                     "This system has no run folder for the service: {error}"
@@ -206,11 +206,10 @@ impl DaemonInstance {
             })
     }
 
-    fn run_folder(&self) -> io::Result<sidekicks_platforms::DaemonRunFolder> {
+    fn instance(&self) -> io::Result<&Instance> {
         self.instance
             .as_ref()
-            .map_err(|reason| io::Error::other(reason.clone()))?
-            .run_folder()
+            .map_err(|reason| io::Error::other(reason.clone()))
     }
 }
 

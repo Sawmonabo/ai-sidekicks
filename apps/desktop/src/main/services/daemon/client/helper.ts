@@ -1,25 +1,9 @@
-// The client helper: the desktop's one use of the daemon client's addon, run in its own utility
-// process. Main's requests come over the parentPort and each window's over the port main hands the
-// helper for it; each passes its channel's method allowlist before the addon, which checks its
-// params. A call the addon's check or a refused file-path swap kept from leaving is answered as
-// unsendable, never as a reply, a subscribe the check kept ends unsendable, and why goes to
-// main's log. A window's call to a method that carries file paths has its tokens swapped for their
-// paths by asking main, which keeps them, and main mints tokens for the paths a reply offers, and
-// for those a window's stream frame offers, the frame held back until they come so frames keep
-// their order. A window port that closes cancels every call and stream it left open. Main
-// connects the link and closes it; a request waits for the connect under way, and one made once
-// the link is closed fails. A connect main closed before it settled is dropped, its link closed
-// unused. The link's state, and a starting daemon's answers that it is repairing, go to main as
-// the addon reports them; the addon pings, times and retries the link itself, so the helper keeps
-// no timer.
-// A shell's flow state is counted over every window on the connection (`connection-shells.ts`), as
-// the daemon counts it per connection, and a window's typing goes into the addon's one queue for
-// its shell, which keeps every rule for its writes (`shell-inputs.ts`); a stream's end is told at
-// once, never waiting on its pane's writes, whose hand-back follows. Main alone asks the helper
-// to end the service and to read a process's identity (`service-asks.ts`), and hears the client's
-// bounds and the status file's place once, at start.
+// Main owns service lifecycle and file paths. The helper shares one client across windows,
+// checking each port's method allowlist and canceling outstanding work when its port closes.
+// The addon owns the link's timers, reconnection and each shell's input queue.
 
 import type { StreamEvent, WireReply } from "@ai-sidekicks/client-sdk";
+import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type {
@@ -47,7 +31,11 @@ import type {
 } from "#shared/daemon/port-message.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 
-import type { ClientHelperAddon, ClientHelperDaemonClient } from "./addon.js";
+import type {
+  ClientHelperAddon,
+  ClientHelperConnectAnswer,
+  ClientHelperDaemonClient,
+} from "./addon.js";
 import { PageRequests } from "./page-requests.js";
 import { ConnectionShells, type FlowTelling } from "./connection-shells.js";
 import type {
@@ -102,17 +90,7 @@ export function serveClientHelper(
     kind: "helper.started",
     handshakeDeadlineMs: addon.HANDSHAKE_DEADLINE_MS,
     flushWaitMs: addon.DAEMON_FLUSH_WAIT_MS,
-    statusFile: statusFileOf(addon),
   });
-}
-
-/** Where the service's status file is, or why this system has none. */
-function statusFileOf(addon: ClientHelperAddon): { path: string } | { error: string } {
-  try {
-    return { path: addon.instance.daemonStatusFilePath() };
-  } catch (failure) {
-    return { error: describeFailure(failure) };
-  }
 }
 
 /**
@@ -221,6 +199,7 @@ class ClientHelper {
           this.#serveWindow(message.windowId, port);
         }
         return;
+      case "daemon.readStatusFile":
       case "daemon.startScheduled":
       case "daemon.whileSignedOut":
       case "banner.withdraw":
@@ -245,10 +224,6 @@ class ClientHelper {
     }
   }
 
-  /**
-   * Connects unless a connect is under way or a client is held; `waitsForStart` waits for a daemon
-   * that is starting rather than trying once.
-   */
   #startConnect(presentsToken: boolean, waitsForStart: boolean): void {
     if (this.#isConnecting || (this.#linkOutcome !== undefined && "client" in this.#linkOutcome)) {
       return;
@@ -273,13 +248,29 @@ class ClientHelper {
         this.#parentPort.postMessage({ kind: "link.state", state: state as ClientHelperLinkState });
       }
     };
-    const connected = await (waitsForStart
-      ? this.#addon.instance.waitForDaemon(presentsToken, onState, (details) => {
-          if (isCurrent()) {
-            this.#parentPort.postMessage({ kind: "link.repairing", details });
-          }
-        })
-      : this.#addon.instance.connect(presentsToken, onState));
+    let connected: ClientHelperConnectAnswer | undefined;
+    try {
+      connected = await (waitsForStart
+        ? this.#addon.instance.waitForDaemon(presentsToken, onState, (details) => {
+            if (isCurrent()) {
+              this.#parentPort.postMessage({ kind: "link.repairing", details });
+            }
+          })
+        : this.#addon.instance.connect(presentsToken, onState));
+      if (isCurrent() && connected.client !== undefined) {
+        this.#pageRequests.register(connected.client, isCurrent);
+      }
+    } catch (failure) {
+      if (!isCurrent()) return;
+      this.#linkGeneration += 1;
+      this.#isConnecting = false;
+      this.#pageRequests.close();
+      const error = { code: JsonRpcErrorCode.InternalError, message: describeFailure(failure) };
+      this.#parentPort.postMessage({ kind: "link.connectFailed", error });
+      this.#settleLink({ error });
+      await connected?.client?.close();
+      return;
+    }
     if (!isCurrent()) {
       // Main closed the link while this connect ran: its client goes unused.
       await connected.client?.close();
@@ -296,7 +287,6 @@ class ClientHelper {
       this.#settleLink({ error });
       return;
     }
-    this.#pageRequests.register(connected.client, isCurrent);
     this.#parentPort.postMessage({
       kind: "link.connected",
       // The addon answers the daemon's handshake answer with every client.

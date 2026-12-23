@@ -31,7 +31,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_platforms::{DaemonRunFolder, check_private_run_folder, daemon_run_folder};
+use sidekicks_platforms::{
+    DaemonInstance, DaemonRunFolder, RunFolderRefused, check_private_run_folder, daemon_run_folder,
+};
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, watch};
@@ -77,6 +79,7 @@ const _: () = assert!(
 #[derive(Clone, Debug)]
 pub struct DaemonEndpoint {
     run_folder: DaemonRunFolder,
+    isolated: Option<DaemonInstance>,
     /// Whether the handshake presents the token file's token.
     presents_token: bool,
 }
@@ -148,16 +151,26 @@ impl DaemonEndpoint {
     pub fn new(run_folder: DaemonRunFolder) -> Self {
         Self {
             run_folder,
+            isolated: None,
             presents_token: true,
         }
     }
 
-    /// This endpoint presenting the token when `presents_token` holds, and none otherwise: the
-    /// packaged Mac app presents none, since the daemon admits it by its code signature.
+    /// Resolves an instance, retaining its private home identity through every reconnect.
+    /// Fails when the instance's run folder is unavailable or unsafe.
+    pub fn for_instance(instance: &DaemonInstance) -> io::Result<Self> {
+        Ok(Self {
+            run_folder: instance.run_folder()?,
+            isolated: instance.isolated_home().map(|_| instance.clone()),
+            presents_token: true,
+        })
+    }
+
+    /// Only an account daemon may admit a signed app without a token.
     #[must_use]
     pub fn presenting_token(self, presents_token: bool) -> Self {
         Self {
-            presents_token,
+            presents_token: presents_token || self.isolated.is_some(),
             ..self
         }
     }
@@ -169,9 +182,22 @@ impl DaemonEndpoint {
         daemon_run_folder().map(Self::new)
     }
 
-    /// The status file in the endpoint's run folder.
-    pub(crate) fn status_path(&self) -> &Path {
-        &self.run_folder.status_path
+    /// Recheck the private home after a wait before using an address or file in it.
+    fn checked_folder(&self) -> Result<&DaemonRunFolder, RunFolderRefused> {
+        if let Some(instance) = &self.isolated {
+            instance
+                .run_folder()
+                .map_err(|source| RunFolderRefused::Read {
+                    folder: self.run_folder.folder_path.clone(),
+                    source,
+                })?;
+        }
+        Ok(&self.run_folder)
+    }
+
+    /// The status file in the endpoint's current run folder.
+    pub(crate) fn status_path(&self) -> io::Result<&Path> {
+        Ok(&self.checked_folder().map_err(io::Error::other)?.status_path)
     }
 }
 
@@ -344,7 +370,7 @@ impl DaemonConnector for DaemonEndpoint {
     type Stream = LocalSocketStream;
 
     async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
-        let stream = connect_local_socket(&self.run_folder.socket_path).await?;
+        let stream = connect_local_socket(&self.checked_folder()?.socket_path).await?;
         // A folder another account made or can write could hold a token of its own, and on macOS
         // and Linux a socket of its own, which would then prove nothing.
         check_private_run_folder(&self.run_folder.folder_path)?;
@@ -357,7 +383,7 @@ impl DaemonConnector for DaemonEndpoint {
         if !self.presents_token {
             return Ok(None);
         }
-        let path = &self.run_folder.token_path;
+        let path = &self.checked_folder()?.token_path;
         let token_error = |source: io::Error| ClientError::Token {
             path: path.clone(),
             source,

@@ -81,6 +81,11 @@ vi.mock("./services/diagnostic-log.js", async (importOriginal) => ({
 
 const realPlatform = process.platform;
 
+function stubPrivateHome(): void {
+  vi.stubEnv("HOME", "/sidekicks-main-startup-home");
+  vi.stubEnv("USERPROFILE", "/sidekicks-main-startup-home");
+}
+
 /**
  * Lets the ready continuation run to its end before assertions. A fixed tick count, not a poll:
  * everything is microtasks, and a poll would hide a failure behind a timeout.
@@ -103,7 +108,7 @@ async function startMain(platform: NodeJS.Platform = realPlatform): Promise<void
 // longer than one test's budget; it is paid once here, so each test times only the startup itself.
 beforeAll(async () => {
   electronMock.armReady();
-  vi.stubEnv("HOME", "/sidekicks-main-startup-home");
+  stubPrivateHome();
   await import("./index.js");
   vi.unstubAllEnvs();
 }, 60_000);
@@ -119,7 +124,7 @@ beforeEach(() => {
   // The crash reporter reads the machine settings file under the home folder at import; one
   // that does not exist reads as the defaults, so the person's own settings never decide this
   // suite.
-  vi.stubEnv("HOME", "/sidekicks-main-startup-home");
+  stubPrivateHome();
 });
 
 afterEach(() => {

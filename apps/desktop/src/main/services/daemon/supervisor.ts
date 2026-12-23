@@ -1,15 +1,5 @@
-// Main's supervisor of the background service: it connects to the service through the client
-// helper, starts the service detached when none answers, and brings a lost link back with backoff,
-// forking the helper again when it exited. The client owns every wait: the handshake deadline, the
-// retries while a started service binds its socket, the flush bound and the ending's signals. Main
-// decides only when to start and how long to back off. It never owns the service's life: a quit
-// sends `daemon.flush` alone and ends the helper, leaving the service, every run and every shell
-// running. The supervisor ends it through the client's one ending, which
-// the helper runs; a service that stopped answering, whose link is down, or that this app started
-// and never answered, is ended by its process identity at once. A service that cannot start over
-// its saved sessions is not started again until the person's `Retry`. An erasing service shuts
-// down on its own, so main waits for it to exit before reopening the app. The service's status
-// and what the supervisor knows are published on main's `DaemonLink`.
+// The client owns handshakes, socket retries and shutdown. Main decides when to start or
+// replace a service. A normal quit leaves the service, its runs and its shells running.
 
 import type {
   DaemonDataEraseResponse,
@@ -84,6 +74,7 @@ export interface DaemonSupervisorOptions {
     | "call"
     | "subscribe"
     | "facts"
+    | "readServiceStatus"
     | "whileSignedOut"
     | "endDaemon"
     | "endDaemonProcess"
@@ -99,8 +90,6 @@ export interface DaemonSupervisorOptions {
     result: DaemonDataEraseResponse | undefined,
     serviceExit: Promise<void>,
   ) => Promise<void>;
-  /** The fact the service's status file holds; `undefined` when it wrote none. */
-  readonly readServiceStatus: () => Promise<ServiceStatusFile | undefined>;
   readonly log: Pick<MainDiagnosticLog, "write">;
 }
 
@@ -118,9 +107,8 @@ type SupervisorPhase =
   | "quitting"
   | "disposed";
 
-/** One link that is up: the service process it reaches, and what its handshake settled. */
+/** One link and the service process it reaches, when known. */
 interface CurrentLink {
-  /** Absent only for a service that would not name its process, which this app did not start. */
   readonly identity: ProcessIdentity | undefined;
 }
 
@@ -142,7 +130,6 @@ export class DaemonSupervisor implements ClientHelperListener {
   #startWaitsInARow = 0;
   /** Whether a link has been lost since the service last answered, so starts read as a return. */
   #isBringingBack = false;
-  #lastError: string | undefined;
   #isStopRequested = false;
   #isErasing = false;
   #whileSignedOut: MainProcessState["whileSignedOut"];
@@ -207,11 +194,6 @@ export class DaemonSupervisor implements ClientHelperListener {
       if (current !== undefined) {
         await this.#endService("daemon.stop");
         shouldRestart = true;
-        // The ending can answer before the helper reports the lost link.
-        if (this.#current === current) {
-          this.#helper.closeLink();
-          this.#linkLost("stopped for restore");
-        }
       }
       if (this.#isLettingGo()) {
         throw new Error("The app is quitting.");
@@ -245,26 +227,17 @@ export class DaemonSupervisor implements ClientHelperListener {
     void this.#attemptStart();
   }
 
-  /**
-   * After the service falls silent or its link goes down, main reconnects. It ends the service
-   * first when main manages its starts and no ending is under way. The client handles a dropped
-   * socket's initial reconnection.
-   */
+  /** Give the client its reconnect window. Main replaces a silent or unreachable service. */
   public linkStateChanged(state: ClientHelperLinkState): void {
     if (this.#phase !== "linked") return;
     // The client still owns this link. Keep its handshake and leave queued input with it.
     if (state === "reconnecting") {
+      this.#current = { identity: this.#current?.identity };
       this.#link.report({ ...this.#link.state, connection: this.#returningConnection() });
       return;
     }
     if (state === "open" && this.#link.state.connection.kind === "transient_disconnect") {
-      const { negotiation } = this.#link.state;
-      this.#link.report({
-        ...this.#link.state,
-        connection: negotiation?.compatible
-          ? { kind: "connected" }
-          : { kind: "version_incompatible" },
-      });
+      void this.#reconnected();
       return;
     }
     if (state !== "silent" && state !== "down") return;
@@ -295,14 +268,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
   }
 
-  /**
-   * The person's `Stop` or `Restart`, through the client's ending, whether this app started the
-   * service or found it running. After a stop the loss that follows reads as stopped and nothing
-   * starts the service again until `requestStart`; after a restart the loss is brought back once
-   * the old service has ended. A stop that did not happen is put on the link as `cannotStop`, read
-   * from the status file or from the ending's own error. Resolves with the end that took effect;
-   * rejects when no link is up, and with a {@link DaemonRefusal} when the ending failed.
-   */
+  /** Stop or restart the service. Reject with a DaemonRefusal if the ending fails. */
   public async endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
     if (this.#isErasing || this.#isRestoring) {
       throw new Error("The service is already replacing its data.");
@@ -312,15 +278,15 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   /** Wait for the erase's own shutdown. Killing a disconnected service could interrupt deletion. */
   public async requestErase(): Promise<DaemonDataEraseResponse> {
-    const identity = this.#current?.identity;
-    if (identity === undefined || this.#phase !== "linked") throw new Error(NOT_CONNECTED_MESSAGE);
+    const identity = this.#connectedIdentity();
+    if (identity === undefined) throw new Error(NOT_CONNECTED_MESSAGE);
     if (this.#isErasing || this.#isRestoring || this.#ending !== undefined) {
       throw new Error("The service is already stopping or replacing its data.");
     }
     this.#isErasing = true;
     try {
       await this.#options.prepareErase();
-      if (this.#isLettingGo() || this.#current?.identity !== identity) {
+      if (this.#connectedIdentity() !== identity) {
         throw new Error("The background service changed before the erase. Try again.");
       }
     } catch (failure) {
@@ -401,7 +367,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   async #endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
-    if (this.#current === undefined) {
+    if (this.#current === undefined || this.#isLettingGo()) {
       throw new Error(NOT_CONNECTED_MESSAGE);
     }
     const isStop = method === "daemon.stop";
@@ -420,6 +386,11 @@ export class DaemonSupervisor implements ClientHelperListener {
         this.#isStopRequested = false;
       }
       throw failure;
+    }
+    // The client's own socket would otherwise keep retrying the service we just ended.
+    if (outcome.end !== undefined && this.#phase === "linked") {
+      this.#helper.closeLink();
+      this.#linkLost();
     }
     if (isStop) {
       await this.#readCannotStop(outcome.error as JsonRpcError | undefined);
@@ -464,24 +435,11 @@ export class DaemonSupervisor implements ClientHelperListener {
       return;
     }
     await this.#readWhileSignedOut();
-    const started = this.#liveStartedService();
     let identity: ProcessIdentity | undefined;
     try {
-      // The helper reported its bounds before it connected.
-      const { handshakeDeadlineMs } = await this.#helper.facts();
-      // Bounded by the handshake deadline, so a service that answers it and then nothing fails.
-      const linked = await settleWithin(this.#linkedIdentity(started), handshakeDeadlineMs);
-      if (!linked.isSettled) {
-        throw new Error(
-          `The background service did not answer daemon.status.read within ` +
-            `${String(handshakeDeadlineMs / 1000)} seconds`,
-        );
-      }
-      identity = linked.value;
+      identity = await this.#linkedIdentity(this.#liveStartedService());
     } catch (readFailure) {
       this.#helper.closeLink();
-      // One this app started is ended, so the next start does not meet it on the socket again.
-      this.#endStartedService();
       this.#startFailed(readFailure);
       return;
     }
@@ -509,8 +467,7 @@ export class DaemonSupervisor implements ClientHelperListener {
         negotiation.compatible ? { kind: "connected" } : { kind: "version_incompatible" },
       ),
       negotiation,
-      startedByApp:
-        started !== undefined && identity !== undefined && identity.processId === started.processId,
+      startedByApp: this.#startedByApp(identity),
     });
   }
 
@@ -582,23 +539,66 @@ export class DaemonSupervisor implements ClientHelperListener {
     return outcome.initializeResponse;
   }
 
-  /**
-   * The identity of the process behind a link that just came up, as the service reports it. When
-   * the service does not name its process, only the one this app started is known.
-   */
-  async #linkedIdentity(started: StartedService | undefined): Promise<ProcessIdentity | undefined> {
+  #connectedIdentity(): ProcessIdentity | undefined {
+    return this.#phase === "linked" && this.#link.state.connection.kind === "connected"
+      ? this.#current?.identity
+      : undefined;
+  }
+
+  #startedByApp(identity: ProcessIdentity | undefined): boolean {
+    return identity !== undefined && identity.processId === this.#liveStartedService()?.processId;
+  }
+
+  // A reopened socket can reach a different process. Ignore answers from an earlier socket.
+  async #reconnected(): Promise<void> {
+    const current = { identity: undefined };
+    this.#current = current;
+    let identity: ProcessIdentity | undefined;
     try {
-      const { processIdentity } = await this.#helper.call("daemon.status.read", {});
-      return processIdentity;
+      identity = await this.#linkedIdentity();
     } catch (failure) {
+      if (this.#current !== current || this.#isLettingGo()) return;
+      this.#helper.closeLink();
+      this.#linkLost(describeFailure(failure));
+      return;
+    }
+    if (this.#current !== current || this.#isLettingGo()) return;
+    this.#current = { identity };
+    this.#link.report({
+      ...this.#link.state,
+      startedByApp: this.#startedByApp(identity),
+      connection: this.#link.state.negotiation?.compatible
+        ? { kind: "connected" }
+        : { kind: "version_incompatible" },
+    });
+  }
+
+  async #linkedIdentity(started?: StartedService): Promise<ProcessIdentity | undefined> {
+    const { handshakeDeadlineMs } = await this.#helper.facts();
+    try {
+      const linked = await settleWithin(
+        this.#helper.call("daemon.status.read", {}),
+        handshakeDeadlineMs,
+      );
+      if (!linked.isSettled) {
+        // Only the service this start launched can be ended without a verified status.
+        if (started !== undefined) this.#endStartedService();
+        throw new Error(
+          `The background service did not answer daemon.status.read within ` +
+            `${String(handshakeDeadlineMs / 1000)} seconds`,
+        );
+      }
+      return linked.value.processIdentity;
+    } catch (failure) {
+      if (!(failure instanceof DaemonRefusal) || isNoService(failure.refusal)) throw failure;
       this.#log.write({
         level: "warning",
         source: LOG_SOURCE,
         message: "The background service did not name its process: " + describeFailure(failure),
       });
-      return started === undefined
-        ? undefined
-        : await this.#helper.readProcessIdentity(started.processId);
+      if (started === undefined || started.hasExited()) return;
+      const identity = await this.#helper.readProcessIdentity(started.processId);
+      return started.hasExited() ? undefined : identity;
     }
   }
 
@@ -608,14 +608,15 @@ export class DaemonSupervisor implements ClientHelperListener {
     return (fields as DaemonRepairingDetails | undefined)?.progress;
   }
 
-  #linkLost(cause: string): void {
+  #linkLost(cause?: string): void {
     this.#current = undefined;
-    this.#lastError = cause;
-    this.#log.write({
-      level: "warning",
-      source: LOG_SOURCE,
-      message: `The link to the background service was lost: ${cause}.`,
-    });
+    if (cause !== undefined) {
+      this.#log.write({
+        level: "warning",
+        source: LOG_SOURCE,
+        message: `The link to the background service was lost: ${cause}.`,
+      });
+    }
     if (this.#isLettingGo()) {
       return;
     }
@@ -648,7 +649,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
     this.#trackEnding(
       this.#helper.readProcessIdentity(started.processId).then(async (identity) => {
-        if (identity !== undefined) {
+        if (identity !== undefined && !started.hasExited()) {
           await this.#endingOf(identity);
         }
       }),
@@ -726,7 +727,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   /** The status file's fact; a file that cannot be read counts as none, and is logged. */
   async #readStatusFile(): Promise<ServiceStatusFile | undefined> {
     try {
-      return await this.#options.readServiceStatus();
+      return await this.#helper.readServiceStatus();
     } catch (failure) {
       this.#log.write({
         level: "warning",
@@ -742,11 +743,11 @@ export class DaemonSupervisor implements ClientHelperListener {
       return;
     }
     this.#consecutiveFailedStarts += 1;
-    this.#lastError = describeFailure(failure);
+    const lastError = describeFailure(failure);
     this.#log.write({
       level: "error",
       source: LOG_SOURCE,
-      message: `The background service did not start: ${this.#lastError}`,
+      message: `The background service did not start: ${lastError}`,
     });
     // Saved sessions the service could not repair need the person to act before retrying.
     if (
@@ -757,7 +758,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       this.#reportUnlinked({
         kind: "degraded",
         attemptLimit: SERVICE_START_BACKOFF_MS.length,
-        lastError: this.#lastError,
+        lastError,
       });
       return;
     }

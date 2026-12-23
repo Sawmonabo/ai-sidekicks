@@ -17,7 +17,9 @@ use crate::posix::run_folder::{account_run_paths, isolated_run_folder, native_ac
 use crate::windows::known_folder::native_account_home;
 #[cfg(windows)]
 use crate::windows::run_folder::{account_run_paths, check_isolated_path, isolated_run_folder};
-use crate::{check_private_run_folder, daemon_run_folder, entry_identity, real_path};
+use crate::{
+    check_isolated_file, check_private_run_folder, daemon_run_folder, entry_identity, real_path,
+};
 
 /// The run folder's name, and the start of the names derived from it: the folder in the session's
 /// runtime folder on Linux, the application's folder on Windows, its named pipe, and the user's
@@ -143,9 +145,15 @@ impl DaemonInstance {
         check_account_separation(home)?;
         let folder = isolated_run_folder(&home.path, home.identity)?;
         match check_privacy(&folder.folder_path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            Ok(()) | Err(_) => Ok(folder),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(()) => {
+                for name in [SESSION_TOKEN_FILE_NAME, SERVICE_STATUS_FILE_NAME] {
+                    check_isolated_file(&folder.folder_path, Path::new(name))?;
+                }
+            }
         }
+        Ok(folder)
     }
 
     /// The canonical home the isolated daemon uses for its data, where the instance has one.

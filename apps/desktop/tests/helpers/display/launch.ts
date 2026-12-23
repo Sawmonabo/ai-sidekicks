@@ -4,6 +4,7 @@ import process from "node:process";
 
 import { inject } from "vitest";
 
+import { ISOLATED_HOME_ENV } from "#main/services/daemon/service/start.js";
 import {
   assertPrivateX11Display,
   privateX11Environment,
@@ -17,7 +18,7 @@ export function mayShowNativeTestWindows(): boolean {
 
 /** The private service's environment and whether this launch needs a foreground window. */
 export interface ElectronTestEnvironmentOptions {
-  /** A service launched by the test harness in a private home and runtime directory. */
+  /** A service launched by the test harness in a private home. */
   readonly serviceEnvironment?: NodeJS.ProcessEnv;
   /** Whether the test must show and activate a native window. */
   readonly wantsShownWindow?: boolean | undefined;
@@ -35,7 +36,9 @@ export function electronTestEnvironment(
         "its repository configuration.",
     );
   }
-  const environment = { ...process.env, ...overrides, ...options.serviceEnvironment };
+  const inherited =
+    options.serviceEnvironment?.[ISOLATED_HOME_ENV] === undefined ? process.env : {};
+  const environment = { ...inherited, ...overrides, ...options.serviceEnvironment };
   if (display.kind === "native") {
     return withoutHostDesktop(environment);
   }
@@ -51,11 +54,7 @@ export function electronTestEnvironment(
       { cause },
     );
   }
-  return privateX11Environment(environment, {
-    ...display,
-    // The client and its isolated daemon locate the same socket in this private directory.
-    runtimeDirectory: options.serviceEnvironment?.["XDG_RUNTIME_DIR"] ?? display.runtimeDirectory,
-  });
+  return privateX11Environment(environment, display);
 }
 
 /** Keeps Chromium on the configured X11 display, including under WSLg. */

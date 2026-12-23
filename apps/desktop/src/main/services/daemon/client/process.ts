@@ -9,7 +9,10 @@
 
 import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
-import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
+import type {
+  DaemonCannotStart,
+  ServiceStatusFile,
+} from "@ai-sidekicks/contracts/daemon/service-status";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import { describeFailure } from "#shared/failure-message.js";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
@@ -173,13 +176,14 @@ export class ClientHelperProcess implements MainDaemonClient {
   readonly #calls = new Map<number, PendingCall>();
   readonly #streams = new Map<number, OpenStream>();
   readonly #scheduledStarts = new Map<number, PromiseWithResolvers<boolean>>();
+  readonly #statusReads = new Map<number, PromiseWithResolvers<ServiceStatusFile | undefined>>();
   readonly #signedOutReads = new Map<number, PromiseWithResolvers<WhileSignedOut | undefined>>();
   readonly #withdrawals = new Map<number, PromiseWithResolvers<void>>();
   /** The endings main asked for and the helper has yet to answer, by ask id. */
   readonly #endings = new Map<number, PromiseWithResolvers<DaemonEndingOutcome>>();
   /** The process identity reads main asked for and the helper has yet to answer, by ask id. */
   readonly #identityReads = new Map<number, PromiseWithResolvers<ProcessIdentity | undefined>>();
-  /** What the first helper reported at start; the client's bounds never change. */
+  /** The current helper's bounds. */
   #facts: ClientHelperFacts | undefined;
   #pendingFacts: PromiseWithResolvers<ClientHelperFacts> | undefined;
   /** Every window that handed main a port, by id, for the file-path asks its calls make. */
@@ -214,8 +218,8 @@ export class ClientHelperProcess implements MainDaemonClient {
   }
 
   /**
-   * The client's bounds and the status file's place, as the helper reported them at start; forks
-   * the helper when none has reported yet. Rejects when it exits first, or once disposed.
+   * The client's bounds. Forks the helper when none has reported yet.
+   * Rejects when it exits first, or once disposed.
    */
   public facts(): Promise<ClientHelperFacts> {
     if (this.#facts !== undefined) {
@@ -234,6 +238,14 @@ export class ClientHelperProcess implements MainDaemonClient {
       kind: "daemon.startScheduled",
       askId,
       program,
+    }));
+  }
+
+  /** Resolve the instance again before each read, including after a failed start or stop. */
+  public readServiceStatus(): Promise<ServiceStatusFile | undefined> {
+    return this.#askService(this.#statusReads, (askId) => ({
+      kind: "daemon.readStatusFile",
+      askId,
     }));
   }
 
@@ -438,9 +450,8 @@ export class ClientHelperProcess implements MainDaemonClient {
 
   /** The helper running now, forked when none is; `undefined` once disposed, forking nothing. */
   #runningHelper(): ClientHelperUtilityProcess | undefined {
-    if (this.#helper !== undefined || this.#isDisposed) {
-      return this.#helper;
-    }
+    if (this.#isDisposed) return undefined;
+    if (this.#helper !== undefined) return this.#helper;
     const helper = this.#options.start();
     this.#helper = helper;
     helper.on("message", (message) => {
@@ -513,7 +524,7 @@ export class ClientHelperProcess implements MainDaemonClient {
         );
         return;
       case "helper.started": {
-        this.#facts ??= message;
+        this.#facts = message;
         const pending = this.#pendingFacts;
         this.#pendingFacts = undefined;
         pending?.resolve(this.#facts);
@@ -521,6 +532,9 @@ export class ClientHelperProcess implements MainDaemonClient {
       }
       case "daemon.scheduled":
         takeAsk(this.#scheduledStarts, message.askId)?.resolve(message.didStart);
+        return;
+      case "daemon.statusFile":
+        takeAsk(this.#statusReads, message.askId)?.resolve(message.status);
         return;
       case "daemon.signedOutStatus":
         takeAsk(this.#signedOutReads, message.askId)?.resolve(message.status);
@@ -540,6 +554,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       case "service.askFailed":
         (
           takeAsk(this.#scheduledStarts, message.askId) ??
+          takeAsk(this.#statusReads, message.askId) ??
           takeAsk(this.#signedOutReads, message.askId) ??
           takeAsk(this.#withdrawals, message.askId) ??
           takeAsk(this.#endings, message.askId) ??
@@ -609,6 +624,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       return;
     }
     this.#helper = undefined;
+    this.#facts = undefined;
     const pendingConnect = this.#pendingConnect;
     this.#pendingConnect = undefined;
     pendingConnect?.reject(new Error("The client helper exited before it connected."));
@@ -617,12 +633,14 @@ export class ClientHelperProcess implements MainDaemonClient {
     pendingFacts?.reject(new Error("The client helper exited before it started."));
     const asks = [
       ...this.#scheduledStarts.values(),
+      ...this.#statusReads.values(),
       ...this.#signedOutReads.values(),
       ...this.#withdrawals.values(),
       ...this.#endings.values(),
       ...this.#identityReads.values(),
     ];
     this.#scheduledStarts.clear();
+    this.#statusReads.clear();
     this.#signedOutReads.clear();
     this.#withdrawals.clear();
     this.#endings.clear();

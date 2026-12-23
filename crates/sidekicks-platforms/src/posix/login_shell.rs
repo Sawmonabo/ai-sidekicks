@@ -8,6 +8,16 @@ use std::path::{Path, PathBuf};
 use crate::posix::current_user::read_current_user;
 use crate::session_child::SessionCommand;
 
+/// A private service's command environment, independent of shell profiles and inherited secrets.
+pub fn isolated_service_environment(home: &Path) -> Vec<(String, String)> {
+    let home = home.to_string_lossy().into_owned();
+    vec![
+        ("HOME".to_owned(), home.clone()),
+        ("TMPDIR".to_owned(), home),
+        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+    ]
+}
+
 /// The login shell the user database names for the account this process runs as, read at each
 /// call; `None` when the entry names none. Fails with the system's error from the read, and with
 /// `NotFound` when the account has no entry.

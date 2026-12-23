@@ -17,15 +17,14 @@ use sidekicks_contracts::daemon::data::{DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::service::{ServiceHold, is_connection_name_taken};
 use sidekicks_platforms::{
-    CodeSignatureError, DaemonInstance, PathRules, ProgramLinkError, RegularFileOpen, StopRequest,
+    CodeSignatureError, DaemonInstance, ProgramLinkError, StopRequest, check_isolated_file,
     check_private_run_folder, contain_daemon_descendants, create_missing_private_folders,
-    entry_identity, file_facts_of, install_tree_sitter_allocator, link_program, open_regular_file,
+    entry_identity, install_tree_sitter_allocator, isolated_service_environment, link_program,
     process_identity, restrict_library_search, secret_store_offer, stable_working_folder,
     turn_off_transparent_huge_pages,
 };
 use sidekicks_provider::command::askpass::command_askpass_program_path;
 use sidekicks_provider::command::wrapper::command_wrapper_program_path;
-use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_recovery::database_file::repair::FRESH_FILE_SUFFIX;
 use sidekicks_recovery::database_file::restore::{
     RestoreFiles, check_restore_path, settle_restore,
@@ -49,7 +48,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::already_running_error::DaemonAlreadyRunningError;
 use crate::daemon::crash::monitor::CRASH_DUMPS_FOLDER_NAME;
-use crate::daemon::login_shell_environment::service_environment;
 use crate::daemon::own_root::become_own_root;
 use crate::daemon::panic_hook::install_panic_hook;
 use crate::daemon::process::start::error::DaemonStartError;
@@ -58,7 +56,7 @@ use crate::daemon::process::stop::DaemonStopFailure;
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
 use crate::daemon::release_version::this_build_release_version;
 use crate::daemon::service_log::{ServiceLogFiles, open_service_log};
-use crate::provider_table::{PROVIDER_REGISTRATIONS, PROVIDERS};
+use crate::provider_table::PROVIDER_REGISTRATIONS;
 
 // The runtime's worker threads.
 const RUNTIME_WORKER_THREADS: usize = 2;
@@ -229,20 +227,7 @@ pub(crate) fn check_isolated_data_folder(folder: &Path) -> io::Result<()> {
         .into_iter()
         .chain(companions.iter().map(PathBuf::as_path))
     {
-        let is_private_file = match open_regular_file(folder, path)? {
-            RegularFileOpen::Opened(file) => file_facts_of(&file)?.link_count == 1,
-            RegularFileOpen::Gone => true,
-            RegularFileOpen::Link | RegularFileOpen::SpecialFile => false,
-        };
-        if !is_private_file {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "the isolated data folder entry {} is not a private regular file",
-                    path.display()
-                ),
-            ));
-        }
+        check_isolated_file(folder, path)?;
     }
     Ok(())
 }
@@ -368,30 +353,11 @@ fn run_daemon(
                 offer: secret_store_offer(),
             }),
         ),
-        // The test's service keeps its secrets plain in its own items file, so no call reaches
-        // the person's keychain.
-        ServiceStart::Isolated(_) => {
-            let mut environment = service_environment();
-            let rules = PathRules::NATIVE;
-            let home_name = rules.home_environment_name();
-            let provider_names = ReservedEnvironmentNames::of_providers(PROVIDERS);
-            environment.retain(|(name, _)| {
-                let key = rules.environment_name_key(name);
-                key != home_name
-                    && !provider_names
-                        .names()
-                        .iter()
-                        .any(|reserved| rules.environment_name_key(reserved) == key)
-            });
-            environment.push((
-                home_name.to_owned(),
-                home_folder.to_string_lossy().into_owned(),
-            ));
-            (
-                ProviderBaseEnvironment::Given(Arc::from(environment)),
-                Arc::new(PlainItemsFile),
-            )
-        }
+        // A private service never captures the login environment or opens the account keychain.
+        ServiceStart::Isolated(_) => (
+            ProviderBaseEnvironment::Given(Arc::from(isolated_service_environment(&home_folder))),
+            Arc::new(PlainItemsFile),
+        ),
     };
     let (exit_code, drain_started) = runtime.block_on(async {
         let mut stop_request = match StopRequest::listen() {

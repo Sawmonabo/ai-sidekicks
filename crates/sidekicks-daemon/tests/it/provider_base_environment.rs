@@ -1,5 +1,4 @@
-//! The providers' base environment in the service a test starts: the service's own, so no run of
-//! the program on a temporary home runs the account's login shell.
+//! A service running on a private home must never capture the account's login environment.
 
 use std::fs;
 

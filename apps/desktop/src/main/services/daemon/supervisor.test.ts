@@ -170,15 +170,18 @@ describe("starting the service", () => {
 
 describe("watching the link", () => {
   it("leaves a link the client is bringing back after its socket dropped, ending nothing", async () => {
-    await linkToRunningService(under);
+    await linkToStartedService(under);
 
     supervisor.linkStateChanged("reconnecting");
     expect(link.state.connection.kind).toBe("transient_disconnect");
+    service.runningProcessId = FOUND_SERVICE_PROCESS_ID;
     supervisor.linkStateChanged("open");
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(service.endings).toStrictEqual([]);
     expect(service.links[0]?.isClosedByMain()).toBe(false);
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
+    expect(link.state.startedByApp).toBe(false);
   });
 
   it.each([

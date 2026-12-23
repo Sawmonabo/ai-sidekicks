@@ -37,9 +37,7 @@ pub(crate) fn run_connected<T>(
 
 /// Resolves the run folder and connection address for the given daemon instance.
 pub(crate) fn daemon_endpoint(instance: &DaemonInstance) -> anyhow::Result<DaemonEndpoint> {
-    instance
-        .run_folder()
-        .map(DaemonEndpoint::new)
+    DaemonEndpoint::for_instance(instance)
         .context("could not find where the background service listens")
 }
 

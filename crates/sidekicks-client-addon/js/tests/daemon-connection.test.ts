@@ -10,7 +10,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { DAEMON_READY_LINE } from "@ai-sidekicks/contracts/daemon/lifecycle";
+import { DAEMON_READY_LINE, ISOLATED_SERVICE_MODE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { expect, it } from "vitest";
 
 import { DaemonInstance, type DaemonClient, type StreamEvent } from "../index.js";
@@ -31,9 +31,16 @@ const DAEMON_START_BOUND_MS = 60_000;
  * Rejects with what it wrote when it exits first.
  */
 async function startDaemon(home: string): Promise<ChildProcess> {
-  const daemon = spawn(DAEMON_PROGRAM, ["isolated-service", home], {
+  const daemon = spawn(DAEMON_PROGRAM, [ISOLATED_SERVICE_MODE, home], {
     windowsHide: true,
     stdio: ["ignore", "ignore", "pipe"],
+    env: {
+      HOME: home,
+      TMPDIR: home,
+      ...(process.platform === "win32"
+        ? { SystemRoot: process.env["SystemRoot"], USERPROFILE: home, TEMP: home, TMP: home }
+        : { PATH: "/usr/bin:/bin" }),
+    },
   });
   const written: string[] = [];
   await new Promise<void>((resolve, reject) => {
@@ -108,7 +115,7 @@ it(
       });
     } finally {
       await client?.close();
-      if (daemon !== undefined && daemon.exitCode === null) {
+      if (daemon !== undefined && daemon.exitCode === null && daemon.signalCode === null) {
         const exited = once(daemon, "exit");
         daemon.kill("SIGTERM");
         await exited;

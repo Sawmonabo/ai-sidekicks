@@ -176,20 +176,6 @@ impl Capture {
     }
 }
 
-/// The service's own environment without host session identifiers, for an isolated start.
-pub(crate) fn service_environment() -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = std::env::vars_os()
-        .map(|(name, value)| {
-            (
-                name.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
-        })
-        .collect();
-    leave_out_host_session_names(&mut pairs);
-    pairs
-}
-
 // A host app that started the daemon, or the person's shell, can hold the app's own session id,
 // which would make every provider process and command the daemon starts claim that session.
 fn leave_out_host_session_names(pairs: &mut Vec<(String, String)>) {

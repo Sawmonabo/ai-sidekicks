@@ -128,12 +128,12 @@ export class ScriptedService {
     call: (method) => this.#call(method),
     subscribe: () => () => undefined,
     whileSignedOut: () => Promise.resolve(undefined),
+    readServiceStatus: () => Promise.resolve(this.statusFile),
     facts: () =>
       Promise.resolve({
         kind: "helper.started",
         handshakeDeadlineMs: HANDSHAKE_DEADLINE_MS,
         flushWaitMs: ENDING_MS,
-        statusFile: { path: "status.json" },
       }),
     endDaemon: (request: DaemonEndingRequest) => this.#ending(request),
     endDaemonProcess: (identity: ProcessIdentity) =>
@@ -164,9 +164,6 @@ export class ScriptedService {
       whenExited: () => exited.promise,
     });
   };
-
-  public readServiceStatus = (): Promise<ServiceStatusFile | undefined> =>
-    Promise.resolve(this.statusFile);
 
   /** The started process with `processId` exits as `exit` says. */
   public exit(processId: number, exit: ServiceExit): void {
@@ -353,7 +350,6 @@ export function supervisorOverScriptedService(isExternallyManaged = false): Supe
     startService: isExternallyManaged ? undefined : service.startService,
     prepareErase: vi.fn(async () => undefined),
     finishErase: vi.fn(),
-    readServiceStatus: service.readServiceStatus,
     log,
   });
   return { service, link, log, supervisor, connections };
