@@ -244,6 +244,7 @@ async fn read_at_home(
     Ok(ProviderMcpServersReading {
         declarations: ranking.declarations,
         roots: ranking.roots,
+        session_configs: Vec::new(),
         is_machine_managed: has_managed_mcp_file,
         server_policy: ranking.server_policy,
         account_servers: ranking.account_servers,
@@ -267,18 +268,7 @@ async fn read_at_home(
 /// Asks each live session's process for its MCP servers' status again, each reply reported to its
 /// leg; a session whose process does not answer reports nothing.
 pub(crate) async fn reread_claude_live_mcp_statuses(driver: &ClaudeDriver) {
-    let mut live_sessions = driver
-        .composed_parts()
-        .map_or_default(|parts| parts.slots().live_sessions());
-    for id in driver.agents.bound_runs() {
-        if let Some(parts) = driver.agents.running(id) {
-            for live in parts.slots().live_sessions() {
-                if !live_sessions.iter().any(|known| Arc::ptr_eq(known, &live)) {
-                    live_sessions.push(live);
-                }
-            }
-        }
-    }
+    let live_sessions = driver.project_servers.live_sessions();
     join_all(live_sessions.iter().map(|live| live.refresh_mcp_settings())).await;
 }
 impl From<ClaudeShortProcess> for ClaudeMcpProcess {

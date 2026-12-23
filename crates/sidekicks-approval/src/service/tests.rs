@@ -411,7 +411,7 @@ async fn one_answer_settles_a_card(
         | SecondAnswer::SameIdOtherWords => {
             let resolved = fixture
                 .service
-                .resolve(&first, device(), held_by_a_live_call)
+                .resolve(&first, device(), None, held_by_a_live_call)
                 .await
                 .expect("the first answer is recorded");
             Some(resolved.response)
@@ -438,7 +438,7 @@ async fn one_answer_settles_a_card(
     };
     let outcome = fixture
         .service
-        .resolve(&again, device(), held_by_a_live_call)
+        .resolve(&again, device(), None, held_by_a_live_call)
         .await;
     match code {
         None => {

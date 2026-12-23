@@ -94,6 +94,13 @@ enum ResumeKind {
     LoadedAdoption,
 }
 
+// Carry the hooks from the attempt Codex accepted. A retry can load a different server table.
+struct ResumeReply {
+    reply: Box<RawValue>,
+    fallback: Option<CodexProfileFallback>,
+    has_daemon_hook_rows: bool,
+}
+
 /// What the establishment reads and composes through, shared by every session of the driver.
 pub(crate) struct CodexSessionEstablishmentDependencies {
     /// The fixed configuration of an agent working apart from the session's lead.
@@ -236,7 +243,7 @@ impl CodexSessionRecord {
                 cause: None,
             });
         }
-        let (_, fallback) = CodexSessionEstablishment::request_resume_with_settings(
+        let resumed = CodexSessionEstablishment::request_resume_with_settings(
             services,
             self,
             &self.thread_settings,
@@ -246,7 +253,8 @@ impl CodexSessionRecord {
             ResumeKind::Held,
         )
         .await?;
-        self.note_resumed_profile(fallback, false);
+        self.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
+        self.note_resumed_profile(resumed.fallback, false);
         switch.finish_reopen();
         tracing::debug!(
             elapsed_ms = started.elapsed().as_millis(),
@@ -421,7 +429,7 @@ impl CodexSessionEstablishment {
         )
         .await?;
         let servers = tool_servers.as_ref();
-        let route = servers.map(CodexDaemonToolServers::route);
+        let account = &params.provider_account_id;
         let services = &*self.dependencies.services;
         let (start_settings, start_connection, start_service, start_environment, start_claim) = (
             &settings,
@@ -430,7 +438,7 @@ impl CodexSessionEstablishment {
             environment.environment_id.as_str(),
             &claim,
         );
-        let reply = send_with_stale_name_resend(
+        let (reply, has_daemon_hook_rows) = send_with_stale_name_resend(
             start_connection,
             &settings.working_directory,
             CodexServerRead::Session,
@@ -441,10 +449,12 @@ impl CodexSessionEstablishment {
                         services,
                         start_service,
                         start_settings,
+                        account,
                         servers,
                         &mut loaded,
                     )
                     .await?;
+                    let has_hooks = sends_codex_daemon_hook_rows(&table);
                     let mut start = compose_codex_thread_start_params(
                         start_settings,
                         table,
@@ -467,6 +477,7 @@ impl CodexSessionEstablishment {
                     start_claim
                         .send_start(start_connection.request(THREAD_START_METHOD, &start))
                         .await
+                        .map(|reply| (reply, has_hooks))
                 }
             },
         )
@@ -485,7 +496,7 @@ impl CodexSessionEstablishment {
         if let Err(error) = confirm_codex_hook_rows(
             &connection,
             &thread.id,
-            &settings.hook_rows(sends_codex_daemon_hook_rows(route)),
+            &settings.hook_rows(has_daemon_hook_rows),
         )
         .await
         {
@@ -527,6 +538,7 @@ impl CodexSessionEstablishment {
             daemon_tool_servers: tool_servers,
         });
         record.daybreak_enabled = thread.daybreak_enabled;
+        record.has_daemon_hook_rows = has_daemon_hook_rows;
         record.note_running_profile(profile_fallback);
         // `id` is the resume key; `sessionId` groups a thread tree, so the two differ.
         let handle = ProviderSessionHandle {
@@ -701,7 +713,7 @@ impl CodexSessionEstablishment {
         connection: &CodexAppServerConnection,
         tool_servers: Option<&CodexDaemonToolServers>,
         kind: ResumeKind,
-    ) -> Result<(Box<RawValue>, Option<CodexProfileFallback>), CodexError> {
+    ) -> Result<ResumeReply, CodexError> {
         // The level rebuilt from the record; one the model no longer lists resumes at standard.
         let output_speed = resolve_codex_output_speed_level(
             || read_codex_service_model_catalog(connection),
@@ -712,9 +724,9 @@ impl CodexSessionEstablishment {
         .map_err(CodexError::Driver)?;
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
-        let route = tool_servers.map(CodexDaemonToolServers::route);
+        let account = &record.provider_account_id;
         let thread_id = record.thread_id.as_str();
-        let reply = send_with_stale_name_resend(
+        let (reply, has_daemon_hook_rows) = send_with_stale_name_resend(
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
@@ -725,10 +737,12 @@ impl CodexSessionEstablishment {
                         services,
                         service,
                         settings,
+                        account,
                         tool_servers,
                         &mut loaded,
                     )
                     .await?;
+                    let has_hooks = sends_codex_daemon_hook_rows(&table);
                     let mut resume = compose_codex_thread_resume_params(
                         settings,
                         table,
@@ -750,7 +764,9 @@ impl CodexSessionEstablishment {
                     )
                     .await;
                     resume.service_tier = service_tier;
-                    request_thread_resume(connection, thread_id, &resume).await
+                    request_thread_resume(connection, thread_id, &resume)
+                        .await
+                        .map(|reply| (reply, has_hooks))
                 }
             },
         )
@@ -761,11 +777,15 @@ impl CodexSessionEstablishment {
                 confirm_codex_hook_rows(
                     connection,
                     thread_id,
-                    &settings.hook_rows(sends_codex_daemon_hook_rows(route)),
+                    &settings.hook_rows(has_daemon_hook_rows),
                 )
                 .await?;
             }
-            Ok((reply, fallback))
+            Ok(ResumeReply {
+                reply,
+                fallback,
+                has_daemon_hook_rows,
+            })
         }
         .await;
         if checked.is_err() && kind != ResumeKind::Held {

@@ -174,14 +174,15 @@ pub(crate) async fn server_entries(
             let Ok(server_name) = McpServerName::new(name) else {
                 continue;
             };
-            let (Some(declared), Value::Object(entry)) = (read_codex_server_entry(&entry), entry)
-            else {
-                continue;
-            };
             let binding = McpServerBindingRef::Plugin {
                 provider: DESCRIPTOR.provider_id(),
                 scope_ref: plugin_name.clone(),
                 server_name,
+            };
+            let (Some(declared), Value::Object(entry)) =
+                (read_codex_server_entry(&entry, &binding), entry)
+            else {
+                continue;
             };
             if servers
                 .iter()

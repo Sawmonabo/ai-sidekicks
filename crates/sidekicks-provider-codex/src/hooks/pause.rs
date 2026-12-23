@@ -442,6 +442,7 @@ pub(super) mod tests {
             _turn_id: Option<&str>,
         ) -> Option<CodexHookCallRun> {
             Some(CodexHookCallRun {
+                approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 tools: None,
                 session_id: fixed_session_id(),
                 run_id: run_id(),

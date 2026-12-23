@@ -3,25 +3,26 @@
 //! Codex offers that answer, and then one for the project too, in the project's rule file; a change
 //! to one file takes the session's alone, since Codex keeps no project rule on a file; input to a
 //! running command takes none; a tool server's call takes the session's where Codex says it keeps
-//! one and the tool is known, since Codex keeps that allow for the one tool and never the whole
+//! one and the binding and tool are known, since Codex keeps the allow for one tool and never the
 //! server. A command is read as the whole line it runs, the one its `<shell> -lc '…'` wrapper
 //! hands the shell, read once on the ask's own shell-line reader for every check, and a tool
 //! server's call is named as Codex's pre-tool hook names it.
 
 use std::path::PathBuf;
 
-use crate::written_names::qualify_codex_tool_names;
 use serde_json::{Map, Value};
 use sidekicks_contracts::approval::RememberedScopeKind;
+use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_policy::shell_commands::{ShellLineReader, unwrap_shell_command_line};
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::app_server_protocol::{
     ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
     MCP_SERVER_ELICITATION_REQUEST_METHOD,
 };
+use crate::written_names::qualify_codex_tool_names;
 
 // The answer that keeps an allow for the rest of the conversation, on a command's ask.
 const CODEX_SESSION_DECISION: &str = "acceptForSession";
@@ -43,8 +44,7 @@ pub(crate) struct CodexAskReading {
 
 /// Reads one approval from its method and its untrusted params. `changed_paths` are the files the
 /// change item a file-change ask names will touch, read from that item, since such an ask names no
-/// file itself; `called_tool` is the tool of the one tool call in flight on the ask's thread for
-/// its server, where there is exactly one, since Codex's own ask before a tool call names no tool.
+/// file itself. `called_tool` is the identity resolved from the elicitation and open calls.
 /// No other ask reads them. A command's line is read on `reader`, the ask's own, which runs on the
 /// daemon-wide shell-line bound's blocking thread, and shown without the `-lc` wrapper of any of
 /// `line_shells`, the shells Codex starts a command's line with, or of a system shell.
@@ -52,7 +52,7 @@ pub(crate) fn read_codex_ask_action(
     method: &str,
     params: &Map<String, Value>,
     changed_paths: &[String],
-    called_tool: Option<&str>,
+    called_tool: Option<&McpToolAsk>,
     background_work: &BackgroundWorkForms,
     line_shells: &[PathBuf],
     reader: &mut ShellLineReader,
@@ -152,13 +152,11 @@ fn read_written_input(command: &str) -> String {
         .unwrap_or_else(|| command.to_owned())
 }
 
-// The tool comes from the ask's own `_meta.tool_name`, which a server's own question carries, else
-// from the call in flight; with neither, no rule is offered, since Codex keys the allow it keeps on
-// the server and the one tool together.
+// Keep the server's spelling for display even when its binding is ambiguous.
 fn read_tool_server_ask(
     method: &str,
     params: &Map<String, Value>,
-    called_tool: Option<&str>,
+    called_tool: Option<&McpToolAsk>,
 ) -> CodexAskReading {
     let meta = params.get("_meta").and_then(Value::as_object);
     let keeps_for_session = meta
@@ -173,20 +171,20 @@ fn read_tool_server_ask(
     let server_name = read_non_empty_string(params, "serverName");
     let server_tool_name = meta
         .and_then(|meta| read_non_empty_string(meta, "tool_name"))
-        .or(called_tool.filter(|tool| !tool.is_empty()));
-    let (tool_name, is_tool_known) = match (server_name, server_tool_name) {
-        (Some(server_name), Some(server_tool_name)) => (
+        .or_else(|| called_tool?.tool_name.as_ref().map(McpToolName::as_str));
+    let tool_name = match (server_name, server_tool_name) {
+        (Some(server_name), Some(server_tool_name)) => {
             qualify_codex_tool_names(&[(server_name, server_tool_name)])
                 .pop()
-                .expect("one qualified name"),
-            true,
-        ),
-        (Some(server_name), None) => (server_name.to_owned(), false),
-        (None, _) => (method.to_owned(), false),
+                .expect("one qualified name")
+        }
+        (Some(server_name), None) => server_name.to_owned(),
+        (None, _) => method.to_owned(),
     };
+    let can_remember = keeps_for_session && called_tool.is_some_and(McpToolAsk::can_remember);
     CodexAskReading {
         action: ProviderAskAction::Tool { tool_name },
-        rule_scopes: if keeps_for_session && is_tool_known {
+        rule_scopes: if can_remember {
             vec![RememberedScopeKind::Session]
         } else {
             Vec::new()

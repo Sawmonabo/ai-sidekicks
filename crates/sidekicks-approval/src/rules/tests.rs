@@ -192,7 +192,12 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
     }));
     let resolved = approvals
         .service
-        .resolve(&answer, from_json(json!("device-1")), held_by_a_live_call)
+        .resolve(
+            &answer,
+            from_json(json!("device-1")),
+            None,
+            held_by_a_live_call,
+        )
         .await
         .expect("the rule's card is answered");
     let made = ProviderAnswerRule {

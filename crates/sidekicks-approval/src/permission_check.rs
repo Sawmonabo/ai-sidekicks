@@ -48,7 +48,9 @@ use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome,
 };
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
-use sidekicks_provider::port::permission_ask::{ProviderAskAction, ProviderPermissionAsk};
+use sidekicks_provider::port::permission_ask::{
+    DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, ProviderAskAction, ProviderPermissionAsk,
+};
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
@@ -57,7 +59,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::machine::registry::{MachineRegistry, MachineRegistryReadError};
-use sidekicks_workflow::runs::step_action::{McpToolAnnotations, StepActionCheck};
+use sidekicks_workflow::runs::step_action::StepActionCheck;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -74,7 +76,6 @@ use crate::request_create::{
 use crate::rules::{ApprovalRuleError, ApprovalRules};
 use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard};
 use crate::store::StoredApprovalRequest;
-use crate::tool_call_approval::requires_tool_call_approval;
 
 pub(crate) mod step_action;
 #[cfg(any(test, feature = "test-support"))]
@@ -237,24 +238,11 @@ impl PermissionCheck {
         ask_id: &NonEmptyText,
         withdrawal: &CancellationToken,
     ) -> Result<ProviderAskVerdict, PermissionCheckError> {
-        let mut must_ask = false;
-        if let Some(tool) = &ask.mcp_tool {
-            if tool.enabled == Some(false) {
-                return Ok(ProviderAskVerdict::Denied {
-                    refusal: "This tool is switched off.",
-                });
-            }
-            if let Some(mode) = tool.approval_mode {
-                let annotations = McpToolAnnotations {
-                    read_only_hint: tool.annotations.read_only,
-                    destructive_hint: tool.annotations.destructive,
-                    open_world_hint: tool.annotations.open_world,
-                };
-                if !requires_tool_call_approval(mode, annotations) {
-                    return Ok(ProviderAskVerdict::Allowed);
-                }
-                must_ask = true;
-            }
+        let decision = ask.mcp_tool.as_ref().map(McpToolAsk::decision);
+        if decision == Some(McpToolDecision::Disabled) {
+            return Ok(ProviderAskVerdict::Denied {
+                refusal: DISABLED_TOOL_REFUSAL,
+            });
         }
         let read_ask = ask.clone();
         let background_work = Arc::clone(&self.deps.background_work);
@@ -283,7 +271,7 @@ impl PermissionCheck {
             }
             None => {}
         }
-        let rule = match reading.subject.as_ref().filter(|_| !must_ask) {
+        let rule = match reading.subject.as_ref() {
             Some(subject) => {
                 self.deps
                     .rules
@@ -306,6 +294,12 @@ impl PermissionCheck {
                 refusal: BLOCKED_BY_RULE_REFUSAL,
             });
         }
+        if decision == Some(McpToolDecision::Allow)
+            && !ask.is_provider_flagged
+            && !ask.is_asked_by_rule
+        {
+            return Ok(ProviderAskVerdict::Allowed);
+        }
         if let (Some(approval_request_id), Some(corrected_subject)) =
             (ask.correction_of, ask.action.corrected_subject())
         {
@@ -322,6 +316,7 @@ impl PermissionCheck {
         }
         if let Some(rule) = rule
             && reading.may_allow_stand
+            && decision != Some(McpToolDecision::Ask)
         {
             return Ok(ProviderAskVerdict::AnsweredByRule(rule));
         }
@@ -486,6 +481,12 @@ impl PermissionCheck {
         &self,
         ask: DaemonCardAsk,
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
+        // A concurrent server removal must see and cancel this workflow's pending card.
+        let _hold = if ask.tool_server.is_some() {
+            Some(self.deps.rules.hold_write().await)
+        } else {
+            None
+        };
         let rule = match &ask.rule_subject {
             Some(rule_subject) => {
                 self.deps
@@ -601,7 +602,9 @@ impl PermissionCheck {
         }
         let approvals = &self.deps.approvals;
         let is_same_call = |card: &StoredApprovalRequest| {
-            card.ask_id.is_none() && card.resource_descriptor.action.as_ref() == Some(&ask.action)
+            card.ask_id.is_none()
+                && card.resource_descriptor.action.as_ref() == Some(&ask.action)
+                && card.resource_descriptor.tool_server == ask.tool_server
         };
         let pending = approvals
             .read_pending_call_requests(run_id, ask.tool_call_id.clone(), ask.input_digest.clone())

@@ -328,7 +328,7 @@ async fn settle_partial_level_move(
         }
     };
     if are_rules_unsettled || !is_mode_back {
-        live.launch_held.record_unsettled_level();
+        live.launch_held.require_relaunch_before_next_turn();
     }
 }
 

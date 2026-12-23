@@ -38,7 +38,7 @@ mod wait_requests;
 
 /// The distinct statements [`ApprovalRequestReader`] and the orphaned answers' reads prepare, for
 /// the reading connection's statement cache.
-pub const APPROVAL_REQUEST_READER_STATEMENT_CAPACITY: usize = 15;
+pub const APPROVAL_REQUEST_READER_STATEMENT_CAPACITY: usize = 16;
 
 static SESSION_OPEN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -175,6 +175,18 @@ static SELECT_SESSION_REQUESTS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 const SELECT_SESSION_REQUEST_CREATED_AT_SQL: &str = "SELECT created_at FROM approval_requests
   WHERE id = @id AND session_id = @session_id";
+
+// An answer racing the read is either pending or already kept. Compare the full binding in Rust.
+static SELECT_SERVER_CARDS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{SELECT_REQUESTS_SQL}
+  WHERE request.id IN (
+    SELECT id FROM approval_requests WHERE state = '{}'
+    UNION ALL SELECT approval_request_id FROM approval_orphaned_answers
+  ) AND json_extract(request.resource_descriptor, '$.toolServer.serverName') = ?1",
+        pending()
+    )
+});
 
 static SELECT_PENDING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -726,6 +738,17 @@ impl<'connection> ApprovalRequestReader<'connection> {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map(Some)
+    }
+
+    /// Pending asks and orphaned answers under this server name, across all bindings.
+    pub(crate) fn list_server_cards(
+        &self,
+        name: &str,
+    ) -> rusqlite::Result<Vec<StoredApprovalRequest>> {
+        self.reader
+            .prepare_cached(&SELECT_SERVER_CARDS_SQL)?
+            .query_map([name], stored_request_of)?
+            .collect()
     }
 
     /// The run's asks still pending, oldest first; only asks the run holds.

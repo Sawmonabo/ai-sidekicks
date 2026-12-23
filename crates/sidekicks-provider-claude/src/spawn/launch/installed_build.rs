@@ -336,7 +336,7 @@ impl ClaudeProcessLauncher {
 }
 
 /// Whether the selected installation has an administrator's MCP file.
-pub(super) async fn has_managed_mcp_file(executable: &ResolvedProviderExecutable) -> bool {
+pub(crate) async fn has_managed_mcp_file(executable: &ResolvedProviderExecutable) -> bool {
     let managed_folder = match &executable.guest {
         Some(guest) => guest
             .managed_settings

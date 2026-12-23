@@ -14,6 +14,7 @@ use sidekicks_provider::command::channel::records::LineCapture;
 use sidekicks_provider::command::wrapper::command_wrapper_program_path;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::DriverServices;
+use sidekicks_provider::driver::agent_run::AgentRuns;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
@@ -136,7 +137,7 @@ pub(crate) struct ClaudeDriver {
     /// Each session's list of the person's own tool servers and its switch of one.
     pub(crate) project_servers: Arc<ClaudeProjectServers>,
     /// Independent conversations selected by a run or its binding.
-    pub(crate) agents: sidekicks_provider::driver::agent_run::AgentRuns<ClaudeSessionParts>,
+    pub(crate) agents: Arc<AgentRuns<ClaudeSessionParts>>,
     parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
 }
 
@@ -277,11 +278,13 @@ impl ClaudeDriver {
             agent_sdk: Arc::clone(&agent_sdk),
         });
         let parts = Arc::new(OnceLock::new());
+        let agents = Arc::new(AgentRuns::default());
         Self {
             project_servers: Arc::new(ClaudeProjectServers::new(
                 Arc::clone(&sources),
                 Arc::clone(&launcher),
                 Arc::clone(&parts),
+                Arc::clone(&agents),
             )),
             figures: Arc::new(ClaudeHeldFigures::new(
                 Arc::clone(&starts),
@@ -327,7 +330,7 @@ impl ClaudeDriver {
             agent_sdk,
             command_windows,
             sandbox: sandbox::Sandboxes::new(Arc::clone(&services.child_records)),
-            agents: sidekicks_provider::driver::agent_run::AgentRuns::default(),
+            agents,
             parts,
         }
     }

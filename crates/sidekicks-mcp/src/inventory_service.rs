@@ -5,7 +5,6 @@
 //! page's read also asks each driver for its provider's own verdict on each plugin that declares a
 //! server, which that read alone draws over the tracker's reading and never records.
 
-use std::mem;
 use std::sync::{Arc, OnceLock, Weak};
 
 use futures::future::join_all;
@@ -41,7 +40,7 @@ use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 use self::provider_read_ask::McpProviderReadAsk;
 use self::unread_config::McpUnreadConfig;
 use crate::binding::resolver::{
-    McpAccountsAsked, McpAttributionTable, McpBindingRow, attached_root_path, resolve_binding_rows,
+    McpAccountsAsked, McpAttributionTable, McpBindingRow, attached_root_path,
 };
 use crate::binding::store::{McpBindingKey, McpBindingLanding, McpBindingStore};
 use crate::errors::McpRefusal;
@@ -53,6 +52,7 @@ use crate::status::machine_probe::{
 };
 
 mod entry;
+mod provider_read;
 mod provider_read_ask;
 mod reconnect;
 mod tool;
@@ -103,6 +103,9 @@ pub enum McpInventoryError {
     /// A read of the server addresses for sign-in status failed.
     #[error("the provider's MCP sign-ins could not be read")]
     SignIns(#[source] HandlerError),
+    /// A cleanup read must see all declarations before discarding an unused sign-in.
+    #[error("the {} MCP server list is incomplete", .0.as_str())]
+    IncompleteProvider(ProviderId),
     /// A provider's driver could not read its MCP servers.
     #[error("the {} driver could not read its MCP servers", .provider.as_str())]
     Driver {
@@ -117,7 +120,7 @@ pub enum McpInventoryError {
 /// The inventory `mcp.server.list` and `mcp.server.read` answer from. It keeps nothing between
 /// reads.
 pub struct McpInventoryService {
-    sources: McpInventorySources,
+    pub(crate) sources: McpInventorySources,
     sign_ins: OnceLock<(Weak<SignInTargetReads>, Weak<SignInCustody>)>,
 }
 
@@ -232,7 +235,8 @@ impl McpInventoryService {
                     failed_providers.push(name_failed_provider(provider.clone(), error));
                 }
                 Err(
-                    error @ (McpInventoryError::Refused(_)
+                    error @ (McpInventoryError::IncompleteProvider(_)
+                    | McpInventoryError::Refused(_)
                     | McpInventoryError::Projects(_)
                     | McpInventoryError::ProjectRoot(_)
                     | McpInventoryError::Accounts(_)),
@@ -290,9 +294,13 @@ impl McpInventoryService {
             .find(|(provider, _driver)| **provider == key.provider)
             .ok_or_else(not_found)?;
         let context = self.read_context().await?;
+        let for_change = !ask.asks_plugin_verdicts;
         let (entries, unread, _) = self
             .read_provider_rows(provider, driver.as_ref(), &context, ask)
             .await?;
+        if for_change {
+            self.check_binding(binding, &unread).await?;
+        }
         entries
             .into_iter()
             .find(|(entry_key, _entry)| *entry_key == key)
@@ -320,6 +328,7 @@ impl McpInventoryService {
                 },
             )
             .await?;
+        self.check_binding(binding, &unread).await?;
         rows.into_iter()
             .find(|(_, row)| row.declaration.binding == *binding)
             .map(|(_, row)| row)
@@ -377,7 +386,7 @@ impl McpInventoryService {
         context.extra_roots = extra_roots.to_vec();
         let mut declarations = Vec::new();
         for (provider, driver) in self.sources.providers.drivers() {
-            let (rows, _unread, _) = self
+            let (rows, unread, _) = self
                 .read_resolved_rows(
                     provider,
                     driver.as_ref(),
@@ -385,6 +394,12 @@ impl McpInventoryService {
                     McpProviderReadAsk::declarations(),
                 )
                 .await?;
+            if !unread.roots.is_empty()
+                || !unread.accounts.is_empty()
+                || !unread.config_files.is_empty()
+            {
+                return Err(McpInventoryError::IncompleteProvider(provider.clone()));
+            }
             declarations.push((
                 provider.clone(),
                 rows.into_iter()
@@ -396,7 +411,7 @@ impl McpInventoryService {
     }
 
     /// Fills the attribution table from one read per provider of what it loads at each attached
-    /// root, asking no account for its servers, with no probe and no refresh, so a leg that
+    /// root and the accounts needed for opening a session, with no probe, so a leg that
     /// reports before any list resolves its servers; the status tracker's readings stay as they
     /// are. A provider whose read fails keeps the table as it was, is logged and is recorded as a
     /// failed fill; a failed read of the attached roots or the accounts fills nothing, is logged
@@ -419,6 +434,7 @@ impl McpInventoryService {
         let attached_roots = context.attached_roots();
         join_all(self.sources.providers.drivers().map(|(provider, driver)| {
             let attached_roots = Vec::clone(&attached_roots);
+            let context = &context;
             async move {
                 let emulated_local_bindings = match self.private_bindings(provider, &attached_roots).await {
                     Ok(bindings) => bindings,
@@ -428,9 +444,23 @@ impl McpInventoryService {
                         return;
                     }
                 };
+                let (provider_account_ids, accounts) = if self.sources.providers.descriptor(provider)
+                    .is_ok_and(|descriptor| descriptor.takes_session_tool_servers)
+                {
+                    match provider_account_ids(provider, context) {
+                        Ok(accounts) => (accounts, McpAccountsAsked::Asked),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not read MCP accounts for attribution");
+                            self.sources.attribution.record_failed_fill(provider);
+                            return;
+                        }
+                    }
+                } else {
+                    (Vec::new(), McpAccountsAsked::NotAsked)
+                };
                 let request = McpServersReadRequest {
                     attached_roots,
-                    provider_account_ids: Vec::new(),
+                    provider_account_ids,
                     is_refresh: false,
                     asks_plugin_verdicts: false,
                     probe: McpProbeScope::None,
@@ -442,7 +472,7 @@ impl McpInventoryService {
                         self.sources.attribution.replace_provider_loaded(
                             provider,
                             &reading,
-                            McpAccountsAsked::NotAsked,
+                            accounts,
                             stamp,
                         );
                     }
@@ -576,124 +606,6 @@ impl McpInventoryService {
         Ok((entries, unread, policies))
     }
 
-    async fn private_bindings(
-        &self,
-        provider: &ProviderId,
-        roots: &[PlacedPath],
-    ) -> Result<Vec<McpServerBindingRef>, McpRefusal> {
-        if roots.is_empty()
-            || !self
-                .sources
-                .providers
-                .descriptor(provider)
-                .is_ok_and(|descriptor| descriptor.is_mcp_local_scope_emulated)
-        {
-            return Ok(Vec::new());
-        }
-        let mut bindings = self
-            .sources
-            .store
-            .private_bindings(provider)
-            .await
-            .map_err(|error| McpRefusal::BindingStoreUnavailable {
-                cause: None,
-                source: Some(Box::new(error)),
-            })?;
-        bindings.retain(|binding| {
-            crate::binding::declared_root(binding).is_some_and(|root| roots.contains(&root))
-        });
-        Ok(bindings)
-    }
-
-    // The read [`Self::read_provider_rows`] makes, each binding's row resolved and keyed before
-    // it becomes an entry, with what part of the provider's config the driver could not read.
-    async fn read_resolved_rows(
-        &self,
-        provider: &ProviderId,
-        driver: &dyn ProviderDriver,
-        context: &McpInventoryContext,
-        ask: McpProviderReadAsk<'_>,
-    ) -> Result<McpProviderRows<McpBindingRow>, McpInventoryError> {
-        let McpProviderReadAsk {
-            is_refresh,
-            probe,
-            landing,
-            asks_plugin_verdicts,
-        } = ask;
-        let provider_account_ids = provider_account_ids(provider, context)?;
-        let attached_roots = context.attached_roots();
-        let emulated_local_bindings = self.private_bindings(provider, &attached_roots).await?;
-        let request = McpServersReadRequest {
-            attached_roots,
-            provider_account_ids,
-            is_refresh,
-            asks_plugin_verdicts,
-            probe,
-            emulated_local_bindings,
-        };
-        let stamp = self.sources.attribution.stamp_read();
-        let mut reading =
-            driver
-                .read_mcp_servers(request)
-                .await
-                .map_err(|source| McpInventoryError::Driver {
-                    provider: provider.clone(),
-                    source,
-                })?;
-        let is_newest = self.sources.attribution.replace_provider_loaded(
-            provider,
-            &reading,
-            McpAccountsAsked::Asked,
-            stamp,
-        );
-        if is_refresh {
-            // Asked once the table holds this read, so each reply resolves against it.
-            driver.reread_live_mcp_statuses().await;
-        }
-        // Moved, not copied: the tracker keeps each probed server's tools and nothing below reads
-        // the probe's readings.
-        self.keep_probe_readings(mem::take(&mut reading.probe_readings));
-        // Read governance after the declarations, so a concurrent secret edit is redacted.
-        let stored = self
-            .sources
-            .store
-            .read_provider_bindings(provider)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(
-                    error = error as &(dyn std::error::Error + 'static),
-                    provider = provider.as_str(),
-                    "the MCP binding store did not answer; the inventory serves its rows without \
-                     what the store keeps"
-                );
-            })
-            .ok()
-            .map(|mut stored| {
-                if let Some(landing) = &landing {
-                    stored.record(landing);
-                }
-                stored
-            });
-        let rows: Vec<(McpBindingKey, McpBindingRow)> =
-            resolve_binding_rows(&reading, stored.as_ref())
-                .into_iter()
-                .map(|row| (McpBindingKey::of(&row.declaration.binding), row))
-                .collect();
-        if is_newest && stored.is_some() {
-            let listed = rows.iter().map(|(key, _row)| key.clone()).collect();
-            self.sources.tracker.forget_probes_of(provider, &listed);
-        }
-        Ok((
-            rows,
-            McpUnreadConfig {
-                roots: reading.failed_roots,
-                accounts: reading.failed_accounts,
-                config_files: reading.refused_config_files,
-            },
-            reading.server_policy.provider_policies,
-        ))
-    }
-
     /// Records in the status tracker each probe reading that observed its server, with its error
     /// text and tools; a switched-off reading leaves the binding's newest reading as it was.
     fn keep_probe_readings(&self, readings: Vec<McpProbeReading>) {
@@ -720,7 +632,8 @@ impl From<McpInventoryError> for HandlerError {
             McpInventoryError::Refused(refusal) => Self::Refused(DomainError::from(refusal)),
             McpInventoryError::Driver { source, .. } => Self::from(source),
             McpInventoryError::SignIns(error) => error,
-            fault @ (McpInventoryError::Projects(_)
+            fault @ (McpInventoryError::IncompleteProvider(_)
+            | McpInventoryError::Projects(_)
             | McpInventoryError::ProjectRoot(_)
             | McpInventoryError::Accounts(_)
             | McpInventoryError::AccountId { .. }) => Self::Internal(Box::new(fault)),

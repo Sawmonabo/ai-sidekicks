@@ -8,15 +8,18 @@ use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountServers, McpFailedAccount, McpProbeReading, McpServerDeclaration,
     McpServerToolDefaults, McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::{
-    McpListedTool, McpServerReading, McpToolOverrides,
+    FAILURE_TEXT_MAX_CODE_POINTS, McpListedTool, McpServerReading, McpToolOverrides,
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use tokio::time::Instant;
 
+use super::config::config_version;
 use super::config::server_entry::{
     CODEX_TOOL_APPROVAL_MODE, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, TOOL_APPROVAL_MODE_MEMBER,
     TOOLS_MEMBER,
@@ -25,6 +28,7 @@ use super::server_name::APPS_SERVER;
 use super::session_table::{APPS_KEY, CodexLoadedServers};
 use super::status_list::list_codex_mcp_server_status_pages;
 use crate::app_server_protocol::{APP_INSTALLED_METHOD, McpServerStatusDetail};
+use crate::config_read::read_codex_config;
 use crate::plugins::apps::app_catalog;
 use crate::service::home::CodexHomeKind;
 use crate::service::registry::CodexServiceRegistry;
@@ -45,7 +49,8 @@ struct InstalledApp {
     enabled: bool,
 }
 
-struct AppsReading {
+/// An account's installed apps and their last observed tools.
+pub(super) struct AppsReading {
     declarations: Vec<McpServerDeclaration>,
     reports: Vec<McpProbeReading>,
 }
@@ -56,7 +61,15 @@ pub(super) async fn read_accounts(
     request: &McpServersReadRequest,
     reading: &mut ProviderMcpServersReading,
 ) {
+    let refreshed_since = request.is_refresh.then(Instant::now);
     for account in &request.provider_account_ids {
+        if reading
+            .failed_accounts
+            .iter()
+            .any(|failed| &failed.provider_account_id == account)
+        {
+            continue;
+        }
         let result = async {
             let home = registry.resolve_home(account, None).await?;
             if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
@@ -65,7 +78,18 @@ pub(super) async fn read_accounts(
             let response = registry
                 .read_on_account_home(account, None, |service| async move {
                     let connection = service.connection()?;
-                    account_apps(&connection, account, request.is_refresh).await
+                    let config = read_codex_config::<Value>(&connection, None, true).await?;
+                    registry
+                        .mcp_observations
+                        .apps
+                        .read(
+                            service.home(),
+                            None,
+                            config_version(&config),
+                            refreshed_since,
+                            account_apps(&connection, account, request.is_refresh, &config.config),
+                        )
+                        .await
                 })
                 .await?;
             Ok::<_, CodexError>(Some(response))
@@ -75,13 +99,19 @@ pub(super) async fn read_accounts(
             Ok(Some(result)) => {
                 reading.account_servers.push(McpAccountServers {
                     provider_account_id: account.clone(),
-                    declarations: result.declarations,
+                    declarations: result.declarations.clone(),
                 });
-                reading.probe_readings.extend(result.reports);
+                reading.probe_readings.extend_from_slice(&result.reports);
             }
-            Ok(None) => {}
+            Ok(None) => reading.account_servers.push(McpAccountServers {
+                provider_account_id: account.clone(),
+                declarations: Vec::new(),
+            }),
             Err(error) => {
-                tracing::warn!(error=%sidekicks_ipc::redaction::sanitize_failure_chain(&error,sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS),"Codex could not read this account's apps");
+                tracing::warn!(
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Codex could not read this account's apps"
+                );
                 reading.failed_accounts.push(McpFailedAccount {
                     provider_account_id: account.clone(),
                 });
@@ -90,16 +120,23 @@ pub(super) async fn read_accounts(
     }
 }
 
+async fn installed_apps(
+    connection: &CodexAppServerConnection,
+    refresh: bool,
+) -> Result<InstalledApps, CodexError> {
+    let reply = connection
+        .request(APP_INSTALLED_METHOD, &json!({"forceRefresh":refresh}))
+        .await?;
+    read_codex_object(reply.get()).ok_or_else(|| unreadable_reply(APP_INSTALLED_METHOD))
+}
+
 async fn account_apps(
     connection: &CodexAppServerConnection,
     account: &ProviderAccountId,
     refresh: bool,
+    config: &Value,
 ) -> Result<AppsReading, CodexError> {
-    let reply = connection
-        .request(APP_INSTALLED_METHOD, &json!({"forceRefresh":refresh}))
-        .await?;
-    let installed: InstalledApps =
-        read_codex_object(reply.get()).ok_or_else(|| unreadable_reply(APP_INSTALLED_METHOD))?;
+    let installed = installed_apps(connection, refresh).await?;
     let mut result = AppsReading {
         declarations: Vec::new(),
         reports: Vec::new(),
@@ -136,7 +173,6 @@ async fn account_apps(
         },
     )
     .await?;
-    let config = crate::config_read::read_codex_config::<Value>(connection, None, false).await?;
     for app in installed.apps {
         let server_name = McpServerName::new(app.id.clone())
             .map_err(|_| unreadable_reply(APP_INSTALLED_METHOD))?;
@@ -151,7 +187,7 @@ async fn account_apps(
             .map(|row| row.name.clone())
             .or(app.runtime_name);
         let description = metadata.and_then(|row| row.description);
-        let settings = &config.config[APPS_KEY][&app.id];
+        let settings = &config[APPS_KEY][&app.id];
         result.declarations.push(McpServerDeclaration {
             display_name,
             description,
@@ -236,30 +272,45 @@ fn tool_defaults(settings: &Value) -> McpServerToolDefaults {
 impl CodexLoadedServers {
     /// Put each app's own settings in Codex's app table. A saved project switch never
     /// turns on an app Codex itself disabled for the account.
-    pub(crate) fn switch_apps(
+    pub(crate) async fn switch_apps(
         &mut self,
+        connection: &CodexAppServerConnection,
+        account: &ProviderAccountId,
         settings: &CodexThreadSettings,
         overrides: &McpToolOverrides,
-    ) {
-        for selected in &settings.tool_servers {
-            let McpServerBindingRef::Connector { server_name, .. } = &selected.binding else {
-                continue;
-            };
-            let name = server_name.as_str();
+    ) -> Result<(), CodexError> {
+        self.admits_apps = Some(false);
+        let admitted: HashSet<_> = settings
+            .tool_servers
+            .iter()
+            .filter_map(|server| match &server.binding {
+                McpServerBindingRef::Connector {
+                    scope_ref,
+                    server_name,
+                    ..
+                } if scope_ref == account && server.is_enabled => Some(server_name),
+                _ => None,
+            })
+            .collect();
+        if admitted.is_empty() {
+            return Ok(());
+        }
+        // Codex enables installed apps by default. Turn off every other app on the actual
+        // account, including any installed since the inventory was last read.
+        for app in installed_apps(connection, false).await?.apps {
+            let server_name = McpServerName::new(app.id.clone())
+                .map_err(|_| unreadable_reply(APP_INSTALLED_METHOD))?;
             let entry = self
                 .connector_approvals
-                .entry(name)
+                .entry(app.id)
                 .or_insert_with(|| json!({}));
-            if !selected.is_enabled
-                || settings
-                    .agent_settings
-                    .as_ref()
-                    .is_some_and(|agent| !agent.allows_tool(name))
-            {
-                entry[ENTRY_SWITCH_MEMBER] = Value::Bool(false);
+            let allowed = app.enabled && admitted.contains(&server_name);
+            entry[ENTRY_SWITCH_MEMBER] = Value::Bool(allowed);
+            if !allowed {
                 continue;
             }
-            for change in overrides.get(server_name).into_iter().flatten() {
+            self.admits_apps = Some(true);
+            for change in overrides.get(&server_name).into_iter().flatten() {
                 let tool = change.tool_name.as_str();
                 if let Some(enabled) = change.enabled {
                     entry[TOOLS_MEMBER][tool][ENTRY_SWITCH_MEMBER] = Value::Bool(enabled);
@@ -269,5 +320,6 @@ impl CodexLoadedServers {
                 }
             }
         }
+        Ok(())
     }
 }

@@ -1,17 +1,13 @@
-//! The set of tool servers a session opens with: every binding the person has at user scope and
-//! at the project scope of the session's root, `local` ones included, each switched as its own
-//! switch reads, and none the provider's own per-project switch keeps out of the root, composed
-//! from what the attribution table last read of the provider's own config and what the binding
-//! store keeps. An opening waits on the table's first fill of the provider, so no set is composed
-//! from a table not yet read; where that fill failed, the openings that meet it share one read of
-//! the provider.
+//! Composes a session's tool servers in the provider's layer order at its exact project
+//! and account. A disabled winner keeps its name, even across resume and account changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_provider::driver::mcp_server::status::McpToolOverrides;
@@ -75,35 +71,86 @@ impl McpSessionToolServers {
         self.inventory.register(inventory)
     }
 
-    /// The set a session of `provider` at `root`, none for a chat, opens with: each binding of
-    /// the provider's own config the table last read at user scope, and at project or `local`
-    /// scope of `root`, but for one the provider's own per-project switch turns off in `root`,
-    /// each switched on where its own switch is on, once the table's first fill of the provider
-    /// ended; where that fill failed, after one read of the provider through the inventory, which
-    /// refills the table for every opening waiting on it. Fails where that read fails too, and as
-    /// the root's path or the store's one short read fails.
+    /// Resolves every name once at the current root and account. A saved session switch
+    /// follows only the same binding. New accounts get their own connector switches.
     pub async fn compose(
         &self,
         provider: &ProviderId,
-        root: Option<&AttachedProjectRoot>,
+        account: &ProviderAccountId,
+        project: Option<&AttachedProjectRoot>,
+        saved: &[SessionToolServer],
     ) -> Result<Vec<SessionToolServer>, McpSessionToolServersError> {
-        let root = root
+        let root = project
             .map(attached_root_path)
             .transpose()
             .map_err(McpSessionToolServersError::RootPath)?;
-        Ok(self
-            .read_rows(provider)
-            .await?
-            .into_iter()
-            .filter(|row| {
-                is_in_session_scope(&row.declaration.binding, root.as_ref())
-                    && !is_switched_off_in(row, root.as_ref())
-            })
-            .map(|row| SessionToolServer {
-                is_enabled: row.own_switch() == Some(true),
-                binding: row.declaration.binding,
-            })
-            .collect())
+        self.ensure_filled(provider, Some((account, root.as_ref())))
+            .await?;
+        let declarations = self
+            .table
+            .session_declarations(provider, account, root.as_ref());
+        let stored = self.store.read_provider_bindings(provider).await?;
+        let mut names = HashSet::new();
+        let mut servers = Vec::new();
+        for (row, native_enabled) in declarations {
+            let binding = &row.binding;
+            if binding.provider() != provider
+                || crate::binding::declared_root(binding)
+                    .is_some_and(|path| Some(&path) != root.as_ref())
+                || crate::binding::check_policy(
+                    binding,
+                    &row.kept_out_by,
+                    root.as_ref(),
+                    Some(account),
+                )
+                .is_err()
+                || !names.insert(binding.server_name().clone())
+            {
+                continue;
+            }
+            let key = McpBindingKey::of(binding);
+            let record = stored.bindings.get(&key);
+            let disabled = row.disabled_in.iter().any(|origin| match origin {
+                McpOverrideOrigin::Placed(path) => Some(path) == root.as_ref(),
+                McpOverrideOrigin::ManagedLayer(layer) => layer
+                    .provider_account_id
+                    .as_ref()
+                    .is_none_or(|id| id == account),
+            });
+            let default = !crate::binding::resolver::is_off_by_default(&row.config);
+            let enabled = !row.is_switch_kept_by_daemon
+                || record
+                    .and_then(|record| record.enabled_override)
+                    .unwrap_or(default);
+            let is_enabled = enabled
+                && native_enabled
+                && !disabled
+                && row.plugin_verdict.is_none()
+                && !project.is_some_and(|project| {
+                    record
+                        .is_some_and(|record| record.switched_off_in.contains(&project.project_id))
+                });
+            servers.push(SessionToolServer {
+                binding: row.binding,
+                is_enabled,
+            });
+        }
+        Self::apply_saved_switches(&mut servers, saved);
+        Ok(servers)
+    }
+
+    /// Keeps a session switch off across restarts without transferring it to another binding.
+    pub fn apply_saved_switches(servers: &mut [SessionToolServer], saved: &[SessionToolServer]) {
+        let saved_off: HashSet<_> = saved
+            .iter()
+            .filter(|server| !server.is_enabled)
+            .map(|server| McpBindingKey::of(&server.binding))
+            .collect();
+        if !saved_off.is_empty() {
+            for server in servers {
+                server.is_enabled &= !saved_off.contains(&McpBindingKey::of(&server.binding));
+            }
+        }
     }
 
     /// Reads the same stored settings as inventory for the declarations a live leg serves.
@@ -122,19 +169,49 @@ impl McpSessionToolServers {
             .collect())
     }
 
+    /// Reads the current attached root so a stored leg uses the same project as an opening.
+    pub async fn project_root(
+        &self,
+        session: sidekicks_contracts::session::id::SessionId,
+    ) -> Result<Option<AttachedProjectRoot>, McpSessionToolServersError> {
+        self.inventory
+            .require_port()?
+            .sources
+            .projects
+            .read_project_root_of_session(session)
+            .await
+            .map_err(|error| {
+                McpSessionToolServersError::ProviderUnread(McpInventoryError::Projects(error))
+            })
+    }
+
     /// The bindings of `provider` whose switch the daemon keeps and whose `On for runs` is off,
     /// which no session of the app starts, read once the table's first fill of the provider ended
     /// as [`Self::compose`] reads it. Fails as `compose` fails.
     pub async fn read_off_for_runs(
         &self,
         provider: &ProviderId,
+        project: Option<&AttachedProjectRoot>,
     ) -> Result<Vec<McpServerBindingRef>, McpSessionToolServersError> {
+        let root = project
+            .map(attached_root_path)
+            .transpose()
+            .map_err(McpSessionToolServersError::RootPath)?;
         Ok(self
             .read_rows(provider)
             .await?
             .into_iter()
             .filter(|row| {
                 row.declaration.is_switch_kept_by_daemon
+                    && (matches!(row.declaration.binding, McpServerBindingRef::Plugin { .. })
+                        || self
+                            .table
+                            .resolve(
+                                provider,
+                                root.as_ref(),
+                                row.declaration.binding.server_name(),
+                            )
+                            .is_none_or(|binding| binding == row.declaration.binding))
                     && row
                         .stored
                         .as_ref()
@@ -150,10 +227,7 @@ impl McpSessionToolServers {
         &self,
         provider: &ProviderId,
     ) -> Result<Vec<McpBindingRow>, McpSessionToolServersError> {
-        match self.table.wait_for_first_fill(provider).await {
-            McpFirstFill::Filled => {}
-            McpFirstFill::Failed => self.refill(provider).await?,
-        }
+        self.ensure_filled(provider, None).await?;
         let declarations = self.table.config_declarations(provider);
         let stored = self.store.read_provider_bindings(provider).await?;
         Ok(resolve_declared_rows(
@@ -164,9 +238,21 @@ impl McpSessionToolServers {
 
     // Reads `provider` through the inventory under its hold, unless an opening that held it first
     // already refilled the table, so the openings that meet one failed fill share one read.
-    async fn refill(&self, provider: &ProviderId) -> Result<(), McpSessionToolServersError> {
+    async fn ensure_filled(
+        &self,
+        provider: &ProviderId,
+        session: Option<(&ProviderAccountId, Option<&PlacedPath>)>,
+    ) -> Result<(), McpSessionToolServersError> {
+        let complete = || {
+            session.is_none_or(|(account, root)| {
+                self.table.has_session_config(provider, account, root)
+            })
+        };
+        if self.table.wait_for_first_fill(provider).await == McpFirstFill::Filled && complete() {
+            return Ok(());
+        }
         let _hold = self.refills.acquire(provider.clone()).await;
-        if self.table.wait_for_first_fill(provider).await == McpFirstFill::Filled {
+        if self.table.wait_for_first_fill(provider).await == McpFirstFill::Filled && complete() {
             return Ok(());
         }
         self.inventory
@@ -176,30 +262,4 @@ impl McpSessionToolServers {
             .map_err(McpSessionToolServersError::ProviderUnread)?;
         Ok(())
     }
-}
-
-// Whether `binding` is the person's at user scope, or at project or `local` scope of `root`.
-fn is_in_session_scope(binding: &McpServerBindingRef, root: Option<&PlacedPath>) -> bool {
-    match binding {
-        McpServerBindingRef::User { .. } => true,
-        McpServerBindingRef::Project {
-            scope_ref, place, ..
-        }
-        | McpServerBindingRef::Local {
-            scope_ref, place, ..
-        } => root.is_some_and(|root| root.path == *scope_ref && root.place == *place),
-        McpServerBindingRef::Plugin { .. }
-        | McpServerBindingRef::Connector { .. }
-        | McpServerBindingRef::Managed { .. } => false,
-    }
-}
-
-// Whether the provider's own per-project switch turns `row` off in `root`, which keeps it out of
-// every session there: such a server has no row in the session and no switch to press.
-fn is_switched_off_in(row: &McpBindingRow, root: Option<&PlacedPath>) -> bool {
-    root.is_some_and(|root| {
-        row.declaration
-            .disabled_in
-            .contains(&McpOverrideOrigin::Placed(root.clone()))
-    })
 }

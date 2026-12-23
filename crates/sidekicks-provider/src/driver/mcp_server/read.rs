@@ -71,6 +71,16 @@ pub enum McpProbeStart {
     DeclarationSent,
 }
 
+/// The bindings eligible for a session in one folder, in provider precedence order.
+/// A disabled binding still claims its name, so a lower layer cannot reopen it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpSessionConfig {
+    /// The project's root and distribution, absent for a chat.
+    pub root: Option<PlacedPath>,
+    /// Each declaration and the provider's effective switch at this root.
+    pub servers: Vec<crate::driver::session_control::SessionToolServer>,
+}
+
 /// What a driver read about its provider's MCP servers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderMcpServersReading {
@@ -78,6 +88,8 @@ pub struct ProviderMcpServersReading {
     pub declarations: Vec<McpServerDeclaration>,
     /// What the driver read at each attached root.
     pub roots: Vec<McpRootReading>,
+    /// Effective config by folder for providers that take a session tool-server set.
+    pub session_configs: Vec<McpSessionConfig>,
     /// Whether an administrator's file on this computer takes over which servers the provider
     /// loads.
     pub is_machine_managed: bool,
@@ -211,10 +223,9 @@ pub struct McpRootReading {
     /// The names of every server declared for this root, in any layer, that its sessions never
     /// load; none of them is in `provider_loaded`.
     pub kept_out_server_names: Vec<McpServerName>,
-    /// The bindings the provider loads at this root by its own config, as the inventory read of
-    /// the person's own folder finds them, in the provider's precedence order, highest layer
-    /// first: a reader takes the first binding of a name as the one loaded. A session's own tool
-    /// servers resolve through its set first.
+    /// Bindings the provider resolves at this root, including a switched-off declaration
+    /// that still shadows a lower layer. The first binding of a name wins. A provider
+    /// taking session tool servers supplies its per-folder switches in `session_configs`.
     pub provider_loaded: Vec<McpServerBindingRef>,
 }
 
@@ -329,7 +340,26 @@ impl ProviderMcpServersReading {
             }
         }
         self.roots.extend(reading.roots);
-        self.failed_roots.extend(reading.failed_roots);
+        self.session_configs.extend(
+            reading
+                .session_configs
+                .into_iter()
+                .filter(|config| config.root.is_some()),
+        );
+        for root in reading.failed_roots {
+            if !self
+                .failed_roots
+                .iter()
+                .any(|failed| failed.root == root.root)
+            {
+                self.failed_roots.push(root);
+            }
+        }
+        for account in reading.failed_accounts {
+            if !self.failed_accounts.contains(&account) {
+                self.failed_accounts.push(account);
+            }
+        }
         for row in reading.declarations {
             if let Some(existing) = self
                 .declarations

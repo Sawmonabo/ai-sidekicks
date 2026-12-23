@@ -143,6 +143,7 @@ pub(crate) fn driver_declaring(declarations: Vec<McpServerDeclaration>) -> MockP
         Box::pin(ready(Ok(ProviderMcpServersReading {
             declarations: declarations.clone(),
             roots: Vec::new(),
+            session_configs: Vec::new(),
             is_machine_managed: false,
             server_policy: McpServerPolicy::default(),
             account_servers: Vec::new(),

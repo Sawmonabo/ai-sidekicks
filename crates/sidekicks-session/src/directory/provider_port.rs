@@ -8,7 +8,6 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
-use futures::FutureExt;
 use futures::future::BoxFuture;
 use rusqlite::OptionalExtension;
 use serde_json::Map;
@@ -19,7 +18,6 @@ use sidekicks_contracts::machine::settings::{
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{RepoMountState, VcsType, WorkspaceState};
@@ -34,7 +32,6 @@ use sidekicks_mcp::binding::session_tool_servers::{
 };
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::context_window::CompactionSetting;
-use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderTurnAnswer, RequestedEffort, ResumedRunAnswer,
     SessionAccountPin, SessionToolServer, SubagentPolicy,
@@ -44,7 +41,6 @@ use sidekicks_provider::driver::{
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::run::posture::compose_execution_posture;
-use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBindingRelaunch, RuntimeBindingStoreError,
 };
@@ -216,7 +212,7 @@ pub enum OpeningSource {
     /// The person's set at the session's project root, composed once the table's first fill of
     /// the provider ended, where the provider's driver takes a set.
     Composed,
-    /// The set a resumed leg stored, sent as stored, with no wait on the table's first fill.
+    /// Stored switches to apply only to the same bindings on the resumed account.
     Stored(Option<Vec<SessionToolServer>>),
     /// A workflow step takes its own checkout and the project's tools.
     Workflow(WorkflowRunId),
@@ -341,16 +337,25 @@ impl SessionDirectoryProviderPort {
         let descriptor = (self.deps.find_descriptor)(binding.provider_name.as_str());
         let takes_tool_servers =
             descriptor.is_some_and(|descriptor| descriptor.takes_session_tool_servers);
-        let tool_servers = match tool_servers {
+        let saved = match tool_servers {
             OpeningSource::Stored(stored) => stored,
-            OpeningSource::Composed | OpeningSource::Workflow(_) if takes_tool_servers => Some(
+            OpeningSource::Composed | OpeningSource::Workflow(_) => None,
+        };
+        let tool_servers = if takes_tool_servers {
+            Some(
                 self.deps
                     .mcp_tool_servers
-                    .compose(&binding.provider_name, root.as_ref())
+                    .compose(
+                        &binding.provider_name,
+                        &provider_account_id,
+                        root.as_ref(),
+                        saved.as_deref().unwrap_or_default(),
+                    )
                     .await
                     .map_err(SessionDirectoryProviderPortError::McpToolServers)?,
-            ),
-            OpeningSource::Composed | OpeningSource::Workflow(_) => None,
+            )
+        } else {
+            saved
         };
         let create_params = CreateSessionParams {
             session_id,
@@ -688,56 +693,6 @@ impl SessionDirectoryProviderPort {
             })
             .await?;
         Ok(())
-    }
-}
-
-impl SessionRelaunchListener for SessionDirectoryProviderPort {
-    /// Opens the binding's cursor where the session's leg's stands and keeps it, with that leg,
-    /// for the relaunch's result, and answers the binding's function legs, composed as an
-    /// opening's are. Fails as the reads or the cursor's open fail.
-    fn open_relaunch_binding(
-        &self,
-        session_id: SessionId,
-        binding_id: RuntimeBindingId,
-    ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>> {
-        async move {
-            self.open_relaunch(session_id, binding_id)
-                .await
-                .map_err(Into::into)
-        }
-        .boxed()
-    }
-
-    /// Answers the binding's function legs, composed as an opening's are, with no cursor opened.
-    /// Fails as the reads fail.
-    fn open_relaunch_legs(
-        &self,
-        session_id: SessionId,
-        binding_id: RuntimeBindingId,
-    ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>> {
-        async move {
-            self.compose_relaunch_legs(session_id, binding_id)
-                .await
-                .map_err(Into::into)
-        }
-        .boxed()
-    }
-
-    /// A failed relaunch is logged and its opened cursor forgotten; a resumed one's binding is
-    /// recorded on the leg its opening continued, else on the session's leg as it stands, the
-    /// conversation that leg ran on recorded as left when the provider continued it in a new one.
-    /// Fails for a session with no leg, and as the cursor's open or the row's write fails.
-    fn session_relaunched(
-        &self,
-        session_id: SessionId,
-        result: DriverResumeResult,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move {
-            self.record_relaunch(session_id, result)
-                .await
-                .map_err(Into::into)
-        }
-        .boxed()
     }
 }
 

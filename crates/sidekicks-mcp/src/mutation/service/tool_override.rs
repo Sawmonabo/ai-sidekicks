@@ -202,7 +202,7 @@ impl McpMutationService {
             let baseline = change
                 .baseline
                 .take()
-                .or_else(|| settings.mcp_tool_baseline(entry))
+                .or_else(|| settings.mcp_tool_baseline(binding, entry))
                 .ok_or_else(unreadable)?;
             change.apply(&mut stored.tool_overrides);
             let entry = settings

@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_policy::tool_call_approval::McpToolAnnotations;
 use tokio_util::sync::CancellationToken;
 
 /// One action a workflow step takes that the daemon gates by the run's level.
@@ -57,18 +58,6 @@ pub enum StepAction {
         /// The program's launch line, as the card shows it.
         command: String,
     },
-}
-
-/// The annotations a tool server lists for one tool that decide whether a call under the `auto` or
-/// `writes` approval mode asks, each `None` where the server left it out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct McpToolAnnotations {
-    /// `readOnlyHint`: the tool does not change its environment.
-    pub read_only_hint: Option<bool>,
-    /// `destructiveHint`: the tool may destroy what it changes, rather than only add to it.
-    pub destructive_hint: Option<bool>,
-    /// `openWorldHint`: the tool reaches entities outside a closed domain.
-    pub open_world_hint: Option<bool>,
 }
 
 /// One step action to check: the session and run the card is raised on, the agent or step that

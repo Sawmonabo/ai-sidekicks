@@ -166,13 +166,27 @@ pub(crate) fn rank_claude_mcp_servers(
                         .filter(|name| !report.bindings.contains_key(*name))
                         .cloned(),
                 );
-                provider_loaded.extend(
-                    report
-                        .bindings
-                        .iter()
-                        .filter(|(name, _)| !report.disabled.contains(name))
-                        .map(|(_, binding)| binding.clone()),
-                );
+                // Switching a server back on must restore the same declaration.
+                provider_loaded.extend(report.bindings.values().cloned());
+            } else {
+                // A live session may already have reported a project winner before the
+                // first explicit refresh. Account-only rows belong to that session alone.
+                for report in reports
+                    .iter()
+                    .filter(|report| report.root.as_ref() == Some(&root.root))
+                {
+                    for binding in report.bindings.values() {
+                        if matches!(
+                            binding,
+                            McpServerBindingRef::Project { .. } | McpServerBindingRef::Local { .. }
+                        ) && !provider_loaded
+                            .iter()
+                            .any(|known| known.server_name() == binding.server_name())
+                        {
+                            provider_loaded.push(binding.clone());
+                        }
+                    }
+                }
             }
             McpRootReading {
                 root: root.root.clone(),

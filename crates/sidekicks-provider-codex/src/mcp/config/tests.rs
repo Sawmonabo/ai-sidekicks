@@ -210,14 +210,15 @@ async fn read_scripted(
     replies: &[Value],
 ) -> CodexMcpConfigReading {
     let (connection, mut script, _frames) = scripted_connection();
-    let folders: Vec<PathBuf> = if roots.is_empty() {
-        vec![PathBuf::from(HOME)]
-    } else {
-        roots.iter().map(|root| root.folder.clone()).collect()
-    };
-    assert_eq!(folders.len(), replies.len(), "one reply per read");
+    let folders =
+        std::iter::once(PathBuf::from(HOME)).chain(roots.iter().map(|root| root.folder.clone()));
+    let home = json!({"config": {}, "origins": {}, "layers": []});
+    let replies = (!roots.is_empty())
+        .then_some(&home)
+        .into_iter()
+        .chain(replies);
     let answering = async {
-        for (folder, reply) in folders.iter().zip(replies) {
+        for (folder, reply) in folders.zip(replies) {
             let request = script.next_sent().await;
             assert_eq!(request["method"], "config/read");
             assert_eq!(

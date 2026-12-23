@@ -119,9 +119,9 @@ impl ClaudeSessionRestarts {
             .unwrap_or_else(|error| relaunch_failure_with(&error))
     }
 
-    // Has the session directory answer the function legs of `binding_id`, the relaunch's binding,
-    // opening its cursor first where `is_recorded`.
-    async fn open_relaunch_legs(
+    /// Reads a resumed binding's current services, opening its cursor only for a new binding.
+    /// Fails if the directory cannot supply them.
+    pub(crate) async fn open_relaunch_legs(
         &self,
         session_id: SessionId,
         binding_id: RuntimeBindingId,

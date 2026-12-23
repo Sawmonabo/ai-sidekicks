@@ -6,7 +6,7 @@
 //! call Codex refuses over a server that changed since the read is sent once more on a fresh read
 //! that loads other servers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::write::{McpServerEntry, McpServerObservedEntry};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
@@ -72,6 +73,9 @@ pub(crate) async fn read_codex_loaded_servers(
         })
     });
     let mut loaded = CodexLoadedServers::of_read(read);
+    if purpose != CodexServerRead::Session {
+        loaded.disable_apps();
+    }
     if with_plugins {
         loaded.note_plugins(crate::plugins::installed_servers(connection, &[worktree]).await?);
     }
@@ -94,9 +98,56 @@ pub(crate) async fn compose_codex_call_table(
     services: &CodexServiceRegistry,
     service: &CodexService,
     settings: &CodexThreadSettings,
+    account: &ProviderAccountId,
     opened: Option<&CodexDaemonToolServers>,
     loaded: &mut CodexLoadedServers,
 ) -> Result<Map<String, Value>, CodexError> {
+    let mut effective = settings.clone();
+    if let Some(opened) = opened {
+        effective.tool_servers = opened
+            .callback_tools
+            .proxy
+            .session_servers(account, effective.tool_servers)
+            .await?;
+    }
+    let repository_root = codex_repository_root(&settings.profile_folders);
+    let place = service
+        .dependencies()
+        .guest
+        .as_ref()
+        .map(|guest| &guest.place);
+    let provider = crate::DESCRIPTOR.provider_id();
+    let mut names = HashSet::new();
+    effective.tool_servers.retain_mut(|server| {
+        let binding = &server.binding;
+        let applies = match binding {
+            McpServerBindingRef::Local {
+                scope_ref,
+                place: declared,
+                ..
+            }
+            | McpServerBindingRef::Project {
+                scope_ref,
+                place: declared,
+                ..
+            } => declared.as_ref() == place && Path::new(scope_ref.as_str()) == repository_root,
+            McpServerBindingRef::Connector { scope_ref, .. } => scope_ref == account,
+            _ => true,
+        };
+        if !applies
+            || binding.provider() != &provider
+            || !names.insert(binding.server_name().clone())
+        {
+            return false;
+        }
+        server.is_enabled &= !DAEMON_TOOL_SERVER_NAMES.contains(&binding.server_name().as_str())
+            && settings
+                .agent_settings
+                .as_ref()
+                .is_none_or(|agent| agent.allows_tool(binding.server_name().as_str()));
+        true
+    });
+    let settings = &effective;
     let route = opened.map(CodexDaemonToolServers::route);
     let sandbox_wrap = compose_codex_sandbox_wrap(
         settings,
@@ -106,7 +157,7 @@ pub(crate) async fn compose_codex_call_table(
     let worktree = settings.working_directory.as_path();
     let repository_root = codex_repository_root(&settings.profile_folders);
     let mut unloaded_by_folder: BTreeMap<PathBuf, Vec<&McpServerBindingRef>> = BTreeMap::new();
-    let mut private = Vec::new();
+    let mut isolated = Vec::new();
     for binding in codex_unloaded_bindings(&settings.tool_servers, loaded, repository_root) {
         if matches!(binding, McpServerBindingRef::Local { .. }) {
             if let Some(entry) = services
@@ -114,8 +165,12 @@ pub(crate) async fn compose_codex_call_table(
                 .await
                 .map_err(CodexError::Driver)?
             {
-                private.push((binding.clone(), entry));
+                isolated.push((binding.clone(), entry));
             }
+            continue;
+        }
+        if let Some(entry) = loaded.isolated(binding) {
+            isolated.push((binding.clone(), entry.clone()));
             continue;
         }
         unloaded_by_folder
@@ -148,7 +203,7 @@ pub(crate) async fn compose_codex_call_table(
             )
             .await?
     };
-    unloaded_entries.extend(private);
+    unloaded_entries.extend(isolated);
     let mut servers = compose_codex_session_table(CodexSessionTableInput {
         tool_servers: &settings.tool_servers,
         loaded,
@@ -178,22 +233,31 @@ pub(crate) async fn compose_codex_call_table(
             &mut servers,
         )
         .await?;
-    loaded.switch_apps(settings, &overrides);
+    loaded
+        .switch_apps(
+            service.connection()?.as_ref(),
+            account,
+            settings,
+            &overrides,
+        )
+        .await?;
     for (name, changes) in &overrides {
-        if settings.tool_servers.iter().any(|server| matches!(&server.binding, McpServerBindingRef::Connector{server_name,..} if server_name==name)) {continue;}
+        let Some(selected) = settings
+            .tool_servers
+            .iter()
+            .find(|server| server.binding.server_name() == name)
+        else {
+            continue;
+        };
+        if matches!(selected.binding, McpServerBindingRef::Connector { .. }) {
+            continue;
+        }
         let name = name.as_str();
         if let Some(entry) = servers.get_mut(name).and_then(Value::as_object_mut)
             && entry.get(sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER)
                 == Some(&Value::Bool(true))
         {
-            let reuses_loaded = settings.tool_servers.iter().any(|server| {
-                server.is_enabled
-                    && server.binding.server_name().as_str() == name
-                    && !matches!(
-                        server.binding,
-                        McpServerBindingRef::Local { .. } | McpServerBindingRef::Plugin { .. }
-                    )
-            });
+            let reuses_loaded = loaded.can_reuse(&selected.binding);
             let base = loaded
                 .entry(name)
                 .filter(|_| reuses_loaded)
@@ -201,30 +265,19 @@ pub(crate) async fn compose_codex_call_table(
             crate::mcp::config::tools::apply_session_overrides(entry, base, changes)?;
         }
     }
-    // Check agent grants by declared name, before any collision gets a route alias.
-    if let Some(agent) = settings
-        .agent_settings
-        .as_ref()
-        .filter(|agent| agent.tool_allowlist.is_some())
-    {
-        for (name, server) in &mut servers {
-            if !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) && !agent.allows_tool(name) {
-                if loaded.entry(name).is_some() {
-                    *server = serde_json::json!({(sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER):false});
-                } else {
-                    *server = Value::Null;
-                }
-            }
-        }
-        servers.retain(|_, server| !server.is_null());
-    }
     if service.dependencies().guest.is_some() {
         for (name, entry) in &mut servers {
             let original = unloaded_entries
                 .iter()
                 .find(|(binding, _)| binding.server_name().as_str() == name)
                 .map(|(_, server)| server)
-                .or_else(|| loaded.entry(name));
+                .or_else(|| {
+                    settings
+                        .tool_servers
+                        .iter()
+                        .find(|server| server.binding.server_name().as_str() == name)
+                        .and_then(|server| loaded.selected_entry(&server.binding))
+                });
             let members = original
                 .map(McpServerEntry::members)
                 .or_else(|| entry.as_object());
@@ -250,9 +303,7 @@ pub(crate) async fn compose_codex_call_table(
             }
         }
     }
-    if let Some(opened) = opened {
-        policy.front(opened, service, settings, loaded, &mut servers)?;
-    }
+    policy.front(opened, service, settings, loaded, &mut servers)?;
     Ok(servers)
 }
 

@@ -5,24 +5,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-type ToolHintsByServer = HashMap<
-    McpServerName,
-    Vec<(
-        sidekicks_contracts::mcp::server::McpToolName,
-        sidekicks_provider::driver::mcp_server::status::McpToolHints,
-    )>,
->;
-
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink,
+    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolAnnotations,
+    McpToolOverrides, SessionSwitchOffs,
 };
-use sidekicks_provider::driver::mcp_server::status::{McpToolOverrides, SessionSwitchOffs};
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::tool_server_route::FrontedServer;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
@@ -43,6 +37,8 @@ use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 
+type ToolHintsByServer = HashMap<McpServerName, Vec<(McpToolName, McpToolAnnotations)>>;
+
 /// Names are local to one spawn, even when a fork and its source are live together.
 #[derive(Default)]
 pub(crate) struct CodexProxy {
@@ -56,10 +52,8 @@ pub(crate) struct CodexProxy {
     pub(super) overrides: Mutex<McpToolOverrides>,
     /// Reconnects waiting for a new conversation.
     pub(super) reconnecting: Mutex<HashSet<McpServerName>>,
-    /// The actual hook spelling, which can arrive before the item starts.
-    pub(super) spellings: Mutex<HashMap<String, (String, String)>>,
-    /// Open tools indexed by their call id.
-    pub(super) calls: Mutex<HashMap<String, super::identity::CallingTool>>,
+    /// Open items and the hook names observed for this configuration only.
+    pub(super) identities: Mutex<super::identity::ToolIdentities>,
 }
 
 impl CodexProxy {
@@ -76,6 +70,37 @@ impl CodexProxy {
         *lock(&self.status) = status;
     }
 
+    /// Bind a fork to its destination account, even if the source conversation was opened
+    /// before that account was registered.
+    pub(crate) async fn session_servers(
+        &self,
+        account: &ProviderAccountId,
+        saved: Vec<SessionToolServer>,
+    ) -> Result<Vec<SessionToolServer>, CodexError> {
+        let sink = lock(&self.status).clone();
+        match sink {
+            Some(sink) => sink
+                .session_tool_servers(account.clone(), saved)
+                .await
+                .map_err(|detail| CodexError::Transport {
+                    detail,
+                    cause: None,
+                }),
+            None => Ok(saved),
+        }
+    }
+
+    /// Discard app names and tool grants from the account the conversation just left.
+    pub(crate) fn leave_account(&self) {
+        let mut bindings = lock(&self.bindings);
+        bindings.retain(|_, binding| !matches!(binding, McpServerBindingRef::Connector { .. }));
+        lock(&self.overrides).retain(|name, _| bindings.contains_key(name));
+        lock(&self.listed).clear();
+        *lock(&self.identities) = Default::default();
+        drop(bindings);
+        self.report_bindings();
+    }
+
     /// Read only settings for the exact binding in the session. Two projects can select
     /// different servers with the same name and unrelated permissions.
     pub(crate) async fn read_settings(
@@ -86,12 +111,6 @@ impl CodexProxy {
             &settings.tool_servers,
             codex_repository_root(&settings.profile_folders),
         )
-        .filter(|binding| {
-            settings
-                .agent_settings
-                .as_ref()
-                .is_none_or(|agent| agent.allows_tool(binding.server_name().as_str()))
-        })
         .map(|binding| (binding.server_name().clone(), binding.clone()))
         .collect();
         let sink = lock(&self.status).clone();
@@ -107,7 +126,10 @@ impl CodexProxy {
         } else {
             HashMap::new()
         };
-        *lock(&self.bindings) = bindings;
+        let mut current = lock(&self.bindings);
+        *lock(&self.identities) = Default::default();
+        lock(&self.listed).clear();
+        *current = bindings;
         *lock(&self.overrides) = overrides.clone();
         Ok(overrides)
     }
@@ -191,10 +213,12 @@ impl McpServerStatusSink for CodexProxy {
         }
     }
 
-    fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
+    fn read_servers_off_for_runs(
+        &self,
+    ) -> BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
         match lock(&self.status).as_ref() {
             Some(sink) => sink.read_servers_off_for_runs(),
-            None => Box::pin(std::future::ready(Vec::new())),
+            None => Box::pin(std::future::ready(Ok(Vec::new()))),
         }
     }
 
@@ -248,7 +272,7 @@ impl RoutingPolicy {
         servers.retain(|name, _| {
             !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) || !refused.contains(name)
         });
-        let front_config = enabled && !list.requires_identity;
+        let front_config = enabled && list.refusal.is_none();
         Ok(Self {
             front_plugins: front_config,
             front_config,
@@ -267,20 +291,25 @@ impl RoutingPolicy {
     /// Codex only the new address, admission headers and non-transport settings.
     pub(crate) fn front(
         &self,
-        opened: &CodexDaemonToolServers,
+        opened: Option<&CodexDaemonToolServers>,
         service: &CodexService,
         settings: &CodexThreadSettings,
         loaded: &CodexLoadedServers,
         servers: &mut Map<String, Value>,
     ) -> Result<(), CodexError> {
-        let proxy = &opened.callback_tools.proxy;
+        let proxy = opened.map(|opened| &opened.callback_tools.proxy);
         let mut candidates = Vec::new();
         let mut routes = Vec::new();
-        let mut selected = HashSet::new();
-        for binding in switched_on_here(
-            &settings.tool_servers,
-            codex_repository_root(&settings.profile_folders),
-        ) {
+        // Route only the same bindings whose overrides were just read.
+        let selected = proxy
+            .map(|proxy| {
+                let mut bindings = lock(&proxy.bindings);
+                bindings.retain(|_, binding| loaded.is_active(binding, servers));
+                lock(&proxy.overrides).retain(|name, _| bindings.contains_key(name));
+                bindings.clone()
+            })
+            .unwrap_or_default();
+        for binding in selected.values() {
             let name = binding.server_name().as_str();
             let plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
             if matches!(binding, McpServerBindingRef::Connector { .. })
@@ -297,18 +326,14 @@ impl RoutingPolicy {
             };
             if overlay.get(ENTRY_SWITCH_MEMBER) != Some(&Value::Bool(true))
                 || (plugin && !overlay.contains_key(COMMAND_MEMBER))
-                || !selected.insert(name)
             {
                 continue;
             }
-            let mut entry = if plugin || matches!(binding, McpServerBindingRef::Local { .. }) {
-                Map::new()
-            } else {
-                loaded
-                    .entry(name)
-                    .map(|entry| entry.members().clone())
-                    .unwrap_or_default()
-            };
+            let mut entry = loaded
+                .entry(name)
+                .filter(|_| loaded.can_reuse(binding))
+                .map(|entry| entry.members().clone())
+                .unwrap_or_default();
             entry.extend(overlay.clone());
             // Codex owns its header helpers and provider-specific authentication modes.
             if entry
@@ -339,7 +364,9 @@ impl RoutingPolicy {
                         cause: Some(Box::new(error)),
                     }
                 })?;
-            let status: McpServerStatusProducer = proxy.clone();
+            let status: McpServerStatusProducer = proxy
+                .expect("only an opened route has selected bindings")
+                .clone();
             candidates.push(FrontedServer {
                 provider_name: binding.server_name().clone(),
                 binding: binding.clone(),
@@ -350,7 +377,9 @@ impl RoutingPolicy {
             });
             routes.push((binding.server_name().clone(), entry));
         }
-        let entries = opened.route().front(candidates);
+        let entries = opened
+            .map(|opened| opened.route().front(candidates))
+            .unwrap_or_default();
         let mut names = HashMap::new();
         for ((original, mut entry), route) in routes.into_iter().zip(entries) {
             let name = original.as_str();
@@ -390,17 +419,14 @@ impl RoutingPolicy {
             entry.insert(HTTP_HEADERS_MEMBER.to_owned(), Value::Object(headers));
             servers.insert(wire, Value::Object(entry));
         }
-        // A private declaration or a sandboxed plugin can require a native transport even
-        // when Codex loaded an unrelated entry under that name. Keep their keys separate.
+        // Native transports need the same isolation, even on a conversation with no proxy.
         for binding in switched_on_here(
             &settings.tool_servers,
             codex_repository_root(&settings.profile_folders),
         ) {
             let name = binding.server_name().as_str();
-            if !matches!(
-                binding,
-                McpServerBindingRef::Local { .. } | McpServerBindingRef::Plugin { .. }
-            ) || !loaded.is_loaded(name)
+            if loaded.can_reuse(binding)
+                || !loaded.is_loaded(name)
                 || !servers.get(name).is_some_and(|entry| {
                     entry.get(COMMAND_MEMBER).is_some() || entry.get(URL_MEMBER).is_some()
                 })
@@ -415,7 +441,9 @@ impl RoutingPolicy {
                 names.insert(alias, binding.server_name().clone());
             }
         }
-        *lock(&proxy.names) = names;
+        if let Some(proxy) = proxy {
+            *lock(&proxy.names) = names;
+        }
         Ok(())
     }
 }

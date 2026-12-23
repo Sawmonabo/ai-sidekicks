@@ -553,6 +553,7 @@ impl ClaudeSessionTask {
                 .await;
             }
             ClaudeRequestRoute::ReadSettingsAgain { request_id } => {
+                live.invalidate_mcp_settings();
                 answer_claude_request(
                     &*live.channel,
                     &session_id,

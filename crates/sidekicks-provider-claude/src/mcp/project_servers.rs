@@ -1,14 +1,6 @@
-//! A Claude Code session's list of the person's own tool servers and its switch of one. The list
-//! is Claude Code's own report: the live process's last read, else the read its binding kept, each
-//! server's switch then the project's own list in the person's config. A switch is Claude Code's
-//! own `mcp_toggle`, the project's for every later session: sent to the live process at once,
-//! then written to the person's own config, which every session's start mirrors into its account
-//! home; a write that does not land puts the live process back. A switch for a project from
-//! outside a session is the same config write alone. In a chat the switch is the chat's own: the
-//! daemon keeps it in the chat's record, which each later start of the chat mirrors into its
-//! account home, and it reaches the chat's live process as `mcp_toggle`; nothing is written to the
-//! person's config. A server's `On for runs`, the daemon's own switch,
-//! reaches each live session as the same `mcp_toggle`.
+//! The live process reports which server a name identifies. Project switches also reach
+//! the person's config. Chat and app switches stay in the daemon and the isolated account
+//! home. If the home is shared, only a relaunch may change those switches.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -21,6 +13,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpSe
 use sidekicks_contracts::place::{DistroName, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::agent_run::AgentRuns;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::mcp_server::project_servers::{
@@ -51,6 +44,7 @@ pub(crate) struct ClaudeProjectServers {
     launcher: Arc<ClaudeProcessLauncher>,
     // The session pieces, once composed: before them no session runs a process.
     parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
+    agents: Arc<AgentRuns<ClaudeSessionParts>>,
     // One write of a project's switch in the person's config at a time, by the project's key.
     config_writes: KeyedLock<String>,
 }
@@ -67,13 +61,33 @@ impl ClaudeProjectServers {
         sources: Arc<ClaudeSpawnSources>,
         launcher: Arc<ClaudeProcessLauncher>,
         parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
+        agents: Arc<AgentRuns<ClaudeSessionParts>>,
     ) -> Self {
         Self {
             sources,
             launcher,
             parts,
+            agents,
             config_writes: KeyedLock::new(),
         }
+    }
+
+    /// Every live lead and independent agent process, once even if several runs share it.
+    pub(super) fn live_sessions(&self) -> Vec<Arc<LiveClaudeSession>> {
+        let mut sessions = self
+            .parts
+            .get()
+            .map_or_default(|parts| parts.slots().live_sessions());
+        for id in self.agents.bound_runs() {
+            if let Some(parts) = self.agents.running(id) {
+                for live in parts.slots().live_sessions() {
+                    if !sessions.iter().any(|known| Arc::ptr_eq(known, &live)) {
+                        sessions.push(live);
+                    }
+                }
+            }
+        }
+        sessions
     }
 
     // The servers the live process last reported, each on unless Claude Code reported it
@@ -192,6 +206,14 @@ impl ClaudeProjectServers {
         enabled: bool,
     ) -> Result<(), DriverError> {
         match self.live_session(session_id) {
+            Some(live) if live.launch_held.uses_launch_switches() => {
+                // A live toggle writes its home. A chat may never change the person's file.
+                if !enabled {
+                    live.block_mcp_server(server_name).await;
+                }
+                live.launch_held.require_relaunch_before_next_turn();
+                Ok(())
+            }
             Some(live) => switch_live_process(&live, &server_name, enabled).await,
             None => Ok(()),
         }
@@ -204,21 +226,45 @@ impl ClaudeProjectServers {
         let Ok(server_name) = McpServerName::new(claude_reported_server_name(&binding)) else {
             return;
         };
-        let live_sessions = self
-            .parts
-            .get()
-            .map_or_default(|parts| parts.slots().live_sessions());
+        let live_sessions = self.live_sessions();
         join_all(live_sessions.iter().map(|live| async {
-            let Some((current, is_enabled)) = live.mcp_binding(&server_name) else {
+            let current = live.mcp_binding(&server_name);
+            if current
+                .as_ref()
+                .is_some_and(|(current, _)| *current != binding)
+            {
+                return;
+            }
+            if live.launch_held.uses_launch_switches() {
+                // Claude Code hides a launch exclusion from its status report.
+                if !enabled {
+                    live.block_mcp_server(server_name.clone()).await;
+                }
+                live.launch_held.require_relaunch_before_next_turn();
+                return;
+            }
+            let Some((_, is_enabled)) = current else {
+                if enabled
+                    && live
+                        .launch_held
+                        .withheld_users()
+                        .iter()
+                        .any(|name| name == server_name.as_str())
+                {
+                    live.launch_held.require_relaunch_before_next_turn();
+                }
                 return;
             };
-            if current != binding
-                || is_enabled == enabled
+            if is_enabled == enabled
                 || (enabled && self.is_held_off_by_session(live, &server_name).await)
             {
                 return;
             }
             if let Err(error) = switch_live_process(live, &server_name, enabled).await {
+                if !enabled {
+                    live.block_mcp_server(server_name.clone()).await;
+                }
+                live.launch_held.require_relaunch_before_next_turn();
                 record_unheard_claude_failure(
                     DriverDiagnosticKind::ProcessReportFailed,
                     live.session_id,

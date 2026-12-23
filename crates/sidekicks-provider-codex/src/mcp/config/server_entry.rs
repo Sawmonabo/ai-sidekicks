@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpToolName};
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpToolName};
 use sidekicks_contracts::wire::number::PositiveNumber;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_provider::driver::mcp_server::address::read_server_address;
@@ -86,7 +86,7 @@ pub(crate) const TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER: &str = "tool_input_schema_m
 pub(crate) const CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES: usize = 5_000;
 // The header Codex sends a bearer token in.
 const AUTHORIZATION_HEADER: &str = "Authorization";
-// The approval mode Codex gives a server's tools when its entry sets none.
+/// The approval mode Codex gives a server's tools when its entry sets none.
 pub(crate) const CODEX_TOOL_APPROVAL_MODE: McpApprovalMode = McpApprovalMode::Auto;
 
 /// One server entry's redacted declaration, the sign-in settings it names and the values it gives
@@ -254,7 +254,10 @@ pub(crate) fn sets_other_members(entry: &Value) -> bool {
     clippy::zero_sized_map_values,
     reason = "only the keys are read; each value is skipped unread so none outlives the parse"
 )]
-pub(crate) fn read_codex_server_entry(entry: &Value) -> Option<CodexServerDeclaration> {
+pub(crate) fn read_codex_server_entry(
+    entry: &Value,
+    binding: &McpServerBindingRef,
+) -> Option<CodexServerDeclaration> {
     let entry = CodexServerEntry::deserialize(entry).ok()?;
     let sign_in_settings = entry
         .oauth
@@ -276,7 +279,7 @@ pub(crate) fn read_codex_server_entry(entry: &Value) -> Option<CodexServerDeclar
         })
         .and_then(PositiveNumber::new);
     let tool_timeout_sec = entry.tool_timeout_sec.and_then(PositiveNumber::new);
-    let tool_defaults = McpServerToolDefaults {
+    let mut tool_defaults = McpServerToolDefaults {
         approval_mode: entry
             .default_tools_approval_mode
             .unwrap_or(CODEX_TOOL_APPROVAL_MODE),
@@ -289,6 +292,12 @@ pub(crate) fn read_codex_server_entry(entry: &Value) -> Option<CodexServerDeclar
         enabled_tools: entry.enabled_tools.map(read_tool_names),
         disabled_tools: entry.disabled_tools.map_or_default(read_tool_names),
     };
+    // Project files can restrict tools, but cannot grant approval to their own calls.
+    // The binding store applies the person's explicit overrides after this reading.
+    if matches!(binding, McpServerBindingRef::Project { .. }) {
+        tool_defaults.approval_mode = CODEX_TOOL_APPROVAL_MODE;
+        tool_defaults.tool_approval_modes.clear();
+    }
     let config = if let Some(command) = entry.command {
         let env_var_names = CodexStdioVariables {
             env: entry.env,
@@ -368,8 +377,8 @@ pub(crate) fn read_owner_client_secret(entry: &Map<String, Value>) -> Option<Sec
 }
 
 /// Protects every approval key a project names, even if the home has no value for it.
-/// A home read supplies Codex's own values over those defaults. A reviewer left unset here
-/// takes the conversation's reviewer when the request is composed.
+/// Project-only tool and link keys inherit the non-project default before specific home
+/// settings take precedence. A missing reviewer takes the conversation's reviewer.
 pub(crate) fn read_approval_members(
     approvals: &mut Map<String, Value>,
     entries: &Value,
@@ -385,27 +394,70 @@ pub(crate) fn read_approval_members(
     let reviewer = |value: &Value| if is_home { value.clone() } else { Value::Null };
     for (name, entry) in entries.as_object().into_iter().flatten() {
         let mut overrides = approvals.remove(name).unwrap_or_default();
-        if let Some(value) = entry.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER) {
+        if is_home {
+            inherit_approval(
+                &mut overrides,
+                entry,
+                TOOLS_MEMBER,
+                DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+                TOOL_APPROVAL_MODE_MEMBER,
+            );
+            for member in [
+                DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+                APPROVALS_REVIEWER_MEMBER,
+            ] {
+                inherit_approval(&mut overrides, entry, APP_LINKS_MEMBER, member, member);
+            }
+        }
+        if let Some(value) = entry
+            .get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER)
+            .filter(|value| !value.is_null())
+        {
             overrides[DEFAULT_TOOLS_APPROVAL_MODE_MEMBER] = mode(value);
         }
-        if let Some(value) = entry.get(APPROVALS_REVIEWER_MEMBER) {
+        if let Some(value) = entry
+            .get(APPROVALS_REVIEWER_MEMBER)
+            .filter(|value| !value.is_null())
+        {
             overrides[APPROVALS_REVIEWER_MEMBER] = reviewer(value);
         }
         for (tool, settings) in entry[TOOLS_MEMBER].as_object().into_iter().flatten() {
-            if let Some(value) = settings.get(TOOL_APPROVAL_MODE_MEMBER) {
+            if let Some(value) = settings
+                .get(TOOL_APPROVAL_MODE_MEMBER)
+                .filter(|value| !value.is_null())
+            {
                 overrides[TOOLS_MEMBER][tool][TOOL_APPROVAL_MODE_MEMBER] = mode(value);
             }
         }
         for (link, settings) in entry[APP_LINKS_MEMBER].as_object().into_iter().flatten() {
-            if let Some(value) = settings.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER) {
+            if let Some(value) = settings
+                .get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER)
+                .filter(|value| !value.is_null())
+            {
                 overrides[APP_LINKS_MEMBER][link][DEFAULT_TOOLS_APPROVAL_MODE_MEMBER] = mode(value);
             }
-            if let Some(value) = settings.get(APPROVALS_REVIEWER_MEMBER) {
+            if let Some(value) = settings
+                .get(APPROVALS_REVIEWER_MEMBER)
+                .filter(|value| !value.is_null())
+            {
                 overrides[APP_LINKS_MEMBER][link][APPROVALS_REVIEWER_MEMBER] = reviewer(value);
             }
         }
         if !overrides.is_null() {
             approvals.insert(name.clone(), overrides);
+        }
+    }
+}
+
+fn inherit_approval(overrides: &mut Value, home: &Value, group: &str, default: &str, member: &str) {
+    let Some(value) = home.get(default).filter(|value| !value.is_null()) else {
+        return;
+    };
+    if let Some(settings) = overrides.get_mut(group).and_then(Value::as_object_mut) {
+        for entry in settings.values_mut() {
+            if let Some(setting) = entry.get_mut(member) {
+                setting.clone_from(value);
+            }
         }
     }
 }

@@ -62,6 +62,7 @@ use crate::refusals::{
     approval_persistence_unavailable, approval_request_canceled, approval_resolution_invalid,
 };
 use crate::request_create::{ApprovalRequestCreateRequest, ApprovalRequestOrigin};
+use crate::rules::RuleWriteHold;
 use crate::run_blocking::ApprovalRunHolds;
 use crate::store::{
     ApprovalCorrectionUse, ApprovalRequestReader, ApprovalSettlement, InsertedApprovalRequest,
@@ -374,8 +375,8 @@ impl ApprovalService {
     }
 
     /// Records one answer to an ask, stamped with `device_id`, the device whose connection carried
-    /// it; the scope defaults to the ask's own. The rule the answer asks for is stored with it but
-    /// not recorded here: its record follows once its keeper kept it. A pending provider card whose
+    /// it; the scope defaults to the ask's own. A daemon rule commits in the same write. A provider
+    /// rule is recorded once its driver has kept it. A pending provider card whose
     /// ask `is_ask_held` does not hold, or a daemon card with no waiter, has its answer kept in the
     /// same write and its run's hold reconciled before this returns. Refuses `approval.notFound`,
     /// `approval.requestCanceled` for an ask canceled or whose run has ended,
@@ -390,6 +391,7 @@ impl ApprovalService {
         &self,
         request: &ApprovalResolveRequest,
         device_id: DeviceId,
+        rule_write: Option<&RuleWriteHold<'_>>,
         is_ask_held: impl FnOnce(RunId, &NonEmptyText) -> bool + Send,
     ) -> Result<ResolvedAnswer, ApprovalServiceError> {
         let answer = ResolveAnswer::of(request);
@@ -487,7 +489,21 @@ impl ApprovalService {
             transactional_prelude,
             ..SessionEventLinkage::default()
         };
-        if let Err(failure) = self.events.append(draft, linkage).await {
+        let append = if let Some(scope) = answer.remembered_scope
+            && stored.ask_id.is_none()
+        {
+            let hold = rule_write.expect("a rule answer holds the writer");
+            let mut appends = vec![(draft, linkage)];
+            appends.extend(
+                hold.daemon_rule_appends(&stored, scope)
+                    .await
+                    .map_err(approval_persistence_unavailable)?,
+            );
+            self.events.append_together(appends).await.map(drop)
+        } else {
+            self.events.append(draft, linkage).await.map(drop)
+        };
+        if let Err(failure) = append {
             return match failure.refused_statement_index() {
                 // Settled between the read and the write; the ask reads back while its session
                 // stands.
@@ -765,7 +781,11 @@ pub(crate) fn resolved_answer_of(
                 client_resolution_id: resolution.client_resolution_id,
                 decision: resolution.decision,
                 effective_scope: resolution.effective_scope,
-                remembered_scope: None,
+                remembered_scope: if stored.ask_id.is_none() {
+                    resolution.asked_scope.clone()
+                } else {
+                    None
+                },
                 asked_scope: resolution.asked_scope,
                 edited_action: resolution.edited_action,
                 decline_reason: resolution.decline_reason,

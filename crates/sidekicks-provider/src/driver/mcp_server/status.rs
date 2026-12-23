@@ -23,6 +23,8 @@ use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::driver::mcp_server::project_servers::ReportedToolServer;
 
+pub use sidekicks_policy::tool_call_approval::McpToolAnnotations;
+
 /// The most code points of a provider's error text a reading keeps: room past the error-message
 /// cap a notice applies when it sends the text.
 pub const FAILURE_TEXT_MAX_CODE_POINTS: usize = 4 * ERROR_MESSAGE_MAX_LEN;
@@ -37,20 +39,6 @@ pub enum McpServerReading {
     SwitchedOff,
 }
 
-/// The safety hints a server supplied for one tool. An absent hint makes no promise.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-pub struct McpToolHints {
-    /// Whether the tool only reads.
-    #[serde(rename = "readOnlyHint", alias = "readOnly")]
-    pub read_only: Option<bool>,
-    /// Whether the tool can destroy data.
-    #[serde(rename = "destructiveHint", alias = "destructive")]
-    pub destructive: Option<bool>,
-    /// Whether the tool can interact with the open world.
-    #[serde(rename = "openWorldHint", alias = "openWorld")]
-    pub open_world: Option<bool>,
-}
-
 /// Stored settings keyed by the provider's effective server names for a single leg.
 pub type McpToolOverrides = HashMap<McpServerName, Vec<McpToolOverride>>;
 
@@ -63,7 +51,7 @@ pub struct McpListedTool {
     /// The server's description of the tool, as sent; `None` where it gives none.
     pub description: Option<McpToolDescription>,
     /// What the server says about the call for approval purposes.
-    pub annotations: McpToolHints,
+    pub annotations: McpToolAnnotations,
 }
 
 /// What a driver reports for one MCP server: its name, bounded where the driver read it from
@@ -131,8 +119,23 @@ pub trait McpServerStatusSink: Send + Sync {
         None
     }
 
+    /// The declarations the provider resolves in this project before account overlays.
+    fn resolved_server_bindings(&self) -> HashMap<McpServerName, McpServerBindingRef> {
+        HashMap::new()
+    }
+
     /// Replaces the bindings the provider itself reports for this leg.
     fn replace_reported_bindings(&self, _bindings: HashMap<McpServerName, McpServerBindingRef>) {}
+
+    /// Resolves the current session's saved switches for the account about to take a turn.
+    fn session_tool_servers(
+        &self,
+        _account: sidekicks_contracts::provider::account::record::ProviderAccountId,
+        saved: Vec<crate::driver::session_control::SessionToolServer>,
+    ) -> BoxFuture<'static, Result<Vec<crate::driver::session_control::SessionToolServer>, String>>
+    {
+        ready(Ok(saved)).boxed()
+    }
 
     /// Reads this leg's tool settings for exactly the effective bindings the provider named.
     fn read_tool_overrides(
@@ -162,8 +165,10 @@ pub trait McpServerStatusSink: Send + Sync {
 
     /// The person's servers whose `On for runs` is off, which no session of the app starts, by
     /// binding; a sink that keeps nothing answers none.
-    fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
-        ready(Vec::new()).boxed()
+    fn read_servers_off_for_runs(
+        &self,
+    ) -> BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
+        ready(Ok(Vec::new())).boxed()
     }
 }
 
@@ -195,7 +200,7 @@ impl McpListedTool {
     pub fn bound(name: String, description: Option<String>) -> Option<Self> {
         Some(Self {
             name: McpToolName::new(name).ok()?,
-            annotations: McpToolHints::default(),
+            annotations: McpToolAnnotations::default(),
             description: description.and_then(|text| {
                 let text = text.replace('\0', "");
                 let cut = cut_to_code_points(&text, PROVIDER_TOOL_DESCRIPTION_MAX_LEN);

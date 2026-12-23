@@ -36,6 +36,7 @@ pub mod notices;
 /// What one live leg of a session last read of one server it reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpSessionServerReading {
+    binding: McpBindingKey,
     /// The server's name, as the session reports it.
     pub server_name: McpServerName,
     /// Its status, or that the provider switched the server off for the leg.
@@ -43,6 +44,13 @@ pub struct McpSessionServerReading {
     /// The provider's words on why the server is not working, sanitized, where it failed or waits
     /// for a sign-in and gave any.
     pub failure_reason: Option<String>,
+}
+
+impl McpSessionServerReading {
+    /// Whether the observation came from this exact declaration on this account or project.
+    pub fn is_for(&self, binding: &McpServerBindingRef) -> bool {
+        self.server_name == *binding.server_name() && self.binding == McpBindingKey::of(binding)
+    }
 }
 
 /// A binding's status as the inventory reads it.
@@ -204,7 +212,7 @@ impl McpServerStatusTracker {
         lock(&self.legs)
             .session_server_readings(session_id)
             .into_iter()
-            .map(|(server_name, reading, failure_text)| {
+            .map(|(server_name, binding, reading, failure_text)| {
                 let is_not_working = matches!(
                     reading,
                     McpServerReading::Observed(
@@ -212,6 +220,7 @@ impl McpServerStatusTracker {
                     )
                 );
                 McpSessionServerReading {
+                    binding,
                     server_name,
                     reading,
                     failure_reason: failure_text

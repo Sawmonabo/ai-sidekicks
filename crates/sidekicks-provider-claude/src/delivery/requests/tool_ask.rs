@@ -103,9 +103,7 @@ impl ClaudeInboundRequests {
                 .and_then(|server| server.source.as_deref()),
             tool_call_id.as_deref(),
         );
-        let must_ask = mcp_tool
-            .as_ref()
-            .is_some_and(|tool| tool.approval_mode.is_some());
+        let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember());
         let permission_ask = ProviderPermissionAsk {
             session_id,
             run_id: run.run_id,
@@ -114,7 +112,7 @@ impl ClaudeInboundRequests {
             input: Value::Object(input),
             action: reading.action,
             mcp_tool,
-            rule_scopes: if must_ask {
+            rule_scopes: if cannot_remember {
                 Vec::new()
             } else {
                 reading.rule_scopes

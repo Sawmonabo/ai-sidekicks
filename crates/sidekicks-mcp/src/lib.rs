@@ -20,7 +20,6 @@ pub mod registry_search;
 pub mod schema;
 pub mod sign_in;
 pub mod status;
-pub(crate) mod tool_calls;
 
 #[cfg(test)]
 mod test_inventory;

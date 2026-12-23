@@ -92,44 +92,97 @@ pub(super) async fn edit_claude_mcp_entry(
     edit_entry(target, server_name, entry, before, deadline, || ()).await
 }
 
-/// Sets the project `project_key`'s list of servers switched off, `disabledMcpServers`, in the
-/// Claude Code config at `path` to `server_names`, under Claude Code's lock until `deadline`,
-/// writing only that member: an absent list reads as empty, so an equal list writes nothing, and
-/// a project with no entry gets one holding only the list. Answers as
-/// [`edit_claude_mcp_entry`] does, a file another writer changed meanwhile tried again a few times.
-pub(super) async fn edit_claude_project_switch_offs(
+/// A session mirrors a complete list in its account home. A project switch changes just
+/// the requested name in the person's config when a managed file forbids a stand-in process.
+pub(crate) enum ClaudeSwitchChange<'a> {
+    /// All switches to carry into an isolated account home.
+    Mirror(&'a [String]),
+    /// An explicit change to this project's own switch.
+    Set {
+        /// The name Claude Code uses for this binding.
+        server_name: &'a str,
+        /// Whether the project permits this server.
+        enabled: bool,
+    },
+}
+
+/// Changes the project's switches under Claude Code's config lock. Retries a concurrent
+/// edit against the new project entry so unrelated switches and other settings survive.
+pub(crate) async fn edit_claude_project_switch_offs(
     path: &Path,
     project_key: &str,
-    server_names: &[String],
-    deadline: tokio::time::Instant,
+    change: ClaudeSwitchChange<'_>,
 ) -> McpServerWriteOutcome {
-    let keys = [
-        PROJECTS_MEMBER.to_owned(),
-        project_key.to_owned(),
-        DISABLED_MCP_SERVERS_MEMBER.to_owned(),
-    ];
-    let edited = Value::from(server_names.to_vec());
+    let deadline = tokio::time::Instant::now() + ACCOUNT_CONFIG_WAIT;
+    let keys = [PROJECTS_MEMBER.to_owned(), project_key.to_owned()];
     let target = ClaudeEditTarget::PersonConfig {
         path: path.to_path_buf(),
         project_key: Some(project_key.to_owned()),
     };
     for _try in 0..CONFIG_EDIT_TRIES {
-        let held = match read_json_value(path).await {
+        let config = match read_json_value(path).await {
             Ok(config) => config,
             Err(failure) => {
                 return refused_by_daemon("Claude Code's config could not be read", &failure);
             }
         };
-        let held_names = held.as_ref().and_then(|config| value_at(config, &keys));
-        if held_names.map_or(server_names.is_empty(), |held_names| *held_names == edited) {
+        let held = config.as_ref().and_then(|config| value_at(config, &keys));
+        let mut project = match held {
+            None => Map::new(),
+            Some(Value::Object(project)) => project.clone(),
+            Some(_) => {
+                return refused_by_daemon(
+                    "Claude Code's project settings could not be read",
+                    &io::Error::other("invalid project entry"),
+                );
+            }
+        };
+        let current = match super::session_tool_servers::read_names(
+            config.as_ref(),
+            project_key,
+            DISABLED_MCP_SERVERS_MEMBER,
+        ) {
+            Ok(names) => names,
+            Err(failure) => {
+                return refused_by_daemon("Claude Code's switches could not be read", &failure);
+            }
+        };
+        let edited = match change {
+            ClaudeSwitchChange::Mirror(names) => names.to_vec(),
+            ClaudeSwitchChange::Set {
+                server_name,
+                enabled,
+            } => {
+                let mut names = current.clone();
+                if enabled {
+                    names.retain(|name| name != server_name);
+                } else if !names.iter().any(|name| name == server_name) {
+                    names.push(server_name.to_owned());
+                }
+                names
+            }
+        };
+        if current == edited {
             return McpServerWriteOutcome::Applied {
                 reload_failure: None,
             };
         }
-        let outcome = edit_at(target.clone(), &keys, edited.clone(), None, deadline, || ()).await;
+        project.insert(DISABLED_MCP_SERVERS_MEMBER.to_owned(), Value::from(edited));
+        let before = observed_entry(held);
+        let outcome = edit_at(
+            target.clone(),
+            &keys,
+            Value::Object(project),
+            Some(&before),
+            deadline,
+            || (),
+        )
+        .await;
         if !matches!(
             outcome,
-            McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
+            McpServerWriteOutcome::Refused(
+                McpServerWriteRefusal::ConfigFileChanged | McpServerWriteRefusal::EntryChanged
+            )
         ) {
             return outcome;
         }

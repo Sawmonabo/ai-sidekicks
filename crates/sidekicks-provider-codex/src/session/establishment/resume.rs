@@ -191,6 +191,7 @@ impl CodexSessionEstablishment {
             hooks.bind_lead(&record.thread_id);
         }
         record.thread_settings = settings;
+        record.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
         record.service = service;
         record.daemon_tool_servers = tool_servers;
         let retired = record.binding_id.replace(binding_id);
@@ -273,7 +274,7 @@ impl CodexSessionEstablishment {
         } else {
             super::ResumeKind::Cold
         };
-        let (reply, profile_fallback) = Self::request_resume_with_settings(
+        let accepted = Self::request_resume_with_settings(
             &self.dependencies.services,
             record,
             settings,
@@ -285,7 +286,7 @@ impl CodexSessionEstablishment {
         .await?;
         // Registered before the history read, so the thread's frames reach the session from now.
         service.register_thread(record.thread_id.clone(), record.session_id);
-        match read_resumed_thread(record, &connection, &reply, was_held, profile_fallback).await {
+        match read_resumed_thread(record, &connection, accepted, was_held).await {
             Ok(resumed) => Ok(resumed),
             Err(error) => {
                 if !was_held {

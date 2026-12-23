@@ -39,7 +39,9 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::{
     SHELL_RESERVED_WORDS, ShellCommand, ShellLineReader, ShellLineReading, StandingRule, WordText,
 };
-use sidekicks_provider::port::permission_ask::{ProviderAskAction, ProviderPermissionAsk};
+use sidekicks_provider::port::permission_ask::{
+    McpToolAsk, ProviderAskAction, ProviderPermissionAsk,
+};
 use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::task::JoinError;
 
@@ -57,9 +59,10 @@ pub(crate) struct ProviderAskDescription {
 }
 
 /// Records the tool's own name for cards and matches, preserving the delivered name for the
-/// provider's rule files and hooks. Without a reported name the delivered spelling stays.
+/// provider's rule files and hooks. An unresolved call keeps its delivered spelling.
 pub(crate) fn set_tool_target(ask: &mut ProviderPermissionAsk) {
     if let Some(tool) = &ask.mcp_tool
+        && tool.binding.is_some()
         && let Some(name) = &tool.tool_name
         && let ProviderAskAction::Tool { tool_name } = &mut ask.action
     {
@@ -137,6 +140,11 @@ pub(crate) fn derive_ask_rule_subject(
     reading: Option<&ShellLineReading>,
     ask: &ProviderPermissionAsk,
 ) -> Option<String> {
+    // A delivered name alone can refer to different servers, accounts or tools.
+    if let Some(tool) = &ask.mcp_tool {
+        tool.binding.as_ref()?;
+        return Some(tool.tool_name.as_ref()?.as_str().to_owned());
+    }
     if let ProviderAskAction::Search { path: None, .. } = ask.action {
         return Some(ask.tool_name.clone());
     }
@@ -234,14 +242,19 @@ pub(crate) fn bounded_wire_text(text: &str) -> Option<ApprovalScope> {
     )
 }
 
+/// A provider safety prompt or an explicit tool decision requires a fresh check.
+pub(crate) fn allows_replay(ask: &ProviderPermissionAsk) -> bool {
+    !ask.is_provider_flagged
+        && !ask.is_asked_by_rule
+        && ask.mcp_tool.as_ref().is_none_or(McpToolAsk::can_remember)
+}
+
 fn may_allow_stand_on(
     ask: &ProviderPermissionAsk,
     category: ApprovalCategory,
     subject: Option<&str>,
 ) -> bool {
-    !ask.rule_scopes.is_empty()
-        && !ask.is_provider_flagged
-        && may_allow_stand_over(category, subject)
+    !ask.rule_scopes.is_empty() && allows_replay(ask) && may_allow_stand_over(category, subject)
 }
 
 fn command_subject_of(command: ShellCommand<'_>) -> Option<String> {

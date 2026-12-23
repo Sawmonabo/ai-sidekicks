@@ -27,12 +27,14 @@ use crate::thread::settings::MCP_SERVERS_KEY;
 /// The config table of the plugins' switches and their servers' overrides.
 pub(crate) const PLUGINS_KEY: &str = "plugins";
 
-// What a layer is to the person: their own, a project's, or an administrator's. A layer of another
-// kind (the launch's own flags, or a kind this reader does not know) binds nothing.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LayerRole {
+/// A layer that can own a tool-server transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerRole {
+    /// The person's settings.
     User,
+    /// A repository's settings.
     Project,
+    /// Machine or organization settings.
     Administrator,
 }
 
@@ -40,6 +42,7 @@ enum LayerRole {
 // written in, or for an administrator's layer in no file, its kind.
 struct RankedLayer<'read> {
     role: LayerRole,
+    above_session: bool,
     servers: Option<&'read Map<String, Value>>,
     origin: Option<McpOverrideOrigin>,
 }
@@ -64,7 +67,10 @@ impl RankedLayer<'_> {
 pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> CodexMcpConfigReading {
     let provider = DESCRIPTOR.provider_id();
     let mut drafts: Vec<DeclarationDraft> = Vec::new();
+    let mut isolated = Vec::new();
+    let mut legacy_managed = Vec::new();
     let mut roots = Vec::new();
+    let mut session_configs = Vec::new();
     let mut loaded_servers: Vec<CodexLoadedServer> = Vec::new();
     let mut is_machine_managed = false;
     for root_read in reads {
@@ -83,6 +89,7 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
             .filter(|layer| layer.disabled_reason.is_none())
             .filter_map(|layer| rank_layer(layer, root))
             .collect();
+        let mut candidates = Vec::new();
         let mut provider_loaded: Vec<McpServerBindingRef> = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
             for (name, entry) in layer.servers.into_iter().flatten() {
@@ -92,6 +99,9 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                 let Ok(server_name) = McpServerName::new(name.clone()) else {
                     continue;
                 };
+                if layer.above_session && !legacy_managed.contains(&server_name) {
+                    legacy_managed.push(server_name.clone());
+                }
                 let binding = match layer.role {
                     LayerRole::User => McpServerBindingRef::User {
                         provider: provider.clone(),
@@ -117,6 +127,42 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                     }
                 };
                 let merged = effective.and_then(|servers| servers.get(name));
+                // A second transport is another binding. Its headers, command and grants
+                // must not be inherited through the provider's recursive table merge.
+                let shared_name = layers.iter().any(|other| {
+                    other.role != layer.role && other.server(name).is_some_and(has_transport)
+                });
+                if shared_name && let Some(members) = entry.as_object() {
+                    isolated.push((
+                        root.cloned(),
+                        binding.clone(),
+                        sidekicks_provider::driver::mcp_server::write::McpServerEntry::from_members(
+                            members.clone(),
+                        ),
+                    ));
+                }
+                let project_changes_other_scope = layer.role != LayerRole::Project
+                    && layers.iter().any(|other| {
+                        other.role == LayerRole::Project && other.server(name).is_some()
+                    });
+                let view_entry = merged
+                    .filter(|merged| {
+                        !shared_name && !project_changes_other_scope && has_transport(merged)
+                    })
+                    .unwrap_or(entry);
+                let enabled = layers[..index]
+                    .iter()
+                    .filter_map(|higher| higher.server(name))
+                    .filter(|entry| !has_transport(entry))
+                    .find_map(read_switch)
+                    .or_else(|| read_switch(view_entry))
+                    .unwrap_or(true);
+                candidates.push(
+                    sidekicks_provider::driver::session_control::SessionToolServer {
+                        binding: binding.clone(),
+                        is_enabled: enabled,
+                    },
+                );
                 // Layers rank highest first, so the first that declares the name is what loads.
                 if !loaded_servers.iter().any(|loaded| {
                     loaded.root.as_ref() == root
@@ -125,19 +171,10 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                     loaded_servers.push(CodexLoadedServer {
                         root: root.cloned(),
                         binding: binding.clone(),
-                        is_switched_on: merged.and_then(read_switch).unwrap_or(true),
+                        is_switched_on: enabled,
                     });
                 }
-                // A binding another role's declaration takes the place of shows its own entry,
-                // since the merge there is the other binding's; every other shows Codex's own
-                // merge at this root, or its layer's entry where the merge lost it.
-                let is_taken_over = layers[..index].iter().any(|higher| {
-                    higher.role != layer.role && higher.server(name).is_some_and(has_transport)
-                });
-                let view_entry = merged
-                    .filter(|merged| !is_taken_over && has_transport(merged))
-                    .unwrap_or(entry);
-                let Some(declared) = read_codex_server_entry(view_entry) else {
+                let Some(declared) = read_codex_server_entry(view_entry, &binding) else {
                     continue;
                 };
                 let (superseded_in, disabled_in) = read_overrides(&layers[..index], layer, name);
@@ -177,6 +214,12 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                 );
             }
         }
+        session_configs.push(
+            sidekicks_provider::driver::mcp_server::read::McpSessionConfig {
+                root: root.cloned(),
+                servers: candidates,
+            },
+        );
         if let Some(root) = root {
             roots.push(McpRootReading {
                 root: root.clone(),
@@ -196,6 +239,7 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
     }
     CodexMcpConfigReading {
         declarations,
+        session_configs,
         transports,
         roots,
         is_machine_managed,
@@ -206,6 +250,11 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
         refused_when_sent: Vec::new(),
         loaded_servers,
         plugin_switch_origins: Vec::new(),
+        isolated,
+        legacy_managed,
+        config_versions: Vec::new(),
+        failed_roots: Vec::new(),
+        failed_accounts: Vec::new(),
     }
 }
 
@@ -233,25 +282,47 @@ fn rank_layer<'read>(
     let (role, origin) = layer_origin(&layer.name, root)?;
     Some(RankedLayer {
         role,
+        above_session: matches!(
+            layer.name.kind.as_str(),
+            CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
+                | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND
+        ),
         servers: layer.config.get(MCP_SERVERS_KEY).and_then(Value::as_object),
         origin,
     })
+}
+
+impl LayerRole {
+    /// Classifies a provider layer. Launch flags and unknown layers declare no binding.
+    pub(crate) fn of_source(source: &CodexConfigLayerSource) -> Option<Self> {
+        Some(match source.kind.as_str() {
+            CodexConfigLayerSource::USER_KIND => LayerRole::User,
+            CodexConfigLayerSource::PROJECT_KIND => LayerRole::Project,
+            CodexConfigLayerSource::MDM_KIND
+            | CodexConfigLayerSource::SYSTEM_KIND
+            | CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND
+            | CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
+            | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => LayerRole::Administrator,
+            _ => return None,
+        })
+    }
+
+    /// Whether the transport belongs to this binding's scope.
+    pub(crate) fn owns(self, binding: &McpServerBindingRef) -> bool {
+        matches!(
+            (self, binding),
+            (Self::User, McpServerBindingRef::User { .. })
+                | (Self::Project, McpServerBindingRef::Project { .. })
+                | (Self::Administrator, McpServerBindingRef::Managed { .. })
+        )
+    }
 }
 
 fn layer_origin(
     source: &CodexConfigLayerSource,
     root: Option<&PlacedPath>,
 ) -> Option<(LayerRole, Option<McpOverrideOrigin>)> {
-    let role = match source.kind.as_str() {
-        CodexConfigLayerSource::USER_KIND => LayerRole::User,
-        CodexConfigLayerSource::PROJECT_KIND => LayerRole::Project,
-        CodexConfigLayerSource::MDM_KIND
-        | CodexConfigLayerSource::SYSTEM_KIND
-        | CodexConfigLayerSource::ENTERPRISE_MANAGED_KIND
-        | CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
-        | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND => LayerRole::Administrator,
-        _ => return None,
-    };
+    let role = LayerRole::of_source(source)?;
     // A project root in a WSL distribution is read in its Linux form; no other layer names a root.
     let place = root
         .and_then(|root| root.place.clone())
@@ -355,6 +426,7 @@ fn gather(drafts: &mut Vec<DeclarationDraft>, draft: DeclarationDraft) {
     }
     if draft.is_view_outside_projects && !kept.is_view_outside_projects {
         kept.declaration.config = draft.declaration.config;
+        kept.declaration.tool_defaults = draft.declaration.tool_defaults;
         kept.declaration.sign_in_settings = draft.declaration.sign_in_settings;
         kept.transport = draft.transport;
         kept.is_view_outside_projects = true;

@@ -33,6 +33,7 @@ use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::account::{CODEX_EPHEMERAL_CREDENTIAL_STORE, CODEX_FILE_CREDENTIAL_STORE};
+use crate::mcp::inspection::CodexMcpObservations;
 use crate::service::home::{
     CodexConversationHome, CodexHomeKind, CodexServiceHome, CodexServiceKind,
 };
@@ -103,6 +104,8 @@ pub(crate) trait CodexHomeResolver: Send + Sync {
 pub(crate) struct CodexServiceRegistry {
     homes: Arc<dyn CodexHomeResolver>,
     dependencies: Arc<CodexServiceDependencies>,
+    /// Recent native MCP reports, shared across transient reads on the same home.
+    pub(crate) mcp_observations: CodexMcpObservations,
     // Shared with the tasks that retire a service the switch took off its home.
     services: Arc<Mutex<RegisteredServices>>,
     // The waits on stored turns in the person's own Codex folder, which its reads read.
@@ -154,6 +157,7 @@ impl CodexServiceRegistry {
         Self {
             homes,
             dependencies,
+            mcp_observations: CodexMcpObservations::default(),
             services: Arc::default(),
             stored_turn_waits: Mutex::default(),
             terminal_changes: sidekicks_std::keyed_lock::KeyedLock::new(),
@@ -346,6 +350,7 @@ impl CodexServiceRegistry {
                 .collect::<Vec<_>>()
         };
         let transients = self.withdraw_account_transients(account);
+        self.mcp_observations.forget_account(account);
         // Native launches reuse this sign-in holder even after the service has stopped.
         self.dependencies.switching.forget_account(account);
         for service in lasting.iter().chain(&transients) {

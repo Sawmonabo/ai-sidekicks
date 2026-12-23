@@ -22,13 +22,13 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_policy::tool_call_approval::{ASKING_TOOL_REFUSAL, requires_tool_call_approval};
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_workflow::runs::step_action::StepAction;
 use tokio::task::JoinError;
 
 use crate::ask_description::{category_of, derive_rule_subject, read_command_line};
-use crate::tool_call_approval::requires_tool_call_approval;
 
 /// What the failed step reads when Sandboxed refuses a write outside the step's checkout.
 pub(crate) const OUTSIDE_CHECKOUT_REFUSAL: &str =
@@ -37,10 +37,6 @@ pub(crate) const OUTSIDE_CHECKOUT_REFUSAL: &str =
 /// What the failed step reads when Sandboxed refuses a write to the repository's hooks or config.
 pub(crate) const GIT_FOLDER_REFUSAL: &str =
     "This write reaches the repository's hooks or config, which Sandboxed keeps closed.";
-
-/// What the failed step reads when Sandboxed refuses a tool call that asks before it runs.
-pub(crate) const ASKING_TOOL_REFUSAL: &str =
-    "This tool asks before it runs, and Sandboxed never asks, so it did not run.";
 
 /// What the run's level asks of a step action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

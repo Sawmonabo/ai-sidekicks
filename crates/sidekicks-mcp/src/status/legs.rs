@@ -450,7 +450,12 @@ impl McpLegs {
     pub(super) fn session_server_readings(
         &self,
         session_id: SessionId,
-    ) -> Vec<(McpServerName, McpServerReading, Option<String>)> {
+    ) -> Vec<(
+        McpServerName,
+        McpBindingKey,
+        McpServerReading,
+        Option<String>,
+    )> {
         self.legs
             .iter()
             .filter(|(leg_id, leg)| leg_id.session_id == session_id && !leg.is_retired)
@@ -461,7 +466,12 @@ impl McpLegs {
                     } else {
                         McpServerReading::Observed(server.status?)
                     };
-                    Some((name.clone(), reading, server.failure_text.clone()))
+                    Some((
+                        name.clone(),
+                        server.binding_key.clone(),
+                        reading,
+                        server.failure_text.clone(),
+                    ))
                 })
             })
             .collect()

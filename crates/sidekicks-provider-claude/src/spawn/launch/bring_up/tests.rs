@@ -23,6 +23,9 @@ use sidekicks_provider::command::channel::test_support::link_command_helpers;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
 use sidekicks_provider::command::waiting_checks::SystemInputWaitReader;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
+use sidekicks_provider::driver::mcp_server::status::{
+    McpServerStatusEmission, McpServerStatusSink,
+};
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::driver::test_registry::registered_test_accounts;
@@ -61,6 +64,12 @@ printf '%s\n' "$@" > "$RECORD/arguments"
 : > "$RECORD/recorded"
 while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
 "#;
+
+impl McpServerStatusSink for NoSession {
+    fn report_status(&self, _emission: McpServerStatusEmission) {}
+
+    fn end_leg(&self) {}
+}
 
 impl ClaudeProcessListener for NoSession {
     fn take_frame(&self, _frame: ClaudeStreamFrame) {}
@@ -158,6 +167,7 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
         background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
         spawn_environment: Vec::new(),
         advisor: ClaudeSessionAdvisor::Unpicked,
+        language: None,
         output_style: None,
         auto_memory: None,
         command_channel: Some(Arc::clone(&channel)),
@@ -349,13 +359,14 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         tool_servers: Vec::new(),
         output_schema: None,
         on_callback_tool_call: None,
-        on_mcp_server_status: None,
+        on_mcp_server_status: Some(Arc::new(NoSession)),
         credential_deny_paths: Vec::new(),
         memory_folders: Vec::new(),
         working_folders: Vec::new(),
         background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
         spawn_environment,
         advisor: ClaudeSessionAdvisor::Unpicked,
+        language: None,
         output_style: None,
         auto_memory: None,
         command_channel: None,

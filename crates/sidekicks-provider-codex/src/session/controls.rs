@@ -21,7 +21,9 @@ use crate::app_server_protocol::{
 };
 use crate::lifecycle::CodexDriverParts;
 use crate::notification_routing::CodexRoutedFrames;
-use crate::permission_level::compose_codex_level_settings;
+use crate::permission_level::{
+    CodexApprovalPolicy, compose_codex_approval_policy, compose_codex_level_settings,
+};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
@@ -83,6 +85,11 @@ pub(crate) async fn update_codex_session_mode(
 }
 
 impl CodexSessionRecord {
+    /// The approval policy a new turn inherits, including a managed profile fallback.
+    pub(crate) fn approval_policy(&self) -> CodexApprovalPolicy {
+        compose_codex_approval_policy(self.fallback_level.unwrap_or(self.thread_settings.level))
+    }
+
     /// Leaving requested or reported full access requires new profile names.
     pub(super) fn leaves_full_access(&self, next: PermissionLevel) -> bool {
         next != PermissionLevel::Yolo

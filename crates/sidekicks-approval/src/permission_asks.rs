@@ -7,7 +7,7 @@
 //!   failed, and the failure goes on to the driver that handed it.
 //! - An ask is held by its run and its provider's request id from its arrival until its run ends or
 //!   its provider takes it back, so a second delivery of an ask still waiting raises nothing, and
-//!   one already answered, by its card or by the daemon, gets the kept answer again. A delivery
+//!   one already answered gets its answer again if the tool's policy still permits it. A delivery
 //!   under a held request id that names another action is another ask: the held one's card is
 //!   withdrawn while it waits, and the new one is checked afresh.
 //! - An ask with no hold that names the tool call and action of a pending card no held ask owns,
@@ -24,8 +24,7 @@
 //!   card. A hand that failed before the provider took it is handed again when the client sends the
 //!   answer again; one the provider took, or may have taken, is never handed blind a second time.
 //! - A card the daemon raised itself names no provider ask: its answer goes to whoever raised it,
-//!   and the session rule it made is recorded at once, kept and honored by the daemon alone; the
-//!   same answer sent again records a rule whose record failed.
+//!   and the daemon commits its session rule and answer together.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -38,7 +37,6 @@ use sidekicks_contracts::approval::{
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
-use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -53,7 +51,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::{
-    PermissionAskPort, ProviderAnswerCorrection, ProviderAnswerRule, ProviderAskAction,
+    McpToolAsk, PermissionAskPort, ProviderAnswerCorrection, ProviderAnswerRule, ProviderAskAction,
     ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_session::run::read::read_run_provider;
@@ -64,14 +62,17 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::ask_description::{set_tool_target, tool_binding};
+use self::replay::can_replay;
+use crate::ask_description::set_tool_target;
 use crate::permission_check::{
-    PermissionCheck, PermissionCheckError, ProviderAskVerdict, card_input_digest, card_tool_call_id,
+    PermissionCheck, PermissionCheckError, ProviderAskVerdict, card_input_digest,
 };
 use crate::refusals::approval_rule_not_kept;
-use crate::rules::{ApprovalRuleError, ApprovalRules};
-use crate::service::{ApprovalService, ApprovalServiceError, ResolvedAnswer};
+use crate::rules::{ApprovalRuleError, ApprovalRules, RuleWriteHold};
+use crate::service::{ApprovalService, ApprovalServiceError, ResolveAnswer, ResolvedAnswer};
 use crate::store::{StoredApprovalRequest, StoredApprovalResolution};
+
+mod replay;
 
 /// What the agent reads when its call was refused because the check itself failed.
 pub(crate) const CHECK_FAILED_REFUSAL: &str = "This call could not be checked, so it did not run.";
@@ -107,12 +108,6 @@ pub enum PermissionAskError {
         /// The run.
         run_id: RunId,
     },
-    /// The card's answer made a rule, but the card names no action for a rule to cover.
-    #[error("card {approval_request_id} names no action for its rule to cover")]
-    RuleWithoutAction {
-        /// The card.
-        approval_request_id: ApprovalRequestId,
-    },
     /// The check failed, and so did refusing the call at its provider.
     #[error(transparent)]
     Unrefused(Box<CleanupFailures<PermissionAskError>>),
@@ -141,8 +136,12 @@ struct HeldAsk {
     ask_id: NonEmptyText,
     /// What the held call would do.
     action: ProviderAskAction,
-    /// The exact binding, also checked on redelivery.
-    tool_server: Option<McpServerBindingRef>,
+    /// Keep the binding and settings off the common path for calls without a server.
+    mcp_tool: Option<Box<McpToolAsk>>,
+    /// Whether the provider permits a standing answer on this delivery.
+    can_remember: bool,
+    /// The project offer can disappear independently of the session offer.
+    can_remember_project: bool,
     /// Canceled once the provider takes the ask back.
     withdrawal: CancellationToken,
     /// Where it stands.
@@ -179,7 +178,8 @@ pub struct PermissionAsksDeps {
 
 /// Takes each admitted provider ask and carries each card's answer back; shared by `Arc`.
 pub struct PermissionAsks {
-    deps: PermissionAsksDeps,
+    /// The approval and rule stores shared with server removal.
+    pub(crate) deps: PermissionAsksDeps,
     held: Mutex<HeldAsks>,
 }
 
@@ -192,20 +192,19 @@ impl PermissionAsks {
         }
     }
 
-    /// Answers the ask itself where the check has an answer, else raises its card under an ask id
-    /// the daemon mints; a second delivery of an ask still waiting raises nothing, one already
-    /// answered gets that answer again, one with no hold whose pending card stands, found by its
-    /// tool call or else by its input, is held again under that card, and one with no hold whose
-    /// card's answer was kept, found by its input, takes that answer once. Fails, once the call is
-    /// refused at its provider, as the check, the read of its card or the claim of an orphaned
-    /// answer fails or as withdrawing the card of another ask held under its request id fails; and
-    /// as handing an answer fails.
+    /// Answers or raises a card, reusing earlier deliveries only under the same policy.
+    /// Refuses the call if the approval check or recovery fails.
     pub(crate) async fn take_ask(
         &self,
         mut ask: ProviderPermissionAsk,
     ) -> Result<(), PermissionAskError> {
         set_tool_target(&mut ask);
-        let binding = tool_binding(&ask);
+        // A delete sees the whole delivery, including any reattachment and cached reply.
+        let hold = if ask.mcp_tool.is_some() {
+            Some(self.deps.rules.hold_write().await)
+        } else {
+            None
+        };
         let key = (ask.run_id, ask.request_id.clone());
         let is_held = self.lock_held().contains_key(&key);
         if !is_held {
@@ -220,7 +219,9 @@ impl PermissionAsks {
             }
             match self.claim_orphaned_card(&ask, &key, input_digest).await {
                 Ok(Some((card, ask_id))) => {
-                    return self.hand_card_answer(&card, ask.run_id, &ask_id).await;
+                    return self
+                        .hand_card_answer(&card, ask.run_id, &ask_id, hold)
+                        .await;
                 }
                 Ok(None) => {}
                 Err(failure) => return Err(self.refuse_unchecked(&ask, failure).await),
@@ -228,42 +229,26 @@ impl PermissionAsks {
         }
         let ask_id =
             NonEmptyText::new(mint_uuid_v7().to_string()).expect("a minted UUID is not empty");
-        let withdrawal = CancellationToken::new();
+        let incoming = HeldAsk::waiting(&ask, ask_id.clone());
+        let withdrawal = incoming.withdrawal.clone();
         let (redelivered, replaced) = {
             let mut held = self.lock_held();
             match held.get_mut(&key) {
-                Some(HeldAsk {
-                    action,
-                    tool_server,
-                    state: HeldAskState::Waiting,
-                    ..
-                }) if *action == ask.action && tool_server.as_ref() == binding => return Ok(()),
-                Some(HeldAsk {
-                    action,
-                    tool_server,
-                    state:
-                        HeldAskState::Answered {
-                            answer, is_handed, ..
-                        },
-                    ..
-                }) if *action == ask.action && tool_server.as_ref() == binding => {
-                    *is_handed = true;
-                    (Some(answer.clone()), None)
-                }
-                Some(_) | None => {
-                    let replaced = held.insert(
-                        key.clone(),
-                        HeldAsk {
-                            session_id: ask.session_id,
-                            ask_id: ask_id.clone(),
-                            action: ask.action.clone(),
-                            tool_server: binding.cloned(),
-                            withdrawal: withdrawal.clone(),
-                            state: HeldAskState::Waiting,
-                        },
-                    );
-                    (None, replaced)
-                }
+                Some(previous) if previous.is_same_call(&incoming) => match &mut previous.state {
+                    HeldAskState::Waiting => return Ok(()),
+                    HeldAskState::Answered {
+                        answer, is_handed, ..
+                    } if can_replay(&ask, answer) => {
+                        *is_handed = true;
+                        (Some(answer.clone()), None)
+                    }
+                    HeldAskState::Answered { .. } => {
+                        // A rule may have been revoked since its first delivery.
+                        *previous = incoming;
+                        (None, None)
+                    }
+                },
+                Some(_) | None => (None, held.insert(key.clone(), incoming)),
             }
         };
         // It was answered: the provider asks again for the answer it may have lost.
@@ -333,104 +318,6 @@ impl PermissionAsks {
         Ok(())
     }
 
-    // Holds `ask` under `key` again, waiting, under the stored ask id of the run's pending card of
-    // the same tool call and action, or, where no pending card holds that tool call, of the oldest
-    // pending card of the same action and input digest, where no ask held here owns that card;
-    // answers whether it did. A delivery held under `key` meanwhile, or another action under the
-    // tool call, is left to the minted path.
-    async fn hold_pending_card(
-        &self,
-        ask: &ProviderPermissionAsk,
-        key: &(RunId, String),
-        input_digest: Option<Sha256Hex>,
-    ) -> Result<bool, PermissionAskError> {
-        let tool_call_id = card_tool_call_id(ask);
-        if tool_call_id.is_none() && input_digest.is_none() {
-            return Ok(false);
-        }
-        let cards = self
-            .deps
-            .approvals
-            .read_pending_call_requests(ask.run_id, tool_call_id, input_digest)
-            .await?;
-        let mut held = self.lock_held();
-        if held.contains_key(key) {
-            return Ok(false);
-        }
-        let Some(ask_id) = cards.into_iter().find_map(|stored| {
-            let ask_id = stored.ask_id?;
-            let is_free = !held.values().any(|other| other.ask_id == ask_id);
-            (is_free
-                && stored.resource_descriptor.action.as_ref() == Some(&ask.action)
-                && stored.resource_descriptor.tool_server.as_ref() == tool_binding(ask))
-            .then_some(ask_id)
-        }) else {
-            return Ok(false);
-        };
-        held.insert(
-            key.clone(),
-            HeldAsk {
-                session_id: ask.session_id,
-                ask_id,
-                action: ask.action.clone(),
-                tool_server: tool_binding(ask).cloned(),
-                withdrawal: CancellationToken::new(),
-                state: HeldAskState::Waiting,
-            },
-        );
-        Ok(true)
-    }
-
-    // Claims, for `ask` with no hold, the orphaned answer of the oldest answered card of its run
-    // with its action and `input_digest` whose answer no call made again took, and holds the ask
-    // under that card's ask id; answers that card and its ask id, or `None` where none is left to
-    // claim or a delivery was held under `key` meanwhile. A claim another caller won goes on to the
-    // next.
-    async fn claim_orphaned_card(
-        &self,
-        ask: &ProviderPermissionAsk,
-        key: &(RunId, String),
-        input_digest: Option<Sha256Hex>,
-    ) -> Result<Option<(StoredApprovalRequest, NonEmptyText)>, PermissionAskError> {
-        let Some(input_digest) = input_digest else {
-            return Ok(None);
-        };
-        let orphaned_answers = self.deps.approvals.orphaned_answers();
-        for card in orphaned_answers
-            .read_call_requests(ask.run_id, input_digest)
-            .await?
-        {
-            let Some(ask_id) = card.ask_id.clone() else {
-                continue;
-            };
-            if card.resource_descriptor.action.as_ref() != Some(&ask.action)
-                || card.resource_descriptor.tool_server.as_ref() != tool_binding(ask)
-            {
-                continue;
-            }
-            let is_delivered = self.lock_held().contains_key(key);
-            if is_delivered {
-                return Ok(None);
-            }
-            if !orphaned_answers
-                .claim_call(card.approval_request_id)
-                .await?
-            {
-                continue;
-            }
-            self.lock_held().entry(key.clone()).or_insert(HeldAsk {
-                session_id: ask.session_id,
-                ask_id: ask_id.clone(),
-                action: ask.action.clone(),
-                tool_server: tool_binding(ask).cloned(),
-                withdrawal: CancellationToken::new(),
-                state: HeldAskState::Waiting,
-            });
-            return Ok(Some((card, ask_id)));
-        }
-        Ok(None)
-    }
-
     /// Settles the card of an ask its provider took back, canceled; an answered one keeps its
     /// answer. Fails as the read of its card or the cancel fails.
     pub(crate) async fn withdraw_ask(
@@ -453,24 +340,20 @@ impl PermissionAsks {
         self.cancel_held(run_id, ask).await
     }
 
-    /// Records one answer, then hands it to the provider that holds the call, decision first,
-    /// then records the rule it made once the provider kept it; a card the daemon raised itself
-    /// records its rule at once. What is handed is the stored answer, its correction, its decline's
-    /// words and its rule, never a resend's. The same answer sent again hands it again only where
-    /// no earlier hand reached, or may have reached, the provider, and records a daemon card's rule
-    /// whose record failed. An answer to a pending card no live call holds, a provider ask no
-    /// longer held or a daemon card no one waits on, is kept as an orphaned answer, not refused,
-    /// and answered with the card's session and run; a provider ask held under the card since is
-    /// handed it once its call hand is claimed. Fails with the approval service's refusals;
-    /// `approval.rule.notKept` when the call was answered but its provider could not keep the rule,
-    /// which is then not recorded; [`PermissionAskError::RuleWithoutAction`] for a daemon card that
-    /// names no action for its rule; and as claiming the orphaned answer's hand, reaching the
-    /// provider or recording the rule fails, the answer kept.
+    /// Records an answer for a live or orphaned call, handing it again only if no previous
+    /// attempt reached the provider. Returns `approval.rule.notKept` if only the rule failed.
     pub async fn resolve(
         &self,
         request: &ApprovalResolveRequest,
         device_id: DeviceId,
     ) -> Result<ResolvedCard, PermissionAskError> {
+        // Hold the writer before the answer can be claimed or published. A daemon rule commits
+        // with its answer, so a late retry cannot recreate it after a server removal.
+        let hold = if ResolveAnswer::of(request).remembered_scope.is_some() {
+            Some(self.deps.rules.hold_write().await)
+        } else {
+            None
+        };
         let ResolvedAnswer {
             response,
             request: stored,
@@ -478,7 +361,7 @@ impl PermissionAsks {
         } = self
             .deps
             .approvals
-            .resolve(request, device_id, |run_id, ask_id| {
+            .resolve(request, device_id, hold.as_ref(), |run_id, ask_id| {
                 self.find_held(run_id, ask_id).is_some()
             })
             .await?;
@@ -491,12 +374,6 @@ impl PermissionAsks {
                 .map(|run_id| (stored.session_id, run_id)),
         };
         let Some(ask_id) = stored.ask_id.clone() else {
-            // A card's rule is the one its stored answer asked for, recorded once: the answer sent
-            // again records the rule whose record failed the first time, and nothing once it was
-            // ever recorded, revoked since or not.
-            if let Some(scope) = stored.asked_scope() {
-                self.record_daemon_rule(&stored, scope).await?;
-            }
             return Ok(resolved);
         };
         let run_id = stored
@@ -517,7 +394,8 @@ impl PermissionAsks {
         {
             return Ok(resolved);
         }
-        self.hand_card_answer(&stored, run_id, &ask_id).await?;
+        self.hand_card_answer(&stored, run_id, &ask_id, hold)
+            .await?;
         Ok(resolved)
     }
 
@@ -530,18 +408,24 @@ impl PermissionAsks {
         card: &StoredApprovalRequest,
         run_id: RunId,
         ask_id: &NonEmptyText,
+        hold: Option<RuleWriteHold<'_>>,
     ) -> Result<(), PermissionAskError> {
+        let hold = match hold {
+            None if card.resource_descriptor.tool_server.is_some()
+                || card.asked_scope().is_some() =>
+            {
+                Some(self.deps.rules.hold_write().await)
+            }
+            other => other,
+        };
         let Some((request_id, answer, made_rule)) = self.claim_hand(card, run_id, ask_id).await?
         else {
             return Ok(());
         };
-        let pending_rule = match made_rule {
-            Some(rule) => Some((self.deps.rules.hold_write().await, rule)),
-            None => None,
-        };
         match self.hand_answer(&(run_id, request_id), answer).await {
             Ok(()) => {
-                if let Some((hold, made_rule)) = pending_rule {
+                if let Some(made_rule) = made_rule {
+                    let hold = hold.expect("a rule answer holds the writer before its claim");
                     self.deps.rules.record(hold, card, &made_rule).await?;
                 }
                 Ok(())
@@ -616,6 +500,10 @@ impl PermissionAsks {
         let Some(ask) = held.get_mut(&(run_id, request_id.clone())) else {
             return Ok(None);
         };
+        // A provider can reuse its id while a project rule's folders are being read.
+        if ask.ask_id != *ask_id {
+            return Ok(None);
+        }
         let claimed = match &mut ask.state {
             HeldAskState::Answered {
                 is_handed: true, ..
@@ -640,25 +528,27 @@ impl PermissionAsks {
         Ok(claimed.map(|(answer, made_rule)| (request_id, answer, made_rule)))
     }
 
-    // The session rule an answer made on a card the daemon raised itself, recorded at once: no
-    // provider holds it.
-    async fn record_daemon_rule(
-        &self,
-        stored: &StoredApprovalRequest,
-        scope: &RememberedScope,
-    ) -> Result<(), PermissionAskError> {
-        let Some(action) = &stored.resource_descriptor.action else {
-            return Err(PermissionAskError::RuleWithoutAction {
-                approval_request_id: stored.approval_request_id,
-            });
-        };
-        let made_rule = ProviderAnswerRule {
-            rule: rule_of(scope, action.rule_kind()),
-            project_folders: Vec::new(),
-            project_sessions: Vec::new(),
-        };
-        let hold = self.deps.rules.hold_write().await;
-        Ok(self.deps.rules.record(hold, stored, &made_rule).await?)
+    /// Discards live and replayable decisions for the removed binding and returns only the
+    /// calls still waiting for a provider response.
+    pub(crate) fn forget_server(&self, binding: &McpServerBindingRef) -> Vec<(RunId, String)> {
+        let mut waiting = Vec::new();
+        self.lock_held().retain(|key, ask| {
+            if ask.mcp_tool.as_ref().and_then(|tool| tool.binding.as_ref()) != Some(binding) {
+                return true;
+            }
+            ask.withdrawal.cancel();
+            if !matches!(
+                ask.state,
+                HeldAskState::Answered {
+                    is_handed: true,
+                    ..
+                }
+            ) {
+                waiting.push(key.clone());
+            }
+            false
+        });
+        waiting
     }
 
     // Hands a held ask's kept answer, its hand already claimed. A failure before the provider took
@@ -826,7 +716,6 @@ impl From<PermissionAskError> for HandlerError {
             | PermissionAskError::Read(_)
             | PermissionAskError::Pool(_)
             | PermissionAskError::NoProvider { .. }
-            | PermissionAskError::RuleWithoutAction { .. }
             | PermissionAskError::Unrefused(_)) => Self::Internal(Box::new(fault)),
         }
     }

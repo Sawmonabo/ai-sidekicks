@@ -9397,6 +9397,7 @@ dependencies = [
  "getrandom 0.4.3",
  "interprocess",
  "jiff 0.2.38",
+ "lru 0.19.0",
  "memchr",
  "notify",
  "opentelemetry-proto",

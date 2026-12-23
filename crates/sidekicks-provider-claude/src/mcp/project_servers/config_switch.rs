@@ -1,10 +1,6 @@
-//! The switch of one server in the person's own Claude Code config, for the project: a short
-//! process on the person's own config folder that starts none of the person's servers, runs none
-//! of their hooks, plugins, key helper or status line and signs in nowhere, holding only a
-//! stand-in of the server at a closed loopback port, sends Claude Code's own `mcp_toggle` and is
-//! closed. Whether the switch landed is read back from the config, never from the reply, which is
-//! the stand-in's refused connection whether or not the switch landed, so the reply's words are
-//! never a failure's cause; a process that exits before it answers gives its error output.
+//! Saves one project switch through an isolated Claude Code stand-in. When managed settings
+//! forbid the stand-in, a guarded edit changes just that name. The config is the receipt
+//! because a stand-in on a closed port refuses a connection even when the write succeeds.
 
 use std::path::{Path, PathBuf};
 
@@ -13,10 +9,16 @@ use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::ProgramStart;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
+use sidekicks_provider::spawn_environment::SessionEnvironment;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::NO_OUTPUT;
+use std::sync::Arc;
 
 use super::refuse_switch;
-use crate::mcp::config::read_claude_project_switch_offs;
+use crate::mcp::config::{
+    ClaudeSwitchChange, edit_claude_project_switch_offs, read_claude_project_switch_offs,
+};
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::process::account::ClaudeProcessAccount;
@@ -27,10 +29,8 @@ use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::spawn::environment::compose_claude_person_config_environment;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess};
+use crate::spawn::launch::installed_build::has_managed_mcp_file;
 use crate::spawn::settings::{ClaudeConfigSwitchSettings, ClaudeLaunchSettings};
-use sidekicks_provider::spawn_environment::SessionEnvironment;
-use sidekicks_provider::wsl::GuestHome;
-use std::sync::Arc;
 
 // The data folder's empty folder the switch's process takes as its credential store, so it signs
 // in nowhere.
@@ -56,10 +56,8 @@ pub(crate) struct ClaudeConfigSwitch<'a> {
     pub(crate) project_key: &'a str,
 }
 
-/// Switches `switch`'s server in the person's own config through a short process on it, and reads
-/// the project's list back. Fails with `provider.unavailable` where the list does not read as
-/// switched, its cause the process's error output where it exited before it answered; fails as
-/// the process cannot be started, or the config cannot be read back.
+/// Changes one project switch through Claude Code or a locked edit under a managed file.
+/// The read-back must show the requested setting before the change succeeds.
 pub(crate) async fn write_claude_config_switch(
     sources: &ClaudeSpawnSources,
     launcher: &ClaudeProcessLauncher,
@@ -97,35 +95,57 @@ pub(crate) async fn write_claude_config_switch(
             environment,
         )
         .await?;
-    let launch = compose_config_switch_launch(
-        executable.guest.clone(),
-        executable.start.clone(),
-        executable.environment.clone(),
-        sidekicks_platforms::wsl::process_path(switch.working_folder).into(),
-        switch.server_name,
-    );
-    let short = ClaudeShortProcess::launch(launcher, launch)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let answer = match short.initialize().await {
-        Ok(_reply) => short
-            .process
-            .send_control_request(ClaudeControlRequest::McpToggle {
-                server_name: switch.server_name.to_owned(),
+    let (exit_words, failure) = if has_managed_mcp_file(&executable).await {
+        // A managed MCP file rejects both flags needed to isolate a stand-in.
+        let outcome = edit_claude_project_switch_offs(
+            switch.person_config,
+            switch.project_key,
+            ClaudeSwitchChange::Set {
+                server_name: switch.server_name,
                 enabled: switch.enabled,
-            })
+            },
+        )
+        .await;
+        if let McpServerWriteOutcome::Refused(reason) = outcome {
+            tracing::warn!(
+                ?reason,
+                "the managed project's server switch could not be saved"
+            );
+            return Err(refuse_switch(None, None));
+        }
+        (None, None)
+    } else {
+        let launch = compose_config_switch_launch(
+            executable.guest.clone(),
+            executable.start.clone(),
+            executable.environment.clone(),
+            sidekicks_platforms::wsl::process_path(switch.working_folder).into(),
+            switch.server_name,
+        );
+        let short = ClaudeShortProcess::launch(launcher, launch)
             .await
-            .map(drop),
-        Err(error) => Err(error),
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let answer = match short.initialize().await {
+            Ok(_reply) => short
+                .process
+                .send_control_request(ClaudeControlRequest::McpToggle {
+                    server_name: switch.server_name.to_owned(),
+                    enabled: switch.enabled,
+                })
+                .await
+                .map(drop),
+            Err(error) => Err(error),
+        };
+        let exit_words = match &answer {
+            Err(ClaudeSessionError::Unavailable {
+                reason: ClaudeSessionUnavailableReason::ProcessExited,
+                ..
+            }) => read_exit_words(&short.process).await,
+            _ => None,
+        };
+        short.close().await;
+        (exit_words, answer.err())
     };
-    let exit_words = match &answer {
-        Err(ClaudeSessionError::Unavailable {
-            reason: ClaudeSessionUnavailableReason::ProcessExited,
-            ..
-        }) => read_exit_words(&short.process).await,
-        _ => None,
-    };
-    short.close().await;
     let switched_off = read_claude_project_switch_offs(switch.person_config, switch.project_key)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -133,7 +153,7 @@ pub(crate) async fn write_claude_config_switch(
     if is_off != switch.enabled {
         return Ok(());
     }
-    Err(refuse_switch(exit_words.as_deref(), answer.err()))
+    Err(refuse_switch(exit_words.as_deref(), failure))
 }
 
 // The error output of `process`, which exited before it answered: Claude Code's own words on why

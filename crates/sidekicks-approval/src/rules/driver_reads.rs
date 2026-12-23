@@ -8,12 +8,12 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
-use sidekicks_provider::port::session_rules::{RevokedRule, SessionRulePort};
+use sidekicks_provider::port::session_rules::{RecordedTool, SessionRuleCheck, SessionRulePort};
 
 use super::{
     ApprovalRuleError, ApprovalRules, NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL,
     RuleRow, SELECT_RULES_IN_FORCE_SQL, provider_rule_of, provider_subject, query_rule_rows,
-    rule_over, rule_with_subject,
+    rule_over,
 };
 use crate::ask_description::{derive_rule_subject, read_command_line};
 
@@ -45,12 +45,12 @@ impl SessionRulePort for ApprovalRules {
         })
     }
 
-    fn find_revoked_rule(
+    fn check_rule(
         &self,
         session_id: SessionId,
         action: ProviderAskAction,
         mcp_tool: Option<McpToolAsk>,
-    ) -> BoxFuture<'_, Result<Option<RevokedRule>, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<SessionRuleCheck, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
             let kind = action.rule_kind();
             let read_action = action.clone();
@@ -60,7 +60,7 @@ impl SessionRulePort for ApprovalRules {
             .await
             .map_err(ApprovalRuleError::from)?;
             let Some(subject) = subject else {
-                return Ok(None);
+                return Ok(SessionRuleCheck::Continue);
             };
             let (in_force, revoked) = self
                 .read(move |connection| {
@@ -78,40 +78,64 @@ impl SessionRulePort for ApprovalRules {
                     Ok((provider_kept(in_force), provider_kept(revoked)))
                 })
                 .await?;
+            // A provider can retain a grant by spelling after the effective binding changes.
+            let matches = |row: &RuleRow| row.action == kind && provider_subject(row) == subject;
+            let has_server_grant = || {
+                in_force
+                    .iter()
+                    .chain(&revoked)
+                    .any(|row| row.tool_server.is_some() && matches(row))
+            };
             if let Some(tool) = mcp_tool
                 && let Some(binding) = tool.binding.as_ref()
+                && let Some(name) = tool.tool_name.as_ref()
             {
-                let name = tool
-                    .tool_name
-                    .as_ref()
-                    .map_or(subject.as_str(), |name| name.as_str());
+                let name = name.as_str();
                 return Ok(
-                    if rule_over(&in_force, kind, name, Some(binding)).is_some() {
-                        None
+                    if rule_over(&in_force, kind, name, Some(binding)).is_none()
+                        && (rule_over(&revoked, kind, name, Some(binding)).is_some()
+                            || has_server_grant())
+                    {
+                        SessionRuleCheck::Prompt
                     } else {
-                        rule_over(&revoked, kind, name, Some(binding)).map(revoked_rule)
+                        SessionRuleCheck::Continue
                     },
                 );
             }
-            // Before an item starts, a hook may supply only its model-visible name. Match
-            // the exact spelling on the original ask, including after a daemon restart.
-            let matches = |row: &RuleRow| row.action == kind && provider_subject(row) == subject;
-            Ok(if in_force.iter().any(matches) {
-                None
+            // Only use a join made by this session, and never resolve a collision by age.
+            if has_server_grant() {
+                let mut recorded = in_force.iter().chain(&revoked).filter(|row| matches(row));
+                if let Some(first) = recorded.next()
+                    && first.session_id == session_id
+                    && first.delivered_name.is_some()
+                    && let Some(binding) = &first.tool_server
+                    && recorded.all(|other| {
+                        other.tool_server.as_ref() == Some(binding)
+                            && other.remembered_scope.pattern == first.remembered_scope.pattern
+                    })
+                    && let Ok(name) = sidekicks_contracts::mcp::server::McpToolName::new(
+                        first.remembered_scope.pattern.as_str().to_owned(),
+                    )
+                {
+                    return Ok(SessionRuleCheck::Recorded {
+                        is_active: rule_over(&in_force, kind, name.as_str(), Some(binding))
+                            .is_some(),
+                        tool: Box::new(RecordedTool {
+                            binding: binding.clone(),
+                            name,
+                        }),
+                    });
+                }
+                return Ok(SessionRuleCheck::Prompt);
+            }
+            let has_replacement = in_force
+                .iter()
+                .any(|row| row.tool_server.is_none() && matches(row));
+            Ok(if !has_replacement && revoked.iter().any(matches) {
+                SessionRuleCheck::Prompt
             } else {
-                revoked
-                    .iter()
-                    .rev()
-                    .find(|row| matches(row))
-                    .map(revoked_rule)
+                SessionRuleCheck::Continue
             })
         })
-    }
-}
-
-fn revoked_rule(row: &RuleRow) -> RevokedRule {
-    RevokedRule {
-        rule: rule_with_subject(row, row.remembered_scope.pattern.as_str()),
-        tool_server: row.tool_server.clone(),
     }
 }

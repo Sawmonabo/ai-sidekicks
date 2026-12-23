@@ -12,14 +12,13 @@ use sidekicks_contracts::mcp::server::{
 };
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_policy::tool_call_approval::{ASKING_TOOL_REFUSAL, McpToolAnnotations};
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
-use sidekicks_workflow::runs::step_action::{McpToolAnnotations, StepAction};
+use sidekicks_workflow::runs::step_action::StepAction;
 
 use super::{CheckFixture, STEP_ASKER, command};
 use crate::permission_asks::tests::{AsksFixture, device};
-use crate::permission_check::step_action::{
-    ASKING_TOOL_REFUSAL, GIT_FOLDER_REFUSAL, OUTSIDE_CHECKOUT_REFUSAL,
-};
+use crate::permission_check::step_action::{GIT_FOLDER_REFUSAL, OUTSIDE_CHECKOUT_REFUSAL};
 use crate::permission_check::{BLOCKED_BY_RULE_REFUSAL, ToolCallVerdict};
 use crate::service::tests::from_json;
 

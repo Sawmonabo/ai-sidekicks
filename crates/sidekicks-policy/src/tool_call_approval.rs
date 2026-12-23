@@ -1,15 +1,31 @@
-//! Whether a tool server's tool call the daemon runs itself asks before it runs: the daemon's own
-//! reading of the binding's approval mode, since no provider takes part in the call, against the
-//! tool's own annotations.
+//! The approval decision shared by provider hooks, permission asks and workflow tool calls.
 
 use sidekicks_contracts::mcp::server::McpApprovalMode;
-use sidekicks_workflow::runs::step_action::McpToolAnnotations;
+
+/// The refusal for a call that needs approval at a level that never asks.
+pub const ASKING_TOOL_REFUSAL: &str =
+    "This tool asks before it runs, and Sandboxed never asks, so it did not run.";
+
+/// The safety hints a server supplied for one tool. An absent hint makes no promise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    /// Whether the tool only reads.
+    #[serde(alias = "readOnly")]
+    pub read_only_hint: Option<bool>,
+    /// Whether the tool can destroy data.
+    #[serde(alias = "destructive")]
+    pub destructive_hint: Option<bool>,
+    /// Whether the tool can interact with the open world.
+    #[serde(alias = "openWorld")]
+    pub open_world_hint: Option<bool>,
+}
 
 /// Whether a call under `approval_mode` asks: `approve` never, `prompt` always, `writes` unless the
 /// tool is marked read-only, and `auto` unless it is marked read-only, or both non-destructive and
 /// closed-world. A tool marked destructive asks under `auto` whatever else it claims, and a missing
 /// destructive or open-world mark counts as set.
-pub(crate) fn requires_tool_call_approval(
+pub fn requires_tool_call_approval(
     approval_mode: McpApprovalMode,
     annotations: McpToolAnnotations,
 ) -> bool {

@@ -64,7 +64,10 @@ pub(crate) async fn read_codex_mcp_servers(
     let mut native = request.clone();
     let groups = native.take_distributions();
     let mut reading = read_at_home(registry, home, &native, None).await?;
-    for (place, request) in groups {
+    for (place, mut request) in groups {
+        request
+            .provider_account_ids
+            .clone_from(&native.provider_account_ids);
         let result = async {
             let guest = registry.personal_guest(&place).await?;
             read_at_home(registry, &guest.user_home, &request, Some(&guest)).await
@@ -118,7 +121,7 @@ async fn read_at_home(
                     continue;
                 };
                 let value = serde_json::Value::Object(entry.members().clone());
-                let Some(declared) = read_codex_server_entry(&value) else {
+                let Some(declared) = read_codex_server_entry(&value, binding) else {
                     return Err(CodexError::Transport {
                         detail: format!(
                             "Codex could not read the private server {}.",
@@ -129,6 +132,23 @@ async fn read_at_home(
                 };
                 if let Some(transport) = read_codex_server_transport(&value) {
                     reading.transports.push((binding.clone(), transport));
+                }
+                for config in &mut reading.session_configs {
+                    if config::server_name_at(binding, config.root.as_ref()).is_some() {
+                        let index = if reading.legacy_managed.contains(binding.server_name()) {
+                            config.servers.iter().position(|server|
+                                server.binding.server_name() == binding.server_name()
+                                && matches!(server.binding, sidekicks_contracts::mcp::server::McpServerBindingRef::Managed { .. })
+                            ).map_or(0, |index| index + 1)
+                        } else { 0 };
+                        config.servers.insert(
+                            index,
+                            sidekicks_provider::driver::session_control::SessionToolServer {
+                                binding: binding.clone(),
+                                is_enabled: !config::server_entry::is_switched_off(&value),
+                            },
+                        );
+                    }
                 }
                 reading.declarations.push(McpServerDeclaration {
                     binding: binding.clone(),
@@ -162,10 +182,20 @@ async fn read_at_home(
             if probe_targets.is_empty() {
                 return Ok((reading, Vec::new()));
             }
+            let available: Vec<_> = roots
+                .iter()
+                .filter(|root| {
+                    !reading
+                        .failed_roots
+                        .iter()
+                        .any(|failed| failed.root == root.root)
+                })
+                .cloned()
+                .collect();
             let sites = plan_codex_mcp_probe(
                 &probe_targets,
                 &reading,
-                roots,
+                &available,
                 home,
                 &plugin_servers,
                 &private,
@@ -189,12 +219,13 @@ async fn read_at_home(
     Ok(ProviderMcpServersReading {
         declarations: reading.declarations,
         roots: reading.roots,
+        session_configs: reading.session_configs,
         is_machine_managed: reading.is_machine_managed,
         server_policy: reading.server_policy,
         account_servers: Vec::new(),
         probe_readings,
-        failed_roots: Vec::new(),
-        failed_accounts: Vec::new(),
+        failed_roots: reading.failed_roots,
+        failed_accounts: reading.failed_accounts,
         refused_config_files: Vec::new(),
     })
 }

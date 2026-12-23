@@ -21,8 +21,6 @@ use crate::session::errors::CodexError;
 use crate::session::history::read_codex_newest_turn;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::view::{
     read_codex_multi_agent_version, read_thread_reading, request_thread_reading,
 };
@@ -88,17 +86,13 @@ pub(crate) fn bind_codex_helper_run(
         run_routes.bind_helper_run(
             bound.child_run_id,
             CodexHelperRoute {
+                approval_policy: record.approval_policy(),
                 session_id: record.session_id,
                 thread_id: thread_id.clone(),
                 binding_id: child.binding_id.clone(),
                 provider_account_id: record.provider_account_id.clone(),
                 tools,
-                has_hooks: sends_codex_daemon_hook_rows(
-                    record
-                        .daemon_tool_servers
-                        .as_ref()
-                        .map(CodexDaemonToolServers::route),
-                ) || record.service.hook_commands().is_some(),
+                has_hooks: record.has_daemon_hook_rows || record.service.hook_commands().is_some(),
                 is_interrupted_by_daemon: false,
             },
         );

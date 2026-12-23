@@ -5,11 +5,9 @@
 //!   where Codex never asks included, read through `sh -c` and `eval` as the asks are;
 //! - a call of a run at its token limit or its helper turn cap is denied, so the run stops there
 //!   and reports what it has;
-//! - a command, a file change or a tool server's call on a subject whose rule the session made and
-//!   the person revoked is held for a card, since Codex keeps an allow for the conversation and has
-//!   no verb to drop it; a change is held when any file it touches is such a subject. The card is
-//!   the approval pipeline's own, raised under a `hook:` request id, and its answer lets the call
-//!   run or refuses it.
+//! - Codex can retain an allow after a revocation or a change of binding. The approval pipeline
+//!   rechecks those calls under a `hook:` request id. A change is held if any file needs a recheck.
+//!   A turn that never asks refuses such a call without a card.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,14 +24,14 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::resolve_path_against;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::unwrap_shell_command_line;
+use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
-use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
-use sidekicks_provider::port::permission_ask::McpToolAsk;
 use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
-    ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    DECLINED_REFUSAL, DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, PermissionAskPort,
+    ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
+    ProviderPermissionAskWithdrawal,
 };
-use sidekicks_provider::port::session_rules::{RevokedRule, SessionRulePort};
+use sidekicks_provider::port::session_rules::{SessionRuleCheck, SessionRulePort};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
@@ -41,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput};
+use crate::permission_level::CodexApprovalPolicy;
 use crate::session::errors::CodexError;
 use crate::tools::{CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CodexBuiltInAccess};
 use crate::transport::connection::read_codex_object;
@@ -73,6 +72,8 @@ const SESSION_CLOSED_REASON: &str = "The session closed before anyone answered."
 /// The run a conversation's tool call belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHookCallRun {
+    /// The turn keeps its approval policy when a level move changes the next turn.
+    pub(crate) approval_policy: CodexApprovalPolicy,
     /// The agent's grant of built-in tools for this run.
     pub(crate) tools: Option<CodexBuiltInAccess>,
     /// The session.
@@ -272,8 +273,9 @@ impl CodexCallChecks {
         ) else {
             return Ok(None);
         };
+        let proxy = runs.proxy(run.session_id);
         let mut mcp_tool = if let ProviderAskAction::Tool { tool_name } = &action {
-            runs.proxy(run.session_id).and_then(|proxy| {
+            proxy.as_ref().and_then(|proxy| {
                 proxy.hooked_tool(
                     input.tool_use_id.as_deref(),
                     input.turn_id.as_deref(),
@@ -283,17 +285,39 @@ impl CodexCallChecks {
         } else {
             None
         };
-        let Some(revoked) = self
-            .revoked_subject(rules.as_ref(), run.session_id, &action, mcp_tool.as_ref())
+        let recheck = match self
+            .check_call_rules(rules.as_ref(), run.session_id, &action, mcp_tool.as_ref())
             .await?
-        else {
-            return Ok(None);
-        };
-        if mcp_tool.is_none()
-            && let Some(server) = revoked.tool_server
-            && let Some(proxy) = runs.proxy(run.session_id)
         {
-            mcp_tool = proxy.revoked_tool(&server, revoked.rule.subject);
+            SessionRuleCheck::Continue => false,
+            SessionRuleCheck::Prompt => true,
+            SessionRuleCheck::Recorded { tool, is_active } => {
+                if mcp_tool.is_none()
+                    && let ProviderAskAction::Tool { tool_name } = &action
+                    && let Some(proxy) = proxy
+                {
+                    mcp_tool = proxy.recorded_tool(tool_name, &tool);
+                }
+                !is_active || !mcp_tool.as_ref().is_some_and(McpToolAsk::is_resolved)
+            }
+        };
+        match mcp_tool.as_ref().map(McpToolAsk::decision) {
+            Some(McpToolDecision::Disabled) => {
+                return Ok(Some(CodexHookAnswer::Deny {
+                    reason: DISABLED_TOOL_REFUSAL.to_owned(),
+                }));
+            }
+            // A separate explicit approval still goes through Codex's native checks.
+            Some(McpToolDecision::Allow) => return Ok(None),
+            Some(McpToolDecision::Ask | McpToolDecision::Provider) | None => {}
+        }
+        if !recheck {
+            return Ok(None);
+        }
+        if run.approval_policy == CodexApprovalPolicy::Never {
+            return Ok(Some(CodexHookAnswer::Deny {
+                reason: ASKING_TOOL_REFUSAL.to_owned(),
+            }));
         }
         self.hold_call(Arc::clone(asks), input, run, action, mcp_tool)
             .await
@@ -323,13 +347,13 @@ impl CodexCallChecks {
     }
 
     // Each file of a change is looked up on its own, since a rule names one file.
-    async fn revoked_subject(
+    async fn check_call_rules(
         &self,
         rules: &dyn SessionRulePort,
         session_id: SessionId,
         action: &ProviderAskAction,
         mcp_tool: Option<&McpToolAsk>,
-    ) -> Result<Option<RevokedRule>, CodexError> {
+    ) -> Result<SessionRuleCheck, CodexError> {
         let subjects = match action {
             ProviderAskAction::FileChange { paths } => paths
                 .iter()
@@ -345,18 +369,18 @@ impl CodexCallChecks {
             | ProviderAskAction::Tool { .. } => vec![action.clone()],
         };
         for subject in subjects {
-            let revoked = rules
-                .find_revoked_rule(session_id, subject, mcp_tool.cloned())
+            let check = rules
+                .check_rule(session_id, subject, mcp_tool.cloned())
                 .await
                 .map_err(|cause| CodexError::PortFailed {
                     port: "session rule",
                     cause,
                 })?;
-            if revoked.is_some() {
-                return Ok(revoked);
+            if !matches!(check, SessionRuleCheck::Continue) {
+                return Ok(check);
             }
         }
-        Ok(None)
+        Ok(SessionRuleCheck::Continue)
     }
 
     // Holds the call until its card is answered. A call that stops waiting first takes its card
@@ -394,6 +418,14 @@ impl CodexCallChecks {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
             .unwrap_or(Value::Null);
+        // A revoked spelling alone can require a card, but cannot identify a new rule.
+        let rule_scopes = if matches!(action, ProviderAskAction::Tool { .. })
+            && !mcp_tool.as_ref().is_some_and(McpToolAsk::can_remember)
+        {
+            Vec::new()
+        } else {
+            vec![RememberedScopeKind::Session]
+        };
         let taken = asks
             .take_ask(ProviderPermissionAsk {
                 mcp_tool,
@@ -406,9 +438,7 @@ impl CodexCallChecks {
                     .unwrap_or_else(|| CODEX_HOOK_SHELL_TOOL.to_owned()),
                 input: tool_input,
                 action,
-                // Its answer reaches the hook alone, so a rule on it is the session's, which the
-                // daemon keeps; no project file is written from it.
-                rule_scopes: vec![RememberedScopeKind::Session],
+                rule_scopes,
                 is_provider_flagged: false,
                 is_asked_by_rule: false,
                 tool_call_id: input.tool_use_id.clone(),
@@ -474,7 +504,7 @@ impl Drop for HeldCallWithdrawal<'_> {
 
 // What a hooked call would do: a command as the line its shell runs, past the `-lc` wrapper of
 // any of `line_shells` or a system shell, a patch's files resolved against the call's folder, or a
-// tool server's tool by its hook name; any other tool is not held.
+// tool by its delivered name. Codex can omit a server prefix.
 fn read_hook_action(
     input: &CodexHookInput,
     command: Option<&str>,
@@ -504,11 +534,9 @@ fn read_hook_action(
             .collect();
         return (!paths.is_empty()).then_some(ProviderAskAction::FileChange { paths });
     }
-    tool_name
-        .starts_with(TOOL_SERVER_TOOL_PREFIX)
-        .then(|| ProviderAskAction::Tool {
-            tool_name: tool_name.to_owned(),
-        })
+    Some(ProviderAskAction::Tool {
+        tool_name: tool_name.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -519,8 +547,6 @@ mod tests {
     use futures::FutureExt;
     use futures::future::BoxFuture;
     use serde_json::{Map, Value, json};
-    use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
-    use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -533,7 +559,7 @@ mod tests {
         PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
         ProviderPermissionAskWithdrawal,
     };
-    use sidekicks_provider::port::session_rules::SessionRulePort;
+    use sidekicks_provider::port::session_rules::{SessionRuleCheck, SessionRulePort};
     use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
@@ -578,6 +604,7 @@ mod tests {
     fn one_run(is_at_limit: bool) -> OneRun {
         OneRun {
             run: CodexHookCallRun {
+                approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 tools: None,
                 session_id: SessionId::try_from(mint_uuid_v7())
                     .expect("a minted UUID is a session id"),
@@ -638,29 +665,24 @@ mod tests {
             async { Ok(Vec::new()) }.boxed()
         }
 
-        fn find_revoked_rule(
+        fn check_rule(
             &self,
             _session_id: SessionId,
             action: ProviderAskAction,
             _mcp_tool: Option<sidekicks_provider::port::permission_ask::McpToolAsk>,
-        ) -> BoxFuture<'_, Result<Option<super::RevokedRule>, PortFailure>> {
+        ) -> BoxFuture<'_, Result<SessionRuleCheck, PortFailure>> {
             // Any subject whose words start `git push`, so a line read leniently would match too.
             let is_push = if let ProviderAskAction::Command { command } = &action {
                 command.split_whitespace().take(2).eq(["git", "push"])
             } else {
                 false
             };
-            let revoked = is_push.then(|| ProviderAskRule {
-                kind: RememberedScopeKind::Session,
-                sense: RememberedRuleSense::Allow,
-                action: ToolCallActionKind::Command,
-                subject: "git push".to_owned(),
-            });
             async move {
-                Ok(revoked.map(|rule| super::RevokedRule {
-                    rule,
-                    tool_server: None,
-                }))
+                Ok(if is_push {
+                    SessionRuleCheck::Prompt
+                } else {
+                    SessionRuleCheck::Continue
+                })
             }
             .boxed()
         }

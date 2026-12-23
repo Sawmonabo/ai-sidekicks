@@ -13,7 +13,9 @@ use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::mcp_server::write::provider_words_without_values;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
-use super::config::server_entry::{ARGS_MEMBER, COMMAND_MEMBER, CodexServerTransport, URL_MEMBER};
+use super::config::server_entry::{
+    ARGS_MEMBER, COMMAND_MEMBER, CodexServerTransport, URL_MEMBER, read_codex_server_transport,
+};
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::rules::CODEX_PROJECT_SETTINGS_FOLDER;
@@ -24,6 +26,10 @@ use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
+
+mod observations;
+
+pub(crate) use observations::CodexMcpObservations;
 
 const LIST: &[&str] = &["list", "--json"];
 
@@ -38,13 +44,14 @@ pub(super) struct ListedServer {
     disabled_reason: Option<String>,
     /// Codex's account-local credential state.
     pub(super) auth_status: Option<String>,
-    #[serde(default)]
-    transport: Transport,
+    transport: Option<Transport>,
 }
 
-#[derive(Deserialize, Default)]
-struct Transport {
-    url: Option<String>,
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Transport {
+    Stdio { command: String, args: Vec<String> },
+    StreamableHttp { url: String },
 }
 
 impl ListedServer {
@@ -55,11 +62,20 @@ impl ListedServer {
             .filter(|reason| !self.enabled && reason.starts_with("requirements ("))
     }
 
-    /// A different account can declare the same name for an unrelated address.
+    /// Match the complete identity printed by Codex before using any decision or sign-in.
     pub(super) fn at(&self, transport: &CodexServerTransport) -> bool {
-        match transport {
-            CodexServerTransport::Url(address) => self.transport.url.as_ref() == Some(address),
-            CodexServerTransport::Command { .. } => self.transport.url.is_none(),
+        match (self.transport.as_ref(), transport) {
+            (Some(Transport::StreamableHttp { url }), CodexServerTransport::Url(address)) => {
+                url == address
+            }
+            (
+                Some(Transport::Stdio { command, args }),
+                CodexServerTransport::Command {
+                    command: executable,
+                    args: arguments,
+                },
+            ) => command == executable && args == arguments,
+            _ => false,
         }
     }
 }
@@ -121,9 +137,14 @@ impl Command<'_> {
 }
 
 fn parse(output: &str) -> Result<Vec<ListedServer>, CodexError> {
+    // Deserializer errors may quote values from the provider's unredacted output.
     serde_json::from_str(output).map_err(|error| CodexError::Transport {
-        detail: "Codex's MCP server list could not be read.".to_owned(),
-        cause: Some(Box::new(error)),
+        detail: format!(
+            "Codex's MCP server list could not be read at line {}, column {}.",
+            error.line(),
+            error.column()
+        ),
+        cause: None,
     })
 }
 
@@ -155,10 +176,8 @@ async fn run(
 pub(super) struct Listing {
     /// The configured servers Codex listed.
     pub(super) servers: Vec<ListedServer>,
-    /// Whether a new identity is subject to an allowlist.
-    pub(super) requires_identity: bool,
-    /// The temporary name Codex evaluated.
-    pub(super) probe: String,
+    /// Codex's reason for refusing a new proxy name.
+    pub(super) refusal: Option<String>,
 }
 
 impl Listing {
@@ -170,6 +189,16 @@ impl Listing {
     ) -> Result<Self, CodexError> {
         let probe = format!("sidekicks_{}", mint_uuid_v7().simple());
         routes.insert(probe.clone(), json!({COMMAND_MEMBER:probe}));
+        let requested: Vec<_> = routes
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    read_codex_server_transport(entry)
+                        .expect("every route has an address or command"),
+                )
+            })
+            .collect();
         let output = run(
             service,
             folder,
@@ -178,20 +207,38 @@ impl Listing {
         )
         .await?;
         let servers = parse(&output)?;
-        let requires_identity = servers
-            .iter()
-            .find(|server| server.name == probe)
-            .is_some_and(|server| server.requirement().is_some());
-        Ok(Self {
+        let mut list = Self {
             servers,
-            requires_identity,
-            probe,
-        })
+            refusal: None,
+        };
+        for (name, transport) in requested {
+            let server = list
+                .server(&name, &transport)
+                .ok_or_else(unreported_identity)?;
+            if name == probe {
+                list.refusal = server.requirement().map(str::to_owned);
+            }
+        }
+        Ok(list)
     }
 
-    /// The answer for this server if it is configured on this home.
-    pub(super) fn named(&self, name: &str) -> Option<&ListedServer> {
-        self.servers.iter().find(|server| server.name == name)
+    /// The answer for this declaration if it is configured on this home.
+    pub(super) fn server(
+        &self,
+        name: &str,
+        transport: &CodexServerTransport,
+    ) -> Option<&ListedServer> {
+        self.servers
+            .iter()
+            .find(|server| server.name == name && server.at(transport))
+    }
+}
+
+/// A missing result cannot establish that the provider would permit this declaration.
+pub(super) fn unreported_identity() -> CodexError {
+    CodexError::Transport {
+        detail: "Codex did not report the requested tool server identity.".to_owned(),
+        cause: None,
     }
 }
 
@@ -204,10 +251,7 @@ pub(super) async fn logout(
     transport: &CodexServerTransport,
 ) -> Result<(), CodexError> {
     let list = Listing::read(service, Some(folder), Map::new()).await?;
-    if list
-        .named(name.as_str())
-        .is_some_and(|server| server.at(transport))
-    {
+    if list.server(name.as_str(), transport).is_some() {
         run(
             service,
             Some(folder),
@@ -215,11 +259,19 @@ pub(super) async fn logout(
             &["logout", "--", name.as_str()],
         )
         .await?;
+    } else if list
+        .servers
+        .iter()
+        .any(|server| server.name == name.as_str())
+    {
+        // A project overlay could inherit the other server's credential name or enterprise
+        // authentication mode and remove its credentials.
+        return Err(unreported_identity());
     } else {
         supplemental(
             service,
             Map::from_iter([(name.as_str().to_owned(), identity(transport))]),
-            Some(name),
+            Some((name, transport)),
         )
         .await?;
     }
@@ -241,7 +293,7 @@ pub(super) fn identity(transport: &CodexServerTransport) -> Value {
 pub(super) async fn supplemental(
     service: &CodexService,
     identities: Map<String, Value>,
-    logout: Option<&McpServerName>,
+    logout: Option<(&McpServerName, &CodexServerTransport)>,
 ) -> Result<Vec<ListedServer>, CodexError> {
     let dependencies = service.dependencies();
     let guest = dependencies.guest.as_deref();
@@ -290,17 +342,12 @@ pub(super) async fn supplemental(
     ];
     let output = run(service, Some(&folder), settings.clone(), LIST).await?;
     let servers = parse(&output)?;
-    if let Some(name) = logout {
-        let expected = identities[name.as_str()][URL_MEMBER].as_str();
-        if expected.is_none()
-            || !servers.iter().any(|server| {
-                server.name == name.as_str() && server.transport.url.as_deref() == expected
-            })
+    if let Some((name, transport)) = logout {
+        if !servers
+            .iter()
+            .any(|server| server.name == name.as_str() && server.at(transport))
         {
-            return Err(CodexError::Transport {
-                detail: "Codex did not report the selected server for sign-out.".to_owned(),
-                cause: None,
-            });
+            return Err(unreported_identity());
         }
         run(
             service,

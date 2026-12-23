@@ -58,10 +58,7 @@ pub trait McpRuleRemoval: Send + Sync {
     fn restore<'a>(&'a self, files: &'a [McpProjectRule])
     -> BoxFuture<'a, Result<(), DomainError>>;
 
-    /// Whether revocations need the event appender to perform the write.
-    fn has_revocations(&self) -> bool;
-
-    /// Appends all revocations with the receipt and binding writes. Fails if the write fails.
+    /// Commits the receipt, binding, rule revocations and ask cancellations in one write.
     fn commit(&mut self, rows: Vec<WriteStatement>) -> BoxFuture<'_, Result<(), DomainError>>;
 
     /// Refreshes live sessions after the commit. Fails if any provider cannot refresh.
@@ -114,9 +111,7 @@ impl<'a> McpRemoval<'a> {
         mut statements: Vec<WriteStatement>,
     ) -> Result<(), DomainError> {
         statements.append(&mut self.rows);
-        if let Some(rules) = &mut self.rules
-            && rules.has_revocations()
-        {
+        if let Some(rules) = &mut self.rules {
             rules.commit(statements).await
         } else {
             receipts.write(statements).await.map_err(store_unavailable)

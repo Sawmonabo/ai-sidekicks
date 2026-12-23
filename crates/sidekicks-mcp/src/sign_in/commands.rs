@@ -119,13 +119,10 @@ impl McpSignInCommands {
                 &binding,
                 || async {
                     let driver = self.sign_ins.providers.lookup(binding.provider())?;
-                    let (declaration, _) = self.targets.find_declaration(&binding).await?;
+                    let (declaration, _, mut accounts) =
+                        self.targets.find_declaration(&binding).await?;
                     if declaration.native_signed_in.is_some() {
-                        let account = self
-                            .targets
-                            .read_provider_accounts()
-                            .await?
-                            .remove(binding.provider());
+                        let account = accounts.remove(binding.provider());
                         let unsupported = || {
                             HandlerError::Refused(
                                 McpRefusal::ServerSignInUnsupported {
@@ -143,7 +140,10 @@ impl McpSignInCommands {
                         native.sign_out_native(account, binding.clone()).await?;
                         driver.reread_live_mcp_statuses().await;
                     } else {
-                        let address = self.targets.read_sign_out_address(&declaration).await?;
+                        let address = self
+                            .targets
+                            .read_sign_out_address(&declaration, &accounts)
+                            .await?;
                         let digest = self
                             .owed
                             .sign_out_digest(&binding, address.as_ref())

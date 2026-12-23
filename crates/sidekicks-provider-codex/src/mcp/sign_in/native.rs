@@ -18,12 +18,14 @@ use sidekicks_provider::driver::mcp_server::read::binding_distribution;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 
 use super::{CodexServerEntryReader, run_login};
+use crate::config_read::read_codex_config;
 use crate::lifecycle::CodexDriver;
 use crate::lifecycle::naming::compose_quiet_thread_config;
 use crate::mcp::codex_binding_folder;
 use crate::mcp::config::attribution::PLUGINS_KEY;
 use crate::mcp::config::plugins::server_entries;
 use crate::mcp::config::server_entry::{CodexServerTransport, URL_MEMBER};
+use crate::mcp::inspection::unreported_identity;
 use crate::mcp::session_table::CodexLoadedServers;
 use crate::service::supervisor::CodexService;
 use crate::thread::settings::MCP_SERVERS_KEY;
@@ -54,7 +56,9 @@ impl McpNativeSignIn for CodexDriver {
                     )
                     .await
                 })
-                .await
+                .await?;
+            self.registry.mcp_observations.forget_account(&account);
+            Ok(())
         }
         .boxed()
     }
@@ -98,6 +102,9 @@ impl McpNativeSignIn for CodexDriver {
                 &CodexServerTransport::Url(address),
             )
             .await?;
+            self.registry
+                .mcp_observations
+                .forget_account(&provider_account_id);
             Ok(())
         }
         .boxed()
@@ -115,6 +122,25 @@ impl CodexDriver {
         let folder = codex_binding_folder(binding, &self.project_rules.home_folder);
         let connection = service.connection()?;
         let mut config = compose_quiet_thread_config(&connection, &folder).await?;
+        if config
+            .get(MCP_SERVERS_KEY)
+            .is_some_and(|servers| servers.get(name).is_some())
+        {
+            // A thread override merges with the account's entry. A different transport must
+            // never inherit its headers, OAuth client or stored credential name.
+            let loaded = CodexLoadedServers::of_read(
+                read_codex_config::<Value>(&connection, Some(&folder), true).await?,
+            );
+            if !loaded.can_reuse(binding)
+                || loaded
+                    .entry(name)
+                    .and_then(|entry| entry.members().get(URL_MEMBER))
+                    .and_then(Value::as_str)
+                    != Some(request.server_address.as_str())
+            {
+                return Err(unreported_identity().into());
+            }
+        }
         let missing = || {
             DriverError::from(NoPersonServerEntry {
                 binding: binding.clone(),

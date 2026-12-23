@@ -118,8 +118,16 @@ pub(crate) fn plan_codex_mcp_probe(
             .iter()
             .find(|server| server.declaration.binding == target.binding);
         let root = places[place_index].1;
-        let start = match target.start {
-            McpProbeStart::LoadedByProvider | McpProbeStart::SwitchedOnByName => {
+        let isolated = reading.isolated.iter().find(|(place, binding, _)| {
+            place.as_ref() == root.map(|root| &root.root) && binding == &target.binding
+        });
+        let start = match (target.start, isolated) {
+            (_, Some((_, _, entry))) => {
+                let mut members = entry.members().clone();
+                members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
+                CodexProbedServerStart::Sent(members)
+            }
+            (McpProbeStart::LoadedByProvider | McpProbeStart::SwitchedOnByName, None) => {
                 // A place whose read did not find it loaded starts it as its declaration says.
                 let is_switched_on = find_loaded_switch(reading, root, &target.binding)
                     .unwrap_or(target.start == McpProbeStart::LoadedByProvider);
@@ -129,7 +137,7 @@ pub(crate) fn plan_codex_mcp_probe(
                     CodexProbedServerStart::SwitchedOnByName
                 }
             }
-            McpProbeStart::DeclarationSent
+            (McpProbeStart::DeclarationSent, None)
                 if matches!(target.binding, McpServerBindingRef::Local { .. }) =>
             {
                 let Some((_, entry)) = private
@@ -142,7 +150,7 @@ pub(crate) fn plan_codex_mcp_probe(
                 members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
                 CodexProbedServerStart::Sent(members)
             }
-            McpProbeStart::DeclarationSent => {
+            (McpProbeStart::DeclarationSent, None) => {
                 let Some(plugin_server) = plugin_server else {
                     tracing::warn!(
                         server = %target.binding.server_name().as_str(),
@@ -160,7 +168,7 @@ pub(crate) fn plan_codex_mcp_probe(
                 is_kept_out(reading, root, target.binding.server_name())
             }
         };
-        // Never merge a private entry's credentials with a different transport at the site.
+        // Each whole transport gets a fresh key when Codex would otherwise merge it.
         let mut wire_name = target.binding.server_name().clone();
         if matches!(start, CodexProbedServerStart::Sent(_))
             && (reading.declarations.iter().any(|decl| {

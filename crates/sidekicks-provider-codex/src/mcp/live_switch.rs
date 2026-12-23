@@ -155,6 +155,12 @@ pub(crate) fn report_codex_servers_switched_off(record: &CodexSessionRecord) {
     let settings = &record.thread_settings;
     let repository_root = codex_repository_root(&settings.profile_folders);
     for server_name in record.mcp_server_startups.server_names() {
+        if record
+            .mcp_proxy()
+            .is_some_and(|proxy| lock(&proxy.bindings).contains_key(server_name))
+        {
+            continue;
+        }
         if !is_run_by_codex_table(
             &settings.tool_servers,
             repository_root,

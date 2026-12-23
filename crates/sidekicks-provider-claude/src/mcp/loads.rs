@@ -1,5 +1,5 @@
 //! The declarations a running process actually loaded, or a fresh reading on explicit refresh.
-//! Only names, scopes and switches survive a read. Policy entries and credentials do not.
+//! Only names, scopes and switches survive a read. Credentials stay with the process.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -21,6 +21,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpFailedAccount, McpProbeReading, McpProbeScope,
 };
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_provider::wsl::GuestHome;
@@ -35,9 +36,11 @@ use crate::mcp::connectors::is_connector_row;
 use crate::mcp::machine_probe::{ClaudeMcpProbeProcessRequest, loaded_statuses};
 use crate::mcp::organization::is_organization_row;
 use crate::mcp::precedence::ClaudeMcpAccountServers;
+use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeSettingsReply, POLICY_SETTINGS_SOURCE,
+    ClaudeControlRequest, ClaudeSettingsReply, FLAG_SETTINGS_SOURCE, LOCAL_SETTINGS_SOURCE,
+    POLICY_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
 };
 use crate::session::transport::mcp_status::{
     ClaudeMcpServerStatus, ClaudeMcpServerStatusRow, ClaudeMcpStatusReply,
@@ -57,13 +60,69 @@ pub(crate) struct ClaudeMcpRestrictions {
     /// Whether the provider attributed any of these settings to organization policy.
     pub(crate) has_organization_policy: bool,
     sources: Option<Sha256Hex>,
+    grants: Option<Arc<ToolGrants>>,
     /// The names skipped by config validation in this process.
     pub(crate) invalid: Vec<String>,
     /// Project-file declarations Claude Code rejected.
     pub(crate) rejected: Vec<McpServerName>,
 }
 
+// Keep just the MCP names, so a shared setting cannot silently supply a missing grant.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ToolGrants {
+    project: Vec<String>,
+    personal: Vec<String>,
+}
+
+impl ToolGrants {
+    fn record(&mut self, source: &str, settings: &Map<String, Value>) {
+        let names = match source {
+            PROJECT_SETTINGS_SOURCE => &mut self.project,
+            USER_SETTINGS_SOURCE
+            | LOCAL_SETTINGS_SOURCE
+            | POLICY_SETTINGS_SOURCE
+            | FLAG_SETTINGS_SOURCE => &mut self.personal,
+            _ => return,
+        };
+        names.extend(
+            settings
+                .get("permissions")
+                .and_then(|permissions| permissions.get("allow"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|name| name.starts_with(TOOL_SERVER_TOOL_PREFIX))
+                .map(str::to_owned),
+        );
+    }
+}
+
 impl ClaudeMcpRestrictions {
+    /// Whether the shared settings alone could pre-approve this call. Claude Code supplies
+    /// the delivered spelling, including any changes it made to the tool's own name.
+    pub(crate) fn needs_tool_approval(&self, server: &str, delivered: Option<&str>) -> bool {
+        let Some(grants) = &self.grants else {
+            return true;
+        };
+        if grants.project.is_empty() {
+            return false;
+        }
+        let Some(delivered) = delivered else {
+            return true;
+        };
+        let server = compose_claude_tool_server_name(server);
+        let applies = |grant: &String| {
+            grant == delivered
+                || grant
+                    .strip_prefix(TOOL_SERVER_TOOL_PREFIX)
+                    .is_some_and(|name| {
+                        name == "*" || name.strip_suffix("__*").unwrap_or(name) == server
+                    })
+        };
+        grants.project.iter().any(applies) && !grants.personal.iter().any(applies)
+    }
+
     /// Reads the provider's answer for this process, with no merging of settings files.
     pub(crate) fn read(reply: &ClaudeSettingsReply) -> Self {
         let Some(settings) = reply.effective.as_ref() else {
@@ -71,6 +130,7 @@ impl ClaudeMcpRestrictions {
         };
         const LISTS: [&str; 2] = ["allowedMcpServers", "deniedMcpServers"];
         let mut has_organization_policy = false;
+        let mut grants = ToolGrants::default();
         let sources = reply
             .sources
             .as_ref()
@@ -80,6 +140,7 @@ impl ClaudeMcpRestrictions {
                 for source in sources {
                     let name = source.get("source")?.as_str()?;
                     let values = source.get("settings")?.as_object()?;
+                    grants.record(name, values);
                     let keys = LISTS.into_iter().chain([
                         "allowManagedMcpServersOnly",
                         "strictPluginOnlyCustomization",
@@ -97,6 +158,7 @@ impl ClaudeMcpRestrictions {
             }).ok()
             });
         Self {
+            grants: sources.as_ref().map(|_| Arc::new(grants)),
             sources,
             invalid: Vec::new(),
             has_organization_policy,

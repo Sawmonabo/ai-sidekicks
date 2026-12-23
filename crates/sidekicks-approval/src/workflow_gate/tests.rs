@@ -183,6 +183,7 @@ async fn a_wait_s_card_is_answered_through_its_wait() {
         .resolve(
             &approval(card),
             from_json(json!("device-1")),
+            None,
             held_by_a_live_call,
         )
         .await
@@ -215,6 +216,7 @@ async fn a_wait_s_card_is_answered_through_its_wait() {
             .resolve(
                 &approval(card),
                 from_json(json!("device-1")),
+                None,
                 held_by_a_live_call,
             )
             .await

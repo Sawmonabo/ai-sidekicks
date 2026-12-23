@@ -772,8 +772,7 @@ impl ClaudeSessionControls {
 /// the full id of the model it runs, in `working_directory` where one is given, its commands
 /// reaching `command_channel` where given. The session's own channel stays the session process's,
 /// since it admits only parties under that process, so a process given none runs its commands
-/// with no channel. It reports its MCP servers on no status leg, since its servers are the
-/// session's.
+/// with no channel. It reads the session's switches at launch without reporting status for it.
 pub(crate) fn one_turn_legs(
     live: &LiveClaudeSession,
     working_directory: Option<std::path::PathBuf>,
@@ -790,7 +789,6 @@ pub(crate) fn one_turn_legs(
         advisor: settings.advisor,
         output_style: settings.output_style,
         working_directory: working_directory.unwrap_or_else(|| legs.working_directory.clone()),
-        on_mcp_server_status: None,
         ..legs.clone()
     }
     .at_auto_memory(auto_memory, PathRules::NATIVE)

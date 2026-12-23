@@ -24,7 +24,7 @@ use crate::engine::ports::tool_call::{
 };
 use crate::kinds::StepFailure;
 use crate::kinds::items::{attach, data_item, item_kind, publish};
-use crate::runs::step_action::{McpToolAnnotations, StepAction};
+use crate::runs::step_action::StepAction;
 
 /// An agent may use this binding through the tool output instead of running a main step.
 pub(crate) const KIND: &str = "developer.mcpTool";
@@ -104,20 +104,16 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     {
         return output(context, end).await;
     }
-    let approval_mode = tokio::select! {
+    let approval = tokio::select! {
         ()=context.cancel.cancelled()=>return Err(failed("The tool call was canceled.")),
-        answer=context.tool_calls.approval_mode(target)=>answer.map_err(failed)?,
+        answer=context.tool_calls.read_approval(target)=>answer.map_err(failed)?,
     };
     context
         .approve(StepAction::McpCall {
             binding: binding.binding.clone(),
             tool: call.tool.clone(),
-            approval_mode,
-            annotations: McpToolAnnotations {
-                read_only_hint: None,
-                destructive_hint: None,
-                open_world_hint: None,
-            },
+            approval_mode: approval.mode,
+            annotations: approval.annotations,
         })
         .await?;
     let dispatch = context.tool_calls.call_tool(call, target);

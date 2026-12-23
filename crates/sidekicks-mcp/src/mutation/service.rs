@@ -411,7 +411,8 @@ impl McpMutationParts {
         &self,
         binding: &McpServerBindingRef,
     ) -> Result<McpProviderDeclarations, McpRefusal> {
-        self.inventory
+        let read = self
+            .inventory
             .read_declarations(binding.provider())
             .await
             .map_err(|error| {
@@ -424,7 +425,9 @@ impl McpMutationParts {
                     binding: Box::new(binding.clone()),
                     words: McpWriteFailureWords::service(DECLARATIONS_UNREAD_WORDS),
                 }
-            })
+            })?;
+        self.inventory.check_binding(binding, &read.unread).await?;
+        Ok(read)
     }
 
     // `binding`'s inventory row as it now stands, or as `landing`'s row will leave it; refused as

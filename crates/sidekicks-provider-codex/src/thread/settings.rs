@@ -18,7 +18,6 @@ use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, SessionToolServer, SubagentPolicy,
 };
-use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::app_server_protocol::{
@@ -535,7 +534,7 @@ fn compose_thread_config(
             config.insert("agents".to_owned(), roles);
         }
     }
-    let hooks = settings.hook_rows(mcp_servers.contains_key(DAEMON_HOOKS_TOOL_SERVER_NAME));
+    let hooks = settings.hook_rows(hook_rows::sends_codex_daemon_hook_rows(&mcp_servers));
     if !hooks.is_empty() {
         config.insert(
             hook_rows::HOOKS_KEY.to_owned(),

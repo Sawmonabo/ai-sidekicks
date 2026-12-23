@@ -143,8 +143,7 @@ impl ProviderSessions {
         binding_id: RuntimeBindingId,
         lead: Option<SessionLead>,
     ) -> Result<ComposedResume, ProviderSessionError> {
-        // The resume runs on the account the leg ran on, with the tool servers it stored, both read
-        // back from its spawn record; a switch keeps that set current, so none is composed afresh.
+        // Resolve the stored switches against this leg's account and current project.
         let is_targeted = lead.is_some();
         let mut opening = self
             .compose(
@@ -188,6 +187,7 @@ impl ProviderSessions {
             kept_schedules,
             live_runs,
         )?;
+        params.tool_servers = opening.create_params.tool_servers;
         if is_targeted {
             params.output_speed = opening.create_params.output_speed;
         }

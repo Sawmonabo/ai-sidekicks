@@ -24,6 +24,7 @@ use tokio::sync::Notify;
 
 use crate::hooks::call_checks::CodexHookCallRun;
 use crate::hooks::pause::PauseState;
+use crate::permission_level::CodexApprovalPolicy;
 use crate::session::state::CodexSessionRecord;
 use crate::tools::CodexBuiltInAccess;
 
@@ -45,6 +46,8 @@ pub(crate) struct CodexRunBinding {
 /// helper's end can say it is that interrupt's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHelperRoute {
+    /// The conversation's approval policy when this helper started.
+    pub(crate) approval_policy: CodexApprovalPolicy,
     /// The session the helper runs in.
     pub(crate) session_id: SessionId,
     /// The helper's own conversation, which its turns run on.
@@ -231,6 +234,7 @@ impl CodexRunRoutes {
             (
                 record.thread_id.clone(),
                 CodexHookCallRun {
+                    approval_policy: record.approval_policy(),
                     session_id: record.session_id,
                     run_id,
                     tools,
@@ -257,6 +261,7 @@ impl CodexRunRoutes {
         let routes = self.lock();
         if let Some((run_id, route)) = routes.helper_on(session_id, thread_id) {
             return Some(CodexHookCallRun {
+                approval_policy: route.approval_policy,
                 session_id,
                 run_id,
                 tools: route.tools,

@@ -37,11 +37,12 @@ pub(crate) mod trust;
 mod write;
 
 pub(crate) use self::compose::{ENV_MEMBER, HEADERS_MEMBER, compose_claude_mcp_entry};
+pub(crate) use self::edit::{ClaudeSwitchChange, edit_claude_project_switch_offs};
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
 pub(crate) use self::project_key::resolve_claude_config_project_key;
 pub(crate) use self::session_tool_servers::{
-    ClaudeProjectToolServers, list_claude_session_config_homes, mirror_claude_switch_offs,
-    read_claude_project_switch_offs, read_claude_session_tool_servers,
+    ClaudeProjectToolServers, list_claude_session_config_homes, read_claude_project_switch_offs,
+    read_claude_session_tool_servers, record_unread_switches,
 };
 
 /// The settings key naming a project's `.mcp.json` servers its sessions refuse.
@@ -206,9 +207,6 @@ pub(super) enum Tolerated<T> {
 // A file's `mcpServers` map, by server name.
 type ClaudeServerMap = Tolerated<BTreeMap<String, Tolerated<ClaudeServerEntry>>>;
 
-// A list of server names.
-type ClaudeNameList = Tolerated<Vec<Tolerated<String>>>;
-
 // The parts of `.claude.json` the read takes; Claude Code keeps much else there.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,23 +214,7 @@ struct ClaudePersonConfigFile {
     #[serde(default)]
     mcp_servers: ClaudeServerMap,
     #[serde(default)]
-    projects: Tolerated<BTreeMap<String, Tolerated<ClaudeProjectEntry>>>,
-}
-
-// One project's entry in `.claude.json`, keyed by its root.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the fields name the file's own members"
-)]
-struct ClaudeProjectEntry {
-    #[serde(default)]
-    mcp_servers: ClaudeServerMap,
-    #[serde(default)]
-    disabled_mcp_servers: ClaudeNameList,
-    #[serde(default)]
-    disabled_mcpjson_servers: ClaudeNameList,
+    projects: Tolerated<BTreeMap<String, Tolerated<ClaudeMcpServersFile>>>,
 }
 
 // A file holding servers under `mcpServers`: a project's or a plugin's `.mcp.json`, or a plugin's
@@ -386,17 +368,6 @@ impl<T> Tolerated<T> {
     }
 }
 
-impl ClaudePersonConfigFile {
-    // The entry the file holds for the project filed under `project_key`, where it is of the
-    // expected shape.
-    fn project(&self, project_key: &str) -> Option<&ClaudeProjectEntry> {
-        self.projects
-            .read()
-            .and_then(|projects| projects.get(project_key))
-            .and_then(Tolerated::read)
-    }
-}
-
 // The value at `keys` in `value`, each key a member of the object before it; `None` where one is
 // missing.
 fn value_at<'value>(value: &'value Value, keys: &[impl AsRef<str>]) -> Option<&'value Value> {
@@ -476,15 +447,6 @@ pub(super) async fn read_plugin_file<File: DeserializeOwned>(path: &Path) -> Opt
         );
         None
     })
-}
-
-// The names of `list`, as Claude Code wrote them; an entry that is not a string is skipped.
-fn read_raw_names(list: &ClaudeNameList) -> Vec<String> {
-    list.read()
-        .into_iter()
-        .flatten()
-        .filter_map(|name| name.read().cloned())
-        .collect()
 }
 
 // Keep a named declaration even if the driver has no form for its transport.

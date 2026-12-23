@@ -50,6 +50,8 @@ pub(super) struct CodexResumedThread {
     pub(super) newest_turn_id: Option<String>,
     /// Whether the session held the conversation on the service before the resume.
     pub(super) was_held: bool,
+    /// Which hook route the accepted resume left available to helpers.
+    pub(super) has_daemon_hook_rows: bool,
     /// Where the conversation stands, as the reply reads it.
     pub(super) status: Option<CodexThreadStatus>,
     /// The tier the reply declares.
@@ -128,9 +130,15 @@ impl CodexSessionRecord {
             |mut loaded| {
                 let page = page.clone();
                 async move {
-                    let table =
-                        compose_codex_call_table(services, service, settings, servers, &mut loaded)
-                            .await?;
+                    let table = compose_codex_call_table(
+                        services,
+                        service,
+                        settings,
+                        &self.provider_account_id,
+                        servers,
+                        &mut loaded,
+                    )
+                    .await?;
                     let mut params = compose_reopen_params(
                         thread_id,
                         &settings.profile_folders,
@@ -182,10 +190,10 @@ pub(crate) async fn request_thread_resume(
 pub(super) async fn read_resumed_thread(
     record: &CodexSessionRecord,
     connection: &CodexAppServerConnection,
-    reply: &RawValue,
+    accepted: super::ResumeReply,
     was_held: bool,
-    profile_fallback: Option<CodexProfileFallback>,
 ) -> Result<CodexResumedThread, CodexError> {
+    let reply = &*accepted.reply;
     let mut listed_turns = read_codex_turns(connection, &record.thread_id).await?;
     let newest_turn = read_codex_resumed_newest_turn(reply);
     let newest_turn_id = newest_turn.as_ref().map(|newest| newest.id.clone());
@@ -200,11 +208,12 @@ pub(super) async fn read_resumed_thread(
         listed_turns,
         newest_turn_id,
         was_held,
+        has_daemon_hook_rows: accepted.has_daemon_hook_rows,
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: read_thread_reasoning_effort(reply),
         thread_paths: read_thread_paths(reply),
-        profile_fallback,
+        profile_fallback: accepted.fallback,
     })
 }
 

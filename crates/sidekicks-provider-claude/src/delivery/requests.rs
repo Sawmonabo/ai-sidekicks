@@ -470,7 +470,16 @@ impl ClaudeInboundRequests {
                     .get("mcp_server")
                     .and_then(|server| server.get("source"))
                     .and_then(Value::as_str);
-                let answer = session.live.mcp_tool_check(server, source, call_id);
+                let mode = read_non_empty_string(&input, "permission_mode")
+                    .and_then(|word| word.parse().ok())
+                    .unwrap_or_else(|| session.live.permission_mode.running());
+                let answer = session.live.mcp_tool_check(
+                    server,
+                    source,
+                    call_id,
+                    read_non_empty_string(&input, "tool_name"),
+                    mode,
+                );
                 self.answer(session, request_id, &answer).await;
             }
             Some(RegisteredHook::QuestionBridge) => {

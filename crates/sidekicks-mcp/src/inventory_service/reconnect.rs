@@ -193,6 +193,10 @@ impl McpInventoryService {
         });
         if row.own_switch() != Some(true)
             || disabled
+            || self
+                .sources
+                .attribution
+                .is_disabled_at(binding, root.as_ref())
             || runtime.provider_name != *binding.provider()
             || declared_root(binding).is_some_and(|project| Some(&project) != root.as_ref())
             || matches!(binding,McpServerBindingRef::Connector{scope_ref,..} if scope_ref!=account)

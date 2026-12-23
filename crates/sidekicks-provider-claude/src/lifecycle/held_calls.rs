@@ -336,7 +336,7 @@ impl ClaudeDriver {
         };
         let spawn_config = leg.spawn_config;
         let account = spawn_config.provider_account_id;
-        let legs = match compose_resting_legs(
+        let mut legs = match compose_resting_legs(
             &self.sources,
             session_id,
             account.clone(),
@@ -358,6 +358,25 @@ impl ClaudeDriver {
                 return kept;
             }
         };
+        // Even a resume that only stops surviving tasks must honor the session's server switches.
+        let switches = async {
+            self.parts()?
+                .restarts
+                .open_relaunch_legs(session_id, leg.id, false)
+                .await
+        }
+        .await;
+        match switches {
+            Ok(services) => legs.on_mcp_server_status = services.on_mcp_server_status,
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the surviving tasks could not be resumed with the session's server switches"
+                );
+                return kept;
+            }
+        }
         // The process names the daemon's in-process servers, so a task on one of them is restored
         // and stopped; it offers no callback tool, and its binding refuses a stray call.
         let host = match self.sources.ports.callback_tool_host.require_port() {

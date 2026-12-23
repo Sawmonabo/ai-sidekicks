@@ -2,6 +2,7 @@
 //! members, and clearing overrides preserves unrelated fields under every tool.
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_provider::driver::mcp_server::write::{
     McpNativeToolSettings, McpServerEntry, McpServerWriteRefusal, McpToolBaseline,
@@ -17,9 +18,13 @@ use super::server_entry::{
 pub(crate) struct CodexToolSettings;
 
 impl McpNativeToolSettings for CodexToolSettings {
-    fn mcp_tool_baseline(&self, entry: &McpServerEntry) -> Option<McpToolBaseline> {
+    fn mcp_tool_baseline(
+        &self,
+        binding: &McpServerBindingRef,
+        entry: &McpServerEntry,
+    ) -> Option<McpToolBaseline> {
         let raw = entry.members();
-        let defaults = read_codex_server_entry(&Value::Object(raw.clone()))?.tool_defaults;
+        let defaults = read_codex_server_entry(&Value::Object(raw.clone()), binding)?.tool_defaults;
         let mut members = Map::new();
         for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
             if let Some(Value::Array(list)) = raw.get(key) {

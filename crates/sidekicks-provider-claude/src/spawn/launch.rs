@@ -85,6 +85,9 @@ pub(crate) enum ClaudeLaunchError {
     /// The file the process reads its project's tool servers from could not be written.
     #[error("the file of the Claude Code process's project tool servers could not be written")]
     ToolServersFile(#[source] io::Error),
+    /// A managed process cannot start in strict mode after a failed read.
+    #[error("Claude Code's tool server switches could not be read")]
+    ServerSwitches(#[source] io::Error),
     /// The process's own telemetry token could not be minted.
     #[error("the Claude Code process's telemetry token could not be minted")]
     TelemetryBearer(#[source] getrandom::Error),
@@ -353,6 +356,7 @@ impl From<ClaudeLaunchError> for DriverError {
             | ClaudeLaunchError::MemoryLink(_)
             | ClaudeLaunchError::SettingsFile(_)
             | ClaudeLaunchError::ToolServersFile(_)
+            | ClaudeLaunchError::ServerSwitches(_)
             | ClaudeLaunchError::TelemetryBearer(_)
             | ClaudeLaunchError::ControlOnlyFolder(_)
             | ClaudeLaunchError::Settings(_)

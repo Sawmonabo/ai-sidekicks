@@ -150,7 +150,7 @@ impl SignInTargetReads {
         };
         let provider = binding.provider();
         // The inventory lists each account's connectors too, so a connector is looked up here.
-        let (declaration, accounts) = self.find_declaration(binding).await?;
+        let (declaration, accounts, provider_accounts) = self.find_declaration(binding).await?;
         let settings = declaration.sign_in_settings;
         // Checked before every other check, the entry's read among them, which reads the owner's
         // secret and may run the administrator's helper.
@@ -179,7 +179,6 @@ impl SignInTargetReads {
                 McpServerSignInUnsupportedReason::NotReachedAtAddress,
             ));
         }
-        let provider_accounts = self.read_provider_accounts().await?;
         let root = declared_root(binding);
         let check = |account| {
             crate::binding::check_policy(binding, &declaration.kept_out_by, root.as_ref(), account)
@@ -303,6 +302,7 @@ impl SignInTargetReads {
     pub(super) async fn read_sign_out_address(
         &self,
         declaration: &McpServerDeclaration,
+        provider_accounts: &ProviderAccounts,
     ) -> Result<Option<McpServerAddress>, HandlerError> {
         let binding = &declaration.binding;
         let refused = |refusal: McpRefusal| HandlerError::Refused(refusal.into());
@@ -331,9 +331,8 @@ impl SignInTargetReads {
             ),
             McpServerConfigView::Http { .. } | McpServerConfigView::Sse { .. } => {
                 let driver = self.providers.lookup(binding.provider())?;
-                let provider_accounts = self.read_provider_accounts().await?;
                 match self
-                    .read_address(driver.as_ref(), binding, &provider_accounts)
+                    .read_address(driver.as_ref(), binding, provider_accounts)
                     .await?
                 {
                     Ok(McpServerAddressReading::Declared(address)) => Ok(Some(address)),
@@ -349,14 +348,42 @@ impl SignInTargetReads {
     pub(super) async fn find_declaration(
         &self,
         binding: &McpServerBindingRef,
-    ) -> Result<(McpServerDeclaration, Vec<ProviderAccountId>), HandlerError> {
-        let read = self.inventory.read_declarations(binding.provider()).await?;
+    ) -> Result<
+        (
+            McpServerDeclaration,
+            Vec<ProviderAccountId>,
+            ProviderAccounts,
+        ),
+        HandlerError,
+    > {
+        let mut read = self.inventory.read_declarations(binding.provider()).await?;
+        let provider_accounts = self.read_provider_accounts().await?;
+        read.unread
+            .check_binding(binding, provider_accounts.get(binding.provider()))
+            .map_err(|reason| HandlerError::Refused(reason.into()))?;
         if let Some(declaration) = read
             .declarations
             .into_iter()
             .find(|declaration| declaration.binding == *binding)
         {
-            return Ok((declaration, read.accounts));
+            // An account without a policy answer cannot authorize a shared sign-in.
+            let had_accounts = !read.accounts.is_empty();
+            read.accounts.retain(|id| {
+                !read
+                    .unread
+                    .accounts
+                    .iter()
+                    .any(|failed| &failed.provider_account_id == id)
+            });
+            if had_accounts && read.accounts.is_empty() {
+                return Err(HandlerError::Refused(
+                    McpRefusal::ServerConfigUnreadable {
+                        binding: Box::new(binding.clone()),
+                    }
+                    .into(),
+                ));
+            }
+            return Ok((declaration, read.accounts, provider_accounts));
         }
         Err(HandlerError::Refused(
             read.unread.refuse_unlisted(binding).into(),
@@ -562,7 +589,7 @@ impl SignInTargetReads {
     }
 
     // Each registered provider's current account; a provider with none is left out.
-    pub(super) async fn read_provider_accounts(&self) -> Result<ProviderAccounts, HandlerError> {
+    async fn read_provider_accounts(&self) -> Result<ProviderAccounts, HandlerError> {
         let reader = self
             .provider_accounts
             .require_port()

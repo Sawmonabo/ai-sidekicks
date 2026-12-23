@@ -15,7 +15,7 @@ use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressReading, read_server_address};
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
-use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolHints};
+use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolAnnotations};
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
@@ -180,7 +180,7 @@ impl ClaudeMcpServerStatusRow {
                 listed.annotations = tool
                     .annotations
                     .as_ref()
-                    .and_then(|hints| serde_json::from_str::<McpToolHints>(hints.get()).ok())
+                    .and_then(|hints| serde_json::from_str::<McpToolAnnotations>(hints.get()).ok())
                     .unwrap_or_default();
                 Some(listed)
             })

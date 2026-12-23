@@ -2,12 +2,18 @@
 
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
+use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
-use sidekicks_provider::port::permission_ask::McpToolAsk;
+use sidekicks_provider::port::permission_ask::{
+    DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision,
+};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
+use crate::delivery::requests::answers::compose_pre_tool_use_allow;
+use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::declarations::ClaudeInboundFrameObservation;
 
 impl LiveClaudeSession {
@@ -70,20 +76,21 @@ impl LiveClaudeSession {
         let fronted = self.fronted_status(&readings, &server_name);
         // Never let the native copy answer for the signed-in one or a retired SDK copy run.
         let wrong_source = (source == Some("sdk")) != fronted.is_some();
-        let switched_off = readings.last_readings.get(name) == Some(&McpServerReading::SwitchedOff);
-        let annotations = fronted
-            .as_ref()
-            .and_then(|status| status.tools.as_ref())
-            .or_else(|| readings.tools.get(&server_name))
+        let switched_off = readings.blocked_for_runs.contains(&server_name)
+            || readings.last_readings.get(name) == Some(&McpServerReading::SwitchedOff);
+        let tools = match &fronted {
+            Some(status) => status.tools.as_ref(),
+            None => readings.tools.get(&server_name),
+        };
+        let annotations = tools
             .and_then(|tools| {
                 tools
                     .iter()
                     .find(|tool| Some(&tool.name) == tool_name.as_ref())
             })
             .map_or_default(|tool| tool.annotations);
-        let unresolved = binding.is_none()
-            || readings.overrides.is_none()
-            || (tool_name.is_none() && overrides.is_some());
+        let unresolved =
+            readings.overrides.is_none() || (tool_name.is_none() && overrides.is_some());
         Some(McpToolAsk {
             binding,
             server_name,
@@ -102,27 +109,44 @@ impl LiveClaudeSession {
         })
     }
 
-    /// Routes an override through the approval gate even when a native allow would skip it.
+    /// Answers an override before the never-ask mode can refuse it. Other modes route the
+    /// override through the approval gate even when a native allow would skip it.
     pub(crate) fn mcp_tool_check(
         &self,
         server: Option<&str>,
         source: Option<&str>,
         call_id: Option<&str>,
+        delivered: Option<&str>,
+        mode: ClaudePermissionMode,
     ) -> Value {
         let Some(tool) = self.mcp_tool_ask(server, source, call_id) else {
             return json!({});
         };
-        if tool.enabled == Some(false) {
-            return json!({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": "This tool is switched off."
-            }});
+        let mut decision = tool.decision();
+        if decision == McpToolDecision::Provider
+            && mode != ClaudePermissionMode::BypassPermissions
+            && lock(&self.mcp_server_readings)
+                .restrictions
+                .needs_tool_approval(tool.server_name.as_str(), delivered)
+        {
+            decision = McpToolDecision::Ask;
         }
-        if tool.approval_mode.is_some() {
-            return json!({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "ask"
-            }});
-        }
-        json!({})
+        let refusal = match decision {
+            McpToolDecision::Provider => return json!({}),
+            McpToolDecision::Disabled => DISABLED_TOOL_REFUSAL,
+            McpToolDecision::Allow if mode == ClaudePermissionMode::DontAsk => {
+                return compose_pre_tool_use_allow(None);
+            }
+            McpToolDecision::Ask if mode == ClaudePermissionMode::DontAsk => ASKING_TOOL_REFUSAL,
+            McpToolDecision::Allow | McpToolDecision::Ask => {
+                return json!({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "ask"
+                }});
+            }
+        };
+        serde_json::to_value(ClaudeHookAnswer::Deny {
+            reason: refusal.to_owned(),
+        })
+        .expect("a hook refusal of strings always serializes")
     }
 }

@@ -9,15 +9,15 @@ use sidekicks_contracts::provider::id::ProviderId;
 
 use super::project_key::resolve_claude_config_project_key;
 use super::{
-    ClaudeMcpRoot, ClaudeMcpRootConfig, ClaudeMcpServersFile, ClaudeProjectEntry, ClaudeRootRead,
-    SERVERS_FILE, Tolerated, is_refused, read_json_file_naming_failure, read_servers,
+    ClaudeMcpRoot, ClaudeMcpRootConfig, ClaudeMcpServersFile, ClaudeRootRead, SERVERS_FILE,
+    Tolerated, is_refused, read_json_file_naming_failure, read_servers,
 };
 
 /// Reads a project's declarations and private config entries without merging settings.
 pub(super) async fn read_claude_mcp_root(
     root: &ClaudeMcpRoot,
     provider: &ProviderId,
-    projects: Option<&BTreeMap<String, Tolerated<ClaudeProjectEntry>>>,
+    projects: Option<&BTreeMap<String, Tolerated<ClaudeMcpServersFile>>>,
 ) -> ClaudeMcpRootConfig {
     // A missing file key cannot invalidate the provider's report at this root.
     let project_key = resolve_claude_config_project_key(&root.folder.to_string_lossy())

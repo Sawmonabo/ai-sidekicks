@@ -3,15 +3,8 @@
 
 use std::sync::Arc;
 
-use crate::binding::declared_root;
-use crate::client::connection::McpServerConnection;
-use crate::client::connection::standing::{McpConnectionAbsence, McpStandingConnection};
-use crate::command_receipts::read_step_receipt;
-use crate::inventory_service::McpInventoryService;
-use crate::sign_in::service::SignInService;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::mcp::server::McpApprovalMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::mcp_server::resources::McpServerLaunch;
@@ -22,17 +15,23 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_workflow::engine::ports::PortError;
-use sidekicks_workflow::engine::ports::tool_call::StepToolTarget;
-use sidekicks_workflow::engine::ports::tool_call::ToolCommandId;
-use sidekicks_workflow::engine::ports::tool_call::{StepToolCall, StepToolCallEnd, StepToolCaller};
+use sidekicks_workflow::engine::ports::tool_call::{
+    StepToolApproval, StepToolCall, StepToolCallEnd, StepToolCaller, StepToolTarget, ToolCommandId,
+};
 use sidekicks_workflow::secrets::redaction::RunRedaction;
 use tokio::sync::watch;
 
+use crate::binding::declared_root;
 use crate::client::McpClient;
+use crate::client::connection::McpServerConnection;
+use crate::client::connection::standing::{McpConnectionAbsence, McpStandingConnection};
 use crate::client::dispatch::{
     McpCallCompletionError, McpDispatchedCall, McpToolDispatch, McpToolDispatchError,
 };
 use crate::client::tasks::{McpTaskContact, McpTaskDispatchIdentity, McpToolCall, McpToolCallEnd};
+use crate::command_receipts::read_step_receipt;
+use crate::inventory_service::McpInventoryService;
+use crate::sign_in::service::SignInService;
 
 /// Calls the tools workflow steps call: each over its session's standing connection to the
 /// server, through the daemon's one dispatch, its end written before it returns.
@@ -249,11 +248,11 @@ impl WorkflowTools {
 }
 
 impl StepToolCaller for WorkflowTools {
-    fn approval_mode<'call>(
+    fn read_approval<'call>(
         &'call self,
         target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<McpApprovalMode, PortError>> {
-        self.inventory.workflow_tool_mode(target).boxed()
+    ) -> BoxFuture<'call, Result<StepToolApproval, PortError>> {
+        self.inventory.workflow_tool_approval(target).boxed()
     }
 
     fn call_tool<'call>(
@@ -298,7 +297,7 @@ impl StepToolCaller for WorkflowTools {
                 .as_ref()
                 .is_some_and(|task| task.endpoint.is_address())
             {
-                self.approval_mode(target).await?;
+                self.read_approval(target).await?;
                 if let Some(end) = self.ensure_open(call, target).await? {
                     return Ok(Some(end));
                 }

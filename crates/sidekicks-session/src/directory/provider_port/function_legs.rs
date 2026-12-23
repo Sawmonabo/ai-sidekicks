@@ -29,7 +29,8 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolOverrides,
     SessionSwitchOffs,
 };
-use sidekicks_provider::driver::session_control::SessionToolServer;
+use sidekicks_provider::driver::ports::SessionRelaunchListener;
+use sidekicks_provider::driver::session_control::{DriverResumeResult, SessionToolServer};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -58,6 +59,7 @@ struct ReportedToolServerKeeper {
     pool: Arc<DatabaseReadPool>,
     tool_servers: Arc<McpSessionToolServers>,
     provider: ProviderId,
+    root: Option<AttachedProjectRoot>,
     binding_id: RuntimeBindingId,
     kept: OnceLock<watch::Sender<Vec<ReportedToolServer>>>,
 }
@@ -102,6 +104,7 @@ impl SessionDirectoryProviderPort {
         let tracker = Arc::clone(&self.deps.mcp_status);
         let store = Arc::clone(self.deps.binding_cursors.binding_store());
         let pool = Arc::clone(&self.deps.pool);
+        let root = root.cloned();
         let composer = Arc::clone(&self.deps.mcp_tool_servers);
         Ok(Arc::new(move |binding_id| ResumeFunctionLegs {
             on_mcp_server_status: Some(Arc::new(ReportedToolServerKeeper {
@@ -117,6 +120,7 @@ impl SessionDirectoryProviderPort {
                 pool: Arc::clone(&pool),
                 tool_servers: Arc::clone(&composer),
                 provider: provider.clone(),
+                root: root.clone(),
                 binding_id: binding_id.clone(),
                 kept: OnceLock::new(),
             })),
@@ -199,8 +203,28 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
         self.producer.project_root()
     }
 
+    fn resolved_server_bindings(&self) -> HashMap<McpServerName, McpServerBindingRef> {
+        self.producer.resolved_server_bindings()
+    }
+
     fn replace_reported_bindings(&self, bindings: HashMap<McpServerName, McpServerBindingRef>) {
         self.producer.replace_reported_bindings(bindings);
+    }
+
+    fn session_tool_servers(
+        &self,
+        account: sidekicks_contracts::provider::account::record::ProviderAccountId,
+        saved: Vec<SessionToolServer>,
+    ) -> BoxFuture<'static, Result<Vec<SessionToolServer>, String>> {
+        let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
+        let root = self.root.clone();
+        async move {
+            tool_servers
+                .compose(&provider, &account, root.as_ref(), &saved)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .boxed()
     }
 
     fn read_tool_overrides(
@@ -288,24 +312,69 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
         .boxed()
     }
 
-    // A read that fails is logged, and the process starts with the provider's own lists alone.
-    fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
+    fn read_servers_off_for_runs(
+        &self,
+    ) -> BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
         let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
         let unavailable = self.producer.read_servers_off_for_runs();
+        let root = self.root.clone();
         async move {
             let mut off = tool_servers
-                .read_off_for_runs(&provider)
+                .read_off_for_runs(&provider, root.as_ref())
                 .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        provider = provider.as_str(),
-                        "the servers off for the app's runs could not be read for a process's start"
-                    );
-                    Vec::new()
-                });
-            off.extend(unavailable.await);
-            off
+                .map_err(|error| error.to_string())?;
+            off.extend(unavailable.await?);
+            Ok(off)
+        }
+        .boxed()
+    }
+}
+
+impl SessionRelaunchListener for SessionDirectoryProviderPort {
+    /// Opens the binding's cursor where the session's leg's stands and keeps it, with that leg,
+    /// for the relaunch's result, and answers the binding's function legs, composed as an
+    /// opening's are. Fails as the reads or the cursor's open fail.
+    fn open_relaunch_binding(
+        &self,
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+    ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.open_relaunch(session_id, binding_id)
+                .await
+                .map_err(Into::into)
+        }
+        .boxed()
+    }
+
+    /// Answers the binding's function legs, composed as an opening's are, with no cursor opened.
+    /// Fails as the reads fail.
+    fn open_relaunch_legs(
+        &self,
+        session_id: SessionId,
+        binding_id: RuntimeBindingId,
+    ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.compose_relaunch_legs(session_id, binding_id)
+                .await
+                .map_err(Into::into)
+        }
+        .boxed()
+    }
+
+    /// A failed relaunch is logged and its opened cursor forgotten; a resumed one's binding is
+    /// recorded on the leg its opening continued, else on the session's leg as it stands, the
+    /// conversation that leg ran on recorded as left when the provider continued it in a new one.
+    /// Fails for a session with no leg, and as the cursor's open or the row's write fails.
+    fn session_relaunched(
+        &self,
+        session_id: SessionId,
+        result: DriverResumeResult,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.record_relaunch(session_id, result)
+                .await
+                .map_err(Into::into)
         }
         .boxed()
     }

@@ -3,8 +3,14 @@
 
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::requests::McpConfigFile;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::account::resolver::select_current_account;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::mcp_server::read::{McpFailedAccount, McpFailedRoot};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 
+use super::McpInventoryService;
+use crate::binding::declared_root;
 use crate::errors::McpRefusal;
 
 /// What part of one provider's MCP config a read could not take: the roots read in part, the
@@ -20,6 +26,31 @@ pub(crate) struct McpUnreadConfig {
 }
 
 impl McpUnreadConfig {
+    /// A listed entry can still lack its project's or account's policy and sign-in state.
+    pub(crate) fn check_binding(
+        &self,
+        binding: &McpServerBindingRef,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<(), McpRefusal> {
+        let account = if let McpServerBindingRef::Connector { scope_ref, .. } = binding {
+            Some(scope_ref)
+        } else {
+            account
+        };
+        if self
+            .accounts
+            .iter()
+            .any(|failed| Some(&failed.provider_account_id) == account)
+            || declared_root(binding)
+                .is_some_and(|root| self.roots.iter().any(|failed| failed.root == root))
+        {
+            return Err(McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(binding.clone()),
+            });
+        }
+        Ok(())
+    }
+
     /// Whether the part the read could not take may declare `binding`: its root, for a `project`
     /// binding; its root or the person's own file, for a `local` one; the person's own file, for
     /// a `user` one; its account's servers, for a connector; the administrator's file or any
@@ -66,5 +97,36 @@ impl McpUnreadConfig {
                 binding: binding_box,
             }
         }
+    }
+}
+
+impl McpInventoryService {
+    /// Checks a change against the affected account even if another account listed the server.
+    pub(crate) async fn check_binding(
+        &self,
+        binding: &McpServerBindingRef,
+        unread: &McpUnreadConfig,
+    ) -> Result<(), McpRefusal> {
+        if unread.accounts.is_empty() || matches!(binding, McpServerBindingRef::Connector { .. }) {
+            return unread.check_binding(binding, None);
+        }
+        let provider = binding.provider().clone();
+        let selected = self
+            .sources
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                select_current_account(connection, &provider)
+                    .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+            })
+            .await
+            .map_err(|error| McpRefusal::BindingStoreUnavailable {
+                cause: None,
+                source: Some(error),
+            })?;
+        let account = match &selected {
+            CurrentProviderAccount::Current(account) => Some(account),
+            CurrentProviderAccount::NoneRegistered => None,
+        };
+        unread.check_binding(binding, account)
     }
 }

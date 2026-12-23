@@ -133,7 +133,7 @@ pub(super) struct CodexServerEntryReader<'sources> {
 // What a sign-in reads of the person's merged config at one folder: the servers it declares,
 // `None` where it declares none, and the global callback settings.
 struct CodexSignInConfig {
-    servers: Option<Map<String, Value>>,
+    servers: super::session_table::CodexLoadedServers,
     callback_settings: CodexCallbackSettings,
 }
 
@@ -403,7 +403,6 @@ impl<'sources> CodexServerEntryReader<'sources> {
         binding: &McpServerBindingRef,
         root_folder: Option<&Path>,
     ) -> Result<Option<Map<String, Value>>, DriverError> {
-        let name = binding.server_name();
         let entry = match binding {
             McpServerBindingRef::Connector { .. } => {
                 return Err(DriverError::from(NoPersonServerEntry {
@@ -447,10 +446,8 @@ impl<'sources> CodexServerEntryReader<'sources> {
                 .read_config(binding, root_folder)
                 .await?
                 .servers
-                .as_ref()
-                .and_then(|servers| servers.get(name.as_str()))
-                .and_then(Value::as_object)
-                .cloned(),
+                .selected_entry(binding)
+                .map(|entry| entry.members().clone()),
         };
         Ok(entry.map(|mut entry| {
             entry.remove(ENTRY_SWITCH_MEMBER);
@@ -506,18 +503,20 @@ impl<'sources> CodexServerEntryReader<'sources> {
                     PersonalFolderRead::Config,
                     |service| async move {
                         let connection = service.connection()?;
-                        read_codex_config::<Map<String, Value>>(&connection, Some(folder), false)
+                        read_codex_config::<Map<String, Value>>(&connection, Some(folder), true)
                             .await
                     },
                 )
                 .await?;
             let config = CodexSignInConfig {
-                servers: read
-                    .config
-                    .get(MCP_SERVERS_KEY)
-                    .and_then(Value::as_object)
-                    .cloned(),
                 callback_settings: CodexCallbackSettings::read(&read.config),
+                servers: super::session_table::CodexLoadedServers::of_read(
+                    crate::config_read::CodexConfigRead {
+                        config: Value::Object(read.config),
+                        origins: read.origins,
+                        layers: read.layers,
+                    },
+                ),
             };
             self.configs.insert(key.clone(), config);
         }

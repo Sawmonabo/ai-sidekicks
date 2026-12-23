@@ -1,8 +1,8 @@
-//! The read of the person's own Codex MCP config: one `config/read` per attached root on the
-//! person's own Codex folder, each server's view taken from Codex's own merge, or from its own
+//! The read of the person's own Codex MCP config at home and at each attached root.
+//! Each server's view comes from Codex's own merge, or from its own
 //! layer where another binding takes its place, and its bindings from the layers that declare it,
-//! plus the servers of the plugins in the terminal's Codex folder. Every credential-bearing value is
-//! dropped at the read: a declaration keeps names only.
+//! plus the servers of the plugins in the terminal's Codex folder. Private inputs stay inside
+//! the read. Each declaration in the inventory keeps only the names of credentials.
 
 use std::path::{Path, PathBuf};
 
@@ -10,9 +10,14 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpRootReading, McpServerDeclaration, McpServerPolicy,
+    McpFailedAccount, McpFailedRoot, McpRootReading, McpServerDeclaration, McpServerPolicy,
+    McpSessionConfig,
 };
+use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::driver::mcp_server::write::McpServerEntry;
+use sidekicks_provider::driver::session_control::SessionToolServer;
 
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::mcp::config::attribution::{attribute_codex_mcp_servers, plugin_switch_origin};
@@ -46,23 +51,45 @@ pub(crate) struct CodexMcpConfigReading {
     pub(crate) declarations: Vec<McpServerDeclaration>,
     /// What the read found at each attached root, in the order the roots were given.
     pub(crate) roots: Vec<McpRootReading>,
+    /// Session candidates in the order the provider reports their layers.
+    pub(super) session_configs: Vec<McpSessionConfig>,
+    /// Layer fingerprints for the home and each successfully read project.
+    pub(super) config_versions: Vec<PolicyLocation>,
+    /// Roots whose configuration or policy could not be read.
+    pub(super) failed_roots: Vec<McpFailedRoot>,
+    /// Accounts whose policy could not be read.
+    pub(super) failed_accounts: Vec<McpFailedAccount>,
     /// Whether an administrator's layer on this computer declares any server.
     pub(crate) is_machine_managed: bool,
     /// Provider-wide policies reported by Codex.
     pub(crate) server_policy: McpServerPolicy,
     /// The transport each declaration's view declares, as Codex compares it with its requirements.
     pub(crate) transports: Vec<(McpServerBindingRef, CodexServerTransport)>,
+    /// Whole declarations whose transport would merge with another binding during a probe.
+    pub(super) isolated: Vec<(Option<PlacedPath>, McpServerBindingRef, McpServerEntry)>,
+    /// Servers declared above the conversation's own flags.
+    pub(super) legacy_managed: Vec<McpServerName>,
     /// The names of the servers a session at the person's home folder, in no attached root, never
     /// loads, since the requirements refuse them.
     pub(crate) home_kept_out_server_names: Vec<McpServerName>,
-    /// The plugins' servers Codex's requirements refuse when the probe sends them as entries of
-    /// its own config: those their plugin's list or the top-level list refuses.
+    /// Declarations Codex refuses when the probe sends their entries in its own config.
     pub(crate) refused_when_sent: Vec<McpServerBindingRef>,
     /// The binding each read's place loads under each name its config declares, and whether
     /// Codex's merge there switches it on.
     pub(crate) loaded_servers: Vec<CodexLoadedServer>,
     /// Where each configured plugin switch was set, for a server Codex reports off.
     pub(super) plugin_switch_origins: Vec<PluginSwitchOrigin>,
+}
+
+/// A native listing uses the same working folder and layers as its configuration read.
+#[derive(Clone, Debug)]
+pub(super) struct PolicyLocation {
+    /// The attached project or the user's home.
+    pub(super) root: Option<PlacedPath>,
+    /// The working folder passed to Codex.
+    pub(super) folder: PathBuf,
+    /// A fingerprint of this folder's layers, excluding their contents.
+    pub(super) version: blake3::Hash,
 }
 
 /// The config source of a server's switch at one read location.
@@ -76,8 +103,7 @@ pub(super) struct PluginSwitchOrigin {
     pub(super) origin: McpOverrideOrigin,
 }
 
-/// The binding one place's config loads under one name: an attached root's, or the person's home
-/// folder's where no root is attached.
+/// The binding one place's config loads under one name.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodexLoadedServer {
     /// The root; `None` for the person's home folder.
@@ -88,8 +114,7 @@ pub(crate) struct CodexLoadedServer {
     pub(crate) is_switched_on: bool,
 }
 
-/// One `config/read` reply and the root it was read at; `None` for the read at the person's home
-/// folder when no root is attached.
+/// One `config/read` reply and the root it was read at, or `None` for the home folder.
 pub(crate) struct CodexRootConfigRead {
     /// The root.
     pub(crate) root: Option<PlacedPath>,
@@ -126,35 +151,63 @@ pub(super) fn server_name_at<'binding>(
     }
 }
 
-/// Reads the person's Codex MCP config over `connection`, a service on the person's own Codex
-/// folder: one `config/read` with its layers at each of `roots`, or once at `home` when none is
-/// attached, then the servers of the plugins in `plugin_home`, the terminal's Codex folder. Fails as a
-/// read fails; a plugin whose files cannot be read is logged and skipped.
+/// Reads the person's Codex MCP config at home and each attached root, then the installed plugins.
+/// A home or plugin list failure fails the read. A project failure affects that root alone.
 pub(crate) async fn read_codex_mcp_config(
     connection: &CodexAppServerConnection,
     home: &Path,
     plugin_home: &Path,
     roots: &[CodexMcpRoot],
 ) -> Result<(CodexMcpConfigReading, Vec<CodexPluginServer>), CodexError> {
-    let mut reads = Vec::with_capacity(roots.len().max(1));
-    if roots.is_empty() {
-        reads.push(CodexRootConfigRead {
-            root: None,
-            read: read_codex_config(connection, Some(home), true).await?,
-        });
-    }
+    let mut reads = Vec::with_capacity(roots.len() + 1);
+    reads.push(CodexRootConfigRead {
+        root: None,
+        read: read_codex_config(connection, Some(home), true).await?,
+    });
+    let mut failed_roots = Vec::new();
+    let mut folders = Vec::with_capacity(roots.len());
     for root in roots {
-        reads.push(CodexRootConfigRead {
-            root: Some(root.root.clone()),
-            read: read_codex_config(connection, Some(&root.folder), true).await?,
-        });
+        match read_codex_config(connection, Some(&root.folder), true).await {
+            Ok(read) => {
+                reads.push(CodexRootConfigRead {
+                    root: Some(root.root.clone()),
+                    read,
+                });
+                folders.push(root.folder.as_path());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Codex could not read this project's MCP configuration"
+                );
+                failed_roots.push(McpFailedRoot {
+                    root: root.root.clone(),
+                    cause: None,
+                });
+            }
+        }
     }
     let mut reading = attribute_codex_mcp_servers(&reads);
-    let folders: Vec<_> = roots.iter().map(|root| root.folder.as_path()).collect();
+    reading.failed_roots = failed_roots;
+    reading.config_versions = reads
+        .iter()
+        .map(|read| PolicyLocation {
+            root: read.root.clone(),
+            folder: read
+                .root
+                .as_ref()
+                .map_or_else(|| home.to_owned(), |root| PathBuf::from(root.path.as_str())),
+            version: config_version(&read.read),
+        })
+        .collect();
     let servers = read_plugin_server_entries(connection, plugin_home, &folders).await?;
     for server in &servers {
         let binding = &server.declaration.binding;
-        for read in &reads {
+        for (read, config) in reads.iter().zip(&mut reading.session_configs) {
+            config.servers.push(SessionToolServer {
+                binding: binding.clone(),
+                is_enabled: true,
+            });
             if let Some(origin) =
                 plugin_switch_origin(read, &server.plugin_key, binding.server_name().as_str())
             {
@@ -173,6 +226,25 @@ pub(crate) async fn read_codex_mcp_config(
         reading.declarations.push(server.declaration.clone());
     }
     Ok((reading, servers))
+}
+
+/// Codex changes a layer's version on edits. A trust change can also exclude an unchanged layer.
+pub(super) fn config_version<Config>(read: &CodexConfigRead<Config>) -> blake3::Hash {
+    let mut fingerprint = blake3::Hasher::new();
+    for layer in read.layers.iter().flatten() {
+        serde_json::to_writer(
+            &mut fingerprint,
+            &(
+                &layer.name.kind,
+                &layer.name.file,
+                &layer.name.dot_codex_folder,
+                &layer.version,
+                &layer.disabled_reason,
+            ),
+        )
+        .expect("layer versions are strings");
+    }
+    fingerprint.finalize()
 }
 
 #[cfg(test)]

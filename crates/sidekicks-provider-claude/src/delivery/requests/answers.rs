@@ -169,8 +169,7 @@ pub(crate) fn compose_claude_ask_deny(message: &str) -> Value {
     json!({"behavior": "deny", "message": message})
 }
 
-/// The question hook's allow with no answer, which lets one of the daemon's own tools run at
-/// Sandboxed, or with the question tool's input once answered.
+/// Allows a tool at Sandboxed, including the question tool with its answered input.
 pub(crate) fn compose_pre_tool_use_allow(updated_input: Option<Map<String, Value>>) -> Value {
     let mut output = Map::from_iter([
         ("hookEventName".to_owned(), Value::from("PreToolUse")),

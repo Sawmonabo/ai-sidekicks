@@ -26,6 +26,10 @@ use crate::session::transport::control::{ClaudePermissionsDocument, ClaudeSandbo
 /// holding only what the session never takes away while the process lives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeLaunchHeldRules {
+    /// The process's switches can be changed only by a new launch.
+    pub(crate) uses_launch_switches: bool,
+    /// App-off user entries removed before launching to leave same-name declarations alone.
+    pub(crate) withheld_users: Vec<String>,
     // Whether every stdio server is kept out, until the session's sandbox wraps them.
     pub(super) keeps_out_stdio_servers: bool,
     // Whether its start's send holds the file tools to the working directories.
@@ -110,6 +114,16 @@ impl ClaudeLaunchHeld {
             stdio_servers_kept_out_in_place: Mutex::default(),
             owed: Mutex::new(owed),
         }
+    }
+
+    /// Whether a live toggle could write the person's config or leave a launch exclusion in force.
+    pub(crate) fn uses_launch_switches(&self) -> bool {
+        self.rules.uses_launch_switches
+    }
+
+    /// User declarations left off the command line for this process.
+    pub(crate) fn withheld_users(&self) -> &[String] {
+        &self.rules.withheld_users
     }
 
     /// Whether the process keeps every stdio server out from its launch.
@@ -254,10 +268,9 @@ impl ClaudeLaunchHeld {
         self.rules.sandbox.is_some()
     }
 
-    /// Records that a level move left the process at a mode or rules the session may not show,
-    /// which only a relaunch at the session's level settles: owed before the next turn, even while
-    /// background work runs, since the process may run looser than the session shows.
-    pub(crate) fn record_unsettled_level(&self) {
+    /// Replaces a process whose permissions or server switches can no longer match the session
+    /// in place, before it accepts another turn even if background work is still running.
+    pub(crate) fn require_relaunch_before_next_turn(&self) {
         lock(&self.owed).rules = RuleRelaunch::BeforeNextTurn;
     }
 

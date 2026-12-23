@@ -9,7 +9,7 @@ use rstest::rstest;
 use serde_json::json;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
-    ApprovalResolveRequest, RememberedRuleSense, RememberedScopeKind,
+    ApprovalResolveRequest, ApprovalState, RememberedRuleSense, RememberedScopeKind,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
@@ -497,13 +497,7 @@ async fn after_an_unanswered_hand_only_the_providers_redelivery_hands_the_answer
     assert_eq!(fixture.handed(), [plain_allow()]);
 }
 
-// The session rule an answer made on a card the daemon raised itself, whose record failed, is
-// recorded from the stored answer when the same answer is sent again; a resend after that record
-// leaves the one rule in force; a resend asking for another rule records nothing and is refused;
-// and a late resend after the rule was revoked and another card made its own records nothing and
-// revokes nothing. Killed by recording a daemon card's rule only when the answer is first
-// recorded, by a record that counts the card's own rule as one it replaces, and by a record that
-// skips only a rule still in force.
+// The answer and rule commit together on retry. A late resend cannot recreate a revoked rule.
 #[tokio::test]
 async fn a_resend_records_the_rule_a_daemon_card_failed_to_record() {
     let fixture = AsksFixture::new().await;
@@ -550,6 +544,16 @@ async fn a_resend_records_the_rule_a_daemon_card_failed_to_record() {
     approvals.refuses_rules.store(true, Ordering::SeqCst);
     assert!(fixture.asks.resolve(&answer, device()).await.is_err());
     approvals.refuses_rules.store(false, Ordering::SeqCst);
+    assert_eq!(
+        approvals
+            .service
+            .read_request(card)
+            .await
+            .expect("the card reads")
+            .expect("the card remains")
+            .state,
+        ApprovalState::Pending,
+    );
     fixture
         .asks
         .resolve(&answer, device())

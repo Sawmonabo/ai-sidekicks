@@ -498,6 +498,7 @@ fn expect_declarations_read(
         Box::pin(ready(Ok(ProviderMcpServersReading {
             declarations,
             roots: Vec::new(),
+            session_configs: Vec::new(),
             is_machine_managed: false,
             server_policy: McpServerPolicy::default(),
             account_servers: Vec::new(),

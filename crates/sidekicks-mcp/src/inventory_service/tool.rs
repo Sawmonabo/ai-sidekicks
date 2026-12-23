@@ -1,16 +1,17 @@
 //! Tool settings for the inventory and a live call share the declaration and its stored overrides.
 
-use super::{McpBindingKey, McpInventoryService, McpProviderReadAsk};
-use crate::binding::declared_root;
 use sidekicks_contracts::mcp::server::inventory::{
     McpOverrideOrigin, McpServerIdempotencyClass, McpToolOverride, McpToolReading, McpToolSetting,
 };
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpToolDescription, McpToolName};
+use sidekicks_contracts::mcp::server::{McpToolDescription, McpToolName};
 use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::status::McpListedTool;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_workflow::engine::ports::PortError;
-use sidekicks_workflow::engine::ports::tool_call::StepToolTarget;
+use sidekicks_workflow::engine::ports::tool_call::{StepToolApproval, StepToolTarget};
+
+use super::{McpBindingKey, McpInventoryService, McpProviderReadAsk};
+use crate::binding::declared_root;
 
 impl McpInventoryService {
     /// Provides the same driver registry used for this inventory's declarations.
@@ -20,10 +21,10 @@ impl McpInventoryService {
 
     /// Resolves a step's binding in its own project. Tool settings remain authoritative
     /// even when no live session has published this server's tool list since restart.
-    pub(crate) async fn workflow_tool_mode(
+    pub(crate) async fn workflow_tool_approval(
         &self,
         target: StepToolTarget<'_>,
-    ) -> Result<McpApprovalMode, PortError> {
+    ) -> Result<StepToolApproval, PortError> {
         let binding = &target.binding.binding;
         let provider = binding.provider();
         let driver = self.providers().lookup(provider)?;
@@ -62,6 +63,7 @@ impl McpInventoryService {
         let declaration = &row.declaration;
         crate::binding::check_policy(binding, &declaration.kept_out_by, root, None)?;
         if row.own_switch() != Some(true)
+            || self.sources.attribution.is_disabled_at(binding, root)
             || target
                 .project
                 .is_some_and(|project| stored.switched_off_in.contains(&project))
@@ -100,7 +102,18 @@ impl McpInventoryService {
         if !effective(tool.enabled) {
             return Err("The MCP tool is disabled.".into());
         }
-        Ok(effective(tool.approval_mode))
+        let annotations = self
+            .sources
+            .tracker
+            .reading(&key)
+            .tools
+            .iter()
+            .find(|listed| listed.name == name)
+            .map_or_default(|listed| listed.annotations);
+        Ok(StepToolApproval {
+            mode: effective(tool.approval_mode),
+            annotations,
+        })
     }
 }
 

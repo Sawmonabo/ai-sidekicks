@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
+use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
 use crate::hooks::server::{CodexHook, CodexHookEvent};
@@ -116,7 +116,19 @@ impl super::CodexThreadSettings {
             Vec::new()
         };
         if let Some(hooks) = &self.agent_hooks {
-            rows.extend(hooks.rows.iter().cloned());
+            // Agent command hooks remain native. A saved handler that calls our server
+            // needs the same admission as the daemon's own rows.
+            rows.extend(
+                hooks
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        has_daemon
+                            || row.handler.get("server").and_then(Value::as_str)
+                                != Some(DAEMON_HOOKS_TOOL_SERVER_NAME)
+                    })
+                    .cloned(),
+            );
         }
         rows
     }
@@ -134,10 +146,13 @@ fn event_label(event: &str) -> String {
     label
 }
 
-/// Whether a spawn whose daemon entries `route` opened sends the daemon's rows: only beside its
-/// hooks entry, which their calls reach.
-pub(crate) fn sends_codex_daemon_hook_rows(route: Option<&OpenedToolServerRoute>) -> bool {
-    route.is_some_and(|route| route.entry(DAEMON_HOOKS_TOOL_SERVER_NAME).is_some())
+/// An opened route can be absent from the table after Codex applies the account's policy.
+pub(crate) fn sends_codex_daemon_hook_rows(servers: &Map<String, Value>) -> bool {
+    servers
+        .get(DAEMON_HOOKS_TOOL_SERVER_NAME)
+        .and_then(|entry| entry.get(ENTRY_SWITCH_MEMBER))
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 /// The `hooks` table for `rows`: each row in a group of its own under its event, in order, and

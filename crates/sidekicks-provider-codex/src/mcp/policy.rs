@@ -1,9 +1,11 @@
 //! The account and folder where Codex reports a restriction determine which sessions it
 //! governs. The source stays in the provider's words, even for a cloud requirement.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::SystemTime;
 
-use serde_json::Map;
+use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::inventory::{
     McpManagedLayer, McpManagedLayerKind, McpOverrideOrigin,
@@ -13,16 +15,40 @@ use sidekicks_contracts::mcp::server::policy::{
 };
 use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::mcp_server::read::McpServersReadRequest;
+use sidekicks_provider::driver::mcp_server::read::{
+    McpFailedAccount, McpFailedRoot, McpServersReadRequest,
+};
+use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use tokio::time::Instant;
 
 use super::config::server_entry::CodexServerTransport;
-use super::config::{CodexMcpConfigReading, server_name_at};
-use super::inspection::{Listing, identity, supplemental};
+use super::config::{CodexMcpConfigReading, PolicyLocation, server_name_at};
+use super::inspection::{ListedServer, Listing, identity, supplemental, unreported_identity};
+use crate::config_read::CODEX_CONFIG_FILE_NAME;
+use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+
+/// The native decisions for the exact declarations observed at one location.
+pub(super) struct Report {
+    refusal: Option<String>,
+    decisions: Vec<Decision>,
+}
+
+type Declaration = (McpServerBindingRef, CodexServerTransport);
+
+struct Decision {
+    binding: McpServerBindingRef,
+    reason: Option<String>,
+    is_switched_off: bool,
+    is_signed_in: bool,
+    is_address: bool,
+}
 
 /// Reads restrictions on the personal folder and each account in turn. A native sign-in
 /// is always read on the selected account, including during a sign-in command.
@@ -59,94 +85,238 @@ pub(super) async fn read_reports(
         .guest
         .as_ref()
         .map(|guest| Place::Wsl(guest.place.clone()));
-    report_home(service, reading, request, None, selected.is_none()).await?;
+    let refreshed_since = request.is_refresh.then(Instant::now);
+    let locations = std::mem::take(&mut reading.config_versions);
+    report_home(
+        registry,
+        service,
+        reading,
+        &locations,
+        None,
+        selected.is_none(),
+        refreshed_since,
+    )
+    .await?;
     for account in ids {
-        let guest = registry
-            .account_guest(place.as_ref(), &account)
-            .await
-            .map_err(CodexError::Driver)?;
-        let account_service = registry
-            .conversation_service(
-                &account,
-                crate::service::home::CodexConversationHome::Account,
-                guest,
+        let result = async {
+            let guest = registry
+                .account_guest(place.as_ref(), &account)
+                .await
+                .map_err(CodexError::Driver)?;
+            let account_service = registry
+                .conversation_service(&account, CodexConversationHome::Account, guest)
+                .await
+                .map_err(CodexError::Driver)?;
+            report_home(
+                registry,
+                &account_service,
+                reading,
+                &locations,
+                Some(&account),
+                selected.as_ref() == Some(&account),
+                refreshed_since,
             )
             .await
-            .map_err(CodexError::Driver)?;
-        report_home(
-            &account_service,
-            reading,
-            request,
-            Some(&account),
-            selected.as_ref() == Some(&account),
-        )
-        .await?;
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(
+                error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                "Codex could not report this account's MCP requirements"
+            );
+            reading.failed_accounts.push(McpFailedAccount {
+                provider_account_id: account,
+            });
+        }
     }
     Ok(())
 }
 
 async fn report_home(
+    registry: &CodexServiceRegistry,
     service: &CodexService,
     reading: &mut CodexMcpConfigReading,
-    request: &McpServersReadRequest,
+    locations: &[PolicyLocation],
     account: Option<&ProviderAccountId>,
     selected: bool,
+    refreshed_since: Option<Instant>,
 ) -> Result<(), CodexError> {
-    let home = Listing::read(service, None, Map::new()).await?;
-    if account.is_none() && home.requires_identity {
-        let cause = home
-            .servers
+    // The account home can have settings of its own, separate from the personal config/read.
+    let account_config = if account.is_some() {
+        account_config_version(&service.home().codex_home).await?
+    } else {
+        None
+    };
+    for location in locations {
+        let root = location.root.as_ref();
+        let declarations: Vec<_> = reading
+            .transports
             .iter()
-            .find(|server| server.name == home.probe)
-            .and_then(|server| server.requirement());
+            .filter(|(binding, _)| server_name_at(binding, root).is_some())
+            .collect();
+        let mut version = blake3::Hasher::new();
+        version.update(location.version.as_bytes());
+        version.update(location.folder.as_os_str().as_encoded_bytes());
+        serde_json::to_writer(&mut version, &account_config).map_err(|error| {
+            CodexError::Transport {
+                detail: "Codex's account configuration version could not be read.".to_owned(),
+                cause: Some(Box::new(error)),
+            }
+        })?;
+        for (binding, transport) in &declarations {
+            serde_json::to_writer(&mut version, &(binding, identity(transport)))
+                .expect("a binding and transport contain only JSON values");
+        }
+        let result = registry
+            .mcp_observations
+            .policy
+            .read(
+                service.home(),
+                root,
+                version.finalize(),
+                refreshed_since,
+                Report::read(service, &location.folder, &declarations),
+            )
+            .await;
+        match result {
+            Ok(report) => apply(reading, &report, root, account, selected),
+            Err(error) => {
+                let Some(root) = root else {
+                    return Err(error);
+                };
+                tracing::warn!(
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Codex could not report this project's MCP requirements"
+                );
+                if !reading
+                    .failed_roots
+                    .iter()
+                    .any(|failed| failed.root == *root)
+                {
+                    reading.failed_roots.push(McpFailedRoot {
+                        root: root.clone(),
+                        cause: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn account_config_version(home: &Path) -> Result<Option<(SystemTime, u64)>, CodexError> {
+    let failure = |error| CodexError::Transport {
+        detail: "The Codex account's configuration could not be inspected.".to_owned(),
+        cause: Some(Box::new(error)),
+    };
+    match tokio::fs::metadata(home.join(CODEX_CONFIG_FILE_NAME)).await {
+        Ok(metadata) => Ok(Some((
+            metadata.modified().map_err(failure)?,
+            metadata.len(),
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+impl Report {
+    async fn read(
+        service: &CodexService,
+        folder: &Path,
+        declarations: &[&Declaration],
+    ) -> Result<Self, CodexError> {
+        let list = Listing::read(service, Some(folder), Map::new()).await?;
+        let mut decisions = Vec::with_capacity(declarations.len());
+        let mut batches: Vec<BTreeMap<&str, &Declaration>> = Vec::new();
+        for &declaration in declarations {
+            let (binding, transport) = declaration;
+            let name = binding.server_name().as_str();
+            if let Some(server) = list.server(name, transport) {
+                decisions.push(Decision::new(binding, transport, server));
+                continue;
+            }
+            // Different declarations of one name must never overwrite each other.
+            if let Some(batch) = batches.iter_mut().find(|batch| !batch.contains_key(name)) {
+                batch.insert(name, declaration);
+            } else {
+                batches.push(BTreeMap::from([(name, declaration)]));
+            }
+        }
+        for batch in batches {
+            let entries = batch
+                .iter()
+                .map(|(&name, (_, transport))| {
+                    let mut entry = identity(transport);
+                    if list.servers.iter().any(|server| server.name == name) {
+                        // Codex merges settings by name. Disable authentication so inherited
+                        // headers cannot be sent to the other entry's destination.
+                        entry[ENTRY_SWITCH_MEMBER] = Value::Bool(false);
+                    }
+                    (name.to_owned(), entry)
+                })
+                .collect();
+            let additional = supplemental(service, entries, None).await?;
+            for (name, (binding, transport)) in batch {
+                let server = additional
+                    .iter()
+                    .find(|server| server.name == name && server.at(transport))
+                    .ok_or_else(unreported_identity)?;
+                // The scratch layer answers policy and never sets a user's switch.
+                decisions.push(Decision {
+                    is_switched_off: false,
+                    ..Decision::new(binding, transport, server)
+                });
+            }
+        }
+        Ok(Self {
+            refusal: list.refusal,
+            decisions,
+        })
+    }
+}
+
+impl Decision {
+    fn new(
+        binding: &McpServerBindingRef,
+        transport: &CodexServerTransport,
+        server: &ListedServer,
+    ) -> Self {
+        Self {
+            binding: binding.clone(),
+            reason: server.requirement().map(str::to_owned),
+            is_switched_off: !server.enabled && server.requirement().is_none(),
+            is_signed_in: matches!(
+                server.auth_status.as_deref(),
+                Some("o_auth" | "bearer_token")
+            ),
+            is_address: matches!(transport, CodexServerTransport::Url(_)),
+        }
+    }
+}
+
+fn apply(
+    reading: &mut CodexMcpConfigReading,
+    report: &Report,
+    root: Option<&PlacedPath>,
+    account: Option<&ProviderAccountId>,
+    selected: bool,
+) {
+    if account.is_none()
+        && root.is_none()
+        && let Some(reason) = &report.refusal
+    {
         reading
             .server_policy
             .provider_policies
             .push(McpProviderPolicy {
                 provider: crate::DESCRIPTOR.provider_id(),
                 policy: McpProviderPolicyKind::ServiceToolsRefused,
-                origin: cause.map(|reason| origin(reason, None)),
+                origin: Some(origin(reason, None)),
             });
     }
-    apply(service, reading, &home, None, account, selected).await?;
-    for root in &request.attached_roots {
-        let list = Listing::read(service, Some(Path::new(root.path.as_str())), Map::new()).await?;
-        apply(service, reading, &list, Some(root), account, selected).await?;
-    }
-    Ok(())
-}
-
-async fn apply(
-    service: &CodexService,
-    reading: &mut CodexMcpConfigReading,
-    list: &Listing,
-    root: Option<&PlacedPath>,
-    account: Option<&ProviderAccountId>,
-    selected: bool,
-) -> Result<(), CodexError> {
-    let mut extra = Map::new();
-    if list.requires_identity {
-        for (binding, transport) in &reading.transports {
-            if server_name_at(binding, root).is_some()
-                && !matches!(binding, McpServerBindingRef::Plugin { .. })
-                && list.named(binding.server_name().as_str()).is_none()
-            {
-                extra.insert(
-                    binding.server_name().as_str().to_owned(),
-                    identity(transport),
-                );
-            }
-        }
-    }
-    let additional = if extra.is_empty() {
-        Vec::new()
-    } else {
-        supplemental(service, extra, None).await?
-    };
-    for (binding, transport) in &reading.transports {
-        let Some(name) = server_name_at(binding, root) else {
-            continue;
-        };
+    for decision in &report.decisions {
+        let binding = &decision.binding;
+        let name = binding.server_name();
         let Some(row) = reading
             .declarations
             .iter_mut()
@@ -154,59 +324,72 @@ async fn apply(
         else {
             continue;
         };
-        let server = list
-            .named(name.as_str())
-            .or_else(|| additional.iter().find(|s| s.name == name.as_str()))
-            .filter(|server| server.at(transport));
         if account.is_none()
             && matches!(binding, McpServerBindingRef::Plugin { .. })
-            && server.is_some_and(|listed| !listed.enabled && listed.requirement().is_none())
-            && let Some(source) = reading
+            && decision.is_switched_off
+        {
+            if let Some(candidate) = reading
+                .session_configs
+                .iter_mut()
+                .find(|config| config.root.as_ref() == root)
+                .and_then(|config| {
+                    config
+                        .servers
+                        .iter_mut()
+                        .find(|server| &server.binding == binding)
+                })
+            {
+                candidate.is_enabled = false;
+            }
+            if let Some(source) = reading
                 .plugin_switch_origins
                 .iter()
                 .find(|source| source.binding == *binding && source.root.as_ref() == root)
-            && !row.disabled_in.contains(&source.origin)
-        {
-            row.disabled_in.push(source.origin.clone());
+                && !row.disabled_in.contains(&source.origin)
+            {
+                row.disabled_in.push(source.origin.clone());
+            }
         }
         if selected
-            && matches!(transport, CodexServerTransport::Url(_))
-            && (matches!(binding, McpServerBindingRef::Plugin { .. }) || list.requires_identity)
+            && decision.is_address
+            && (matches!(binding, McpServerBindingRef::Plugin { .. }) || report.refusal.is_some())
             && (root.is_none()
                 || matches!(
                     binding,
                     McpServerBindingRef::Local { .. } | McpServerBindingRef::Project { .. }
                 ))
         {
-            row.native_signed_in = Some(
-                account.is_some()
-                    && server.is_some_and(|server| {
-                        matches!(
-                            server.auth_status.as_deref(),
-                            Some("o_auth" | "bearer_token")
-                        )
-                    }),
-            );
+            row.native_signed_in = Some(account.is_some() && decision.is_signed_in);
         }
-        let Some(reason) = server.and_then(|server| server.requirement()) else {
+        let Some(reason) = decision.reason.as_deref() else {
             continue;
         };
         if account.is_none() {
-            if matches!(
+            let sent = matches!(
                 binding,
                 McpServerBindingRef::Local { .. } | McpServerBindingRef::Plugin { .. }
-            ) {
-                if !reading.refused_when_sent.contains(binding) {
-                    reading.refused_when_sent.push(binding.clone());
-                }
-            } else if let Some(root) = root {
+            ) || reading
+                .isolated
+                .iter()
+                .any(|(place, candidate, _)| place.as_ref() == root && candidate == binding);
+            if sent && !reading.refused_when_sent.contains(binding) {
+                reading.refused_when_sent.push(binding.clone());
+            }
+            if let Some(root) = root {
                 if let Some(place) = reading.roots.iter_mut().find(|place| place.root == *root) {
                     place.provider_loaded.retain(|loaded| loaded != binding);
-                    if !place.kept_out_server_names.contains(name) {
+                    if reading.loaded_servers.iter().any(|server| {
+                        server.root.as_ref() == Some(root) && server.binding == *binding
+                    }) && !place.kept_out_server_names.contains(name)
+                    {
                         place.kept_out_server_names.push(name.clone());
                     }
                 }
-            } else {
+            } else if reading
+                .loaded_servers
+                .iter()
+                .any(|server| server.root.is_none() && server.binding == *binding)
+            {
                 reading.home_kept_out_server_names.push(name.clone());
             }
         }
@@ -228,7 +411,6 @@ async fn apply(
             });
         }
     }
-    Ok(())
 }
 
 fn origin(reason: &str, account: Option<&ProviderAccountId>) -> McpOverrideOrigin {

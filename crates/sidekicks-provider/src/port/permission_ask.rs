@@ -17,8 +17,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-
-use crate::driver::mcp_server::status::McpToolHints;
+use sidekicks_policy::tool_call_approval::{McpToolAnnotations, requires_tool_call_approval};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_port;
@@ -94,7 +93,52 @@ pub struct McpToolAsk {
     /// How the person wants this call approved.
     pub approval_mode: Option<McpApprovalMode>,
     /// The original tool's safety annotations.
-    pub annotations: McpToolHints,
+    pub annotations: McpToolAnnotations,
+}
+
+/// How an MCP override affects a call before the provider applies its own restrictions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpToolDecision {
+    /// The provider's normal rules decide the call.
+    Provider,
+    /// The tool or its server is off.
+    Disabled,
+    /// The person must approve this call.
+    Ask,
+    /// The tool setting permits the call without a card.
+    Allow,
+}
+
+/// What a caller reads when the tool or its server is switched off.
+pub const DISABLED_TOOL_REFUSAL: &str = "This tool is switched off.";
+
+impl McpToolAsk {
+    /// Whether the provider identified both the active binding and the tool on it.
+    pub fn is_resolved(&self) -> bool {
+        self.binding.is_some() && self.tool_name.is_some()
+    }
+
+    /// Only a named tool left to the provider can take a new standing rule.
+    pub fn can_remember(&self) -> bool {
+        self.is_resolved() && self.decision() == McpToolDecision::Provider
+    }
+
+    /// Applies the effective binding's settings. An unknown binding or an unresolved override
+    /// can never grant approval.
+    pub fn decision(&self) -> McpToolDecision {
+        if self.enabled == Some(false) {
+            return McpToolDecision::Disabled;
+        }
+        match self.approval_mode {
+            None if self.binding.is_some() => McpToolDecision::Provider,
+            Some(mode)
+                if self.is_resolved() && !requires_tool_call_approval(mode, self.annotations) =>
+            {
+                McpToolDecision::Allow
+            }
+            None | Some(_) => McpToolDecision::Ask,
+        }
+    }
 }
 
 /// One ask a provider holds a tool call on: the tool, its input as the provider sent it, the

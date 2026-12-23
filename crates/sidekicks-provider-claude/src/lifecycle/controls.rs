@@ -133,7 +133,7 @@ impl ClaudeDriver {
                 if moved.is_err() {
                     if params.is_provider_reported {
                         // Only a relaunch can settle a provider mode the session does not show.
-                        live.launch_held.record_unsettled_level();
+                        live.launch_held.require_relaunch_before_next_turn();
                     }
                     parts.restarts.start_owed_relaunch(&live);
                 }

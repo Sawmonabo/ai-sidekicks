@@ -1,27 +1,76 @@
 //! Join Codex's server approval to its tool without guessing between concurrent calls.
-//! Only the current conversation's listed names, annotations and open items are kept.
+//! Hook spellings are learned from calls, never parsed into server or tool names.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
 use sidekicks_provider::port::permission_ask::McpToolAsk;
+use sidekicks_provider::port::session_rules::RecordedTool;
 use sidekicks_std::mutex_lock::lock;
 
+use super::proxy::CodexProxy;
+use super::server_name::APPS_SERVER;
 use crate::app_server_protocol::{
     ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, TURN_COMPLETED_METHOD,
 };
-use crate::written_names::qualify_codex_tool_names;
 
-use super::proxy::CodexProxy;
+/// Open calls and the spellings this conversation has joined to an exact binding.
+#[derive(Default)]
+pub(super) struct ToolIdentities {
+    calls: HashMap<String, CallingTool>,
+    spellings: HashMap<String, (String, String)>,
+    // Keep ambiguous spellings ambiguous for the whole configuration.
+    joined: HashMap<String, Option<RecordedTool>>,
+}
 
-/// The identity retained until an item or its turn finishes.
-pub(super) struct CallingTool {
+struct CallingTool {
     server: McpServerName,
     name: McpToolName,
     turn: String,
     app: Option<McpServerName>,
+}
+
+impl ToolIdentities {
+    fn join(&mut self, id: &str, bindings: &HashMap<McpServerName, McpServerBindingRef>) {
+        let Some(call) = self.calls.get(id) else {
+            return;
+        };
+        let Some((turn, spelling)) = self.spellings.get(id) else {
+            return;
+        };
+        if call.turn != *turn {
+            return;
+        }
+        let identity =
+            tool_binding(bindings, &call.server, call.app.as_ref()).map(|binding| RecordedTool {
+                binding: binding.clone(),
+                name: call.name.clone(),
+            });
+        if let Some(previous) = self.joined.get_mut(spelling) {
+            if *previous != identity {
+                *previous = None;
+            }
+        } else if self.joined.len() < 4096 {
+            // At capacity later unknown spellings require the provider's own report again.
+            self.joined.insert(spelling.clone(), identity);
+        }
+    }
+}
+
+fn tool_binding<'a>(
+    bindings: &'a HashMap<McpServerName, McpServerBindingRef>,
+    server: &McpServerName,
+    app: Option<&McpServerName>,
+) -> Option<&'a McpServerBindingRef> {
+    let shared = server.as_str() == APPS_SERVER;
+    let name = app.unwrap_or(server);
+    bindings.get(name).filter(|binding| {
+        shared == app.is_some()
+            && binding.server_name() == name
+            && matches!(binding, McpServerBindingRef::Connector { .. }) == shared
+    })
 }
 
 impl CodexProxy {
@@ -46,8 +95,9 @@ impl CodexProxy {
                 .and_then(|turn| turn.get("id"))
                 .and_then(Value::as_str)
             {
-                lock(&self.calls).retain(|_, call| call.turn != turn);
-                lock(&self.spellings).retain(|_, (id, _)| id != turn);
+                let mut identities = lock(&self.identities);
+                identities.calls.retain(|_, call| call.turn != turn);
+                identities.spellings.retain(|_, (id, _)| id != turn);
             }
             return;
         }
@@ -58,8 +108,9 @@ impl CodexProxy {
             return;
         };
         if method == ITEM_COMPLETED_METHOD {
-            lock(&self.calls).remove(id);
-            lock(&self.spellings).remove(id);
+            let mut identities = lock(&self.identities);
+            identities.calls.remove(id);
+            identities.spellings.remove(id);
         } else if method == ITEM_STARTED_METHOD
             && item.get("type").and_then(Value::as_str)
                 == Some(crate::app_server_protocol::MCP_TOOL_CALL_ITEM_TYPE)
@@ -73,14 +124,16 @@ impl CodexProxy {
                 .and_then(Value::as_str)
                 .and_then(|name| McpToolName::new(name.to_owned()).ok())
         {
-            let app = (server.as_str() == super::server_name::APPS_SERVER)
+            let app = (server.as_str() == APPS_SERVER)
                 .then(|| {
                     item["appContext"]["connectorId"]
                         .as_str()
                         .and_then(|id| McpServerName::new(id.to_owned()).ok())
                 })
                 .flatten();
-            lock(&self.calls).insert(
+            let bindings = lock(&self.bindings);
+            let mut identities = lock(&self.identities);
+            identities.calls.insert(
                 id.to_owned(),
                 CallingTool {
                     server,
@@ -89,6 +142,7 @@ impl CodexProxy {
                     turn: turn.to_owned(),
                 },
             );
+            identities.join(id, &bindings);
         }
     }
 
@@ -96,62 +150,61 @@ impl CodexProxy {
     pub(crate) fn elicited_tool(&self, params: &Map<String, Value>) -> Option<McpToolAsk> {
         let server = McpServerName::new(params.get("serverName")?.as_str()?.to_owned()).ok()?;
         let meta = params.get("_meta");
-        let named = meta
+        let reported_tool = meta
             .and_then(|meta| meta.get("tool_name"))
+            .filter(|value| !value.is_null());
+        let named = reported_tool
             .and_then(Value::as_str)
             .and_then(|name| McpToolName::new(name.to_owned()).ok());
+        let connector = meta
+            .and_then(|meta| meta.get("connector_id"))
+            .filter(|value| !value.is_null());
+        let app = connector
+            .and_then(Value::as_str)
+            .and_then(|id| McpServerName::new(id.to_owned()).ok());
         let turn = params.get("turnId").and_then(Value::as_str);
-        let calls = lock(&self.calls);
-        let mut found = calls.values().filter(|call| {
+        let identities = lock(&self.identities);
+        let mut found = identities.calls.values().filter(|call| {
             call.server == server
                 && turn == Some(call.turn.as_str())
-                && named.as_ref().is_none_or(|tool| tool == &call.name)
+                && (reported_tool.is_none() || named.as_ref() == Some(&call.name))
+                && (connector.is_none() || app.is_some() && app == call.app)
         });
         let exact = found
             .next()
             .filter(|first| found.all(|other| other.name == first.name && other.app == first.app));
-        let app = if server.as_str() == super::server_name::APPS_SERVER {
-            meta.and_then(|meta| meta.get("connector_id"))
-                .and_then(Value::as_str)
-                .and_then(|id| McpServerName::new(id.to_owned()).ok())
-                .or_else(|| exact.and_then(|call| call.app.clone()))
-        } else {
-            None
-        };
+        let app = app.or_else(|| exact.and_then(|call| call.app.clone()));
         let name = named.or_else(|| exact.map(|call| call.name.clone()));
-        drop(calls);
-        Some(self.ask(app.unwrap_or(server), name))
+        drop(identities);
+        Some(self.ask(server, app, name))
     }
 
     /// Returns a name delivered at the pre-tool hook for the same call. A different call
     /// in this turn can stand in only if it names the same tool with the same spelling.
     pub(crate) fn hook_spelling(&self, turn: &str, ask: &McpToolAsk) -> Option<String> {
         let name = ask.tool_name.as_ref()?;
-        let calls = lock(&self.calls);
-        let spellings = lock(&self.spellings);
-        let mut names = calls
+        let is_app = matches!(ask.binding.as_ref()?, McpServerBindingRef::Connector { .. });
+        let identities = lock(&self.identities);
+        let mut names = identities
+            .calls
             .iter()
             .filter(|(_, call)| {
                 call.turn == turn
+                    && call.app.is_some() == is_app
                     && call.app.as_ref().unwrap_or(&call.server) == &ask.server_name
                     && call.name == *name
             })
-            .filter_map(|(id, _)| spellings.get(id).map(|(_, name)| name));
-        let first = names.next()?;
-        names.all(|other| other == first).then(|| first.clone())
-    }
-
-    /// Restore a revoked tool's subject only against the active binding for this session.
-    pub(crate) fn revoked_tool(
-        &self,
-        binding: &McpServerBindingRef,
-        subject: String,
-    ) -> Option<McpToolAsk> {
-        let ask = self.ask(
-            binding.server_name().clone(),
-            Some(McpToolName::new(subject).ok()?),
-        );
-        (ask.binding.as_ref() == Some(binding)).then_some(ask)
+            .map(|(id, _)| {
+                identities
+                    .spellings
+                    .get(id)
+                    .filter(|(at, _)| at == turn)
+                    .map(|(_, name)| name)
+            });
+        let first = names.next()??;
+        names
+            .all(|other| other == Some(first))
+            .then(|| first.clone())
     }
 
     /// The call id is exact even when Codex abbreviated a long or colliding tool name.
@@ -161,66 +214,92 @@ impl CodexProxy {
         turn: Option<&str>,
         name: &str,
     ) -> Option<McpToolAsk> {
+        let bindings = lock(&self.bindings);
+        let mut identities = lock(&self.identities);
         if let Some((id, turn)) = id.zip(turn) {
-            lock(&self.spellings).insert(id.to_owned(), (turn.to_owned(), name.to_owned()));
+            identities
+                .spellings
+                .insert(id.to_owned(), (turn.to_owned(), name.to_owned()));
+            identities.join(id, &bindings);
         }
-        if let Some(id) = id
-            && let Some(call) = lock(&self.calls).get(id)
+        if let Some(call) = id
+            .and_then(|id| identities.calls.get(id))
+            .filter(|call| turn.is_none_or(|id| id == call.turn))
         {
-            return Some(self.ask(
+            let binding = tool_binding(&bindings, &call.server, call.app.as_ref()).cloned();
+            return Some(self.tool_settings(
                 call.app.as_ref().unwrap_or(&call.server).clone(),
+                binding,
                 Some(call.name.clone()),
             ));
         }
-        // An app's hook names the shared server. A repeated tool name across apps
-        // cannot identify the caller until Codex supplies its connector or call id.
-        let apps: HashSet<_> = lock(&self.bindings)
-            .values()
-            .filter_map(|binding| match binding {
-                McpServerBindingRef::Connector { server_name, .. } => Some(server_name.clone()),
-                _ => None,
-            })
-            .collect();
-        let listed = lock(&self.listed);
-        let mut tools = BTreeMap::new();
-        for (server, entries) in listed.iter() {
-            let namespace = if apps.contains(server) {
-                super::server_name::APPS_SERVER
-            } else {
-                server.as_str()
-            };
-            for (tool, _) in entries {
-                tools
-                    .entry((namespace, tool.as_str()))
-                    .and_modify(|entry| *entry = None)
-                    .or_insert(Some((server, tool)));
-            }
-        }
-        let raw: Vec<_> = tools.keys().copied().collect();
-        let names = qualify_codex_tool_names(&raw);
-        let index = names.iter().position(|candidate| candidate == name)?;
-        let (server, tool) = tools[&raw[index]]?;
-        let selected = (server.clone(), tool.clone());
-        drop(listed);
-        Some(self.ask(selected.0, Some(selected.1)))
+        let joined = identities.joined.get(name)?.as_ref()?;
+        self.current_tool(&bindings, joined)
     }
 
-    fn ask(&self, server_name: McpServerName, tool_name: Option<McpToolName>) -> McpToolAsk {
-        let binding = lock(&self.bindings).get(&server_name).cloned();
+    /// A persisted rule can supply the observed pair on a restart only for the same binding.
+    pub(crate) fn recorded_tool(&self, spelling: &str, tool: &RecordedTool) -> Option<McpToolAsk> {
+        let bindings = lock(&self.bindings);
+        if lock(&self.identities)
+            .joined
+            .get(spelling)
+            .is_some_and(|current| current.as_ref() != Some(tool))
+        {
+            return None;
+        }
+        self.current_tool(&bindings, tool)
+    }
+
+    fn current_tool(
+        &self,
+        bindings: &HashMap<McpServerName, McpServerBindingRef>,
+        tool: &RecordedTool,
+    ) -> Option<McpToolAsk> {
+        let name = tool.binding.server_name();
+        (bindings.get(name) == Some(&tool.binding)).then(|| {
+            self.tool_settings(
+                name.clone(),
+                Some(tool.binding.clone()),
+                Some(tool.name.clone()),
+            )
+        })
+    }
+
+    fn ask(
+        &self,
+        server: McpServerName,
+        app: Option<McpServerName>,
+        tool_name: Option<McpToolName>,
+    ) -> McpToolAsk {
+        let bindings = lock(&self.bindings);
+        let binding = tool_binding(&bindings, &server, app.as_ref()).cloned();
+        self.tool_settings(app.unwrap_or(server), binding, tool_name)
+    }
+
+    fn tool_settings(
+        &self,
+        server_name: McpServerName,
+        binding: Option<McpServerBindingRef>,
+        tool_name: Option<McpToolName>,
+    ) -> McpToolAsk {
         let overrides = lock(&self.overrides);
-        let settings = overrides.get(&server_name).and_then(|changes| {
-            changes
-                .iter()
-                .find(|change| Some(&change.tool_name) == tool_name.as_ref())
-        });
-        let annotations = lock(&self.listed)
-            .get(&server_name)
-            .and_then(|tools| {
-                tools
+        let settings = binding
+            .as_ref()
+            .and_then(|_| overrides.get(&server_name))
+            .and_then(|changes| {
+                changes
                     .iter()
-                    .find(|(name, _)| Some(name) == tool_name.as_ref())
+                    .find(|change| Some(&change.tool_name) == tool_name.as_ref())
+            });
+        let annotations = tool_name
+            .as_ref()
+            .and_then(|tool| {
+                lock(&self.listed)
+                    .get(&server_name)?
+                    .iter()
+                    .find(|(name, _)| name == tool)
+                    .map(|(_, hints)| *hints)
             })
-            .map(|(_, hints)| *hints)
             .unwrap_or_default();
         McpToolAsk {
             server_name,

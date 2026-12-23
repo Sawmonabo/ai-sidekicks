@@ -241,7 +241,8 @@ async fn switch_session_server(
     let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
     let _turn = switches.turns.acquire(session_id).await;
     if let Some(project_servers) = driver.project_mcp_servers() {
-        let off_for_runs = read_off_for_runs(methods, &*project_servers, &provider).await;
+        let off_for_runs =
+            read_off_for_runs(methods, &*project_servers, &provider, session_id).await?;
         if off_for_runs.iter().any(|name| name == server_name.as_str()) {
             return Err(not_a_session_server(&server_name).into());
         }
@@ -303,9 +304,10 @@ async fn switch_session_server(
     let session_servers = driver
         .session_mcp_servers()
         .ok_or_else(|| not_a_session_server(&server_name))?;
-    let (run_id, mut tool_servers) = read_session_tool_servers(methods, session_id)
-        .await?
-        .ok_or_else(|| not_a_session_server(&server_name))?;
+    let (run_id, mut tool_servers) =
+        read_session_tool_servers(methods, session_id, enabled.then_some(&server_name))
+            .await?
+            .ok_or_else(|| not_a_session_server(&server_name))?;
     let switched = tool_servers
         .iter_mut()
         .find(|tool_server| tool_server.binding.server_name() == &server_name)
@@ -314,7 +316,7 @@ async fn switch_session_server(
         .statuses
         .session_server_readings(session_id)
         .into_iter()
-        .filter(|read| read.server_name == server_name)
+        .filter(|read| read.is_for(&switched.binding))
         .map(|read| read.reading)
         .collect();
     if is_shown_enabled(switched, &legs) != enabled {
@@ -599,7 +601,7 @@ async fn compose_session_servers(
     if let Some(project_servers) = driver.project_mcp_servers() {
         return compose_project_servers(methods, &*project_servers, &provider, session_id).await;
     }
-    let tool_servers = read_session_tool_servers(methods, session_id)
+    let tool_servers = read_session_tool_servers(methods, session_id, None)
         .await?
         .map_or_default(|(_, tool_servers)| tool_servers);
     let readings = methods.statuses.session_server_readings(session_id);
@@ -610,7 +612,7 @@ async fn compose_session_servers(
             let server_name = tool_server.binding.server_name();
             let reads: Vec<&McpSessionServerReading> = readings
                 .iter()
-                .filter(|read| read.server_name == *server_name)
+                .filter(|read| read.is_for(&tool_server.binding))
                 .collect();
             let legs: Vec<McpServerReading> = reads.iter().map(|read| read.reading).collect();
             // A leg reports a status only while the server runs on it.
@@ -662,7 +664,7 @@ async fn compose_project_servers(
     let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    let off_for_runs = read_off_for_runs(methods, project_servers, provider).await;
+    let off_for_runs = read_off_for_runs(methods, project_servers, provider, session_id).await?;
     // A kept report counts as reported even where no folder is in place to list it.
     let is_kept = kept.is_some();
     let listed = project_servers.read(session_id, folder, kept).await?;
@@ -692,27 +694,27 @@ async fn compose_project_servers(
     })
 }
 
-// The names `project_servers` reports `provider`'s servers off for the app's runs under; a read
-// that fails is logged and reads none, so the list and the switch go on without it.
+// Match the provider's effective binding before reducing it to its reported name.
 async fn read_off_for_runs(
     methods: &McpServerMethods,
     project_servers: &dyn ProjectMcpServers,
     provider: &ProviderId,
-) -> Vec<String> {
-    match methods.tool_servers.read_off_for_runs(provider).await {
-        Ok(bindings) => bindings
-            .iter()
-            .map(|binding| project_servers.reported_server_name(binding))
-            .collect(),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                provider = provider.as_str(),
-                "the servers off for the app's runs could not be read for a session's list"
-            );
-            Vec::new()
-        }
-    }
+    session_id: SessionId,
+) -> Result<Vec<String>, HandlerError> {
+    let project = methods
+        .tool_servers
+        .project_root(session_id)
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    let bindings = methods
+        .tool_servers
+        .read_off_for_runs(provider, project.as_ref())
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    Ok(bindings
+        .iter()
+        .map(|binding| project_servers.reported_server_name(binding))
+        .collect())
 }
 
 // Where `session_id`'s switch of a tool server is kept: the project's of the folder it works in,
@@ -755,6 +757,7 @@ async fn read_tool_server_folder(
 async fn read_session_tool_servers(
     methods: &McpServerMethods,
     session_id: SessionId,
+    enabling: Option<&McpServerName>,
 ) -> Result<Option<(RunId, Vec<SessionToolServer>)>, HandlerError> {
     let leg = read_lead_leg(
         &methods.sources.pool,
@@ -763,12 +766,42 @@ async fn read_session_tool_servers(
     )
     .await
     .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    Ok(leg.map(|leg| {
-        (
-            leg.run_id,
-            leg.spawn_config.tool_servers.unwrap_or_default(),
-        )
-    }))
+    let Some(leg) = leg else {
+        return Ok(None);
+    };
+    let mut servers = leg.spawn_config.tool_servers.unwrap_or_default();
+    if methods
+        .sources
+        .providers
+        .descriptor(&leg.provider_name)
+        .is_ok_and(|driver| driver.takes_session_tool_servers)
+    {
+        let project = methods
+            .tool_servers
+            .project_root(session_id)
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        let mut current = methods
+            .tool_servers
+            .compose(
+                &leg.provider_name,
+                &leg.spawn_config.provider_account_id,
+                project.as_ref(),
+                &[],
+            )
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        if let Some(name) = enabling
+            && current
+                .iter()
+                .any(|server| !server.is_enabled && server.binding.server_name() == name)
+        {
+            return Err(not_a_session_server(name).into());
+        }
+        McpSessionToolServers::apply_saved_switches(&mut current, &servers);
+        servers = current;
+    }
+    Ok(Some((leg.run_id, servers)))
 }
 
 // Whether `tool_server`'s row reads on: the session's switch is on and not every leg of `legs`

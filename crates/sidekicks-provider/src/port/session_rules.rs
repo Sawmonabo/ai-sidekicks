@@ -5,20 +5,34 @@
 use std::error::Error;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpToolName};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 
 use crate::port::permission_ask::{McpToolAsk, ProviderAskAction};
 
-/// A revoked rule as its ask recorded it. A tool's subject is its own name, and the current
-/// session resolves the recorded server again before asking about another call.
+/// A tool the provider identified on the call that created a rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RevokedRule {
-    /// The rule that stopped applying.
-    pub rule: ProviderAskRule,
-    /// The recorded binding, absent for calls outside server governance.
-    pub tool_server: Option<McpServerBindingRef>,
+pub struct RecordedTool {
+    /// The declaration that supplied the call.
+    pub binding: McpServerBindingRef,
+    /// The tool's own name on its server.
+    pub name: McpToolName,
+}
+
+/// What the hook must check before the provider can reuse a standing allowance.
+pub enum SessionRuleCheck {
+    /// No grant needs intervention.
+    Continue,
+    /// The provider may still hold an allowance the person removed.
+    Prompt,
+    /// Only this recorded pair matches the spelling. Verify it against the running session.
+    Recorded {
+        /// The exact pair the provider reported for this session.
+        tool: Box<RecordedTool>,
+        /// Whether a rule for that pair is still in force.
+        is_active: bool,
+    },
 }
 
 /// The approval pipeline's read of the rules in force on a session, its own and its project's,
@@ -32,12 +46,12 @@ pub trait SessionRulePort: Send + Sync {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Vec<ProviderAskRule>, Box<dyn Error + Send + Sync>>>;
 
-    /// Finds a revoked rule with no replacement. Matches a known server tool by its binding and
-    /// name, or a hook by its exact recorded spelling. Fails when the rules cannot be read.
-    fn find_revoked_rule(
+    /// Whether a revoked rule or a provider grant for another binding requires a prompt.
+    /// An unresolved hook can only match a grant by its recorded spelling.
+    fn check_rule(
         &self,
         session_id: SessionId,
         action: ProviderAskAction,
         mcp_tool: Option<McpToolAsk>,
-    ) -> BoxFuture<'_, Result<Option<RevokedRule>, Box<dyn Error + Send + Sync>>>;
+    ) -> BoxFuture<'_, Result<SessionRuleCheck, Box<dyn Error + Send + Sync>>>;
 }

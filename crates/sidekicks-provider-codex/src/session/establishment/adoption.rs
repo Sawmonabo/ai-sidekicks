@@ -17,6 +17,7 @@ use sidekicks_provider::run::turn_end::StartedTurn;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::Instant;
 
+use super::ResumeReply;
 use super::continuation::{answer_continued_runs, find_cut_turns, read_cut_turns};
 use super::helpers::{CodexReopenedHelper, bind_codex_helper_run, order_parents_first};
 use super::resumed_thread::{
@@ -48,13 +49,11 @@ use crate::session::history::{
     read_codex_resumed_newest_turn,
 };
 use crate::session::inbound::codex_session_inbound;
-use crate::session::level_fallback::CodexProfileFallback;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
 use crate::thread::settings::{
-    compose_codex_bare_thread_resume_params, hook_rows::sends_codex_daemon_hook_rows,
-    tool_servers::CodexDaemonToolServers,
+    compose_codex_bare_thread_resume_params, tool_servers::CodexDaemonToolServers,
 };
 use crate::thread::view::{CodexThreadPaths, CodexThreadStatus};
 use crate::transport::connection::CodexAppServerConnection;
@@ -228,7 +227,7 @@ impl CodexSessionEstablishment {
         for registering in registered.iter().skip(1) {
             service.register_thread(registering.clone(), session_id);
         }
-        let (reply, profile_fallback) = match self
+        let accepted = match self
             .request_adoption(&mut record, &service, &connection, is_loaded, is_moved)
             .await
         {
@@ -238,6 +237,8 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        record.has_daemon_hook_rows = accepted.has_daemon_hook_rows;
+        let newest = read_codex_resumed_newest_turn(&accepted.reply);
         if let Some(proxy) = record.mcp_proxy() {
             proxy.report_bindings();
         }
@@ -256,8 +257,7 @@ impl CodexSessionEstablishment {
             );
         }
         let adopted = async {
-            let resumed =
-                read_resumed_thread(&record, &connection, &reply, false, profile_fallback).await?;
+            let resumed = read_resumed_thread(&record, &connection, accepted, false).await?;
             read_helper_newest_turns(
                 &connection,
                 &record,
@@ -297,7 +297,6 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
-        let newest = read_codex_resumed_newest_turn(&reply);
         let wait = newest.as_ref().and_then(read_codex_open_wait);
         if is_loaded && resumed.status == Some(CodexThreadStatus::Active) {
             let is_held = params
@@ -410,7 +409,7 @@ impl CodexSessionEstablishment {
         connection: &CodexAppServerConnection,
         mut is_loaded: bool,
         is_moved: bool,
-    ) -> Result<(Box<RawValue>, Option<CodexProfileFallback>), CodexError> {
+    ) -> Result<ResumeReply, CodexError> {
         add_codex_session_environment(
             service,
             connection,
@@ -439,22 +438,17 @@ impl CodexSessionEstablishment {
             )
             .await;
             let (error, is_let_go) = match reply {
-                Ok(reply) if is_loaded && is_moved => {
+                Ok(mut reply) if is_loaded && is_moved => {
+                    reply.has_daemon_hook_rows = false;
                     record.is_config_fork_owed = true;
                     return Ok(reply);
                 }
                 Ok(reply) if is_loaded => {
-                    let route = record
-                        .daemon_tool_servers
-                        .as_ref()
-                        .map(CodexDaemonToolServers::route);
-                    let rows = record
-                        .thread_settings
-                        .hook_rows(sends_codex_daemon_hook_rows(route));
+                    let rows = record.thread_settings.hook_rows(reply.has_daemon_hook_rows);
                     let Err(error) =
                         confirm_codex_hook_rows(connection, &record.thread_id, &rows).await
                     else {
-                        record.is_config_fork_owed = reply.1.is_some();
+                        record.is_config_fork_owed = reply.fallback.is_some();
                         return Ok(reply);
                     };
                     let_go_codex_thread(service, &record.thread_id).await;
@@ -471,7 +465,7 @@ impl CodexSessionEstablishment {
                     Some(writers) => return Err(still_written(error, writers)),
                 },
                 Ok(reply) => {
-                    record.is_config_fork_owed = is_loaded && reply.1.is_some();
+                    record.is_config_fork_owed = is_loaded && reply.fallback.is_some();
                     return Ok(reply);
                 }
                 Err(error) => return Err(error),

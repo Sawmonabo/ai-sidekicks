@@ -64,7 +64,11 @@ pub struct McpToolBaseline {
 /// The driver's editing rules for native per-tool settings.
 pub trait McpNativeToolSettings: Send + Sync {
     /// Captures the original settings, excluding all credentials. An unreadable entry gives none.
-    fn mcp_tool_baseline(&self, entry: &McpServerEntry) -> Option<McpToolBaseline>;
+    fn mcp_tool_baseline(
+        &self,
+        binding: &McpServerBindingRef,
+        entry: &McpServerEntry,
+    ) -> Option<McpToolBaseline>;
 
     /// Restores the original tool fields, then applies the remaining overrides.
     /// Fails before writing if the result cannot be expressed in the provider's config.

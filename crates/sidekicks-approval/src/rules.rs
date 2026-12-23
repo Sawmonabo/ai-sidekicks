@@ -8,7 +8,7 @@
 //!   every working folder of the project, and the daemon's answers to asks.
 //! - A rule is recorded once its provider kept it, so the record never names a rule the provider
 //!   lacks; a record that fails takes it back out of the provider.
-//! - One rule stands per kind, subject and action within its reach: a new one is recorded first,
+//! - One rule stands per kind, binding, subject and action. A provider rule is recorded first,
 //!   then the one it replaces is revoked, so a failure between them leaves both standing, never
 //!   neither, and a block outranks an allow over the same subject.
 //! - A revoke takes the rule out of force where its provider keeps it before it returns: out of the
@@ -17,9 +17,8 @@
 //!   reading them again without it. A session rule also ends with its session, and a project rule
 //!   leaves the providers with the purge of the session that made it.
 //! - Rule writes are made one at a time, so two revokes of one rule never both land.
-//! - A rule made on a card the daemon raised itself, for a call of the app's own tools, is a
-//!   session rule the daemon keeps and honors alone: no provider holds it, so its record, the
-//!   rule it replaces and its revoke reach no provider, and no provider is handed it.
+//! - A rule on the daemon's own card commits with its answer and revokes any rule it replaces
+//!   in the same write. No provider holds it.
 
 use std::path::PathBuf;
 use std::slice;
@@ -27,9 +26,7 @@ use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
-use sidekicks_contracts::approval::events::{
-    ApprovalRuleRememberedPayload, ApprovalRuleRevokedPayload,
-};
+use sidekicks_contracts::approval::events::ApprovalRuleRevokedPayload;
 use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalRequestId, ApprovalRuleListResponse, ApprovalRuleRevokeResponse,
     ApprovalScope, ExplicitInvalidation, InvalidationTrigger, RememberedRule, RememberedRuleId,
@@ -43,7 +40,6 @@ use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -51,7 +47,7 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
-use sidekicks_provider::port::permission_ask::{ProviderAnswerRule, ProviderAskAction};
+use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -73,9 +69,10 @@ use tokio::task::JoinError;
 use crate::refusals::{
     approval_rule_already_revoked, approval_rule_not_found, approval_rule_revoke_not_kept,
 };
-use crate::store::{StoredApprovalRequest, remembered_scope_statement};
+use crate::store::StoredApprovalRequest;
 
 mod driver_reads;
+mod remember;
 mod server_removal;
 pub mod session_end;
 
@@ -225,9 +222,9 @@ pub enum ApprovalRuleError {
     /// A provider could not take the rule out of force, or put a session's rules back.
     #[error("a provider could not take the rule out of force")]
     Provider(#[source] DriverError),
-    /// The rule names no subject, so no record can name it.
-    #[error("the rule names an empty subject")]
-    EmptySubject,
+    /// The stored card lacks the action its standing rule would cover.
+    #[error("the approval card names no action for its rule")]
+    MissingAction,
     /// The rule's event breaks a check of its type.
     #[error("the rule's event could not be drafted")]
     Draft(#[from] SessionEventDraftError),
@@ -275,8 +272,11 @@ struct RuleRow {
     delivered_name: Option<String>,
 }
 
-/// The hold that serializes provider rule changes with their event records.
-pub(crate) type RuleWriteHold<'lock> = KeyHold<'lock, ()>;
+/// Serializes provider replies and rule changes with their event records.
+pub(crate) struct RuleWriteHold<'lock> {
+    rules: &'lock ApprovalRules,
+    _hold: KeyHold<'lock, ()>,
+}
 
 /// Records, reads and revokes the rules a person's answers made, one rule write at a time, and
 /// ends a session's session rules once it closes. Shared by `Arc`.
@@ -390,79 +390,12 @@ impl ApprovalRules {
         .await
     }
 
-    /// Holds the rule writer from the provider's first file edit through the event commit.
+    /// Holds the rule writer through the whole delivery, edit or removal.
     pub(crate) async fn hold_write(&self) -> RuleWriteHold<'_> {
-        self.rule_writes.acquire(()).await
-    }
-
-    /// Records the rule an answer to `request` made, once its provider kept it, then revokes the
-    /// rules it replaces, out of the project's files first for a project one, and hands every
-    /// session those reached its rules again; a rule on a card the daemon raised itself replaces
-    /// only the daemon's own and reaches no provider. A record that fails takes the rule back out
-    /// of the providers and fails with [`ApprovalRuleError::NotRecorded`], or fails as it did for a
-    /// rule the daemon keeps; a replaced rule's removal or revoke that fails fails with the new
-    /// rule recorded. A card whose rule was ever recorded, revoked since or not, records nothing.
-    pub(crate) async fn record(
-        &self,
-        hold: RuleWriteHold<'_>,
-        request: &StoredApprovalRequest,
-        made: &ProviderAnswerRule,
-    ) -> Result<(), ApprovalRuleError> {
-        // The card's rule was recorded before: an answer sent again records it once, and never
-        // again once revoked, where it would replace a newer rule the person made.
-        let rule_id = rule_id_of(request.approval_request_id);
-        if self
-            .read(move |connection| read_rule(connection, rule_id))
-            .await?
-            .is_some()
-        {
-            return Ok(());
+        RuleWriteHold {
+            rules: self,
+            _hold: self.rule_writes.acquire(()).await,
         }
-        let rule = &made.rule;
-        let is_daemon_kept = request.ask_id.is_none();
-        let in_force = self
-            .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, request.session_id)
-            .await?;
-        let replaced_rows: Vec<RuleRow> = in_force
-            .into_iter()
-            .filter(|row| {
-                row.is_daemon_kept == is_daemon_kept
-                    && row.remembered_scope.kind == rule.kind
-                    && row.action == rule.action
-                    && row.remembered_scope.pattern.as_str() == rule_subject(request, rule)
-                    && row.tool_server == request.resource_descriptor.tool_server
-            })
-            .collect();
-        if let Err(record_failure) = self.record_remembered(&hold, request, rule).await {
-            if is_daemon_kept {
-                return Err(record_failure);
-            }
-            return Err(self
-                .take_back_unrecorded(
-                    &hold,
-                    request.session_id,
-                    &KeptRule {
-                        rule: rule.clone(),
-                        category: request.category,
-                    },
-                    record_failure,
-                )
-                .await);
-        }
-        let mut replaced = Vec::with_capacity(replaced_rows.len());
-        for row in replaced_rows {
-            let replaced_rule = kept_rule_of(&row);
-            self.remove_from_project_files(&hold, row.session_id, &replaced_rule)
-                .await?;
-            let payload = revoked_payload(&row, InvalidationTrigger::Explicit, Some(request));
-            self.record_revoked(&hold, payload).await?;
-            replaced.push(replaced_rule);
-        }
-        if is_daemon_kept {
-            return Ok(());
-        }
-        self.hand_out_rules(&hold, request.session_id, &replaced)
-            .await
     }
 
     /// Revokes one rule where its provider keeps it, then records the revoke; a rule the daemon
@@ -495,7 +428,7 @@ impl ApprovalRules {
                 unchanged @ (ApprovalRuleError::Refused(_)
                 | ApprovalRuleError::Database(_)
                 | ApprovalRuleError::Pool(_)
-                | ApprovalRuleError::EmptySubject
+                | ApprovalRuleError::MissingAction
                 | ApprovalRuleError::Draft(_)
                 | ApprovalRuleError::Append(_)
                 | ApprovalRuleError::LineReading(_)
@@ -626,42 +559,6 @@ impl ApprovalRules {
         )))
     }
 
-    // Writes the rule's event with its remembered scope on the ask's answer, in one write.
-    async fn record_remembered(
-        &self,
-        _hold: &RuleWriteHold<'_>,
-        request: &StoredApprovalRequest,
-        rule: &ProviderAskRule,
-    ) -> Result<(), ApprovalRuleError> {
-        let pattern = NonEmptyText::new(rule_subject(request, rule).to_owned())
-            .ok_or(ApprovalRuleError::EmptySubject)?;
-        let remembered_scope = RememberedScope {
-            kind: rule.kind,
-            pattern,
-            sense: rule.sense,
-        };
-        let remembered_scope_write =
-            remembered_scope_statement(&request.approval_request_id, &remembered_scope);
-        let payload = ApprovalRuleRememberedPayload {
-            session_id: request.session_id,
-            holder: request.holder.clone(),
-            approval_request_id: request.approval_request_id,
-            category: request.category,
-            scope: request.scope.clone(),
-            machine_id: self.machine_id.clone(),
-            rule_id: rule_id_of(request.approval_request_id),
-            remembered_scope,
-        };
-        let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRemembered)?;
-        let linkage = SessionEventLinkage {
-            occurred_at: Some(WireInstant::now()),
-            transactional_prelude: vec![remembered_scope_write],
-            ..SessionEventLinkage::default()
-        };
-        self.events.append(draft, linkage).await?;
-        Ok(())
-    }
-
     // Records one revoke and answers its instant.
     async fn record_revoked(
         &self,
@@ -747,7 +644,7 @@ impl From<ApprovalRuleError> for HandlerError {
             fault @ (ApprovalRuleError::Database(_)
             | ApprovalRuleError::Pool(_)
             | ApprovalRuleError::Provider(_)
-            | ApprovalRuleError::EmptySubject
+            | ApprovalRuleError::MissingAction
             | ApprovalRuleError::Draft(_)
             | ApprovalRuleError::Append(_)
             | ApprovalRuleError::LineReading(_)
@@ -800,14 +697,6 @@ fn rule_over<'a>(
     }
 }
 
-fn rule_subject<'a>(request: &'a StoredApprovalRequest, rule: &'a ProviderAskRule) -> &'a str {
-    if request.resource_descriptor.tool_server.is_some() {
-        request.resource_descriptor.subject.as_str()
-    } else {
-        &rule.subject
-    }
-}
-
 fn provider_subject(row: &RuleRow) -> &str {
     row.delivered_name
         .as_deref()
@@ -815,17 +704,13 @@ fn provider_subject(row: &RuleRow) -> &str {
         .unwrap_or_else(|| row.remembered_scope.pattern.as_str())
 }
 
-fn rule_with_subject(row: &RuleRow, subject: &str) -> ProviderAskRule {
+fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
     ProviderAskRule {
         kind: row.remembered_scope.kind,
         sense: row.remembered_scope.sense,
         action: row.action,
-        subject: subject.to_owned(),
+        subject: provider_subject(row).to_owned(),
     }
-}
-
-fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
-    rule_with_subject(row, provider_subject(row))
 }
 
 // `row`'s rule as its provider keeps it, with what the row says it is about.

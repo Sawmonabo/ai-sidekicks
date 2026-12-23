@@ -21,7 +21,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpListedTool, McpServerReading, McpServerStatusEmission, McpToolHints, SessionSwitchOffs,
+    McpListedTool, McpServerReading, McpServerStatusEmission, McpToolAnnotations, SessionSwitchOffs,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_server_route::{
@@ -314,6 +314,7 @@ impl ConfiguredServer {
             && (sink
                 .read_servers_off_for_runs()
                 .await
+                .map_err(|error| ErrorData::internal_error(error, None))?
                 .contains(&self.server.binding)
                 || matches!(sink.read_switch_offs().await, SessionSwitchOffs::Chat(names) if names.contains(&name)))
         {
@@ -413,10 +414,10 @@ impl ConfiguredServer {
                     tool.description.as_deref().map(str::to_owned),
                 )?;
                 if let Some(hints) = &tool.annotations {
-                    listed.annotations = McpToolHints {
-                        read_only: hints.read_only_hint,
-                        destructive: hints.destructive_hint,
-                        open_world: hints.open_world_hint,
+                    listed.annotations = McpToolAnnotations {
+                        read_only_hint: hints.read_only_hint,
+                        destructive_hint: hints.destructive_hint,
+                        open_world_hint: hints.open_world_hint,
                     };
                 }
                 Some(listed)

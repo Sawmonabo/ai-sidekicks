@@ -580,6 +580,7 @@ mod tests {
         run_routes.bind_helper_run(
             helper_run,
             crate::run::routes::CodexHelperRoute {
+                approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 session_id: params.session_id,
                 thread_id: HELPER_THREAD.to_owned(),
                 binding_id: session.record_binding().await,

@@ -47,6 +47,10 @@ pub(crate) struct ClaudeMcpServerReadings {
     restrictions: crate::mcp::loads::ClaudeMcpRestrictions,
     loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     bindings: HashMap<McpServerName, McpServerBindingRef>,
+    // A failed switch read withholds every reported binding until the next successful read.
+    blocked_for_runs: BTreeSet<McpServerName>,
+    // A status refresh alone cannot undo a switch that requires a new process.
+    blocked_until_relaunch: BTreeSet<McpServerName>,
     fronted: HashMap<McpServerName, McpServerReach>,
     installed: BTreeSet<String>,
     overrides: Option<McpToolOverrides>,
@@ -81,8 +85,19 @@ impl LiveClaudeSession {
         if readings.is_ended {
             return None;
         }
-        let enabled = readings.last_readings.get(name.as_str())? != &McpServerReading::SwitchedOff;
+        let enabled = readings.last_readings.get(name.as_str())? != &McpServerReading::SwitchedOff
+            && !readings.blocked_for_runs.contains(name);
         Some((readings.bindings.get(name)?.clone(), enabled))
+    }
+
+    /// Blocks calls immediately when a committed switch cannot reach the live process.
+    pub(crate) async fn block_mcp_server(&self, name: McpServerName) {
+        {
+            let mut readings = lock(&self.mcp_server_readings);
+            readings.blocked_for_runs.insert(name.clone());
+            readings.blocked_until_relaunch.insert(name);
+        }
+        self.read_mcp_status().await;
     }
 
     /// How the daemon's authenticated connection reaches this server.
@@ -95,7 +110,10 @@ impl LiveClaudeSession {
         readings: &ClaudeMcpServerReadings,
         name: &McpServerName,
     ) -> Option<McpServerStatusEmission> {
-        if !readings.installed.contains(name.as_str()) || !readings.fronted.contains_key(name) {
+        if readings.blocked_for_runs.contains(name)
+            || !readings.installed.contains(name.as_str())
+            || !readings.fronted.contains_key(name)
+        {
             return None;
         }
         Some(
@@ -192,7 +210,13 @@ impl LiveClaudeSession {
         }
         let mut reported = readings.reported_servers.clone()?;
         for server in &mut reported {
-            if let Some(emission) = self.fronted_status(&readings, &server.server_name) {
+            if readings
+                .blocked_until_relaunch
+                .contains(&server.server_name)
+            {
+                server.status = None;
+                server.reason = None;
+            } else if let Some(emission) = self.fronted_status(&readings, &server.server_name) {
                 server.status = match emission.reading {
                     McpServerReading::Observed(status) => Some(status),
                     McpServerReading::SwitchedOff => None,
@@ -219,14 +243,17 @@ impl LiveClaudeSession {
             })
     }
 
+    /// A settings change can withdraw a grant before the fresh readings reach the session.
+    pub(crate) fn invalidate_mcp_settings(&self) {
+        lock(&self.mcp_server_readings).overrides = None;
+    }
+
     /// Refreshes the effective restrictions before interpreting a status change.
     pub(crate) async fn refresh_mcp_settings(&self) {
         if self.spawn_bound_legs.on_mcp_server_status.is_none() {
             return;
         }
-        // A committed override triggers this refresh. A failed read must never reuse an
-        // earlier approval after the person has withdrawn it.
-        lock(&self.mcp_server_readings).overrides = None;
+        self.invalidate_mcp_settings();
         match self
             .channel
             .send_control_request(ClaudeControlRequest::GetSettings {})

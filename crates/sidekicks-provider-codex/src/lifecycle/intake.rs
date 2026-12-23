@@ -342,6 +342,10 @@ impl CodexSessionIntake {
     // at once, and its bindings, the lead's and the record's own, once every spend metered before
     // is recorded, so that spend stays on the account it left.
     async fn move_account(&mut self, account_move: CodexAccountMove) {
+        let changed = self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.provider_account_id != account_move.provider_account_id);
         let record = self
             .record
             .as_mut()
@@ -351,6 +355,16 @@ impl CodexSessionIntake {
             record,
             account_move,
         ));
+        if changed && let Some(record) = self.record.as_mut() {
+            if let Some(proxy) = record.mcp_proxy() {
+                proxy.leave_account();
+            }
+            if record.service.is_coming_back() {
+                record.is_config_fork_owed = true;
+            } else {
+                self.parts.config_forks.owe(record);
+            }
+        }
         let unsent = match &self.usage_recorder {
             Some(recorder) => recorder.send(item).await.err().map(|refused| refused.0),
             None => Some(item),

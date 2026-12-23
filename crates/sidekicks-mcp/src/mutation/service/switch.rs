@@ -502,6 +502,7 @@ mod tests {
                     plugin_verdict: None,
                 }],
                 roots: Vec::new(),
+                session_configs: Vec::new(),
                 is_machine_managed: false,
                 server_policy: McpServerPolicy::default(),
                 account_servers: Vec::new(),

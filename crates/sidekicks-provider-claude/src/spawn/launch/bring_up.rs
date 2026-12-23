@@ -23,7 +23,7 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use crate::DESCRIPTOR;
 use crate::hooks::registration::compose_claude_initialize_request;
 use crate::mcp::config::{
-    list_claude_session_config_homes, mirror_claude_switch_offs, read_claude_session_tool_servers,
+    list_claude_session_config_homes, read_claude_session_tool_servers, record_unread_switches,
 };
 use crate::session::added_folders::{
     ClaudeAddedFolder, ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, read_claude_added_folders,
@@ -155,12 +155,9 @@ pub(crate) struct ClaudeBroughtUp {
 
 /// Brings one session process up on `executable`, the build resolved at this spawn, so a relaunch
 /// runs whatever the command names now, in the request's mode where given and else its level's own.
-/// A process given config sources has the person's own tool servers, as Claude Code loads them in
-/// its folder, the servers the person switched off for the project, or a chat's own, mirrored into
-/// its account home and the `.mcp.json` names kept out, read fresh at each start; under an
-/// administrator's MCP file it loads only what that file and the daemon give. Fails with the
-/// settings' composition error, the start's error, or a request's failure or refusal, the process
-/// then terminated; a config file that cannot be read fails nothing.
+/// A managed launch reads the same switches without adding personal entries. Unread switches
+/// withhold external servers or fail the start when Claude Code forbids strict mode. Failure to
+/// compose settings, start the process or configure it also ends the launch.
 pub(crate) async fn bring_up_claude_process(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
@@ -177,39 +174,61 @@ pub(crate) async fn bring_up_claude_process(
         compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[])?;
     let mut settings = compose_claude_spawn_settings(legs);
     let has_managed_mcp_file = super::installed_build::has_managed_mcp_file(executable).await;
+    let mut uses_launch_switches = false;
     let mut persons_servers = None;
-    let tool_servers = match spawn.config_sources {
-        // Claude Code loads only the administrator's servers and the daemon's, so nothing of the
-        // person's is read or kept out.
-        _ if has_managed_mcp_file => ClaudeToolServerSources::Managed,
-        _ if ClaudeAgentTools::of(legs)
-            .is_some_and(|tools| tools.server_names().next().is_none()) =>
+    let loads_external = has_managed_mcp_file
+        || ClaudeAgentTools::of(legs).is_none_or(|tools| tools.server_names().next().is_some());
+    if let Some(sources) = spawn.config_sources.filter(|_| loads_external) {
+        let homes = list_claude_session_config_homes(
+            sources,
+            &legs.spawn_environment,
+            legs.guest.as_deref(),
+        )
+        .await;
+        let folder = sidekicks_platforms::wsl::host_path(
+            legs.guest.as_ref().map(|guest| &guest.place),
+            &legs.working_directory,
+        );
+        match read_claude_session_tool_servers(
+            &homes,
+            &folder,
+            legs.on_mcp_server_status.as_ref(),
+            request.account.read(),
+            has_managed_mcp_file,
+        )
+        .await
         {
-            ClaudeToolServerSources::NoneOfThePersons
-        }
-        None => ClaudeToolServerSources::NoneOfThePersons,
-        Some(sources) => {
-            let homes = list_claude_session_config_homes(
-                sources,
-                &legs.spawn_environment,
-                legs.guest.as_deref(),
-            )
-            .await;
-            let folder = sidekicks_platforms::wsl::host_path(
-                legs.guest.as_ref().map(|guest| &guest.place),
-                &legs.working_directory,
-            );
-            let read =
-                persons_servers.insert(read_claude_session_tool_servers(&homes, &folder).await);
-            let status_sink = legs.on_mcp_server_status.as_ref();
-            mirror_claude_switch_offs(&homes, read, status_sink, request.account.read()).await;
-            settings.keep_out_mcpjson_servers(&read.disabled_mcpjson_server_names);
-            ClaudeToolServerSources::Persons {
-                person_config: read.person_config.as_deref(),
+            Ok(mut read) => {
+                if let Some(names) = read.launch_exclusions.take() {
+                    uses_launch_switches = true;
+                    settings.exclude_mcp_servers(names);
+                }
+                settings.keep_out_mcpjson_servers(&read.disabled_mcpjson_server_names);
+                persons_servers = Some(read);
+            }
+            Err(error) => {
+                record_unread_switches(request.account.read(), &error);
+                // A managed file forbids strict mode. Do not start a process that
+                // might connect to a server the person switched off.
+                if has_managed_mcp_file {
+                    return Err(ClaudeLaunchError::ServerSwitches(error));
+                }
+                uses_launch_switches = true;
             }
         }
+    }
+    let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
+    launch_held_rules.uses_launch_switches = uses_launch_switches;
+    if let Some(read) = &mut persons_servers {
+        launch_held_rules.withheld_users = std::mem::take(&mut read.withheld_users);
+    }
+    let tool_servers = match &persons_servers {
+        _ if has_managed_mcp_file => ClaudeToolServerSources::Managed,
+        Some(read) => ClaudeToolServerSources::Persons {
+            person_config: read.person_config.as_deref(),
+        },
+        None => ClaudeToolServerSources::NoneOfThePersons,
     };
-    let launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
     settings.disable_all_hooks = matches!(request.visibility, ClaudeRunVisibility::Hidden { .. });
     // A fork's predecessor keeps running on the session's channel until the fork is adopted, which
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
@@ -252,10 +271,8 @@ pub(crate) async fn bring_up_claude_process(
     }
     // Start with only the daemon's own server. The provider's first status reply decides
     // which external servers it admits before any signed-in connection is registered.
-    let local_server_names = persons_servers
-        .as_ref()
-        .and_then(|read| read.project_servers.as_ref())
-        .map_or_default(|servers| servers.names());
+    let (local_server_names, project_tool_servers) =
+        persons_servers.map_or_default(|read| (read.local_server_names, read.project_servers));
     let in_process_servers = spawn
         .in_process_servers
         .map_or_default(|servers| servers.server_names());
@@ -266,7 +283,7 @@ pub(crate) async fn bring_up_claude_process(
                 start: executable.start.clone(),
                 arguments,
                 settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
-                project_tool_servers: persons_servers.and_then(|read| read.project_servers),
+                project_tool_servers,
                 environment: executable.environment.clone(),
                 working_folder: legs.working_directory.clone(),
                 provider_session_id: request.provider_session_id,

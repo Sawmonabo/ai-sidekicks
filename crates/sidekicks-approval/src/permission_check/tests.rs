@@ -170,12 +170,21 @@ impl CheckFixture {
             "clientResolutionId": mint_uuid_v7().to_string(),
             "rememberedScope": { "kind": "session", "pattern": subject, "sense": sense },
         }));
+        let hold = self.rules.hold_write().await;
         let resolved = self
             .approvals
             .service
-            .resolve(&request, from_json(json!("device-1")), held_by_a_live_call)
+            .resolve(
+                &request,
+                from_json(json!("device-1")),
+                Some(&hold),
+                held_by_a_live_call,
+            )
             .await
             .expect("the rule's card is answered");
+        if is_daemon_kept {
+            return;
+        }
         let made = ProviderAnswerRule {
             rule: ProviderAskRule {
                 kind: RememberedScopeKind::Session,
@@ -187,7 +196,7 @@ impl CheckFixture {
             project_sessions: Vec::new(),
         };
         self.rules
-            .record(self.rules.hold_write().await, &resolved.request, &made)
+            .record(hold, &resolved.request, &made)
             .await
             .expect("the rule is recorded");
     }
@@ -207,7 +216,12 @@ impl CheckFixture {
         }));
         self.approvals
             .service
-            .resolve(&request, from_json(json!("device-1")), held_by_a_live_call)
+            .resolve(
+                &request,
+                from_json(json!("device-1")),
+                None,
+                held_by_a_live_call,
+            )
             .await
             .expect("the correction is approved");
         card.approval_request_id

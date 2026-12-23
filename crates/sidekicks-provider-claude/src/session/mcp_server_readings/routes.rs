@@ -60,7 +60,9 @@ impl LiveClaudeSession {
                 .invalid
                 .clone_from(&readings.invalid_servers);
             let bindings = load.bindings.clone();
+            // An app-only launch exclusion says nothing about an organization's policy.
             if load.root.is_some()
+                && !self.launch_held.uses_launch_switches()
                 && self
                     .spawn_bound_legs
                     .agent_settings
@@ -76,6 +78,26 @@ impl LiveClaudeSession {
                 );
             }
             bindings
+        };
+        let mut blocked: BTreeSet<_> = match sink.read_servers_off_for_runs().await {
+            Ok(off) => off
+                .iter()
+                .filter_map(|binding| {
+                    let name = McpServerName::new(claude_reported_server_name(binding)).ok()?;
+                    bindings
+                        .get(&name)
+                        .is_none_or(|current| current == binding)
+                        .then_some(name)
+                })
+                .collect(),
+            Err(error) => {
+                self.route_failure("the server switches read", &io::Error::other(error));
+                bindings
+                    .keys()
+                    .cloned()
+                    .chain(read.emissions.iter().map(|row| row.server_name.clone()))
+                    .collect()
+            }
         };
         let overrides = if bindings.is_empty() {
             Some(McpToolOverrides::new())
@@ -95,6 +117,8 @@ impl LiveClaudeSession {
             }
             sink.replace_reported_bindings(bindings.clone());
             readings.bindings.clone_from(&bindings);
+            blocked.extend(readings.blocked_until_relaunch.iter().cloned());
+            readings.blocked_for_runs.clone_from(&blocked);
             readings.overrides.clone_from(&overrides);
             readings.tools.clear();
         }
@@ -102,7 +126,6 @@ impl LiveClaudeSession {
             return;
         };
         let managed = self.managed_transports(rows).await;
-        let off = sink.read_servers_off_for_runs().await;
         let agent = ClaudeAgentTools::of(&self.spawn_bound_legs);
         let installed = lock(&self.mcp_server_readings).installed.clone();
         let mut eligible = BTreeSet::new();
@@ -123,7 +146,7 @@ impl LiveClaudeSession {
             let Some(binding) = bindings.get(&name) else {
                 continue;
             };
-            if off.contains(binding)
+            if blocked.contains(&name)
                 || agent.as_ref().is_some_and(|tools| {
                     !tools
                         .server_names()

@@ -58,7 +58,7 @@ pub(crate) trait McpSignInStateReader: Send + Sync {
 struct McpLegStatusProducer {
     sink: McpLegStatusSink,
     attribution: McpSessionAttribution,
-    reported: Mutex<HashMap<McpServerName, McpServerBindingRef>>,
+    reported: Mutex<Option<HashMap<McpServerName, McpServerBindingRef>>>,
     is_ended: AtomicBool,
     unresolved: Mutex<HashMap<McpServerName, McpServerStatusEmission>>,
     is_waiting: AtomicBool,
@@ -99,7 +99,8 @@ impl McpSessionAttribution {
                     .find(|server| server.binding == row.binding)
                     .map_or_else(
                         || {
-                            !crate::binding::resolver::is_off_by_default(&row.config)
+                            !table.is_disabled_at(&row.binding, root.as_ref())
+                                && !crate::binding::resolver::is_off_by_default(&row.config)
                                 && root.as_ref().is_none_or(|root| {
                                     !row.disabled_in
                                         .contains(&McpOverrideOrigin::Placed(root.clone()))
@@ -198,9 +199,10 @@ impl McpLegStatusProducer {
             root,
             ..
         } = &self.attribution;
-        lock(&self.reported)
-            .get(server_name)
-            .or_else(|| sent.get(server_name))
+        if let Some(reported) = &*lock(&self.reported) {
+            return reported.get(server_name).cloned();
+        }
+        sent.get(server_name)
             .cloned()
             .or_else(|| table.resolve(provider, root.as_ref(), server_name))
     }
@@ -217,9 +219,10 @@ impl McpLegStatusProducer {
             for (server_name, emission) in held {
                 match self.resolve(&server_name) {
                     Some(binding) => self.sink.observe(&binding, emission, None),
-                    None => {
+                    None if lock(&self.reported).is_none() => {
                         unresolved.insert(server_name, emission);
                     }
+                    None => {}
                 }
             }
             !unresolved.is_empty()
@@ -247,9 +250,15 @@ impl McpServerStatusSink for McpLegStatusProducer {
         self.attribution.root.clone()
     }
 
+    fn resolved_server_bindings(&self) -> HashMap<McpServerName, McpServerBindingRef> {
+        self.attribution
+            .table
+            .provider_bindings(&self.attribution.provider, self.attribution.root.as_ref())
+    }
+
     fn replace_reported_bindings(&self, bindings: HashMap<McpServerName, McpServerBindingRef>) {
         let mut reported = lock(&self.reported);
-        for (name, binding) in reported.iter() {
+        for (name, binding) in reported.iter().flatten() {
             if bindings.get(name) != Some(binding) {
                 self.sink.observe(
                     binding,
@@ -263,7 +272,9 @@ impl McpServerStatusSink for McpLegStatusProducer {
                 );
             }
         }
-        *reported = bindings;
+        *reported = Some(bindings);
+        drop(reported);
+        self.apply_resolved();
     }
 
     /// Applies the reading to the binding the session sent under its name, else the one its name
@@ -281,6 +292,9 @@ impl McpServerStatusSink for McpLegStatusProducer {
             self.sink.observe(&binding, emission, None);
             return;
         }
+        if lock(&self.reported).is_some() {
+            return;
+        }
         tracing::debug!(
             session_id = %self.sink.leg.session_id,
             binding_id = self.sink.leg.binding_id.as_str(),
@@ -295,9 +309,9 @@ impl McpServerStatusSink for McpLegStatusProducer {
 
     fn read_servers_off_for_runs(
         &self,
-    ) -> futures::future::BoxFuture<'static, Vec<McpServerBindingRef>> {
+    ) -> futures::future::BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
         let unavailable = self.attribution.unrunnable.values().cloned().collect();
-        Box::pin(std::future::ready(unavailable))
+        Box::pin(std::future::ready(Ok(unavailable)))
     }
 
     /// Retires the producer's own leg, once however often it is called.
@@ -376,6 +390,7 @@ mod tests {
                     kept_out_server_names: Vec::new(),
                     provider_loaded: names.iter().map(|name| binding(name)).collect(),
                 }],
+                session_configs: Vec::new(),
                 is_machine_managed: false,
                 server_policy: McpServerPolicy::default(),
                 account_servers: Vec::new(),

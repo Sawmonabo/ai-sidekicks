@@ -330,7 +330,7 @@ pub(crate) async fn register_method_inputs(
         Arc::clone(&session.appender),
     )?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
-        rules: &session.approvals.rules,
+        removal_rows: Some(Arc::clone(&session.approvals.asks) as _),
         providers: &registry,
         inventory: &mcp_inventory,
         board: &mcp.board,

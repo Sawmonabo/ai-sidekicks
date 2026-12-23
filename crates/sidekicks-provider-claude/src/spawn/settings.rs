@@ -127,6 +127,8 @@ pub(crate) struct ClaudeSpawnSettings {
     /// The project `.mcp.json` servers kept out of a session process, by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) disabled_mcpjson_servers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    denied_mcp_servers: Vec<ClaudeServerExclusion>,
     /// At Sandboxed, every stdio server kept out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) allowed_mcp_servers: Option<ClaudeServersAtAnAddressOnly>,
@@ -140,6 +142,13 @@ pub(crate) struct ClaudeSpawnSettings {
     /// copy there.
     #[serde(flatten)]
     pub(crate) account_pins: Option<ClaudeAccountPins>,
+}
+
+// Claude Code takes a name match in the process's settings as an object.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeServerExclusion {
+    server_name: String,
 }
 
 // The catalog only asks whether Claude Code can start its sandbox. A session always fails closed.
@@ -208,6 +217,7 @@ impl ClaudeSpawnSettings {
             env: compose_app_variables(),
             otel_headers_helper: None,
             disabled_mcpjson_servers: Vec::new(),
+            denied_mcp_servers: Vec::new(),
             allowed_mcp_servers: None,
             permissions: None,
             sandbox: None,
@@ -237,6 +247,14 @@ impl ClaudeSpawnSettings {
                 .map(|(name, value)| (Cow::Borrowed(name), value)),
         );
         self.otel_headers_helper = Some(NoOtelHeadersHelper);
+    }
+
+    /// Keeps names out of this process only when the config is shared or not writable.
+    pub(crate) fn exclude_mcp_servers(&mut self, names: Vec<String>) {
+        self.denied_mcp_servers = names
+            .into_iter()
+            .map(|server_name| ClaudeServerExclusion { server_name })
+            .collect();
     }
 
     /// Keeps the project `.mcp.json` servers named `disabled_mcpjson` out of the process, each
@@ -310,6 +328,8 @@ impl ClaudeSpawnSettings {
         });
         self.sandbox = sandbox.clone().map(ClaudeLaunchSandbox::Session);
         ClaudeLaunchHeldRules {
+            uses_launch_switches: false,
+            withheld_users: Vec::new(),
             keeps_out_stdio_servers,
             blocks_writes_outside,
             deny,
@@ -390,6 +410,7 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("otel_headers_helper", &self.otel_headers_helper)
             .field("disabled_mcpjson_servers", &self.disabled_mcpjson_servers)
+            .field("excluded_server_count", &self.denied_mcp_servers.len())
             .field("allowed_mcp_servers", &self.allowed_mcp_servers)
             .field("permissions", &self.permissions)
             .field("sandbox", &self.sandbox)
@@ -471,6 +492,7 @@ pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> Clau
         env,
         otel_headers_helper: None,
         disabled_mcpjson_servers: Vec::new(),
+        denied_mcp_servers: Vec::new(),
         allowed_mcp_servers: None,
         permissions: None,
         sandbox: None,

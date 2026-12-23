@@ -40,7 +40,7 @@ use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::mcp::elicitation_form::is_supported_elicitation;
 use sidekicks_provider::port::permission_ask::{
-    McpToolAsk, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
+    McpToolAsk, McpToolDecision, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
     ProviderPermissionAsk, ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
 };
 use sidekicks_provider::port::question::{
@@ -438,20 +438,20 @@ impl CodexAskHandOff {
         } else {
             None
         };
-        let called_tool = mcp_tool.as_ref().and_then(|ask| ask.tool_name.clone());
-        let reading = self
+        let (reading, mcp_tool) = self
             .dependencies
             .shell_lines
             .read(line_length, move |reader| {
-                read_codex_ask_action(
+                let reading = read_codex_ask_action(
                     method,
                     &read_params,
                     &changed_paths,
-                    called_tool.as_ref().map(|tool| tool.as_str()),
+                    mcp_tool.as_ref(),
                     &background_work,
                     &line_shells,
                     reader,
-                )
+                );
+                (reading, mcp_tool)
             })
             .await
             .expect("a shell-line read never panics, and a panic ends the daemon");
@@ -524,6 +524,11 @@ impl CodexAskHandOff {
         let tool_call_id = read_non_empty_string(&params, "itemId").map(str::to_owned);
         let target = AgentHookTarget::on(record, read_non_empty_string(&params, "threadId"));
         let ask = ProviderPermissionAsk {
+            // Codex still asked after applying its native mode, or supplied no identity.
+            is_provider_flagged: request.method == CodexRoutedMethod::ElicitationRequest
+                && mcp_tool
+                    .as_ref()
+                    .is_none_or(|tool| tool.decision() == McpToolDecision::Allow),
             mcp_tool,
             session_id,
             run_id,
@@ -532,7 +537,6 @@ impl CodexAskHandOff {
             input: Value::Object(params),
             action,
             rule_scopes,
-            is_provider_flagged: false,
             is_asked_by_rule: false,
             tool_call_id,
             prompt,

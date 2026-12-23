@@ -1,22 +1,23 @@
 //! The port a workflow step calls a tool server's tool through, on the session's own connection
 //! to that server; the MCP client implements it.
 
-use crate::secrets::redaction::RunRedaction;
+use std::borrow::Cow;
+
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::McpApprovalMode;
-use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowToolBinding;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_policy::tool_call_approval::McpToolAnnotations;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
-use std::borrow::Cow;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::ports::PortError;
+use crate::secrets::redaction::RunRedaction;
 
 /// What the client needs to reach exactly the server this workflow was granted.
 #[derive(Clone, Copy)]
@@ -35,13 +36,21 @@ pub struct StepToolTarget<'step> {
     pub redaction: &'step RunRedaction,
 }
 
+/// The approval settings and latest tool hints for the exact binding a workflow will call.
+pub struct StepToolApproval {
+    /// The effective setting after per-tool overrides.
+    pub mode: McpApprovalMode,
+    /// Only the hints the server actually reported.
+    pub annotations: McpToolAnnotations,
+}
+
 /// Calls a tool server's tool for a step and records the call's receipt.
 pub trait StepToolCaller: Send + Sync {
     /// Reads this exact binding's policy, refusing unavailable or disabled tools.
-    fn approval_mode<'call>(
+    fn read_approval<'call>(
         &'call self,
         target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<McpApprovalMode, PortError>>;
+    ) -> BoxFuture<'call, Result<StepToolApproval, PortError>>;
 
     /// Recovers an earlier dispatch by its receipt. None means nothing was sent for this item.
     fn reattach<'call>(
@@ -227,10 +236,10 @@ pub enum StepToolCallEnd {
 
 #[cfg(test)]
 impl StepToolCaller for super::RefusingPorts {
-    fn approval_mode<'call>(
+    fn read_approval<'call>(
         &'call self,
         _target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<McpApprovalMode, PortError>> {
+    ) -> BoxFuture<'call, Result<StepToolApproval, PortError>> {
         Box::pin(async { Err(super::REFUSED_PORT_CALL.into()) })
     }
     fn reattach<'call>(

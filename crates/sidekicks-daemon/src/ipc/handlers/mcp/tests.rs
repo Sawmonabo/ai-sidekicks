@@ -168,6 +168,7 @@ async fn a_failing_store_leaves_its_rows_out_of_the_list_and_an_unknown_binding_
         ready(Ok(ProviderMcpServersReading {
             declarations: vec![declaration_of(local, &driver_switched_off_at)],
             roots: Vec::new(),
+            session_configs: Vec::new(),
             is_machine_managed: false,
             server_policy: McpServerPolicy::default(),
             account_servers: vec![McpAccountServers {
@@ -321,6 +322,7 @@ async fn mcp_methods_over(
         SESSION_EVENT_VERSION.clone(),
     ));
     let sign_ins = build_sign_ins(&McpSignInStart {
+        removal_rows: None,
         providers: &providers,
         inventory: &inventory,
         board,

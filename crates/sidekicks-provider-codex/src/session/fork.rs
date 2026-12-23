@@ -131,6 +131,7 @@ impl CodexForkReply {
             hooks.bind_lead(&self.thread_id);
         }
         record.thread_id = self.thread_id;
+        record.has_daemon_hook_rows = self.has_daemon_hook_rows;
         let previous = std::mem::replace(&mut record.thread_settings, self.settings);
         record.note_running_profile(fallback);
         record.declared_output_speed = read_codex_declared_tier(record.session_id, &self.reply);
@@ -408,9 +409,9 @@ async fn request_codex_fork(
     .map_err(CodexError::Driver)?;
     let service_tier =
         compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
-    let route = tool_servers.map(CodexDaemonToolServers::route);
+    let account = &record.provider_account_id;
     let thread_id = record.thread_id.as_str();
-    let reply = send_with_stale_name_resend(
+    let (reply, has_daemon_hook_rows) = send_with_stale_name_resend(
         connection,
         &settings.working_directory,
         CodexServerRead::Session,
@@ -421,10 +422,12 @@ async fn request_codex_fork(
                     services,
                     service,
                     settings,
+                    account,
                     tool_servers,
                     &mut loaded,
                 )
                 .await?;
+                let has_hooks = sends_codex_daemon_hook_rows(&table);
                 let mut fork = compose_codex_thread_fork_params(
                     settings,
                     table,
@@ -450,7 +453,10 @@ async fn request_codex_fork(
                         fork.last_turn_id = Some(turn_id.to_owned());
                     }
                 }
-                connection.request(THREAD_FORK_METHOD, &fork).await
+                connection
+                    .request(THREAD_FORK_METHOD, &fork)
+                    .await
+                    .map(|reply| (reply, has_hooks))
             }
         },
     )
@@ -460,7 +466,7 @@ async fn request_codex_fork(
         reply,
         thread_id,
         settings: next,
-        has_daemon_hook_rows: sends_codex_daemon_hook_rows(route),
+        has_daemon_hook_rows,
     })
 }
 

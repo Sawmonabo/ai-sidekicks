@@ -1,14 +1,18 @@
 //! The cancels of pending asks: a run's end, a session's close and a provider's take-back each
 //! settle the asks they leave open with one `approval.canceled` apiece, and every wait on a
-//! canceled run's card hears it; a workflow wait's card is canceled only with its wait.
+//! canceled run's card hears it. Removing a server cancels its pending tool calls too.
 
+use std::borrow::Cow;
+
+use sidekicks_contracts::approval::ApprovalState;
 use sidekicks_contracts::approval::events::ApprovalCanceledPayload;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, json_list_binding};
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
 };
@@ -17,6 +21,7 @@ use super::{
     ApprovalService, ApprovalServiceError, PENDING_GUARD_INDEX, RaisedCardKey,
     RaisedRequestSettlement,
 };
+use crate::refusals::approval_persistence_unavailable;
 use crate::store::{ApprovalSettlement, StoredApprovalRequest, settle_pending_statement};
 
 impl ApprovalService {
@@ -102,19 +107,100 @@ impl ApprovalService {
         };
         match self.events.append(draft, linkage).await {
             Ok(_receipt) => {
-                self.raised_cards.settle_all(
-                    &RaisedCardKey {
-                        run_id: request.holder.run_id(),
-                        approval_request_id: request.approval_request_id,
-                    },
-                    RaisedRequestSettlement::Canceled,
-                );
+                self.release_canceled_card(request);
                 Ok(true)
             }
             Err(failure) if failure.refused_statement_index() == Some(PENDING_GUARD_INDEX) => {
                 Ok(false)
             }
             Err(failure) => Err(ApprovalServiceError::Cancel(failure)),
+        }
+    }
+
+    fn release_canceled_card(&self, request: &StoredApprovalRequest) {
+        self.raised_cards.settle_all(
+            &RaisedCardKey {
+                run_id: request.holder.run_id(),
+                approval_request_id: request.approval_request_id,
+            },
+            RaisedRequestSettlement::Canceled,
+        );
+    }
+
+    /// Cancels every pending card and discards orphaned answers for this binding in the
+    /// removal's write. Fails without releasing waiters if that write fails.
+    pub(crate) async fn commit_server_removal(
+        &self,
+        binding: &McpServerBindingRef,
+        rows: &[WriteStatement],
+        revocations: &[SessionEventDraft],
+    ) -> Result<(), ApprovalServiceError> {
+        loop {
+            let name = binding.server_name().as_str().to_owned();
+            let cards = self
+                .read(move |reader| reader.list_server_cards(&name))
+                .await?;
+            let (pending, orphaned): (Vec<_>, Vec<_>) = cards
+                .into_iter()
+                .filter(|card| card.resource_descriptor.tool_server.as_ref() == Some(binding))
+                .partition(|card| card.state == ApprovalState::Pending);
+            let (mut statements, mut drafts): (Vec<_>, Vec<_>) = pending
+                .iter()
+                .map(cancellation)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .unzip();
+            if !orphaned.is_empty() {
+                let ids: Vec<_> = orphaned
+                    .iter()
+                    .map(|card| card.approval_request_id)
+                    .collect();
+                statements.push(WriteStatement {
+                    sql: Cow::Borrowed(
+                        "DELETE FROM approval_orphaned_answers
+                         WHERE approval_request_id IN (SELECT value FROM json_each(@ids))",
+                    ),
+                    bindings: StatementBindings::Named(vec![json_list_binding("@ids", &ids)]),
+                    expected_row_count: None,
+                });
+            }
+            statements.extend_from_slice(rows);
+            drafts.extend_from_slice(revocations);
+            if drafts.is_empty() {
+                self.writer
+                    .write(statements)
+                    .await
+                    .map_err(approval_persistence_unavailable)?;
+                return Ok(());
+            }
+            let appends = drafts
+                .into_iter()
+                .map(|draft| {
+                    let linkage = SessionEventLinkage {
+                        transactional_prelude: std::mem::take(&mut statements),
+                        ..SessionEventLinkage::default()
+                    };
+                    (draft, linkage)
+                })
+                .collect();
+            match self.events.append_together(appends).await {
+                Ok(_) => {
+                    for card in &pending {
+                        self.release_canceled_card(card);
+                        if let Some(run_id) = card.holder.run_id() {
+                            self.run_holds.spawn_reconcile(run_id);
+                        }
+                    }
+                    return Ok(());
+                }
+                // Each lost guard removes at least one pending card. The rule writer prevents
+                // new cards on this binding until the commit completes.
+                Err(error)
+                    if error
+                        .refused_statement_index()
+                        .is_some_and(|i| i < pending.len()) => {}
+                Err(error) => return Err(ApprovalServiceError::Cancel(error)),
+            }
         }
     }
 }
