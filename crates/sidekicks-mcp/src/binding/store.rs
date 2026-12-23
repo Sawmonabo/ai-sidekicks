@@ -29,7 +29,7 @@ use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, closed_word, optional_text_column, text_column,
+    StoredJsonFault, closed_word, optional_text_column, text_column, unsigned_integer_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
@@ -278,10 +278,16 @@ impl McpBindingStore {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 let snapshot = connection.unchecked_transaction()?;
-                let secret_revision = snapshot.prepare_cached(
-                    "SELECT coalesce((SELECT revision FROM mcp_secret_revisions WHERE provider=?1), 0)",
-                )?.query_row([provider.as_str()], |row| row.get(0))?;
-                let mut stored = McpStoredBindings { secret_revision, bindings: HashMap::new() };
+                let secret_revision = snapshot
+                    .prepare_cached(
+                        "SELECT coalesce((SELECT revision FROM mcp_secret_revisions \
+                         WHERE provider=?1), 0)",
+                    )?
+                    .query_row([provider.as_str()], |row| unsigned_integer_column(row, 0))?;
+                let mut stored = McpStoredBindings {
+                    secret_revision,
+                    bindings: HashMap::new(),
+                };
                 let mut statement = snapshot.prepare_cached(PROVIDER_BINDINGS_SQL)?;
                 let mut rows = statement.query(named_params! { "@provider": provider.as_str() })?;
                 while let Some(row) = rows.next()? {

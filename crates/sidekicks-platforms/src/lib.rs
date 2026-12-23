@@ -502,12 +502,10 @@ pub use posix::socket::link::{read_socket_link, remove_socket_link, replace_sock
 pub use posix::socket::listener::CAN_BIND_A_SOCKET_LISTENER;
 #[cfg(unix)]
 pub use posix::socket::listener::bind_socket_listener;
-#[cfg(all(unix, any(test, feature = "test-support")))]
-pub use posix::socket::path::short_socket_folder;
 #[cfg(unix)]
 pub use posix::socket::path::{
     check_socket_path, check_socket_path as check_unix_domain_socket_path, read_socket_path_entry,
-    read_socket_path_entry as read_unix_domain_socket_path_entry,
+    read_socket_path_entry as read_unix_domain_socket_path_entry, short_socket_folder,
 };
 #[cfg(unix)]
 pub use posix::stop_request::StopRequest;

@@ -162,9 +162,9 @@ pub async fn read_document(
     if let Some(distribution) = distribution_place(place) {
         let work = Request(Work::Document(root.to_owned(), request));
         let mut stream = wsl::open(git.spawner(), distribution, &work).await?;
-        let length: u64 = stream.read_reply().await?;
+        let length: usize = stream.read_reply().await?;
         let mut bytes = Vec::new();
-        if stream.take(length).read_to_end(&mut bytes).await? != length {
+        if stream.take(length as u64).read_to_end(&mut bytes).await? != length {
             return Err(DiffError::Incomplete);
         }
         return serde_json::from_slice(&bytes).map_err(|error| io::Error::other(error).into());

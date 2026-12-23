@@ -277,27 +277,32 @@ async fn run_command(
             };
             tokio::select! {
                 biased;
-                _ = seen.changed() => {}
-                _ = progress.wait_for(|state| *state != ShellOutputEnd::Running) => shell_ended = true,
-                () = tokio::time::sleep_until(start_deadline), if !started => {
-                    let interrupt = match input.admit_run_write(
-                        run.clone(),
-                        "\x03".to_owned(),
-                        Arc::clone(&marks),
-                        at_write,
-                        None,
-                    ) {
-                        Ok(write) => write.answered().await,
-                        Err(error) => Err(error.into()),
-                    };
-                    if let Err(error) = &interrupt
-                        && *seen.borrow() == at_write
-                    {
-                        tracing::warn!(?error, "a shell did not accept the interrupt for its unfinished line");
-                    }
-                    interrupt_accepted = Some(interrupt.is_ok());
+                _ = seen.changed() => continue,
+                _ = progress.wait_for(|state| *state != ShellOutputEnd::Running) => {
+                    shell_ended = true;
+                    continue;
                 }
+                () = tokio::time::sleep_until(start_deadline), if !started => {}
             }
+            let interrupt = match input.admit_run_write(
+                run.clone(),
+                "\x03".to_owned(),
+                Arc::clone(&marks),
+                at_write,
+                None,
+            ) {
+                Ok(write) => write.answered().await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = &interrupt
+                && *seen.borrow() == at_write
+            {
+                tracing::warn!(
+                    error = error as &(dyn Error + 'static),
+                    "a shell did not accept the interrupt for its unfinished line"
+                );
+            }
+            interrupt_accepted = Some(interrupt.is_ok());
         };
         let close = async {
             if let Some((capture, window)) = window {
@@ -322,7 +327,10 @@ async fn run_command(
             }
         } => {
             if let Err(error) = lease.release_run(request.run_id).await {
-                tracing::warn!(?error, "a shell's hand-back when its run became idle failed");
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a shell's hand-back when its run became idle failed"
+                );
             }
             write.await;
         }

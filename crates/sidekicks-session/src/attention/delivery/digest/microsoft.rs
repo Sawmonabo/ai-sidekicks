@@ -18,7 +18,9 @@ use sidekicks_store::events::log_service::EventLogService;
 use tokio::sync::Mutex;
 
 use self::sign_in::SignIn;
-use super::{DigestError, EmailDigest, MailMessage, MailResult, Stamp, not_configured};
+use super::{
+    DigestError, EmailDigest, MailMessage, MailResult, Stamp, deadline, not_configured, wire_time,
+};
 
 mod graph;
 mod oauth;
@@ -95,7 +97,7 @@ impl EmailDigest {
                 AttentionMailSignIn::SignedIn,
                 refreshed_at
                     .timestamp()
-                    .map(|at| at.saturating_add(REFRESH_INTERVAL)),
+                    .map(|at| deadline(at, REFRESH_INTERVAL)),
             ),
             Some(Account::Refused { recipient, .. }) if recipient == fingerprint(address) => {
                 (AttentionMailSignIn::Refused, None)
@@ -174,7 +176,7 @@ impl EmailDigest {
         self.save_account(Account::SignedIn {
             recipient: recipient.to_owned(),
             refresh_token,
-            refreshed_at: self.mail_instant(),
+            refreshed_at: wire_time(self.now()),
         })
         .await
     }
@@ -183,7 +185,7 @@ impl EmailDigest {
         if let Err(error) = self
             .save_account(Account::Refused {
                 recipient,
-                refused_at: self.mail_instant(),
+                refused_at: wire_time(self.now()),
             })
             .await
         {
@@ -193,10 +195,6 @@ impl EmailDigest {
             );
         }
         self.changed.notify_one();
-    }
-
-    fn mail_instant(&self) -> WireInstant {
-        WireInstant::from_timestamp(self.now()).expect("the clock reads after year 0000")
     }
 
     async fn save_account(&self, account: Account) -> Result<(), KeychainRefusal> {

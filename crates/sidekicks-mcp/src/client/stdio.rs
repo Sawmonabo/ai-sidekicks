@@ -18,6 +18,7 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use secrecy::SecretString;
@@ -109,7 +110,7 @@ pub(super) struct McpServerSandbox {
     pub(super) deny_paths: Vec<CredentialDenyPath>,
 }
 
-struct SandboxPipes {
+struct ServerPipes {
     input: Box<dyn AsyncWrite + Unpin + Send>,
     output: Box<dyn AsyncRead + Unpin + Send>,
     process: StdioProcess,
@@ -122,7 +123,7 @@ impl McpServerSandbox {
         scope: &McpConnectionScope,
         scrubber: StreamScrubber,
         profiles: Vec<serde_json::Value>,
-    ) -> io::Result<SandboxPipes> {
+    ) -> io::Result<ServerPipes> {
         let sandbox = StdioSandbox {
             helper: StdioHelper::Server,
             working_folder: self.working_folder,
@@ -139,7 +140,7 @@ impl McpServerSandbox {
                 &self.records,
             )
             .await?;
-        Ok(SandboxPipes {
+        Ok(ServerPipes {
             input: child.input,
             output: child.output,
             process: StdioProcess::observed(
@@ -157,7 +158,52 @@ impl McpServerSandbox {
 // marker so the helper's buffered input cannot consume any of the protocol's first request.
 const HELPER_READY: u8 = 0;
 
-impl SandboxPipes {
+impl ServerPipes {
+    async fn native(
+        spawner: &Spawner,
+        server: McpStdioServer,
+        scope: &McpConnectionScope,
+        scrubber: StreamScrubber,
+    ) -> Result<Self, McpConnectionError> {
+        let daemon_pid = std::process::id();
+        let mut child = spawner
+            .run(move || {
+                let program = find_server_program(&server)?;
+                let mut command = Command::new(program);
+                command
+                    .args(&server.arguments)
+                    .env_clear()
+                    .envs(server.environment)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if let Some(working_folder) = &server.working_folder {
+                    command.current_dir(working_folder);
+                }
+                wrap_group_child_command(command, daemon_pid).spawn()
+            })
+            .await
+            .and_then(|spawned| spawned)
+            .map_err(McpConnectionError::Start)?;
+        let streams = (
+            child.inner_mut().stdout().take(),
+            child.inner_mut().stdin().take(),
+            child.inner_mut().stderr().take(),
+        );
+        let process = StdioProcess::supervise(child, streams.2, scope, scrubber);
+        let (Some(output), Some(input)) = (streams.0, streams.1) else {
+            drop(process);
+            return Err(McpConnectionError::Start(io::Error::other(
+                "the tool server's standard streams were not piped",
+            )));
+        };
+        Ok(Self {
+            input: Box::new(input),
+            output: Box::new(output),
+            process,
+        })
+    }
+
     async fn send_server(&mut self, server: McpStdioServer) -> io::Result<()> {
         self.read_ready().await?;
         let mut frame = serde_json::to_vec(&server)?;
@@ -201,7 +247,7 @@ fn read_server_command() -> io::Result<std::process::Command> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let server: McpStdioServer = serde_json::from_slice(&frame)?;
-    let program = find_server_program(&server, &server.environment)?;
+    let program = find_server_program(&server)?;
     let mut command = std::process::Command::new(program);
     command.args(server.arguments);
     apply_server_environment(&mut command, server.environment);
@@ -271,7 +317,11 @@ impl McpServerConnection {
                 "The tool server names a Windows program.",
             )));
         }
-        if let Some(sandbox) = scope.sandbox.take() {
+        let server = McpStdioServer {
+            environment,
+            ..server
+        };
+        let pipes = if let Some(sandbox) = scope.sandbox.take() {
             let timeout = server.startup_timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
             let deadline = tokio::time::Instant::now() + timeout;
             let mut pipes = tokio::time::timeout_at(
@@ -281,10 +331,6 @@ impl McpServerConnection {
             .await
             .map_err(|_elapsed| McpConnectionError::StartupTimedOut { timeout })?
             .map_err(McpConnectionError::Start)?;
-            let server = McpStdioServer {
-                environment,
-                ..server
-            };
             let handshake = tokio::time::timeout_at(deadline, pipes.send_server(server)).await;
             if let Err(error) = handshake
                 .map_err(|_elapsed| McpConnectionError::StartupTimedOut { timeout })
@@ -293,15 +339,8 @@ impl McpServerConnection {
                 drop((pipes.input, pipes.output));
                 return Err(end_failed_start(error, Some(pipes.process)).await);
             }
-            start.hold(pipes.process);
-            let raw = RawReplyCopy::default();
-            let transport = AsyncRwTransport::new_client(
-                RawLineTee::new(pipes.output, raw.clone()),
-                pipes.input,
-            );
-            return Self::open(transport, raw, scope, start).await;
-        }
-        if let Some((place, _)) = scope.distribution.as_ref() {
+            pipes
+        } else if let Some((place, _)) = scope.distribution.as_ref() {
             let working_folder = server.working_folder.ok_or_else(|| {
                 McpConnectionError::Start(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -311,7 +350,7 @@ impl McpServerConnection {
             let command = GuestCommand {
                 program: server.program,
                 arguments: server.arguments,
-                environment,
+                environment: server.environment,
                 working_folder,
                 files: Vec::new(),
             };
@@ -325,50 +364,19 @@ impl McpServerConnection {
                 scrubber,
                 async move { child.exit.await.map_err(io::Error::other)? },
             );
-            start.hold(process);
-            let raw = RawReplyCopy::default();
-            let transport = AsyncRwTransport::new_client(
-                RawLineTee::new(child.output, raw.clone()),
-                child.input,
-            );
-            return Self::open(transport, raw, scope, start).await;
-        }
-        let daemon_pid = std::process::id();
-        let mut child = spawner
-            .run(move || {
-                let program = find_server_program(&server, &environment)?;
-                let mut command = Command::new(program);
-                command
-                    .args(&server.arguments)
-                    .env_clear()
-                    .envs(environment)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                if let Some(working_folder) = &server.working_folder {
-                    command.current_dir(working_folder);
-                }
-                wrap_group_child_command(command, daemon_pid).spawn()
-            })
-            .await
-            .and_then(|spawned| spawned)
-            .map_err(McpConnectionError::Start)?;
-        let streams = (
-            child.inner_mut().stdout().take(),
-            child.inner_mut().stdin().take(),
-            child.inner_mut().stderr().take(),
-        );
-        let process = StdioProcess::supervise(child, streams.2, &scope, scrubber);
-        let (Some(output), Some(input)) = (streams.0, streams.1) else {
-            drop(process);
-            return Err(McpConnectionError::Start(io::Error::other(
-                "the tool server's standard streams were not piped",
-            )));
+            ServerPipes {
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                process,
+            }
+        } else {
+            ServerPipes::native(spawner, server, &scope, scrubber).await?
         };
-        start.hold(process);
+        start.hold(pipes.process);
         let raw = RawReplyCopy::default();
-        let transport = AsyncRwTransport::new_client(RawLineTee::new(output, raw.clone()), input);
-        Self::open(transport, raw, scope, start).await
+        let transport =
+            AsyncRwTransport::new_client(RawLineTee::new(pipes.output, raw.clone()), pipes.input);
+        Self::open(transport, raw, scope, start).boxed().await
     }
 
     /// How a stdio server's process ended, once it did: closed, killed or on its own, the tail
@@ -486,10 +494,7 @@ impl StdioProcess {
 // joined onto the daemon's own when it is relative or missing. Reads the file system, so it runs on
 // the spawner's thread. Fails with `NotFound` when no search finds it, `InvalidInput` for a program
 // that is not text, and with the read of the daemon's folder.
-fn find_server_program(
-    server: &McpStdioServer,
-    environment: &[(String, String)],
-) -> io::Result<PathBuf> {
+fn find_server_program(server: &McpStdioServer) -> io::Result<PathBuf> {
     if server.program.is_absolute() {
         return Ok(server.program.clone());
     }
@@ -504,7 +509,7 @@ fn find_server_program(
         Some(working_folder) => std::env::current_dir()?.join(working_folder),
         None => std::env::current_dir()?,
     };
-    find_executables(name, environment, &folder, &[])
+    find_executables(name, &server.environment, &folder, &[])
         .next()
         .ok_or_else(|| {
             io::Error::new(

@@ -37,7 +37,7 @@ use sidekicks_store::transcript::rejoin::row_condition_sql;
 
 use crate::messaging::exchanges::ended_exchange_sql;
 use crate::search::index::columns::{
-    index_key_of, index_key_sql, index_row_kind_of, source_rowid_of,
+    index_key_of, index_key_sql, index_row_kind_of, source_rowid_of, sqlite_rowid,
 };
 
 /// The event types searched inside a conversation, including the ones omitted across sessions.
@@ -181,7 +181,7 @@ pub(crate) struct SourceRow {
     /// Where a log row's stored body sits, read only through [`IndexRowReader::for_each_page`];
     /// `None` on a row without one.
     pub(crate) body: Option<StoredBodyPlace>,
-    continuation_bytes: usize,
+    continuation_bytes: u64,
     /// Reasoning and system messages belong only to a find in the open session.
     pub(crate) transcript_only: bool,
     /// A log row's id and position in its session's log; `None` on a title, group or tag.
@@ -197,11 +197,11 @@ impl SourceRow {
             .body
             .as_ref()
             .and_then(|body| body.content_length)
-            .map_or(0, |length| usize::try_from(length).unwrap_or(usize::MAX));
+            .unwrap_or(0)
+            .saturating_add(self.continuation_bytes);
         self.text
             .len()
-            .saturating_add(body_len)
-            .saturating_add(self.continuation_bytes)
+            .saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX))
     }
 }
 
@@ -462,7 +462,7 @@ impl<'connection> IndexRowReader<'connection> {
             return Ok(first);
         }
         let mut statement = self.reader.prepare_cached(&CONTINUATIONS_SQL)?;
-        let mut pieces = statement.query([source_rowid_of(row.key)])?;
+        let mut pieces = statement.query([sqlite_rowid(source_rowid_of(row.key))])?;
         while let Some(piece) = pieces.next()? {
             if let Some(place) = StoredBodyPlace::read(piece, 0)?
                 && let ControlFlow::Break(stop) = place.stream_column(self.reader, 0, &mut each)?
@@ -666,7 +666,7 @@ fn whole_source_row_of(
         owner_key,
         text,
         body,
-        continuation_bytes: row.get(BODY_COLUMN + 4)?,
+        continuation_bytes: unsigned_integer_column(row, BODY_COLUMN + 4)?,
         transcript_only,
         log_row: event_id
             .zip(sequence)

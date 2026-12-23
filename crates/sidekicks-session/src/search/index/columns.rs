@@ -30,6 +30,11 @@ pub(crate) fn source_rowid_of(key: u64) -> u64 {
     key / SLOT_COUNT
 }
 
+/// An index or outbox rowid read from a SQLite INTEGER, ready to bind in a query.
+pub(super) fn sqlite_rowid(rowid: u64) -> i64 {
+    i64::try_from(rowid).expect("a SQLite rowid is below 2^63")
+}
+
 // Each kind's slot is its place in the kind's declaration.
 fn slot_of(kind: IndexRowKind) -> u64 {
     let slot = IndexRowKind::VARIANTS

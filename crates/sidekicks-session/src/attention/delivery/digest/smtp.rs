@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use hyper_util::client::legacy::connect::HttpConnector;
 use lettre::message::{Body, Mailbox, header::ContentType};
+use lettre::transport::smtp::Error;
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, AsyncTokioStream, TlsParameters};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::ClientId;
-use lettre::transport::smtp::{Error, Response};
+use lettre::transport::smtp::response::Response;
 use lettre::{Address, Message};
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::attention::AttentionDeliveryRefusalStage;

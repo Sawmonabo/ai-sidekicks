@@ -183,6 +183,6 @@ fn is_held_by(writer: &ShellWriter, holder: Option<&LeaseHolder>) -> bool {
         // A person answering a job without an open pane holds only this write, under the
         // lease lock. It gives no right to type at the prompt or into the next job.
         (ShellWriter::Command { .. }, None) => true,
-        (ShellWriter::Device(_) | ShellWriter::Run(_) | ShellWriter::Command { .. }, _) => false,
+        (ShellWriter::Device(_) | ShellWriter::Run(_), _) => false,
     }
 }

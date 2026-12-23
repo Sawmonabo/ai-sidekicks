@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::search::index::batch_builder::IndexBatchBuilder;
 use crate::search::index::build_mode::SEARCH_INDEX_BUILD_MODE;
-use crate::search::index::columns::source_rowid_of;
+use crate::search::index::columns::{source_rowid_of, sqlite_rowid};
 use crate::search::index::rows::{
     INDEX_BATCH_ROW_LIMIT, INDEX_BATCH_TEXT_LIMIT, IndexRowReader, SourceRowRead,
     empty_index_batch_room,
@@ -378,11 +378,6 @@ fn read_on(reading: &mut KindReading, kind_rows: &[SourceRowRead]) {
     if let Some(last_row) = kind_rows.last() {
         reading.after_rowid = source_rowid_of(last_row.key());
     }
-}
-
-// A rowid as SQLite binds it.
-fn sqlite_rowid(rowid: u64) -> i64 {
-    i64::try_from(rowid).expect("a SQLite rowid is below 2^63")
 }
 
 /// `error` once `index` is closed after it, carrying what the close failed with when it failed

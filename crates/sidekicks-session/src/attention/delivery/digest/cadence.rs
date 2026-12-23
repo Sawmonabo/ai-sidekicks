@@ -7,11 +7,12 @@ use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use sidekicks_contracts::attention::AttentionMailSignIn;
 use sidekicks_contracts::machine::settings::{
     EmailDigestPeriod, EmailDigestSettings, MachineSettings,
 };
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::{system_hour_field, wait_for_network_address};
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
@@ -21,7 +22,7 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mail_server::{MailServer, resolve};
-use super::{DigestError, EmailDigest, MailMessage, MailResult, Stamp, lines, wire_time};
+use super::{DigestError, EmailDigest, MailMessage, MailResult, Stamp, deadline, lines, wire_time};
 
 #[derive(Default)]
 struct Schedule {
@@ -45,7 +46,7 @@ impl EmailDigest {
         let mut empty_until = None;
         let mut refresh_retry = None;
         let failures = FailureEpisode::default();
-        while !stop.is_cancelled() {
+        while !stop.is_cancelled() && settings.has_changed().is_ok() {
             attention.borrow_and_update();
             let current = settings
                 .borrow_and_update()
@@ -62,7 +63,7 @@ impl EmailDigest {
                     {
                         let period = period(current.after);
                         if after_wake {
-                            let remaining = due.saturating_add(period).duration_since(self.now());
+                            let remaining = deadline(due, period).duration_since(self.now());
                             let bound = Duration::try_from(remaining).unwrap_or_default();
                             tokio::select! {
                                 () = stop.cancelled() => break,
@@ -100,24 +101,26 @@ impl EmailDigest {
                                 refresh_retry = None;
                             }
                             Ok(Fire::Empty) => {
-                                empty_until = Some(self.now().saturating_add(period));
+                                empty_until = Some(deadline(self.now(), period));
                             }
                             Ok(Fire::RefreshFailed) => {
-                                refresh_retry = Some(self.now().saturating_add(period));
+                                refresh_retry = Some(deadline(self.now(), period));
                             }
                             Ok(Fire::Settled) => {
                                 empty_until = None;
                                 // A failed token write-back must not cause a rapid second
                                 // refresh after the normal delivery already tried to renew it.
                                 refresh_retry =
-                                    schedule.refresh.map(|_| self.now().saturating_add(period));
+                                    schedule.refresh.map(|_| deadline(self.now(), period));
                             }
                             Err(error) => {
                                 self.retry(&failures, &error);
                                 tokio::select! {
                                     () = stop.cancelled() => break,
                                     () = self.changed.notified() => {}
-                                    _update = settings.changed() => {}
+                                    changed = settings.changed() => {
+                                        if changed.is_err() { break; }
+                                    }
                                 }
                             }
                         }
@@ -204,9 +207,7 @@ impl EmailDigest {
                 .await?
                 .last_outcome
                 .and_then(|outcome| outcome.at.timestamp());
-            let next = first
-                .max(last.unwrap_or(first))
-                .saturating_add(period(settings.after));
+            let next = deadline(first.max(last.unwrap_or(first)), period(settings.after));
             schedule.delivery = Some(next.max(empty_until.unwrap_or(next)));
         } else {
             schedule.watch_entries = true;
@@ -232,7 +233,14 @@ impl EmailDigest {
         let (message, entries) = if refresh_only {
             (None, Vec::new())
         } else {
-            let through = wire_time(now.saturating_sub(period(current.after)));
+            // A cutoff before the first wire instant cannot include an entry.
+            let Some(through) = now
+                .checked_sub(period(current.after))
+                .ok()
+                .and_then(WireInstant::from_timestamp)
+            else {
+                return Ok(Fire::Empty);
+            };
             let batch = self
                 .pool
                 .read(ReadLength::Long, move |reader| lines::due(reader, &through))
@@ -342,8 +350,8 @@ enum Fire {
     RefreshFailed,
 }
 
-fn period(period: EmailDigestPeriod) -> SignedDuration {
-    SignedDuration::from_hours(match period {
+fn period(period: EmailDigestPeriod) -> Duration {
+    Duration::from_hours(match period {
         EmailDigestPeriod::Hour => 1,
         EmailDigestPeriod::FourHours => 4,
         EmailDigestPeriod::Day => 24,

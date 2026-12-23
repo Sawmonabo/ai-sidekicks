@@ -19,6 +19,7 @@ use sidekicks_store::database::stored_column::{text_column, unsigned_integer_col
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::search::index::batch_builder::IndexBatchBuilder;
+use crate::search::index::columns::sqlite_rowid;
 use crate::search::index::rows::{
     INDEX_BATCH_ROW_LIMIT, INDEX_BATCH_TEXT_LIMIT, IndexRowReader, empty_index_batch_room,
 };
@@ -328,9 +329,4 @@ pub(crate) async fn delete_applied_outbox(
         results = writer.write(vec![delete_applied.clone()]).await?;
     }
     Ok(())
-}
-
-// An outbox id or a group key, each a SQLite rowid, as SQLite binds it.
-fn sqlite_rowid(rowid: u64) -> i64 {
-    i64::try_from(rowid).expect("a SQLite rowid is below 2^63")
 }

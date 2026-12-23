@@ -201,7 +201,7 @@ impl DaemonRunFolder {
         if check_socket_path(&address).is_ok() && address.to_str().is_some() {
             return Ok((address, None));
         }
-        let folder = crate::posix::socket::path::short_socket_folder()?;
+        let folder = crate::short_socket_folder()?;
         create_private_folder(folder.path())?;
         Ok((folder.path().join("bridge.sock"), Some(folder)))
     }

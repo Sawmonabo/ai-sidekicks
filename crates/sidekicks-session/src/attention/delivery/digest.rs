@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -390,6 +391,11 @@ fn mailbox_key(server: &MailServer<'_>) -> String {
 
 fn wire_time(timestamp: Timestamp) -> WireInstant {
     WireInstant::from_timestamp(timestamp).expect("the wall clock reads after year zero")
+}
+
+// All mail intervals are fixed, nonnegative durations. Overflow can only be in the future.
+fn deadline(start: Timestamp, interval: Duration) -> Timestamp {
+    start.checked_add(interval).unwrap_or(Timestamp::MAX)
 }
 
 fn not_configured(missing: AttentionDeliveryMissing) -> DigestError {
