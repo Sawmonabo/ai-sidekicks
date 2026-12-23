@@ -50,6 +50,15 @@ pub(crate) enum Work {
     Clone(crate::clone::storage::Task),
     Changes(crate::git::diff::working::Query),
     ReviewFiles(PathBuf, Vec<FilesystemPath>),
+    Document(
+        PathBuf,
+        sidekicks_contracts::repo::git_reads::ProjectFileReadRequest,
+    ),
+    ReplyPaths(
+        PathBuf,
+        PathBuf,
+        sidekicks_contracts::transcript::path::TranscriptPathResolveRequest,
+    ),
     Translate(PathBuf),
     NativePath(PathBuf),
     List(MachineFolderListFolderRequest),
@@ -109,6 +118,16 @@ pub async fn serve(
             crate::git::apply::serve(git, &path, stream).await
         }
         Work::Git(command) => transport::serve(git, command, stream).await,
+        Work::Document(root, request) => {
+            require_absolute(&root)?;
+            crate::git::diff::document::serve(git, &root, request, stream).await
+        }
+        Work::ReplyPaths(root, folder, request) => {
+            require_absolute(&root)?;
+            require_absolute(&folder)?;
+            let reply = crate::git::diff::document::local_paths(&root, folder, request).await?;
+            stream.reply(&reply).await
+        }
         Work::ReviewFiles(root, paths) => {
             require_absolute(&root)?;
             let checks = crate::git::diff::editor::local_files(&root, paths).await?;

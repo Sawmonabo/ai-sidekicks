@@ -1,19 +1,19 @@
-// The tool card: a call with a body is open until a person folds it, and one without a body is its
-// one line with no chevron. The list owns the fold through `density`, so two rows cannot disagree
-// about it. The result chip sits outside the fold so a folded error stays visible; a call that
-// succeeded draws no chip, since success is shown by absence.
-// No tool kind is read from the tool's name; `ToolKindBadge` draws what a row declares.
-
 import "./ToolRow.css";
 
-import { useContext, useId } from "react";
+import { useContext, useId, useState } from "react";
 import { RunningCommandRow } from "#renderer/components/RunningCommandRow/RunningCommandRow.js";
 import type { LiveCommand } from "#renderer/lib/running-command.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
 
-import { Chip } from "#renderer/components/Chip/Chip.js";
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
+import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
+import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
+import { joinIntoPieces } from "#renderer/lib/text/pieces.js";
+import { inlineCardRegistry } from "#renderer/registries/inline-cards/registry.js";
+import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import {
@@ -21,12 +21,11 @@ import {
   type TranscriptRowLayoutProps,
   hueStepOf,
 } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
-import { describeRowKind, isFoldableCall } from "./kind.js";
+import { describeRowKind, isFoldableCall, toolMark } from "./kind.js";
 import type { ToolRowProps } from "./card-props.js";
 import { SessionToolRow } from "./SessionToolRow.js";
 import { ToolOutput } from "./bodies/ToolOutput.js";
-import { ToolKindBadge } from "./tool-kinds/ToolKindBadge.js";
-import { ABSENT_TOOL_NAME_LABEL, toolRowHeadingOf } from "./tool-heading.js";
+import { toolRowHeadingOf } from "./tool-heading.js";
 
 /** A tool-call row: the row kind's glyph and label around its declared arguments and result. */
 export function ToolRow(props: ToolRowProps): React.JSX.Element {
@@ -36,8 +35,25 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
 
 function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const kind = describeRowKind("tool-call");
-  const heading = toolRowHeadingOf(props.row, props.row.content);
-  const { toolName, resultChip: chip } = heading;
+  const { row } = props;
+  const [showsArguments, setShowsArguments] = useState(false);
+  const heading = toolRowHeadingOf(row);
+  const { word, server, file, argument } = heading;
+  const files = useContext(WorkspaceFiles);
+  const mark = toolMark(word);
+  const input = projectedPayload(row) as unknown as ToolActivityPayload;
+  const result = row.toolResult?.payload ?? input;
+  const call = result.toolCallId;
+  const patches =
+    call && (result.omittedPatches?.length || row.omittedPatches?.length) ? call : undefined;
+  const separator = file
+    ? Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\")) + 1
+    : 0;
+  const output =
+    props.liveText ?? (row.content?.status === "available" ? row.content.body : undefined);
+  const copy = useClipboardCopy(() => ({
+    text: output === undefined ? "" : joinIntoPieces(output.chunks()),
+  }));
   const isFoldable = isFoldableCall(props.row, props.liveText !== undefined);
   const isOpen = isFoldable && props.density === "expanded";
   const onDensityToggle = props.onDensityToggle;
@@ -57,77 +73,103 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
     );
   }
 
+  const title = [word, server, argument].filter(Boolean).join(" ");
   return (
     <TranscriptRowLayout
       agentHueStep={hueStepOf(props.agentHue)}
-      occurredAtIso={props.row.timestamp}
-      authorLabel={props.row.actor ?? kind.label}
+      occurredAtIso={row.timestamp}
+      authorLabel={row.actor ?? kind.label}
+      footer={
+        isOpen && output && !patches ? (
+          <CopyButton label="Copy output" clipboardCopy={copy} />
+        ) : undefined
+      }
     >
-      {/* A space between two of the header's parts draws nothing in its flex row; it keeps them
-            apart in text copied out of it. */}
-      <div className="meridian-tool-card__header">
-        <Glyph name={kind.glyph} title={kind.label} />
-        {/* Which tool ran. It takes the line's free space, so what follows sits at its end. */}
-        <span className="meridian-tool-card__tool">
-          {/* Wire-verbatim, in mono. A missing name reads as absent, not "unknown", which the
-                daemon never sent. */}
-          {toolName === undefined ? (
-            <span id={nameId} className="meridian-tool-card__name meridian-tool-card__name--absent">
-              {ABSENT_TOOL_NAME_LABEL}
-            </span>
-          ) : (
-            <span id={nameId} className="meridian-tool-card__name" title={toolName}>
-              {toolName}
-            </span>
-          )}
-          {/* The badge qualifies the tool; it draws nothing for a row that declares no kind. */}
-          <ToolKindBadge reading={heading.toolKind} />
+      <div className="meridian-tool-card">
+        <span style={{ color: mark.color }}>
+          <Glyph name={mark.glyph} />
         </span>
-        {heading.elapsed === undefined ? null : (
-          <>
-            {" "}
+        <div className="meridian-tool-card__header" title={title}>
+          <span id={nameId} className="meridian-tool-card__name" title={input.toolName}>
+            {word}
+            {server === undefined ? null : ` · ${server}`}
+          </span>
+          {file && files ? (
+            <button
+              className="meridian-tool-card__path"
+              type="button"
+              title={argument}
+              aria-label={`Open ${argument}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                void files.open(file, true);
+              }}
+            >
+              <bdi dir="rtl" className="meridian-tool-card__directory">
+                <bdi dir="ltr">{argument.slice(0, separator)}</bdi>
+              </bdi>
+              <bdi className="meridian-tool-card__filename">{argument.slice(separator)}</bdi>
+            </button>
+          ) : (
+            <span className="meridian-tool-card__subject">{argument}</span>
+          )}
+          {heading.elapsed === undefined ? null : (
             <span className="meridian-tool-card__elapsed">
               <WireFigure value={heading.elapsed} />
             </span>
-          </>
-        )}
-        {chip === undefined ? null : (
-          <>
-            {" "}
-            <Chip label={chip.label} tone={chip.tone} />
-          </>
-        )}
-        {/* A call with no body has nothing to fold, so it draws no chevron and no tab stop. */}
-        {!isFoldable || onDensityToggle === undefined ? null : (
-          <button
-            type="button"
-            // The second class is the row layout's reveal class: the layout owns when a
-            // secondary control appears and this card owns what it is.
-            className="meridian-tool-card__disclosure meridian-transcript-row-layout__revealed"
-            aria-expanded={isOpen}
-            aria-labelledby={nameId}
-            onClick={() => {
-              onDensityToggle();
-            }}
-          >
-            <Glyph name={isOpen ? "chevron-down" : "chevron-right"} />
-          </button>
-        )}
+          )}
+          {heading.failed ? (
+            <span className="meridian-tool-card__failure">
+              <Glyph name="alert" title="Failed" />
+            </span>
+          ) : null}
+          {isFoldable && onDensityToggle ? (
+            <button
+              type="button"
+              className="meridian-tool-card__disclosure meridian-transcript-row-layout__revealed"
+              aria-expanded={isOpen}
+              aria-labelledby={nameId}
+              onClick={onDensityToggle}
+            >
+              <Glyph name={isOpen ? "chevron-down" : "chevron-right"} />
+            </button>
+          ) : null}
+        </div>
+        {isOpen ? (
+          <div className="meridian-tool-card__result">
+            {patches ? (
+              inlineCardRegistry.render(
+                {
+                  kind: "patches",
+                  sessionId: row.sessionId,
+                  toolCallId: patches,
+                },
+                row.id,
+              )
+            ) : (
+              <ToolOutput
+                content={row.content}
+                liveText={props.liveText}
+                sourceId={row.id}
+                largeBodyId={row.toolResult?.id}
+                footnotes={props.footnotes}
+                label={`Output of ${word}`}
+                opening={props.outputOpening}
+                holdRowInPlace={props.holdRowInPlace}
+              />
+            )}
+            {row.toolResult?.arguments?.status === "available" ? (
+              <details
+                className="meridian-tool-card__arguments"
+                onToggle={(event) => setShowsArguments(event.currentTarget.open)}
+              >
+                <summary>{input.toolName}</summary>
+                {showsArguments ? <pre>{row.toolResult.arguments.body.slice(0)}</pre> : null}
+              </details>
+            ) : null}
+          </div>
+        ) : null}
       </div>
-      {isOpen ? (
-        <ToolOutput
-          content={props.row.content}
-          {...(props.liveText === undefined ? {} : { liveText: props.liveText })}
-          // No shape is passed: the payload has no tool kind or content type, so any fixed answer
-          // (ANSI or prose) would misread some results. `ToolOutput` reads the bytes, and a
-          // shape from the tool's name stays the invention `kind.ts` refuses.
-          sourceId={props.row.id}
-          footnotes={props.footnotes}
-          label={`Output of ${toolName ?? "an unnamed tool"}`}
-          opening={props.outputOpening}
-          holdRowInPlace={props.holdRowInPlace}
-        />
-      ) : null}
     </TranscriptRowLayout>
   );
 }

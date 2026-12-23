@@ -350,6 +350,42 @@ macro_rules! tool_activity_payload {
         tool_call_payload! {
             $(#[$meta])*
             pub struct $name {
+                /// The shared PascalCase tool word, when its name yields one.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+                pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+                /// The provider's separate server label, absent for the app's own tools.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+                pub mcp_server_label: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+                /// Ordered argument parts for a call without a more specific action subject.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>")]
+                pub tool_argument_summary: Option<
+                    BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>,
+                >,
+                /// What the call does and to what, read by its driver from the call's own input; set on
+                /// its start, and on its end only where the end names what the start could not, as a
+                /// search's query its provider names only when the call ends.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "ToolCallAction")]
+                pub action: Option<ToolCallAction>,
                 /// The provider's id of the call.
                 #[serde(
                     default,
@@ -387,18 +423,7 @@ macro_rules! tool_activity_payload {
 tool_activity_payload! {
     /// The payload of `agent.toolCall.invoked` and `agent.toolCall.completed`; the call's
     /// arguments or result body is kept apart from it. It takes the epoch stamp.
-    pub struct ToolActivityPayload {
-        /// What the call does and to what, read by its driver from the call's own input; set on
-        /// its start, and on its end only where the end names what the start could not, as a
-        /// search's query its provider names only when the call ends.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ToolCallAction")]
-        pub action: Option<ToolCallAction>,
-    }
+    pub struct ToolActivityPayload {}
 }
 
 tool_activity_payload! {
@@ -439,6 +464,10 @@ impl ToolActivityPayload {
             session_id: self.session_id,
             run_id: self.run_id,
             tool_name: self.tool_name,
+            tool_word: self.tool_word,
+            mcp_server_label: self.mcp_server_label,
+            tool_argument_summary: self.tool_argument_summary,
+            action: self.action,
             tool_call_id: self.tool_call_id,
             duration_ms: self.duration_ms,
             omitted_patches: self.omitted_patches,

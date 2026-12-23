@@ -26,6 +26,7 @@ import {
   type StoredEntity,
   type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
+import { toolRowHeadingOf } from "../rows/tool-heading.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { SystemMessageClassifier } from "../system-messages/classifier.js";
 import { SEND_FAILED_ROW_TYPE, type SystemMessageContext } from "../system-messages/kinds.js";
@@ -82,6 +83,8 @@ export interface RunGroup {
    * counts and the calls a long run's window is cut in.
    */
   readonly drawnRowPositions: readonly number[];
+  /** Each tool preceding its count, in first-use order. */
+  readonly toolCounts?: ReadonlyMap<string, number>;
   /** Who acts for the run, wire-verbatim, or `undefined` where no event of it names anyone. */
   readonly actorId: string | undefined;
   /**
@@ -167,6 +170,10 @@ export class RunGroupIndex {
     let group = run.newestGroup;
     if (group === undefined || (hasCard && this.#isBroken(group))) {
       group = this.#openGroup(run, row);
+    }
+    if (rowKind === "tool-call" && !row.sessionTool) {
+      const { word } = toolRowHeadingOf(row);
+      group.toolCounts.set(word, (group.toolCounts.get(word) ?? 0) + 1);
     }
     this.#join(group, row, hasCard, hasCard);
     return group.key;
@@ -396,6 +403,7 @@ export class RunGroupIndex {
       rowIds: [],
       cardRowIds: [],
       drawnRowPositions: [],
+      toolCounts: new Map(),
       headerRowId: undefined,
       lastCardCount: undefined,
       releasedEarlier: undefined,
@@ -513,6 +521,7 @@ interface GroupAccumulator {
   readonly cardRowIds: string[];
   /** Where its rows that draw something stand: its cards and the notifications that joined it. */
   readonly drawnRowPositions: number[];
+  readonly toolCounts: Map<string, number>;
   /** The row its header stands above; see `RunGroup.headerRowId`. `undefined` with no card. */
   headerRowId: string | undefined;
   /** The card count at the group's newest card, or `undefined` before its first. */
@@ -545,6 +554,7 @@ function sealDrawnRunGroup(group: GroupAccumulator): readonly RunGroup[] {
       rowIds: group.rowIds.slice(),
       rowCount: group.rowIds.length,
       drawnRowPositions: group.drawnRowPositions.slice(),
+      toolCounts: new Map(group.toolCounts),
       actorId: run.facts?.actor,
       runStateEventType: run.newestGroup === group ? headerStateOf(run.facts) : undefined,
       payingAccountId: run.facts?.admittedProviderAccountId,

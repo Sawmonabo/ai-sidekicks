@@ -16,6 +16,7 @@ import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.
 import { paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { DiffFileList } from "./DiffFileList.js";
+import { ProjectFile } from "./StoredFile/ProjectFile.js";
 import { DiffRenderer } from "./DiffRenderer.js";
 import { DiffToolbar } from "./DiffToolbar.js";
 import { useDiffViewControls } from "../hooks/useDiffViewControls.js";
@@ -138,6 +139,24 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
     event.preventDefault();
   }
   const subject = useMemo(() => ({ diff, selectedFilePath }), [diff, selectedFilePath]);
+  // A tool can name an unchanged line outside the patch. Keep the file selected and
+  // show its working copy until the reader switches back to the patch.
+  const outsidePatch = useMemo(() => {
+    if (!target || target.path !== review?.filePath || target.side !== "added") return false;
+    const file = diff.files.find((item) => item.path === target.path);
+    return (
+      file !== undefined &&
+      file.change.kind !== "deleted" &&
+      !file.binary &&
+      !file.unreadable &&
+      !file.hunks.some((hunk) => hunk.lines.some((line) => line.headLineNumber === target.line))
+    );
+  }, [diff, target, review?.filePath]);
+  const { value: showPatch, publish: setShowPatch } = useSubjectScopedState(
+    target ?? diff,
+    undefined,
+    () => false,
+  );
   const isSingleFile = selectedFilePath !== undefined || diff.files.length === 1;
 
   return (
@@ -194,18 +213,28 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
           regionName={isSingleFile ? "change" : paneRegionName("diff")}
           itemFailure={isSingleFile ? "inline" : undefined}
         >
-          <DiffRenderer
-            key={review?.filePath}
-            model={diff}
-            review={review}
-            folded={folded}
-            toggleFile={toggleFile}
-            shownFilePath={selectedFilePath}
-            viewMode={viewControls.viewMode}
-            expansion={modelViewState.expansion}
-            onExpandGap={modelViewState.expandGapAt}
-            label={`Diff, ${diff.baseRef} to ${diff.headRef}`}
-          />
+          {outsidePatch && !showPatch && review && target && selectedFilePath === target.path ? (
+            <ProjectFile
+              session={review.session}
+              comparison={diff}
+              path={target.path}
+              line={target.line}
+              showChanges={() => setShowPatch(true)}
+            />
+          ) : (
+            <DiffRenderer
+              key={review?.filePath}
+              model={diff}
+              review={review}
+              folded={folded}
+              toggleFile={toggleFile}
+              shownFilePath={selectedFilePath}
+              viewMode={viewControls.viewMode}
+              expansion={modelViewState.expansion}
+              onExpandGap={modelViewState.expandGapAt}
+              label={`Diff, ${diff.baseRef} to ${diff.headRef}`}
+            />
+          )}
         </ErrorBoundary>
       </div>
     </div>

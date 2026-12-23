@@ -9286,6 +9286,7 @@ dependencies = [
  "console",
  "futures",
  "getrandom 0.4.3",
+ "heck",
  "hpke",
  "jiff 0.2.38",
  "lru 0.19.0",

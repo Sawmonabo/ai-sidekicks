@@ -110,7 +110,7 @@ impl FolderListService {
             reason: RepoMountRootResolutionReason::NotReadable,
             detail: None,
         };
-        let Some(repository) = folder.repository.as_ref().filter(|repo| repo.is_project) else {
+        let Some(repository) = &folder.repository else {
             return Err(unavailable);
         };
         let place = folder.place.as_ref();

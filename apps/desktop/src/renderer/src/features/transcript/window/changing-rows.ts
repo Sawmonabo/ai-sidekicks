@@ -111,7 +111,7 @@ export class ChangingRowIndex {
     }
     if (
       row.kind !== "run" ||
-      (!row.hasCommandOpening && classifyTranscriptRow(row)?.kind !== "tool-call")
+      (!row.hasToolOpening && classifyTranscriptRow(row)?.kind !== "tool-call")
     ) {
       return;
     }

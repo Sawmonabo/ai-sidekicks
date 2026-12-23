@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::saves::output_folder;
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
 use sidekicks_contracts::preview::page::{
     PreviewNavigationTarget, PreviewPage, PreviewPageId, PreviewPageNavigateRequest,
     PreviewPageRequest,
@@ -30,8 +31,6 @@ use output::Output;
 
 /// Reads the current page's own tools even if it registered them during the turn.
 pub const BROWSER_LIST_PAGE_TOOLS: &str = "browser_list_page_tools";
-/// Invokes a page tool named in the request.
-pub const BROWSER_CALL_PAGE_TOOL: &str = "browser_call_page_tool";
 
 /// Restore an outstanding debugger override even when the call that owns it is dropped.
 struct Cleanup {

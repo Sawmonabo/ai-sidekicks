@@ -554,3 +554,40 @@ impl Drop for ClaudeContinueFramesHold {
         self.0.send_replace(false);
     }
 }
+
+impl ClaudeSessionStream {
+    /// Match a pre-tool hook's server to the call already opened from the assistant's frame.
+    pub(crate) fn name_server(&self, id: &str, name: &str) {
+        if let Some(call) = self.lock().open_tool_calls.get_mut(id) {
+            call.heading.server = sidekicks_provider::tool_call_action::argument_part(name);
+        }
+    }
+
+    /// Use the actual name the daemon's tool server received even when the frame had no metadata.
+    pub(crate) fn name_daemon_call(&self, body: &serde_json::value::RawValue) {
+        use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
+        #[derive(serde::Deserialize)]
+        struct Request {
+            method: String,
+            params: Parameters,
+        }
+        #[derive(serde::Deserialize)]
+        struct Parameters {
+            name: String,
+            #[serde(rename = "_meta")]
+            metadata: serde_json::Value,
+        }
+        if let Ok(request) = serde_json::from_str::<Request>(body.get())
+            && request.method == "tools/call"
+            && let Some(id) = request
+                .params
+                .metadata
+                .get(CLAUDE_TOOL_USE_ID_META_KEY)
+                .and_then(serde_json::Value::as_str)
+            && let Some(call) = self.lock().open_tool_calls.get_mut(id)
+        {
+            call.heading.word =
+                sidekicks_provider::tool_call_action::tool_word(&request.params.name);
+        }
+    }
+}

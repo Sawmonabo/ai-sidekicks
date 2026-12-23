@@ -25,8 +25,7 @@ use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::state::ClaudeToolCallThread;
 
-/// The member of a tool call's `_meta` naming the tool use Claude Code's stream made it as.
-const CLAUDE_TOOL_USE_ID_META_KEY: &str = "claudecode/toolUseId";
+use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
 
 impl AgentRunDriver for ClaudeDriver {
     fn open_agent_run(

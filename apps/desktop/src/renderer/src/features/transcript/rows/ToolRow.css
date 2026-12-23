@@ -2,6 +2,7 @@
 
 /* One line: `min-width: 0` on the tool lets it be the part that gives, not the header wrap. */
 .meridian-tool-card__header {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
@@ -18,18 +19,67 @@
   font-size: var(--meridian-text-sm);
 }
 
-.meridian-tool-card__name--absent {
-  color: var(--meridian-text-faint);
-  font-family: var(--meridian-font-sans);
-  font-style: italic;
+.meridian-tool-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  font: var(--meridian-text-sm) var(--meridian-font-mono);
 }
 
-.meridian-tool-card__tool {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  gap: var(--meridian-space-2);
+.meridian-tool-card__path,
+.meridian-tool-card__subject {
   min-width: 0;
+  flex: 0 1 auto;
+  margin-inline-end: auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.meridian-tool-card__path {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  padding: 0;
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.meridian-tool-card__path:hover,
+.meridian-tool-card__path:focus-visible {
+  text-decoration: underline;
+}
+
+.meridian-tool-card__directory {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--meridian-text-muted);
+}
+
+.meridian-tool-card__filename {
+  flex: none;
+}
+
+.meridian-tool-card__result {
+  grid-column: 2;
+  overflow-wrap: anywhere;
+}
+
+.meridian-tool-card__arguments {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-tool-card__arguments pre {
+  white-space: pre-wrap;
+  font: inherit;
+}
+
+.meridian-tool-card__failure {
+  color: var(--meridian-red-text);
 }
 
 .meridian-tool-card__elapsed {
@@ -60,4 +110,11 @@
 .meridian-tool-card__disclosure:focus-visible,
 .meridian-tool-card__disclosure[aria-expanded="true"] {
   opacity: 1;
+}
+
+/* The disclosure's target covers the header. File links remain independent controls. */
+.meridian-tool-card__header .meridian-tool-card__disclosure::before {
+  content: "";
+  position: absolute;
+  inset: 0;
 }

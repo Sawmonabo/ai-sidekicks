@@ -48,3 +48,14 @@
 .meridian-run-group-header__account {
   font-size: var(--meridian-text-xs);
 }
+
+.meridian-run-group-header__tool {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  font-family: var(--meridian-font-mono);
+}
+
+.meridian-run-group-header__word {
+  color: var(--meridian-text);
+}

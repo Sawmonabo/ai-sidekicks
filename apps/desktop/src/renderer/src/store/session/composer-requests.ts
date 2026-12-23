@@ -27,7 +27,7 @@ export type ReviewDestination =
     }
   | "notes"
   | "changes"
-  | { readonly path: string }
+  | { readonly path: string; readonly line?: number | undefined }
   | { readonly requestNumber: number };
 
 /**

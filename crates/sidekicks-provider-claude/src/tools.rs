@@ -31,7 +31,10 @@ pub(super) const MEMORY_TOOLS: [&str; 3] = ["Read", "Edit", "Write"];
 
 /// The tools Claude Code carries itself, in its own names, each with the shared word for the tool
 /// that the allowlist picker draws. Apart from the catalog, which names what a transcript reports.
-pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 9] = [
+pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 12] = [
+    ("MultiEdit", "Edit"),
+    ("NotebookEdit", "Edit"),
+    ("PowerShell", "Command"),
     (MEMORY_TOOLS[0], "Read"),
     (MEMORY_TOOLS[1], "Edit"),
     (MEMORY_TOOLS[2], "Write"),

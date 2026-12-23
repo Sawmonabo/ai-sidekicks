@@ -96,7 +96,18 @@ interface ChildRunHead {
 // completes); a standing rule names the same kinds.
 type ToolCallAction = {
   kind: "command" | "commandInput" | "fileChange" | "fileRead" | "search" | "network" | "tool";
-  subject?: string; // the command line, the input, a file's path, the pattern or query, the host, or the tool's own name for `tool`; at most 256 code points; absent while the provider has not named it, as a Codex web search before its query
+  subject?: string; // the command line, the input, a file's path, the pattern or query, the host, or the tool's own name for `tool`; at most 4096 code points for a file path, 256 otherwise; absent while the provider has not named it, as a Codex web search before its query
+  line?: number; // a one-based line supplied with a file path
+  column?: number; // a one-based column on that line
+};
+// Shared by an invocation, its completion and its failure. A built-in action already names its
+// subject. A server label may arrive with the result when the hook runs after the invocation.
+type ToolCallHeading = {
+  toolName: string; // the name on the provider wire
+  toolWord?: string; // the driver's shared word, or the tool's own name in PascalCase
+  mcpServerLabel?: string; // the server as reported separately by the provider
+  toolArgumentSummary?: string[]; // ordered parts for arguments without a typed subject
+  action?: ToolCallAction;
 };
 type ChildRunLink =
   | {

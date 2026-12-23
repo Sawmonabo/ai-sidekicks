@@ -3,6 +3,7 @@
 //! daemon's tools keep their server names on the transcript as they do on the approval card.
 
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
+use sidekicks_provider::tool_call_action::{argument_part, tool_argument_summary, tool_word};
 use sidekicks_provider::tool_server_name::{
     DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
 };
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use serde_json::value::to_raw_value;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
 use sidekicks_contracts::event::declared_variants::{
     ProviderBlock, RunAgentOutputPayload, ToolActivityPayload,
 };
@@ -38,12 +40,12 @@ use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     AGENT_MESSAGE_ITEM_TYPE, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE,
     DYNAMIC_TOOL_CALL_ITEM_TYPE, EXITED_REVIEW_MODE_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE,
-    IMAGE_VIEW_ITEM_TYPE, MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
-    WEB_SEARCH_ITEM_TYPE,
+    IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE,
+    REASONING_ITEM_TYPE, SLEEP_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::patches::read_codex_patch_files;
 use crate::delivery::tool_call_action::{
-    read_codex_named_tool_call_action, read_codex_tool_call_action,
+    codex_tool_word, read_codex_named_tool_call_action, read_codex_tool_call_action,
 };
 
 /// The `subAgentActivity` kind that announces a spawned helper; `interacted`, `interrupted` and
@@ -60,7 +62,9 @@ pub(crate) const CODEX_SPAWN_AGENT_TOOL: &str = "spawnAgent";
 pub(crate) const CODEX_WAIT_AGENT_TOOL: &str = "wait";
 
 /// The item types that are a tool call, each with what its start and its end carry.
-const CODEX_TOOL_ITEM_TYPES: [&str; 7] = [
+const CODEX_TOOL_ITEM_TYPES: [&str; 9] = [
+    IMAGE_GENERATION_ITEM_TYPE,
+    SLEEP_ITEM_TYPE,
     COMMAND_EXECUTION_ITEM_TYPE,
     FILE_CHANGE_ITEM_TYPE,
     MCP_TOOL_CALL_ITEM_TYPE,
@@ -392,10 +396,50 @@ fn tool_activity(
     duration_ms: Option<u64>,
     omitted_patches: Option<Vec<TranscriptOmittedPatch>>,
 ) -> Option<ToolActivityPayload> {
+    let tool_name = event_text(&read_tool_name(item))?;
+    let mcp_server_label = (item_type(item) == Some(MCP_TOOL_CALL_ITEM_TYPE))
+        .then(|| read_non_empty_string(item, "server"))
+        .flatten()
+        .filter(|server| {
+            !matches!(
+                *server,
+                DAEMON_TOOL_SERVER_NAME | DAEMON_DEFERRED_TOOL_SERVER_NAME
+            )
+        })
+        .and_then(argument_part);
+    let tool_argument_summary = match item_type(item)? {
+        DYNAMIC_TOOL_CALL_ITEM_TYPE | MCP_TOOL_CALL_ITEM_TYPE
+            if mcp_server_label.is_none()
+                && read_non_empty_string(item, "tool") == Some(BROWSER_CALL_PAGE_TOOL) =>
+        {
+            let input = read_invocation_member(item);
+            let name = input
+                .and_then(|value| value.get("name"))
+                .and_then(Value::as_str)
+                .and_then(tool_word);
+            let arguments = input
+                .and_then(|value| value.get("arguments"))
+                .and_then(tool_argument_summary);
+            BoundedVec::new(
+                name.into_iter()
+                    .chain(arguments.into_iter().flat_map(BoundedVec::into_vec))
+                    .take(EVENT_FIELD_MAX_LEN)
+                    .collect(),
+            )
+        }
+        MCP_TOOL_CALL_ITEM_TYPE
+        | DYNAMIC_TOOL_CALL_ITEM_TYPE
+        | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE
+        | SLEEP_ITEM_TYPE => read_invocation_member(item).and_then(tool_argument_summary),
+        _ => None,
+    };
     Some(ToolActivityPayload {
         session_id: run.session_id,
         run_id: run.run_id,
-        tool_name: event_text(&read_tool_name(item))?,
+        tool_word: codex_tool_word(item, tool_name.as_str()),
+        mcp_server_label,
+        tool_argument_summary,
+        tool_name,
         tool_call_id: Some(
             ToolCallId::new(
                 cut_to_code_points(tool_call_id, PROVIDER_WIRE_HANDLE_MAX_LEN).to_owned(),
@@ -464,6 +508,7 @@ fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
         WEB_SEARCH_ITEM_TYPE => "query",
         IMAGE_VIEW_ITEM_TYPE => "path",
         COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => "prompt",
+        SLEEP_ITEM_TYPE => "durationMs",
         _ => "arguments",
     })
 }

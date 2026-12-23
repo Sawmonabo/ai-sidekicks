@@ -36,6 +36,7 @@ impl ClaudeDeliveryStream {
         lead: &ClaudeBoundRun,
         frame: &mut ClaudeMessageFrame,
         usage: Option<&ClaudeMessageUsageObservation>,
+        own_names: &[(String, Option<String>)],
     ) {
         if usage.is_some()
             && let Some(cap) = session.turn_cap
@@ -71,6 +72,7 @@ impl ClaudeDeliveryStream {
                 lead,
                 &mut readings.open_tool_calls,
                 Some(&session.tool_call_arguments),
+                own_names,
                 Timestamp::now(),
             );
             // A goal line draws the goal row alone, never a message in the agent's own words.

@@ -8,6 +8,7 @@ import { navigationRoute } from "#renderer/routing/readers.js";
 import { formatRoute } from "#renderer/routing/routes.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 
+import { renderWorkspaceFiles } from "./WorkspaceFile.js";
 import "./WebLink.css";
 
 /** The transcript supplies a session-bound opener. Other markdown stays inert. */
@@ -73,8 +74,14 @@ const PRINTED_ADDRESS =
   /(?<![\w./@-])(?:https?:\/\/[^\s<>"'`]+|(?:localhost|127\.0\.0\.1|\[::1\]):\d+\b(?:[/?#][^\s<>"'`]*)?)/giu;
 
 /** Marks printed links without changing surrounding whitespace or punctuation. */
-export function renderPrintedLinks(text: string, isOutput: boolean): React.ReactNode {
-  if (!text.includes(":")) return text;
+export function renderPrintedLinks(
+  text: string,
+  isOutput: boolean,
+  checksFiles = false,
+): React.ReactNode {
+  const prose = (value: string): React.ReactNode =>
+    checksFiles ? renderWorkspaceFiles(value) : value;
+  if (!text.includes(":")) return prose(text);
   const parts: React.ReactNode[] = [];
   let offset = 0;
   for (const match of text.matchAll(PRINTED_ADDRESS)) {
@@ -82,7 +89,7 @@ export function renderPrintedLinks(text: string, isOutput: boolean): React.React
     while (end > 0 && ".,;:!?)]}".includes(match[0].charAt(end - 1))) end -= 1;
     const label = match[0].slice(0, end);
     const address = /^https?:/iu.test(label) ? label : `http://${label}`;
-    parts.push(text.slice(offset, match.index));
+    parts.push(prose(text.slice(offset, match.index)));
     parts.push(
       <WebLink key={match.index} address={address} isOutput={isOutput}>
         {label}
@@ -90,5 +97,5 @@ export function renderPrintedLinks(text: string, isOutput: boolean): React.React
     );
     offset = match.index + label.length;
   }
-  return offset === 0 ? text : [...parts, text.slice(offset)];
+  return offset === 0 ? prose(text) : [...parts, prose(text.slice(offset))];
 }

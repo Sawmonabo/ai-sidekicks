@@ -6,6 +6,8 @@
 
 import "./RunGroupHeader.css";
 
+import { Fragment } from "react";
+import { toolMark } from "../../rows/kind.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -77,10 +79,26 @@ export function RunGroupHeader(props: RunGroupHeaderProps): React.JSX.Element {
             </span>{" "}
           </>
         )}
-        <span className="meridian-run-group-header__counts">
-          <DerivedFigure text={heading.entryCount} />
-          {heading.entryWord}
-        </span>
+        {heading.tools.length ? (
+          heading.tools.map(({ word, count }, index) => {
+            const mark = toolMark(word);
+            return (
+              <Fragment key={word}>
+                {index === 0 ? null : " · "}
+                <span className="meridian-run-group-header__tool" style={{ color: mark.color }}>
+                  <Glyph name={mark.glyph} />
+                  <span className="meridian-run-group-header__word">{word}</span>{" "}
+                  <DerivedFigure text={count} />
+                </span>
+              </Fragment>
+            );
+          })
+        ) : (
+          <span className="meridian-run-group-header__counts">
+            <DerivedFigure text={heading.entryCount} />
+            {heading.entryWord}
+          </span>
+        )}
       </button>
     </div>
   );

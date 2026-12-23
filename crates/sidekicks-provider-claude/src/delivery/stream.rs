@@ -527,7 +527,7 @@ impl ClaudeDeliveryStream {
                         session.settle_first_request(ClaudeFirstRequest::LoginRefused);
                     }
                     let usage = frame.observation.message_usage.as_ref();
-                    self.assistant(session, &lead, &mut message, usage).await;
+                    self.assistant(session, &lead, &mut message, usage, &frame.observation.mcp_tool_calls).await;
                 }
             }
             ClaudeWireFrameKind::User => {

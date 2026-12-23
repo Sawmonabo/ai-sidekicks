@@ -10,6 +10,7 @@ use crate::transcript::operations::{
     TranscriptChildRunExpandRequest, TranscriptChildRunExpandResponse, TranscriptReadRequest,
     TranscriptReadResponse, TranscriptReasoningReadRequest, TranscriptReasoningReadResponse,
 };
+use crate::transcript::path::{TranscriptPathResolveRequest, TranscriptPathResolveResponse};
 use crate::transcript::search::{TranscriptSearchRequest, TranscriptSearchResponse};
 use crate::typescript::TypeScriptModule;
 
@@ -50,6 +51,13 @@ methods! {
             params: TranscriptPatchListRequest,
             result: TranscriptPatchListResponse,
             refusals: [SessionNotFound, TranscriptRowNotFound, TranscriptBodyOffsetInvalid],
+        },
+        /// Resolves the workspace files named in a reply.
+        TranscriptPathResolve = query "transcript.path.resolve" {
+            mutating: false,
+            params: TranscriptPathResolveRequest,
+            result: TranscriptPathResolveResponse,
+            refusals: [SessionNotFound, GitReadFailed],
         },
         /// Searches every row one session holds.
         TranscriptSearch = query "transcript.search" {

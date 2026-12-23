@@ -14,6 +14,7 @@ import type {
 import type { SessionStreamChange } from "@ai-sidekicks/contracts/session/methods";
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import type { SessionEvent } from "@ai-sidekicks/contracts/event/session";
 import type {
@@ -156,10 +157,15 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly hasSessionOpening?: true;
           /** The command's ending, filed on the tool call that started it. */
           readonly commandEnd?: AgentCommandEndedPayload;
-          /** This ending already has its status and timer on its opening row. */
-          readonly hasCommandOpening?: true;
-          /** The command supplied the complete output for this tool result. */
-          readonly hasCommandOutput?: true;
+          /** The result is drawn on its opening. Large bodies are still read by the result's id. */
+          readonly toolResult?: {
+            readonly id: string;
+            readonly payload: ToolActivityPayload | undefined;
+            readonly failed: boolean;
+            readonly arguments: ProjectedRowContent | undefined;
+          };
+          /** This result is already represented on its opening. */
+          readonly hasToolOpening?: true;
         }
     : never
   : never;

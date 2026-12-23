@@ -14,6 +14,9 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire;
 use crate::wire::text::{BoundedText, FreeFormText};
 
+/// Invokes a page tool named in the request.
+pub const BROWSER_CALL_PAGE_TOOL: &str = "browser_call_page_tool";
+
 /// One callback tool. `name` is the name a provider sees; `label` is the words a person reads, the
 /// one label the picker and the transcript both draw, and a tool without one is drawn as its name
 /// in `PascalCase`.

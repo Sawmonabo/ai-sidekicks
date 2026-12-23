@@ -40,6 +40,8 @@ export interface MachineBodyProps {
   readonly readOutputKind: (body: PublishedText) => OutputKind;
   /** The row this body belongs to: the footnote registry's first key half. */
   readonly sourceId: string;
+  /** A result placed on its opening still reads a large body by its own event id. */
+  readonly largeBodyId?: string | undefined;
   readonly footnotes: FootnoteRegistry;
   readonly isReasoning?: boolean;
   /** What a screen reader calls a command-output block. */
@@ -75,7 +77,7 @@ export function MachineBody(props: MachineBodyProps): React.JSX.Element {
     if (props.content?.status === "large" && fullBodyReads !== undefined) {
       return (
         <LargeBody
-          rowId={props.sourceId}
+          rowId={props.largeBodyId ?? props.sourceId}
           contentLength={props.content.contentLength}
           fullBodyReads={fullBodyReads}
           opening={props.opening}

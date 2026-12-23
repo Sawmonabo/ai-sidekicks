@@ -209,6 +209,11 @@ impl ClaudeInboundRequests {
                 }
             }
             ClaudeInboundRequestBody::McpMessage(message) => {
+                if message.server_name.as_deref() == Some(DAEMON_TOOL_SERVER_NAME)
+                    && let Some(body) = message.message.as_deref()
+                {
+                    session.stream.name_daemon_call(body);
+                }
                 session.tool_server_calls.start(
                     ClaudeToolServerCallContext {
                         session_id: session.stream.session_id(),
@@ -473,6 +478,11 @@ impl ClaudeInboundRequests {
                 let mode = read_non_empty_string(&input, "permission_mode")
                     .and_then(|word| word.parse().ok())
                     .unwrap_or_else(|| session.live.permission_mode.running());
+                if let (Some(id), Some(name)) = (call_id, server)
+                    && (name != DAEMON_TOOL_SERVER_NAME || source != Some("sdk"))
+                {
+                    session.stream.name_server(id, name);
+                }
                 let answer = session.live.mcp_tool_check(
                     server,
                     source,

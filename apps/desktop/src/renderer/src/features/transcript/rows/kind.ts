@@ -1,8 +1,3 @@
-// Which kind of card a row is, decided once. Icon and label both come from this one table, so
-// they cannot drift apart. The classifier reads event types and their declared payloads, never the tool name: the
-// wire declares no tool kind, and inferring one would assert a fact the daemon never sent.
-// Inline cards (diff, attachment, artifact) are not row kinds; `MessageRow` renders them.
-
 import { CONTENT_LENGTH_PAYLOAD_KEY } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { PlanMessage } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
@@ -11,10 +6,7 @@ import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/oper
 
 import { projectedPayload, readWireCount } from "#renderer/store/session/events/wire-payload.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
-import {
-  type ProjectedTranscriptRow,
-  type ProjectedRowContent,
-} from "#renderer/store/session/entities/vocabulary.js";
+import { type ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
 /**
  * Every kind of card a transcript row can take. Closed.
@@ -102,10 +94,9 @@ export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescr
   }
   if (row.type === "question.asked" && projectedPayload(row)["isAgentWaiting"] === false)
     return DESCRIPTORS_BY_ROW_KIND.question;
-  if (row.hasSessionOpening || row.hasCommandOutput) return undefined;
+  if (row.hasSessionOpening || row.hasToolOpening) return undefined;
   if (row.sessionTool !== undefined) return DESCRIPTORS_BY_ROW_KIND["tool-call"];
   if (row.workflow !== undefined) return DESCRIPTORS_BY_ROW_KIND.workflow;
-  if (row.hasCommandOpening && !hasToolBody(row)) return undefined;
   const kind = ROW_KIND_BY_EVENT_TYPE.get(row.type);
   return kind === undefined ? undefined : DESCRIPTORS_BY_ROW_KIND[kind];
 }
@@ -129,34 +120,43 @@ export function isFoldableCall(row: ProjectedTranscriptRow, hasLiveText: boolean
 
 /** Whether the service recorded a body for this tool activity. */
 export function hasToolBody(row: ProjectedTranscriptRow): boolean {
+  if (row.toolResult) {
+    return (
+      (row.content?.status === "available"
+        ? row.content.body.length > 0
+        : row.content !== undefined) ||
+      (row.toolResult.payload?.contentLength ?? 0) > 0 ||
+      (row.toolResult.payload?.omittedPatches?.length ?? 0) > 0
+    );
+  }
   return (readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY) ?? 0) > 0;
 }
 
-/**
- * The states a tool row reports. Closed; the enumeration lives beside the function that decides
- * between them.
- */
-export const TOOL_RESULT_STATES = ["running", "ok", "error", "body-unavailable"] as const;
-
-/** One tool result state. Derived from the enumeration, never restated. */
-export type ToolResultState = (typeof TOOL_RESULT_STATES)[number];
-
-/**
- * What a tool row's header reports, from its event type and the body its row carries.
- *
- * A failed call outranks every body condition: a collapsed row must not hide a failure. Below
- * that the body's condition decides, because a body that could not be read is not the same fact as
- * a result that succeeded.
- */
-export function toolResultState(
-  eventType: string,
-  content: ProjectedRowContent | undefined,
-): ToolResultState {
-  if (eventType === TOOL_CALL_FAILED_EVENT_TYPE) {
-    return "error";
+/** The tool's icon and color are shared by its row and the group's count. */
+export function toolMark(word: string): { readonly glyph: GlyphName; readonly color: string } {
+  if (word.startsWith("Browser"))
+    return { glyph: "browser", color: "var(--meridian-tool-hue-browser)" };
+  if (word.startsWith("Workflow"))
+    return { glyph: "workflow", color: "var(--meridian-tool-hue-workflow)" };
+  switch (word) {
+    case "Read":
+    case "ViewImage":
+      return { glyph: "eye", color: "var(--meridian-tool-hue-read)" };
+    case "Edit":
+    case "Write":
+    case "Delete":
+    case "GenerateImage":
+      return { glyph: "pencil", color: "var(--meridian-tool-hue-edit)" };
+    case "Command":
+      return { glyph: "terminal", color: "var(--meridian-tool-hue-command)" };
+    case "ListFiles":
+      return { glyph: "checklist", color: "var(--meridian-tool-hue-search)" };
+    case "Search":
+      return { glyph: "search", color: "var(--meridian-tool-hue-search)" };
+    case "WebFetch":
+    case "WebSearch":
+      return { glyph: "globe", color: "var(--meridian-tool-hue-search)" };
+    default:
+      return { glyph: "plug", color: "var(--meridian-text-muted)" };
   }
-  if (eventType === TOOL_CALL_OPENING_EVENT_TYPE) {
-    return "running";
-  }
-  return content?.status === "unavailable" ? "body-unavailable" : "ok";
 }

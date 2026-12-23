@@ -10,6 +10,7 @@ export interface RunGroupHeading {
   readonly actorId: string | undefined;
   readonly runState: string | undefined;
   readonly payingAccountId: string | undefined;
+  readonly tools: readonly { readonly word: string; readonly count: string }[];
   readonly entryCount: string;
   /** The word after the entry count, read with it: `" entry"` or `" entries"`. */
   readonly entryWord: string;
@@ -31,6 +32,10 @@ export function runGroupHeadingOf(runGroup: RunGroup): RunGroupHeading {
     actorId: runGroup.actorId,
     runState: runGroup.runStateEventType,
     payingAccountId: runGroup.payingAccountId,
+    tools: Array.from(runGroup.toolCounts?.entries() ?? [], ([word, count]) => ({
+      word,
+      count: formatCount(count),
+    })),
     entryCount: formatCount(entryCount),
     entryWord: entryCount === 1 ? " entry" : " entries",
   };
@@ -42,6 +47,8 @@ export function runGroupHeadingText(heading: RunGroupHeading): string {
     ...(heading.actorId === undefined ? [] : [heading.actorId]),
     ...(heading.runState === undefined ? [] : [heading.runState]),
     ...(heading.payingAccountId === undefined ? [] : [BILLED_TO_LABEL + heading.payingAccountId]),
-    heading.entryCount + heading.entryWord,
+    heading.tools.length
+      ? heading.tools.map(({ word, count }) => `${word} ${count}`).join(" · ")
+      : heading.entryCount + heading.entryWord,
   ].join(" ");
 }

@@ -43,6 +43,8 @@ function inlineCardKey(card: InlineCardProps): string {
   switch (card.kind) {
     case "diff":
       return `diff:${card.runId}:${card.diffArtifactId}`;
+    case "patches":
+      return `patches:${card.sessionId}:${card.toolCallId}`;
     case "attachment":
       return `attachment:${card.attachment.attachmentId}`;
     case "artifact":

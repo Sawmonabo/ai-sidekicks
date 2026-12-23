@@ -5,9 +5,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
-use crate::event::version::EVENT_FIELD_MAX_LEN;
+use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::integer::SafeInt;
 use crate::wire::text::{FreeFormText, branded_free_form_text};
 
 branded_free_form_text! {
@@ -55,8 +56,24 @@ pub struct ToolCallAction {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
-    pub subject: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    #[schemars(with = "FreeFormText<FILE_PATH_MAX_LEN>")]
+    pub subject: Option<FreeFormText<FILE_PATH_MAX_LEN>>,
+    /// A file's first line, when named by the provider.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub line: Option<SafeInt<1>>,
+    /// A one-based column on that line.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub column: Option<SafeInt<1>>,
 }
 
 /// The TypeScript module of a provider's tool call.

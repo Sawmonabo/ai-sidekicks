@@ -44,6 +44,7 @@ export const TOKEN_ALIASES: Readonly<Record<string, string>> = {
  * clears 3:1 on every neutral ground. Emitted beside the other aliases.
  */
 export const TOOL_HUE_ALIASES: Readonly<Record<string, string>> = {
+  "tool-hue-browser": "ansi-magenta",
   "tool-hue-read": "ansi-blue",
   "tool-hue-edit": "code-number",
   "tool-hue-command": "ansi-green",

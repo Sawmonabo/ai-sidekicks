@@ -68,7 +68,7 @@ export function useReviewMenu(
         read?.refresh("user-request");
         return;
       }
-      if (requestNumber !== undefined) store.composerRequests.review({ requestNumber });
+      store.composerRequests.review(requestNumber === undefined ? "changes" : { requestNumber });
       const { sessionsTrackList } = frame.getState();
       if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
       frame.paneOpenRequests.request({

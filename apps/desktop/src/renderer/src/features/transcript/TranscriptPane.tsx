@@ -22,6 +22,7 @@ import { findTranscriptRowRenderer, type TranscriptRowRenderer } from "./rows/re
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { ChildConversationProps } from "#renderer/registries/transcript/child.js";
 import { TranscriptFeed } from "./feed/components/TranscriptFeed.js";
+import { ConversationFiles } from "./rows/ConversationFiles.js";
 import { WorkflowWindow } from "./rows/WorkflowRow.js";
 import { CloudTasksProvider } from "./cloud/CloudTasksProvider.js";
 import { TranscriptPaneBody } from "./feed/components/TranscriptPaneBody.js";
@@ -71,21 +72,23 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
       <OpenWebLink value={openLink}>
-        <WorkflowWindow value={context.frameStore}>
-          <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
-            <TranscriptPaneBody
-              uiStateStore={context.uiStateStore}
-              rowRenderer={registeredTranscriptRowRenderer()}
-              sessionStore={context.sessionStore}
-              messageAnchorCursor={sessionMessageAnchorCursor(route)}
-              routeWriteCount={routeWriteCount}
-              goneSessionTarget={view.isFocused ? goneSessionTarget : undefined}
-              readTranscriptPage={readTranscriptPage}
-              readTranscriptBody={readTranscriptBody}
-              isServiceUnreachable={isServiceUnreachable}
-            />
-          </CloudTasksProvider>
-        </WorkflowWindow>
+        <ConversationFiles session={context.sessionStore} frameStore={context.frameStore}>
+          <WorkflowWindow value={context.frameStore}>
+            <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
+              <TranscriptPaneBody
+                uiStateStore={context.uiStateStore}
+                rowRenderer={registeredTranscriptRowRenderer()}
+                sessionStore={context.sessionStore}
+                messageAnchorCursor={sessionMessageAnchorCursor(route)}
+                routeWriteCount={routeWriteCount}
+                goneSessionTarget={view.isFocused ? goneSessionTarget : undefined}
+                readTranscriptPage={readTranscriptPage}
+                readTranscriptBody={readTranscriptBody}
+                isServiceUnreachable={isServiceUnreachable}
+              />
+            </CloudTasksProvider>
+          </WorkflowWindow>
+        </ConversationFiles>
       </OpenWebLink>
     </PaneFrame>
   );
@@ -100,21 +103,23 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
   return (
     <OpenWebLink value={openLink}>
       <ChatArtifacts value={undefined}>
-        <WorkflowWindow value={frameStore}>
-          <TranscriptFeed
-            child={props.child}
-            isActive={props.isFocused}
-            rowRenderer={registeredTranscriptRowRenderer()}
-            feedLabel={props.child.head.agentName ?? "Sidekick"}
-            sessionStore={props.sessionStore}
-            messageAnchorCursor={props.messageAnchorCursor}
-            readChildPage={props.readChildPage}
-            readTranscriptBody={readTranscriptBody}
-            isServiceUnreachable={
-              connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
-            }
-          />
-        </WorkflowWindow>
+        <ConversationFiles session={props.sessionStore} frameStore={frameStore}>
+          <WorkflowWindow value={frameStore}>
+            <TranscriptFeed
+              child={props.child}
+              isActive={props.isFocused}
+              rowRenderer={registeredTranscriptRowRenderer()}
+              feedLabel={props.child.head.agentName ?? "Sidekick"}
+              sessionStore={props.sessionStore}
+              messageAnchorCursor={props.messageAnchorCursor}
+              readChildPage={props.readChildPage}
+              readTranscriptBody={readTranscriptBody}
+              isServiceUnreachable={
+                connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
+              }
+            />
+          </WorkflowWindow>
+        </ConversationFiles>
       </ChatArtifacts>
     </OpenWebLink>
   );

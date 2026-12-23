@@ -110,7 +110,7 @@ export function readLargeBodyRowId(rowKey: string, sources: RowBodySources): str
     !sources.transcriptWindow.systemMessageByRowId.has(row.id) &&
     rowBodyOf(row, sources)?.from === "log" &&
     row.content?.status === "large"
-    ? row.id
+    ? (row.toolResult?.id ?? row.id)
     : undefined;
 }
 
@@ -216,7 +216,7 @@ function readToolRowText(
   const heading = [
     row.actor ?? describeRowKind("tool-call").label,
     clockTimeOf(row.timestamp, sources),
-    toolRowHeadingText(toolRowHeadingOf(row, row.content)),
+    toolRowHeadingText(toolRowHeadingOf(row)),
   ].join("\n");
   const body = rowBodyOf(row, sources);
   if (body === undefined) {
@@ -281,7 +281,7 @@ function loggedContentOf(
   sources: RowTextSources,
 ): ProjectedRowContent | undefined {
   return row.content?.status === "large"
-    ? (sources.fullBodyOf(row.id) ?? row.content)
+    ? (sources.fullBodyOf(row.toolResult?.id ?? row.id) ?? row.content)
     : row.content;
 }
 

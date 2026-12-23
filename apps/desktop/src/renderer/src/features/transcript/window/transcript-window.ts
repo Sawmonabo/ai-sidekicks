@@ -16,6 +16,7 @@ import type {
   WorkflowResultsPostedPayload,
   WorkflowRunStartedPayload,
 } from "@ai-sidekicks/contracts/workflow/run/events";
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
@@ -189,8 +190,6 @@ class WindowAccumulation {
   readonly #questions = new Map<string, number>();
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
-  readonly #commandOutputs = new Set<string>();
-  readonly #toolResults = new Map<string, number>();
   readonly #callOpenings = new Map<string, number>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
@@ -310,7 +309,7 @@ class WindowAccumulation {
     messageContext: SystemMessageContext,
   ): string | undefined {
     this.#pairQuestion(projected);
-    const row = this.#sessionTools.admit(this.#pairWorkflow(this.#pairCommand(projected)));
+    const row = this.#pairCommand(this.#sessionTools.admit(this.#pairWorkflow(projected)));
     const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.
@@ -430,27 +429,39 @@ class WindowAccumulation {
       this.#callOpenings.set(key, this.#rows.length);
       return row;
     }
-    // A provider may send a shortened result before or after the complete command output.
-    if (row.type !== "agent.command.ended") {
-      if (this.#commandOutputs.delete(key)) return { ...row, hasCommandOutput: true };
-      if (this.#callOpenings.has(key)) this.#toolResults.set(key, this.#rows.length);
-      return row;
-    }
-    const result = this.#toolResults.get(key);
-    this.#toolResults.delete(key);
-    if (hasToolBody(row)) {
-      if (result === undefined) this.#commandOutputs.add(key);
-      else this.#rows.set(result, { ...this.#rows.at(result)!, hasCommandOutput: true });
-    }
     const position = this.#callOpenings.get(key);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
+    if (opening.sessionTool || row.hasSessionOpening) return row;
+
+    // A command can report its full output before or after the provider's shortened copy.
+    // The body keeps its source id for a large read while the opening keeps its fold and place.
+    const command = row.type === "agent.command.ended";
+    const ending = command
+      ? (row.payload as unknown as AgentCommandEndedPayload)
+      : opening.commandEnd;
+    const prior = opening.toolResult;
+    const payload = command ? prior?.payload : (row.payload as unknown as ToolActivityPayload);
+    const keepOutput =
+      prior !== undefined &&
+      (command
+        ? !hasToolBody(row)
+        : opening.commandEnd !== undefined && opening.content !== undefined);
+    const { content, ...header } = opening;
+    const output = keepOutput ? content : row.content;
     this.#rows.set(position, {
-      ...opening,
-      commandEnd: row.payload as unknown as AgentCommandEndedPayload,
+      ...header,
+      ...(ending === undefined ? {} : { commandEnd: ending }),
+      ...(output === undefined ? {} : { content: output }),
+      toolResult: {
+        id: keepOutput ? prior.id : row.id,
+        payload,
+        failed: row.type === "agent.toolCall.failed" || prior?.failed === true,
+        arguments: prior ? prior.arguments : content,
+      },
     });
-    this.#callOpenings.delete(key);
-    return { ...row, hasCommandOpening: true };
+    if (payload && ending) this.#callOpenings.delete(key);
+    return { ...row, hasToolOpening: true };
   }
 
   #publish(previous: TranscriptWindowModel | undefined): TranscriptWindowModel {

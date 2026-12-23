@@ -208,7 +208,7 @@ export function diffFileUnshownReason(file: DiffFile): string | undefined {
     return NO_PREVIEW_LINE;
   }
   if (file.unreadable !== undefined) {
-    return UNREADABLE_REASON_COPY[file.unreadable];
+    return unreadableFileReason(file.unreadable);
   }
   return file.patchUnavailable === undefined
     ? undefined
@@ -225,7 +225,11 @@ export function diffFileCopiedPatch(file: DiffFile): string | undefined {
     : file.patch;
 }
 
-/** What a file the daemon could not read says, naming the cause in the console's own words. */
+/** The same refusal in a change set and a whole-file view. */
+export function unreadableFileReason(reason: DiffFileUnreadableReason): string {
+  return UNREADABLE_REASON_COPY[reason];
+}
+
 const UNREADABLE_REASON_COPY: Readonly<Record<DiffFileUnreadableReason, string>> = {
   permissionDenied: "Permission denied",
   notRegularFile: "Not a regular file",

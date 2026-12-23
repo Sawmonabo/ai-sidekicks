@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
+use crate::git::local::DiffFileUnreadableReason;
 use crate::git::shared::GitRefName;
 use crate::repo::mount::RepoMountId;
 use crate::session::id::SessionId;
@@ -243,11 +244,33 @@ pub enum ProjectFileReadResponse {
         first_line: SafeInt<1>,
         /// How many lines the file has.
         total_lines: SafeInt<0>,
+        /// The checked absolute path, only for a regular working file.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FilesystemPath")]
+        open_path: Option<FilesystemPath>,
     },
     /// The working-tree side no longer holds the blob.
     Stale {},
     /// The file is not text.
-    Binary {},
+    Binary {
+        /// The checked absolute path, only for a regular working file.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FilesystemPath")]
+        open_path: Option<FilesystemPath>,
+    },
+    /// The path was inaccessible or did not name a file this checkout can show.
+    Unreadable {
+        /// Why no lines were returned.
+        reason: DiffFileUnreadableReason,
+    },
 }
 
 /// `session.workingFolder.subscribe`: the session whose working folder the daemon watches.

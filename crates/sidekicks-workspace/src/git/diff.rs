@@ -15,6 +15,7 @@ use sidekicks_contracts::wire::text::TextError;
 use super::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 
 pub mod branch;
+pub mod document;
 pub mod editor;
 pub mod working;
 

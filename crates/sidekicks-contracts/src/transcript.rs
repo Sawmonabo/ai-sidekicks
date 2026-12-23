@@ -7,6 +7,7 @@ pub mod content;
 pub mod limits;
 pub mod methods;
 pub mod operations;
+pub mod path;
 pub mod row;
 pub mod run_attribution;
 pub mod run_facts;
@@ -21,6 +22,7 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &limits::TYPESCRIPT_MODULE,
     &methods::TYPESCRIPT_MODULE,
     &operations::TYPESCRIPT_MODULE,
+    &path::TYPESCRIPT_MODULE,
     &row::TYPESCRIPT_MODULE,
     &search::TYPESCRIPT_MODULE,
 ];

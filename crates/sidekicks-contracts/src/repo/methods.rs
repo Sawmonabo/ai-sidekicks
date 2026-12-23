@@ -291,7 +291,7 @@ methods! {
             mutating: false,
             params: ProjectFileReadRequest,
             result: ProjectFileReadResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitReadFailed],
         },
         /// Signals each change of a session's working folder.
         SessionWorkingFolderSubscribe = subscription "session.workingFolder.subscribe" {

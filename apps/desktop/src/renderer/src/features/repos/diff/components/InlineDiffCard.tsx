@@ -12,7 +12,10 @@ import { useMemo, useState } from "react";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import type { DiffInlineCardProps } from "#renderer/registries/inline-cards/registry.js";
+import type {
+  DiffInlineCardProps,
+  InlineCardPropsByKind,
+} from "#renderer/registries/inline-cards/registry.js";
 import { useDiffBlockOverhead } from "../hooks/useDiffBlockOverhead.js";
 import { useDiffRowHeightPx } from "../hooks/useDiffRowHeightPx.js";
 import { type DiffModel } from "../model.js";
@@ -24,7 +27,7 @@ import { InlineDiffBlock } from "./InlineDiffBlock.js";
 
 /** What the diff card is drawn from: the row's registry props and, once read, the diff. */
 export interface InlineDiffCardProps {
-  readonly card: DiffInlineCardProps;
+  readonly card: DiffInlineCardProps | InlineCardPropsByKind["patches"];
   /** The transcript row the card is drawn in, which a block opened whole lays its rows out from. */
   readonly rowKey: string;
   /** The diff to render and which of its files are open; absent until a fetch produces one. */
@@ -52,7 +55,9 @@ export function InlineDiffCard(props: InlineDiffCardProps): React.JSX.Element {
           kind="not-checked"
           placement="block"
           title="This diff has not been read"
-          detail={unreadDiffDetail(comparedStatesOf(props.card))}
+          detail={unreadDiffDetail(
+            props.card.kind === "diff" ? comparedStatesOf(props.card) : undefined,
+          )}
         />
       ) : flowHeightPx === undefined ? null : (
         <InlineDiffBlocks

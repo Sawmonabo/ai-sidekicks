@@ -1,12 +1,11 @@
 import "./StoredFile.css";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { formatCount, formatDateTime } from "#renderer/lib/wire/figures.js";
@@ -17,9 +16,8 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { useDiffRowHeightPx } from "../../hooks/useDiffRowHeightPx.js";
-import { DIFF_WINDOW_OVERSCAN_ROWS, DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../../measures.js";
 import type { LineComparison, VersionPair } from "./comparison.js";
+import { FileLines } from "./FileLines.js";
 import { FileActions } from "../FileActions.js";
 import ComparisonScript from "./comparison.js?worker";
 
@@ -108,10 +106,12 @@ export function StoredFile({
           bridge={bridge}
           artifactId={artifactId}
           current={file.text}
+          name={title}
+          line={line}
           previousNumber={file.number - 1}
         />
       ) : (
-        <FileLines current={file.text} />
+        <FileLines name={title} line={line} current={file.text} />
       )}
     </div>
   );
@@ -173,8 +173,10 @@ function CompareVersions({
   bridge,
   artifactId,
   current,
+  name,
+  line,
   previousNumber,
-}: Pick<StoredFileProps, "bridge" | "artifactId"> & {
+}: Pick<StoredFileProps, "bridge" | "artifactId" | "line" | "name"> & {
   readonly current: string;
   readonly previousNumber: number;
 }): React.JSX.Element {
@@ -225,63 +227,6 @@ function CompareVersions({
   return reply.value === undefined ? (
     <p>{NO_PREVIEW_LINE}</p>
   ) : (
-    <FileLines current={current} comparison={reply.value} />
-  );
-}
-
-function splitLines(text: string): string[] {
-  const lines = text.split(/\r?\n/u);
-  if (lines.at(-1) === "") lines.pop();
-  return lines;
-}
-
-function FileLines({
-  current,
-  comparison,
-}: {
-  readonly current: string;
-  readonly comparison?: Comparison;
-}): React.JSX.Element {
-  const scroller = useRef<HTMLDivElement>(null);
-  const clock = useClock();
-  const height = useDiffRowHeightPx();
-  const lines = useMemo(() => splitLines(current), [current]);
-  const previous = useMemo(() => comparison && splitLines(comparison.previous), [comparison]);
-  const { virtualizer } = useRowWindow({
-    rowCount: comparison?.lines.length ?? lines.length,
-    getScrollElement: () => scroller.current,
-    clock,
-    estimateRowHeightPx: () => height,
-    overscanRows: DIFF_WINDOW_OVERSCAN_ROWS,
-    initialViewportHeightPx: DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
-  });
-  return (
-    <div
-      ref={scroller}
-      className="meridian-stored-file__body"
-      tabIndex={0}
-      role="group"
-      aria-label="File contents"
-    >
-      <div style={{ blockSize: virtualizer.getTotalSize(), position: "relative" }}>
-        {virtualizer.getVirtualItems().map((row) => {
-          const index = comparison?.lines[row.index] ?? row.index;
-          const change = comparison?.changes[row.index] ?? 0;
-          return (
-            <div
-              className="meridian-stored-file__line"
-              key={row.key}
-              ref={virtualizer.measureElement}
-              data-index={row.index}
-              data-change={change}
-              style={{ transform: `translateY(${row.start}px)` }}
-            >
-              <span aria-hidden="true">{formatCount(index + 1)}</span>
-              <code>{change < 0 ? previous?.[index] : lines[index]}</code>
-            </div>
-          );
-        })}
-      </div>
-    </div>
+    <FileLines name={name} line={line} current={current} comparison={reply.value} />
   );
 }

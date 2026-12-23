@@ -5,6 +5,8 @@
 //! requests.
 
 use std::collections::HashMap;
+/// The member of a tool call's metadata naming the tool use in Claude Code's stream.
+pub(crate) const CLAUDE_TOOL_USE_ID_META_KEY: &str = "claudecode/toolUseId";
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt;

@@ -57,7 +57,18 @@ export function useCheckoutDiff(
           comparison: { sessionId, scope: "changes" },
           revision: (previous?.revision ?? 0) + 1,
           ...("path" in destination
-            ? { filePath: destination.path }
+            ? {
+                filePath: destination.path,
+                ...(destination.line === undefined
+                  ? {}
+                  : {
+                      target: {
+                        path: destination.path,
+                        side: "added" as const,
+                        line: destination.line,
+                      },
+                    }),
+              }
             : { supplied: { status: "served" as const, ...destination } }),
         }));
       }
@@ -153,6 +164,9 @@ export function useCheckoutDiff(
                 ? selectAllCommits(previous.comparison)
                 : { scope: "changeRequest", sessionId, changeRequestNumber: requestNumber },
             revision: previous.revision + 1,
+            ...(requestNumber === undefined && previous.filePath
+              ? { filePath: previous.filePath, ...(previous.target && { target: previous.target }) }
+              : {}),
           },
       );
     },

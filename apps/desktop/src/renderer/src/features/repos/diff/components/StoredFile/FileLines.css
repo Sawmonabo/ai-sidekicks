@@ -1,0 +1,4 @@
+.meridian-stored-file__line[aria-current="true"] {
+  background: var(--meridian-surface-raised);
+  box-shadow: inset var(--meridian-space-1) 0 var(--meridian-accent);
+}

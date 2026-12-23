@@ -20,6 +20,7 @@ bytes.workspace = true
 console.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+heck.workspace = true
 hpke.workspace = true
 jiff.workspace = true
 lru.workspace = true

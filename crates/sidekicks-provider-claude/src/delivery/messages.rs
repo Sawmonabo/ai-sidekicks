@@ -12,12 +12,11 @@ use serde::de::{IgnoredAny, SeqAccess};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use sidekicks_contracts::event::declared_variants::{
-    ProviderBlock, RunAgentOutputPayload, ToolActivityPayload, ToolCallEndCause,
+    ProviderBlock, RunAgentOutputPayload, ToolCallEndCause,
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallId};
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::failure_cause::{RunFailureCause, RunRefusedOrigin};
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -38,7 +37,7 @@ use crate::delivery::file_tool_writes::{ClaudeFileTool, ClaudeFileToolWrites};
 use crate::delivery::mcp_tasks::ClaudeToolServerTasks;
 use crate::delivery::patches::read_claude_patch_file;
 use crate::delivery::peer_arrival::{ClaudeMessageOrigin, read_boxed_origin};
-use crate::delivery::tool_call_action::read_claude_tool_call_action;
+use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::run::routes::ClaudeBoundRun;
 
 mod helper_calls;
@@ -196,6 +195,7 @@ lenient_object!(
 /// back reads as no time taken.
 pub(crate) struct ClaudeOpenToolCall {
     tool_name: EventText,
+    pub(super) heading: ClaudeToolHeading,
     run: ClaudeBoundRun,
     started_at: Timestamp,
     // The call's arguments as Claude Code sent them, moved off its frame and kept until its trace
@@ -301,6 +301,7 @@ impl ClaudeOpenToolCall {
     /// A call of `tool_name` that `run` started at `started_at`, on the wall clock.
     pub(crate) fn new(tool_name: EventText, run: ClaudeBoundRun, started_at: Timestamp) -> Self {
         Self {
+            heading: ClaudeToolHeading::from_name(tool_name.as_str()),
             tool_name,
             run,
             started_at,
@@ -331,6 +332,7 @@ impl ClaudeOpenToolCall {
     pub(crate) fn without_arguments(&self) -> Self {
         Self {
             tool_name: self.tool_name.clone(),
+            heading: self.heading.clone(),
             run: self.run.clone(),
             started_at: self.started_at,
             arguments: None,
@@ -498,6 +500,7 @@ pub(crate) fn read_claude_assistant_rows(
     run: &ClaudeBoundRun,
     open_tool_calls: &mut HashMap<String, ClaudeOpenToolCall>,
     arguments: Option<&ToolCallArgumentStore>,
+    own_names: &[(String, Option<String>)],
     now: Timestamp,
 ) -> Vec<ClaudeMessageRow> {
     let run_id = run.run_id;
@@ -561,22 +564,29 @@ pub(crate) fn read_claude_assistant_rows(
             .as_deref()
             .map_or("{}", RawValue::get)
             .to_owned();
-        let action = read_claude_tool_call_action(&tool_name, block.input.as_deref());
-        let mut opened = ClaudeOpenToolCall::new(tool_name.clone(), run.clone(), now);
+        let own_name = own_names
+            .iter()
+            .find(|(id, _)| id == &call_id)
+            .and_then(|(_, name)| name.as_deref());
+        let mut opened = ClaudeOpenToolCall::new(tool_name, run.clone(), now);
+        let action = opened
+            .heading
+            .read(&opened.tool_name, own_name, block.input.as_deref());
+        let activity = opened.heading.activity(
+            session_id,
+            run_id,
+            opened.tool_name.clone(),
+            tool_call_id,
+            None,
+            Some(action),
+        );
         opened.arguments = arguments.map(|store| store.keep(take_raw_value(&mut block.input)));
         open_tool_calls.insert(call_id.clone(), opened);
         rows.push(ClaudeMessageRow {
             tool_call_id: Some(call_id),
             pairing_role: ReorderPairingRole::Initiation,
             row: ClaudeMessageRowKind::Session {
-                row: LateAppendableRow::AgentToolCallInvoked(tool_activity(
-                    session_id,
-                    run_id,
-                    tool_name,
-                    tool_call_id,
-                    None,
-                    Some(action),
-                )),
+                row: LateAppendableRow::AgentToolCallInvoked(activity),
                 body: ClaudeMessageBody::Text(input),
             },
         });
@@ -719,7 +729,7 @@ pub(crate) fn close_opened_call(
     let duration_ms = u64::try_from(now.duration_since(opened.started_at).as_millis().max(0))
         .ok()
         .and_then(SafeInt::new);
-    let activity = tool_activity(
+    let activity = opened.heading.activity(
         session_id,
         opened.run().run_id,
         opened.tool_name,
@@ -746,29 +756,6 @@ fn unpaired(row: ClaudeMessageRowKind) -> ClaudeMessageRow {
 // A provider's id or name as a row's field; one the field cannot hold reads as absent.
 fn event_text(text: &str) -> Option<EventText> {
     EventText::new(text.to_owned()).ok()
-}
-
-fn tool_activity(
-    session_id: SessionId,
-    run_id: RunId,
-    tool_name: EventText,
-    tool_call_id: ToolCallId,
-    duration_ms: Option<SafeInt<0>>,
-    action: Option<ToolCallAction>,
-) -> ToolActivityPayload {
-    ToolActivityPayload {
-        session_id,
-        run_id,
-        tool_name,
-        tool_call_id: Some(tool_call_id),
-        duration_ms,
-        omitted_patches: None,
-        action,
-        source_epoch: None,
-        source_position: None,
-        content_length: None,
-        content_encoding: None,
-    }
 }
 
 // Whether a content block starts a tool call: an advisor call arrives as Claude Code's own server

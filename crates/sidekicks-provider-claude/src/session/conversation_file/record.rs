@@ -49,7 +49,15 @@ impl ClaudeRecordRows {
         at: Timestamp,
     ) -> Result<Vec<(Option<String>, SessionEventDraft)>, DriverError> {
         let rows = if is_assistant {
-            read_claude_assistant_rows(frame, self.session_id, &self.run, &mut self.open, None, at)
+            read_claude_assistant_rows(
+                frame,
+                self.session_id,
+                &self.run,
+                &mut self.open,
+                None,
+                &[],
+                at,
+            )
         } else {
             read_claude_user_rows(frame, self.session_id, &mut self.open, None, at, false).rows
         };

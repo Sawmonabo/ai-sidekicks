@@ -5,6 +5,8 @@
 // Props carry identity only: size, media type and allow-list verdict are not wire members, and
 // the renderer must not invent them. Each body fetches with the identity its arm carries.
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { ToolCallId } from "@ai-sidekicks/contracts/provider/tool-call";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { type EntityRef } from "#renderer/lib/entity-kinds.js";
@@ -15,7 +17,7 @@ const INLINE_CARD_ORIGIN = "inline-cards";
 /**
  * Every kind of card a transcript row can carry; the closed tuple `InlineCardKind` derives from.
  */
-export const INLINE_CARD_KINDS = ["diff", "attachment", "artifact"] as const;
+export const INLINE_CARD_KINDS = ["diff", "patches", "attachment", "artifact"] as const;
 
 /** One inline-card kind. */
 export type InlineCardKind = (typeof INLINE_CARD_KINDS)[number];
@@ -69,6 +71,11 @@ export interface ArtifactInlineCardProps {
 /** The props each card kind's body receives, indexed by kind; the per-kind types derive from it. */
 export interface InlineCardPropsByKind {
   readonly diff: DiffInlineCardProps;
+  readonly patches: {
+    readonly kind: "patches";
+    readonly sessionId: SessionId;
+    readonly toolCallId: ToolCallId;
+  };
   readonly attachment: AttachmentInlineCardProps;
   readonly artifact: ArtifactInlineCardProps;
 }
@@ -97,7 +104,7 @@ export class InlineCardRegistry {
 
   /**
    * Claims one card kind. The body is typed against its own arm but stored in a table spanning
-   * all three, so the wrapper checks the kind at runtime and throws a named `RefusalError` on a
+   * all kinds, so the wrapper checks the kind at runtime and throws a named `RefusalError` on a
    * mismatch instead of running a body against another shape.
    */
   public register<TKind extends InlineCardKind>(

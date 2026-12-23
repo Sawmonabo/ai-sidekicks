@@ -30,6 +30,7 @@ import { useHeldTableRows } from "./hooks/useHeldTableRows.js";
 import type { CodeSpanReader } from "./highlight/code-span-reader.js";
 import { CodeBlock } from "./highlight/CodeBlock.js";
 import { FootnoteReference } from "./footnotes/FootnoteReference.js";
+import { WorkspaceFile } from "./WorkspaceFile.js";
 import { WebLink, renderPrintedLinks } from "./WebLink.js";
 import { MathBlock } from "./MathBlock.js";
 
@@ -99,12 +100,20 @@ function renderNode(
     case "text":
       return context.isLinkLabel || context.isReasoning
         ? node.value
-        : renderPrintedLinks(node.value, false);
+        : renderPrintedLinks(node.value, false, context.isSettled);
     case "html":
       // Model HTML renders as literal text.
       return node.value;
     case "inlineCode":
-      return <code className="meridian-markdown__code">{node.value}</code>;
+      return (
+        <code className="meridian-markdown__code">
+          {context.isLinkLabel || context.isReasoning || !context.isSettled ? (
+            node.value
+          ) : (
+            <WorkspaceFile path={node.value}>{node.value}</WorkspaceFile>
+          )}
+        </code>
+      );
     case "inlineMath":
       // A formula inside a sentence, set at the sentence's size once its block has settled.
       return context.isSettled ? (
@@ -179,6 +188,15 @@ function renderNode(
     case "linkReference": {
       const address = node.type === "link" ? node.url : context.linkAddresses?.get(node.identifier);
       const label = renderChildren(node.children, { ...context, isLinkLabel: true });
+      if (
+        address &&
+        context.isSettled &&
+        !context.isReasoning &&
+        !context.isLinkLabel &&
+        (!URL.canParse(address) || /^[a-z]:[\\/]/iu.test(address))
+      ) {
+        return <WorkspaceFile path={address}>{label}</WorkspaceFile>;
+      }
       return address === undefined || context.isReasoning || context.isLinkLabel ? (
         <span className="meridian-markdown__link--inert">{label}</span>
       ) : (

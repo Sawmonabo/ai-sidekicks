@@ -6,6 +6,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { DiffModel } from "../model.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import { ProjectFile } from "./StoredFile/ProjectFile.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 
 /** The read-only change set for a pinned comparison, with its own retry and empty wording. */
@@ -43,15 +44,21 @@ export function ComparisonChanges({
     );
   }
   const filePath = review?.filePath;
-  const missing = filePath && !state.value.files.some((file) => file.path === filePath);
-  if (missing || state.value.files.length === 0) {
+  if (review && filePath && !state.value.files.some((file) => file.path === filePath)) {
+    return (
+      <ProjectFile
+        key={filePath}
+        session={review.session}
+        path={filePath}
+        line={review.target?.line}
+        comparison={state.value}
+      />
+    );
+  }
+  if (state.value.files.length === 0) {
     return (
       <div className="meridian-diff-pane__empty-state">
-        <Nothing
-          kind="empty"
-          placement="block"
-          title={missing ? `No uncommitted changes in ${filePath}` : empty}
-        />
+        <Nothing kind="empty" placement="block" title={empty} />
       </div>
     );
   }

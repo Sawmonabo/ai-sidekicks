@@ -7,7 +7,7 @@
 }
 
 .meridian-transcript-session-tool__icon {
-  color: var(--meridian-ansi-magenta);
+  color: var(--meridian-tool-hue-browser);
 }
 
 .meridian-transcript-session-tool__heading {

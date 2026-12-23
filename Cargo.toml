@@ -258,6 +258,7 @@ fixedbitset = "0.5.7"
 # A GIF's header read with its metadata bounded: `image`'s GIF decoder passes no memory limit.
 gif = "0.14.2"
 gix-config = { version = "0.63.0", features = ["sha1", "sha256"] }
+heck = "0.5.0"
 icu_casemap = "2.3.0"
 icu_collator = "2.3.1"
 icu_datetime = "2.3.0"

@@ -21,7 +21,7 @@ export interface HighlightedSourceProps {
 /** The source with its color spans painted, or plain until the spans arrive. */
 export function HighlightedSource(props: HighlightedSourceProps): React.JSX.Element {
   const spans = useCodeSpans(props.source, props.language, props.codeSpanReader);
-  return <>{spans === undefined ? props.source : paintSpans(props.source, spans)}</>;
+  return <HighlightedRange text={props.source} spans={spans} start={0} />;
 }
 
 /**
@@ -30,26 +30,44 @@ export function HighlightedSource(props: HighlightedSourceProps): React.JSX.Elem
  * Offsets and lengths count UTF-16 code units, the unit `slice` cuts in, so a character
  * outside the basic plane before a span moves nothing after it.
  */
-function paintSpans(source: string, spans: Uint32Array): React.ReactNode[] {
+export function HighlightedRange({
+  text,
+  spans,
+  start,
+}: {
+  readonly text: string;
+  readonly spans: Uint32Array | undefined;
+  readonly start: number;
+}): React.JSX.Element {
+  if (spans === undefined) return <>{text}</>;
   const painted: React.ReactNode[] = [];
   let cursor = 0;
-  for (let index = 0; index < spans.length; index += HIGHLIGHT_SPAN_WIDTH) {
-    const offset = spans[index] ?? 0;
+  // A virtualized file draws only its visible lines. A multiline token can start above one.
+  let low = 0;
+  let high = spans.length / HIGHLIGHT_SPAN_WIDTH;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    const index = middle * HIGHLIGHT_SPAN_WIDTH;
+    if ((spans[index] ?? 0) + (spans[index + 1] ?? 0) <= start) low = middle + 1;
+    else high = middle;
+  }
+  for (
+    let index = low * HIGHLIGHT_SPAN_WIDTH;
+    index < spans.length;
+    index += HIGHLIGHT_SPAN_WIDTH
+  ) {
+    const offset = (spans[index] ?? 0) - start;
+    if (offset >= text.length) break;
     const end = offset + (spans[index + 1] ?? 0);
     const spanClass = HIGHLIGHT_SPAN_CLASSES[spans[index + 2] ?? 0];
-    if (offset > cursor) {
-      painted.push(source.slice(cursor, offset));
-    }
+    if (offset > cursor) painted.push(text.slice(cursor, offset));
     painted.push(
-      // The index is the span's identity: the list is replaced whole, never reordered.
       <span key={index} className={`meridian-code__${String(spanClass)}`}>
-        {source.slice(offset, end)}
+        {text.slice(Math.max(0, offset), end)}
       </span>,
     );
     cursor = end;
   }
-  if (cursor < source.length) {
-    painted.push(source.slice(cursor));
-  }
-  return painted;
+  if (cursor < text.length) painted.push(text.slice(cursor));
+  return <>{painted}</>;
 }

@@ -1,6 +1,7 @@
 //! Editor offers are checked on the disk that owns the session, both when Review reads the
 //! comparison and when the desktop redeems the file token.
 
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -85,8 +86,9 @@ pub(crate) async fn local_files(root: &Path, paths: Vec<FilesystemPath>) -> io::
         }
         paths
             .iter()
-            .map(
-                |path| match is_checkout_file(root, Path::new(path.as_str())) {
+            .map(|path| {
+                match open_checkout_file(root, Path::new(path.as_str())).map(|file| file.is_some())
+                {
                     Err(error)
                         if is_missing_entry(&error)
                             || error.kind() == io::ErrorKind::PermissionDenied =>
@@ -94,26 +96,27 @@ pub(crate) async fn local_files(root: &Path, paths: Vec<FilesystemPath>) -> io::
                         Ok(false)
                     }
                     result => result,
-                },
-            )
+                }
+            })
             .collect()
     })
     .await
 }
 
-fn is_checkout_file(root: &Path, path: &Path) -> io::Result<bool> {
+// Keep the checked handle for a reader. Reopening the name after the check could follow a
+// replacement link.
+pub(super) fn open_checkout_file(root: &Path, path: &Path) -> io::Result<Option<File>> {
     let Ok(relative) = path.strip_prefix(root) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !crate::git::is_checkout_path(relative) {
-        return Ok(false);
+        return Ok(None);
     }
-    if !matches!(
-        open_regular_file(root, relative)?,
-        RegularFileOpen::Opened(_)
-    ) || real_path(path)? != path
-    {
-        return Ok(false);
+    let RegularFileOpen::Opened(file) = open_regular_file(root, relative)? else {
+        return Ok(None);
+    };
+    if real_path(path)? != path {
+        return Ok(None);
     }
     for parent in path
         .ancestors()
@@ -121,10 +124,10 @@ fn is_checkout_file(root: &Path, path: &Path) -> io::Result<bool> {
         .take_while(|&parent| parent != root)
     {
         match std::fs::symlink_metadata(parent.join(GIT_ENTRY_NAME)) {
-            Ok(_) => return Ok(false),
+            Ok(_) => return Ok(None),
             Err(error) if is_missing_entry(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(true)
+    Ok(Some(file))
 }

@@ -60,6 +60,8 @@ const FORM_READ = WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.read"].me
 const FORM_FOLDERS: readonly RequestPathMember[] = [
   { location: ["paths", "*", "path"], purpose: "folder" },
 ];
+const FILE_READ = REPO_METHOD_DESCRIPTORS["project.file.read"].method;
+const PATH_RESOLVE = TRANSCRIPT_METHOD_DESCRIPTORS["transcript.path.resolve"].method;
 const DIFF_READ = GIT_METHOD_DESCRIPTORS["git.diff.read"].method;
 const MOUNT_READ = REPO_METHOD_DESCRIPTORS["repoMount.read"].method;
 const CLONE_PREVIEW = REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method;
@@ -118,6 +120,8 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
   [MOUNT_READ, [["canonicalRoot"]]],
   [REPO_METHOD_DESCRIPTORS["workspace.list"].method, [["workspaces", "*", "fsRoot"]]],
   [DIFF_READ, [["files", "*", "openPath"]]],
+  [FILE_READ, [["openPath"]]],
+  [PATH_RESOLVE, [["paths", "*", "file", "openPath"]]],
   [
     PROVIDER_METHOD_DESCRIPTORS["provider.standingRule.list"].method,
     [["ignored", "*", "openPath"]],
@@ -182,6 +186,9 @@ export function mayOfferPathsToOpen(method: string, json: string): boolean {
 
 /** Main needs only paths to grant a review file. Leave the patch in the client helper. */
 export function replyFileOffers(method: string, value: unknown): unknown {
+  if (method === FILE_READ) {
+    return isPlainObject(value) ? { openPath: value["openPath"] } : undefined;
+  }
   if (method !== DIFF_READ) return value;
   const diff = value as GitDiffReadResponse;
   return { files: diff.files.flatMap(({ openPath }) => (openPath ? [{ openPath }] : [])) };
@@ -255,7 +262,7 @@ export function mintTokensForPaths(
           purpose,
           path,
           purpose === "open" ? location : undefined,
-          method === DIFF_READ,
+          method === DIFF_READ || method === FILE_READ || method === PATH_RESOLVE,
         ),
       );
     }

@@ -15,10 +15,15 @@ use sidekicks_contracts::git::methods::{GitDiffRead, GitDiffSummary};
 use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::git_reads::{GitObjectId, ProjectFileReadRequest};
+use sidekicks_contracts::repo::methods::ProjectFileRead;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::methods::TranscriptPathResolve;
+use sidekicks_contracts::transcript::path::{
+    TranscriptPathResolveRequest, TranscriptPathResolveResponse,
+};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
@@ -38,6 +43,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_workflow::runs::files::read_step_files;
 use sidekicks_workspace::git::diff::branch::{BranchPair, local_branches, read_branch};
+use sidekicks_workspace::git::diff::document::{read_document, resolve_paths};
 use sidekicks_workspace::git::diff::editor::offer_paths;
 use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes, read_summary};
 use sidekicks_workspace::git::diff::{DiffError, FilePatch};
@@ -112,6 +118,43 @@ pub(crate) fn register_git_diff(
         snapshots,
         data_folder,
     });
+    let files = Arc::clone(&service);
+    builder.register::<ProjectFileRead, _>(
+        move |request: ProjectFileReadRequest, context: HandlerContext| {
+            let files = Arc::clone(&files);
+            async move {
+                let session_id = match &request {
+                    ProjectFileReadRequest::Gap(file) => file.session_id,
+                    ProjectFileReadRequest::WorkingFile(file) => file.session_id,
+                };
+                read(context, "Couldn't load file", || async {
+                    let project = files.project(session_id).await?;
+                    Ok(read_document(
+                        &files.git,
+                        project.place.as_ref(),
+                        &project.root,
+                        request.clone(),
+                    )
+                    .await?)
+                })
+                .await
+            }
+            .boxed()
+        },
+    )?;
+    let paths = Arc::clone(&service);
+    builder.register::<TranscriptPathResolve, _>(
+        move |request: TranscriptPathResolveRequest, context: HandlerContext| {
+            let paths = Arc::clone(&paths);
+            async move {
+                read(context, "Couldn't check file paths", || {
+                    paths.resolve(&request)
+                })
+                .await
+            }
+            .boxed()
+        },
+    )?;
     let review = Arc::clone(&service);
     builder.register::<GitDiffRead, _>(
         move |request: GitDiffReadRequest, context: HandlerContext| {
@@ -166,13 +209,37 @@ where
 }
 
 impl Review {
-    async fn project(&self, session_id: SessionId) -> Result<Project<'_>, ReviewError> {
-        let folder = self
-            .reads
+    async fn folder(
+        &self,
+        session_id: SessionId,
+    ) -> Result<sidekicks_workspace::working_folder::SessionWorkingFolder, ReviewError> {
+        self.reads
             .read(ReadLength::Short, move |reader| {
                 read_working_folder(reader, &session_id).map_err(ReviewError::from)
             })
-            .await?;
+            .await
+    }
+
+    async fn resolve(
+        &self,
+        request: &TranscriptPathResolveRequest,
+    ) -> Result<TranscriptPathResolveResponse, ReviewError> {
+        let folder = self.folder(request.session_id).await?;
+        let repository = folder.repository.ok_or(ReviewError::Unavailable)?;
+        let directory = folder.working_folder.ok_or(ReviewError::Unavailable)?;
+        resolve_paths(
+            &self.git,
+            folder.place.as_ref(),
+            repository.checkout(),
+            directory,
+            request.clone(),
+        )
+        .await
+        .map_err(|error| DiffError::Read(error).into())
+    }
+
+    async fn project(&self, session_id: SessionId) -> Result<Project<'_>, ReviewError> {
+        let folder = self.folder(session_id).await?;
         let repository = folder
             .repository
             .filter(|repo| repo.is_project)

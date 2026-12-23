@@ -298,7 +298,7 @@ function drawnTextOf(
         const { word, subject, result, body, files } = sessionToolReading(row);
         return [word, subject, result, body, ...files].join("\n");
       }
-      return toolRowHeadingText(toolRowHeadingOf(row, row.content));
+      return toolRowHeadingText(toolRowHeadingOf(row));
     case "agent-message":
     case "thinking":
       return row.content?.status === "available" ? row.content.body.slice(0) : undefined;
