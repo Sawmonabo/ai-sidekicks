@@ -44,6 +44,7 @@ impl HeldAsk {
             input_digest,
             mcp_tool: ask.mcp_tool.clone().map(Box::new),
             can_remember,
+            command_rule: ask.command_rule.clone(),
             can_remember_project: can_remember
                 && ask.rule_scopes.contains(&RememberedScopeKind::Project),
             withdrawal: CancellationToken::new(),
@@ -56,6 +57,7 @@ impl HeldAsk {
         self.action == other.action
             && self.matches_input(other.input_digest.as_ref())
             && self.mcp_tool == other.mcp_tool
+            && self.command_rule == other.command_rule
             && self.can_remember == other.can_remember
             && self.can_remember_project == other.can_remember_project
     }
@@ -104,6 +106,7 @@ impl PermissionAsks {
                 input_digest,
             );
             if waiting.matches_input(card.input_digest.as_ref())
+                && waiting.command_rule == card.resource_descriptor.command_rule
                 && allows_replay(ask)
                 && (!card.standing_allow_offered || waiting.can_remember)
                 && (!card.project_scope_offered || waiting.can_remember_project)
@@ -152,6 +155,7 @@ impl PermissionAsks {
                 continue;
             }
             if !allows_replay(ask)
+                || ask.command_rule != card.resource_descriptor.command_rule
                 || card
                     .asked_scope()
                     .is_some_and(|scope| !ask.rule_scopes.contains(&scope.kind))

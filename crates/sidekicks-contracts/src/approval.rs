@@ -237,10 +237,8 @@ pub enum InvalidationTrigger {
     ServerRemoved,
 }
 
-/// The rule a resolution mints. `pattern` is the subject the daemon derived from the ask and the
-/// card's button showed: a command's program and first subcommand, a network request's host, a
-/// written file's name. The client echoes what it showed, and the daemon refuses an echo that
-/// differs from its own derivation, so a rule never covers more than the words the person pressed.
+/// A rule the person approved. The daemon checks the echoed pattern against the exact words
+/// offered for the chosen scope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RememberedScope {
@@ -518,8 +516,7 @@ macro_rules! approval_projection_row {
                 /// What it would touch, as the provider described it, the action aside, which
                 /// `action` carries.
                 resource_descriptor: JsonRecord,
-                /// The subject the daemon derived from the ask: the words the standing-allow
-                /// button names.
+                /// The words on the standing allow for this session.
                 subject: NonEmptyText,
                 /// The provider's own line saying why this action stopped, control characters and
                 /// escape codes stripped; absent where the provider sent none.
@@ -555,6 +552,15 @@ macro_rules! approval_projection_row {
                 /// on a chat, which has no project, and on a workflow command step's ask, which no
                 /// provider relayed.
                 project_scope_offered: bool,
+                /// The command prefix offered for the project when the session allows only the
+                /// exact command. Both scopes use the subject for other actions.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "NonEmptyText")]
+                project_command_prefix: Option<NonEmptyText>,
                 /// When it was raised.
                 #[garde(dive)]
                 created_at: WireInstant,

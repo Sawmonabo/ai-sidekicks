@@ -16,6 +16,7 @@ use sidekicks_contracts::question::{QuestionAnswer, QuestionPrompt};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::question_answers::{
     QUESTION_UNSHOWN_REASON, read_question_answer_texts,
@@ -73,6 +74,8 @@ pub(crate) struct ClaudeHeldQuestion {
 pub(crate) struct ClaudeHeldAsk {
     /// The call's input as Claude Code sent it.
     pub(crate) input: Map<String, Value>,
+    /// Command allows as proposed on this call, including any grouping.
+    pub(crate) suggestions: Vec<Value>,
     /// What the call would do.
     pub(crate) action: ProviderAskAction,
     /// The call's tool-use id, whose command's window a refusal closes.
@@ -212,18 +215,24 @@ pub(crate) fn compose_claude_ask_answer(
         ("behavior".to_owned(), Value::from("allow")),
         ("updatedInput".to_owned(), Value::Object(updated_input)),
     ]);
-    let project_allow = match made_rule {
-        Some(made) if made.rule.kind == RememberedScopeKind::Project => {
-            compose_claude_project_allow_update(&made.rule, path_rules)?
+    if let Some(made) = made_rule {
+        if ask.action.command_line().is_some() {
+            if !ask.suggestions.is_empty() && !covers_destructive_git(&made.rule) {
+                let destination = match made.rule.kind {
+                    RememberedScopeKind::Session => "session",
+                    RememberedScopeKind::Project => "localSettings",
+                };
+                let mut updates = ask.suggestions.clone();
+                for update in &mut updates {
+                    update["destination"] = Value::from(destination);
+                }
+                allow.insert("updatedPermissions".to_owned(), Value::Array(updates));
+            }
+        } else if made.rule.kind == RememberedScopeKind::Project
+            && let Some(update) = compose_claude_project_allow_update(&made.rule, path_rules)?
+        {
+            allow.insert("updatedPermissions".to_owned(), json!([update]));
         }
-        Some(_) | None => None,
-    };
-    if let Some(project_allow) = project_allow {
-        allow.insert(
-            "updatedPermissions".to_owned(),
-            json!([serde_json::to_value(project_allow)
-                .expect("a rule update of strings always serializes")]),
-        );
     }
     Ok(Value::Object(allow))
 }
@@ -313,6 +322,9 @@ impl ClaudeAnswerRules {
         made: &ProviderAnswerRule,
         slots: &ClaudeSessionSlots,
     ) -> Result<(), ClaudeAnswerRuleError> {
+        if covers_destructive_git(&made.rule) {
+            return Ok(());
+        }
         if made.rule.kind == RememberedScopeKind::Session {
             self.keep_in_flag_settings(live, &made.rule).await?;
             return Ok(());
@@ -428,6 +440,7 @@ mod tests {
     #[test]
     fn a_decline_with_no_reason_carries_words() {
         let ask = ClaudeHeldAsk {
+            suggestions: Vec::new(),
             input: Map::new(),
             action: ProviderAskAction::Command {
                 command: "ls".to_owned(),

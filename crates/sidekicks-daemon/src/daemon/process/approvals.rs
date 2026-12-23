@@ -301,6 +301,7 @@ mod tests {
             file_change: RuleFileChange::Revoke,
             session_id: test_session_id(),
             rule: ProviderAskRule {
+                command_patterns: Vec::new(),
                 kind: RememberedScopeKind::Project,
                 sense: RememberedRuleSense::Allow,
                 action: ToolCallActionKind::Command,

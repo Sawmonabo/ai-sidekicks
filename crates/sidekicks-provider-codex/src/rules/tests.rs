@@ -22,13 +22,9 @@ use super::{
 };
 use crate::delivery::asks::CodexProjectRules as _;
 
-// A revoke takes the rule out of each project and home file that makes it, every other call kept,
-// and refuses, changing nothing, a rule a system file makes or one a call makes beside another
-// rule. Killed by a revoke that edits only the daemon's own file, that edits a system file, that
-// takes a loop's call and with it the loop's other rules, or that reads a rule no file makes as
-// revoked.
+// A card grant can only remove calls in the project file the card wrote.
 #[tokio::test]
-async fn a_revoke_takes_the_rule_out_of_each_home_and_project_file_and_never_a_system_one() {
+async fn a_command_revoke_changes_only_the_file_the_card_wrote() {
     let places = Places::new();
     let own_file = places.write(
         "project/.codex/rules/sidekicks.rules",
@@ -38,8 +34,7 @@ async fn a_revoke_takes_the_rule_out_of_each_home_and_project_file_and_never_a_s
         "project/.codex/rules/team.rules",
         "prefix_rule(pattern=[\"pnpm\", \"test\"])\nprefix_rule(pattern=[\"make\"])\n",
     );
-    let loop_text = "for tool in [\"npm\", \"yarn\"]:\n    prefix_rule(pattern=[tool, \"test\"])\n";
-    let loop_file = places.write("project/.codex/rules/loop.rules", loop_text);
+
     let persons_file = places.write(
         "home/rules/default.rules",
         "prefix_rule(pattern=[\"cargo\", \"build\"], decision=\"allow\")\n\
@@ -50,38 +45,31 @@ async fn a_revoke_takes_the_rule_out_of_each_home_and_project_file_and_never_a_s
 
     let in_project_files = places.remove_rule(&allow_command("pnpm test")).await;
     let in_persons_file = places.remove_rule(&allow_command("cargo build")).await;
-    let in_a_loop = places.remove_rule(&allow_command("npm test")).await;
     let in_system_file = places.remove_rule(&allow_command("go vet")).await;
     let nowhere = places.remove_rule(&allow_command("make install")).await;
 
     assert!(in_project_files.is_ok(), "{in_project_files:?}");
-    assert!(in_persons_file.is_ok(), "{in_persons_file:?}");
-    assert!(
-        matches!(
-            &in_a_loop,
-            Err(CodexRulesError::RevokeRefused { path, .. }) if *path == loop_file
-        ),
-        "{in_a_loop:?}"
-    );
     assert!(matches!(
-        in_system_file,
-        Err(CodexRulesError::RuleInUneditedFile { path }) if path == system_file
+        in_persons_file,
+        Err(CodexRulesError::RuleNotFound)
     ));
+    assert!(matches!(in_system_file, Err(CodexRulesError::RuleNotFound)));
     assert!(matches!(nowhere, Err(CodexRulesError::RuleNotFound)));
     let read = |file: &Path| fs::read_to_string(file).expect("the rule file reads");
     assert_eq!(read(&own_file), "prefix_rule(pattern=[\"ls\"])\n");
-    assert_eq!(read(&team_file), "prefix_rule(pattern=[\"make\"])\n");
+    assert_eq!(
+        read(&team_file),
+        "prefix_rule(pattern=[\"pnpm\", \"test\"])\nprefix_rule(pattern=[\"make\"])\n"
+    );
     assert_eq!(
         read(&persons_file),
-        "prefix_rule(pattern=[\"git\", \"status\"])\n"
+        "prefix_rule(pattern=[\"cargo\", \"build\"], decision=\"allow\")\n\
+         prefix_rule(pattern=[\"git\", \"status\"])\n"
     );
-    assert_eq!(read(&loop_file), loop_text);
     assert_eq!(read(&system_file), system_text);
 }
 
-// A revoke across two files whose second edit would leave a file Codex refuses writes neither, so
-// the rule's copy in the home file is not lost while the project's still applies. Killed by
-// writing each file before the next one's edit is checked.
+// Removing a loop body would make the file unreadable. Keep the original bytes.
 #[tokio::test]
 async fn a_revoke_one_of_whose_edits_would_break_its_file_changes_no_file() {
     let places = Places::new();
@@ -89,7 +77,7 @@ async fn a_revoke_one_of_whose_edits_would_break_its_file_changes_no_file() {
     let home_file = places.write("home/rules/default.rules", home_text);
     // The call is a loop's one statement, so taking it out leaves a loop with no body.
     let team_text = "for tool in [\"cargo\"]:\n    prefix_rule(pattern=[tool, \"build\"])\n";
-    let team_file = places.write("project/.codex/rules/team.rules", team_text);
+    let team_file = places.write("project/.codex/rules/sidekicks.rules", team_text);
 
     let revoked = places.remove_rule(&allow_command("cargo build")).await;
 
@@ -427,6 +415,7 @@ impl Places {
 
 fn rule(sense: RememberedRuleSense, action: ToolCallActionKind, subject: &str) -> ProviderAskRule {
     ProviderAskRule {
+        command_patterns: Vec::new(),
         kind: RememberedScopeKind::Project,
         sense,
         action,

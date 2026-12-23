@@ -3,14 +3,9 @@
 //! the connection meanwhile; the session's queue never waits for the person. Until that owner is
 //! registered the ask stays pending at Codex; nothing answers it in its place.
 //!
-//! Codex's answer to an approval carries only its decision, so the rest of a person's answer is
-//! carried by Codex's own means: a rule as `acceptForSession`, then written into the rule file of
-//! each of the project's working folders where it is the project's; a decline's reason as the words
-//! steered into the same turn after the decline; and a command or path the person corrected as a
-//! decline, a steer asking the agent to use the corrected one, and Codex's next ask for exactly
-//! that one in the same turn naming the card it was approved on. The decision always goes first, so
-//! a rule that cannot be kept never leaves the call waiting. The daemon handles each ask for a
-//! command prefix that could also allow destructive Git.
+//! An exact command can be kept for the session. A project grant answers this call once and
+//! writes the proposed prefix only in the project's own rule files. Prefixes covering destructive
+//! Git stay with the daemon. Corrections and decline reasons reach the same turn by a steer.
 //! Codex keeps one pending question per turn, so a second question on a turn takes the first's
 //! card back.
 
@@ -40,8 +35,9 @@ use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::mcp::elicitation_form::is_supported_elicitation;
 use sidekicks_provider::port::permission_ask::{
-    McpToolAsk, McpToolDecision, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
-    ProviderPermissionAsk, ProviderPermissionAskWithdrawal, ProviderRuleNotKeptError,
+    CommandRuleOffer, McpToolAsk, McpToolDecision, PermissionAskPort, ProviderAskAction,
+    ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    ProviderRuleNotKeptError,
 };
 use sidekicks_provider::port::question::{
     ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionReply,
@@ -170,6 +166,7 @@ struct CodexHeldApproval {
     action: ProviderAskAction,
     /// The scopes a rule on it may take, handed to its card.
     rule_scopes: Vec<RememberedScopeKind>,
+    command_rule: Option<CommandRuleOffer>,
 }
 
 /// What the hand-off remembers per session, never held across an await.
@@ -465,6 +462,7 @@ impl CodexAskHandOff {
             run_id,
             action: reading.action,
             rule_scopes: reading.rule_scopes,
+            command_rule: reading.command_rule,
         })
     }
 
@@ -505,6 +503,7 @@ impl CodexAskHandOff {
         }
         let action = approval.action.clone();
         let rule_scopes = std::mem::take(&mut approval.rule_scopes);
+        let command_rule = approval.command_rule.take();
         let run_id = approval.run_id;
         lock(&self.state)
             .held_approvals
@@ -537,6 +536,7 @@ impl CodexAskHandOff {
             input: Value::Object(params),
             action,
             rule_scopes,
+            command_rule,
             is_asked_by_rule: false,
             tool_call_id,
             prompt,

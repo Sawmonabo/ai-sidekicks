@@ -133,6 +133,7 @@ mod tests {
     async fn a_failed_removal_still_cleans_every_later_folder() {
         let folders = ["/work/a", "/work/b", "/work/c", "/work/d"].map(PathBuf::from);
         let rule = ProviderAskRule {
+            command_patterns: Vec::new(),
             kind: RememberedScopeKind::Project,
             sense: RememberedRuleSense::Allow,
             action: ToolCallActionKind::Command,

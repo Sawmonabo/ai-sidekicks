@@ -3,8 +3,10 @@
 //! would do and handed to the approval pipeline once its run admits it. An ask its run does not
 //! admit is denied, so Claude Code never waits on an ask no card will answer.
 
+use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 use serde_json::Value;
-use sidekicks_provider::port::permission_ask::ProviderPermissionAsk;
+use sidekicks_policy::ask_rule::CommandPattern;
+use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderPermissionAsk};
 
 use super::answers::{
     ClaudeHeldAsk, ClaudeQuestionRoute, UNADMITTED_ASK_REASON, compose_claude_ask_deny,
@@ -59,7 +61,21 @@ impl ClaudeInboundRequests {
         let prompt = ask.title.filter(|title| !title.is_empty()).or(ask
             .description
             .filter(|description| !description.is_empty()));
+        let (command_rule, suggestions) = if reading.action.command_line().is_some() && !is_flagged
+        {
+            ask.permission_suggestions
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw.get()).ok())
+                .and_then(command_suggestions)
+                .map_or_else(
+                    || (None, Vec::new()),
+                    |(offer, suggestions)| (Some(offer), suggestions),
+                )
+        } else {
+            (None, Vec::new())
+        };
         let held = HeldRequest::Ask(ClaudeHeldAsk {
+            suggestions,
             input: input.clone(),
             action: reading.action.clone(),
             tool_use_id: tool_call_id.clone(),
@@ -103,7 +119,8 @@ impl ClaudeInboundRequests {
                 .and_then(|server| server.source.as_deref()),
             tool_call_id.as_deref(),
         );
-        let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember());
+        let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember())
+            || (tool_name == CLAUDE_SHELL_TOOL_NAME && command_rule.is_none());
         let permission_ask = ProviderPermissionAsk {
             session_id,
             run_id: run.run_id,
@@ -111,6 +128,7 @@ impl ClaudeInboundRequests {
             tool_name,
             input: Value::Object(input),
             action: reading.action,
+            command_rule,
             mcp_tool,
             rule_scopes: if cannot_remember {
                 Vec::new()
@@ -129,4 +147,35 @@ impl ClaudeInboundRequests {
             }
         });
     }
+}
+
+// Keep only command allows. A change of mode or an added directory would grant more than
+// the button names. Preserve the update groups and native syntax for the actual answer.
+fn command_suggestions(suggestions: Vec<Value>) -> Option<(CommandRuleOffer, Vec<Value>)> {
+    let updates: Vec<_> = suggestions
+        .into_iter()
+        .filter(|update| update["type"] == "addRules" && update["behavior"] == "allow")
+        .collect();
+    let mut patterns = Vec::new();
+    for update in &updates {
+        for rule in update["rules"].as_array()? {
+            if rule["toolName"] != CLAUDE_SHELL_TOOL_NAME {
+                return None;
+            }
+            let pattern = rule["ruleContent"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())?;
+            let prefix = pattern
+                .strip_suffix(":*")
+                .or_else(|| pattern.strip_suffix(" *"));
+            patterns.push(CommandPattern {
+                native: pattern.to_owned(),
+                prefix: prefix.map(str::to_owned),
+            });
+        }
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    Some((CommandRuleOffer::Suggested { patterns }, updates))
 }

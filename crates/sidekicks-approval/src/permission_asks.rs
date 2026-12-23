@@ -46,14 +46,16 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::{
-    McpToolAsk, PermissionAskPort, ProviderAnswerCorrection, ProviderAnswerRule, ProviderAskAction,
-    ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    CommandRuleOffer, McpToolAsk, PermissionAskPort, ProviderAnswerCorrection, ProviderAnswerRule,
+    ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
+    ProviderPermissionAskWithdrawal,
 };
 use sidekicks_session::run::read::read_run_provider;
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -64,7 +66,7 @@ use sidekicks_store::database::connection::read_pool::{
 use tokio_util::sync::CancellationToken;
 
 use self::replay::can_replay;
-use crate::ask_description::set_tool_target;
+use crate::ask_description::{rule_action, set_tool_target};
 use crate::permission_check::{
     PermissionCheck, PermissionCheckError, ProviderAskVerdict, card_input_digest,
 };
@@ -146,6 +148,7 @@ struct HeldAsk {
     mcp_tool: Option<Box<McpToolAsk>>,
     /// Whether the provider permits a standing answer on this delivery.
     can_remember: bool,
+    command_rule: Option<CommandRuleOffer>,
     /// The project offer can disappear independently of the session offer.
     can_remember_project: bool,
     /// Canceled once the provider takes the ask back.
@@ -489,22 +492,26 @@ impl PermissionAsks {
         };
         let made_rule = match stored.asked_scope() {
             Some(scope) => {
-                let (project_folders, project_sessions) = match scope.kind {
-                    RememberedScopeKind::Project => {
-                        let rules = &self.deps.rules;
-                        tokio::try_join!(
-                            rules.read_project_folders(stored.session_id, false),
-                            rules.read_project_sessions(stored.session_id),
-                        )?
-                    }
-                    RememberedScopeKind::Session => (Vec::new(), Vec::new()),
-                };
-                let mut rule = rule_of(scope, action.rule_kind());
+                let mut rule = rule_of(scope, rule_action(&action));
+                if let Some(offer) = &stored.resource_descriptor.command_rule {
+                    rule.command_patterns = offer.patterns().to_vec();
+                }
                 if stored.resource_descriptor.tool_server.is_some()
                     && let Some(delivered) = &stored.resource_descriptor.tool_name
                 {
                     rule.subject = delivered.as_str().to_owned();
                 }
+                let (project_folders, project_sessions) =
+                    if scope.kind == RememberedScopeKind::Project && !covers_destructive_git(&rule)
+                    {
+                        let rules = &self.deps.rules;
+                        tokio::try_join!(
+                            rules.read_project_folders(stored.session_id, false),
+                            rules.read_project_sessions(stored.session_id),
+                        )?
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                 Some(ProviderAnswerRule {
                     rule,
                     project_folders,
@@ -517,7 +524,12 @@ impl PermissionAsks {
             .resolution
             .as_ref()
             .expect("an ask the service settled holds its answer");
-        let composed = compose_answer(stored.approval_request_id, resolution, made_rule.clone());
+        // Keep a broad grant for the record but hand the provider only this answer.
+        let native = made_rule
+            .as_ref()
+            .filter(|made| !covers_destructive_git(&made.rule))
+            .cloned();
+        let composed = compose_answer(stored.approval_request_id, resolution, native);
         let mut held = self.lock_held();
         let Some(ask) = held.get_mut(&(run_id, request_id.clone())) else {
             return Ok(None);
@@ -754,6 +766,7 @@ fn allow(answered_by_rule: Option<ProviderAskRule>) -> ProviderPermissionAnswer 
 // The rule `scope` names over an action of kind `action`.
 fn rule_of(scope: &RememberedScope, action: ToolCallActionKind) -> ProviderAskRule {
     ProviderAskRule {
+        command_patterns: Vec::new(),
         kind: scope.kind,
         sense: scope.sense,
         action,

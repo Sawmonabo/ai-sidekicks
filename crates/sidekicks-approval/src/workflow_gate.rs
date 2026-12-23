@@ -249,6 +249,7 @@ impl ApprovalService {
         let scope = ApprovalScope::new(session_id.text().as_str().to_owned())
             .expect("a session id is free-form text");
         let resource_descriptor = ApprovalResourceDescriptor {
+            command_rule: None,
             subject: workflow_name,
             standing_allow_offered: false,
             project_scope_offered: false,

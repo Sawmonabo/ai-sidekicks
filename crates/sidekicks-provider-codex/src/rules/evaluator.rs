@@ -634,7 +634,10 @@ fn is_spelled_out(tokens: &[PatternToken]) -> bool {
 
 // Each command a rule's pattern names, every alternative of every word taken in turn.
 fn spell_commands(rule: &PrefixRule) -> Vec<String> {
-    let mut commands = vec![rule.pattern.first.to_string()];
+    let quote = |word: &str| {
+        shlex::try_quote(word).map_or_else(|_| word.to_owned(), |quoted| quoted.into_owned())
+    };
+    let mut commands = vec![quote(&rule.pattern.first)];
     for token in rule.rest() {
         commands = commands
             .iter()
@@ -642,7 +645,7 @@ fn spell_commands(rule: &PrefixRule) -> Vec<String> {
                 token
                     .alternatives()
                     .iter()
-                    .map(move |word| format!("{prefix} {word}"))
+                    .map(move |word| format!("{prefix} {}", quote(word)))
             })
             .collect();
     }
@@ -727,6 +730,7 @@ fn rule_builtins(builder: &mut GlobalsBuilder) {
                     collector.add(
                         call,
                         ProviderAskRule {
+                            command_patterns: Vec::new(),
                             kind: RememberedScopeKind::Project,
                             sense,
                             action: ToolCallActionKind::Command,
@@ -775,6 +779,7 @@ fn rule_builtins(builder: &mut GlobalsBuilder) {
             collector.add(
                 call,
                 ProviderAskRule {
+                    command_patterns: Vec::new(),
                     kind: RememberedScopeKind::Project,
                     sense,
                     action: ToolCallActionKind::Network,

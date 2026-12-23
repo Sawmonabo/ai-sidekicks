@@ -36,6 +36,7 @@ impl SessionRulePort for OutsideFileAllow {
         _session_id: SessionId,
     ) -> BoxFuture<'_, Result<Vec<ProviderAskRule>, Box<dyn Error + Send + Sync>>> {
         let rule = ProviderAskRule {
+            command_patterns: Vec::new(),
             kind: RememberedScopeKind::Session,
             sense: RememberedRuleSense::Allow,
             action: ToolCallActionKind::FileChange,

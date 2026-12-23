@@ -16,7 +16,7 @@ use super::{
     RuleRow, SELECT_RULES_IN_FORCE_SQL, provider_rule_of, provider_subject, query_rule_rows,
     rule_over,
 };
-use crate::ask_description::{derive_rule_subject, read_command_line};
+use crate::ask_description::{action_subject, read_command_line, rule_action};
 
 // The rules made in a session and revoked since, oldest first.
 static SELECT_REVOKED_IN_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -42,6 +42,7 @@ impl SessionRulePort for ApprovalRules {
                 .iter()
                 .filter(|row| !row.is_daemon_kept)
                 .map(provider_rule_of)
+                .filter(|rule| !covers_destructive_git(rule))
                 .collect())
         })
     }
@@ -53,14 +54,13 @@ impl SessionRulePort for ApprovalRules {
         mcp_tool: Option<McpToolAsk>,
     ) -> BoxFuture<'_, Result<SessionRuleCheck, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
-            let kind = action.rule_kind();
-            let read_action = action.clone();
-            let subject = read_command_line(&self.shell_lines, &action, move |_, reading| {
-                derive_rule_subject(reading, &read_action)
+            let kind = rule_action(&action);
+            let words = read_command_line(&self.shell_lines, &action, |_, reading| {
+                reading.and_then(|line| line.plain_command_words())
             })
             .await
             .map_err(ApprovalRuleError::from)?;
-            let Some(subject) = subject else {
+            let Some(subject) = action_subject(&action) else {
                 return Ok(SessionRuleCheck::Continue);
             };
             let (in_force, revoked) = self
@@ -82,7 +82,10 @@ impl SessionRulePort for ApprovalRules {
             // A provider can retain a grant by spelling after the effective binding changes.
             let matches = |row: &RuleRow| {
                 row.action == kind
-                    && provider_subject(row) == subject
+                    && (provider_subject(row) == subject
+                        || words
+                            .as_deref()
+                            .is_some_and(|words| provider_rule_of(row).matches_command(words)))
                     && !covers_destructive_git(&provider_rule_of(row))
             };
             let has_server_grant = || {

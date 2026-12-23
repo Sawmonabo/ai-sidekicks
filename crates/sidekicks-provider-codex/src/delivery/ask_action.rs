@@ -1,12 +1,5 @@
-//! What a Codex approval would let run, read from its method and params, and the scopes a rule on
-//! it may take. A command or a host takes a rule for the session, as `acceptForSession`, where
-//! Codex offers that answer, and then one for the project too, in the project's rule file; a change
-//! to one file takes the session's alone, since Codex keeps no project rule on a file; input to a
-//! running command takes none; a tool server's call takes the session's where Codex says it keeps
-//! one and the binding and tool are known, since Codex keeps the allow for one tool and never the
-//! server. A command is read as the whole line it runs, the one its `<shell> -lc '…'` wrapper
-//! hands the shell, read once on the ask's own shell-line reader for every check, and a tool
-//! server's call is named as Codex's pre-tool hook names it.
+//! The full command goes on the card and into the provider's session cache. Only the prefix
+//! proposed by the provider belongs in the project's rule file.
 
 use std::path::PathBuf;
 
@@ -15,7 +8,7 @@ use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_policy::shell_commands::{ShellLineReader, unwrap_shell_command_line};
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
-use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
+use sidekicks_provider::port::permission_ask::{CommandRuleOffer, McpToolAsk, ProviderAskAction};
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::app_server_protocol::{
@@ -37,6 +30,8 @@ pub(crate) struct CodexAskReading {
     pub(crate) action: ProviderAskAction,
     /// The scopes a standing rule on it may take.
     pub(crate) rule_scopes: Vec<RememberedScopeKind>,
+    /// The exact session choice and proposed project prefix, if any.
+    pub(crate) command_rule: Option<CommandRuleOffer>,
     /// The refusal of a command that starts a provider's background work, read from the line the
     /// ask runs; `None` for every other ask.
     pub(crate) command_refusal: Option<&'static str>,
@@ -70,6 +65,7 @@ pub(crate) fn read_codex_ask_action(
             } else {
                 Vec::new()
             },
+            command_rule: None,
             command_refusal: None,
         },
         MCP_SERVER_ELICITATION_REQUEST_METHOD => read_tool_server_ask(method, params, called_tool),
@@ -78,6 +74,7 @@ pub(crate) fn read_codex_ask_action(
                 tool_name: method.to_owned(),
             },
             rule_scopes: Vec::new(),
+            command_rule: None,
             command_refusal: None,
         },
     }
@@ -96,51 +93,71 @@ fn read_command_ask(
                 input: read_written_input(command),
             },
             rule_scopes: Vec::new(),
+            command_rule: None,
             command_refusal: None,
         };
     }
-    // A server that lists no answers offers its whole set, `acceptForSession` among them.
-    let keeps_for_session = params
-        .get("availableDecisions")
-        .and_then(Value::as_array)
-        .is_none_or(|decisions| {
-            decisions
-                .iter()
-                .any(|decision| decision.as_str() == Some(CODEX_SESSION_DECISION))
-        });
-    let rule_scopes = if keeps_for_session {
-        vec![RememberedScopeKind::Session, RememberedScopeKind::Project]
-    } else {
-        Vec::new()
-    };
+    let decisions = params.get("availableDecisions").and_then(Value::as_array);
+    let offers_session = decisions.is_some_and(|choices| {
+        choices
+            .iter()
+            .any(|choice| choice.as_str() == Some(CODEX_SESSION_DECISION))
+    });
     // A network approval carries no command, so its host is read first.
     let host = params
         .get("networkApprovalContext")
         .and_then(Value::as_object)
         .and_then(|network| read_non_empty_string(network, "host"));
-    let (action, command_refusal) = if let Some(host) = host {
-        (
-            // Codex's network approval names a host and no address.
-            ProviderAskAction::Network {
+    if let Some(host) = host {
+        return CodexAskReading {
+            action: ProviderAskAction::Network {
                 host: host.to_owned(),
                 url: None,
             },
-            None,
-        )
-    } else {
-        // Never the rule words Codex proposes, which may name one command of several or a prefix.
-        let reading = reader.read(command);
-        (
-            ProviderAskAction::Command {
-                command: unwrap_shell_command_line(command, line_shells).into_owned(),
+            rule_scopes: if decisions.is_none() || offers_session {
+                vec![RememberedScopeKind::Session, RememberedScopeKind::Project]
+            } else {
+                Vec::new()
             },
-            refuse_shell_command(background_work, &[], reader, &reading),
-        )
-    };
+            command_rule: None,
+            command_refusal: None,
+        };
+    }
+    // Ordinary asks offer a lasting amendment even when the session choice is implicit.
+    // Human-only prompts, added permissions and prompts from existing rules do not.
+    let amendment = decisions.and_then(|choices| {
+        choices
+            .iter()
+            .find_map(|choice| choice.get("acceptWithExecpolicyAmendment"))
+    });
+    let project_prefix = amendment.and_then(|amendment| {
+        let proposal = params
+            .get("proposedExecpolicyAmendment")
+            .or_else(|| amendment.get("execpolicy_amendment"))?;
+        let words = proposal.as_array()?;
+        let words = words
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?;
+        words.first().filter(|program| !program.is_empty())?;
+        shlex::try_join(words).ok()
+    });
+    let mut rule_scopes = Vec::new();
+    if !command.is_empty() && (offers_session || project_prefix.is_some()) {
+        rule_scopes.push(RememberedScopeKind::Session);
+        if project_prefix.is_some() {
+            rule_scopes.push(RememberedScopeKind::Project);
+        }
+    }
+    let reading = reader.read(command);
     CodexAskReading {
-        action,
+        action: ProviderAskAction::Command {
+            command: unwrap_shell_command_line(command, line_shells).into_owned(),
+        },
+        command_rule: (!rule_scopes.is_empty())
+            .then_some(CommandRuleOffer::Exact { project_prefix }),
         rule_scopes,
-        command_refusal,
+        command_refusal: refuse_shell_command(background_work, &[], reader, &reading),
     }
 }
 
@@ -189,6 +206,7 @@ fn read_tool_server_ask(
         } else {
             Vec::new()
         },
+        command_rule: None,
         command_refusal: None,
     }
 }

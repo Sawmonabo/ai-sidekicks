@@ -202,6 +202,7 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
         .expect("the rule's card is answered");
     let made = ProviderAnswerRule {
         rule: ProviderAskRule {
+            command_patterns: Vec::new(),
             kind: RememberedScopeKind::Project,
             sense: RememberedRuleSense::Allow,
             action: ToolCallActionKind::Command,

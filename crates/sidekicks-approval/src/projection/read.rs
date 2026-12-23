@@ -117,6 +117,11 @@ fn projection_row_of(
         .and_then(|prompt| reason_of(prompt.as_str()));
     let subject = NonEmptyText::new(resource_descriptor.subject.as_str().to_owned())
         .expect("a descriptor's subject is non-blank text");
+    let project_command_prefix = resource_descriptor
+        .command_rule
+        .take()
+        .filter(|_| project_scope_offered)
+        .and_then(|offer| NonEmptyText::new(offer.project_prefix()?.to_owned()));
     // The row carries the action typed, so its descriptor record leaves it out.
     let action = resource_descriptor.action.take();
     let action = action.as_ref().map(|action| ApprovalAction {
@@ -138,6 +143,7 @@ fn projection_row_of(
             tool_call_id,
             standing_allow_offered,
             project_scope_offered,
+            project_command_prefix,
             created_at,
             updated_at,
             resolved_at: None,
@@ -159,6 +165,7 @@ fn projection_row_of(
             tool_call_id,
             standing_allow_offered,
             project_scope_offered,
+            project_command_prefix,
             created_at,
             updated_at,
             resolved_at: None,
@@ -193,6 +200,7 @@ fn projection_row_of(
             tool_call_id,
             standing_allow_offered,
             project_scope_offered,
+            project_command_prefix,
             created_at,
             updated_at,
             resolved_at,
@@ -227,6 +235,7 @@ fn projection_row_of(
             tool_call_id,
             standing_allow_offered,
             project_scope_offered,
+            project_command_prefix,
             created_at,
             updated_at,
             resolved_at,

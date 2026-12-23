@@ -539,11 +539,8 @@ fn sense_lists(sense: RememberedRuleSense) -> (&'static str, &'static str) {
     }
 }
 
-// The rules one standing rule is in Claude Code's own words. A command's covers the command alone
-// and with any arguments after it, which matches no longer program name; one that would also cover
-// a destructive git command, or whose words hold a wildcard, is none. A path on a Windows network
-// share is none: Claude Code documents its path rules only for drive paths, and an allow never
-// spares a network read its prompt.
+// Keep the provider's original command patterns, except those the daemon must guard itself.
+// Paths on Windows network shares always require a prompt.
 fn compose_rule_values(
     rule: &ProviderAskRule,
     path_rules: PathRules,
@@ -554,10 +551,13 @@ fn compose_rule_values(
     };
     Ok(match rule.action {
         ToolCallActionKind::Command => {
-            if covers_destructive_git(rule) || rule.subject.contains('*') {
+            if covers_destructive_git(rule) {
                 Vec::new()
             } else {
-                vec![value("Bash", Some(format!("{} *", rule.subject)))]
+                rule.command_patterns
+                    .iter()
+                    .map(|pattern| value("Bash", Some(pattern.native.clone())))
+                    .collect()
             }
         }
         ToolCallActionKind::FileChange | ToolCallActionKind::FileRead

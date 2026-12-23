@@ -152,8 +152,13 @@ describe("the standing allow makes the rule its label names", () => {
   });
 
   it("allows it for the whole project from its arrow's second row", () => {
-    const requests = renderCard(pendingRecord({ subject: "pnpm test" }));
-    pressArrowRow("Other scopes for this rule", "Always in this project");
+    const requests = renderCard(
+      pendingRecord({ subject: "pnpm test --all", projectCommandPrefix: "pnpm test" }),
+    );
+    pressArrowRow(
+      "Other scopes for this rule",
+      "Always allow commands starting with pnpm test in this project",
+    );
     expect(requests).toHaveLength(1);
     expect(requests[0]?.rememberedScope).toStrictEqual({
       kind: "project",

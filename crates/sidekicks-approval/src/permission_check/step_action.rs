@@ -28,7 +28,7 @@ use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_workflow::runs::step_action::StepAction;
 use tokio::task::JoinError;
 
-use crate::ask_description::{category_of, derive_rule_subject, read_command_line};
+use crate::ask_description::{category_of, read_command_line};
 
 /// What the failed step reads when Sandboxed refuses a write outside the step's checkout.
 pub(crate) const OUTSIDE_CHECKOUT_REFUSAL: &str =
@@ -202,7 +202,9 @@ impl StepActionAsk for StepAction {
                             refuse_shell_command(&background_work, &[], reader, reading)
                         }),
                         category: category_of(reader, reading, &read_action),
-                        rule_subject: derive_rule_subject(reading, &read_action),
+                        rule_subject: reading
+                            .and_then(|line| line.plain_command_words())
+                            .and_then(|_| read_action.command_line().map(str::to_owned)),
                     }
                 })
                 .await?

@@ -1,6 +1,7 @@
 //! Translate a permission decision and the kind of tool it covers to Codex's own vocabulary.
 
-use sidekicks_policy::destructive_git::covers_destructive_git;
+use sidekicks_contracts::approval::RememberedScopeKind;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_provider::port::permission_ask::{
     DECLINED_REFUSAL, ProviderAskAction, ProviderPermissionAnswer,
 };
@@ -31,7 +32,11 @@ pub(super) fn compose_codex_answer(answer: &ProviderPermissionAnswer) -> CodexSe
                 .map(|made| &made.rule)
                 .or(answered_by_rule.as_ref());
             CodexServerRequestAnswer::Allow {
-                is_for_session: rule.is_some_and(|rule| !covers_destructive_git(rule)),
+                // A project match answers only this invocation so a revoke takes effect.
+                is_for_session: rule.is_some_and(|rule| {
+                    rule.action != ToolCallActionKind::Command
+                        || (made_rule.is_some() && rule.kind == RememberedScopeKind::Session)
+                }),
                 payload: None,
             }
         }

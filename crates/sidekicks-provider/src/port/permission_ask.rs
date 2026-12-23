@@ -16,7 +16,7 @@ use sidekicks_contracts::mcp::server::{
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 use sidekicks_policy::tool_call_approval::{
     McpBindingLifetime, McpToolAnnotations, requires_tool_call_approval,
 };
@@ -154,6 +154,44 @@ impl McpToolAsk {
     }
 }
 
+/// A provider's command offer. Exact session approvals belong to its own approval cache.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CommandRuleOffer {
+    /// The session covers only this command. The project covers a proposed prefix of words.
+    Exact {
+        /// The proposed prefix, shell-quoted so one argument never becomes two.
+        project_prefix: Option<String>,
+    },
+    /// The provider offered the same rules for either scope.
+    Suggested {
+        /// The native command patterns, including their original wildcard syntax.
+        patterns: Vec<CommandPattern>,
+    },
+}
+
+impl CommandRuleOffer {
+    /// The project prefix when it differs in meaning from the session's exact command.
+    pub fn project_prefix(&self) -> Option<&str> {
+        match self {
+            Self::Exact { project_prefix } => project_prefix.as_deref(),
+            Self::Suggested { .. } => None,
+        }
+    }
+
+    /// The patterns to send back unchanged to the provider.
+    pub fn patterns(&self) -> &[CommandPattern] {
+        match self {
+            Self::Suggested { patterns } => patterns,
+            Self::Exact { .. } => &[],
+        }
+    }
+}
+
 /// One ask a provider holds a tool call on: the tool, its input as the provider sent it, the
 /// provider's own request id the answer goes back under, and its prompt where it sent one.
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +214,8 @@ pub struct ProviderPermissionAsk {
     /// it (a running command's input) and no `project` where it has no project rule file for its
     /// kind.
     pub rule_scopes: Vec<RememberedScopeKind>,
+    /// The provider’s proposal, absent when the command has no standing choice.
+    pub command_rule: Option<CommandRuleOffer>,
     /// Whether the provider's own safety check flagged the call and offers no standing allow on
     /// it, so no rule in force answers it.
     pub is_provider_flagged: bool,
@@ -279,8 +319,7 @@ pub trait PermissionAskPort: Send + Sync {
 }
 
 impl ProviderAskAction {
-    /// The line a command action runs, which is read before a rule's subject is derived from it;
-    /// `None` for any other action.
+    /// The entire command, independent of the words offered for a rule.
     pub fn command_line(&self) -> Option<&str> {
         match self {
             Self::Command { command } => Some(command),
@@ -326,27 +365,10 @@ impl ProviderAskAction {
             Self::CommandInput { .. } | Self::Network { .. } | Self::Tool { .. } => None,
         }
     }
-
-    /// The kind a standing rule on the action covers: a search's is the read of the folder it
-    /// names, or the tool itself where it names none, as its provider matches a search against
-    /// its read rules or its tool's bare name; every other action's is its own kind.
-    pub fn rule_kind(&self) -> ToolCallActionKind {
-        match self {
-            Self::Search { path: Some(_), .. } => ToolCallActionKind::FileRead,
-            Self::Search { path: None, .. } => ToolCallActionKind::Tool,
-            Self::Command { .. }
-            | Self::CommandInput { .. }
-            | Self::FileChange { .. }
-            | Self::FileRead { .. }
-            | Self::Network { .. }
-            | Self::Tool { .. } => ToolCallActionKind::from(self),
-        }
-    }
 }
 
 impl From<&ProviderAskAction> for ToolCallActionKind {
-    /// The kind of action `action` would take; a standing rule on it covers
-    /// [`ProviderAskAction::rule_kind`].
+    /// The kind of action the call would take.
     fn from(action: &ProviderAskAction) -> Self {
         match action {
             ProviderAskAction::Command { .. } => Self::Command,

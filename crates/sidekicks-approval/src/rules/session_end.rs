@@ -186,6 +186,7 @@ mod tests {
             is_daemon_kept: false,
             tool_server: None,
             delivered_name: None,
+            command_rule: None,
         }
     }
 

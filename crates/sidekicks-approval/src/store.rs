@@ -303,6 +303,7 @@ impl StoredApprovalRequest {
             category: ApprovalCategory::ToolExecution,
             scope: ApprovalScope::new(scope.to_owned()).expect("a scope"),
             resource_descriptor: ApprovalResourceDescriptor {
+                command_rule: None,
                 subject: ApprovalScope::new(subject.to_owned()).expect("a subject"),
                 standing_allow_offered: false,
                 project_scope_offered: false,

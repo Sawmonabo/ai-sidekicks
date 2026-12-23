@@ -5,7 +5,7 @@ use rstest::rstest;
 use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_platforms::PathRules;
-use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 
 use super::{
     ClaudeProjectFolder, ClaudeRulesError, compose_claude_project_allow_update,
@@ -19,6 +19,14 @@ fn rule(sense: RememberedRuleSense, action: ToolCallActionKind, subject: &str) -
         sense,
         action,
         subject: subject.to_owned(),
+        command_patterns: if action == ToolCallActionKind::Command {
+            vec![CommandPattern {
+                native: format!("{subject} *"),
+                prefix: Some(subject.to_owned()),
+            }]
+        } else {
+            Vec::new()
+        },
     }
 }
 

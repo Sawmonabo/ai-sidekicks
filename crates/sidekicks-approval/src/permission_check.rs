@@ -66,7 +66,7 @@ use tokio_util::sync::CancellationToken;
 use self::step_action::{StepActionAsk, StepGate};
 use crate::ask_description::{
     ProviderAskDescription, bounded_wire_text, describe_provider_ask, may_allow_stand_over,
-    read_command_line,
+    read_command_line, rule_action,
 };
 use crate::callback_tool_approvals::decided_outcome;
 use crate::permission_asks::REMOVED_SERVER_REFUSAL;
@@ -272,12 +272,26 @@ impl PermissionCheck {
         }
         let description = reading.description;
         let rule = match description.rule_subject.as_ref() {
+            _ if ask.action.command_line().is_some() => {
+                match (
+                    description.command_words.as_deref(),
+                    ask.command_rule.as_ref(),
+                ) {
+                    (Some(words), Some(offer)) => {
+                        self.deps
+                            .rules
+                            .find_command_rule(ask.session_id, words, offer)
+                            .await?
+                    }
+                    _ => None,
+                }
+            }
             Some(subject) => {
                 self.deps
                     .rules
                     .find_rule(
                         ask.session_id,
-                        ask.action.rule_kind(),
+                        rule_action(&ask.action),
                         subject,
                         description.resource_descriptor.tool_server.as_ref(),
                         false,
@@ -501,7 +515,7 @@ impl PermissionCheck {
                     .rules
                     .find_rule(
                         ask.session_id,
-                        ask.action.rule_kind(),
+                        rule_action(&ask.action),
                         rule_subject,
                         ask.tool_server.as_ref(),
                         true,
@@ -572,6 +586,7 @@ impl PermissionCheck {
                     category: ask.category,
                     scope: scope.clone(),
                     resource_descriptor: ApprovalResourceDescriptor {
+                        command_rule: None,
                         subject: rule_words.unwrap_or(scope),
                         standing_allow_offered,
                         project_scope_offered: false,

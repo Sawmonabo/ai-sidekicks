@@ -3,8 +3,8 @@
 //! project `.codex` folder's from the project root down, which Codex reads in conversations started
 //! after a change. The daemon writes one file of its own in a project's `.codex/rules/`, holding a
 //! command's `prefix_rule` and a host's `network_rule`, and lists it in the repository's own
-//! exclude list so it stays on this machine; a revoke, from the settings page or of an approval's
-//! rule, takes a rule out of each home or project file that holds it, never out of a system file.
+//! exclude list so it stays on this machine. Revoking a command grant on a card edits only this
+//! project file. The settings page handles independent rules in other files.
 //! Codex drops every rule file's rules when one rule file does not load, so a rule Codex would
 //! refuse is refused before anything is written, and a revoke that would leave a file Codex refuses
 //! is refused with the file untouched. A prefix that could allow destructive Git stays with the
@@ -22,6 +22,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::approval::RememberedRuleSense;
+use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{TextError, is_ecmascript_whitespace};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
@@ -349,8 +350,8 @@ pub(crate) async fn take_back_codex_project_rule(
     }
 }
 
-/// Takes a revoked rule out of every home and project rule file Codex reads for the project's
-/// sessions on `codex_home` that makes it, each file held while every edit is checked together and
+/// Removes a command grant only from the project's own file and a host rule from each settings
+/// file that makes it. Each file is held while every edit is checked together and
 /// written only once all pass, as [`removal::remove_rule_calls`] does, a file left with no rule
 /// deleted. Refuses
 /// the rules [`write_codex_project_rule`] refuses; answers `RuleInUneditedFile` where a system rule
@@ -489,7 +490,11 @@ async fn read_files_making_rule(
     sources: &CodexRuleSources<'_>,
     wanted: &ProviderAskRule,
 ) -> Result<Vec<(RuleFileText, Vec<Range<usize>>)>, CodexRulesError> {
-    let files = read_rule_file_texts(sources).await?;
+    let mut files = read_rule_file_texts(sources).await?;
+    if wanted.action == ToolCallActionKind::Command {
+        let own = project_rule_file(sources.project_folder);
+        files.retain(|file| file.origin == RuleFileOrigin::Project && file.path == own);
+    }
     let mut making = Vec::new();
     for (file, evaluated) in evaluate_rule_files(files, sources).await? {
         let evaluated = evaluated.map_err(|reason| CodexRulesError::Unloadable {

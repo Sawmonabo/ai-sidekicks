@@ -1,4 +1,4 @@
-//! A revoked project rule, taken out of the rules of the account home its session ran on too.
+//! A command grant belongs to its project even when the account has the same rule.
 
 use std::sync::Arc;
 
@@ -25,11 +25,8 @@ const KEPT_RULE_LINE: &str = "prefix_rule(pattern=[\"cargo\", \"build\"], decisi
 /// Another rule the session's account home keeps, which the revoke leaves.
 const OTHER_RULE_LINE: &str = "prefix_rule(pattern=[\"git\", \"status\"])\n";
 
-// A resting session's revoke reads the rules of the account home its stored leg ran on: the rule
-// is taken out of that home's file as well as the project's own, every other rule kept. Killed by
-// reading any other home, where nothing keeps the rule and the home's line stays in force.
 #[tokio::test]
-async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
+async fn a_revoke_leaves_the_same_command_in_the_account_home() {
     let folder = tempfile::tempdir().expect("a test folder");
     let working_folder = folder.path().join("work");
     let account_home = folder.path().join("codex-home");
@@ -76,6 +73,7 @@ async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
             file_change: RuleFileChange::Revoke,
             session_id,
             rule: ProviderAskRule {
+                command_patterns: Vec::new(),
                 kind: RememberedScopeKind::Project,
                 sense: RememberedRuleSense::Allow,
                 action: ToolCallActionKind::Command,
@@ -89,7 +87,7 @@ async fn a_revoke_reads_the_rules_of_the_sessions_own_account_home() {
     assert!(revoked.is_ok(), "{revoked:?}");
     assert_eq!(
         std::fs::read_to_string(&home_file).expect("the home's file is kept"),
-        OTHER_RULE_LINE
+        format!("{KEPT_RULE_LINE}{OTHER_RULE_LINE}")
     );
     assert!(
         !own_file.exists(),

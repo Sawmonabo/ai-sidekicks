@@ -29,7 +29,7 @@ use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_providers,
 };
 use sidekicks_provider::port::permission_ask::{
-    McpToolAsk, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
+    CommandRuleOffer, McpToolAsk, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
     ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_std::mutex_lock::lock;
@@ -454,16 +454,23 @@ async fn a_resend_that_finds_its_ask_waiting_hands_the_stored_answer() {
     let fixture = AsksFixture::new().await;
     let approvals = &fixture.check.approvals;
     approvals.execute("UPDATE sessions SET shape = 'project'");
+    let mut ask = fixture.check.ask("ask-1", command("cargo test --all"));
+    let subject = "cargo test".to_owned();
+    ask.command_rule = Some(CommandRuleOffer::Exact {
+        project_prefix: Some(subject.clone()),
+    });
     fixture
         .asks
-        .take_ask(fixture.git_push())
+        .take_ask(ask)
         .await
         .expect("the ask raises its card");
     let [card] = <[String; 1]>::try_from(fixture.pending_cards()).expect("one card waits");
-    let [subject] = <[String; 1]>::try_from(fixture.read_texts(
-        "SELECT json_extract(resource_descriptor, '$.subject') FROM approval_requests",
-    ))
-    .expect("one card");
+    assert_eq!(
+        fixture.read_texts(
+            "SELECT json_extract(resource_descriptor, '$.subject') FROM approval_requests",
+        ),
+        ["cargo test --all"]
+    );
     let client_resolution_id = mint_uuid_v7().to_string();
     let project_allow = |edited_action: Option<&str>| -> ApprovalResolveRequest {
         let mut request = json!({
@@ -484,7 +491,7 @@ async fn a_resend_that_finds_its_ask_waiting_hands_the_stored_answer() {
     assert_eq!(fixture.card_states(), ["approved"]);
     let refused = fixture
         .asks
-        .resolve(&project_allow(Some("git push --dry-run")), device())
+        .resolve(&project_allow(Some("cargo test --quiet")), device())
         .await;
     assert!(matches!(
         refused,
@@ -503,6 +510,7 @@ async fn a_resend_that_finds_its_ask_waiting_hands_the_stored_answer() {
             correction: None,
             made_rule: Some(ProviderAnswerRule {
                 rule: ProviderAskRule {
+                    command_patterns: Vec::new(),
                     kind: RememberedScopeKind::Project,
                     sense: RememberedRuleSense::Allow,
                     action: ToolCallActionKind::Command,
@@ -513,6 +521,31 @@ async fn a_resend_that_finds_its_ask_waiting_hands_the_stored_answer() {
             }),
             answered_by_rule: None,
         }]
+    );
+    for (line, expected) in [
+        ("cargo test -p api", "rule cargo test"),
+        ("cargo testing", "card offering a rule: true"),
+        (
+            "cargo test -p api && rm -rf build",
+            "card offering a rule: true",
+        ),
+        ("cargo test >results", "card offering a rule: true"),
+        ("cargo test $FLAGS", "card offering a rule: true"),
+    ] {
+        assert_eq!(
+            fixture
+                .check
+                .verdict(&fixture.check.ask("next", command(line)))
+                .await,
+            expected
+        );
+    }
+    let mut once = fixture.check.ask("once", command("cargo test --all"));
+    once.command_rule = None;
+    once.rule_scopes.clear();
+    assert_eq!(
+        fixture.check.verdict(&once).await,
+        "card offering a rule: false"
     );
 }
 

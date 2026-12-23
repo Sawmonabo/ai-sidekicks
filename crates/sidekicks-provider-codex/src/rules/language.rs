@@ -19,12 +19,11 @@ pub(super) fn normalize_rule_subject(
     rule: &ProviderAskRule,
 ) -> Result<ProviderAskRule, CodexRulesError> {
     let subject = match rule.action {
-        ToolCallActionKind::Command => rule
-            .subject
-            .split(is_ecmascript_whitespace)
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
+        ToolCallActionKind::Command => {
+            let words = shlex::split(&rule.subject).ok_or(CodexRulesError::EmptyPattern)?;
+            shlex::try_join(words.iter().map(String::as_str))
+                .map_err(|_| CodexRulesError::EmptyPattern)?
+        }
         ToolCallActionKind::Network => {
             normalize_network_rule_host(&rule.subject).map_err(CodexRulesError::RefusedHost)?
         }
@@ -52,13 +51,12 @@ pub(super) fn compose_rule_lines(rule: &ProviderAskRule) -> Result<Vec<String>, 
             if covers_destructive_git(rule) {
                 return Ok(Vec::new());
             }
-            let words: Vec<String> = rule
-                .subject
-                .split(is_ecmascript_whitespace)
-                .filter(|word| !word.is_empty())
-                .map(write_rule_string)
+            let words: Vec<String> = shlex::split(&rule.subject)
+                .ok_or(CodexRulesError::EmptyPattern)?
+                .iter()
+                .map(|word| write_rule_string(word))
                 .collect();
-            if words.is_empty() {
+            if words.is_empty() || rule.subject.chars().all(is_ecmascript_whitespace) {
                 return Err(CodexRulesError::EmptyPattern);
             }
             let decision = match rule.sense {

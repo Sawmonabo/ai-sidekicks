@@ -299,7 +299,9 @@ function ruleFor(
   kind: RememberedScope["kind"],
   sense: RememberedScope["sense"],
 ): RememberedScope {
-  return { kind, pattern: record.subject, sense };
+  const pattern =
+    kind === "project" ? (record.projectCommandPrefix ?? record.subject) : record.subject;
+  return { kind, pattern, sense };
 }
 
 function allowLabelFor(record: ApprovalProjectionRow): string {
@@ -361,7 +363,10 @@ function allowArrowFor(
         },
       },
       {
-        label: `Always in ${RULE_SCOPE_LABELS.project}`,
+        label:
+          record.projectCommandPrefix === undefined
+            ? `Always in ${RULE_SCOPE_LABELS.project}`
+            : `Always allow commands starting with ${record.projectCommandPrefix} in ${RULE_SCOPE_LABELS.project}`,
         isFacePress: false,
         onPress: () => {
           answer("approved", ruleFor(record, "project", "allow"));

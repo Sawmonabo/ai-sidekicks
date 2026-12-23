@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 
+use crate::ask_description::rule_action;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sidekicks_contracts::approval::events::ApprovalRuleRevokedPayload;
@@ -48,7 +49,7 @@ use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskAction};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -89,7 +90,8 @@ const RULE_SELECT_LIST_SQL: &str = "remembered.session_id,
        request.category, request.scope, remembered.occurred_at AS granted_at,
        request.ask_id IS NULL AS is_daemon_kept,
        json_extract(request.resource_descriptor, '$.toolServer') AS tool_server,
-       json_extract(request.resource_descriptor, '$.toolName') AS delivered_name";
+       json_extract(request.resource_descriptor, '$.toolName') AS delivered_name,
+       json_extract(request.resource_descriptor, '$.commandRule') AS command_rule";
 
 // A rule whose ask's row still stands, names the action the rule covers, and whose event lies
 // outside every range its session skipped as damaged.
@@ -271,6 +273,7 @@ struct RuleRow {
     // The call's binding and the exact spelling its provider uses in a rule file or hook.
     tool_server: Option<McpServerBindingRef>,
     delivered_name: Option<String>,
+    command_rule: Option<CommandRuleOffer>,
 }
 
 /// Serializes provider replies and rule changes with their event records.
@@ -337,6 +340,43 @@ impl ApprovalRules {
             .await?;
         in_force.retain(|row| row.is_daemon_kept == is_daemon_kept);
         Ok(rule_over(&in_force, action, subject, tool_server).map(provider_rule_of))
+    }
+
+    /// Answers a literal command under a project prefix in a running session. A provider's
+    /// exact session cache remains its own, including its checks on folder and permissions.
+    pub(crate) async fn find_command_rule(
+        &self,
+        session_id: SessionId,
+        words: &[String],
+        offer: &CommandRuleOffer,
+    ) -> Result<Option<ProviderAskRule>, ApprovalRuleError> {
+        let rows = self
+            .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, session_id)
+            .await?;
+        Ok(rows
+            .iter()
+            .filter(|row| {
+                !row.is_daemon_kept
+                    && row.action == ToolCallActionKind::Command
+                    && row.remembered_scope.sense == RememberedRuleSense::Allow
+            })
+            .find_map(|row| {
+                let rule = provider_rule_of(row);
+                let matches = match (offer, &row.command_rule) {
+                    (
+                        CommandRuleOffer::Exact {
+                            project_prefix: Some(_),
+                        },
+                        Some(CommandRuleOffer::Exact { .. }),
+                    ) => rule.matches_command(words),
+                    (
+                        CommandRuleOffer::Suggested { .. },
+                        Some(CommandRuleOffer::Suggested { .. }),
+                    ) => covers_destructive_git(&rule) && rule.matches_command(words),
+                    _ => false,
+                };
+                matches.then_some(rule)
+            }))
     }
 
     /// The rules in force on the session, as the inspector lists them, oldest first, read with the
@@ -464,6 +504,7 @@ impl ApprovalRules {
             .iter()
             .filter(|row| is_project_rule(row))
             .map(kept_rule_of)
+            .filter(|kept| !covers_destructive_git(&kept.rule))
             .collect();
         for rule in &rules {
             self.remove_from_project_files(&hold, session_id, rule)
@@ -503,7 +544,10 @@ impl ApprovalRules {
         session_id: SessionId,
         rules: &[KeptRule],
     ) -> Result<(), ApprovalRuleError> {
-        for rule in rules {
+        for rule in rules
+            .iter()
+            .filter(|rule| !covers_destructive_git(&rule.rule))
+        {
             let reached = match rule.rule.kind {
                 RememberedScopeKind::Project => self.read_project_sessions(session_id).await?,
                 RememberedScopeKind::Session => vec![session_id],
@@ -523,6 +567,10 @@ impl ApprovalRules {
         maker_session_id: SessionId,
         rule: &KeptRule,
     ) -> Result<(), ApprovalRuleError> {
+        // Withheld grants never wrote a file. A matching line in one belongs to the person.
+        if covers_destructive_git(&rule.rule) {
+            return Ok(());
+        }
         match rule.rule.kind {
             RememberedScopeKind::Session => Ok(()),
             RememberedScopeKind::Project => {
@@ -582,11 +630,6 @@ impl ApprovalRules {
         rule: &KeptRule,
         project_folder: Option<PathBuf>,
     ) -> Result<(), ApprovalRuleError> {
-        // A prefix withheld from the provider has no file entry to revoke. Any identical
-        // entry in a provider file belongs to the person.
-        if covers_destructive_git(&rule.rule) {
-            return Ok(());
-        }
         (self.revoke_at_provider)(RevokeRuleParams {
             file_change: RuleFileChange::Revoke,
             session_id,
@@ -716,6 +759,11 @@ fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
         sense: row.remembered_scope.sense,
         action: row.action,
         subject: provider_subject(row).to_owned(),
+        command_patterns: row
+            .command_rule
+            .as_ref()
+            .map(|offer| offer.patterns().to_vec())
+            .unwrap_or_default(),
     }
 }
 
@@ -755,7 +803,7 @@ fn read_rule(
         .prepare_cached(&SELECT_RULE_SQL)?
         .query_row(
             named_params! { "@rule_id": rule_id.text().as_str() },
-            |row| Ok((rule_row_of(row)?, row.get::<_, bool>(10)?)),
+            |row| Ok((rule_row_of(row)?, row.get::<_, bool>(11)?)),
         )
         .optional()
 }
@@ -771,13 +819,14 @@ fn rule_row_of(row: &Row<'_>) -> rusqlite::Result<RuleRow> {
         session_id: session_id_of(row)?,
         rule_id: text_column(row, 1, |text| RememberedRuleId::new(&text))?,
         remembered_scope: text_column(row, 2, |text| serde_json::from_str(&text))?,
-        action: action.rule_kind(),
+        action: rule_action(&action),
         category: text_column(row, 4, closed_word)?,
         scope: text_column(row, 5, ApprovalScope::new)?,
         granted_at: text_column(row, 6, WireInstant::try_from)?,
         is_daemon_kept: row.get(7)?,
         tool_server: optional_text_column(row, 8, |text| serde_json::from_str(&text))?,
         delivered_name: row.get(9)?,
+        command_rule: optional_text_column(row, 10, |text| serde_json::from_str(&text))?,
     })
 }
 

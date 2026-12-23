@@ -14,14 +14,14 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::callback_tools::host::CallbackToolApprovalOutcome;
 use sidekicks_provider::driver::session_control::RevokeRuleParams;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::port::permission_ask::{
-    ProviderAnswerRule, ProviderAskAction, ProviderPermissionAsk,
+    CommandRuleOffer, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAsk,
 };
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_std::mutex_lock::lock;
@@ -114,6 +114,11 @@ impl CheckFixture {
             request_id: request_id.to_owned(),
             tool_name: "Bash".to_owned(),
             input: json!({}),
+            command_rule: action
+                .command_line()
+                .map(|command| CommandRuleOffer::Exact {
+                    project_prefix: Some(command.to_owned()),
+                }),
             action,
             rule_scopes: vec![RememberedScopeKind::Session, RememberedScopeKind::Project],
             is_provider_flagged: false,
@@ -134,6 +139,21 @@ impl CheckFixture {
         sense: RememberedRuleSense,
         is_daemon_kept: bool,
     ) {
+        let mut descriptor = json!({
+            "subject": subject,
+            "standingAllowOffered": true,
+            "projectScopeOffered": false,
+            "editable": false,
+            "action": action,
+        });
+        if action.command_line().is_some() && !is_daemon_kept {
+            descriptor["commandRule"] = json!(CommandRuleOffer::Suggested {
+                patterns: vec![CommandPattern {
+                    native: format!("{subject} *"),
+                    prefix: Some(subject.to_owned())
+                }],
+            });
+        }
         let card = self
             .approvals
             .service
@@ -146,13 +166,7 @@ impl CheckFixture {
                     requested_by: from_json(json!("agent")),
                     category: ApprovalCategory::NetworkAccess,
                     scope: from_json(json!(subject)),
-                    resource_descriptor: from_json(json!({
-                        "subject": subject,
-                        "standingAllowOffered": true,
-                        "projectScopeOffered": false,
-                        "editable": false,
-                        "action": action,
-                    })),
+                    resource_descriptor: from_json(descriptor),
                 },
                 ApprovalRequestOrigin {
                     ask_id: (!is_daemon_kept).then(|| from_json(json!(mint_uuid_v7()))),
@@ -191,7 +205,8 @@ impl CheckFixture {
             rule: ProviderAskRule {
                 kind: RememberedScopeKind::Session,
                 sense,
-                action: action.rule_kind(),
+                action: crate::ask_description::rule_action(&action),
+                command_patterns: Vec::new(),
                 subject: subject.to_owned(),
             },
             project_folders: Vec::new(),
@@ -395,7 +410,10 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
             fixture
                 .approvals
                 .execute("UPDATE sessions SET permission_level = 'reviewed'");
-            vec![fixture.ask("ask-1", command("rm -rf build"))]
+            vec![ProviderPermissionAsk {
+                command_rule: None,
+                ..fixture.ask("ask-1", command("rm -rf build"))
+            }]
         }
         AskCase::CorrectionTwice => {
             let card = fixture.approve_corrected("git push --dry-run").await;
@@ -428,13 +446,24 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
                     false,
                 )
                 .await;
-            vec![
-                fixture.ask("ask-1", command("git reset file.txt")),
-                fixture.ask("ask-2", command("git reset --hard")),
-            ]
+            ["git reset file.txt", "git reset --hard"]
+                .into_iter()
+                .map(|line| ProviderPermissionAsk {
+                    command_rule: Some(CommandRuleOffer::Suggested {
+                        patterns: vec![CommandPattern {
+                            native: "git reset file.txt *".to_owned(),
+                            prefix: Some("git reset file.txt".to_owned()),
+                        }],
+                    }),
+                    ..fixture.ask(line, command(line))
+                })
+                .collect()
         }
         AskCase::UnterminatedQuote => {
-            vec![fixture.ask("ask-1", command("git push \"unterminated"))]
+            vec![ProviderPermissionAsk {
+                command_rule: None,
+                ..fixture.ask("ask-1", command("git push \"unterminated"))
+            }]
         }
     };
     let mut verdicts = Vec::new();

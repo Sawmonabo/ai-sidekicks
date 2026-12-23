@@ -282,12 +282,7 @@ async fn a_command_or_program_step_asks_at_the_levels_that_ask(
     assert_eq!(verdicts, expected);
 }
 
-// A command step's card offers a rule only over the one plain command its line names, in the
-// words that command's rule names: never over a line of several commands, a wrapped command,
-// one after an assignment, or a force push, which is destructive git and shows its rule's words
-// with no rule offered; a program's launch line offering none is proven at each level above.
-// Killed by a compound or wrapped subject offered, by the command's subject dropped or replaced
-// by the whole line, and by skipping the line's category.
+// A workflow grant names the complete command, and a compound or destructive line takes none.
 #[rstest]
 #[case::plain(command_step("cargo test"), ("toolExecution", "cargo test", true))]
 #[case::compound(
@@ -296,7 +291,7 @@ async fn a_command_or_program_step_asks_at_the_levels_that_ask(
 )]
 #[case::force_push(
     command_step("git push --force"),
-    ("destructiveGit", "git push", false)
+    ("destructiveGit", "git push --force", false)
 )]
 #[tokio::test]
 async fn a_steps_card_offers_a_rule_only_over_one_plain_command(
@@ -339,13 +334,9 @@ async fn a_command_step_starting_background_work_is_refused_at_every_level(#[cas
     assert_eq!(verdicts, vec![refusal; LEVELS.len()]);
 }
 
-// A command step's card shows its filled, masked line, while its category and the rule it
-// offers are read from the line of value references, so a filled value holding a quote, which
-// the shell only ever reads as one word, cannot change the rule. Killed by the card showing the
-// reference line, by its stored action carrying it, and by reading the filled line for the
-// rule, which reads three commands and offers none.
+// A filled value is display text. A variable command has no fixed words to grant.
 #[tokio::test]
-async fn a_command_steps_card_shows_its_filled_line_and_reads_the_rule_from_references() {
+async fn a_command_steps_card_shows_its_filled_line_without_granting_the_template() {
     let fixture = CheckFixture::new().await;
     let shown_line = r#"cargo test "x"; rm -rf ~; echo """#;
     let step = StepAction::Command {
@@ -363,7 +354,7 @@ async fn a_command_steps_card_shows_its_filled_line_and_reads_the_rule_from_refe
     let (category, subject, offered) = fixture.card_offer(&card.approval_request_id);
     assert_eq!(
         (category.as_str(), subject.as_str(), offered),
-        ("toolExecution", "cargo test", true)
+        ("toolExecution", shown_line, false)
     );
     let (scope, command): (String, String) = fixture
         .approvals

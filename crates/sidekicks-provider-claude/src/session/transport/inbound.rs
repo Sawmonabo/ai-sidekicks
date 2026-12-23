@@ -94,6 +94,9 @@ pub(crate) struct ClaudeToolUseAsk {
     /// The ask's description, where Claude Code wrote one.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) description: Option<String>,
+    /// The provider's proposed permission changes, relayed only for a command the person grants.
+    #[serde(default)]
+    pub(crate) permission_suggestions: Option<Box<RawValue>>,
     /// Whether Claude Code's own safety check flagged the call, so no standing allow answers it.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) suppress_always_allow_rule: Option<bool>,

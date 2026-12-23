@@ -14,16 +14,23 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
+use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskAction};
 
 /// What an ask is about, kept as the request row's descriptor and drawn by the card; it holds only
 /// these members. `subject` is the words the standing allow names, derived when the ask is raised:
-/// a command's program and first subcommand, a network request's host, a written file's name.
+/// a provider's command proposal, a network request's host, a written file's name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalResourceDescriptor {
     /// The words the standing allow names.
     pub(crate) subject: FreeFormText<FILE_PATH_MAX_LEN>,
+    /// The native proposal, kept with its card so a replay cannot widen the accepted rule.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub(crate) command_rule: Option<CommandRuleOffer>,
     /// False on an ask that may not carry a standing allow, such as input to a running command.
     pub(crate) standing_allow_offered: bool,
     /// False where the provider keeps no project rule for the ask; the project scope is offered
@@ -97,6 +104,11 @@ pub(crate) struct ApprovalRequestOrigin {
 }
 
 impl ApprovalResourceDescriptor {
+    /// The command prefix a project grant covers when it differs from the session scope.
+    pub(crate) fn project_command_prefix(&self) -> Option<&str> {
+        self.command_rule.as_ref()?.project_prefix()
+    }
+
     /// The descriptor as the `approval.requested` event and the card carry it, a record of its
     /// members.
     pub(crate) fn to_record(&self) -> JsonRecord {

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::approval::{RememberedRuleSense, RememberedScopeKind};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_platforms::PathRules;
-use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
@@ -52,7 +52,13 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
         "request": {
             "subtype": "can_use_tool",
             "tool_name": "Bash",
-            "input": {"command": "npm test"},
+            "input": {"command": "git status && npm test"},
+            "permission_suggestions": [{
+                "type": "addRules",
+                "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}],
+                "destination": "session",
+                "behavior": "allow",
+            }],
             "tool_use_id": "call-1",
         },
     });
@@ -66,6 +72,10 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
     settle().await;
     assert_eq!(fixture.ports.calls(), [PortCall::Ask("ask".to_owned())]);
     let rule = ProviderAskRule {
+        command_patterns: vec![CommandPattern {
+            native: "npm test:*".to_owned(),
+            prefix: Some("npm test".to_owned()),
+        }],
         kind: RememberedScopeKind::Project,
         sense: RememberedRuleSense::Allow,
         action: ToolCallActionKind::Command,
@@ -92,6 +102,12 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
         .await
         .expect("the answer goes and its rule is kept");
 
+    let response = asking_channel
+        .written_answer("ask")
+        .expect("the answer went");
+    let mut proposed = ask["request"]["permission_suggestions"].clone();
+    proposed[0]["destination"] = json!("localSettings");
+    assert_eq!(response["updatedPermissions"], proposed);
     let flag_settings = |channel: &ScriptedChannel, sent_before: usize| -> Vec<Value> {
         channel
             .control_requests()

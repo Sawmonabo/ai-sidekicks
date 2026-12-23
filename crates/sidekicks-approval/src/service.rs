@@ -866,7 +866,14 @@ fn refuse_unfit_answer(
     {
         return refuse(ApprovalResolutionInvalidReason::RuleNotOffered);
     }
-    if rule.pattern.as_str() != stored.resource_descriptor.subject.as_str() {
+    let descriptor = &stored.resource_descriptor;
+    let subject = match rule.kind {
+        RememberedScopeKind::Session => descriptor.subject.as_str(),
+        RememberedScopeKind::Project => descriptor
+            .project_command_prefix()
+            .unwrap_or_else(|| descriptor.subject.as_str()),
+    };
+    if rule.pattern.as_str() != subject {
         return refuse(ApprovalResolutionInvalidReason::SubjectMismatch);
     }
     Ok(())

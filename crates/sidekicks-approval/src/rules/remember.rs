@@ -10,6 +10,7 @@ use super::{
     ApprovalRuleError, ApprovalRules, KeptRule, RuleRow, RuleWriteHold, SELECT_RULES_IN_FORCE_SQL,
     kept_rule_of, read_rule, revoked_payload, rule_id_of,
 };
+use crate::ask_description::rule_action;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
 
 impl RuleWriteHold<'_> {
@@ -75,8 +76,12 @@ impl ApprovalRules {
         let mut replaced = Vec::with_capacity(replaced_rows.len());
         for row in replaced_rows {
             let replaced_rule = kept_rule_of(&row);
-            self.remove_from_project_files(&hold, row.session_id, &replaced_rule)
-                .await?;
+            // Repeating a prefix grant can leave the existing line in place. Revoking that
+            // line here would also take the newly recorded grant out of the project file.
+            if replaced_rule.rule != made.rule {
+                self.remove_from_project_files(&hold, row.session_id, &replaced_rule)
+                    .await?;
+            }
             let payload = revoked_payload(&row, InvalidationTrigger::Explicit, Some(request));
             self.record_revoked(&hold, payload).await?;
             replaced.push(replaced_rule);
@@ -90,12 +95,13 @@ impl ApprovalRules {
         request: &StoredApprovalRequest,
         scope: &RememberedScope,
     ) -> Result<Vec<RuleRow>, ApprovalRuleError> {
-        let action = request
-            .resource_descriptor
-            .action
-            .as_ref()
-            .ok_or(ApprovalRuleError::MissingAction)?
-            .rule_kind();
+        let action = rule_action(
+            request
+                .resource_descriptor
+                .action
+                .as_ref()
+                .ok_or(ApprovalRuleError::MissingAction)?,
+        );
         let rules = self
             .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, request.session_id)
             .await?;
@@ -105,6 +111,12 @@ impl ApprovalRules {
                 row.is_daemon_kept == request.ask_id.is_none()
                     && row.remembered_scope.kind == scope.kind
                     && row.action == action
+                    && row.command_rule.as_ref().map(std::mem::discriminant)
+                        == request
+                            .resource_descriptor
+                            .command_rule
+                            .as_ref()
+                            .map(std::mem::discriminant)
                     && row.remembered_scope.pattern == scope.pattern
                     && row.tool_server == request.resource_descriptor.tool_server
             })

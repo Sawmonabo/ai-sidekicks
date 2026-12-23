@@ -307,6 +307,7 @@ enum LineHanding {
 
 fn line_handing(program: impl WordText) -> Option<LineHanding> {
     match listed_program(program)? {
+        ListedProgram::Find | ListedProgram::FileRemover => None,
         ListedProgram::Shell(grammar) => Some(LineHanding::Shell(grammar)),
         ListedProgram::LineProgram(line_program) => Some(LineHanding::Program(line_program)),
         ListedProgram::Wrapper(wrapper) => match wrapper.line_options() {
@@ -315,12 +316,6 @@ fn line_handing(program: impl WordText) -> Option<LineHanding> {
                 .runs_a_brace_group()
                 .then_some(LineHanding::BraceGroup),
         },
-        ListedProgram::Find
-        | ListedProgram::Interpreter
-        | ListedProgram::ScriptRunningInterpreter
-        | ListedProgram::Git
-        | ListedProgram::FileRemover
-        | ListedProgram::ScriptRunner => None,
     }
 }
 

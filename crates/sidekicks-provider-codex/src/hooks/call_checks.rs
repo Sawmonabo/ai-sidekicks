@@ -439,6 +439,7 @@ impl CodexCallChecks {
                 input: tool_input,
                 action,
                 rule_scopes,
+                command_rule: None,
                 is_provider_flagged: false,
                 is_asked_by_rule: false,
                 tool_call_id: input.tool_use_id.clone(),

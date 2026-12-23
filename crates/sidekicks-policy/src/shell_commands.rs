@@ -1,7 +1,7 @@
 //! Reads a shell line into the simple commands it runs, each as its program and the words after
 //! it, past the programs that run the command after their own options, such as `env -i`,
-//! `sudo -u` or `timeout 5`, for the daemon's own answers to a command ask and for the subject a
-//! rule on one names; and takes the line a shell is handed off a provider's `<shell> -lc '…'`
+//! `sudo -u` or `timeout 5`. It checks literal command words against provider proposals and
+//! takes the line a shell is handed off a provider's `<shell> -lc '…'`
 //! wrapper. A reading also keeps whether every form of the line is one a line that only reads may
 //! hold, and of each command, whether a folder named its program. The parser reads the line the
 //! way a POSIX shell would and keeps what it read before a syntax error; nothing here guesses at
@@ -16,7 +16,7 @@ use tree_sitter::{Node, Parser};
 use self::command_string::{
     CommandStringWords, command_string_words, reads_its_line_from_input, runs_its_words_as_a_line,
 };
-use self::listed_programs::{FIND_COMMAND_PRIMARIES, command_wrapper, standing_rule_of};
+use self::listed_programs::{FIND_COMMAND_PRIMARIES, command_wrapper};
 use self::reading_forms::ReadingForms;
 use self::words::{
     BytePositions, JoinedWords, Piece, PieceTexts, ShellText, Word, WordBuilder, node_text, offset,
@@ -26,6 +26,7 @@ use self::wrappers::{WrapperRead, take_wrapper_words};
 mod command_string;
 pub mod fills;
 mod listed_programs;
+mod literal;
 pub mod reading_bound;
 mod reading_forms;
 mod unread_words;
@@ -34,7 +35,7 @@ mod wrappers;
 
 pub use self::command_string::{PROVIDER_LINE_SHELLS, ShellGrammar, unwrap_shell_command_line};
 pub(crate) use self::listed_programs::folded_program_name;
-pub use self::listed_programs::{SHELL_RESERVED_WORDS, StandingRule, shell_grammar_for_program};
+pub use self::listed_programs::shell_grammar_for_program;
 pub use self::words::{PositionedByte, ShellWord, WordText, is_option};
 
 /// The simple commands of one line, nested ones included, in the order they appear, outer ones
@@ -51,6 +52,7 @@ pub struct ShellLineReading {
     commands: Box<[CommandEntry]>,
     assignments: Box<[Word]>,
     holds_only_reading_forms: bool,
+    is_simple_command: bool,
     requoted_line: Option<Box<str>>,
     is_whole: bool,
 }
@@ -243,6 +245,7 @@ impl ShellLineReading {
             commands: Box::default(),
             assignments: Box::default(),
             holds_only_reading_forms: false,
+            is_simple_command: false,
             requoted_line: None,
             is_whole: false,
         }
@@ -254,6 +257,7 @@ impl ShellLineReading {
             .expect("a parser with its language set and no cancellation always returns a tree");
         let root = tree.root_node();
         let has_error = root.has_error();
+        let is_simple_command = literal::is_simple_command(root, &line);
         let mut builder = WordBuilder::new(&line);
         let (words, commands, assignments, forms) = commands_in(root, &mut builder);
         // The tree goes before the arrays shrink to their length, so the two never meet.
@@ -269,6 +273,7 @@ impl ShellLineReading {
             commands: commands.into_boxed_slice(),
             assignments: assignments.into_boxed_slice(),
             holds_only_reading_forms: forms.is_reading(),
+            is_simple_command,
             requoted_line,
             is_whole: !has_error && !is_split_past_bound,
         }
@@ -309,13 +314,6 @@ impl<'r> ShellCommand<'r> {
     /// Whether the named program directly removes files, including a find deletion action.
     pub fn removes_files(self) -> bool {
         listed_programs::removes_files(self.program(), self.argument_words())
-    }
-
-    /// What a standing rule on this command may name, as the list's entry for its program gives
-    /// it; a program off the list takes its name and its first subcommand word, unless its name
-    /// folds to a listed one.
-    pub fn standing_rule(self) -> StandingRule {
-        standing_rule_of(self.program(), self.argument_words())
     }
 
     /// The words after the program.

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use sidekicks_contracts::approval::RememberedRuleSense;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
-use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 
 use crate::ask_rule::ProviderAskRule;
 use crate::shell_commands::{
@@ -50,12 +49,12 @@ const GIT_VALUE_LETTERS: &[(&str, &[char])] = &[
 /// The subcommand a git command runs, and whether its options change what git itself runs. The
 /// subcommand's `Display` writes its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GitSubcommandReading<W> {
+pub(crate) struct GitSubcommandReading<W> {
     /// The first word past git's own options, `None` when every word is one of them.
-    pub subcommand: Option<W>,
+    pub(crate) subcommand: Option<W>,
     /// Whether an option before the subcommand sets configuration or the folder git's own programs
     /// come from (`-c`, `--config-env`, `--exec-path`), which can make any subcommand run anything.
-    pub changes_what_runs: bool,
+    changes_what_runs: bool,
 }
 
 /// Whether the line runs destructive Git, including commands in shell strings, here-documents
@@ -75,7 +74,7 @@ pub fn runs_destructive_git(reader: &mut ShellLineReader, reading: &ShellLineRea
 }
 
 /// The subcommand of a git command with `argument_words`, the first word past git's own options.
-pub fn read_git_subcommand<W: WordText>(
+pub(crate) fn read_git_subcommand<W: WordText>(
     argument_words: impl IntoIterator<Item = W>,
 ) -> GitSubcommandReading<W> {
     take_git_subcommand(&mut argument_words.into_iter(), |_, _| {})
@@ -87,14 +86,22 @@ pub fn covers_destructive_git(rule: &ProviderAskRule) -> bool {
     if rule.action != ToolCallActionKind::Command || rule.sense != RememberedRuleSense::Allow {
         return false;
     }
-    let mut words = rule
-        .subject
-        .split(is_ecmascript_whitespace)
-        .filter(|word| !word.is_empty());
-    if !words
-        .next()
-        .is_some_and(|word| names_git(program_name_of(word)))
-    {
+    if !rule.command_patterns.is_empty() {
+        return rule.command_patterns.iter().any(|pattern| {
+            pattern.subject().contains('*') || prefix_covers_destructive_git(pattern.subject())
+        });
+    }
+    // An exact session decision cannot authorize a later command with more arguments.
+    rule.kind == sidekicks_contracts::approval::RememberedScopeKind::Project
+        && prefix_covers_destructive_git(&rule.subject)
+}
+
+fn prefix_covers_destructive_git(prefix: &str) -> bool {
+    let Some(arguments) = shlex::split(prefix) else {
+        return true;
+    };
+    let mut words = arguments.iter().map(String::as_str);
+    if !words.any(|word| names_git(program_name_of(word))) {
         return false;
     }
     let reading = read_git_subcommand(&mut words);
@@ -106,7 +113,7 @@ pub fn covers_destructive_git(rule: &ProviderAskRule) -> bool {
 
 /// The short options of git's `subcommand` that take a value, read from git's `-h` option tables
 /// and manual pages; none for a subcommand whose values these readers never reach.
-pub fn git_value_letters(subcommand: impl WordText) -> &'static [char] {
+fn git_value_letters(subcommand: impl WordText) -> &'static [char] {
     GIT_VALUE_LETTERS
         .iter()
         .find(|(name, _)| subcommand.is(name))
@@ -119,7 +126,7 @@ pub fn git_value_letters(subcommand: impl WordText) -> &'static [char] {
 /// cluster holding one of `short_letters` read letter by letter up to and including the first of
 /// `value_letters`, the subcommand's letters that take a value, whose value is the rest of the
 /// word. git's own options before the subcommand take no prefix.
-pub fn is_git_option_among(
+fn is_git_option_among(
     word: impl WordText,
     long_options: &[&str],
     short_letters: &[char],

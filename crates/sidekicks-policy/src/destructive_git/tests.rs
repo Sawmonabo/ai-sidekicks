@@ -317,7 +317,8 @@ fn a_rule_covers_destructive_git(
     #[case] covers: bool,
 ) {
     let rule = ProviderAskRule {
-        kind: RememberedScopeKind::Session,
+        kind: RememberedScopeKind::Project,
+        command_patterns: Vec::new(),
         sense,
         action,
         subject: subject.to_owned(),
