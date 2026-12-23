@@ -8,8 +8,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::entry_identity;
+use sidekicks_platforms::{entry_identity, wsl::process_path};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
+use sidekicks_workspace::git::worktree::reads::own_worktree_record;
+
+use crate::wsl::GuestHome;
 
 /// The folder of the repository's hooks, which git runs as programs.
 pub const HOOKS_FOLDER_NAME: &str = "hooks";
@@ -47,9 +51,15 @@ pub enum SessionCheckout {
     RepositoryCheckout,
 }
 
-/// The protected names of one session's git folder, each absolute.
+/// A session's Git paths. Convert host paths to the provider's spelling at the sandbox boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtectedGitNames {
+    /// The common git folder, in the spelling used by the provider.
+    pub common_folder: PathBuf,
+    /// The session's own verified record, where it has one, in the daemon's spelling.
+    pub worktree_record: Option<PathBuf>,
+    /// The working tree's git entry in the daemon's spelling.
+    pub pointer: PathBuf,
     /// Where the session works.
     pub checkout: SessionCheckout,
     /// The hooks folder.
@@ -111,20 +121,102 @@ pub fn read_protected_git_names(
             }
         }
     }
-    Ok(ProtectedGitNames {
+    let mut names = ProtectedGitNames::from_checkout(
+        working_directory,
+        git_common_folder,
         checkout,
-        hooks_folder: git_common_folder.join(HOOKS_FOLDER_NAME),
-        config_file: git_common_folder.join(CONFIG_FILE_NAME),
         main_checkout_state,
-        attributes_file: git_common_folder.join(ATTRIBUTES_FILE_NAME),
-        alternates_file: git_common_folder.join(ALTERNATES_FILE_NAME),
-        grafts_file: git_common_folder.join(GRAFTS_FILE_NAME),
-        submodule_folder: git_common_folder.join(SUBMODULE_FOLDER_NAME),
-        shared_writable_folders: SHARED_WRITABLE_FOLDER_NAMES
-            .iter()
-            .map(|name| git_common_folder.join(name))
-            .collect(),
-    })
+    );
+    if checkout == SessionCheckout::LinkedWorktree {
+        // A shared name redirected to another checkout must never grant write access there.
+        let mut writable = Vec::new();
+        for folder in names.shared_writable_folders {
+            match entry_identity(&folder) {
+                Ok(entry) if !entry.is_folder => continue,
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => writable.push(folder),
+            }
+        }
+        names.shared_writable_folders = writable;
+    }
+    Ok(names)
+}
+
+impl ProtectedGitNames {
+    fn from_checkout(
+        working_directory: &Path,
+        git_common_folder: &Path,
+        checkout: SessionCheckout,
+        main_checkout_state: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            common_folder: process_path(git_common_folder).into(),
+            worktree_record: None,
+            pointer: working_directory.join(GIT_ENTRY_NAME),
+            checkout,
+            hooks_folder: git_common_folder.join(HOOKS_FOLDER_NAME),
+            config_file: git_common_folder.join(CONFIG_FILE_NAME),
+            main_checkout_state,
+            attributes_file: git_common_folder.join(ATTRIBUTES_FILE_NAME),
+            alternates_file: git_common_folder.join(ALTERNATES_FILE_NAME),
+            grafts_file: git_common_folder.join(GRAFTS_FILE_NAME),
+            submodule_folder: git_common_folder.join(SUBMODULE_FOLDER_NAME),
+            shared_writable_folders: SHARED_WRITABLE_FOLDER_NAMES
+                .iter()
+                .map(|name| git_common_folder.join(name))
+                .collect(),
+        }
+    }
+
+    /// A linked worktree's sandbox paths for tests without a checkout on disk.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_worktree(working_directory: &Path, common: &Path) -> Self {
+        Self::from_checkout(
+            working_directory,
+            common,
+            SessionCheckout::LinkedWorktree,
+            Vec::new(),
+        )
+    }
+
+    /// Reads the sandbox's Git paths on the disk containing the checkout, including the verified
+    /// worktree record. Fails if a protected path cannot be inspected.
+    pub async fn read(
+        working_directory: &Path,
+        common: Option<&Path>,
+        guest: Option<&GuestHome>,
+    ) -> io::Result<Option<Self>> {
+        let Some(common) = common else {
+            return Ok(None);
+        };
+        let host = |path: &Path| guest.map_or_else(|| path.to_owned(), |home| home.host_path(path));
+        let working = host(working_directory);
+        let common = host(common);
+        let mut names = read_within_ceiling(&common, move |folder| {
+            read_protected_git_names(&working, folder)
+        })
+        .await?;
+        if names.checkout == SessionCheckout::LinkedWorktree {
+            names.worktree_record = own_worktree_record(&names.pointer, &common).await?;
+        }
+        Ok(Some(names))
+    }
+
+    /// The protected files and folders shared by both providers. A missing operation marker
+    /// stays absent because binding it would put the main checkout into that operation.
+    pub fn protected_paths(&self) -> impl Iterator<Item = &Path> {
+        [
+            &self.hooks_folder,
+            &self.config_file,
+            &self.attributes_file,
+            &self.alternates_file,
+            &self.grafts_file,
+            &self.submodule_folder,
+        ]
+        .into_iter()
+        .chain(&self.main_checkout_state)
+        .map(PathBuf::as_path)
+    }
 }
 
 // Whether anything is at `path`, a link included.

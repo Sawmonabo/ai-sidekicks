@@ -330,6 +330,7 @@ pub(crate) fn build_providers(
     let find_descriptor: ProviderDescriptorLookup =
         Arc::new(move |provider_id: &str| descriptor_in(&descriptors, provider_id));
     let git_folder_sweep = Arc::new(GitFolderSweep::new(
+        start.spawner.clone(),
         Arc::clone(&start.reads),
         Arc::clone(&start.writer),
     ));

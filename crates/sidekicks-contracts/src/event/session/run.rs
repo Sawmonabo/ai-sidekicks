@@ -194,12 +194,12 @@ pub(super) fn run_queued_run(payload: &AgentRunQueuedPayload) -> Option<EventRun
     })
 }
 
-/// The run a notice is about: the run that asked for fast output it lacks, or the run whose turn
-/// took the steered words the person's hook blocked.
+/// The run a notice is about, where the notice names one.
 pub(super) fn session_notice_run(payload: &SessionNoticePostedPayload) -> Option<EventRun> {
     let SessionNoticePostedPayload::Notice(
         SessionNotice::FastOutputUnavailable { run_id, .. }
-        | SessionNotice::SteeredWordsBlocked { run_id, .. },
+        | SessionNotice::SteeredWordsBlocked { run_id, .. }
+        | SessionNotice::MainCheckoutOperationAppeared { run_id, .. },
     ) = payload
     else {
         return None;

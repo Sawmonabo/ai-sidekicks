@@ -331,6 +331,12 @@ impl CodexProfileFolders {
             compaction,
         )
         .await?;
+        self.git = settings::read_git_paths(
+            &self.working_directory,
+            self.git.as_ref().map(|git| git.common_folder.as_path()),
+            guest.map(Arc::as_ref),
+        )
+        .await?;
         self.personal_denies = permissions.denies;
         self.additional_writable_folders = permissions.writable_roots;
         self.profile_id = profile_id;

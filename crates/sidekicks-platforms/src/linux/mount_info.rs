@@ -1,12 +1,16 @@
-//! The mount table of this process's mount namespace, read from `/proc/self/mountinfo`: each line
+//! Linux mount namespaces, read from `/proc/<pid>/mountinfo`. Each line describes
 //! one mount, `<id> <parent> <device> <root> <mount point> <options> [<optional fields>] - <type>
 //! <source> <options>`, a space, tab, newline or backslash in a path written as an octal escape.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io;
 use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::linux::unescape_mount_point;
+use crate::linux::{is_gone, read_process_file, unescape_mount_point};
+use crate::list_user_process_ids;
 
 /// The mount table of this process's mount namespace, one mount per line with its root.
 pub(crate) const MOUNT_INFO_PATH: &str = "/proc/self/mountinfo";
@@ -28,6 +32,52 @@ pub(crate) struct MountEntry<'a> {
     pub(crate) file_system_type: &'a str,
     /// What is mounted, a device or a name the file system takes, as written.
     pub(crate) source: &'a str,
+}
+
+/// Pins a process with a mount on or inside one of these paths. This includes
+/// commands that outlived their parent and sandboxes started outside the service. An unreadable
+/// table or entry fails the check, so the caller can keep the paths for a later sweep.
+pub fn find_process_mount<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+) -> io::Result<Option<crate::PinnedProcess>> {
+    let paths: HashSet<_> = paths.collect();
+    let mut seen = HashSet::new();
+    for process_id in list_user_process_ids()? {
+        let namespace = match std::fs::metadata(format!("/proc/{process_id}/ns/mnt")) {
+            Ok(metadata) => Some(metadata.ino()),
+            Err(error) if is_gone(&error) => continue,
+            // Some processes hide their namespace id but still publish their mount table.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
+            Err(error) => return Err(error),
+        };
+        if namespace.is_some_and(|id| seen.contains(&id)) {
+            continue;
+        }
+        let Some(bytes) = read_process_file(process_id, "mountinfo")? else {
+            continue;
+        };
+        let table = std::str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        for line in table.lines() {
+            let mount = read_entry(line)
+                .ok_or_else(|| io::Error::other("a process mount entry could not be read"))?;
+            if [&mount.mount_point, &mount.root]
+                .iter()
+                .any(|path| path.ancestors().any(|parent| paths.contains(parent)))
+            {
+                let pinned = crate::pin_running_process(process_id)?.ok_or_else(|| {
+                    io::Error::other("the sandbox mount owner changed during inspection")
+                })?;
+                return Ok(Some(pinned));
+            }
+        }
+        if !table.is_empty()
+            && let Some(id) = namespace
+        {
+            seen.insert(id);
+        }
+    }
+    Ok(None)
 }
 
 /// Each mount the table text `mount_info` lists, in its order; a line without the ` - ` separator

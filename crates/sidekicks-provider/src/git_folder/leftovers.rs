@@ -9,12 +9,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{EntryIdentity, entry_identity};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::git_folder::protected_set::{
-    ALTERNATES_FILE_NAME, ATTRIBUTES_FILE_NAME, SUBMODULE_FOLDER_NAME,
+    ALTERNATES_FILE_NAME, ATTRIBUTES_FILE_NAME, GRAFTS_FILE_NAME, SUBMODULE_FOLDER_NAME,
 };
 
 /// The top-level file that would point git at another common folder.
@@ -39,12 +39,13 @@ const SANDBOX_MARKER_FOLDER_NAME: &str = ".claude-sandbox-noreplace";
 /// it, so a removal empties a folder before the folder is weighed: Claude Code's stubs, markers and
 /// placeholders, the folders Codex's sandbox mounts under each root it writes, and the app's own
 /// empty submodule folder.
-const GIT_FOLDER_LEFTOVER_NAMES: [&str; 38] = [
+const GIT_FOLDER_LEFTOVER_NAMES: [&str; 39] = [
     TOP_COMMONDIR_NAME,
     "config.lock",
     "config.worktree",
     ALTERNATES_FILE_NAME,
     ATTRIBUTES_FILE_NAME,
+    GRAFTS_FILE_NAME,
     "branches",
     "remotes",
     "lfs/tmp/.claude-sandbox-noreplace",
@@ -109,7 +110,9 @@ const WORKING_FOLDER_LEFTOVER_NAMES: [&str; 22] = [
 ];
 
 /// What kind of entry a name held, as a start record keeps it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, IntoStaticStr, VariantArray)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr, VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum EntryKind {
@@ -124,7 +127,7 @@ pub enum EntryKind {
 }
 
 /// What one name held when it was read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryFacts {
     /// Its kind.
     pub kind: EntryKind,
@@ -135,7 +138,7 @@ pub struct EntryFacts {
 }
 
 /// One leftover name as a start record holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedEntry {
     /// The name, absolute.
     pub path: PathBuf,
@@ -217,6 +220,19 @@ pub fn sweep_entry(entry: &RecordedEntry, git_common_folder: &Path) -> io::Resul
         return Ok(LeftoverOutcome::ExistedAtStart);
     }
     let path = entry.path.as_path();
+    // A recorded folder can have been replaced by a link into another checkout since the
+    // record was taken. Never remove a name through that link.
+    for parent in path.ancestors().skip(1) {
+        match entry_identity(parent) {
+            Ok(entry) if entry.is_folder => {}
+            Ok(_) => return Ok(LeftoverOutcome::NotLeftover),
+            Err(error) if is_absent(&error) => return Ok(LeftoverOutcome::Gone),
+            Err(error) => return Err(error),
+        }
+        if parent == git_common_folder {
+            break;
+        }
+    }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if is_absent(&error) => return Ok(LeftoverOutcome::Gone),
@@ -233,21 +249,17 @@ pub fn sweep_entry(entry: &RecordedEntry, git_common_folder: &Path) -> io::Resul
     }
     if file_type.is_dir() {
         let marker = path.join(SANDBOX_MARKER_FOLDER_NAME);
-        let mut names = Vec::new();
-        for child in std::fs::read_dir(path)? {
-            names.push(child?.file_name());
-        }
-        let holds_only_marker = match names.as_slice() {
-            [] => Some(false),
-            [name] if name == SANDBOX_MARKER_FOLDER_NAME && is_empty_folder(&marker)? => Some(true),
-            _ => None,
-        };
-        let Some(holds_marker) = holds_only_marker else {
-            return Ok(LeftoverOutcome::NotLeftover);
-        };
-        if holds_marker {
+        let mut names = std::fs::read_dir(path)?;
+        if let Some(first) = names.next().transpose()? {
+            if first.file_name() != SANDBOX_MARKER_FOLDER_NAME
+                || names.next().transpose()?.is_some()
+                || !is_empty_folder(&marker)?
+            {
+                return Ok(LeftoverOutcome::NotLeftover);
+            }
             std::fs::remove_dir(&marker)?;
         }
+        drop(names);
         std::fs::remove_dir(path)?;
         return Ok(LeftoverOutcome::Removed);
     }

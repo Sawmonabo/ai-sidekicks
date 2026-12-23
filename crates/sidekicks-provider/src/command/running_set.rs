@@ -37,9 +37,9 @@ use crate::command::waiting_checks::WaitingState;
 use crate::driver::contract::ProviderDriver;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::running_command_publisher::{
-    CommandStart, CommandStopCause, ProviderCommandEnd, ReseedScope, RunningCommandParams,
-    RunningCommandPublisher, RunningCommandStart, StopCommandParams, WriteCommandInputParams,
-    command_act_unsupported,
+    CommandStart, CommandStopCause, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope,
+    RunningCommandParams, RunningCommandPublisher, RunningCommandStart, StopCommandParams,
+    WriteCommandInputParams, command_act_unsupported,
 };
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 
@@ -545,27 +545,29 @@ impl RunningCommandSets {
     }
 
     // Removes the row at `index` and appends its ending: the person's stop ends it by the person;
-    // an unlisted or provider-stopped row fails. A shell carries its output on any ending.
+    // a row the provider stopped or no longer lists fails. Prefer the provider's exit code,
+    // then the wrapper's, then the provider's status for commands with no exit code.
     fn end_row(&self, commands: &mut SessionCommands, index: usize, end: RowEnd) {
         let row = commands.rows.remove(index);
         let wrapper_code = row.facts.exit.and_then(|exit| exit.code);
-        let (exit_code, is_failed, summary) = match end {
-            RowEnd::Shell(code, output) => (code, false, Some(output)),
+        let (exit_code, outcome, duration, summary) = match end {
+            RowEnd::Shell(code, output) => (code, None, None, Some(output)),
             RowEnd::Provider(end) => (
                 end.exit_code.or(wrapper_code),
-                end.is_stopped_by_provider,
+                end.outcome,
+                end.duration_ms,
                 end.summary,
             ),
-            RowEnd::Unlisted => (None, true, None),
-            RowEnd::ProviderExited => (wrapper_code, false, None),
+            RowEnd::Unlisted => (None, None, None, None),
+            RowEnd::ProviderExited => (wrapper_code, None, None, None),
         };
+        let finished = outcome != Some(ProviderCommandOutcome::Stopped)
+            && exit_code.map_or(outcome == Some(ProviderCommandOutcome::Finished), |code| {
+                code.get() == 0
+            });
         let ending = match row.state {
             RowState::Stopping { .. } => CommandEnding::EndedByPerson,
-            RowState::Foreground | RowState::Background
-                if !is_failed && exit_code.is_some_and(|code| code.get() == 0) =>
-            {
-                CommandEnding::Finished
-            }
+            RowState::Foreground | RowState::Background if finished => CommandEnding::Finished,
             RowState::Foreground | RowState::Background => CommandEnding::Failed,
         };
         let session_id = row.start.session_id;
@@ -577,7 +579,7 @@ impl RunningCommandSets {
             tool_call_id: row.start.tool_call_id,
             ending,
             exit_code,
-            duration_ms: elapsed_ms_since(row.started),
+            duration_ms: duration.unwrap_or_else(|| elapsed_ms_since(row.started)),
             source_epoch: None,
             source_position: None,
             content_length: None,

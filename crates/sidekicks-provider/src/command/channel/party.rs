@@ -11,14 +11,15 @@ use std::time::Instant;
 use hpke::{Deserializable, Kem as _, Serializable};
 use secrecy::{ExposeSecret as _, SecretBox};
 use sidekicks_platforms::{
-    FolderArrivalWait, protect_command_party, restart_with_secret, take_inherited_secret,
+    FolderArrivalWait, ProcessClaim, protect_command_party, restart_with_secret,
+    take_inherited_secret,
 };
 use zeroize::Zeroizing;
 
 use super::{
     COMMAND_CHANNEL_KEY_VARIABLE, COMMAND_CHANNEL_MONITOR_VARIABLE, COMMAND_CHANNEL_VARIABLE,
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, DaemonRequest, Direction,
-    PARTY_KEY_ARGUMENT_PREFIX, PARTY_SECRET_VARIABLE, PartyId, PartyRecord, REQUESTS_FOLDER, open,
+    PARTY_KEY_ARGUMENT_PREFIX, PARTY_SECRET_VARIABLE, PartyRecord, REQUESTS_FOLDER, open,
     parse_public_key, parse_record_name, party_key_of, public_key_hex, read_record, record_context,
     record_name, seal, write_record,
 };
@@ -36,7 +37,6 @@ pub(crate) struct ChannelParty {
 /// the sequence number its last record took.
 pub(crate) struct PartyRecords {
     folder: PathBuf,
-    party: PartyId,
     keys: (ChannelPrivateKey, ChannelPublicKey),
     daemon_key: ChannelPublicKey,
     last_sequence: u64,
@@ -47,7 +47,7 @@ pub(crate) struct PartyRecords {
 /// arrivals of its last listing not read yet.
 pub(crate) struct PartyRequests {
     folder: PathBuf,
-    party: PartyId,
+    party: ChannelPublicKey,
     private_key: ChannelPrivateKey,
     daemon_key: ChannelPublicKey,
     last_sequence: u64,
@@ -110,20 +110,18 @@ impl ChannelParty {
             ));
         }
         let folder = PathBuf::from(folder);
-        let party = std::process::id();
         let requests = folder.join(REQUESTS_FOLDER);
         let watch = FolderArrivalWait::watch(&requests)?;
         Ok(PartyStart::Joined(Box::new(Self {
             records: PartyRecords {
                 folder,
-                party,
-                keys: (private_key.clone(), public_key),
+                keys: (private_key.clone(), public_key.clone()),
                 daemon_key: daemon_key.clone(),
                 last_sequence: 0,
             },
             requests: PartyRequests {
                 folder: requests,
-                party,
+                party: public_key,
                 private_key,
                 daemon_key,
                 last_sequence: 0,
@@ -150,12 +148,20 @@ impl PartyRecords {
     /// write's error.
     pub(crate) fn send(&mut self, record: &PartyRecord) -> io::Result<()> {
         self.last_sequence += 1;
-        let context = record_context(Direction::ToDaemon, self.party, self.last_sequence);
-        let plaintext = Zeroizing::new(serde_json::to_vec(record).map_err(io::Error::other)?);
+        let context = record_context(Direction::ToDaemon, &self.keys.1, self.last_sequence);
+        let plaintext = Zeroizing::new(
+            if self.last_sequence == 1 {
+                let claim = ProcessClaim::local(std::process::id())?;
+                serde_json::to_vec(&(claim, record))
+            } else {
+                serde_json::to_vec(record)
+            }
+            .map_err(io::Error::other)?,
+        );
         let sealed = seal(&self.keys, &self.daemon_key, &context, &plaintext)?;
         write_record(
             &self.folder,
-            &record_name(self.party, self.last_sequence),
+            &record_name(&self.keys.1, self.last_sequence),
             &sealed,
         )
     }
@@ -205,7 +211,7 @@ impl PartyRequests {
         if sequence <= self.last_sequence {
             return Ok(None);
         }
-        let context = record_context(Direction::ToParty, party, sequence);
+        let context = record_context(Direction::ToParty, &party, sequence);
         let Some(plaintext) = open(&self.private_key, &self.daemon_key, &context, &sealed) else {
             return Ok(None);
         };

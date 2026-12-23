@@ -47,7 +47,7 @@ impl CommandChannel {
     /// The wrapper `wrapper` and every party under it, their processes pinned; `None` for a
     /// wrapper not admitted.
     pub fn read_command_parties(&self, wrapper: PartyId) -> Option<CommandParties> {
-        let parties = lock(&self.parties);
+        let parties = &lock(&self.parties).by_id;
         let wrapper_process = parties.get(&wrapper)?.process.clone();
         let mut nested: HashMap<_, _> = parties
             .iter()

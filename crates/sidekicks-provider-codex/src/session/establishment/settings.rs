@@ -18,12 +18,11 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, ResumeSessionParams, SessionToolServer, SubagentPolicy,
 };
+use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, build_conversation_command_environment,
 };
 use sidekicks_provider::wsl::GuestHome;
-use sidekicks_workspace::git::GIT_ENTRY_NAME;
-use sidekicks_workspace::git::worktree::reads::read_record_named_by;
 
 use crate::DESCRIPTOR;
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
@@ -63,6 +62,24 @@ pub(super) struct CodexComposedSettings {
     pub(super) guest: Option<Arc<GuestHome>>,
     pub(super) thread_settings: CodexThreadSettings,
     pub(super) step_bound: Option<SafeInt<1>>,
+}
+
+/// Reads a checkout's Git protections for both a fresh profile and a refresh. Fails with the
+/// working directory setting if the filesystem cannot answer.
+pub(super) async fn read_git_paths(
+    working: &Path,
+    common: Option<&Path>,
+    guest: Option<&GuestHome>,
+) -> Result<Option<ProtectedGitNames>, CodexError> {
+    ProtectedGitNames::read(working, common, guest)
+        .await
+        .map_err(|error| {
+            config_error(
+                "workingDirectory",
+                "the checkout's protected Git paths",
+                error,
+            )
+        })
 }
 
 impl CodexSessionEstablishment {
@@ -131,29 +148,12 @@ impl CodexSessionEstablishment {
             }),
         )
         .await?;
-        let worktree_record = if context.git_common_folder.is_some() {
-            let git_entry = guest
-                .map_or_else(
-                    || context.working_directory.clone(),
-                    |guest| guest.host_path(&context.working_directory),
-                )
-                .join(GIT_ENTRY_NAME);
-            read_record_named_by(&git_entry)
-                .await
-                .map_err(|error| {
-                    config_error("workingDirectory", "the worktree's own git folder", error)
-                })?
-                .map(|path| {
-                    if guest.is_some()
-                        && let Some(location) = sidekicks_platforms::distribution_of(&path)
-                    {
-                        return std::path::PathBuf::from(location.linux_path);
-                    }
-                    path
-                })
-        } else {
-            None
-        };
+        let git = read_git_paths(
+            &context.working_directory,
+            context.git_common_folder.as_deref(),
+            context.guest.as_deref(),
+        )
+        .await?;
         // The account's own Codex home is the commands' too.
         let codex_home = guest
             .and_then(|guest| guest.account.as_ref())
@@ -214,8 +214,7 @@ impl CodexSessionEstablishment {
             profile_folders: CodexProfileFolders {
                 profile_id: CodexProfileId::new()?,
                 working_directory: context.working_directory,
-                git_common_folder: context.git_common_folder,
-                worktree_record,
+                git,
                 // Codex denies a folder's whole tree and a file alike by its path.
                 deny_paths: credential_policy
                     .deny_paths

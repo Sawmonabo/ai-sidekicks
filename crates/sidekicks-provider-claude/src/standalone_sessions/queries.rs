@@ -74,6 +74,7 @@ impl TerminalSessionQueries for ClaudeDriver {
                 None,
                 None,
                 ClaudePreApprovals::DenyRulesOnly(&denies),
+                None,
             )
             .map_err(internal)?;
             let executable =

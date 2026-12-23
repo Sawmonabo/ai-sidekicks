@@ -114,6 +114,8 @@ pub enum Request {
         /// The driver supplying the endpoint.
         provider: ProviderId,
     },
+    /// Inspect or sweep a sandbox's Git paths on this distribution's disk.
+    GitFolder,
     /// A local command channel or a request to a wrapper it has admitted.
     Commands,
     /// Read the service socket while holding its provider's optional start lock.
@@ -256,6 +258,7 @@ pub async fn serve(
                 .ok_or(io::ErrorKind::Unsupported)?;
             serve(stream).await
         }
+        Request::GitFolder => crate::git_folder::distribution::serve(stream).await,
         Request::Commands => crate::command::channel::guest::serve(spawner, stream).await,
         Request::ServiceSocket { socket, lock } => socket::inspect(&socket, lock, stream).await,
         Request::Listen => loopback::listen(stream).await,

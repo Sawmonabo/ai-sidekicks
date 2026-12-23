@@ -465,8 +465,12 @@ mod tests {
         let folders = CodexProfileFolders {
             profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/app-feature"),
-            git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
-            worktree_record: None,
+            git: Some(
+                sidekicks_provider::git_folder::protected_set::ProtectedGitNames::test_worktree(
+                    &PathBuf::from("/work/app-feature"),
+                    &Path::new(REPOSITORY).join(".git"),
+                ),
+            ),
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
@@ -657,8 +661,12 @@ mod tests {
         let folders = CodexProfileFolders {
             profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/app-feature"),
-            git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
-            worktree_record: None,
+            git: Some(
+                sidekicks_provider::git_folder::protected_set::ProtectedGitNames::test_worktree(
+                    &PathBuf::from("/work/app-feature"),
+                    &Path::new(REPOSITORY).join(".git"),
+                ),
+            ),
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),

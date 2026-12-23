@@ -9,7 +9,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::port::running_command_publisher::{
-    ProviderCommandEnd, RunningCommandPublisher,
+    ProviderCommandEnd, ProviderCommandOutcome, RunningCommandPublisher,
 };
 use sidekicks_std::mutex_lock::lock;
 
@@ -23,7 +23,8 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 /// process: stopped by Claude Code, as a task of a process that ended is.
 const STOPPED_BY_PROVIDER: ProviderCommandEnd = ProviderCommandEnd {
     exit_code: None,
-    is_stopped_by_provider: true,
+    outcome: Some(ProviderCommandOutcome::Stopped),
+    duration_ms: None,
     summary: None,
 };
 

@@ -15,16 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::{PinnedProcess, Spawner, entry_identity, find_process_mount};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
-use sidekicks_workspace::git::worktree::reads::read_record_named_by;
+use sidekicks_workspace::git::worktree::reads::own_worktree_record;
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
+use crate::git_folder::distribution::{self, DeferredSweep};
 use crate::git_folder::leftovers::{
     LeftoverOutcome, RecordedEntry, leftover_paths, read_entry_facts, sweep_entry,
 };
@@ -38,6 +40,9 @@ use crate::process_registry::ProviderProcessListener;
 /// Why a session's start record was not taken or a folder's sweep did not finish.
 #[derive(Debug, thiserror::Error)]
 pub enum GitFolderSweepError {
+    /// The service inside the distribution could not finish the operation.
+    #[error("the distribution could not inspect or sweep Git paths")]
+    Distribution(#[from] io::Error),
     /// A name could not be read, made or removed.
     #[error("a name in the git folder could not be read, made or removed: {}", path.display())]
     Entry {
@@ -78,6 +83,7 @@ pub struct GitFolderSweep {
 
 // What a sweep reads and writes, and which processes hold which common folder.
 struct SweepState {
+    spawner: Spawner,
     reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     // Held across a record's taking and a sweep, so neither runs while the other changes a folder.
@@ -93,21 +99,29 @@ struct FolderHolds {
     session_folders: HashMap<SessionId, SessionFolders>,
     process_holds: HashMap<SessionId, (u64, PathBuf)>,
     recorded_checkouts: HashSet<SessionFolders>,
+    deferred_sweeps: HashSet<PathBuf>,
 }
 
-// Where one session works.
+/// Where one session works.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct SessionFolders {
-    working_directory: PathBuf,
-    git_common_folder: PathBuf,
+pub(super) struct SessionFolders {
+    /// The root of the session's checkout.
+    pub(super) working_directory: PathBuf,
+    /// The folder shared by all checkouts.
+    pub(super) git_common_folder: PathBuf,
 }
 
 impl GitFolderSweep {
     /// The sweep over the daemon's store, its sweeps run on the runtime it is built in. Panics when
     /// built outside a tokio runtime.
-    pub fn new(reads: Arc<DatabaseReadPool>, writer: Arc<DatabaseWriter>) -> Self {
+    pub fn new(
+        spawner: Spawner,
+        reads: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
+    ) -> Self {
         Self {
             state: Arc::new(SweepState {
+                spawner,
                 reads,
                 writer,
                 folder_work: tokio::sync::Mutex::new(()),
@@ -162,7 +176,7 @@ impl GitFolderSweep {
             }
         };
         for folder in folders {
-            self.state.sweep_if_unheld(&folder).await;
+            self.state.sweep_or_defer(folder).await;
         }
     }
 
@@ -187,7 +201,7 @@ impl GitFolderSweep {
     fn sweep_later(&self, folder: PathBuf) {
         let state = Arc::clone(&self.state);
         self.runtime.spawn(async move {
-            state.sweep_if_unheld(&folder).await;
+            state.sweep_or_defer(folder).await;
         });
     }
 }
@@ -257,71 +271,93 @@ impl SweepState {
         if lock(&self.holds).recorded_checkouts.contains(folders) {
             return Ok(());
         }
-        let worktree_record = read_worktree_record(folders).await?;
-        let paths = leftover_paths(
-            git_common_folder,
-            worktree_record.as_deref(),
-            &folders.working_directory,
-        );
-        let entries = tokio::task::spawn_blocking(move || {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let read = read_entry_facts(&path);
-                    match read {
-                        Ok(facts_at_start) => Ok(RecordedEntry {
-                            path,
-                            facts_at_start,
-                        }),
-                        Err(error) => Err(GitFolderSweepError::Entry { path, error }),
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await??;
+        let (entries, guest) = match distribution::guest(git_common_folder)? {
+            Some((place, common)) => {
+                let (entries, stream) = distribution::inspect(
+                    &self.spawner,
+                    &place,
+                    common,
+                    &folders.working_directory,
+                )
+                .await?;
+                (entries, Some(stream))
+            }
+            None => (read_entries(folders).await?, None),
+        };
         let statements = entries
             .iter()
             .map(|entry| record_start_entry(git_common_folder, entry))
             .collect();
         self.writer.write(statements).await?;
-        let submodule_folder = git_common_folder.join(SUBMODULE_FOLDER_NAME);
-        tokio::task::spawn_blocking(move || {
-            let made = std::fs::create_dir(&submodule_folder);
-            match made {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(GitFolderSweepError::Entry {
-                    path: submodule_folder,
-                    error,
-                }),
-            }
-        })
-        .await??;
+        if let Some(mut stream) = guest {
+            // Only now may the guest create a directory that the sweep will remove again.
+            stream.reply(&()).await?;
+            stream.read_reply::<()>().await?;
+        } else {
+            make_modules(git_common_folder).await?;
+        }
         lock(&self.holds).recorded_checkouts.insert(folders.clone());
         Ok(())
     }
 
-    // Sweeps `folder` where no process holds it, a failure logged.
-    async fn sweep_if_unheld(&self, folder: &Path) {
-        let _folder_work = self.folder_work.lock().await;
-        if lock(&self.holds).is_held(folder) {
+    // Wait for mounts or a sleeping distribution without holding the database, the folder lock
+    // or daemon startup. One waiter per folder rechecks the whole set after each change.
+    async fn sweep_or_defer(self: &Arc<Self>, folder: PathBuf) {
+        let Some(mut deferred) = self.sweep_if_unheld(&folder).await else {
+            return;
+        };
+        if !lock(&self.holds).deferred_sweeps.insert(folder.clone()) {
             return;
         }
-        if let Err(error) = self.sweep_folder(folder).await {
-            tracing::warn!(
-                git_common_folder = %folder.display(),
-                error = &error as &(dyn Error + 'static),
-                "a git folder's leftovers were not all removed"
-            );
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let ready = deferred.wait().await;
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(error) = ready {
+                    tracing::warn!(%error, "could not wait to resume a Git folder sweep");
+                    lock(&state.holds).deferred_sweeps.remove(&folder);
+                    return;
+                }
+                let Some(next) = state.sweep_if_unheld(&folder).await else {
+                    lock(&state.holds).deferred_sweeps.remove(&folder);
+                    return;
+                };
+                deferred = next;
+            }
+        });
+    }
+
+    // Sweeps where no provider holds the folder, returning a holder to wait on if still mounted.
+    async fn sweep_if_unheld(&self, folder: &Path) -> Option<DeferredSweep> {
+        let _folder_work = self.folder_work.lock().await;
+        if lock(&self.holds).is_held(folder) {
+            return None;
+        }
+        match self.sweep_folder(folder).await {
+            Ok(holding) => holding,
+            Err(error) => {
+                tracing::warn!(
+                    git_common_folder = %folder.display(),
+                    error = &error as &(dyn Error + 'static),
+                    "a git folder's leftovers were not all removed"
+                );
+                None
+            }
         }
     }
 
     // Removes what the record of `folder` lets go, inner names first, then forgets the record;
     // a folder with no record removes nothing and is logged. A record any of whose removals
     // failed is kept, so the next start tries again. The caller holds the folder work.
-    async fn sweep_folder(&self, folder: &Path) -> Result<(), GitFolderSweepError> {
+    async fn sweep_folder(
+        &self,
+        folder: &Path,
+    ) -> Result<Option<DeferredSweep>, GitFolderSweepError> {
         let read_folder = folder.to_path_buf();
-        let mut record = self
+        let record = self
             .reads
             .read(ReadLength::Short, move |connection| {
                 read_start_record(connection, &read_folder).map_err(StartRecordReadError::from)
@@ -332,49 +368,132 @@ impl SweepState {
                 git_common_folder = %folder.display(),
                 "a git folder has no start record, so nothing a sandbox left in it is removed"
             );
-            return Ok(());
+            return Ok(None);
         }
-        record.sort_by_key(|entry| Reverse(entry.path.components().count()));
-        let swept_folder = folder.to_path_buf();
-        let failures = tokio::task::spawn_blocking(move || {
-            let mut failures = Vec::new();
-            for entry in record {
-                match sweep_entry(&entry, &swept_folder) {
-                    Ok(LeftoverOutcome::NotLeftover) => tracing::debug!(
-                        path = %entry.path.display(),
-                        "a leftover's name holds content, so it is kept"
-                    ),
-                    Ok(
-                        LeftoverOutcome::ExistedAtStart
-                        | LeftoverOutcome::Gone
-                        | LeftoverOutcome::Removed,
-                    ) => {}
-                    Err(error) => failures.push(GitFolderSweepError::Entry {
-                        path: entry.path,
-                        error,
-                    }),
-                }
+        let mounted = match distribution::guest(folder)? {
+            Some((place, common)) => {
+                distribution::sweep(&self.spawner, &place, common, record).await?
             }
-            failures
-        })
-        .await?;
-        let mut failures = failures.into_iter();
-        let Some(first_failure) = failures.next() else {
+            None => sweep_entries(folder.to_owned(), record)
+                .await?
+                .map(DeferredSweep::Local),
+        };
+        if mounted.is_none() {
             self.writer.write(vec![forget_start_record(folder)]).await?;
             lock(&self.holds)
                 .recorded_checkouts
                 .retain(|recorded| recorded.git_common_folder != folder);
-            return Ok(());
-        };
-        // The caller logs the first; every other is logged here.
-        for later in failures {
-            tracing::warn!(
-                error = &later as &(dyn Error + 'static),
-                "a git folder's leftover was not removed"
-            );
         }
-        Err(first_failure)
+        Ok(mounted)
     }
+}
+
+/// Reads the original entries in the filesystem that owns the checkout.
+pub(super) async fn read_entries(
+    folders: &SessionFolders,
+) -> Result<Vec<RecordedEntry>, GitFolderSweepError> {
+    let git_common_folder = folders.git_common_folder.as_path();
+    let worktree_record = read_worktree_record(folders).await?;
+    let paths = leftover_paths(
+        git_common_folder,
+        worktree_record.as_deref(),
+        &folders.working_directory,
+    );
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let read = read_entry_facts(&path);
+                match read {
+                    Ok(facts_at_start) => Ok(RecordedEntry {
+                        path,
+                        facts_at_start,
+                    }),
+                    Err(error) => Err(GitFolderSweepError::Entry { path, error }),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await?
+}
+
+/// Creates the directory for the protected submodule mount once the start record is durable.
+pub(super) async fn make_modules(git_common_folder: &Path) -> Result<(), GitFolderSweepError> {
+    let submodule_folder = git_common_folder.join(SUBMODULE_FOLDER_NAME);
+    tokio::task::spawn_blocking(move || {
+        let made = std::fs::create_dir(&submodule_folder);
+        match made {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && entry_identity(&submodule_folder).is_ok_and(|entry| entry.is_folder) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(GitFolderSweepError::Entry {
+                path: submodule_folder,
+                error,
+            }),
+        }
+    })
+    .await?
+}
+
+/// Removes recorded placeholders, or returns a process whose mounts must be released first.
+pub(super) async fn sweep_entries(
+    swept_folder: PathBuf,
+    mut record: Vec<RecordedEntry>,
+) -> Result<Option<PinnedProcess>, GitFolderSweepError> {
+    record.sort_by_key(|entry| Reverse(entry.path.components().count()));
+    tokio::task::spawn_blocking(move || {
+        let paths = record
+            .iter()
+            .filter(|entry| entry.facts_at_start.is_none())
+            .map(|entry| entry.path.as_path())
+            .chain(std::iter::once(swept_folder.as_path()));
+        // A provider exit says nothing about an orphan's mounts or another sandbox. Removing
+        // a mount target can detach it there, so retain the record while it may still be bound.
+        if let Some(process) =
+            find_process_mount(paths).map_err(|error| GitFolderSweepError::Entry {
+                path: swept_folder.clone(),
+                error,
+            })?
+        {
+            tracing::debug!(folder = %swept_folder.display(), "a sandbox still holds a mount");
+            return Ok::<_, GitFolderSweepError>(Some(process));
+        }
+        let mut failures = Vec::new();
+        for entry in record {
+            match sweep_entry(&entry, &swept_folder) {
+                Ok(LeftoverOutcome::NotLeftover) => tracing::debug!(
+                    path = %entry.path.display(),
+                    "a leftover's name holds content, so it is kept"
+                ),
+                Ok(
+                    LeftoverOutcome::ExistedAtStart
+                    | LeftoverOutcome::Gone
+                    | LeftoverOutcome::Removed,
+                ) => {}
+                Err(error) => failures.push(GitFolderSweepError::Entry {
+                    path: entry.path,
+                    error,
+                }),
+            }
+        }
+        let mut failures = failures.into_iter();
+        if let Some(first) = failures.next() {
+            // The caller logs the first failure.
+            for later in failures {
+                tracing::warn!(
+                    error = &later as &(dyn Error + 'static),
+                    "a git folder's leftover was not removed"
+                );
+            }
+            return Err(first);
+        }
+        Ok(None)
+    })
+    .await?
 }
 
 impl FolderHolds {
@@ -401,7 +520,7 @@ async fn read_worktree_record(
     match checkout {
         Ok(SessionCheckout::RepositoryCheckout) => Ok(None),
         Ok(SessionCheckout::LinkedWorktree) => {
-            read_record_named_by(&git_entry)
+            own_worktree_record(&git_entry, &folders.git_common_folder)
                 .await
                 .map_err(|error| GitFolderSweepError::Entry {
                     path: git_entry,

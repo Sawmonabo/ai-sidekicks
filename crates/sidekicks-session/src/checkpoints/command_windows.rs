@@ -31,6 +31,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::command_capture::{
     CommandCapture as CheckoutCapture, CommandCaptureService,
@@ -60,6 +61,7 @@ mod close;
 mod comparison;
 pub(super) mod inspection;
 pub(super) mod large;
+mod operations;
 mod recovery;
 pub mod versions;
 
@@ -69,11 +71,13 @@ pub(crate) mod test_fixture;
 /// The statements the command windows prepare on a pooled connection: the run's checkout, the
 /// session's working folder, its newest checkpoint, the paths a checkpoint records, the session's
 /// current shadows, a window's shadows, the session's unused shadows, its folders on other volumes,
-/// and the windows still open.
-pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 9;
+/// the windows still open and the session's permission level.
+pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 10;
 
 /// What [`CommandWindows`] is built from.
 pub struct CommandWindowsDeps {
+    /// Posts operations observed in the main checkout to the session's conversation.
+    pub appender: Arc<SessionEventAppender>,
     /// The short-lived paths a file trigger matches to the agent step that wrote them.
     pub file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
     /// The daemon's read pool, sized with [`COMMAND_WINDOWS_STATEMENT_CAPACITY`].
@@ -109,6 +113,7 @@ pub struct CommandWindows {
 
 /// What every window's work shares.
 struct WindowRecorder {
+    operations: operations::OperationNotices,
     file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
@@ -135,6 +140,7 @@ struct WindowRecorder {
 
 /// One open window, as its close reads it.
 struct OpenWindow {
+    observed: Option<operations::ObservedCheckout>,
     writes: sidekicks_workflow::engine::files::CommandWrites,
     session_id: SessionId,
     checkpoint_id: SnapshotId,
@@ -158,6 +164,7 @@ struct BeforeCapture {
 /// Where a window's command runs, or why no window opens.
 enum WindowPlace {
     Found {
+        main_checkout: Option<operations::CheckoutPaths>,
         run_id: RunId,
         checkpoint_id: SnapshotId,
         checkout: RunCheckout,
@@ -190,6 +197,7 @@ impl CommandWindows {
     /// The windows over `deps`, with no window open and no session failed.
     pub fn new(deps: CommandWindowsDeps) -> Self {
         let CommandWindowsDeps {
+            appender,
             file_writes,
             pool,
             writer,
@@ -199,6 +207,7 @@ impl CommandWindows {
         } = deps;
         Self {
             recorder: Arc::new(WindowRecorder {
+                operations: operations::OperationNotices::new(appender),
                 file_writes,
                 pool,
                 writer,
@@ -403,12 +412,13 @@ impl WindowRecorder {
                 read_window_place(reader, session_id, apart_run)
             })
             .await;
-        let (checkpoint_id, checkout, run_id) = match found {
+        let (checkpoint_id, checkout, run_id, main_checkout) = match found {
             Ok(WindowPlace::Found {
+                main_checkout,
                 checkpoint_id,
                 checkout,
                 run_id,
-            }) => (checkpoint_id, checkout, run_id),
+            }) => (checkpoint_id, checkout, run_id, main_checkout),
             Ok(WindowPlace::Refused(refusal)) => {
                 return Err(CommandWindowOpenError::Refused(refusal));
             }
@@ -462,9 +472,14 @@ impl WindowRecorder {
                 checkout_real_path: capture.checkout_real_path,
             }
         });
+        let observed = self
+            .operations
+            .open(session_id, run_id, main_checkout)
+            .await;
         lock(&self.open_windows).insert(
             window_id,
             OpenWindow {
+                observed,
                 writes: self
                     .file_writes
                     .agent_command(run_id, checkout.checkout_root.clone()),
@@ -699,6 +714,7 @@ fn read_window_place(
     Ok(
         match read_command_checkout(reader, session_id, RunContextKey::from(run_id))? {
             Some(checkout) => WindowPlace::Found {
+                main_checkout: operations::main_checkout(reader, session_id, &checkout),
                 run_id,
                 checkpoint_id: checkpoint.checkpoint_id,
                 checkout,

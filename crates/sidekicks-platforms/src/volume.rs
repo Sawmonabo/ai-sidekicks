@@ -9,6 +9,14 @@ use std::str::FromStr;
 
 use crate::run_folder::RUN_FOLDER_NAME;
 
+/// These platforms do not create per-command mount namespaces.
+#[cfg(not(target_os = "linux"))]
+pub fn find_process_mount<'a>(
+    _paths: impl Iterator<Item = &'a Path>,
+) -> io::Result<Option<crate::PinnedProcess>> {
+    Ok(None)
+}
+
 /// Refuses a mount at or below a real folder before moving or removing its contents.
 /// Windows volume mount points are junctions, which the tree remover never follows.
 pub fn check_no_nested_mounts(folder: &Path) -> io::Result<()> {

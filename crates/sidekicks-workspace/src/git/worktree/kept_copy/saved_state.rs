@@ -23,6 +23,7 @@ use tokio::task::JoinError;
 use crate::git::GITLINK_MODE;
 use crate::git::cat_file::{BatchRecord, CatFileAnswerError, object_lines, read_batch_records};
 use crate::git::index_objects::read_stage_entry;
+use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
 use crate::git::process::{CONFIG_UNSET_EXIT_CODE, GitCall, GitError, GitRunner, background_read};
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_REF_STORE_ENTRY};
@@ -52,9 +53,6 @@ const REF_STORE_HEAD_STUB: &[u8] = b"ref: refs/heads/.invalid\n";
 
 // A record's file naming HEAD: a commit's id while detached, else the ref it is on.
 const HEAD_FILE_NAME: &str = "HEAD";
-
-// The record's rebase folders, the merge backend's first.
-const REBASE_FOLDER_NAMES: [&str; 2] = ["rebase-merge", "rebase-apply"];
 
 /// Why a read or a keep of the saved state failed.
 #[derive(Debug, thiserror::Error)]
@@ -626,7 +624,7 @@ pub(crate) async fn read_state_pins(
     pins.set(KeptPin::OrigHead, orig_head);
     pins.set(
         KeptPin::MergeHead,
-        read_first_object_id(&record_folder.join("MERGE_HEAD")).await?,
+        read_first_object_id(&record_folder.join(MERGE_HEAD)).await?,
     );
     if let Some(rebase_folder) = read_rebase_folder(record_folder).await? {
         let rebase_folder = record_folder.join(rebase_folder);

@@ -713,8 +713,7 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
         profile_folders: CodexProfileFolders {
             profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/repository"),
-            git_common_folder: None,
-            worktree_record: None,
+            git: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),

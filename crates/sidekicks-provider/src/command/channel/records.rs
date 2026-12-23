@@ -373,6 +373,7 @@ impl RecordFollower {
                 }
             }
             PartyRecord::Asking {} => {
+                send_request(&self.channel, party, &DaemonRequest::Acknowledged {}).await;
                 let prompt = received.first_argument.and_then(NonEmptyText::new);
                 let channel = Arc::clone(&self.channel);
                 // The askpass is forgotten once its process ends, after it read its answer.

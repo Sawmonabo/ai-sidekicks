@@ -11,9 +11,10 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::wsl::process_path;
 use sidekicks_provider::command::channel::REQUESTS_FOLDER;
+use sidekicks_provider::git_folder::protected_set::{ProtectedGitNames, SessionCheckout};
 use sidekicks_std::random_hex::random_hex;
-use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use sidekicks_workspace::git::worktree::reads::{
     RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
 };
@@ -167,12 +168,8 @@ pub(crate) struct CodexProfileFolders {
     pub(crate) profile_id: CodexProfileId,
     /// The conversation's working folder: its worktree, absolute.
     pub(crate) working_directory: PathBuf,
-    /// The repository's git folder, absolute: the common one for a linked worktree. `None`
-    /// outside a repository.
-    pub(crate) git_common_folder: Option<PathBuf>,
-    /// A linked worktree's own record under the common git folder, absolute, which holds its own
-    /// `HEAD`, `index` and `FETCH_HEAD`. `None` in the repository's own checkout and outside one.
-    pub(crate) worktree_record: Option<PathBuf>,
+    /// The checkout's Git paths, absent outside a repository.
+    pub(crate) git: Option<ProtectedGitNames>,
     /// The credential paths no level may read, absolute.
     pub(crate) deny_paths: Vec<PathBuf>,
     /// The denies of the profile the person's own Codex settings select, which every level below
@@ -224,10 +221,10 @@ pub(crate) struct CodexDaemonPermissionConfig {
 /// repository.
 pub(crate) fn codex_repository_root(folders: &CodexProfileFolders) -> &Path {
     folders
-        .git_common_folder
-        .as_deref()
-        .map_or(folders.working_directory.as_path(), |git_common_folder| {
-            git_common_folder.parent().unwrap_or(git_common_folder)
+        .git
+        .as_ref()
+        .map_or(folders.working_directory.as_path(), |git| {
+            git.common_folder.parent().unwrap_or(&git.common_folder)
         })
 }
 
@@ -494,44 +491,52 @@ pub(crate) fn insert_personal_deny(
     }
 }
 
-/// The per-repository entries at Sandboxed: the git folder is writable so a commit lands without
-/// asking, while its `hooks` and `config`, and a linked worktree's `.git` pointer, stay read-only,
-/// so no agent plants a hook or repoints the hooks path. A linked worktree's own record is
-/// writable by an entry of its own, which outranks the read-only mount Codex gives the folder the
-/// pointer names, while the record's links back to the repository and its settings stay read-only.
+// A linked checkout writes shared Git data and its own record. The common folder itself
+// stays read-only, so a command cannot start an operation in the person's checkout.
 fn compose_repository_entries(folders: &CodexProfileFolders) -> Vec<(String, CodexPathAccess)> {
-    let Some(git_common_folder) = folders.git_common_folder.as_deref() else {
+    let Some(git) = &folders.git else {
         return Vec::new();
     };
-    let pointer = folders.working_directory.join(GIT_ENTRY_NAME);
-    let mut entries = vec![
-        (compose_path_key(git_common_folder), CodexPathAccess::Write),
-        (
-            compose_path_key(&git_common_folder.join("hooks")),
-            CodexPathAccess::Read,
-        ),
-        (
-            compose_path_key(&git_common_folder.join("config")),
-            CodexPathAccess::Read,
-        ),
-    ];
-    // In a plain checkout the `.git` folder is the git folder itself and stays writable.
-    if pointer != git_common_folder {
-        entries.push((compose_path_key(&pointer), CodexPathAccess::Read));
-    }
-    if let Some(worktree_record) = folders.worktree_record.as_deref() {
-        entries.push((compose_path_key(worktree_record), CodexPathAccess::Write));
-        for name in [
-            RECORD_COMMONDIR_FILE_NAME,
-            RECORD_GITDIR_FILE_NAME,
-            WORKTREE_CONFIG_FILE_NAME,
-        ] {
-            entries.push((
-                compose_path_key(&worktree_record.join(name)),
-                CodexPathAccess::Read,
-            ));
+    let mut entries = Vec::new();
+    match git.checkout {
+        SessionCheckout::RepositoryCheckout => {
+            entries.push((compose_path_key(&git.common_folder), CodexPathAccess::Write));
+        }
+        SessionCheckout::LinkedWorktree => {
+            entries.push((compose_path_key(&git.common_folder), CodexPathAccess::Read));
+            entries.push((process_path(&git.pointer), CodexPathAccess::Read));
+            entries.extend(
+                git.shared_writable_folders
+                    .iter()
+                    .map(|path| (process_path(path), CodexPathAccess::Write)),
+            );
+            if let Some(record) = git.worktree_record.as_deref() {
+                entries.push((process_path(record), CodexPathAccess::Write));
+                for name in [
+                    RECORD_COMMONDIR_FILE_NAME,
+                    RECORD_GITDIR_FILE_NAME,
+                    WORKTREE_CONFIG_FILE_NAME,
+                ] {
+                    entries.push((process_path(&record.join(name)), CodexPathAccess::Read));
+                }
+            }
         }
     }
+    // Missing files beneath a writable folder need an explicit deny in Codex. A read
+    // grant alone can leave the parent writable at that name.
+    let denied = [
+        git.attributes_file.as_path(),
+        git.grafts_file.as_path(),
+        git.alternates_file.as_path(),
+    ];
+    entries.extend(git.protected_paths().map(|path| {
+        let access = if denied.contains(&path) {
+            CodexPathAccess::Deny
+        } else {
+            CodexPathAccess::Read
+        };
+        (process_path(path), access)
+    }));
     entries
 }
 
@@ -572,8 +577,15 @@ mod tests {
         CodexProfileFolders {
             profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: working_directory.to_path_buf(),
-            git_common_folder: Some(PathBuf::from("/work/repo/.git")),
-            worktree_record: Some(PathBuf::from(WORKTREE_RECORD)),
+            git: Some({
+                let mut git =
+                    sidekicks_provider::git_folder::protected_set::ProtectedGitNames::test_worktree(
+                        working_directory,
+                        Path::new("/work/repo/.git"),
+                    );
+                git.worktree_record = Some(PathBuf::from(WORKTREE_RECORD));
+                git
+            }),
             deny_paths,
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
@@ -650,15 +662,30 @@ mod tests {
         let name = compose_codex_profile_name(PermissionLevel::Sandboxed, &without_denies);
         let filesystem = &config.permissions[&name].filesystem;
         let worktree_record = PathBuf::from(WORKTREE_RECORD);
-        for writable in [&git_common_folder, &worktree_record] {
+        for writable in [
+            git_common_folder.join("objects"),
+            git_common_folder.join("refs"),
+            git_common_folder.join("logs"),
+            git_common_folder.join("info"),
+            worktree_record.clone(),
+        ] {
             assert_eq!(
-                filesystem[&key(writable)],
+                filesystem[&key(&writable)],
                 plain(CodexPathAccess::Write),
                 "sandboxed commands cannot write {}",
                 writable.display()
             );
         }
+        for denied in [
+            git_common_folder.join("info/attributes"),
+            git_common_folder.join("info/grafts"),
+            git_common_folder.join("objects/info/alternates"),
+        ] {
+            assert_eq!(filesystem[&key(&denied)], plain(CodexPathAccess::Deny));
+        }
         for protected in [
+            git_common_folder.clone(),
+            git_common_folder.join("modules"),
             git_common_folder.join("hooks"),
             git_common_folder.join("config"),
             worktree_directory.join(".git"),

@@ -135,7 +135,7 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
     )
     .await;
     // The wrapper's start is acknowledged and answered `Go`, so the stop is the third request.
-    let written_requests = || sent_requests(&channel.channel, &keys, party);
+    let written_requests = || sent_requests(&channel.channel, &keys);
     poll_until(|| written_requests().len(), |written| *written == 2).await;
     // From here the clock moves only once nothing can run, so the hold cannot run out before the
     // poll below, and a terminate passed on at once reaches the executor before it.

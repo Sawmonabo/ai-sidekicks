@@ -129,6 +129,7 @@ mod pipe_reader;
 #[cfg(unix)]
 mod posix;
 mod powershell_literal;
+mod process_claim;
 mod process_containment;
 mod process_identity;
 mod process_start;
@@ -260,6 +261,8 @@ pub use linux::memory::process_footprint;
 pub use linux::memory::{
     available_memory, read_process_peak_bytes, turn_off_transparent_huge_pages,
 };
+#[cfg(target_os = "linux")]
+pub use linux::mount_info::find_process_mount;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use linux::pinned_process::this_process;
 #[cfg(target_os = "linux")]
@@ -536,6 +539,7 @@ pub use posix::volume_folder::is_owned_by_user;
 #[cfg(unix)]
 pub use posix::xdg_data_folders::XDG_DEFAULT_DATA_FOLDERS;
 pub use powershell_literal::quote_powershell_literal;
+pub use process_claim::ProcessClaim;
 #[cfg(any(test, feature = "test-support"))]
 pub use process_containment::CAN_TAKE_IN_ORPHANS;
 pub use process_containment::{
@@ -622,6 +626,8 @@ pub use test_program::{harness_test_name, pass_through_start, terminal_taking_st
 pub use tool_memory_cap::{ToolMemoryCap, limit_tool_memory, tool_memory_cap_enforceable};
 #[cfg(not(target_os = "linux"))]
 pub use user_namespace::can_create_user_namespace;
+#[cfg(not(target_os = "linux"))]
+pub use volume::find_process_mount;
 pub use volume::{
     NotAVolumeId, Volume, VolumeId, VolumeIdentity, check_no_nested_mounts, create_volume_folder,
     read_volume_identity, volume_user_folder_name,

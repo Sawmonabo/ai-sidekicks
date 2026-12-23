@@ -29,6 +29,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::background_work::{BackgroundWorkForms, plain_background_work_forms};
 use sidekicks_provider::driver::session_control::SubagentPolicy;
+use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::pricing::receiver::bearers::TelemetryBearer;
 use sidekicks_provider::run::posture::{CredentialDenyPath, CredentialDenyPathKind};
@@ -303,21 +304,21 @@ impl ClaudeSpawnSettings {
             .permissions
             .as_ref()
             .map_or_default(|permissions| permissions.deny.clone());
-        let is_sandboxed = matches!(start_permissions.sandbox, Some(ClaudeSandboxSend::On(_)));
-        let sandbox = is_sandboxed.then(|| {
-            let git_folder = legs.git_common_folder.as_deref();
-            let git_roots: Vec<FilesystemPath> = posture
-                .map_or_default(ExecutionPosture::writable_roots)
-                .iter()
-                .filter(|root| git_folder == Some(Path::new(root.as_str())))
-                .cloned()
-                .collect();
-            compose_claude_sandbox_settings(
-                &git_roots,
-                legs.command_channel.as_deref(),
-                &legs.memory_folders,
-            )
-        });
+        let sandbox = match &start_permissions.sandbox {
+            Some(ClaudeSandboxSend::On(sandbox)) => {
+                let mut held = sandbox.clone();
+                held.filesystem.allow_write.retain(|root| {
+                    let path = Path::new(root);
+                    legs.git_common_folder.as_deref() == Some(path)
+                        || legs
+                            .command_channel
+                            .as_ref()
+                            .is_some_and(|channel| channel.folder() == path)
+                });
+                Some(held)
+            }
+            Some(ClaudeSandboxSend::Off | ClaudeSandboxSend::Removed) | None => None,
+        };
         self.permissions = Some(ClaudePermissionsDocument {
             allow: Vec::new(),
             deny: deny.clone(),
@@ -509,13 +510,19 @@ pub(crate) fn compose_claude_start_permissions(
     posture: Option<&ExecutionPosture>,
     command_channel: Option<&ClaudeCommandChannel>,
     pre_approvals: ClaudePreApprovals<'_>,
+    git: Option<&ProtectedGitNames>,
 ) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
     let writable_roots = posture.map_or_default(ExecutionPosture::writable_roots);
     let level = posture.map(ExecutionPosture::permission_level);
     let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
     let sandbox = match pre_approvals {
         ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed)).then(|| {
-            compose_claude_sandbox_settings(writable_roots, command_channel, request.memory_folders)
+            compose_claude_sandbox_settings(
+                writable_roots,
+                command_channel,
+                request.memory_folders,
+                git,
+            )
         }),
         // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
         ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {
@@ -653,6 +660,7 @@ pub(crate) fn compose_claude_sandbox_settings(
     writable_roots: &[FilesystemPath],
     command_channel: Option<&ClaudeCommandChannel>,
     memory_folders: &[PathBuf],
+    git: Option<&ProtectedGitNames>,
 ) -> ClaudeSandboxSettings {
     let folder_text = |folder: &Path| folder.to_string_lossy().into_owned();
     ClaudeSandboxSettings {
@@ -671,6 +679,11 @@ pub(crate) fn compose_claude_sandbox_settings(
                 .map(|channel| folder_text(&channel.requests_folder()))
                 .into_iter()
                 .chain(memory_folders.iter().map(|folder| folder_text(folder)))
+                .chain(
+                    git.into_iter()
+                        .flat_map(ProtectedGitNames::protected_paths)
+                        .map(sidekicks_platforms::wsl::process_path),
+                )
                 .collect(),
         },
     }

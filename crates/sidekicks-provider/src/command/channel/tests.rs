@@ -13,9 +13,9 @@ use super::test_support::{
     open_channel_bound_to, own_party_test, party_command, ready_parties, sealed, sent_requests,
 };
 use super::{
-    AdmittedParty, ChannelKem, CommandChannel, DaemonRequest, Direction, InspectedParty, PartyId,
-    PartyProgram, PartyRecord, REQUESTS_FOLDER, command_channel_root, record_context, record_name,
-    remove_channel_folders, seal, write_record,
+    ChannelKem, CommandChannel, DaemonRequest, Direction, PartyId, PartyProgram, PartyRecord,
+    REQUESTS_FOLDER, command_channel_root, record_context, record_name, remove_channel_folders,
+    seal, write_record,
 };
 use crate::command::askpass::command_askpass_program_path;
 use crate::command::wrapper::command_wrapper_program_path;
@@ -65,11 +65,11 @@ async fn hard_linked_helpers_can_only_speak_for_their_own_mode() {
         let mut lines = BufReader::new(child.stdout.take().expect("its output")).lines();
         let party = ready_parties(&mut lines, 1)[0];
         let wrong_result = channel
-            .open_record(party, 1, &sealed(&channel, &keys, party, 1, &wrong))
+            .open_record(&keys.1, 1, &sealed(&channel, &keys, party, 1, &wrong))
             .await;
         let admitted_before_correct_record = channel.party_process(party).is_some();
         let correct_result = channel
-            .open_record(party, 1, &sealed(&channel, &keys, party, 1, &correct))
+            .open_record(&keys.1, 1, &sealed(&channel, &keys, party, 1, &correct))
             .await;
         end_party(child);
 
@@ -86,55 +86,52 @@ async fn hard_linked_helpers_can_only_speak_for_their_own_mode() {
 
 // Fails when a record opens under the other direction's context or another party's key, or
 // when a number at or below the last one opened is taken, a replay among them. Mutations: in
-// `AdmittedParty::open_record`, `sequence <= self.last_sequence` to `<`; the direction dropped
+// `AdmittedParty::receive_record`, `sequence <= self.last_sequence` to `<`; the direction dropped
 // from `record_context`.
-#[test]
-fn a_record_opens_only_under_its_own_context_key_and_a_rising_number() {
-    let daemon = ChannelKem::gen_keypair();
-    let party_keys = ChannelKem::gen_keypair();
-    let forger = ChannelKem::gen_keypair();
-    let party = 4242;
+#[tokio::test]
+async fn a_record_opens_only_under_its_own_context_key_and_a_rising_number() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let channel = open_channel(folder.path(), std::process::id());
+    let (wrapper, _, party_keys, _, _) = admitted_wrapper_with_nested(&channel).await;
+    let forger = new_party_keys();
     let plaintext = serde_json::to_vec(&exited()).expect("a record writes");
     let sealed = |keys, direction, sequence| {
         seal(
             keys,
-            &daemon.1,
-            &record_context(direction, party, sequence),
+            &channel.keys.1,
+            &record_context(direction, &party_keys.1, sequence),
             &plaintext,
         )
         .expect("a record seals")
     };
-    let mut admitted = AdmittedParty {
-        inspected: InspectedParty {
-            public_key: party_keys.1.clone(),
-            can_wrap_command: true,
-            can_ask: false,
-            first_argument: None,
-        },
-        last_sequence: 0,
-        next_request: 0,
-        is_wrapper: false,
-        is_nested: false,
-        is_asking: false,
-        wrapper: None,
-        parent: None,
-        process: pin_running_process(std::process::id())
-            .expect("the test pins itself")
-            .expect("it runs"),
+    let open = async |sequence, sealed: Vec<u8>| {
+        channel
+            .open_record(&party_keys.1, sequence, &sealed)
+            .await
+            .expect("a record is checked")
+            .map(|received| received.record)
     };
-    let mut open =
-        |sequence, sealed: Vec<u8>| admitted.open_record(&daemon.0, party, sequence, &sealed);
-    assert_eq!(open(1, sealed(&party_keys, Direction::ToParty, 1)), None);
-    assert_eq!(open(1, sealed(&forger, Direction::ToDaemon, 1)), None);
-    assert_eq!(open(2, sealed(&party_keys, Direction::ToDaemon, 1)), None);
-    let second = sealed(&party_keys, Direction::ToDaemon, 2);
-    assert_eq!(open(2, second.clone()), Some(exited()));
-    assert_eq!(open(2, second), None);
-    assert_eq!(open(1, sealed(&party_keys, Direction::ToDaemon, 1)), None);
     assert_eq!(
-        open(5, sealed(&party_keys, Direction::ToDaemon, 5)),
+        open(2, sealed(&party_keys, Direction::ToParty, 2)).await,
+        None
+    );
+    assert_eq!(open(2, sealed(&forger, Direction::ToDaemon, 2)).await, None);
+    assert_eq!(
+        open(3, sealed(&party_keys, Direction::ToDaemon, 2)).await,
+        None
+    );
+    let third = sealed(&party_keys, Direction::ToDaemon, 3);
+    assert_eq!(open(3, third.clone()).await, Some(exited()));
+    assert_eq!(open(3, third).await, None);
+    assert_eq!(
+        open(2, sealed(&party_keys, Direction::ToDaemon, 2)).await,
+        None
+    );
+    assert_eq!(
+        open(5, sealed(&party_keys, Direction::ToDaemon, 5)).await,
         Some(exited())
     );
+    end_party(wrapper);
 }
 
 // Fails when a party's place under the provider's process goes unchecked, so a process outside
@@ -162,7 +159,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
         let channel = open_channel_bound_to(folder.path(), provider);
         let asking = sealed(&channel, &keys, party_id, 1, &PartyRecord::Asking {});
         let opened = channel
-            .open_record(party_id, 1, &asking)
+            .open_record(&keys.1, 1, &asking)
             .await
             .expect("the party's place reads");
         assert_eq!(opened.is_some(), is_admitted, "provider {provider:?}");
@@ -170,7 +167,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
         let expected = if is_admitted {
             Vec::new()
         } else {
-            vec![record_name(party_id, 1)]
+            vec![record_name(&keys.1, 1)]
         };
         assert_eq!(answered, expected, "provider {provider:?}");
     }
@@ -183,7 +180,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
     let asking = sealed(&channel, &keys, party_id, 1, &PartyRecord::Asking {});
     assert!(
         channel
-            .open_record(party_id, 1, &asking)
+            .open_record(&keys.1, 1, &asking)
             .await
             .expect("the party is refused")
             .is_none()
@@ -195,7 +192,7 @@ async fn only_an_owned_helper_under_the_bound_provider_is_admitted() {
 
 // Fails when a party started under another party speaks for a command: its exit would settle a
 // row, and its start not be told apart as nested, also where its record comes before its outer's.
-// Mutations: drop the nested party's filter in `AdmittedParty::open_record`; drop the
+// Mutations: drop the nested party's filter in `AdmittedParty::receive_record`; drop the
 // `inspect_party` read from `admit`'s walk.
 #[tokio::test]
 async fn a_party_under_an_admitted_party_speaks_only_its_prompt() {
@@ -215,7 +212,7 @@ async fn a_party_under_an_admitted_party_speaks_only_its_prompt() {
     let early = open_channel(early_folder.path(), std::process::id());
     let sealed_start = sealed(&early, &nested_keys, nested_id, 1, &starting());
     let early_start = early
-        .open_record(nested_id, 1, &sealed_start)
+        .open_record(&nested_keys.1, 1, &sealed_start)
         .await
         .expect("the party's place reads")
         .expect("a nested wrapper's start is taken before its outer's");
@@ -224,9 +221,10 @@ async fn a_party_under_an_admitted_party_speaks_only_its_prompt() {
     let open = |keys, party, sequence, record: PartyRecord| {
         let sealed = sealed(&channel, keys, party, sequence, &record);
         let channel = &channel;
+        let key = keys.1.clone();
         async move {
             channel
-                .open_record(party, sequence, &sealed)
+                .open_record(&key, sequence, &sealed)
                 .await
                 .expect("the party's place reads")
         }
@@ -267,7 +265,7 @@ async fn admitted_wrapper_with_nested(
     for (party, party_keys) in [(id, &keys), (nested, &nested_keys)] {
         let start = sealed(channel, party_keys, party, 1, &starting());
         channel
-            .open_record(party, 1, &start)
+            .open_record(&party_keys.1, 1, &start)
             .await
             .expect("the party's place reads")
             .expect("the party is admitted");
@@ -296,8 +294,7 @@ async fn a_stop_reaches_the_wrapper_and_each_nested_party() {
     let channel = Arc::new(open_channel(folder.path(), std::process::id()));
     let (stopped, stopped_id, stopped_keys, nested_id, nested_keys) =
         admitted_wrapper_with_nested(&channel).await;
-    let (other, other_id, other_keys, other_nested_id, other_nested_keys) =
-        admitted_wrapper_with_nested(&channel).await;
+    let (other, _, other_keys, _, other_nested_keys) = admitted_wrapper_with_nested(&channel).await;
 
     let stopping = tokio::spawn({
         let channel = Arc::clone(&channel);
@@ -310,13 +307,9 @@ async fn a_stop_reaches_the_wrapper_and_each_nested_party() {
                 .await
         }
     });
-    wait_until(|| sent_requests(&channel, &nested_keys, nested_id) == [DaemonRequest::Stop {}])
-        .await;
+    wait_until(|| sent_requests(&channel, &nested_keys) == [DaemonRequest::Stop {}]).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        sent_requests(&channel, &stopped_keys, stopped_id),
-        Vec::new()
-    );
+    assert_eq!(sent_requests(&channel, &stopped_keys), Vec::new());
     assert!(!stopping.is_finished());
     let nested = pin_running_process(nested_id)
         .expect("the nested fixture process can be pinned")
@@ -329,17 +322,14 @@ async fn a_stop_reaches_the_wrapper_and_each_nested_party() {
         .expect("the stop was sent");
 
     assert_eq!(
-        sent_requests(&channel, &stopped_keys, stopped_id),
+        sent_requests(&channel, &stopped_keys),
         [DaemonRequest::Stop {}]
     );
     let mut expected = vec![stopped_id, nested_id];
     expected.sort_unstable();
     assert_eq!(parties.process_ids(), expected);
-    assert_eq!(sent_requests(&channel, &other_keys, other_id), Vec::new());
-    assert_eq!(
-        sent_requests(&channel, &other_nested_keys, other_nested_id),
-        Vec::new()
-    );
+    assert_eq!(sent_requests(&channel, &other_keys), Vec::new());
+    assert_eq!(sent_requests(&channel, &other_nested_keys), Vec::new());
     end_party(stopped);
     end_party(other);
 }
@@ -359,14 +349,14 @@ async fn a_record_that_cannot_be_read_is_dropped_and_its_batch_kept() {
     let mut watch = channel.watch().await.expect("the channel is watched");
     let write = |sequence, record: &PartyRecord| {
         let sealed = sealed(&channel, &keys, party_id, sequence, record);
-        write_record(&channel.folder, &record_name(party_id, sequence), &sealed)
+        write_record(&channel.folder, &record_name(&keys.1, sequence), &sealed)
             .expect("the record is written");
     };
     write(1, &starting());
     // A folder under a record's name, renamed in as a record is, reads as an error.
     let unreadable = folder.path().join("unreadable");
     std::fs::create_dir(&unreadable).expect("a folder is made");
-    std::fs::rename(&unreadable, channel.folder.join(record_name(party_id, 2)))
+    std::fs::rename(&unreadable, channel.folder.join(record_name(&keys.1, 2)))
         .expect("it is renamed in");
     write(3, &exited());
     let mut received = Vec::new();
@@ -403,7 +393,7 @@ async fn a_forgotten_party_leaves_no_request_and_a_closed_channel_no_folder() {
     let channel = open_channel(folder.path(), std::process::id());
     let start = sealed(&channel, &keys, party_id, 1, &starting());
     channel
-        .open_record(party_id, 1, &start)
+        .open_record(&keys.1, 1, &start)
         .await
         .expect("the party's place reads")
         .expect("the party is admitted");
@@ -416,7 +406,7 @@ async fn a_forgotten_party_leaves_no_request_and_a_closed_channel_no_folder() {
             .await
             .expect("the request is written");
     }
-    let other = record_name(party_id + 1, 1);
+    let other = record_name(&new_party_keys().1, 1);
     std::fs::write(channel.folder.join(REQUESTS_FOLDER).join(&other), b"")
         .expect("another party's request is written");
     channel.forget_party(party_id).await;
@@ -466,7 +456,7 @@ async fn a_wrapper_let_go_after_its_read_still_stops_and_answers_its_parties() {
         .expect("the stop was sent");
 
     assert_eq!(
-        sent_requests(&channel, &nested_keys, nested_id),
+        sent_requests(&channel, &nested_keys),
         [DaemonRequest::Stop {}]
     );
     let mut expected = vec![wrapper_id, nested_id];
@@ -495,9 +485,6 @@ async fn a_party_that_never_ends_holds_the_stop_no_longer_than_its_wait() {
     .expect("the stop answers once its wait ran out")
     .expect("the stop was sent");
 
-    assert_eq!(
-        sent_requests(&channel, &keys, wrapper_id),
-        [DaemonRequest::Stop {}]
-    );
+    assert_eq!(sent_requests(&channel, &keys), [DaemonRequest::Stop {}]);
     end_party(wrapper);
 }

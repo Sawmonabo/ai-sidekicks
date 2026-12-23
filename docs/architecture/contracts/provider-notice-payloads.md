@@ -234,4 +234,13 @@ interface SessionNoticeWorktreeRebuilt {
   kind: "worktreeRebuilt";
   branch: string; // the branch the tree was added again on, as git names it
 }
+
+// One quiet row in the run after a sandboxed command in a linked worktree.
+// The operation appeared during the command. Its source is unknown.
+interface SessionNoticeMainCheckoutOperationAppeared {
+  sessionId: SessionId;
+  kind: "mainCheckoutOperationAppeared";
+  runId: RunId;
+  operation: "merge" | "rebase" | "bisect" | "cherryPick" | "revert";
+}
 ```

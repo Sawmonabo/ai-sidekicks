@@ -252,8 +252,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         profile_folders: CodexProfileFolders {
             profile_id: CodexProfileId::new().expect("a fresh profile name"),
             working_directory: work.clone(),
-            git_common_folder: None,
-            worktree_record: None,
+            git: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),

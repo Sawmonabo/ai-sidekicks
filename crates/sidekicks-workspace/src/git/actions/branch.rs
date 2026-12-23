@@ -18,6 +18,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::ActionError;
+use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
 use crate::git::process::hosting::{GitHosting, HostingError, preferred_remote};
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
 use crate::git::worktree::fetch::read_counts_as_of;
@@ -268,9 +269,9 @@ impl Checkout {
         let folder = read_tree_git_folder(&self.git, place, &self.root).await?;
         use PendingGitOperationKind::{Bisect, Merge, Rebase};
         for (marker, kind, end) in [
-            ("rebase-merge", Rebase, "git rebase --continue"),
-            ("rebase-apply", Rebase, "git rebase --continue"),
-            ("MERGE_HEAD", Merge, "git merge --continue"),
+            (REBASE_FOLDER_NAMES[0], Rebase, "git rebase --continue"),
+            (REBASE_FOLDER_NAMES[1], Rebase, "git rebase --continue"),
+            (MERGE_HEAD, Merge, "git merge --continue"),
             ("BISECT_START", Bisect, "git bisect reset"),
         ] {
             if crate::wsl::entry_kind(&self.git, place, &folder.join(marker))

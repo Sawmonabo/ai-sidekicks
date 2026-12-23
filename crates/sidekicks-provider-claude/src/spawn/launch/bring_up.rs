@@ -14,6 +14,7 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
+use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServers, SpawnInProcessToolServers, ToolServerSecretError,
 };
@@ -171,8 +172,23 @@ pub(crate) async fn bring_up_claude_process(
     }
     // The launch's own rules, which a process that continues a turn holds before any folder the
     // person's settings add is read.
+    let git = if legs.execution_posture.as_ref().is_some_and(|posture| {
+        posture.permission_level()
+            == sidekicks_contracts::session::controls::methods::PermissionLevel::Sandboxed
+    }) && matches!(request.pre_approvals, ClaudePreApprovals::Kept)
+    {
+        ProtectedGitNames::read(
+            &legs.working_directory,
+            legs.git_common_folder.as_deref(),
+            legs.guest.as_deref(),
+        )
+        .await
+        .map_err(ClaudeRulesError::GitPaths)?
+    } else {
+        None
+    };
     let start_permissions =
-        compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[])?;
+        compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[], git.as_ref())?;
     let mut settings = compose_claude_spawn_settings(legs);
     let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
     let loads_settings_files = matches!(request.pre_approvals, ClaudePreApprovals::Kept);
@@ -327,7 +343,12 @@ pub(crate) async fn bring_up_claude_process(
             legs.path_rules(),
         ),
         |added_folders| {
-            compose_claude_session_start_permissions(&spawn, request.pre_approvals, added_folders)
+            compose_claude_session_start_permissions(
+                &spawn,
+                request.pre_approvals,
+                added_folders,
+                git.as_ref(),
+            )
         },
     )
     .await
@@ -355,6 +376,7 @@ pub(crate) fn compose_claude_session_start_permissions(
     spawn: &ClaudeSessionSpawn<'_>,
     pre_approvals: ClaudePreApprovals<'_>,
     added_folders: &[ClaudeAddedFolder],
+    git: Option<&ProtectedGitNames>,
 ) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
     let legs = spawn.legs;
     compose_claude_start_permissions(
@@ -370,6 +392,7 @@ pub(crate) fn compose_claude_session_start_permissions(
         legs.execution_posture.as_ref(),
         legs.command_channel.as_deref(),
         pre_approvals,
+        git,
     )
 }
 

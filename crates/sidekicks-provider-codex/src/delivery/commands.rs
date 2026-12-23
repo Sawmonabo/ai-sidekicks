@@ -157,7 +157,8 @@ impl CodexFrameDelivery {
             command_id,
             ProviderCommandEnd {
                 exit_code,
-                is_stopped_by_provider: false,
+                outcome: None,
+                duration_ms: None,
                 summary: None,
             },
         );

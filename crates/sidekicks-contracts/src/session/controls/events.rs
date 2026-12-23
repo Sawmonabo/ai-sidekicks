@@ -218,6 +218,22 @@ pub enum ProviderWarningSource {
     Refusal,
 }
 
+/// The operation Git would report in the repository's main checkout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MainCheckoutOperation {
+    /// A merge.
+    Merge,
+    /// A rebase.
+    Rebase,
+    /// A bisect.
+    Bisect,
+    /// A cherry-pick.
+    CherryPick,
+    /// A revert.
+    Revert,
+}
+
 /// Every `session.notice.posted` kind but `settingsIgnored`, each drawn as one plain sentence. A
 /// crash loop names exactly one of the exit code and the signal its process ended on, and the
 /// failure of its last restart where no ending was read.
@@ -525,6 +541,15 @@ pub enum SessionNotice {
         /// The branch the tree was rebuilt from.
         branch: GitRefName,
     },
+    /// An operation appeared in the main checkout during a sandboxed worktree command.
+    MainCheckoutOperationAppeared {
+        /// The session running the command.
+        session_id: SessionId,
+        /// The run whose command was in progress.
+        run_id: RunId,
+        /// What appeared, regardless of who started it.
+        operation: MainCheckoutOperation,
+    },
     /// A browser call of the session needed the headless browser and the service is fetching
     /// Chrome for Testing's headless shell once before the call goes on; drawn as one flow row.
     ChromiumFetching {
@@ -592,6 +617,7 @@ impl SessionNotice {
             | Self::DistributionRestartFailed { .. }
             | Self::CapturesLeftBehind { .. }
             | Self::WorktreeRebuilt { .. }
+            | Self::MainCheckoutOperationAppeared { .. }
             | Self::ChromiumFetching { .. } => Ok(()),
         }
     }
@@ -732,6 +758,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentRunTokenLimitReachedPayload>(),
         Definition::read::<RunSafetyBufferingUpdatedPayload>(),
         Definition::read::<ProviderWarningSource>(),
+        Definition::read::<MainCheckoutOperation>(),
         Definition::read::<SessionNoticePostedPayload>(),
         Definition::read::<ModerationReviewSignal>(),
         Definition::read::<ApprovalReviewerFlaggedPayload>(),

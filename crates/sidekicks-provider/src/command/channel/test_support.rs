@@ -11,7 +11,7 @@ use std::sync::Arc;
 use hpke::Kem as _;
 #[cfg(test)]
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
-use sidekicks_platforms::link_program;
+use sidekicks_platforms::{ProcessClaim, link_program};
 #[cfg(test)]
 use sidekicks_platforms::{harness_test_name, pin_process_for_inspection};
 
@@ -113,8 +113,14 @@ pub(crate) fn sealed(
     sequence: u64,
     record: &PartyRecord,
 ) -> Vec<u8> {
-    let context = record_context(Direction::ToDaemon, party, sequence);
-    let plaintext = serde_json::to_vec(record).expect("a record writes");
+    let context = record_context(Direction::ToDaemon, &keys.1, sequence);
+    let plaintext = if sequence == 1 {
+        let claim = ProcessClaim::local(party).expect("the process namespace is readable");
+        serde_json::to_vec(&(claim, record))
+    } else {
+        serde_json::to_vec(record)
+    }
+    .expect("a record writes");
     seal(keys, &channel.keys.1, &context, &plaintext).expect("it seals")
 }
 
@@ -146,6 +152,13 @@ pub(crate) fn open_channel(folder: &Path, provider: u32) -> CommandChannel {
     open_channel_bound_to(folder, Some(provider))
 }
 
+/// Names a request to an admitted party by its key.
+#[cfg(test)]
+pub(crate) fn request_name(channel: &CommandChannel, party: PartyId, sequence: u64) -> String {
+    let parties = sidekicks_std::mutex_lock::lock(&channel.parties);
+    record_name(&parties.by_id[&party].inspected.public_key, sequence)
+}
+
 /// The names of the entries in `folder`.
 #[cfg(test)]
 pub(crate) fn names_in(folder: &Path) -> Vec<String> {
@@ -170,24 +183,20 @@ pub fn write_party_record(
     record: &PartyRecord,
 ) {
     let sealed = sealed(channel, keys, party, sequence, record);
-    write_record(&channel.folder, &record_name(party, sequence), &sealed)
+    write_record(&channel.folder, &record_name(&keys.1, sequence), &sealed)
         .expect("the record writes");
 }
 
-/// The requests `channel` sent `party` that it has not taken, opened with its `keys`, in the order
+/// The requests `channel` sent but the party has not taken, opened with its `keys`, in the order
 /// they were sent; one removed while they are read is left out.
-pub fn sent_requests(
-    channel: &CommandChannel,
-    keys: &KeyPair,
-    party: PartyId,
-) -> Vec<DaemonRequest> {
+pub fn sent_requests(channel: &CommandChannel, keys: &KeyPair) -> Vec<DaemonRequest> {
     let folder = channel.folder.join(REQUESTS_FOLDER);
     let mut sent: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&folder)
         .expect("the requests list")
         .map(|entry| entry.expect("an entry").path())
         .filter_map(|path| {
             parse_record_name(&path)
-                .filter(|(addressed, _)| *addressed == party)
+                .filter(|(addressed, _)| *addressed == keys.1)
                 .map(|(_, sequence)| (sequence, path))
         })
         .collect();
@@ -195,7 +204,7 @@ pub fn sent_requests(
     sent.into_iter()
         .filter_map(|(sequence, path)| {
             let sealed = std::fs::read(path).ok()?;
-            let context = record_context(Direction::ToParty, party, sequence);
+            let context = record_context(Direction::ToParty, &keys.1, sequence);
             let plaintext = open(&keys.0, &channel.keys.1, &context, &sealed).expect("it opens");
             Some(serde_json::from_slice(&plaintext).expect("a request parses"))
         })

@@ -75,6 +75,9 @@ const GITIGNORE_SPECIAL_CHARACTERS: [char; 5] = ['[', ']', '*', '?', '\\'];
 /// file's text.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeRulesError {
+    /// The sandbox's Git paths could not be read.
+    #[error("the checkout's protected Git paths could not be read")]
+    GitPaths(#[source] std::io::Error),
     /// Claude Code keeps no rule on this kind of ask.
     #[error("Claude Code keeps no rule on a {0} ask")]
     UnkeptKind(&'static str),

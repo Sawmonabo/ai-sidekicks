@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 
@@ -55,15 +56,26 @@ impl CommandStart {
     }
 }
 
-/// How the provider reports a command ended: its exit code where it gave one, whether the
-/// provider stopped it itself, and its summary of that stop.
+/// How a provider described the task when it ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCommandOutcome {
+    /// The task completed successfully.
+    Finished,
+    /// The task failed.
+    Failed,
+    /// The provider stopped the task itself, even if its process exited successfully.
+    Stopped,
+}
+
+/// The command's result and timing as the provider reported them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderCommandEnd {
     /// The process's exit code.
     pub exit_code: Option<ExitCode>,
-    /// Whether the provider stopped the command itself, as a time limit does, which fails it
-    /// whatever its code.
-    pub is_stopped_by_provider: bool,
+    /// The provider's own task status, if supplied.
+    pub outcome: Option<ProviderCommandOutcome>,
+    /// The full duration in milliseconds, including time before the start was reported.
+    pub duration_ms: Option<SafeInt<0>>,
     /// The provider's summary of a command it stopped itself, stored as the ending's body.
     pub summary: Option<String>,
 }

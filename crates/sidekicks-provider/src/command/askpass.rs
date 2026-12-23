@@ -10,11 +10,12 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use sidekicks_std::standard_error::write_error_line;
 
 use crate::command::channel::party::{ChannelParty, PartyStart};
-use crate::command::channel::{DaemonRequest, PartyRecord};
+use crate::command::channel::{ACKNOWLEDGMENT_WAIT, DaemonRequest, PartyRecord};
 
 /// The name of the link git and ssh run as their askpass, which reaches this mode.
 pub const COMMAND_ASKPASS_PROGRAM_NAME: &str = "sidekicks-command-askpass";
@@ -75,15 +76,21 @@ fn ask_daemon(process_arguments: &[OsString]) -> io::Result<Option<String>> {
         mut requests,
     } = *party;
     records.send(&PartyRecord::Asking {})?;
+    let mut deadline = Some(Instant::now() + ACKNOWLEDGMENT_WAIT);
     loop {
-        match requests.next_request(None).map_err(io::Error::other)? {
+        match requests.next_request(deadline).map_err(io::Error::other)? {
             Some(DaemonRequest::Answer { text }) => {
                 return Ok(Some(text).filter(|text| !text.is_empty()));
             }
-            Some(
-                DaemonRequest::Acknowledged {} | DaemonRequest::Go { .. } | DaemonRequest::Stop {},
-            )
-            | None => {}
+            Some(DaemonRequest::Acknowledged {}) => deadline = None,
+            Some(DaemonRequest::Stop {}) => return Ok(None),
+            Some(DaemonRequest::Go { .. }) => {}
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the daemon did not acknowledge the prompt in time",
+                ));
+            }
         }
     }
 }

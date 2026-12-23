@@ -19,11 +19,12 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::running_command_publisher::{
-    CommandStart, ProviderCommandEnd, ReseedScope, RunningCommandPublisher,
+    CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandPublisher,
 };
 use sidekicks_provider::record_readers::filter_non_empty;
 use std::collections::{HashMap, VecDeque};
@@ -73,6 +74,8 @@ pub(crate) struct ClaudeTaskFrame {
     patch: Option<ClaudeTaskPatch>,
     #[serde(default, deserialize_with = "read_lenient")]
     status: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    duration_ms: Option<u64>,
     #[serde(default, deserialize_with = "read_lenient")]
     summary: Option<String>,
     /// The files a tool server's finished task returned by reference, relayed unread.
@@ -331,16 +334,22 @@ impl ClaudeCommandTasks {
                 let task = self.tasks.remove(frame.task_id()?)?;
                 // Claude Code stops a task itself at its time limit, at the agent's `TaskStop`
                 // and when its process restarted; each ends the command failed, with the summary.
-                let is_stopped_by_provider = frame.status() == Some("stopped");
+                let outcome = match frame.status() {
+                    Some("completed") => Some(ProviderCommandOutcome::Finished),
+                    Some("failed") => Some(ProviderCommandOutcome::Failed),
+                    Some("stopped") => Some(ProviderCommandOutcome::Stopped),
+                    _ => None,
+                };
                 Some(ClaudeCommandFact::Ended {
                     session_id,
                     command_id: task.start.command_id,
                     end: ProviderCommandEnd {
                         exit_code: None,
-                        is_stopped_by_provider,
+                        outcome,
+                        duration_ms: frame.duration_ms.and_then(SafeInt::new),
                         summary: frame
                             .summary()
-                            .filter(|_| is_stopped_by_provider)
+                            .filter(|_| outcome == Some(ProviderCommandOutcome::Stopped))
                             .map(str::to_owned),
                     },
                 })

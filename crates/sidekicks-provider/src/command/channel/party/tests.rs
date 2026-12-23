@@ -22,7 +22,7 @@ fn every_request_of_a_listing_comes_in_order_and_a_gone_one_is_passed_over() {
     let requests_folder = folder.path().join(REQUESTS_FOLDER);
     std::fs::create_dir(&requests_folder).expect("the requests folder is made");
     let (daemon, party_keys) = (ChannelKem::gen_keypair(), ChannelKem::gen_keypair());
-    let party = 77;
+    let party = &party_keys.1;
     let write = |sequence, request: &DaemonRequest| {
         let plaintext = serde_json::to_vec(request).expect("a request writes");
         let context = record_context(Direction::ToParty, party, sequence);
@@ -32,7 +32,7 @@ fn every_request_of_a_listing_comes_in_order_and_a_gone_one_is_passed_over() {
     };
     let mut requests = PartyRequests {
         folder: requests_folder.clone(),
-        party,
+        party: party.clone(),
         private_key: party_keys.0.clone(),
         daemon_key: daemon.1.clone(),
         last_sequence: 0,

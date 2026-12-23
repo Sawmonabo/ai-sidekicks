@@ -19,6 +19,7 @@ use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_provider::driver::session_control::{
     UpdatePermissionLevelParams, permission_level_not_offered,
 };
+use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_std::mutex_lock::lock;
 use strum::VariantArray;
 
@@ -26,6 +27,7 @@ use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::permissions::{
     ClaudePermissionSendTurn, ClaudePermissionsError, compose_live_claude_permissions,
 };
+use crate::session::rules::ClaudeRulesError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSandboxSend,
@@ -227,6 +229,29 @@ pub(crate) async fn move_claude_permission_level(
         path_rules,
     )
     .await?;
+    let sandbox = if level == PermissionLevel::Sandboxed {
+        let legs = &live.spawn_bound_legs;
+        let git = ProtectedGitNames::read(
+            &legs.working_directory,
+            legs.git_common_folder.as_deref(),
+            legs.guest.as_deref(),
+        )
+        .await
+        .map_err(ClaudeRulesError::GitPaths)
+        .map_err(ClaudePermissionsError::Compose)?;
+        ClaudeSandboxSend::On(compose_claude_sandbox_settings(
+            posture.writable_roots(),
+            legs.command_channel.as_deref(),
+            &legs.memory_folders,
+            git.as_ref(),
+        ))
+    } else if launch_held.holds_sandbox() {
+        // A sandbox given at launch outlasts a removed one, so it alone is turned off.
+        ClaudeSandboxSend::Off
+    } else {
+        // Removed, a sandbox the person's own settings turn on is left to Claude Code.
+        ClaudeSandboxSend::Removed
+    };
     let mut mode_before = None;
     // A planning session stays in plan mode; the level's own mode returns when it builds again.
     if session_mode == SessionMode::Build && !params.is_provider_reported {
@@ -249,19 +274,6 @@ pub(crate) async fn move_claude_permission_level(
         send.acknowledge();
         mode_before = Some(running);
     }
-    let sandbox = if level == PermissionLevel::Sandboxed {
-        ClaudeSandboxSend::On(compose_claude_sandbox_settings(
-            posture.writable_roots(),
-            live.spawn_bound_legs.command_channel.as_deref(),
-            &live.spawn_bound_legs.memory_folders,
-        ))
-    } else if launch_held.holds_sandbox() {
-        // A sandbox given at launch outlasts a removed one, so it alone is turned off.
-        ClaudeSandboxSend::Off
-    } else {
-        // Removed, a sandbox the person's own settings turn on is left to Claude Code.
-        ClaudeSandboxSend::Removed
-    };
     let rules_sent = live
         .channel
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {

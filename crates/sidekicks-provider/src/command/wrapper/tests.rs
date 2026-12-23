@@ -13,9 +13,9 @@ use sidekicks_platforms::{
     pin_running_process, read_child_exit, send_signal, wait_for_exit,
 };
 
-use super::{COMMAND_PROVIDER_VARIABLE, GO_WAIT, run_command_wrapper_with};
+use super::{ACKNOWLEDGMENT_WAIT, COMMAND_PROVIDER_VARIABLE, run_command_wrapper_with};
 use crate::command::channel::{
-    CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord, record_name,
+    CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord, test_support::request_name,
 };
 use crate::driver::ProviderDescriptorLookup;
 use crate::driver::stand_in_providers::{
@@ -323,7 +323,7 @@ async fn an_acknowledged_line_waits_past_the_deadline_for_go_and_runs_covered() 
         .send_request(party, &DaemonRequest::Acknowledged {})
         .await
         .expect("the acknowledgment is sent");
-    tokio::time::sleep(GO_WAIT + Duration::from_secs(1)).await;
+    tokio::time::sleep(ACKNOWLEDGMENT_WAIT + Duration::from_secs(1)).await;
     channel
         .send_request(party, &DaemonRequest::Go { memory_group: None })
         .await
@@ -387,7 +387,9 @@ async fn a_line_runs_uncovered_without_an_acknowledgment_and_never_once_stopped(
     std::fs::create_dir(&unreadable).expect("a folder is made");
     std::fs::rename(
         &unreadable,
-        channel.requests_folder().join(record_name(party, 0)),
+        channel
+            .requests_folder()
+            .join(request_name(&channel, party, 0)),
     )
     .expect("it is renamed in");
     channel

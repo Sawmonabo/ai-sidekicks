@@ -30,7 +30,8 @@ use crate::command::waiting_checks::WaitingState;
 use crate::driver::contract::MockProviderDriver;
 use crate::driver::contract::error::DriverError;
 use crate::port::running_command_publisher::{
-    CommandStart, CommandStopCause, ProviderCommandEnd, ReseedScope, RunningCommandPublisher as _,
+    CommandStart, CommandStopCause, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope,
+    RunningCommandPublisher as _,
 };
 
 mod endings;
@@ -173,7 +174,8 @@ fn end(code: Option<i64>, summary: Option<&str>) -> ProviderCommandEnd {
     ProviderCommandEnd {
         exit_code: code.and_then(SafeSignedInt::new),
         summary: summary.map(str::to_owned),
-        is_stopped_by_provider: false,
+        outcome: None,
+        duration_ms: None,
     }
 }
 
@@ -199,7 +201,7 @@ fn row<'a>(set: &'a [RunningCommand], id: &str) -> &'a RunningCommand {
 // provider's own stop read by its exit code, a waiting reading dropped, a wrapper that starts
 // before its row left unpaired, or a provider exit that drops the wrapper's code. Mutations:
 // `facts.waiting = Some(state)` dropped; `unpaired.paired.send_replace(true)` dropped;
-// `end.is_stopped_by_provider` read as false; the `Stopping` arm of `stop` answering `Ok(())` at
+// a provider stop read as success; the `Stopping` arm of `stop` answering `Ok(())` at
 // once.
 #[tokio::test]
 async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
@@ -358,7 +360,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture.sets.wrapper_exited(session(), 3, exit_code(0));
     let summary = "Stopped after 30 minutes";
     let stopped = ProviderCommandEnd {
-        is_stopped_by_provider: true,
+        outcome: Some(ProviderCommandOutcome::Stopped),
         ..end(None, Some(summary))
     };
     fixture

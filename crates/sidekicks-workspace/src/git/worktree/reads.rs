@@ -716,6 +716,10 @@ pub async fn read_record_named_by(git_file: &Path) -> io::Result<Option<PathBuf>
         Err(failure) if is_missing_entry(&failure) => return Ok(None),
         Err(failure) => return Err(failure),
     };
+    parse_git_file(git_file, &contents)
+}
+
+fn parse_git_file(git_file: &Path, contents: &[u8]) -> io::Result<Option<PathBuf>> {
     let Some(mut named) = contents.strip_prefix(GIT_FILE_PREFIX) else {
         return Ok(None);
     };
@@ -735,6 +739,60 @@ pub async fn read_record_named_by(git_file: &Path) -> io::Result<Option<PathBuf>
     }))
 }
 
+/// Returns only a checkout's own linked record, verified in both directions. The path in
+/// a working tree is untrusted and cannot grant access to another record or arbitrary folder.
+/// Fails if the pointer, record or back pointer cannot be read.
+pub async fn own_worktree_record(git_file: &Path, common: &Path) -> io::Result<Option<PathBuf>> {
+    use sidekicks_std::file::real_location::resolve_real_path;
+
+    let Some(contents) = read_pointer(git_file).await? else {
+        return Ok(None);
+    };
+    let Some(record) = parse_git_file(git_file, &contents)? else {
+        return Ok(None);
+    };
+    let record = resolve_real_path(&record).await?;
+    let records = resolve_real_path(common)
+        .await?
+        .join(LINKED_RECORDS_FOLDER_NAME);
+    if record.parent() != Some(records.as_path()) {
+        return Ok(None);
+    }
+    let Some(contents) = read_pointer(&record.join(RECORD_GITDIR_FILE_NAME)).await? else {
+        return Ok(None);
+    };
+    let Some(back) = parse_gitdir(&record, &contents)? else {
+        return Ok(None);
+    };
+    if resolve_real_path(&back).await? != resolve_real_path(git_file).await? {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
+// A symlink to somebody else's pointer cannot authorize a write to their record.
+async fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    use sidekicks_platforms::{RegularFileOpen, open_regular_file};
+    use sidekicks_std::file::bounded_read::read_within_ceiling;
+
+    read_within_ceiling(path, |path| {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(None);
+        };
+        let RegularFileOpen::Opened(file) = open_regular_file(parent, Path::new(name))? else {
+            return Ok(None);
+        };
+        // Allow four UTF-8 bytes per character, the gitdir prefix and a trailing CRLF.
+        let limit = FILE_PATH_MAX_LEN * 4 + GIT_FILE_PREFIX.len() + 2;
+        let mut contents = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut contents)?;
+        Ok((contents.len() <= limit).then_some(contents))
+    })
+    .await
+}
+
 /// The `.git` file a linked tree's record names in its `gitdir`, with surrounding whitespace
 /// trimmed and a relative path resolved from the record's folder by the system's path rules.
 /// `None` for a record with no `gitdir` or an empty one. Fails with the read's error, or with
@@ -745,13 +803,18 @@ pub(crate) async fn read_record_git_file(record_folder: &Path) -> io::Result<Opt
         Err(failure) if is_missing_entry(&failure) => return Ok(None),
         Err(failure) => return Err(failure),
     };
+    parse_gitdir(record_folder, &contents)
+}
+
+fn parse_gitdir(record_folder: &Path, contents: &[u8]) -> io::Result<Option<PathBuf>> {
     let gitdir = contents.trim_ascii();
     if gitdir.is_empty() {
         return Ok(None);
     }
     let named = path_from_program_output(gitdir.to_vec())?;
-    if named.is_absolute() {
-        return Ok(Some(named));
+    if named.has_root() {
+        // A Linux absolute path inside a distribution inherits its Windows share.
+        return Ok(Some(record_folder.join(named)));
     }
     let (Some(base), Some(named)) = (record_folder.to_str(), named.to_str()) else {
         return Err(io::Error::new(

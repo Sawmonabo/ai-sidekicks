@@ -20,7 +20,7 @@ pub const RUN_CHECKOUT_STATEMENT_CAPACITY: usize = 1;
 // The run's checkout and the place, mount and lineage of the repository it was mounted from, by its
 // execution context, whatever the mount's state.
 const SELECT_RUN_CHECKOUT_SQL: &str = "SELECT context.execution_root, context.checkout_root,
-       mount.place, mount.id, mount.lineage_id, context.git_common_dir IS NULL
+       mount.place, mount.id, mount.lineage_id, context.git_common_dir
   FROM run_execution_contexts AS context
   JOIN workspaces AS workspace ON workspace.id = context.workspace_id
   JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
@@ -41,6 +41,8 @@ pub struct RunCheckout {
     pub lineage_id: RepoMountId,
     /// Whether the run started before the project had Git.
     pub is_plain: bool,
+    /// The execution context's common Git folder. A managed chat has no execution context.
+    pub(crate) git_common_dir: Option<PathBuf>,
 }
 
 /// The checkout the run `run_key` names works in, an agent run's or a workflow run's, `None` for a
@@ -52,13 +54,15 @@ pub fn read_run_checkout(
     reader
         .prepare_cached(SELECT_RUN_CHECKOUT_SQL)?
         .query_row(named_params! { "@run_id": run_key.to_string() }, |row| {
+            let git_common_dir = row.get::<_, Option<String>>(5)?.map(PathBuf::from);
             Ok(RunCheckout {
                 execution_root: PathBuf::from(row.get::<_, String>(0)?),
                 checkout_root: PathBuf::from(row.get::<_, String>(1)?),
                 place: place_column(row, 2)?,
                 repo_mount_id: text_column(row, 3, |text| RepoMountId::new(&text))?,
                 lineage_id: text_column(row, 4, |text| RepoMountId::new(&text))?,
-                is_plain: row.get(5)?,
+                is_plain: git_common_dir.is_none(),
+                git_common_dir,
             })
         })
         .optional()
@@ -79,6 +83,7 @@ pub fn read_command_checkout(
         match (folder.shape, folder.working_folder, folder.repository) {
             (SessionShape::Chat, Some(working_folder), Some(repository)) => Some(RunCheckout {
                 is_plain: false,
+                git_common_dir: None,
                 execution_root: working_folder.clone(),
                 checkout_root: working_folder,
                 place: folder.place,

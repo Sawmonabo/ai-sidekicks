@@ -289,7 +289,7 @@ async fn a_wrapper_killed_after_its_start_is_let_go() {
         process: None,
     };
     let record = sealed(&channel, &keys, party_id, 1, &starting);
-    write_record(&channel.folder, &record_name(party_id, 1), &record)
+    write_record(&channel.folder, &record_name(&keys.1, 1), &record)
         .expect("the record is written");
     until("the wrapper is taken", || {
         sets.unpaired_count(session()) > 0
@@ -306,7 +306,7 @@ async fn a_wrapper_killed_after_its_start_is_let_go() {
 
 // Fails when a wrapper started under another, as an agent's nested provider runs its own commands,
 // is not answered `go`, so it waits out its deadline, or is held past its end. Mutations: drop the
-// nested `starting` from `AdmittedParty::open_record`'s filter; skip `watch_process_end` for it.
+// nested `starting` from `AdmittedParty::receive_record`'s filter; skip `watch_process_end` for it.
 #[tokio::test]
 async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
     let folder = tempfile::tempdir().expect("a folder");
@@ -340,7 +340,7 @@ async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
     };
     let write = |keys, party, sequence| {
         let record = sealed(&channel, keys, party, sequence, &starting);
-        write_record(&channel.folder, &record_name(party, sequence), &record)
+        write_record(&channel.folder, &record_name(&keys.1, sequence), &record)
             .expect("the record is written");
     };
     write(&outer_keys, outer_id, 1);
@@ -350,7 +350,7 @@ async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
     .await;
     write(&nested_keys, nested_id, 1);
     until("the nested wrapper is answered go", || {
-        sent_requests(&channel, &nested_keys, nested_id) == acknowledged_and_go()
+        sent_requests(&channel, &nested_keys) == acknowledged_and_go()
     })
     .await;
     assert_eq!(
@@ -361,7 +361,7 @@ async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
     end_party(outer);
     until("the nested wrapper is let go", || {
         channel.party_process(nested_id).is_none()
-            && sent_requests(&channel, &nested_keys, nested_id).is_empty()
+            && sent_requests(&channel, &nested_keys).is_empty()
     })
     .await;
     follower.abort();
@@ -404,7 +404,7 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
             .expect("the askpass is ready");
         let write = |keys, party, record: &PartyRecord| {
             let sealed = sealed(&channel, keys, party, 1, record);
-            write_record(&channel.folder, &record_name(party, 1), &sealed)
+            write_record(&channel.folder, &record_name(&keys.1, 1), &sealed)
                 .expect("the record is written");
         };
         let starting = PartyRecord::Starting {
@@ -414,7 +414,7 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
         };
         write(&outer_keys, outer_id, &starting);
         until("the wrapper is answered go", || {
-            sent_requests(&channel, &outer_keys, outer_id) == acknowledged_and_go()
+            sent_requests(&channel, &outer_keys) == acknowledged_and_go()
         })
         .await;
         write(&askpass_keys, askpass, &PartyRecord::Asking {});
@@ -428,7 +428,7 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
             sets.write(&MockProviderDriver::new(), session(), &command_id, answer)
                 .await
                 .expect("the prompt takes the answer");
-            let answer = record_name(askpass, 1);
+            let answer = record_name(&askpass_keys.1, 2);
             until("the answer is written", || {
                 names_in(&requests).contains(&answer)
             })
@@ -497,7 +497,7 @@ async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
     };
     let write = |sequence, record: &PartyRecord| {
         let sealed = sealed(&channel, &keys, party_id, sequence, record);
-        write_record(&channel.folder, &record_name(party_id, sequence), &sealed)
+        write_record(&channel.folder, &record_name(&keys.1, sequence), &sealed)
             .expect("the record is written");
     };
     write(
@@ -568,28 +568,25 @@ async fn a_line_s_go_waits_for_its_window_which_closes_after_its_open() {
     write_party_record(&channel, &first_keys, first_id, 1, &starting(None));
     assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
     until("the wrapper is acknowledged", || {
-        !sent_requests(&channel, &first_keys, first_id).is_empty()
+        !sent_requests(&channel, &first_keys).is_empty()
     })
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        sent_requests(&channel, &first_keys, first_id),
+        sent_requests(&channel, &first_keys),
         [DaemonRequest::Acknowledged {}],
         "go came before the window opened"
     );
     opens.send_replace(Some(true));
     until("the wrapper is answered go", || {
-        sent_requests(&channel, &first_keys, first_id).len() > 1
+        sent_requests(&channel, &first_keys).len() > 1
     })
     .await;
     let began = PartyRecord::Began { is_covered: false };
     write_party_record(&channel, &first_keys, first_id, 2, &began);
     assert_eq!(next_call(&mut called).await, CaptureCall::Began(1, false));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        sent_requests(&channel, &first_keys, first_id),
-        acknowledged_and_go()
-    );
+    assert_eq!(sent_requests(&channel, &first_keys), acknowledged_and_go());
     let exited = PartyRecord::Exited {
         exit_code: Some(3),
         signal: None,
@@ -669,12 +666,12 @@ async fn a_wrapper_with_no_window_or_a_failed_one_is_answered_go() {
             noted_calls: Some(Arc::clone(&noted) as _),
         },
     ));
-    let answered_go = |keys: &KeyPair, party: PartyId| {
+    let answered_go = |keys: &KeyPair| {
         let channel = Arc::clone(&channel);
         let keys = keys.clone();
         async move {
             until("the wrapper is answered go", || {
-                sent_requests(&channel, &keys, party) == acknowledged_and_go()
+                sent_requests(&channel, &keys) == acknowledged_and_go()
             })
             .await;
         }
@@ -689,7 +686,7 @@ async fn a_wrapper_with_no_window_or_a_failed_one_is_answered_go() {
         1,
         &starting(Some("process-1")),
     );
-    answered_go(&relayed_keys, ready[0]).await;
+    answered_go(&relayed_keys).await;
     no_call(&mut called, "a relayed command opened a window").await;
 
     // A line's failed open still answers go, and the wrapper under it opens none.
@@ -702,9 +699,9 @@ async fn a_wrapper_with_no_window_or_a_failed_one_is_answered_go() {
         .expect("the nested party is ready");
     write_party_record(&channel, &outer_keys, outer_id, 1, &starting(None));
     assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
-    answered_go(&outer_keys, outer_id).await;
+    answered_go(&outer_keys).await;
     write_party_record(&channel, &nested_keys, nested_id, 1, &starting(None));
-    answered_go(&nested_keys, nested_id).await;
+    answered_go(&nested_keys).await;
     no_call(&mut called, "a nested wrapper opened a window").await;
     assert_eq!(
         *lock(&noted.asked),
@@ -726,7 +723,7 @@ async fn a_wrapper_with_no_window_or_a_failed_one_is_answered_go() {
     ));
     let (line, line_keys, ready) = started_party(None);
     write_party_record(&channel, &line_keys, ready[0], 1, &starting(None));
-    answered_go(&line_keys, ready[0]).await;
+    answered_go(&line_keys).await;
     follower.abort();
     for party in [relayed, outer, line] {
         end_party(party);

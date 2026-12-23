@@ -420,6 +420,7 @@ pub(crate) fn build_session_services(
     ));
     let sweep_packing = Arc::clone(&packing);
     let command_windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
+        appender: Arc::clone(&appender),
         file_writes: edit_checkpoints.file_writes.clone(),
         pool: Arc::clone(&reads),
         writer: Arc::clone(&writer),

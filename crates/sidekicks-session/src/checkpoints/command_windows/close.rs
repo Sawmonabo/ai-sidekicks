@@ -87,13 +87,28 @@ impl WindowRecorder {
     // after-capture, uncovered; otherwise with its versions. A close whose write fails stays open
     // in its row, which the next start settles uncovered.
     pub(super) async fn close(self: Arc<Self>, window_id: CommandWindowId, end: CommandWindowEnd) {
-        let Some(window) = lock(&self.open_windows).remove(&window_id) else {
+        let Some(mut window) = lock(&self.open_windows).remove(&window_id) else {
             tracing::warn!(
                 window_id = window_id.text().as_str(),
                 "a command window closed that this daemon run never opened"
             );
             return;
         };
+        let session_id = window.session_id;
+        let notices = match window.observed.take() {
+            Some(observed) => self.operations.close(session_id, observed, end).await,
+            None => Vec::new(),
+        };
+        self.finish_window(window_id, end, window).await;
+        self.operations.post(session_id, notices).await;
+    }
+
+    async fn finish_window(
+        &self,
+        window_id: CommandWindowId,
+        end: CommandWindowEnd,
+        window: OpenWindow,
+    ) {
         let session_id = window.session_id;
         let before = match (end, &window.before) {
             // The command never ran, so there is nothing to lose.

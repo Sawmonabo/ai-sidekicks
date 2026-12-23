@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
@@ -18,9 +19,9 @@ use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable};
 use serde::{Deserialize, Serialize};
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{
-    EntryIdentity, FolderArrivalWatch, ParentProcess, PinnedProcess, TerminalDevice,
+    EntryIdentity, FolderArrivalWatch, PinnedProcess, ProcessClaim, TerminalDevice,
     TerminalMasterReading, command_party_monitor, create_private_folder, open_file_identity,
-    pin_process_for_inspection, read_verified_helper_arguments,
+    read_verified_helper_arguments,
 };
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
@@ -28,6 +29,7 @@ use zeroize::Zeroizing;
 
 use self::files::{parse_record_name, read_record, write_record};
 
+mod admission;
 pub mod endpoint;
 mod files;
 pub mod follower;
@@ -40,6 +42,13 @@ pub mod stop;
 pub mod test_support;
 
 pub(crate) use files::record_name;
+
+/// How long a command helper waits for acknowledgment before giving up on the channel.
+pub(crate) const ACKNOWLEDGMENT_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(4)
+} else {
+    Duration::from_secs(10)
+};
 
 /// The variable naming a conversation's channel folder to the parties its commands start.
 const COMMAND_CHANNEL_VARIABLE: &str = "SIDEKICKS_COMMAND_CHANNEL";
@@ -144,8 +153,8 @@ pub enum PartyRecord {
     rename_all_fields = "camelCase"
 )]
 pub enum DaemonRequest {
-    /// The daemon heard the wrapper's `Starting`; its `Go` follows once what the command may
-    /// change is captured, so the wrapper waits for it with no deadline of its own.
+    /// The daemon heard the wrapper's start or the askpass's prompt. The helper can now
+    /// wait without a deadline for the capture or the person's answer.
     Acknowledged {},
     /// The wrapper may start its command.
     Go {
@@ -171,6 +180,7 @@ enum Direction {
 /// A party the daemon admitted: the key its arguments hold and the last sequence number opened.
 struct AdmittedParty {
     inspected: InspectedParty,
+    claim: ProcessClaim,
     last_sequence: u64,
     next_request: u64,
     /// Whether the party is a wrapper that speaks for its command, as its `starting` record shows.
@@ -187,13 +197,6 @@ struct AdmittedParty {
     /// The party's process, pinned at its admission, whose end releases what the daemon holds of
     /// it.
     process: PinnedProcess,
-}
-
-/// What a party's first record makes of it: admitted, or refused with the key its arguments hold
-/// where they hold one.
-enum Admission {
-    Admitted(AdmittedParty),
-    Refused(Option<ChannelPublicKey>),
 }
 
 /// A record the daemon opened: its party, whether that party is nested, the wrapper an askpass sits
@@ -225,7 +228,13 @@ pub struct CommandChannel {
     /// admitted.
     provider: Mutex<Option<PinnedProcess>>,
     reader: Arc<dyn CallerProcessReader>,
-    parties: Mutex<HashMap<PartyId, AdmittedParty>>,
+    parties: Mutex<Parties>,
+}
+
+#[derive(Default)]
+struct Parties {
+    by_key: HashMap<Vec<u8>, PartyId>,
+    by_id: HashMap<PartyId, AdmittedParty>,
 }
 
 #[derive(Default)]
@@ -294,7 +303,7 @@ impl CommandChannel {
             askpass_program,
             provider: Mutex::new(None),
             reader,
-            parties: Mutex::new(HashMap::new()),
+            parties: Mutex::default(),
         })
     }
 
@@ -389,18 +398,16 @@ impl CommandChannel {
                 Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(
-                        party,
                         error = &error as &(dyn std::error::Error + 'static),
                         "a command channel's record could not be read"
                     );
                     continue;
                 }
             };
-            match self.open_record(party, sequence, &sealed).await {
+            match self.open_record(&party, sequence, &sealed).await {
                 Ok(Some(record)) => received.push(record),
                 Ok(None) => {}
                 Err(error) => tracing::warn!(
-                    party,
                     error = &error as &(dyn std::error::Error + 'static),
                     "a command channel's party could not be read for its admission"
                 ),
@@ -419,17 +426,17 @@ impl CommandChannel {
         let plaintext = Zeroizing::new(serde_json::to_vec(request).map_err(io::Error::other)?);
         let (public_key, sequence) = {
             let mut parties = lock(&self.parties);
-            let admitted = parties.get_mut(&party).ok_or_else(|| {
+            let admitted = parties.by_id.get_mut(&party).ok_or_else(|| {
                 io::Error::new(ErrorKind::NotFound, "no such party on the command channel")
             })?;
             admitted.next_request += 1;
             (admitted.inspected.public_key.clone(), admitted.next_request)
         };
-        let context = record_context(Direction::ToParty, party, sequence);
+        let context = record_context(Direction::ToParty, &public_key, sequence);
         let sealed = seal(&self.keys, &public_key, &context, &plaintext)?;
         let folder = self.folder.join(REQUESTS_FOLDER);
         tokio::task::spawn_blocking(move || {
-            write_record(&folder, &record_name(party, sequence), &sealed)
+            write_record(&folder, &record_name(&public_key, sequence), &sealed)
         })
         .await
         .map_err(io::Error::other)?
@@ -447,10 +454,18 @@ impl CommandChannel {
     /// did not read are removed; a later record from its id is admitted afresh. A request that
     /// cannot be removed is logged.
     pub(crate) async fn forget_party(&self, party: PartyId) {
-        lock(&self.parties).remove(&party);
+        let key = {
+            let mut parties = lock(&self.parties);
+            let Some(admitted) = parties.by_id.remove(&party) else {
+                return;
+            };
+            let key = admitted.inspected.public_key;
+            parties.by_key.remove(&key.to_bytes()[..]);
+            key
+        };
         let requests = self.folder.join(REQUESTS_FOLDER);
         let removed =
-            tokio::task::spawn_blocking(move || remove_party_requests(&requests, party)).await;
+            tokio::task::spawn_blocking(move || remove_party_requests(&requests, &key)).await;
         if let Err(error) = removed
             .map_err(io::Error::other)
             .and_then(|removed| removed)
@@ -467,6 +482,7 @@ impl CommandChannel {
     /// admitted.
     pub(crate) fn party_process(&self, party: PartyId) -> Option<PinnedProcess> {
         lock(&self.parties)
+            .by_id
             .get(&party)
             .map(|admitted| admitted.process.clone())
     }
@@ -477,208 +493,87 @@ impl CommandChannel {
         tokio::fs::remove_dir_all(&self.folder).await
     }
 
-    /// Opens one record, admitting its party first when it is new; `None` when it is dropped.
+    // Authenticate before doing any process lookup. Only a party's first record carries a
+    // claim. Its later records can still be read once the process has exited.
     async fn open_record(
         &self,
-        party: PartyId,
-        sequence: u64,
-        sealed: &[u8],
-    ) -> io::Result<Option<ReceivedRecord>> {
-        let is_admitted = lock(&self.parties).contains_key(&party);
-        let new_party = if is_admitted {
-            None
-        } else {
-            match self.admit(party).await? {
-                Admission::Admitted(admitted) => Some(admitted),
-                Admission::Refused(key) => {
-                    tracing::debug!(party, "a command channel refused an unverified party");
-                    if let Some(key) = key {
-                        self.answer_refused_askpass(party, &key, sequence, sealed)
-                            .await?;
-                    }
-                    return Ok(None);
-                }
-            }
-        };
-        let mut parties = lock(&self.parties);
-        if let Some(admitted) = parties.get_mut(&party) {
-            return Ok(admitted.receive_record(&self.keys.0, party, sequence, sealed));
-        }
-        let Some(mut admitted) = new_party else {
-            return Ok(None);
-        };
-        let first = admitted
-            .receive_record(&self.keys.0, party, sequence, sealed)
-            .filter(|received| {
-                matches!(
-                    received.record,
-                    PartyRecord::Starting { .. } | PartyRecord::Asking {}
-                )
-            });
-        if first.is_some() {
-            parties.insert(party, admitted);
-        }
-        Ok(first)
-    }
-
-    /// Answers a refused party's `asking`, which it sealed under `sequence` with `key`, with the
-    /// empty answer, so its git or ssh reads the prompt as canceled and never waits on it; any
-    /// other record is left. Fails with the write's error.
-    async fn answer_refused_askpass(
-        &self,
-        party: PartyId,
         key: &ChannelPublicKey,
         sequence: u64,
         sealed: &[u8],
-    ) -> io::Result<()> {
-        let context = record_context(Direction::ToDaemon, party, sequence);
-        let is_asking = open(&self.keys.0, key, &context, sealed)
-            .and_then(|plaintext| serde_json::from_slice::<PartyRecord>(&plaintext).ok())
-            .is_some_and(|record| matches!(record, PartyRecord::Asking {}));
-        if !is_asking {
-            return Ok(());
-        }
-        let answer = DaemonRequest::Answer {
-            text: String::new(),
+    ) -> io::Result<Option<ReceivedRecord>> {
+        let context = record_context(Direction::ToDaemon, key, sequence);
+        let Some(plaintext) = open(&self.keys.0, key, &context, sealed) else {
+            return Ok(None);
         };
-        let plaintext = Zeroizing::new(serde_json::to_vec(&answer).map_err(io::Error::other)?);
-        let context = record_context(Direction::ToParty, party, 1);
-        let sealed = seal(&self.keys, key, &context, &plaintext)?;
-        let folder = self.folder.join(REQUESTS_FOLDER);
-        tokio::task::spawn_blocking(move || write_record(&folder, &record_name(party, 1), &sealed))
-            .await
-            .map_err(io::Error::other)?
-    }
-
-    /// Admits `party` by the key its first argument holds when it sits under the provider's
-    /// process, noting the nearest admitted wrapper above it and whether any party is, admitted or
-    /// holding a party's key in its own arguments. Refuses parties whose identity or ancestry
-    /// is unproven, with a key only for a verified askpass. Fails on other process-read errors.
-    async fn admit(&self, party: PartyId) -> io::Result<Admission> {
-        let programs = [self.wrapper_program.clone(), self.askpass_program.clone()];
-        let first_programs = programs.clone();
-        let candidate = tokio::task::spawn_blocking(move || {
-            let Some(process) = pin_process_for_inspection(party)? else {
+        let address = key.to_bytes();
+        if sequence == 1 {
+            if lock(&self.parties).by_key.contains_key(&address[..]) {
                 return Ok(None);
-            };
-            inspect_party(&process, &first_programs)
-                .map(|inspected| inspected.map(|inspected| (process, inspected)))
-        })
-        .await
-        .map_err(io::Error::other)?;
-        let Some((pinned, inspected)) = visible_process_read(candidate)? else {
-            return Ok(Admission::Refused(None));
-        };
-        let refusal_key = inspected.can_ask.then(|| inspected.public_key.clone());
-        let Some(provider) = lock(&self.provider).clone() else {
-            return Ok(Admission::Refused(refusal_key));
-        };
-        let ancestry = self
-            .read_party_ancestry(pinned.clone(), provider, programs)
-            .await;
-        let Some(PartyAncestry {
-            wrapper,
-            parent,
-            is_nested,
-        }) = visible_process_read(ancestry)?
-        else {
-            return Ok(Admission::Refused(refusal_key));
-        };
-        Ok(Admission::Admitted(AdmittedParty {
-            inspected,
-            last_sequence: 0,
-            next_request: 0,
-            is_wrapper: false,
-            is_nested,
-            is_asking: false,
-            wrapper,
-            parent,
-            process: pinned,
-        }))
-    }
-
-    async fn read_party_ancestry(
-        &self,
-        mut process: PinnedProcess,
-        provider: PinnedProcess,
-        programs: [PartyProgram; 2],
-    ) -> io::Result<Option<PartyAncestry>> {
-        let mut ancestry = PartyAncestry::default();
-        loop {
-            let ParentProcess::Pinned(parent) = self.reader.read_parent_process(process).await?
+            }
+            let Ok((claim, record)) =
+                serde_json::from_slice::<(ProcessClaim, PartyRecord)>(&plaintext)
             else {
                 return Ok(None);
             };
-            if parent.id() == provider.id() {
-                return Ok(is_same_running_process(&parent, &provider)?.then_some(ancestry));
-            }
-            if parent.id() <= 1 {
+            if !matches!(
+                record,
+                PartyRecord::Starting { .. } | PartyRecord::Asking {}
+            ) {
                 return Ok(None);
             }
-            let admitted_ancestor = lock(&self.parties)
-                .get(&parent.id())
-                .map(|ancestor| (ancestor.process.clone(), ancestor.is_wrapper));
-            match admitted_ancestor {
-                Some((ancestor, is_wrapper)) if is_same_running_process(&parent, &ancestor)? => {
-                    ancestry.is_nested = true;
-                    ancestry.parent.get_or_insert(parent.id());
-                    if is_wrapper {
-                        ancestry.wrapper.get_or_insert(parent.id());
-                    }
-                }
-                // An ancestor whose first record is not taken yet is a party all the same.
-                Some(_) | None => {
-                    let inspected_parent = parent.clone();
-                    let parent_programs = programs.clone();
-                    ancestry.is_nested |= tokio::task::spawn_blocking(move || {
-                        inspect_party(&inspected_parent, &parent_programs)
-                    })
+            let Some(mut admitted) = self.admit(claim, key, &record).await? else {
+                return Ok(None);
+            };
+            let party = admitted.process.id();
+            let Some(first) = admitted.receive_record(sequence, record) else {
+                return Ok(None);
+            };
+            let mut parties = lock(&self.parties);
+            if parties.by_id.contains_key(&party) || parties.by_key.contains_key(&address[..]) {
+                return Ok(None);
+            }
+            parties.by_key.insert(address.to_vec(), party);
+            parties.by_id.insert(party, admitted);
+            return Ok(Some(first));
+        }
+        let Ok(record) = serde_json::from_slice(&plaintext) else {
+            return Ok(None);
+        };
+        let (claim, mut received) = {
+            let mut parties = lock(&self.parties);
+            let Some(&party) = parties.by_key.get(&address[..]) else {
+                return Ok(None);
+            };
+            let admitted = parties
+                .by_id
+                .get_mut(&party)
+                .expect("each key has an admitted party");
+            let Some(received) = admitted.receive_record(sequence, record) else {
+                return Ok(None);
+            };
+            (admitted.claim, received)
+        };
+        if let PartyRecord::Terminal { master, .. } = &mut received.record {
+            let reading = *master;
+            let Some(translated) =
+                tokio::task::spawn_blocking(move || claim.translate_terminal(reading))
                     .await
                     .map_err(io::Error::other)??
-                    .is_some();
-                }
-            }
-            process = parent;
+            else {
+                return Ok(None);
+            };
+            *master = translated;
         }
-    }
-}
-
-// A process the system will not let us inspect cannot establish an admission fact.
-fn visible_process_read<T>(read: io::Result<Option<T>>) -> io::Result<Option<T>> {
-    match read {
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(None),
-        result => result,
+        Ok(Some(received))
     }
 }
 
 impl AdmittedParty {
-    /// Opens the record `party` sealed under `sequence` to `daemon`; `None`, the record dropped,
-    /// when it does not open under this party's context, opens but does not parse, which is logged,
-    /// its number is not past the last one opened, or the party is nested and the record is neither
-    /// `starting` nor `asking`. A number past the next one skips those between.
-    fn open_record(
-        &mut self,
-        daemon: &ChannelPrivateKey,
-        party: PartyId,
-        sequence: u64,
-        sealed: &[u8],
-    ) -> Option<PartyRecord> {
+    fn receive_record(&mut self, sequence: u64, record: PartyRecord) -> Option<ReceivedRecord> {
         if sequence <= self.last_sequence {
             return None;
         }
-        let context = record_context(Direction::ToDaemon, party, sequence);
-        let plaintext = open(daemon, &self.inspected.public_key, &context, sealed)?;
-        let record = match serde_json::from_slice(&plaintext) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(
-                    record = record_name(party, sequence),
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a command channel's record opened but did not parse"
-                );
-                return None;
-            }
-        };
+        let party = self.process.id();
         let is_asking = matches!(record, PartyRecord::Asking {});
         if (is_asking && !self.inspected.can_ask)
             || (!is_asking && !self.inspected.can_wrap_command)
@@ -702,17 +597,6 @@ impl AdmittedParty {
         if is_asking {
             self.is_asking = true;
         }
-        Some(record)
-    }
-
-    fn receive_record(
-        &mut self,
-        daemon: &ChannelPrivateKey,
-        party: PartyId,
-        sequence: u64,
-        sealed: &[u8],
-    ) -> Option<ReceivedRecord> {
-        let record = self.open_record(daemon, party, sequence, sealed)?;
         Some(ReceivedRecord {
             party,
             is_nested: self.is_nested,
@@ -745,10 +629,10 @@ impl PartyProgram {
 
 /// The context a record's seal binds as its setup's info, after [`SEALING_INFO`]: its direction,
 /// its party and its sequence number.
-fn record_context(direction: Direction, party: PartyId, sequence: u64) -> Vec<u8> {
+fn record_context(direction: Direction, party: &ChannelPublicKey, sequence: u64) -> Vec<u8> {
     let mut context = SEALING_INFO.to_vec();
     context.push(direction as u8);
-    context.extend_from_slice(&party.to_be_bytes());
+    context.extend_from_slice(&party.to_bytes());
     context.extend_from_slice(&sequence.to_be_bytes());
     context
 }
@@ -849,10 +733,10 @@ fn is_same_running_process(left: &PinnedProcess, right: &PinnedProcess) -> io::R
 
 // Removes the requests in `requests` addressed to `party`. Blocks; fails with the listing's or a
 // removal's error, a request already gone aside.
-fn remove_party_requests(requests: &Path, party: PartyId) -> io::Result<()> {
+fn remove_party_requests(requests: &Path, party: &ChannelPublicKey) -> io::Result<()> {
     for entry in std::fs::read_dir(requests)? {
         let path = entry?.path();
-        if parse_record_name(&path).is_some_and(|(addressed, _)| addressed == party) {
+        if parse_record_name(&path).is_some_and(|(addressed, _)| addressed == *party) {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}

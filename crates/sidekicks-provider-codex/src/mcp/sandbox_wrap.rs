@@ -371,8 +371,12 @@ mod tests {
         let folders = CodexProfileFolders {
             profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/app.feature"),
-            git_common_folder: Some(PathBuf::from("/work/app/.git")),
-            worktree_record: None,
+            git: Some(
+                sidekicks_provider::git_folder::protected_set::ProtectedGitNames::test_worktree(
+                    &PathBuf::from("/work/app.feature"),
+                    &PathBuf::from("/work/app/.git"),
+                ),
+            ),
             deny_paths: vec![PathBuf::from("/home/person/.ssh")],
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),

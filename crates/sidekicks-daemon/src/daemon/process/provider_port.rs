@@ -207,12 +207,16 @@ pub(crate) fn build_provider_port(
 
 impl SweptSpawnContexts {
     async fn record_start(&self, session_id: SessionId, context: &SessionSpawnContext) {
-        if context.guest.is_none()
-            && let Some(git_common_folder) = &context.git_common_folder
-            && let Err(error) = self
-                .git_folder_sweep
-                .record_session_start(session_id, &context.working_directory, git_common_folder)
-                .await
+        let Some(common) = context.git_common_folder.as_deref() else {
+            return;
+        };
+        let place = context.guest.as_deref().map(|guest| &guest.place);
+        let common = sidekicks_platforms::wsl::host_path(place, common);
+        let working = sidekicks_platforms::wsl::host_path(place, &context.working_directory);
+        if let Err(error) = self
+            .git_folder_sweep
+            .record_session_start(session_id, &working, &common)
+            .await
         {
             tracing::warn!(
                 %session_id,

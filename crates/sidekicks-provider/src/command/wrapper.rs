@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use sidekicks_platforms::{
     POSIX_SHELL, TerminalSignal, USES_COMMAND_GROUPS, end_as_child_ended, end_by_stop_signal,
@@ -31,7 +31,9 @@ use self::terminal::{run_in_terminal, run_observed};
 use crate::command::channel::party::{
     ChannelParty, PartyRecords, PartyRequests, PartyStart, RequestError, own_arguments,
 };
-use crate::command::channel::{DaemonRequest, PARTY_SECRET_VARIABLE, PartyRecord};
+use crate::command::channel::{
+    ACKNOWLEDGMENT_WAIT, DaemonRequest, PARTY_SECRET_VARIABLE, PartyRecord,
+};
 use crate::driver::ProviderDescriptorLookup;
 
 mod terminal;
@@ -42,14 +44,6 @@ pub const COMMAND_WRAPPER_PROGRAM_NAME: &str = "sidekicks-command-wrapper";
 /// The variable naming the provider whose shell prefix the wrapper serves, so it reads that
 /// provider's line shape.
 pub const COMMAND_PROVIDER_VARIABLE: &str = "SIDEKICKS_COMMAND_PROVIDER";
-
-/// How long the wrapper waits for the daemon's acknowledgment of its `Starting` before it runs the
-/// command uncovered: ten seconds, and four in a test build, so a test outwaits it.
-const GO_WAIT: Duration = if cfg!(test) {
-    Duration::from_secs(4)
-} else {
-    Duration::from_secs(10)
-};
 
 /// The flags the relay writes ahead of a relayed command's own words, and the inner mode's flag.
 const CONVERSATION_FLAG: &str = "--conversation";
@@ -189,8 +183,8 @@ pub(crate) fn run_command_wrapper_with(
 
 /// Runs a provider's line for an agent's `command` with `shell`: its signals passed on from the
 /// start, told to the daemon, started once the daemon answers `go`, or uncovered where no
-/// acknowledgment comes within [`GO_WAIT`], and its end told; the daemon's stop before `go` ends
-/// the wrapper unrun, and once the command runs kills its process group.
+/// acknowledgment comes within [`ACKNOWLEDGMENT_WAIT`]. A stop before `go` ends the wrapper
+/// unrun. Once the command runs a stop kills its process group.
 fn run_line_command(
     process_arguments: &[OsString],
     shell: &Path,
@@ -441,10 +435,10 @@ fn join_channel(
     let records = Arc::new(Mutex::new(records));
     // The command's own processes that outlive their parent stay below the wrapper.
     if let Err(error) = take_in_orphans() {
-        note(
-            &records,
-            &format!("could not take in its command's orphans: {error}"),
-        );
+        // The helper's first channel record must identify its command.
+        write_error_line(&format!(
+            "sidekicks-command-wrapper could not take in its command's orphans: {error}"
+        ));
     }
     (records, requests)
 }
@@ -547,11 +541,10 @@ fn pass_signals_to_group(state: &SharedState, records: &SharedRecords) {
     }
 }
 
-/// Waits for the daemon's `go` in `requests`: up to [`GO_WAIT`] until its acknowledgment comes,
-/// then with no deadline, until the requests can no longer be read. A request that cannot be read
-/// is told through `records` and the wait goes on.
+/// Waits up to [`ACKNOWLEDGMENT_WAIT`] for acknowledgment, then without a deadline for `go`.
+/// An unreadable request is reported through `records` and the wait goes on.
 fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords>>) -> GoWait {
-    let mut deadline = Some(Instant::now() + GO_WAIT);
+    let mut deadline = Some(Instant::now() + ACKNOWLEDGMENT_WAIT);
     loop {
         match requests.next_request(deadline) {
             Ok(Some(DaemonRequest::Go { memory_group })) => {

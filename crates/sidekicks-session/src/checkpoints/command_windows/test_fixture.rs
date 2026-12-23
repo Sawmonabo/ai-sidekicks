@@ -20,6 +20,8 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
+use sidekicks_store::events::session::appender::SessionEventAppender;
+use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::git::process::test_repository::{git_in, make_test_repository};
 use sidekicks_workspace::git::process::{GitRunner, test_git_runner};
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
@@ -125,6 +127,10 @@ impl Fixture {
             floor_reports,
         ));
         let windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
+            appender: Arc::new(SessionEventAppender::new(
+                Arc::clone(&log.service),
+                SESSION_EVENT_VERSION.clone(),
+            )),
             file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites::default(),
             pool: Arc::new(DatabaseReadPool::new(
                 database.path(),

@@ -8,7 +8,7 @@ use sidekicks_platforms::{
     LeftoverSweep, RegularFileOpen, create_file_atomically, open_regular_file,
 };
 
-use super::{ENCAPSULATED_KEY_BYTES, PartyId};
+use super::{ChannelPublicKey, ENCAPSULATED_KEY_BYTES, parse_public_key, public_key_hex};
 
 const SEAL_TAG_BYTES: usize = 16;
 
@@ -17,14 +17,14 @@ pub(super) const SEALED_RECORD_BYTES: usize =
     MAX_MESSAGE_BYTES + ENCAPSULATED_KEY_BYTES + SEAL_TAG_BYTES;
 
 /// A record file's name: its party and its sequence number, zero-padded so names sort in order.
-pub(crate) fn record_name(party: PartyId, sequence: u64) -> String {
-    format!("{party}-{sequence:020}")
+pub(crate) fn record_name(party: &ChannelPublicKey, sequence: u64) -> String {
+    format!("{}-{sequence:020}", public_key_hex(party))
 }
 
 /// Reads the party and sequence in a record's filename, or returns `None` for other names.
-pub(super) fn parse_record_name(path: &Path) -> Option<(PartyId, u64)> {
+pub(super) fn parse_record_name(path: &Path) -> Option<(ChannelPublicKey, u64)> {
     let (party, sequence) = path.file_name()?.to_str()?.split_once('-')?;
-    Some((party.parse().ok()?, sequence.parse().ok()?))
+    Some((parse_public_key(party)?, sequence.parse().ok()?))
 }
 
 /// Reads one regular file immediately inside `folder` without following a link, bounded by the

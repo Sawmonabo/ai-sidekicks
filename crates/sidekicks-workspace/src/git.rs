@@ -10,6 +10,7 @@ pub mod diff;
 pub mod exclude;
 pub mod hosting;
 pub mod index_objects;
+pub mod operations;
 pub mod process;
 pub mod repository;
 pub mod turn_snapshot;

@@ -3,6 +3,7 @@
 //! behind, the record taken before a session's first command, and the sweep that removes what a
 //! session left once no command of any session on that folder can still run.
 
+pub(crate) mod distribution;
 pub mod leftovers;
 pub mod protected_set;
 pub mod start_record;
