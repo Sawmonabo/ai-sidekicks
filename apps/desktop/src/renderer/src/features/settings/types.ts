@@ -5,7 +5,7 @@ import type { SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { UpdateReadingBinding } from "#renderer/store/update/hooks/useUpdateReading.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
-import type { SchemePreference } from "#renderer/styles/tokens.js";
+import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 
 /**
  * One control a page declares findable, in the words the page draws for it.
@@ -73,8 +73,8 @@ export interface SettingsPageContext {
    * render the same value.
    */
   readonly mainProcessState: MainProcessState;
-  /** This window's act for choosing a color scheme, which main puts in force at once and saves. */
-  readonly chooseScheme: (preference: SchemePreference) => void;
+  /** The same appearance client that updates the open windows. */
+  readonly appearance: AppearanceClient;
   /**
    * This window's one reading of the updater, bound by the window so the rail's Settings dot and
    * the General page's update block share one subscription.

@@ -1,7 +1,7 @@
 // What a session is called on screen: its name, the first message's preview while it has none,
 // or the words an untitled session reads by.
 
-import { formatWireString } from "#renderer/lib/wire/figures.js";
+import { formatWireString, quantity } from "#renderer/lib/wire/figures.js";
 import { listedSessionOf, type SessionDirectoryState } from "./state.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import {
@@ -47,6 +47,12 @@ const UNTITLED_SESSION_WORDS: Readonly<Record<SessionShape, string>> = {
   chat: UNTITLED_CHAT_NAME,
   project: UNTITLED_PROJECT_NAME,
 };
+
+/** A chat's Notes label and file count, shared by the row hover and the open session. */
+export function sessionNotesLabel(row: SessionListEntry): string | undefined {
+  if (row.shape !== "chat") return undefined;
+  return row.documentCount ? `Notes · ${quantity(row.documentCount, "file")}` : "Notes";
+}
 
 /** The session named by an occupancy notice, once its listing has arrived. */
 export function listedSessionName(

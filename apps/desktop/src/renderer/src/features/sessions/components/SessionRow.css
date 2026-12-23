@@ -1,26 +1,32 @@
 .meridian-session-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: end;
-  gap: var(--meridian-space-1);
-  padding-inline: var(--meridian-space-2);
-  border-radius: var(--meridian-radius-sm);
+  align-items: center;
+  column-gap: var(--meridian-space-1);
+  padding-inline: var(--meridian-space-2) var(--meridian-space-1);
+  border-radius: var(--meridian-radius-md);
   color: var(--meridian-text-muted);
   white-space: nowrap;
 }
 
 .meridian-session-row__open,
 .meridian-session-row__menu {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: var(--meridian-space-2);
-  padding: var(--meridian-space-1) 0;
+  min-inline-size: 0;
+  padding: 0;
   border: none;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: start;
+}
+
+.meridian-session-row__open {
+  display: flex;
+  gap: var(--meridian-space-2);
+  min-block-size: var(--meridian-space-6);
+  padding-block: var(--meridian-space-1);
+  border-radius: var(--meridian-radius-sm);
 }
 
 .meridian-session-row__menu {
@@ -39,21 +45,19 @@
 }
 
 .meridian-session-row:has([aria-current="page"]) {
-  background: color-mix(in oklch, var(--meridian-accent) 18%, transparent);
+  background: color-mix(in oklch, var(--meridian-accent) 12%, transparent);
 }
 
 .meridian-session-row[data-beside="true"] {
   box-shadow: inset 1px 0 var(--meridian-accent);
 }
 
-.meridian-session-row__title,
-.meridian-session-row__detail {
+.meridian-session-row__title {
+  flex: 1;
+  min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.meridian-session-row__title {
   color: var(--meridian-text);
 }
 
@@ -72,21 +76,13 @@
   display: inline-flex;
 }
 
-.meridian-session-row__detail {
-  grid-column: 2 / -1;
-  min-height: 1lh;
-  font-size: var(--meridian-text-xs);
-}
-
-.meridian-session-row__detail[data-branch="true"] {
-  font-family: var(--meridian-font-mono);
-}
-
 .meridian-session-row__age {
   display: grid;
+  align-items: center;
   justify-items: end;
-  padding-block: var(--meridian-space-1);
+  color: var(--meridian-text-faint);
   font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .meridian-session-row__age > * {

@@ -80,9 +80,13 @@ export class FullBodyReads {
    */
   public readonly readFullBody = async (
     rowId: string,
+    signal?: AbortSignal,
   ): Promise<DaemonReply<TranscriptBodyReadResponse>> => {
     const sessionId = heldIdAsWireId<SessionId>(this.#sessionStore.sessionId);
-    const options = { signal: this.#lifetime.signal };
+    const lifetime = this.#lifetime.signal;
+    const options = {
+      signal: signal === undefined ? lifetime : AbortSignal.any([lifetime, signal]),
+    };
     const firstReply = await this.#readBody({ sessionId, rowId }, options);
     if (firstReply.status === "refused" || firstReply.value.status === "unavailable") {
       return firstReply;

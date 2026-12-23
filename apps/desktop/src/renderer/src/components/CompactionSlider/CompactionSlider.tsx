@@ -1,6 +1,5 @@
-import { Slider } from "@base-ui/react/slider";
 import { formatExactPercent } from "#renderer/lib/wire/figures.js";
-import "./CompactionSlider.css";
+import { NumberSlider } from "../NumberSlider/NumberSlider.js";
 
 /** Preview a session or provider compaction bound while dragging and save only on release. */
 export function CompactionSlider({
@@ -23,26 +22,16 @@ export function CompactionSlider({
   // A model's own stop can lie between whole percentages. Reserve the final step for it.
   const lastStep = Math.ceil(maximum);
   return (
-    <Slider.Root<number>
-      className="meridian-compaction-slider"
-      min={minimum === maximum ? 0 : minimum}
-      max={lastStep}
+    <NumberSlider
+      label="Compact automatically at"
+      valueText={formatExactPercent(percent)}
+      minimum={minimum === maximum ? 0 : minimum}
+      maximum={lastStep}
       step={step}
       value={percent === maximum ? lastStep : percent}
       disabled={disabled || minimum === maximum}
-      onValueChange={(value) => onPreview(Math.min(value, maximum))}
-      onValueCommitted={(value) => onCommit(Math.min(value, maximum))}
-    >
-      <Slider.Control className="meridian-compaction-slider__control">
-        <Slider.Track className="meridian-compaction-slider__track">
-          <Slider.Indicator className="meridian-compaction-slider__fill" />
-          <Slider.Thumb
-            className="meridian-compaction-slider__thumb"
-            aria-label="Compact automatically at"
-            aria-valuetext={formatExactPercent(percent)}
-          />
-        </Slider.Track>
-      </Slider.Control>
-    </Slider.Root>
+      onPreview={(value) => onPreview(Math.min(value, maximum))}
+      onCommit={(value) => onCommit(Math.min(value, maximum))}
+    />
   );
 }

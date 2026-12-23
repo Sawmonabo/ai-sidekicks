@@ -32,7 +32,6 @@ import { useUpdateReading } from "#renderer/store/update/hooks/useUpdateReading.
 import { isUpdateStaged } from "#renderer/store/update/reading.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
-import type { SchemePreference } from "#renderer/styles/tokens.js";
 import { paneRegistry } from "#renderer/registries/panes/registry.js";
 import { type ScreenContext } from "#renderer/registries/screens/context.js";
 import { screenRegistry } from "#renderer/registries/screens/registry.js";
@@ -179,13 +178,6 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     canTakeChords: hasServiceAnswered,
   });
 
-  const chooseScheme = useCallback(
-    (preference: SchemePreference) => {
-      appearance.chooseScheme(preference);
-    },
-    [appearance],
-  );
-
   const cycleColorScheme = useCallback(() => {
     appearance.chooseNextScheme();
   }, [appearance]);
@@ -214,7 +206,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     uiStateStore: appStores.uiStateStore,
     draftStore: appStores.draftStore,
     lastSettingsPage: appStores.lastSettingsPage,
-    chooseScheme,
+    appearance,
     updateReading,
   };
 

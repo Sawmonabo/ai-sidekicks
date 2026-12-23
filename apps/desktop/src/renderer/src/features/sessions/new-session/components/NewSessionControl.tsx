@@ -2,12 +2,14 @@ import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import { useState } from "react";
 
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { useOpenFolder } from "#renderer/services/daemon/hooks/useOpenFolder.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { CloneRepositoryForm } from "../../clone/components/CloneRepositoryForm.js";
 import type { NewSessionControlProps } from "../control-contract.js";
 import { useNewSessionPick } from "../hooks/useNewSessionPick.js";
@@ -25,6 +27,7 @@ export function NewSessionControl(props: NewSessionControlProps): React.JSX.Elem
         aria-expanded={picker.isOpen}
         onClick={picker.toggle}
       >
+        <Glyph name="plus" size={GLYPH_SIZE_CHROME} />
         New session
       </button>
       {picker.isOpen ? <Picker {...props} firstRowRef={picker.firstRowRef} /> : null}
@@ -65,6 +68,7 @@ function Picker(
           destinations.openDraft(undefined);
         }}
       >
+        <Glyph name="comment" size={GLYPH_SIZE_CHROME} />
         Just chat
         <span className="meridian-new-session__row-detail">no repo</span>
       </button>
@@ -81,6 +85,7 @@ function Picker(
                 destinations.openDraft(projectDestinationOf(project));
               }}
             >
+              <Glyph name="repo" size={GLYPH_SIZE_CHROME} />
               <span className="meridian-new-session__row-title">
                 <WireFigure value={project.name} hoverLabel={project.name} truncate />
                 {typeof project.place === "object" ? (
@@ -101,6 +106,7 @@ function Picker(
         aria-disabled={isHeld}
         onClick={isCloning ? undefined : folder.openFolder}
       >
+        <Glyph name="workspace" size={GLYPH_SIZE_CHROME} />
         Open folder…
       </button>
       {folder.picked === undefined ? null : (
@@ -133,6 +139,7 @@ function Picker(
           setCloning(true);
         }}
       >
+        <Glyph name="worktree" size={GLYPH_SIZE_CHROME} />
         Clone repository…
       </button>
       {isCloning ? (

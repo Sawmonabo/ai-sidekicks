@@ -3,7 +3,10 @@
   flex-direction: column;
   height: 100%;
   min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
   font-size: var(--meridian-text-sm);
+  line-height: 1.45;
   border-inline-end: 1px solid var(--meridian-edge);
 }
 
@@ -17,6 +20,7 @@
 }
 
 .meridian-session-list__tools {
+  gap: var(--meridian-space-2);
   padding: var(--meridian-space-3);
   color: var(--meridian-text-muted);
 }
@@ -24,6 +28,29 @@
 .meridian-session-list__search {
   flex: 1;
   min-width: 0;
+  min-block-size: var(--meridian-space-6);
+  gap: var(--meridian-space-2);
+  padding-inline: var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-sunken);
+}
+
+.meridian-session-list__search:focus-within {
+  border-color: var(--meridian-edge-strong);
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-session-list__search:has(input:focus-visible) {
+  outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+}
+
+.meridian-session-list__shortcut {
+  display: inline-flex;
+}
+
+.meridian-session-list__shortcut:empty {
+  display: none;
 }
 
 .meridian-session-list__search input,
@@ -38,9 +65,15 @@
 }
 
 .meridian-session-list__search input {
-  width: 100%;
+  flex: 1;
   min-width: 0;
+  padding-inline: 0;
   color: var(--meridian-text);
+  outline: none;
+}
+
+.meridian-session-list__search input::placeholder {
+  color: var(--meridian-text-muted);
 }
 
 .meridian-session-list__search input::-webkit-search-cancel-button {
@@ -49,15 +82,26 @@
 
 .meridian-session-list__tools button {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: var(--meridian-space-5);
+  min-block-size: var(--meridian-space-5);
+  border-radius: var(--meridian-radius-md);
+}
+
+.meridian-session-list__search button {
+  margin-inline-end: calc(-1 * var(--meridian-space-1));
 }
 
 .meridian-session-list__scroll {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: var(--meridian-space-2);
+  gap: var(--meridian-space-1);
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 0 var(--meridian-space-3) var(--meridian-space-3);
 }
 
@@ -66,16 +110,38 @@
 }
 
 .meridian-session-list h2 {
-  margin: var(--meridian-space-2) 0 0;
-  color: var(--meridian-text-faint);
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  margin: var(--meridian-space-4) var(--meridian-space-1) 0;
+  color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
   font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.meridian-session-list h2 span {
+  margin-inline-start: auto;
+  letter-spacing: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-session-list__empty {
+  margin: 0;
+  padding: var(--meridian-space-4) var(--meridian-space-2);
+  overflow-wrap: anywhere;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  font-weight: 400;
 }
 
 .meridian-session-list__fold {
   width: 100%;
+  min-block-size: var(--meridian-space-6);
   gap: var(--meridian-space-2);
   text-align: start;
+  color: var(--meridian-text);
 }
 
 .meridian-session-list__tools button:hover,
@@ -83,11 +149,13 @@
   background: var(--meridian-hover);
 }
 
-.meridian-session-list__fold > .meridian-glyph {
+.meridian-session-list__chevron {
+  display: inline-flex;
+  color: var(--meridian-text-muted);
   transition: transform var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
-.meridian-session-list__fold[aria-expanded="true"] > .meridian-glyph {
+.meridian-session-list__fold[aria-expanded="true"] .meridian-session-list__chevron {
   transform: rotate(90deg);
 }
 
@@ -101,6 +169,13 @@
 
 .meridian-session-list__tally {
   color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-session-list__activity {
+  display: inline-flex;
+  font-size: var(--meridian-text-lg);
 }
 
 .meridian-session-list__rows {
@@ -114,4 +189,30 @@
   padding-inline-start: var(--meridian-space-2);
   margin-inline-start: var(--meridian-space-2);
   border-inline-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-session-list__keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1);
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
+@container (inline-size < 16rem) {
+  .meridian-session-list__shortcut {
+    display: none;
+  }
+
+  .meridian-session-list__tools,
+  .meridian-session-list__scroll,
+  .meridian-session-list__keys {
+    padding-inline: var(--meridian-space-2);
+  }
+
+  .meridian-session-list__fold {
+    gap: var(--meridian-space-1);
+  }
 }

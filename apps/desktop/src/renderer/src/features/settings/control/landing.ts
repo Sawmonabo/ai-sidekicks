@@ -17,6 +17,7 @@ import { getWindow } from "@floating-ui/utils/dom";
 
 import { type Clock } from "#renderer/lib/clock.js";
 import { onNextAct } from "#renderer/lib/next-act-events.js";
+import { SCREEN_READER_MODE_ATTRIBUTE } from "#renderer/lib/reduced-motion.js";
 import { scrollingAncestorOf } from "#renderer/lib/clipping-ancestors.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { SETTINGS_CONTROL_ATTRIBUTE } from "./anchor.js";
@@ -72,7 +73,9 @@ export class SettingsControlLanding {
     }
     glideToMiddle(control, this.#clock);
     focusTargetOf(control)?.focus({ preventScroll: true });
-    light(control);
+    if (!control.ownerDocument.documentElement.hasAttribute(SCREEN_READER_MODE_ATTRIBUTE)) {
+      light(control);
+    }
     return true;
   }
 }
@@ -136,7 +139,12 @@ function focusTargetOf(control: HTMLElement): HTMLElement | undefined {
   if (control.matches(focusableSelector)) {
     return control;
   }
-  return control.querySelector<HTMLElement>(focusableSelector) ?? undefined;
+  // A radio group can have hidden inputs ahead of the selected option.
+  return (
+    control.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ??
+    control.querySelector<HTMLElement>(focusableSelector) ??
+    undefined
+  );
 }
 
 /**
@@ -149,6 +157,7 @@ function light(control: HTMLElement): void {
   control.setAttribute(LANDED_ATTRIBUTE, "");
   // One shared listener, so a control lit twice holds it once.
   control.addEventListener("animationend", clearLight);
+  control.addEventListener("animationcancel", clearLight);
 }
 
 function clearLight(animationEvent: Event): void {
@@ -159,4 +168,5 @@ function clearLight(animationEvent: Event): void {
   }
   control.removeAttribute(LANDED_ATTRIBUTE);
   control.removeEventListener("animationend", clearLight);
+  control.removeEventListener("animationcancel", clearLight);
 }

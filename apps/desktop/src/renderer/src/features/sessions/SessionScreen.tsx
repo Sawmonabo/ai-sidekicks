@@ -22,7 +22,6 @@ import { isUnreadableRecordRefusal } from "#renderer/store/persistence/durable-v
 import { ChatArtifactList } from "./components/ChatArtifactList.js";
 import { ArtifactReader } from "./components/ArtifactReader/ArtifactReader.js";
 import { CloneLine } from "./clone/components/CloneLine.js";
-import { PendingProviderSwitch } from "./lead/components/PendingProviderSwitch.js";
 import { cloningSessionFor } from "./start.js";
 import { RunningCommands } from "./components/RunningCommands.js";
 import { SessionCatchUpLine } from "./components/SessionCatchUpLine.js";
@@ -250,9 +249,6 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
                 frameStore={props.frameStore}
                 projectId={clone.projectId}
               />
-            )}
-            {isWorkflow || wireSessionId === undefined ? null : (
-              <PendingProviderSwitch bridge={props.bridge} sessionId={wireSessionId} />
             )}
             <SessionCatchUpLine sessionStore={props.sessionStore} onTryAgain={tryAgain} />
           </>

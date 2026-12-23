@@ -8,6 +8,7 @@ import { renderSettled } from "../../helpers/app/harness.js";
 import { advanceScenarioUntil } from "../../helpers/scenario/manual-clock.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
 import { type AppRoute } from "#renderer/routing/routes.js";
@@ -77,7 +78,7 @@ function screenContext(bridge: PlatformBridge, route: AppRoute): ScreenContext {
     uiStateStore,
     draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
     lastSettingsPage: new LastSettingsPage(uiStateStore),
-    chooseScheme: () => undefined,
+    appearance: new AppearanceClient(bridge.window),
     updateReading: UPDATE_NOT_READ,
   };
 }

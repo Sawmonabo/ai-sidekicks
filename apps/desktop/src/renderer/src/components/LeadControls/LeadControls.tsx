@@ -32,14 +32,15 @@ import { SpeedChip } from "../SpeedChip/SpeedChip.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { useModelLabel } from "#renderer/hooks/useModelLabel.js";
 import { WAITING_CHANGE_LINE } from "#renderer/lib/approval-vocabulary.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { providerSentences, refusedActWords } from "#renderer/lib/code-words.js";
 import {
+  modelAccountRequirement,
   modelKeyOf,
   modelLabel,
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
+import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
 import { Switch } from "../Switch/Switch.js";
 
 import "./LeadControls.css";
@@ -66,14 +67,15 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           model: {
             empty: "No models",
             choices: () =>
-              modelGroups(props)?.flatMap(
-                ({ report, section }) =>
-                  report.models?.map((row) => ({
-                    name: modelLabel(row),
-                    aliases: [row.id],
-                    description: section.name,
-                    choose: () => props.onModel(report.providerName, row),
-                  })) ?? [],
+              modelGroups(props)?.flatMap<ControlChoice>(({ report, section, accountAction }) =>
+                accountAction === undefined
+                  ? (report.models?.map((row) => ({
+                      name: modelLabel(row),
+                      aliases: [row.id],
+                      description: section.name,
+                      choose: () => props.onModel(report.providerName, row),
+                    })) ?? [])
+                  : [accountAction],
               ) ?? [],
           },
           effort: {
@@ -161,6 +163,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
       {onEffort !== undefined && (model?.effortLevels?.length || available.length > 0) ? (
         <ChoiceMenu
           name="Effort"
+          icon="gauge"
           word={effortLabel}
           disabled={disabled}
           value={effort}
@@ -200,12 +203,8 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
       {sessionMode === undefined ? null : (
         <ComposerChip
           name="Mode"
-          value={
-            <>
-              <Glyph name={isPlan ? "checklist" : "hammer"} size={GLYPH_SIZE_CHROME} />
-              {isPlan ? "Plan" : "Build"}
-            </>
-          }
+          icon={isPlan ? "checklist" : "hammer"}
+          value={isPlan ? "Plan" : "Build"}
         >
           {(content) => (
             <button
@@ -222,6 +221,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
       {resolved === undefined ? null : (
         <ChoiceMenu
           name="Permission level"
+          icon="lock"
           word={permissionLevel === undefined ? "Choose level" : LEVEL_WORDS[permissionLevel]}
           value={permissionLevel}
           disabled={disabled}
@@ -280,7 +280,7 @@ interface LeadControlsProps {
   readonly hasFailed: boolean;
   readonly disabled: boolean;
   readonly retryCatalog: (() => void) | undefined;
-  readonly manageProviders: () => void;
+  readonly manageProviders: (provider?: ProviderId) => void;
 }
 
 function EffortOption(props: {
@@ -327,7 +327,23 @@ function EffortOption(props: {
 
 function modelGroups(props: LeadControlsProps) {
   return props.catalog?.models.providers
-    .map((report) => ({ report, section: props.sectionOf(report.providerName) }))
+    .map((report) => {
+      const section = props.sectionOf(report.providerName);
+      const requirement =
+        report.failure === undefined ? undefined : modelAccountRequirement(report.failure);
+      const accountAction: ControlChoice | undefined =
+        requirement === undefined
+          ? undefined
+          : {
+              name:
+                requirement === "register"
+                  ? `Sign in to ${section.name}`
+                  : `Review ${section.name} login`,
+              description: "See available models",
+              choose: () => props.manageProviders(report.providerName),
+            };
+      return { report, section, accountAction };
+    })
     .filter(({ section }) => !props.isDraft || section.availableForNewSessions)
     .sort(
       (a, b) =>
@@ -339,6 +355,11 @@ function modelGroups(props: LeadControlsProps) {
 function ModelControl(props: LeadControlsProps): React.JSX.Element {
   const { model, modelId, provider } = props;
   const groups = modelGroups(props);
+  const showManage =
+    groups?.length === 0 ||
+    groups?.some(
+      ({ report, accountAction }) => accountAction === undefined && !report.models?.length,
+    );
   const current = groups?.find(({ report }) => report.providerName === provider)?.report;
   const label =
     useModelLabel(
@@ -354,6 +375,7 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
   return (
     <ChoiceMenu
       name="Model"
+      icon="star"
       word={word}
       disabled={props.disabled || (props.hasFailed && groups === undefined)}
       value={model}
@@ -361,13 +383,17 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
       {groups === undefined && !props.hasFailed ? (
         <Nothing kind="not-loaded" title="Models" placement="block" />
       ) : null}
-      {groups?.map(({ section, report }) => (
+      {groups?.map(({ section, report, accountAction }) => (
         <Menu.Group key={report.providerName}>
           <Menu.GroupLabel className="meridian-lead-controls__heading">
             {section.name}
           </Menu.GroupLabel>
           {report.failure !== undefined ? (
-            <ModelReadFailure failure={report.failure} retry={props.retryCatalog} />
+            <ModelReadFailure
+              failure={report.failure}
+              retry={props.retryCatalog}
+              accountAction={accountAction}
+            />
           ) : report.models.length === 0 ? (
             <div className="meridian-lead-controls__note">No models</div>
           ) : (
@@ -383,8 +409,11 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
         </Menu.Group>
       ))}
       {groups?.length === 0 ? <div className="meridian-lead-controls__note">No models</div> : null}
-      {groups?.length === 0 || groups?.some(({ report }) => !report.models?.length) ? (
-        <Menu.Item className="meridian-lead-controls__choice" onClick={props.manageProviders}>
+      {showManage ? (
+        <Menu.Item
+          className="meridian-lead-controls__choice"
+          onClick={() => props.manageProviders()}
+        >
           Manage in Settings
         </Menu.Item>
       ) : null}
@@ -395,8 +424,23 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
 function ModelReadFailure(props: {
   readonly failure: NonNullable<ProviderModelReport["failure"]>;
   readonly retry: (() => void) | undefined;
+  readonly accountAction: ControlChoice | undefined;
 }): React.JSX.Element {
-  const { failure, retry } = props;
+  const { failure, retry, accountAction } = props;
+  if (accountAction !== undefined) {
+    return (
+      <>
+        {failure.providerFailureDetail !== undefined && (
+          <div className="meridian-lead-controls__note">
+            {providerSentences(failure.providerFailureDetail)}
+          </div>
+        )}
+        <Menu.Item className="meridian-lead-controls__choice" onClick={accountAction.choose}>
+          {accountAction.name}
+        </Menu.Item>
+      </>
+    );
+  }
   return (
     <div className="meridian-lead-controls__note">
       {refusedActWords("load models", failure)}
@@ -411,6 +455,7 @@ function ModelReadFailure(props: {
 
 function ChoiceMenu(props: {
   readonly name: string;
+  readonly icon: GlyphName;
   readonly word: string;
   readonly value: string | ProviderModel | undefined;
   readonly disabled: boolean;
@@ -419,7 +464,7 @@ function ChoiceMenu(props: {
 }): React.JSX.Element {
   return (
     <Menu.Root>
-      <ComposerChip name={props.name} value={props.word}>
+      <ComposerChip name={props.name} value={props.word} icon={props.icon} hasMenu>
         {(content) => (
           <Menu.Trigger
             className="meridian-composer-chip"

@@ -11,6 +11,7 @@ import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptViewportBinding } from "../viewport/hooks/useTranscriptViewport.js";
 import { type TranscriptWindowModel } from "../window/transcript-window.js";
 import { sessionToolOpen } from "../rows/session-tool.js";
+import { briefSummaryKey } from "../system-messages/content.js";
 import { densityFor } from "./fold-state.js";
 
 /** How the feed draws a row of its list, beyond the row itself. */
@@ -109,9 +110,14 @@ export function rowHeightKindOf(
   if (systemMessage !== undefined) {
     // The last lines a dead process printed, or a summary the reader opened, draw under the line,
     // so the row starts taller.
-    if (systemMessage.summary !== undefined && drawing.openedSummaryRowIds.has(row.id)) {
+    if (
+      (systemMessage.summary !== undefined && drawing.openedSummaryRowIds.has(row.id)) ||
+      (systemMessage.briefBy !== undefined &&
+        drawing.openedSummaryRowIds.has(briefSummaryKey(row.id)))
+    ) {
       return "system-message-summary-opened";
     }
+    if (systemMessage.briefBy !== undefined) return "system-message-detail";
     if (systemMessage.lastLines !== undefined) {
       return "system-message-last-lines";
     }

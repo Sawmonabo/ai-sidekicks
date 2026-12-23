@@ -1,8 +1,10 @@
-// Whether a window asks for reduced motion. Motion drawn by script is out of the stylesheet's
-// reach, so it reads the setting itself, from the window the element is drawn in: each window a
-// person sees is its own document, and the hidden console document's answer is not theirs.
+/** The root attribute shared by the screen reader treatment and scripted motion. */
+export const SCREEN_READER_MODE_ATTRIBUTE = "data-screen-reader-mode";
 
-/** Whether `ownerWindow` asks for reduced motion (`prefers-reduced-motion: reduce`). */
+/** Read the preference from the element's own window, including its operating-system setting. */
 export function prefersReducedMotion(ownerWindow: Window): boolean {
-  return ownerWindow.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return (
+    ownerWindow.document.documentElement.hasAttribute(SCREEN_READER_MODE_ATTRIBUTE) ||
+    ownerWindow.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
 }

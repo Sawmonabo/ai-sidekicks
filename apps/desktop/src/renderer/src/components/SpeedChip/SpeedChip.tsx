@@ -12,7 +12,7 @@ export function SpeedChip(props: SpeedChipProps): React.JSX.Element {
     model?.fast && standard !== undefined && fast !== undefined && standard !== fast;
   const isFast = canSwitch && props.chosenLevel === fast;
   return (
-    <ComposerChip name="Speed" value={isFast ? "Fast" : "Standard"}>
+    <ComposerChip name="Speed" icon="bolt" value={isFast ? "Fast" : "Standard"}>
       {(content) => (
         <HoverLabel
           text={canSwitch || model === undefined ? undefined : `${model.name} has no fast output`}

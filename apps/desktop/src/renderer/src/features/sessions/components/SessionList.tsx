@@ -2,6 +2,7 @@ import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } f
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
+import { BoundChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -17,8 +18,10 @@ import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
+import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { SESSION_LIST_SEARCH_ID } from "../contributions/navigation.js";
+import { visibleSessionRows } from "../hooks/useSessionNavigation.js";
 import { SessionPositions, useSessionPositions } from "../hooks/useSessionPositions.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { PendingClonesContext } from "../SessionDestinationsProvider.js";
@@ -92,7 +95,22 @@ export function SessionList(
   const nowMilliseconds = useDrawnInstant(clock, sessions, (instant) =>
     sessionRowsChangeAt(sessions, instant),
   );
-  const groupProps = { current, nowMilliseconds, onOpen, cancelOpen };
+  const needle = query.trim().toLowerCase();
+  const matchingClones = pending.filter(({ project }) =>
+    project.name.toLowerCase().includes(needle),
+  );
+  const hasMatches =
+    groups.chats.length > 0 ||
+    groups.unlisted.length > 0 ||
+    groups.archived.length > 0 ||
+    groups.projects.some((project) => project.hasMatches);
+  const noMatches =
+    directory.status === "served" &&
+    needle.length > 0 &&
+    !hasMatches &&
+    matchingClones.length === 0 &&
+    (sessions.length > 0 || pending.length > 0);
+  const groupProps = { current, nowMilliseconds, onOpen, cancelOpen, query: needle };
   function close(): void {
     frameStore.toggleSessionsTrackList("sessions");
   }
@@ -105,23 +123,37 @@ export function SessionList(
       className="meridian-session-list"
       onKeyDown={(event) => {
         if (
-          event.key !== "Escape" ||
           event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
           !event.currentTarget.contains(event.target as Node) ||
           frameStore.getState().newSessionPicker !== undefined
         ) {
           return;
         }
-        event.preventDefault();
-        if (query.length === 0) {
-          close();
-        } else {
-          clearSearch();
+        if (event.key === "Escape") {
+          event.preventDefault();
+          if (query.length === 0) close();
+          else clearSearch();
+          return;
         }
+        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        const openFirst = event.key === "Enter" && event.target === search.current;
+        if (!openFirst && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        const list = event.currentTarget;
+        const rows = Array.from(visibleSessionRows(list.ownerDocument)).filter(
+          (row) => list.contains(row) && !row.disabled,
+        );
+        const index = rows.findIndex((row) => row === event.target);
+        if (!rows.length || (index === -1 && event.target !== search.current)) return;
+        event.preventDefault();
+        if (openFirst) rows[0]?.click();
+        else if (event.key === "ArrowDown") rows[index + 1]?.focus();
+        else if (index === 0) search.current?.focus();
+        else rows.at(index === -1 ? -1 : index - 1)?.focus();
       }}
     >
       <div className="meridian-session-list__tools">
-        <label className="meridian-session-list__search">
+        <div className="meridian-session-list__search">
           <Glyph name="search" size={GLYPH_SIZE_CHROME} />
           <input
             ref={search}
@@ -133,17 +165,21 @@ export function SessionList(
               setQuery(event.target.value);
             }}
           />
-        </label>
-        {query.length === 0 ? null : (
-          <HoverLabel text="Clear search" textRole="name">
-            <button type="button" onClick={clearSearch}>
-              <Glyph name="close" size={GLYPH_SIZE_CHROME} />
-            </button>
-          </HoverLabel>
-        )}
+          {query.length === 0 ? (
+            <span className="meridian-session-list__shortcut">
+              <BoundChordHint commandId={SESSION_LIST_SEARCH_ID} />
+            </span>
+          ) : (
+            <HoverLabel text="Clear search" textRole="name">
+              <button type="button" onClick={clearSearch}>
+                <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+              </button>
+            </HoverLabel>
+          )}
+        </div>
         <HoverLabel text="Close sessions list" textRole="name">
           <button type="button" onClick={close}>
-            <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+            <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
           </button>
         </HoverLabel>
       </div>
@@ -154,32 +190,41 @@ export function SessionList(
           destinations={destinations}
           recentProjects={recentProjects}
         />
-        {pending
-          .filter(({ project }) => project.name.toLowerCase().includes(query.toLowerCase()))
-          .map(({ project, draftId }) => (
-            <button
-              key={draftId}
-              className="meridian-session-list__fold"
-              type="button"
-              onClick={() => frameStore.navigate({ kind: "draft", draftId })}
-            >
-              <span className="meridian-session-list__name">{project.name}</span>
-              <span className="meridian-session-list__tally">New session</span>
-            </button>
-          ))}
+        {matchingClones.map(({ project, draftId }) => (
+          <button
+            key={draftId}
+            className="meridian-session-list__fold"
+            type="button"
+            onClick={() => frameStore.navigate({ kind: "draft", draftId })}
+          >
+            <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+            <span className="meridian-session-list__name">{project.name}</span>
+            <span className="meridian-session-list__tally">New session</span>
+          </button>
+        ))}
         <SessionPositions value={positions}>
           {sessions.length === 0 && pending.length === 0 ? (
             <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
           ) : null}
+          {noMatches ? <p className="meridian-session-list__empty">No matching sessions</p> : null}
           {directory.status === "served" && directory.chatCount > 0 ? (
             <>
               <h2>
+                <Glyph name="comment" size={GLYPH_SIZE_ROW} />
                 Chats <span>{formatCount(directory.chatCount)}</span>
               </h2>
               <SessionRowGroup {...groupProps} label="Chats" rows={groups.chats} />
             </>
           ) : null}
-          {groups.projects.length + groups.unlisted.length > 0 ? <h2>Projects</h2> : null}
+          {groups.projects.length + groups.unlisted.length > 0 ? (
+            <h2>
+              <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+              Projects
+              {projectList.status === "served" && groups.unlisted.length === 0 && (
+                <span>{formatCount(groups.projects.length)}</span>
+              )}
+            </h2>
+          ) : null}
           {projectList.status === "failed" ? (
             <InlineRefusal
               isQuiet
@@ -192,16 +237,18 @@ export function SessionList(
               }
             />
           ) : null}
-          {groups.projects.map(({ project, groups: subgroups, rows }) => (
+          {groups.projects.map((section) => (
             <SessionRowGroup
               {...groupProps}
-              key={project.projectId}
-              label={project.name}
-              project={project}
-              tally={project.sessionTally}
+              key={section.project.projectId}
+              label={section.project.name}
+              project={section.project}
+              tally={section.project.sessionTally}
+              activityRows={section.allRows}
+              hasMatches={section.hasMatches}
               initiallyFolded={false}
-              rows={rows}
-              groups={subgroups}
+              rows={section.rows}
+              groups={section.groups}
             />
           ))}
           {groups.unlisted.length === 0 ? null : (
@@ -217,6 +264,11 @@ export function SessionList(
           )}
         </SessionPositions>
       </div>
+      {hasMatches && (
+        <div className="meridian-session-list__keys">
+          <span>↑↓ to move</span> · <span>Enter to open</span> · <span>Esc to close</span>
+        </div>
+      )}
     </div>
   );
 }

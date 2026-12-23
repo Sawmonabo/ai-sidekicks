@@ -2,7 +2,7 @@
    the circle, its two diameters, its hover and press, and the dim. Every size is a Meridian
    token. */
 
-.meridian-composer__send-icon {
+.meridian-composer__send-icon.meridian-accent-fill {
   display: inline-flex;
   flex: none;
   align-items: center;

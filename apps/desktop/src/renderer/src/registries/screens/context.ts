@@ -8,7 +8,7 @@ import { type WindowStore } from "#renderer/store/window/store.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { type SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import type { UpdateReadingBinding } from "#renderer/store/update/hooks/useUpdateReading.js";
-import type { SchemePreference } from "#renderer/styles/tokens.js";
+import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import type { PaneRegistry } from "../panes/registry.js";
 
 /** Everything a screen is handed; all of it is per window. */
@@ -41,11 +41,8 @@ export interface ScreenContext {
   readonly draftStore: DraftStore;
   /** The settings page last open on this device, which Settings records as its page changes. */
   readonly lastSettingsPage: LastSettingsPage;
-  /**
-   * This window's one act for choosing a color scheme: it asks main, which puts it in force at once
-   * and saves it; a failed save is drawn on Settings › Appearance alone.
-   */
-  readonly chooseScheme: (preference: SchemePreference) => void;
+  /** The shared window appearance and its controls, including choices from the View menu. */
+  readonly appearance: AppearanceClient;
   /** This window's one reading of the updater, which the rail's Settings dot and Settings read. */
   readonly updateReading: UpdateReadingBinding;
 }

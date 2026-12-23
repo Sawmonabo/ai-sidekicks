@@ -25,6 +25,7 @@ import {
   modelsFor,
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
+import { providerAccountsRoute } from "#renderer/routing/readers.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -78,8 +79,13 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
     catalog !== undefined
       ? firstProvider(available, registry, catalog)
       : undefined);
+  const account = registry?.readiness.find((entry) => entry.provider === provider);
   const request: ProviderLeadReadRequest | undefined =
-    provider === undefined || registry === undefined || settings === undefined
+    provider === undefined ||
+    registry === undefined ||
+    settings === undefined ||
+    account?.state === "noAccount" ||
+    account?.state === "reauthRequired"
       ? undefined
       : {
           provider,
@@ -89,7 +95,6 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
             ? {}
             : { largerWindow: requested.largerWindow }),
         };
-  const account = registry?.readiness.find((entry) => entry.provider === provider);
   const defaults = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
@@ -185,9 +190,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       },
       onMode: (mode) => selection.choose({ sessionMode: mode }),
       onPermission: (level) => selection.choose({ permissionLevel: level }),
-      manageProviders: () => {
-        frameStore.navigate({ kind: "settings", page: "providers" });
-      },
+      manageProviders: (target) => frameStore.navigate(providerAccountsRoute(target)),
     }),
   };
 }

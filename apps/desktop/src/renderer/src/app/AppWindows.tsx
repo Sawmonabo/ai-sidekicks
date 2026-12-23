@@ -34,6 +34,7 @@ import { screenRegistry } from "#renderer/registries/screens/registry.js";
 import { renderBlockCopy } from "#renderer/features/transcript/index.js";
 import { useAppCommands } from "./hooks/useAppCommands.js";
 import { useAppearance } from "./hooks/useAppearance.js";
+import { useScreenReaderMode } from "./hooks/useScreenReaderMode.js";
 import { useDiagramFaceWarm } from "./hooks/useDiagramFaceWarm.js";
 import { useKeptWindowLayout } from "./hooks/useKeptWindowLayout.js";
 import { useLazyBodyIdleWarm } from "./hooks/useLazyBodyIdleWarm.js";
@@ -109,6 +110,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
 
   // Main keeps the appearance; every window applies what main kept and asks main for a change.
   const appearance = useAppearance(bridge, openWindows);
+  useScreenReaderMode(bridge, openWindows);
   useSendPaneWindowWidths(bridge);
 
   // A window opened again comes forward through main, which keeps test windows unobtrusive.

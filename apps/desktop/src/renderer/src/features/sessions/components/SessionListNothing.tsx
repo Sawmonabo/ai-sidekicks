@@ -3,19 +3,20 @@
 import { useState } from "react";
 
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
 /**
  * What stands in for an empty list: a read in flight, a failed read, or a served list with no rows.
  */
 export function SessionListNothing(props: SessionListNothingProps): React.JSX.Element {
   const { directory } = props;
+  const clock = useClock();
   // A read's `Try again` can end in the same words; the press count says them again.
   const [readAgainCount, setReadAgainCount] = useState(0);
   if (directory.status === "reading") {
-    // No action here: a `not-loaded` Nothing renders as a skeleton and cannot show a control.
-    return <Nothing kind="not-loaded" placement="block" title="Loading…" />;
+    return <LoadingNotice clock={clock} title="Loading…" />;
   }
   if (directory.status === "failed") {
     // A first read that failed with no row drawn: no refresh, so it names the list and no cause.
@@ -36,7 +37,7 @@ export function SessionListNothing(props: SessionListNothingProps): React.JSX.El
       />
     );
   }
-  return <Nothing kind="empty" placement="block" title="No sessions yet" />;
+  return <p className="meridian-session-list__empty">No sessions yet</p>;
 }
 
 interface SessionListNothingProps {

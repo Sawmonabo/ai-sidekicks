@@ -12,10 +12,16 @@ export function providerNameOf(
   return providerSectionOf(sections, providerId).name;
 }
 
+/** Historical switches may name a provider whose driver is no longer installed. */
+export function historicalProviderName(
+  sections: readonly ProviderSection[],
+  providerId: ProviderId,
+): string {
+  return sections.find((section) => section.provider === providerId)?.name ?? providerId;
+}
+
 /**
- * `providerId`'s section. Throws for an id the sections lack: every id the app holds came from the
- * same service that lists the providers, so a missing one is a defect, never a provider to draw
- * without its section.
+ * The installed provider's section. A missing section is an error for a live control.
  */
 export function providerSectionOf(
   sections: readonly ProviderSection[],

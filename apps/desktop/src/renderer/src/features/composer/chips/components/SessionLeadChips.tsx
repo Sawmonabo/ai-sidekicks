@@ -7,6 +7,7 @@ import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/ins
 
 import { LeadControls } from "#renderer/components/LeadControls/LeadControls.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { providerAccountsRoute } from "#renderer/routing/readers.js";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -17,6 +18,7 @@ import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgen
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { readLeadControls } from "#renderer/store/providers/lead.js";
+import { providerNameOf } from "#renderer/store/providers/name.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
@@ -105,8 +107,36 @@ export function SessionLeadProvider(
     modelId: binding?.modelId,
     largerWindow: binding?.largerWindow,
   });
+  const changes = leadChangeFor(props.sessionStore);
+  const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
+  const configure = (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">): void => {
+    if (lead !== undefined) {
+      changes.write(act, () =>
+        callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }),
+      );
+    }
+  };
+  const pending = lead?.pendingSwitch;
+  const target = pending?.pendingAxes.providerName;
+  // Reuse the accepted model and window even if another window made the pick.
+  const providerSwitch =
+    pending === undefined || target === undefined || target === provider
+      ? undefined
+      : {
+          name: providerNameOf(sections, target),
+          isWriting: change.isWriting,
+          interrupt: pending.interruptRequested
+            ? undefined
+            : () =>
+                configure("interrupt and switch", {
+                  ...pending.pendingAxes,
+                  interruptAndSwitch: true,
+                }),
+        };
   return (
-    <ComposerLeadContext value={{ agents, controls, feed, lead }}>
+    <ComposerLeadContext
+      value={{ agents, controls, feed, lead, change, configure, providerSwitch }}
+    >
       {props.children}
     </ComposerLeadContext>
   );
@@ -116,19 +146,11 @@ export function SessionLeadProvider(
 export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Element {
   const { bridge, sessionId, heldDraft } = props;
   const held = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
-  const { lead, controls, agents, feed } = useComposerLead();
+  const { lead, controls, agents, feed, change, configure } = useComposerLead();
   const binding = lead?.binding;
   const provider = binding?.providerName;
   const changes = leadChangeFor(props.sessionStore);
   const waiting = useSessionStore(props.sessionStore, selectWaitingChanges);
-  const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
-  const configure = (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">): void => {
-    if (lead !== undefined) {
-      changes.write(act, () =>
-        callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }),
-      );
-    }
-  };
   const chips = (
     <LeadControls
       isDraft={false}
@@ -152,7 +174,7 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       sectionOf={controls.sectionOf}
       catalog={controls.catalog}
       retryCatalog={controls.retryCatalog}
-      manageProviders={() => props.frameStore.navigate({ kind: "settings", page: "providers" })}
+      manageProviders={(target) => props.frameStore.navigate(providerAccountsRoute(target))}
       onModel={(name, model) => {
         if (model !== controls.model || lead?.pendingSwitch !== undefined) {
           configure("change model", {

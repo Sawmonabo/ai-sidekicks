@@ -12,3 +12,4 @@ import "./focus-inset.css";
 // The overlay scrollbar's own layout rules, then its one theme over them.
 import "overlayscrollbars/overlayscrollbars.css";
 import "./overlay-scrollbar.css";
+import "./screen-reader.css";

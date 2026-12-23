@@ -6,7 +6,8 @@ import type { SessionListEntry, SessionListGroup } from "@ai-sidekicks/contracts
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
-import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
+import { STATUS_DOT_WORDS, StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
@@ -23,6 +24,9 @@ import { SessionRow } from "./SessionRow.js";
 export function SessionRowGroup(props: {
   readonly label: string;
   readonly rows: readonly SessionListEntry[];
+  readonly query: string;
+  readonly activityRows?: readonly SessionListEntry[];
+  readonly hasMatches?: boolean;
   readonly onOpen: (sessionId: string, waitForRename: boolean) => void;
   readonly cancelOpen: () => void;
   readonly current: string | undefined;
@@ -37,7 +41,14 @@ export function SessionRowGroup(props: {
   const { edit, setEdit, bridge, perform, dragging } = useSessionActions();
   const destinations = useSessionDestinations();
   const menu = useRowMenu();
-  const [isFolded, setFolded] = useState(props.initiallyFolded ?? false);
+  const [folded, setFolded] = useState(props.initiallyFolded ?? false);
+  const foldedInSearch = useSubjectScopedState(bridge, props.query, () => false);
+  const searching = props.query !== "" && (props.hasMatches ?? rows.length > 0);
+  const isFolded = folded && (!searching || foldedInSearch.value);
+  const activity =
+    props.activityRows !== undefined || (group !== undefined && isFolded)
+      ? groupActivity(props.activityRows ?? rows, nowMilliseconds)
+      : undefined;
   const isRenaming =
     group !== undefined && edit?.kind === "renameGroup" && edit.groupId === group.groupId;
   let visible = rows;
@@ -102,15 +113,18 @@ export function SessionRowGroup(props: {
               setEdit({ kind: "renameGroup", groupId: group.groupId });
             }
             setFolded(!isFolded);
+            if (searching) foldedInSearch.publish(!isFolded);
           }}
         >
-          <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+          {activity && (
+            <span className="meridian-session-list__activity">
+              <StatusDot state={activity} />
+              <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[activity]}</span>
+            </span>
+          )}
           <HoverLabel text={label} textRole="visible-text">
             <span className="meridian-session-list__name">{label}</span>
           </HoverLabel>
-          {group !== undefined && isFolded ? (
-            <StatusDot state={groupActivity(rows, nowMilliseconds)} />
-          ) : null}
           {tally === undefined
             ? null
             : TALLY_STATES.map((state) =>
@@ -122,6 +136,9 @@ export function SessionRowGroup(props: {
                   </span>
                 ),
               )}
+          <span className="meridian-session-list__chevron">
+            <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+          </span>
         </button>
       )}
       {menu.anchor !== undefined && group !== undefined && project !== undefined ? (
@@ -172,6 +189,7 @@ export function SessionRowGroup(props: {
               project={project}
               initiallyFolded={false}
               rows={subgroup.rows}
+              query={props.query}
               current={current}
               onOpen={onOpen}
               cancelOpen={props.cancelOpen}

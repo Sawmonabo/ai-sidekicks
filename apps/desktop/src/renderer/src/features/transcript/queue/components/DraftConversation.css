@@ -1,5 +1,7 @@
 .meridian-transcript-draft {
   min-block-size: 0;
+  inline-size: var(--meridian-conversation-width);
+  justify-self: center;
   overflow: auto;
   padding: var(--meridian-space-3);
 }

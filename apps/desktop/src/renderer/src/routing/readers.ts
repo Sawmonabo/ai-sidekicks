@@ -1,4 +1,5 @@
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 // What a caller asks of a route once it has one. `routes.ts` owns the grammar; this module owns
 // the questions, so a caller never narrows the union's arms by hand and two callers cannot
@@ -208,6 +209,19 @@ export function routesAreEqual(left: AppRoute, right: AppRoute): boolean {
     case "not-found":
       return right.kind === "not-found" && left.attempted === right.attempted;
   }
+}
+
+/** The provider's default account, or its registration controls when there is no account. */
+export function providerAccountControlId(provider: ProviderId): string {
+  return `accounts-${provider}`;
+}
+
+/** Open the Providers page, optionally at the account a model picker needs. */
+export function providerAccountsRoute(provider?: ProviderId): AppRoute {
+  return settingsRoute(
+    "providers",
+    provider === undefined ? undefined : providerAccountControlId(provider),
+  );
 }
 
 /** The Providers row that configures this kind of speech. */

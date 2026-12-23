@@ -6,3 +6,17 @@
   justify-content: center;
   min-height: 100%;
 }
+
+.meridian-sessions__start {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border-radius: var(--meridian-radius-md);
+  font-size: var(--meridian-text-sm);
+  font-weight: 500;
+}
+
+.meridian-sessions__start:hover {
+  border-color: var(--meridian-edge-strong);
+}

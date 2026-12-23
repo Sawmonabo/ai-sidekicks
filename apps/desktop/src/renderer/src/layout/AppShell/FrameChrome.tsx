@@ -65,6 +65,7 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
       data-single-column={isBelowFloor || undefined}
       data-sessions-track={sessionsTrack.state}
       onTransitionEnd={sessionsTrack.onTransitionEnd}
+      onTransitionCancel={sessionsTrack.onTransitionEnd}
     >
       <div className="meridian-frame__background" inert={props.modalOverlayOpen === true}>
         <NavigationRail {...props.rail} />

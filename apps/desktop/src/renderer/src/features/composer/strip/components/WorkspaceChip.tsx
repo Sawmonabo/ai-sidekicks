@@ -8,11 +8,9 @@ export function WorkspaceChip(props: {
   const { projectName } = props;
   return (
     <span className="meridian-composer-chip meridian-composer-strip__workspace">
+      <Glyph name={projectName === undefined ? "workspace" : "repo"} />
       {projectName === undefined ? (
-        <>
-          <Glyph name="worktree" />
-          Session workspace
-        </>
+        "Session workspace"
       ) : (
         <WireFigure value={projectName} hoverLabel={projectName} truncate />
       )}

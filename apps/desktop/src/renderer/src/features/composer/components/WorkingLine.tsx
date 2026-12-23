@@ -213,6 +213,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         {stopped ? (
           <span>{state === "pausing" ? "Pausing" : paused ? "Paused" : "Interrupted"}</span>
         ) : null}
+        {props.switchingTo === undefined ? null : <span>switching to {props.switchingTo}</span>}
         {list.length === 0 ? null : (
           <button
             className="meridian-running-list__action"
@@ -258,6 +259,7 @@ interface WorkingLineProps {
   readonly tokensReceived?: number | undefined;
   readonly stoppedAt?: string | undefined;
   readonly activity: string | undefined;
+  readonly switchingTo?: string | undefined;
   readonly questionCount?: React.ReactNode;
   readonly warnings?: readonly ProviderWarning[];
   readonly children: React.ReactNode;

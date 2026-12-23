@@ -50,6 +50,7 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
       inert={cover.isFading}
       aria-busy={cover.content.kind === "working"}
       onTransitionEnd={cover.onTransitionEnd}
+      onTransitionCancel={cover.onTransitionEnd}
     >
       <LiveAnnouncerProvider clock={clock}>
         {/* The first working line stands; the card, a failure, is said even when drawn first. */}

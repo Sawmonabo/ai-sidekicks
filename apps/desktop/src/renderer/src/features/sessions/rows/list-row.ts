@@ -9,19 +9,14 @@ import {
   parseInstant,
 } from "#renderer/lib/instant.js";
 import { ageChangesAt, formatAge, formatCount } from "#renderer/lib/wire/figures.js";
+import { sessionNotesLabel } from "#renderer/store/session/directory/display-title.js";
 
 /** The row's secondary fact, shown on hover and matched by the sessions search. */
 export function sessionRowDetail(row: SessionListEntry): string | undefined {
   if (row.exchange !== undefined) {
     return `talking to ${row.exchange.peerName} · ${formatCount(row.exchange.messageCount)}`;
   }
-  if (row.shape === "project") {
-    return row.branch;
-  }
-  if (row.documentCount === undefined) {
-    return undefined;
-  }
-  return row.documentCount === 1 ? "1 file" : `${formatCount(row.documentCount)} files`;
+  return row.shape === "project" ? row.branch : sessionNotesLabel(row);
 }
 
 /** The daemon's status, aged to idle when renewal has stopped. */

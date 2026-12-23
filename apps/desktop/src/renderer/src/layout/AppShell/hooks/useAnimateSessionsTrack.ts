@@ -63,7 +63,11 @@ export function useAnimateSessionsTrack(
   const onTransitionEnd = useCallback(
     (event: React.TransitionEvent<HTMLDivElement>) => {
       // Transitions inside the frame bubble here; only the grid's own columns settle the track.
-      if (event.target === event.currentTarget && event.propertyName === "grid-template-columns") {
+      if (
+        event.target === event.currentTarget &&
+        event.propertyName === "grid-template-columns" &&
+        (event.type !== "transitioncancel" || !isGridMoving(event.currentTarget))
+      ) {
         settle();
       }
     },
@@ -103,11 +107,12 @@ function followCaller(
 
 /** Whether the frame's grid is running a transition of its columns. Reading it starts one due. */
 function isGridMoving(frame: HTMLElement): boolean {
+  // Each visible window has its own constructors.
   return frame
     .getAnimations()
     .some(
       (animation) =>
-        animation instanceof CSSTransition &&
+        "transitionProperty" in animation &&
         animation.transitionProperty === "grid-template-columns",
     );
 }

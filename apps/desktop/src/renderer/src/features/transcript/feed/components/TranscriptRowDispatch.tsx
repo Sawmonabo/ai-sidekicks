@@ -14,6 +14,7 @@ import { RunGroupHeader } from "../../runs/components/RunGroupHeader.js";
 import { RunWindowEdge } from "../../runs/components/RunWindowEdge.js";
 import { type RunGroup } from "../../runs/groups.js";
 import { SystemMessage } from "../../system-messages/components/SystemMessage.js";
+import { briefSummaryKey } from "../../system-messages/content.js";
 import { type ViewportRow } from "../../viewport/snapshot.js";
 import { type TranscriptWindowModel } from "../../window/transcript-window.js";
 import { type TranscriptRowBody } from "../../rows/renderer.js";
@@ -33,7 +34,7 @@ export interface TranscriptRowDispatchOptions {
   /** Fold or open a run group, holding its header where it stands. */
   readonly toggleRunGroup: (runGroupKey: string) => void;
   /** Open or close a system message's summary, holding its row where it stands. */
-  readonly toggleSummary: (rowId: string) => void;
+  readonly toggleSummary: (rowId: string, summaryKey?: string) => void;
   /** The windows of the session's long runs, which an edge line counts the calls beyond. */
   readonly runCallWindows: RunCallWindows;
   /** Open the next stretch of a long run beyond `edge`, holding the reading position. */
@@ -114,6 +115,10 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
         // Read from the session's folds, not the row, so an opened summary stays open when its
         // row scrolls out of the drawn window and back.
         isSummaryOpen={props.openedSummaryRowIds.has(projected.id)}
+        isBriefOpen={
+          systemMessage.briefBy !== undefined &&
+          props.openedSummaryRowIds.has(briefSummaryKey(projected.id))
+        }
         onToggleSummary={props.toggleSummary}
       />
     ) : (

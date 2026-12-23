@@ -23,6 +23,7 @@ import {
 import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
 import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { ComposerLeadContext } from "../chips/hooks/useComposerLead.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
 import { useComposerAddress } from "../hooks/useComposerAddress.js";
 import { resolveAddressedRun } from "../addressed-run.js";
@@ -57,6 +58,8 @@ export function LeadWorkingLine(
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const run = leadRunOf(target, runs);
+  const providerSwitch = useContext(ComposerLeadContext)?.providerSwitch;
+  const controls = runControlCommandRows(run);
   const compacting = useSyncExternalStore(
     sessionContext.subscribe,
     sessionContext.readNewest,
@@ -121,6 +124,7 @@ export function LeadWorkingLine(
     question === undefined &&
     update === undefined &&
     warnings.length === 0 &&
+    providerSwitch === undefined &&
     activity === undefined &&
     liveChildren === 0 &&
     failure === undefined &&
@@ -150,6 +154,7 @@ export function LeadWorkingLine(
         runId={shown?.runId}
         state={shown?.state}
         activity={activity}
+        switchingTo={providerSwitch?.name}
         turnId={readWireString(body?.["providerTurnId"])}
         startedAt={frozen?.startedAt ?? readWireString(body?.["turnStartedAt"])}
         stoppedAt={frozen?.interruptedAt ?? readWireString(body?.["stateChangedAt"])}
@@ -174,7 +179,18 @@ export function LeadWorkingLine(
             </button>
           </>
         ) : null}
-        {runControlCommandRows(run).map((row) => {
+        {providerSwitch?.interrupt !== undefined &&
+        controls.some((row) => row.control === "interrupt") ? (
+          <button
+            className="meridian-running-list__action"
+            type="button"
+            disabled={providerSwitch.isWriting || dispatchState.inFlightKeys.size > 0}
+            onClick={providerSwitch.interrupt}
+          >
+            Interrupt and switch
+          </button>
+        ) : null}
+        {controls.map((row) => {
           const interrupt = row.control === "interrupt";
           return (
             <button
@@ -184,7 +200,11 @@ export function LeadWorkingLine(
               aria-pressed={
                 interrupt ? undefined : run?.state === "pausing" || run?.state === "paused"
               }
-              disabled={dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control))}
+              disabled={
+                (providerSwitch !== undefined &&
+                  (providerSwitch.interrupt === undefined || providerSwitch.isWriting)) ||
+                dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control))
+              }
               onClick={() => {
                 setFailure(undefined);
                 void dispatchRunControlCommand(row, { run, dispatchState }).catch(

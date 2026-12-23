@@ -36,10 +36,13 @@ export const SESSION_POSITIONS: readonly NavigationCommand[] = Array.from(
   }),
 );
 
+/** The list's field shows this command's effective shortcut, including a custom binding. */
+export const SESSION_LIST_SEARCH_ID = "session.searchList";
+
 const mac = HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta";
 const navigation: readonly NavigationCommand[] = [
   {
-    id: "session.searchList",
+    id: SESSION_LIST_SEARCH_ID,
     title: "Search sessions",
     description: "Opens the sessions list and focuses its search box.",
     chord: "$mod+k",

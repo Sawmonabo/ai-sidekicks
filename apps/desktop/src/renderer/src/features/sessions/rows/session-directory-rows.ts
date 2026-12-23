@@ -56,7 +56,8 @@ export function sessionDirectoryRows(
     .map((project): ListedProject => {
       const groups = new Map<SessionGroupId, ListedGroup>();
       const loose: SessionListEntry[] = [];
-      for (const row of rowsByProject.get(project.projectId) ?? []) {
+      const allRows = rowsByProject.get(project.projectId) ?? [];
+      for (const row of allRows) {
         if (row.shape === "project" && row.group !== undefined) {
           const group: ListedGroup = groups.get(row.group.groupId) ?? {
             name: row.group.name,
@@ -73,7 +74,10 @@ export function sessionDirectoryRows(
       for (const group of groups.values()) {
         group.rows = matching(group.rows);
       }
-      return { project, groups, rows: matching(loose) };
+      const rows = matching(loose);
+      const hasMatches =
+        rows.length > 0 || Array.from(groups.values()).some((group) => group.rows.length > 0);
+      return { project, groups, rows, allRows, hasMatches };
     });
   return {
     chats: matching(chats),
@@ -89,6 +93,9 @@ interface ListedProject {
   readonly project: ProjectListEntry;
   readonly groups: ReadonlyMap<SessionGroupId, ListedGroup>;
   readonly rows: readonly SessionListEntry[];
+  /** Searching changes the rows shown, never the project's activity. */
+  readonly allRows: readonly SessionListEntry[];
+  readonly hasMatches: boolean;
 }
 
 interface ListedGroup {

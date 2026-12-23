@@ -4,8 +4,15 @@
 // a different answer from an empty one. Speed levels are per model where the provider publishes
 // them so, else the one list its section in the service's provider list carries.
 
+import {
+  PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
+  PROVIDER_ACCOUNT_NOT_REGISTERED_CODE,
+} from "@ai-sidekicks/contracts/provider/account/methods";
 import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capabilities";
-import type { ProviderModelListResponse } from "@ai-sidekicks/contracts/provider/driver/methods";
+import type {
+  ProviderModelListResponse,
+  ProviderReadFailure,
+} from "@ai-sidekicks/contracts/provider/driver/methods";
 import { findProviderModelRow } from "@ai-sidekicks/contracts/provider/driver/model-row";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
@@ -21,6 +28,20 @@ export interface DriverCatalogReading {
 export interface ModelRowChoice {
   readonly modelId: string;
   readonly largerWindow: boolean;
+}
+
+/** A catalog waiting for a login is refreshed by account changes, outside the retry timer. */
+export function modelAccountRequirement(
+  failure: ProviderReadFailure,
+): "register" | "signIn" | undefined {
+  switch (failure.code) {
+    case PROVIDER_ACCOUNT_NOT_REGISTERED_CODE:
+      return "register";
+    case PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE:
+      return "signIn";
+    default:
+      return undefined;
+  }
 }
 
 /** The driver names the catalog answered for, in the daemon's own order. */

@@ -1,14 +1,49 @@
+.meridian-session-search__field {
+  display: grid;
+  align-items: center;
+  flex: none;
+}
+
+.meridian-session-search__icon {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  margin-inline-start: var(--meridian-space-4);
+  color: var(--meridian-text-muted);
+  pointer-events: none;
+}
+
+.meridian-session-search__field .meridian-session-search__input {
+  grid-area: 1 / 1;
+  min-inline-size: 0;
+  padding-inline-start: var(--meridian-space-8);
+}
+
 .meridian-session-search__title {
   display: block;
   padding: var(--meridian-space-3) var(--meridian-space-4) var(--meridian-space-1);
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
+  overflow-wrap: anywhere;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+  font-weight: 600;
+}
+
+.meridian-session-search__empty {
+  display: block;
+  padding: var(--meridian-space-4);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-session-search__footer {
+  flex-wrap: wrap;
 }
 
 .meridian-session-search__hit {
   padding: var(--meridian-space-2) var(--meridian-space-4);
   border-left: var(--meridian-leading-edge) solid transparent;
   color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  line-height: 1.5;
   cursor: pointer;
 }
 

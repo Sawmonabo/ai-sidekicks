@@ -6,7 +6,10 @@ import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selecti
 import { RAIL_DESTINATIONS, type RailDestination } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
-import { SESSIONS_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
+import {
+  NEW_SESSION_COMMAND,
+  SESSIONS_COMMAND_GROUP,
+} from "#renderer/registries/commands/groups.js";
 import type {
   FrameCommand,
   FrameKeybinding,
@@ -75,8 +78,6 @@ export const SESSIONS_LIST_COMMAND: {
   title: "Sessions list",
   chord: HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? "$mod+b" : "$mod+Alt+KeyB",
 } as const;
-
-const NEW_SESSION_COMMAND = { id: "frame.newSession", title: "New session" };
 
 /** The list and picker shortcuts also work while typing in search or the message box. */
 export const RAIL_KEYBINDINGS: readonly FrameKeybinding[] = [

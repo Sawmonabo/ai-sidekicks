@@ -11,6 +11,9 @@ export const PANE_LAYOUT_COMMAND_GROUP = "Panes";
 /** The group of the acts on sessions: the sessions list, moving through sessions and a turn's keys. */
 export const SESSIONS_COMMAND_GROUP = "Sessions";
 
+/** The picker command shared by the window shortcut and the empty sessions view. */
+export const NEW_SESSION_COMMAND = { id: "frame.newSession", title: "New session" } as const;
+
 /**
  * The rows of each group in the order Settings › Keyboard lists them, by title. A row a group does
  * not list follows the listed ones, by title, and a title with no row yet takes its place when its
@@ -42,7 +45,7 @@ export const GROUP_ROW_ORDER: Readonly<Record<string, readonly string[]>> = {
     "Sessions list",
     "Search sessions",
     "Search all sessions",
-    "New session",
+    NEW_SESSION_COMMAND.title,
     "Next session",
     "Previous session",
     "Focus session on the left",

@@ -24,6 +24,11 @@
  * its open command list scrolls in what is left.
  */
 .meridian-session-screen__conversation {
+  --meridian-conversation-gap: var(--meridian-space-4);
+  --meridian-conversation-width: min(
+    var(--meridian-transcript-width),
+    100% - 2 * var(--meridian-conversation-gap)
+  );
   position: relative;
   display: grid;
   grid-template-rows: auto minmax(var(--meridian-conversation-height-floor), 1fr) minmax(0, auto);
@@ -60,8 +65,27 @@
 .meridian-session-screen__composer {
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--meridian-edge);
-  background: var(--meridian-surface);
+  justify-self: center;
+  inline-size: var(--meridian-conversation-width);
+  min-inline-size: 0;
+  min-block-size: 0;
+  margin-block: var(--meridian-space-2) var(--meridian-conversation-gap);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
+  box-shadow:
+    0 1px var(--meridian-space-1) color-mix(in oklab, var(--meridian-text) 6%, transparent),
+    0 var(--meridian-space-2) var(--meridian-space-5)
+      color-mix(in oklab, var(--meridian-text) 8%, transparent);
+}
+
+.meridian-session-screen__composer:focus-within {
+  border-color: var(--meridian-edge-strong);
+}
+
+.meridian-session-screen__composer > :first-child {
+  border-start-start-radius: inherit;
+  border-start-end-radius: inherit;
 }
 
 /* Before the session opens: the composer's resting box, taking its room and drawing nothing. */

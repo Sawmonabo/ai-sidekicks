@@ -1,3 +1,4 @@
+import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import type {
   AgentRunStepLimitReachedPayload,
@@ -16,6 +17,8 @@ export interface SystemMessageContent {
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
   readonly command?: ProviderPlaceRequest;
+  readonly signInAccount?: ProviderAccountId;
+  readonly briefBy?: string;
   readonly parent?: string;
   readonly freshSessionId?: string;
   readonly limit?:
@@ -31,4 +34,9 @@ export interface SystemMessageContent {
   readonly lastLines?: string;
   readonly summary?: string | undefined;
   readonly file?: { readonly ref: FilePathRef; readonly line: number | undefined };
+}
+
+/** The brief and the loss list on one switch event fold independently. */
+export function briefSummaryKey(rowId: string): string {
+  return `brief:${rowId}`;
 }

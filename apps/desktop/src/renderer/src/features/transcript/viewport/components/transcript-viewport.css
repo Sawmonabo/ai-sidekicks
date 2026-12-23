@@ -37,7 +37,8 @@
    is absent from this rule. */
 .meridian-transcript-viewport__sizer {
   position: relative;
-  width: 100%;
+  inline-size: var(--meridian-conversation-width, 100%);
+  margin-inline: auto;
 }
 
 /*

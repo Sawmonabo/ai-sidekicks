@@ -3,7 +3,13 @@
 
 /* One chip's height even while empty, so the resting space stands as tall as the composer. */
 .meridian-composer-strip {
-  min-block-size: calc(var(--meridian-text-xs) * 1.5);
+  min-block-size: calc(var(--meridian-text-xs) * 1.5 + 2 * var(--meridian-space-2));
+  padding: var(--meridian-space-2);
+  margin-inline: calc(-1 * var(--meridian-space-3));
+  border-block-start: 1px solid var(--meridian-edge);
+  border-end-start-radius: inherit;
+  border-end-end-radius: inherit;
+  background: var(--meridian-surface);
   display: flex;
   flex-wrap: wrap;
   gap: var(--meridian-space-2);

@@ -8,6 +8,7 @@ import type {
   ProviderAccountListResponse,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import { SWITCH_REMOVED_ACCOUNT_LABEL } from "@ai-sidekicks/contracts/transcript/search";
 
 /** A provider account as a view lists it, with the label every surface names it by. */
 export type ListedProviderAccount = ProviderAccount & { readonly label: string };
@@ -71,7 +72,7 @@ export function readPayer(
 /** No account id is substituted for an account missing from the registry. */
 export function payerWords(payer: PayerReading): string | undefined {
   return payer.kind === "removed"
-    ? "Removed account"
+    ? SWITCH_REMOVED_ACCOUNT_LABEL
     : payer.kind === "named"
       ? payer.label
       : undefined;

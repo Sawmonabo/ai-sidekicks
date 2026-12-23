@@ -2,6 +2,7 @@
 // `SettingsPageContext` is one compile error in one file.
 
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_MAIN_PROCESS_STATE } from "#renderer/store/window/main-process-state.js";
@@ -45,7 +46,7 @@ export function settingsPageContextWith(
     retainedSessionId,
     retainedSessionStore: overrides.retainedSessionStore,
     mainProcessState: overrides.mainProcessState ?? UNREPORTED_MAIN_PROCESS_STATE,
-    chooseScheme: () => undefined,
+    appearance: new AppearanceClient(bridge.window),
     updateReading: overrides.updateReading ?? UPDATE_NOT_READ,
   } satisfies SettingsPageContext;
 }

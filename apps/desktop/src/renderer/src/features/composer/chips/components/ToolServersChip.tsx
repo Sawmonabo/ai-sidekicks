@@ -152,7 +152,7 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
         }
       }}
     >
-      <ComposerChip name="Tool servers" value={chip.label}>
+      <ComposerChip name="Tool servers" icon="plug" value={chip.label}>
         {(content) => (
           <Popover.Trigger className="meridian-composer-chip">{content}</Popover.Trigger>
         )}

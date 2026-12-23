@@ -2,6 +2,7 @@ import { Combobox } from "@base-ui/react/combobox";
 import { Dialog } from "@base-ui/react/dialog";
 import { Fragment, useMemo } from "react";
 
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -46,13 +47,18 @@ export function SessionSearch({
           label="Search all sessions"
           initialFocus={search.input}
         >
-          <Combobox.Input
-            ref={search.input}
-            className="meridian-palette__input meridian-focus-inset"
-            placeholder="Search all sessions"
-            aria-label="Search all sessions"
-            onChange={(event) => search.search(event.currentTarget.value)}
-          />
+          <div className="meridian-session-search__field">
+            <span className="meridian-session-search__icon">
+              <Glyph name="search" />
+            </span>
+            <Combobox.Input
+              ref={search.input}
+              className="meridian-palette__input meridian-session-search__input meridian-focus-inset"
+              placeholder="Search all sessions"
+              aria-label="Search all sessions"
+              onChange={(event) => search.search(event.currentTarget.value)}
+            />
+          </div>
           {search.failure === undefined ? null : (
             <InlineRefusal
               code={search.failure.code}
@@ -112,20 +118,20 @@ export function SessionSearch({
               ))}
             </Combobox.List>
             {search.page?.groups.length === 0 ? (
-              <Combobox.Status className="meridian-session-search__title">
+              <Combobox.Status className="meridian-session-search__empty">
                 No matches
               </Combobox.Status>
             ) : null}
           </div>
-          <div className="meridian-palette__footer">
+          <div className="meridian-palette__footer meridian-session-search__footer">
             <span>Filter by tag with tag:billing</span>
             {search.previous === undefined ? null : (
-              <button type="button" onClick={search.previous}>
+              <button className="meridian-clickable-word" type="button" onClick={search.previous}>
                 Previous results
               </button>
             )}
             {search.next === undefined ? null : (
-              <button type="button" onClick={search.next}>
+              <button className="meridian-clickable-word" type="button" onClick={search.next}>
                 Next results
               </button>
             )}

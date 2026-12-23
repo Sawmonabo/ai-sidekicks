@@ -6,9 +6,8 @@
   gap: var(--meridian-space-2);
   /* Shorter than its parts on a short window, where the open command list gives way. */
   min-height: 0;
-  padding: var(--meridian-space-3);
-  background: var(--meridian-surface-raised);
-  border-top: 1px solid var(--meridian-edge);
+  padding: var(--meridian-space-3) var(--meridian-space-3) 0;
+  border-radius: inherit;
 }
 
 .meridian-composer__sent-match {
@@ -26,16 +25,12 @@
   font-size: var(--meridian-text-sm);
 }
 
-/* The only place a person types, so it gets the room and the raised ground. */
+/* Hold one input row beside Send before the draft has been measured. */
 .meridian-composer__send {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  min-height: calc(var(--meridian-space-8) * 2);
-  padding: var(--meridian-space-3);
-  background: var(--meridian-surface);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-lg);
+  min-block-size: var(--meridian-space-6);
 }
 
 /*
@@ -66,10 +61,6 @@
 }
 
 /* Focus marks the whole card; the message box draws none of its own. */
-.meridian-composer__send:focus-within {
-  border-color: var(--meridian-edge-strong);
-}
-
 .meridian-composer__line:focus-within {
   outline: none;
 }

@@ -1,0 +1,10 @@
+.meridian-empty-transcript {
+  display: grid;
+  place-items: center;
+  min-block-size: 100%;
+  margin: 0;
+  padding: var(--meridian-space-3);
+  text-align: center;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}

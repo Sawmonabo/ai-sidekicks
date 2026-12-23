@@ -1,14 +1,14 @@
-.meridian-compaction-slider {
+.meridian-number-slider {
   flex: 1;
   padding-inline: var(--meridian-space-2);
   color: var(--meridian-accent);
 }
 
-.meridian-compaction-slider[data-disabled] {
+.meridian-number-slider[data-disabled] {
   color: var(--meridian-text-faint);
 }
 
-.meridian-compaction-slider__control {
+.meridian-number-slider__control {
   display: flex;
   align-items: center;
   block-size: var(--meridian-space-5);
@@ -16,7 +16,7 @@
   user-select: none;
 }
 
-.meridian-compaction-slider__track {
+.meridian-number-slider__track {
   position: relative;
   flex: 1;
   block-size: var(--meridian-space-1);
@@ -24,19 +24,19 @@
   border-radius: var(--meridian-radius-sm);
 }
 
-.meridian-compaction-slider__fill {
+.meridian-number-slider__fill {
   block-size: 100%;
   background: currentColor;
   border-radius: inherit;
 }
 
-.meridian-compaction-slider__thumb {
+.meridian-number-slider__thumb {
   inline-size: var(--meridian-space-3);
   block-size: var(--meridian-space-3);
   border-radius: 50%;
   background: currentColor;
 }
 
-.meridian-compaction-slider__thumb:has(:focus-visible) {
+.meridian-number-slider__thumb:has(:focus-visible) {
   outline: auto;
 }

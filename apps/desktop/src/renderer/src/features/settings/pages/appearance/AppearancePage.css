@@ -1,61 +1,94 @@
-/* The appearance page's color-scheme choice: the page's own sheet, since nothing else draws
- * these options. The control is Base UI's radio; focus shows the browser's own mark.
- */
-
-/* --- The color-scheme choice ------------------------------------------- */
-/* Three options, no disclosure. The dot is drawn here and the semantics are the hidden
-   input's. */
-
-/* The section head and, while the scheme is not the system's, the changed mark after it; outside
-   the heading so the heading's name stays `Color scheme`. */
-.meridian-scheme-choice__head {
+.meridian-settings-appearance__head,
+.meridian-settings-appearance__caption,
+.meridian-settings-appearance__width {
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
 }
 
-.meridian-scheme-choice {
+.meridian-settings-appearance__tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-3);
+}
+
+.meridian-settings-appearance__tile {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-3);
-}
-
-.meridian-scheme-choice__option {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--meridian-space-3);
-  max-width: 62ch;
+  gap: var(--meridian-space-2);
   cursor: pointer;
-}
-
-.meridian-scheme-choice__control {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  margin-top: 2px;
-  padding: 0;
-  border: 1px solid var(--meridian-edge-strong);
-  border-radius: 999px;
-  background: var(--meridian-surface-raised);
-  cursor: pointer;
-}
-
-.meridian-scheme-choice__control[data-checked] {
-  border-color: var(--meridian-accent);
-}
-
-.meridian-scheme-choice__indicator {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: var(--meridian-accent);
-}
-
-.meridian-scheme-choice__label {
   color: var(--meridian-text);
   font-size: var(--meridian-text-sm);
   font-weight: 500;
+  border-radius: var(--meridian-radius-md);
+}
+
+.meridian-settings-appearance__preview {
+  inline-size: 20ch;
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+  overflow: hidden;
+}
+
+.meridian-settings-appearance__caption {
+  justify-content: center;
+  min-block-size: var(--meridian-space-5);
+}
+
+.meridian-settings-appearance__default {
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+  padding-inline: var(--meridian-space-1);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+}
+
+.meridian-settings-appearance__tile:is(:hover, [data-checked]),
+.meridian-settings-appearance__size:is(:hover, [data-checked]) {
+  color: var(--meridian-accent-text);
+}
+
+.meridian-settings-appearance__tile[data-checked] .meridian-settings-appearance__preview {
+  border-color: var(--meridian-accent);
+  outline: 1px solid var(--meridian-accent);
+}
+
+.meridian-settings-appearance__reading {
+  --meridian-settings-row-wrap: wrap;
+  gap: var(--meridian-space-5);
+}
+
+.meridian-settings-appearance__sizes {
+  display: flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-sunken);
+  padding: var(--meridian-space-1);
+}
+
+.meridian-settings-appearance__size {
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  font-weight: 500;
+  border-radius: var(--meridian-radius-sm);
+  cursor: pointer;
+}
+
+.meridian-settings-appearance__size[data-checked] {
+  background: var(--meridian-surface-raised);
+  box-shadow: inset 0 0 0 1px var(--meridian-accent);
+}
+
+.meridian-settings-appearance__width {
+  inline-size: min(100%, 36ch);
+}
+
+.meridian-settings-appearance__pixels {
+  min-inline-size: 8ch;
+  text-align: right;
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text);
 }

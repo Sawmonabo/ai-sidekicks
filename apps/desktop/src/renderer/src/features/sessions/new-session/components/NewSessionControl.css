@@ -9,41 +9,56 @@
 
 /* Dashed at rest, solid on hover or while its picker is open. */
 .meridian-new-session__open {
-  padding: var(--meridian-space-1) var(--meridian-space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  min-block-size: var(--meridian-space-6);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
   border: 1px dashed var(--meridian-edge-strong);
   border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
-  color: var(--meridian-text);
+  background: transparent;
+  color: var(--meridian-text-muted);
   font: inherit;
+  text-align: start;
   cursor: default;
+  transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
 .meridian-new-session__open:is(:hover, [aria-expanded="true"]) {
   border-style: solid;
+  background: var(--meridian-hover);
+  color: var(--meridian-text);
 }
 
 .meridian-new-session__picker {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
-  padding: var(--meridian-space-2);
+  padding: var(--meridian-space-1);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   background: var(--meridian-surface-raised);
 }
 
 .meridian-new-session__heading {
-  margin: 0;
+  margin: var(--meridian-space-2) var(--meridian-space-2) 0;
   color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .meridian-new-session__row {
+  --meridian-glyph-color: var(--meridian-text-muted);
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  min-block-size: var(--meridian-space-6);
+  min-inline-size: 0;
   gap: var(--meridian-space-2);
   padding: var(--meridian-space-1) var(--meridian-space-2);
   border: none;
-  border-radius: var(--meridian-radius-md);
+  border-radius: var(--meridian-radius-sm);
   background: none;
   color: var(--meridian-text);
   font: inherit;
@@ -55,11 +70,14 @@
   display: none;
 }
 
-.meridian-new-session__row:hover {
-  background: var(--meridian-surface);
+.meridian-new-session__row:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--meridian-hover);
 }
 
 .meridian-new-session__row-title {
+  display: grid;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -70,5 +88,13 @@
 }
 
 .meridian-new-session__row-detail {
+  min-inline-size: 0;
+  margin-inline-start: auto;
   color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-new-session__row-title .meridian-new-session__row-detail {
+  margin-inline-start: 0;
+  overflow: hidden;
 }

@@ -9,6 +9,7 @@
 // child that alone follows the lead's run contributes to the palette; and it answers Ctrl+B for its
 // session.
 
+import { isElement } from "@floating-ui/utils/dom";
 import { useCallback, useContext, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
@@ -47,6 +48,7 @@ import { WorkflowRepositoryQuestion } from "./command-list/workflow/components/W
 import { WorkflowStartPrefillQuestion } from "./command-list/workflow/components/WorkflowStartPrefillQuestion.js";
 import { useWorkflowStartPrefill } from "./command-list/workflow/hooks/useWorkflowStartPrefill.js";
 import { workflowStartOperationsOver } from "./command-list/workflow/start-from-line.js";
+import { draftLineIn } from "./draft-line/caret.js";
 import { composerDraftKey } from "./draft-line/draft-key.js";
 import { useCarryComposerChromeHeight } from "./hooks/useCarryComposerChromeHeight.js";
 import { useFollowedSessionContext } from "./hooks/useFollowedSessionContext.js";
@@ -238,6 +240,7 @@ function ComposerBody({
       {editor === undefined && cloud.options === undefined ? <QueuedAnswer /> : null}
       <section
         className="meridian-composer"
+        onPointerDown={focusFromPadding}
         aria-label="Message composer"
         ref={regionRef}
         onKeyDownCapture={
@@ -445,7 +448,12 @@ function FirstMessage(
   const draft = useComposerDraftText(draftStore, draftId);
   return (
     <ComposerControlsContext value={controls}>
-      <section className="meridian-composer" aria-label="Message composer" ref={region}>
+      <section
+        className="meridian-composer"
+        onPointerDown={focusFromPadding}
+        aria-label="Message composer"
+        ref={region}
+      >
         {staging === undefined ? null : (
           <ComposerAttachmentStrip
             region={region}
@@ -504,6 +512,26 @@ function FirstMessage(
       </section>
     </ComposerControlsContext>
   );
+}
+
+// Leave input, selections, open menus and buttons to their own pointer behavior.
+function focusFromPadding(event: React.PointerEvent<HTMLElement>): void {
+  const card = event.currentTarget;
+  const target = event.target;
+  if (
+    event.button !== 0 ||
+    event.defaultPrevented ||
+    !isElement(target) ||
+    !card.contains(target) ||
+    !target.matches(
+      ".meridian-composer, .meridian-composer__send, .meridian-composer__line-row, " +
+        ".meridian-composer__toolbar-cluster, .meridian-composer__chip-space, .meridian-composer-strip",
+    ) ||
+    card.querySelector('[aria-expanded="true"]') !== null
+  )
+    return;
+  event.preventDefault();
+  draftLineIn(card)?.focus({ preventScroll: true });
 }
 
 function AttachButton(props: {

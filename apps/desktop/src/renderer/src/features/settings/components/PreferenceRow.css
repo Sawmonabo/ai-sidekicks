@@ -9,6 +9,7 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: var(--meridian-settings-row-wrap, nowrap);
   gap: var(--meridian-space-4);
   min-width: 0;
 }

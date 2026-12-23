@@ -22,7 +22,6 @@ import {
   MODEL_SWITCHED_LABEL,
   PROVIDER_CRASH_LOOP_LABEL,
   PROVIDER_RESTARTED_LABEL,
-  PROVIDER_SWITCH_LABEL,
   REVIEW_FINISHED_LABEL,
   REVIEW_REQUIRED_LABEL,
   REVIEW_STARTED_LABEL,
@@ -45,14 +44,12 @@ import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/sessio
 import {
   AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
   AGENT_PROVIDER_BINDING_CHANGED_EVENT,
-  type AgentProviderBindingChangeFailedPayload,
 } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type {
   AgentTurnReroutedPayload,
   SessionContextCompactedPayload,
 } from "@ai-sidekicks/contracts/event/usage";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type {
   AgentRunRecoveryStepsAddedPayload,
   ProcessExit,
@@ -94,15 +91,14 @@ import { projectedPayload } from "#renderer/store/session/events/wire-payload.js
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { blockedByHookLine } from "../queue/waiting-rows.js";
 import { SEND_FAILED_ROW_TYPE, type SystemMessageContent } from "./content.js";
+import { bindingChanged, bindingChangeFailed, type BindingMessageContext } from "./binding.js";
 import { gitSystemMessage } from "./git.js";
 import { readRestoreResult } from "../restore-result-reading.js";
 import { settingsIgnoredWords, homeRelativePath, type SettingsFilePlaces } from "./settings.js";
 
 /** What the transcript knows about the agent whose conversation it shows. */
-export interface SystemMessageContext {
-  readonly agentId: string | undefined;
+export interface SystemMessageContext extends BindingMessageContext {
   readonly interruptedTurns?: ReadonlyMap<string, number>;
-  readonly providers: readonly ProviderSection[];
   readonly places: SettingsFilePlaces | undefined;
 }
 
@@ -198,16 +194,12 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   },
   "provider-switch": {
     wireType: AGENT_PROVIDER_BINDING_CHANGED_EVENT,
-    read: () => ({ label: PROVIDER_SWITCH_LABEL }),
+    read: bindingChanged,
   },
   "provider-switch-failed": {
     wireType: AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
     tone: "caution",
-    read: (row, context) => {
-      const failed = row.payload as unknown as AgentProviderBindingChangeFailedPayload;
-      const provider = failed.attempted.providerName ?? failed.from.providerName;
-      return { label: `Switch to ${providerNameOf(context.providers, provider)} failed` };
-    },
+    read: bindingChangeFailed,
   },
   compaction: {
     wireType: "session.context.compacted",

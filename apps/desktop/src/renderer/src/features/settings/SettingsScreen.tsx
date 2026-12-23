@@ -127,7 +127,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     retainedSessionId,
     retainedSessionStore,
     mainProcessState,
-    chooseScheme: context.chooseScheme,
+    appearance: context.appearance,
     updateReading: context.updateReading,
   };
 

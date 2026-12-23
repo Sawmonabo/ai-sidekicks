@@ -111,13 +111,8 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                   </span>
                 </HoverLabel>
               ) : null}
-              <span
-                className="meridian-session-row__detail"
-                data-branch={row.shape === "project" && row.exchange === undefined && !canDelete}
-              >
-                {row.historyDamage !== undefined ? "Damaged" : detail}
-              </span>
               <span className="meridian-visually-hidden">
+                {detail === undefined ? "" : `${detail}, `}
                 {STATUS_DOT_WORDS[activity]}
                 {isBeside ? ", On screen in another view" : ""}
                 {row.muted ? ", notifications muted" : ""}
@@ -130,6 +125,8 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                 "Closed"
               ) : state === "purgeRequested" ? (
                 "Deleting"
+              ) : row.historyDamage !== undefined ? (
+                "Damaged"
               ) : (
                 <>
                   <span>
@@ -138,20 +135,18 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                       hoverLabel={formatZonedDateTime(stamp, clockLocale)}
                     />
                   </span>
-                  {row.historyDamage === undefined ? (
-                    <button
-                      type="button"
-                      className="meridian-clickable-word"
-                      aria-label={`${archive} ${text}`}
-                      onClick={() => {
-                        cancelOpen();
-                        const method = isArchived ? "session.reactivate" : "session.archive";
-                        perform(callDaemon(bridge, method, { sessionId }));
-                      }}
-                    >
-                      {archive}
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    className="meridian-clickable-word"
+                    aria-label={`${archive} ${text}`}
+                    onClick={() => {
+                      cancelOpen();
+                      const method = isArchived ? "session.reactivate" : "session.archive";
+                      perform(callDaemon(bridge, method, { sessionId }));
+                    }}
+                  >
+                    {archive}
+                  </button>
                 </>
               )}
             </span>

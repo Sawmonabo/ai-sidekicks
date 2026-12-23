@@ -12,12 +12,15 @@ import {
   readLeadProviderId,
 } from "#renderer/services/daemon/session/event/agents.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
 import {
   createChildRunLinks,
   readChildRunLinks,
 } from "#renderer/services/daemon/child-run-links.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import { useSettingsFilePlaces } from "../../system-messages/hooks/useSettingsFilePlaces.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
@@ -28,6 +31,7 @@ import { type SessionStore } from "#renderer/store/session/store.js";
 import { SentMessagePlacement, type PlacedQueue, type WaitingRow } from "../../queue/placement.js";
 import { type RunEntitiesByRunId } from "../../runs/groups.js";
 import { type SystemMessageContext } from "../../system-messages/kinds.js";
+import { namesSwitchedAccount } from "../../system-messages/binding.js";
 import { TranscriptWindowDerivation, type TranscriptWindowModel } from "../transcript-window.js";
 
 /**
@@ -111,6 +115,15 @@ export function useTranscriptProjection(
   const places = useSettingsFilePlaces(sessionStore.sessionId, transcript);
   const clock = useClock();
   const bridge = usePlatformBridge();
+  const locale = useClockLocale();
+  const needsAccounts = useMemo(() => transcript.some(namesSwitchedAccount), [transcript]);
+  const registry = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    bridge,
+    needsAccounts ? sessionStore.sessionId : undefined,
+    () => (needsAccounts ? createProviderAccountRead(bridge, clock) : undefined),
+  );
+  const accounts = registry.state.kind === "loaded" ? registry.state.value.accounts : undefined;
   const links = useSessionChildRunLinks(parentStore, () =>
     createChildRunLinks(bridge, parentStore, clock, readChildRunLinks),
   );
@@ -122,8 +135,8 @@ export function useTranscriptProjection(
     [counts],
   );
   const messageContext = useMemo<SystemMessageContext>(
-    () => ({ providers, agentId, places, interruptedTurns }),
-    [providers, agentId, places, interruptedTurns],
+    () => ({ providers, agentId, places, interruptedTurns, accounts, locale }),
+    [providers, agentId, places, interruptedTurns, accounts, locale],
   );
   const deriveHeldWindow = useCallback(
     (heldTranscript: readonly ProjectedSessionEvent[]) =>

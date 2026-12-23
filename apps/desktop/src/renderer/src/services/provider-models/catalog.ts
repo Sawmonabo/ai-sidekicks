@@ -6,7 +6,10 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import type { Clock } from "#renderer/lib/clock.js";
-import type { DriverCatalogReading } from "#renderer/lib/provider-binding/driver-catalog.js";
+import {
+  modelAccountRequirement,
+  type DriverCatalogReading,
+} from "#renderer/lib/provider-binding/driver-catalog.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { callDaemon, unwrapDaemonReply } from "../daemon/reply.js";
 import { type PlatformBridge } from "../platform/bridge.js";
@@ -41,7 +44,9 @@ export function createDriverCatalogRead(
     subscribe: () => () => undefined,
     shouldRetryFailedReads: true,
     isPartlyFailed: (reading) =>
-      reading.models.providers.some((report) => report.failure !== undefined),
+      reading.models.providers.some(
+        ({ failure }) => failure !== undefined && modelAccountRequirement(failure) === undefined,
+      ),
   });
 }
 

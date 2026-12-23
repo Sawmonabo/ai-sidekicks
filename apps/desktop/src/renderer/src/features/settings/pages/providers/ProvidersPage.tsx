@@ -6,6 +6,7 @@ import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubj
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { providerAccountControlId } from "#renderer/routing/readers.js";
 import { signInRequests, commandRequests } from "#renderer/registries/screens/provider-settings.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { ProviderCommands } from "./command/ProviderCommands.js";
@@ -17,6 +18,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { settingsControlAnchor } from "../../control/anchor.js";
 import { useSettingsControlLanding } from "../../hooks/useSettingsControlLanding.js";
 import { useRowEdit } from "../../hooks/useRowEdit.js";
 import { hasPastedCredential, type AccountListReading } from "./account-readout.js";
@@ -131,15 +133,25 @@ export function ProvidersPage(props: {
   );
 
   const providerSections = useProviderSections();
+  const accountProvider = providerSections.find(
+    ({ provider }) => providerAccountControlId(provider) === props.selection,
+  )?.provider;
+  const accountTarget =
+    registry.phase === "read"
+      ? registry.accounts.find((account) =>
+          accountProvider === undefined
+            ? account.accountId === props.selection
+            : account.provider === accountProvider && account.isDefault,
+        )?.accountId
+      : undefined;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useSettingsControlLanding({
     pageBody: body,
     pageId: "providers",
     controlId:
       providerSections.find(({ provider }) => provider === props.selection)?.provider ??
-      (registry.phase === "read"
-        ? registry.accounts.find(({ accountId }) => accountId === props.selection)?.accountId
-        : undefined),
+      accountTarget ??
+      (accountProvider !== undefined ? props.selection : undefined),
     hitOrdinal: 0,
   });
   if (registry.phase === "reading") {
@@ -147,7 +159,7 @@ export function ProvidersPage(props: {
       <LoadingNotice clock={clock} placement="block" title={ACCOUNT_LIST_READ_WORDS.reading} />
     );
   }
-  const selectedId = selection?.accountId ?? props.selection;
+  const selectedId = selection?.accountId ?? accountTarget;
   const selected =
     registry.accounts.find((account) => account.accountId === selectedId) ?? registry.accounts[0];
   const chooseAccount = (account: ListedProviderAccount): void => {
@@ -330,6 +342,10 @@ export function ProvidersPage(props: {
             key={section.provider}
             data-provider={section.provider}
             className="meridian-accounts__registration"
+            {...settingsControlAnchor({
+              id: providerAccountControlId(section.provider),
+              label: section.name,
+            })}
           >
             <h4 className="meridian-settings-page__section-head">{section.name}</h4>
             {renderSignIn({ provider: section.provider })}

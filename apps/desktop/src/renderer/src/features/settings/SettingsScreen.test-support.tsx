@@ -5,6 +5,7 @@ import { render } from "@testing-library/react";
 import { settle } from "#test/helpers/settle.js";
 import { unscriptedScenario } from "#test/helpers/fixture/bridge.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
 import { DraftStore } from "#renderer/store/drafts.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
@@ -98,11 +99,12 @@ export function windowAt(
   }
   frameStore.navigate({ kind: "settings", page });
   const uiStateStore = UiStateStore.opening();
+  const { bridge } = createFixtureBridge({ scenario: unscriptedScenario("settings-screen") });
   return {
     frameStore,
     context: {
       route: frameStore.getState().route,
-      bridge: createFixtureBridge({ scenario: unscriptedScenario("settings-screen") }).bridge,
+      bridge,
       frameStore,
       sessionStore: undefined,
       // The real registry: a stub could assert a resolution the shipped one does not make.
@@ -117,7 +119,7 @@ export function windowAt(
       uiStateStore,
       draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
       lastSettingsPage: new LastSettingsPage(uiStateStore),
-      chooseScheme: () => undefined,
+      appearance: new AppearanceClient(bridge.window),
       updateReading: UPDATE_NOT_READ,
     },
   };

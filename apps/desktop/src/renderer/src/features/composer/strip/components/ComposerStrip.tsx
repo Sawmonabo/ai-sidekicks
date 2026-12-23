@@ -10,7 +10,10 @@ import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { canUseProjectFolder, projectFolderLabel } from "#renderer/store/projects/list.js";
-import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
+import {
+  listedSessionName,
+  sessionNotesLabel,
+} from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { ConvertToProjectForm } from "./ConvertToProjectForm.js";
@@ -77,6 +80,7 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
         {session?.shape === "chat" ? (
           <>
             <WorkspaceChip />
+            <span>{sessionNotesLabel(session)}</span>
             <button
               type="button"
               className="meridian-clickable-word"

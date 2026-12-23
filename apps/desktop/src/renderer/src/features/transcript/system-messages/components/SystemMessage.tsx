@@ -2,8 +2,13 @@ import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSett
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
-import { useContext, useId, useState } from "react";
+import { useContext, useId, useMemo, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
@@ -23,7 +28,9 @@ import {
   hueStepOf,
 } from "../../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { flowCutHeightPx } from "../../rows/bodies/flow-cut.js";
+import { FullBodyReadsContext } from "../../rows/full-body-reads.js";
 import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";
+import { briefSummaryKey } from "../content.js";
 import { SYSTEM_MESSAGE_BINDINGS } from "../kinds.js";
 import { type SystemMessageReading } from "../classifier.js";
 
@@ -37,8 +44,9 @@ export interface SystemMessageProps {
   readonly agentHue?: AgentHueAssignment | undefined;
   /** Whether the row's summary is open under it; held by the feed, so it outlives the row. */
   readonly isSummaryOpen: boolean;
+  readonly isBriefOpen?: boolean;
   /** Opens or closes the row's summary, by the row's id. */
-  readonly onToggleSummary: (rowId: string) => void;
+  readonly onToggleSummary: (rowId: string, summaryKey?: string) => void;
 }
 
 /** A conversation event with its explanation, file action or expandable summary. */
@@ -61,6 +69,16 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       agentHueStep={hueStepOf(props.agentHue)}
       occurredAtIso={systemMessage.timestamp}
     >
+      {systemMessage.briefBy === undefined ? null : (
+        <HandOverBrief
+          rowId={systemMessage.rowId}
+          provider={systemMessage.briefBy}
+          isOpen={props.isBriefOpen === true}
+          onToggle={() =>
+            onToggleSummary(systemMessage.rowId, briefSummaryKey(systemMessage.rowId))
+          }
+        />
+      )}
       <div
         className="meridian-system-message"
         data-tone={binding.tone}
@@ -71,21 +89,13 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         ) : summary === undefined ? (
           <span className="meridian-system-message__label">{systemMessage.label}</span>
         ) : (
-          // The label is the button's name; the chevron carries no words of its own.
-          <button
-            type="button"
-            className="meridian-system-message__disclosure"
-            aria-expanded={isSummaryOpen}
-            aria-controls={isSummaryOpen ? summaryId : undefined}
-            onClick={() => {
-              onToggleSummary(systemMessage.rowId);
-            }}
-          >
-            <Glyph name={isSummaryOpen ? "chevron-down" : "chevron-right"} />
-            <span id={labelId} className="meridian-system-message__label">
-              {systemMessage.label}
-            </span>
-          </button>
+          <SummaryButton
+            label={systemMessage.label}
+            labelId={labelId}
+            summaryId={summaryId}
+            isOpen={isSummaryOpen}
+            onToggle={() => onToggleSummary(systemMessage.rowId)}
+          />
         )}
         {systemMessage.freshSessionId !== undefined && (
           <OpenFreshSession sessionId={systemMessage.freshSessionId} />
@@ -101,6 +111,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         )}
         {systemMessage.command === undefined ? null : (
           <OpenProviderCommand request={systemMessage.command} />
+        )}
+        {systemMessage.signInAccount === undefined ? null : (
+          <SignInAgain accountId={systemMessage.signInAccount} />
         )}
         {systemMessage.file === undefined ? null : <SettingsFileAction file={systemMessage.file} />}
         {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
@@ -123,6 +136,93 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         <SystemMessageSummary id={summaryId} labelId={labelId} summary={openSummary} />
       )}
     </TranscriptRowLayout>
+  );
+}
+
+function SummaryButton(props: {
+  readonly label: string;
+  readonly labelId: string;
+  readonly summaryId: string;
+  readonly isOpen: boolean;
+  readonly onToggle: () => void;
+}): React.JSX.Element {
+  return (
+    <button
+      type="button"
+      className="meridian-system-message__disclosure"
+      aria-expanded={props.isOpen}
+      aria-controls={props.isOpen ? props.summaryId : undefined}
+      onClick={props.onToggle}
+    >
+      <Glyph name={props.isOpen ? "chevron-down" : "chevron-right"} />
+      <span id={props.labelId} className="meridian-system-message__label">
+        {props.label}
+      </span>
+    </button>
+  );
+}
+
+function HandOverBrief(props: {
+  readonly rowId: string;
+  readonly provider: string;
+  readonly isOpen: boolean;
+  readonly onToggle: () => void;
+}): React.JSX.Element {
+  const labelId = useId();
+  const summaryId = useId();
+  return (
+    <>
+      <div className="meridian-system-message">
+        <SummaryButton
+          label={`Hand-over brief · ${props.provider}`}
+          labelId={labelId}
+          summaryId={summaryId}
+          isOpen={props.isOpen}
+          onToggle={props.onToggle}
+        />
+      </div>
+      {props.isOpen ? (
+        <div id={summaryId}>
+          <BriefBody rowId={props.rowId} labelId={labelId} />
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+// Keep the brief out of the transcript's searchable text. Only its open panel holds the body.
+function BriefBody({
+  rowId,
+  labelId,
+}: {
+  readonly rowId: string;
+  readonly labelId: string;
+}): React.JSX.Element {
+  const reads = useContext(FullBodyReadsContext);
+  const clock = useClock();
+  const request = useMemo(
+    () => reads && ((signal: AbortSignal) => reads.readFullBody(rowId, signal)),
+    [reads, rowId],
+  );
+  const { reply, retry } = useDaemonRead(request);
+  const unavailable = <span>The hand-over brief is unavailable on this device.</span>;
+  if (reads === undefined) return unavailable;
+  if (reply === undefined) {
+    return <LoadingNotice clock={clock} placement="block" title="Loading hand-over brief…" />;
+  }
+  if (reply.status === "refused") {
+    return (
+      <InlineRefusal
+        code={reply.refusal.code}
+        detail="Couldn't load the hand-over brief"
+        onTryAgain={retry}
+      />
+    );
+  }
+  return reply.value.status === "unavailable" ? (
+    unavailable
+  ) : (
+    <SystemMessageSummary labelId={labelId} summary={reply.value.body} />
   );
 }
 
@@ -184,7 +284,7 @@ function SideQuestion({
  * at the share of the visible flow a call's output is cut at, which scrolls inside itself.
  */
 function SystemMessageSummary(props: {
-  readonly id: string;
+  readonly id?: string;
   readonly labelId: string;
   readonly summary: string;
 }): React.JSX.Element {
@@ -220,6 +320,21 @@ function summaryHeightOf(flowHeightPx: number): SummaryHeight {
   return {
     "--meridian-system-message-summary-height": `${String(flowCutHeightPx(flowHeightPx))}px`,
   };
+}
+
+function SignInAgain({
+  accountId,
+}: {
+  readonly accountId: NonNullable<SystemMessageReading["signInAccount"]>;
+}): React.JSX.Element {
+  const owner = useOwnerWindow();
+  const destinations = useSessionDestinations();
+  return (
+    <TryAgainButton
+      word="Sign in again"
+      onPress={() => destinations.openProviderSignIn(owner, accountId)}
+    />
+  );
 }
 
 function OpenProviderCommand({

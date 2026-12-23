@@ -1,3 +1,4 @@
+import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { createContext, useContext, type Context } from "react";
 
@@ -8,6 +9,7 @@ import type { ProjectDestination } from "#renderer/services/daemon/folder.js";
 export interface SessionDestinations {
   readonly paneOpenRequests: PaneOpenRequests;
   readonly openProviderCommand: (owner: Window, request: ProviderPlaceRequest) => void;
+  readonly openProviderSignIn: (owner: Window, accountId: ProviderAccountId) => void;
   readonly openSession: (sessionId: string) => void;
   readonly openClone: (project: ProjectDestination, focus: boolean) => void;
   readonly openDraft: (project: ProjectDestination | undefined, text?: string) => void;

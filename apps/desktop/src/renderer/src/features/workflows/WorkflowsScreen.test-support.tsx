@@ -20,6 +20,7 @@ import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import { workflowRunsRoute } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { ScenarioEngine } from "#renderer/services/daemon/engine.fixture.js";
@@ -98,7 +99,7 @@ export async function mountWorkflowsScreen(
     uiStateStore,
     draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
     lastSettingsPage: new LastSettingsPage(uiStateStore),
-    chooseScheme: () => undefined,
+    appearance: new AppearanceClient(bridge.window),
     updateReading: UPDATE_NOT_READ,
   };
   const Host = bridgeWrapper(bridge, engine.clock);

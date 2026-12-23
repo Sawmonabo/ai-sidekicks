@@ -35,7 +35,8 @@
 .meridian-session-header__session-title {
   overflow: hidden;
   min-width: 0;
-  max-width: 24ch;
+  font-size: var(--meridian-text-lg);
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

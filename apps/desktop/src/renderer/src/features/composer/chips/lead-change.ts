@@ -5,7 +5,8 @@ import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
-interface LeadChangeReading {
+/** Shared progress and any refusal for the active lead's controls. */
+export interface LeadChangeReading {
   readonly isWriting: boolean;
   readonly refusal?: ExtendedRefusal;
 }

@@ -288,9 +288,9 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   );
   const toggleOpenedSummary = folds.toggleSummary;
   const toggleSummary = useCallback(
-    (rowId: string) => {
+    (rowId: string, summaryKey = rowId) => {
       holdRowInPlace(rowId);
-      toggleOpenedSummary(rowId);
+      toggleOpenedSummary(summaryKey);
     },
     [holdRowInPlace, toggleOpenedSummary],
   );
