@@ -1,15 +1,13 @@
 //! Recognizes Git commands that can discard work, including commands in nested shells and
 //! settings passed to Git. An allow that could reach such a command stays with the daemon.
 
-use std::sync::Arc;
-
 use sidekicks_contracts::approval::RememberedRuleSense;
 use sidekicks_contracts::machine::settings::GitApprovalSettings;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 
 use crate::ask_rule::ProviderAskRule;
 use crate::shell_commands::{
-    PositionedByte, ShellCommand, ShellLineReader, ShellLineReading, ShellWord, WordText,
+    PositionedByte, ShellCommand, ShellLineReading, ShellVisit, ShellWord, WordText,
     folded_program_name, is_option,
 };
 
@@ -59,24 +57,22 @@ pub(crate) struct GitSubcommandReading<W> {
     changes_what_runs: bool,
 }
 
-/// Whether the person requires a new decision on this line, including nested commands
-/// and Git settings. An incomplete line counts only where its visible words name a command.
-pub fn requires_git_confirmation(
-    reader: &mut ShellLineReader,
-    reading: &ShellLineReading,
-    choices: &GitApprovalSettings,
-) -> bool {
-    // The strings still to judge, so a nesting depth costs a list entry and never a stack frame.
-    let mut rereads = Vec::new();
-    if holds_destructive_git(reader, reading, &mut rereads, choices) {
-        return true;
-    }
-    while let Some(reread) = rereads.pop() {
-        if holds_destructive_git(reader, &reread, &mut rereads, choices) {
-            return true;
+impl ShellVisit<'_> {
+    /// Whether this command matches a selected Git operation. An incomplete line counts
+    /// only where its visible words name a command.
+    pub fn requires_git_confirmation(self, choices: &GitApprovalSettings) -> bool {
+        match self {
+            Self::IncompleteLine | Self::Command { git: None, .. } => false,
+            Self::PossibleCommand { program, arguments } => {
+                names_git(program_name_of(program))
+                    && is_destructive_git_arguments(arguments.iter().map(String::as_str), choices)
+            }
+            Self::Command {
+                command,
+                git: Some(settings),
+            } => is_destructive_git(command, settings, choices),
         }
     }
-    false
 }
 
 /// The subcommand of a git command with `argument_words`, the first word past git's own options.
@@ -179,45 +175,6 @@ fn names_git(name: &str) -> bool {
     folded_program_name(name) == "git"
 }
 
-// Whether a command of `reading` is a destructive git command, or a line not read whole shows
-// one; each string a command hands a shell, or its git settings do, or a listed shell or `eval`
-// in a run of a line not read whole does, is read and left in `rereads` to be judged in its place.
-fn holds_destructive_git(
-    reader: &mut ShellLineReader,
-    reading: &ShellLineReading,
-    rereads: &mut Vec<Arc<ShellLineReading>>,
-    choices: &GitApprovalSettings,
-) -> bool {
-    if !reading.is_whole() {
-        for run in reading.unread_word_runs() {
-            if runs_git_words(&run, choices) {
-                return true;
-            }
-            rereads.extend(reader.read_run_strings(&run));
-        }
-    }
-    for command in reading.commands() {
-        rereads.extend(reader.read_command_strings(command));
-        let Some(settings) = read_git_run_settings(reading, command) else {
-            continue;
-        };
-        rereads.extend(settings.shell_lines().map(|line| reader.read(line)));
-        if is_destructive_git(command, &settings, choices) {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether a run of a line's words not read whole runs a destructive git command: `git`, by its
-// name or a path ending in it, followed by the words of one.
-fn runs_git_words(run: &[String], choices: &GitApprovalSettings) -> bool {
-    run.iter().enumerate().any(|(index, word)| {
-        names_git(program_name_of(word))
-            && is_destructive_git_arguments(run[index + 1..].iter().map(String::as_str), choices)
-    })
-}
-
 // Match an explicit executable name on the same terms as a rule, including Windows paths.
 fn is_git(command: ShellCommand<'_>) -> bool {
     let program = command.program();
@@ -316,7 +273,7 @@ impl GitRunSettings {
     /// The lines the settings hand a shell, whether or not the command names or reaches them: an
     /// alias's value after its leading `!`, a pager, an editor, an SSH command, an external diff,
     /// and a credential helper's value after its leading `!`.
-    pub fn shell_lines(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn shell_lines(&self) -> impl Iterator<Item = &str> {
         self.shell_lines.iter().map(String::as_str)
     }
 }
@@ -350,7 +307,7 @@ const CONFIG_PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
 /// and the `GIT_CONFIG_PARAMETERS` the line or the command's wrappers assign, the `-c` options of
 /// each alias's own words, and the environment names whose value is a shell line. A setting only
 /// the run decides is not read.
-pub fn read_git_run_settings(
+pub(crate) fn read_git_run_settings(
     reading: &ShellLineReading,
     command: ShellCommand<'_>,
 ) -> Option<GitRunSettings> {

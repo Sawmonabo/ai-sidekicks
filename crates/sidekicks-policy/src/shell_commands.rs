@@ -13,9 +13,7 @@ use std::sync::Arc;
 
 use tree_sitter::{Node, Parser};
 
-use self::command_string::{
-    CommandStringWords, command_string_words, reads_its_line_from_input, runs_its_words_as_a_line,
-};
+use self::command_string::{CommandStringWords, command_string_words, reads_its_line_from_input};
 use self::listed_programs::{FIND_COMMAND_PRIMARIES, command_wrapper};
 use self::reading_forms::ReadingForms;
 use self::words::{
@@ -30,12 +28,14 @@ mod literal;
 pub mod reading_bound;
 mod reading_forms;
 mod unread_words;
+mod visit;
 mod words;
 mod wrappers;
 
 pub use self::command_string::{PROVIDER_LINE_SHELLS, ShellGrammar, unwrap_shell_command_line};
 pub(crate) use self::listed_programs::folded_program_name;
 pub use self::listed_programs::shell_grammar_for_program;
+pub use self::visit::ShellVisit;
 pub use self::words::{PositionedByte, ShellWord, WordText, is_option};
 
 /// The simple commands of one line, nested ones included, in the order they appear, outer ones
@@ -127,43 +127,12 @@ impl ShellLineReader {
         self.read_text(line)
     }
 
-    /// Reads each line `command` hands a shell, an `eval`'s words joined by spaces, the string a
-    /// shell runs with `-c`, a command `su` hands one, or the here-document or here-string a shell
-    /// reads as its input on the command's own statement, as `read` reads a line; none when the
-    /// command hands a shell none.
-    pub fn read_command_strings(
-        &mut self,
-        command: ShellCommand<'_>,
-    ) -> Vec<Arc<ShellLineReading>> {
+    // Nested shell input shares the same byte limit and cached readings as the outer line.
+    fn read_command_strings(&mut self, command: ShellCommand<'_>) -> Vec<Arc<ShellLineReading>> {
         command
             .command_strings()
             .map(|text| self.read_text(text))
             .collect()
-    }
-
-    /// Reads each line a listed shell or `eval` in `run`, a run of a line's words not read whole,
-    /// hands a shell: the shell's `-c` string or its own grammar's line, or `eval`'s words joined
-    /// by spaces, as `read` reads a line.
-    pub fn read_run_strings(&mut self, run: &[String]) -> Vec<Arc<ShellLineReading>> {
-        let mut lines = Vec::new();
-        for (index, word) in run.iter().enumerate() {
-            let program = word.rsplit('/').next().unwrap_or(word);
-            if !runs_its_words_as_a_line(program) {
-                continue;
-            }
-            let arguments = &run[index + 1..];
-            for string in command_string_words(program, arguments.iter().map(String::as_str)) {
-                let line = match string {
-                    CommandStringWords::Joined { from, end } => arguments[from..end].join(" "),
-                    CommandStringWords::One {
-                        index,
-                        skipped_bytes,
-                    } => arguments[index][skipped_bytes..].to_owned(),
-                };
-                lines.push(self.read_text(line.as_str()));
-            }
-        }
-        lines
     }
 
     // The length is read first, so a repeat or a string past what is left builds nothing.

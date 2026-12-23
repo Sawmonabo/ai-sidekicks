@@ -29,6 +29,7 @@ use sidekicks_contracts::approval::{
 };
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::machine::settings::GitApprovalSettings;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
@@ -42,8 +43,9 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::authorizer::{Authorizer, PolicyDecision};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading, ShellVisit};
 use sidekicks_policy::workflow_start::WorkflowAction;
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
+use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome,
 };
@@ -224,6 +226,11 @@ struct AskReading {
     description: ProviderAskDescription,
 }
 
+struct CommandReview {
+    refusal: Option<&'static str>,
+    category: ApprovalCategory,
+}
+
 impl PermissionCheck {
     /// The check over `deps`.
     pub fn new(deps: PermissionCheckDeps) -> Self {
@@ -253,10 +260,10 @@ impl PermissionCheck {
         let background_work = Arc::clone(&self.deps.background_work);
         let reading =
             read_command_line(&self.deps.shell_lines, &ask.action, move |reader, line| {
+                let review = review_command(reader, line, &background_work, &git, |_| {});
                 AskReading {
-                    command_refusal: line
-                        .and_then(|line| refuse_shell_command(&background_work, &[], reader, line)),
-                    description: describe_provider_ask(reader, line, &read_ask, &git),
+                    command_refusal: review.refusal,
+                    description: describe_provider_ask(line, &read_ask, review.category),
                 }
             })
             .await?;
@@ -793,6 +800,28 @@ fn digest_call_input(tool_name: &str, input: Value) -> Option<Sha256Hex> {
             );
         })
         .ok()
+}
+
+// A selected Git operation changes the card. Only a provider refusal ends the walk early.
+fn review_command(
+    reader: &mut ShellLineReader,
+    reading: Option<&ShellLineReading>,
+    forms: &BackgroundWorkForms,
+    git: &GitApprovalSettings,
+    mut inspect: impl FnMut(ShellVisit<'_>),
+) -> CommandReview {
+    let mut category = ApprovalCategory::ToolExecution;
+    let refusal = reading.and_then(|line| {
+        reader.visit_commands(line, |visit| {
+            if category != ApprovalCategory::DestructiveGit && visit.requires_git_confirmation(git)
+            {
+                category = ApprovalCategory::DestructiveGit;
+            }
+            inspect(visit);
+            forms.refusal(visit, &[])
+        })
+    });
+    CommandReview { refusal, category }
 }
 
 fn refuse_withdrawn(withdrawal: &CancellationToken) -> Result<(), PermissionCheckError> {

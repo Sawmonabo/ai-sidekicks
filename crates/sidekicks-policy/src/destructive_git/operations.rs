@@ -169,7 +169,9 @@ pub(super) fn matches<W: WordText>(
             is_git_option_among(word, options, letters, value_letters)
         };
         if matches!(name, "push" | "clean" | "reflog" | "prune" | "commit") {
-            if has(&["--dry-run"], &['n']) && !(name == "push" && word.is("--d")) {
+            // On commit, -n skips verification and still writes the commit.
+            let short: &[char] = if name == "commit" { &[] } else { &['n'] };
+            if has(&["--dry-run"], short) && !(name == "push" && word.is("--d")) {
                 dry_run = true;
             } else if has(&["--no-dry-run"], &[]) {
                 dry_run = false;

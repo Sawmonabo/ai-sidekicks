@@ -2,15 +2,29 @@ use rstest::rstest;
 use sidekicks_contracts::approval::RememberedScopeKind;
 
 use super::*;
+use crate::shell_commands::ShellLineReader;
 
 // Far past every line here, so the cases read the walk and never the cap.
 const LIMIT: usize = 4096;
+
+fn requires_git_confirmation(
+    reader: &mut ShellLineReader,
+    reading: &ShellLineReading,
+    choices: &GitApprovalSettings,
+) -> bool {
+    reader
+        .visit_commands(reading, |visit| {
+            visit.requires_git_confirmation(choices).then_some(())
+        })
+        .is_some()
+}
 
 #[test]
 fn changing_git_approvals_applies_to_the_same_command() {
     let mut reader = ShellLineReader::new(LIMIT);
     let push = reader.read("git push --force");
-    let amend = reader.read("git commit -S --amend");
+    let amend = reader.read("git commit -n -S --amend");
+    let preview = reader.read("git commit --amend --dry-run");
     let mut choices = GitApprovalSettings::default();
     assert!(requires_git_confirmation(&mut reader, &push, &choices));
     assert!(!requires_git_confirmation(&mut reader, &amend, &choices));
@@ -18,6 +32,7 @@ fn changing_git_approvals_applies_to_the_same_command() {
     choices.amend = true;
     assert!(!requires_git_confirmation(&mut reader, &push, &choices));
     assert!(requires_git_confirmation(&mut reader, &amend, &choices));
+    assert!(!requires_git_confirmation(&mut reader, &preview, &choices));
 }
 
 #[rstest]
@@ -28,7 +43,7 @@ fn changing_git_approvals_applies_to_the_same_command() {
 #[case::lease_with_value("git push --force-with-lease=x", true)]
 #[case::branch_delete("git branch -D x", true)]
 #[case::push_cluster("git push -qf", true)]
-#[case::dry_run("git push --dry-run origin main", false)]
+#[case::dry_run("git push --dry-run --force origin main", false)]
 #[case::push_option_value("git push -o --force origin", false)]
 #[case::push_matching("git push origin :", false)]
 #[case::push_after_options("git push -- origin +main", true)]

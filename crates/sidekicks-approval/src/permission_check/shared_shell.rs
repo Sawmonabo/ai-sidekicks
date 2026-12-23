@@ -6,10 +6,10 @@ use sidekicks_agent::tools::shell::ShellRunArguments;
 use sidekicks_contracts::approval::ApprovalCategory;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
-use sidekicks_contracts::machine::settings::SharedShellMode;
+use sidekicks_contracts::machine::settings::{CommandApprovalSettings, SharedShellMode};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_provider::background_work::check_shared_shell_line;
+use sidekicks_policy::shell_commands::ShellVisit;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome,
 };
@@ -18,8 +18,9 @@ use sidekicks_provider::port::permission_ask::ProviderAskAction;
 
 use super::{
     DaemonCardAsk, PermissionCheck, PermissionCheckError, ToolCallVerdict, digest_call_input,
+    review_command,
 };
-use crate::ask_description::{category_of, read_command_line};
+use crate::ask_description::read_command_line;
 use crate::callback_tool_approvals::deny_by_policy;
 
 impl PermissionCheck {
@@ -56,38 +57,35 @@ impl PermissionCheck {
             command: args.command.into_string(),
         };
         let forms = self.deps.background_work.for_provider(Some(provider));
-        let command = action.clone();
-        let (review, category) =
+        let (review, may_run_unasked) =
             read_command_line(&self.deps.shell_lines, &action, move |reader, reading| {
-                let line = reading.expect("a shell command has a command line");
-                (
-                    check_shared_shell_line(&forms, reader, line, &choices),
-                    category_of(reader, reading, &command, &choices.git),
-                )
+                let mut may_run_unasked = level == PermissionLevel::Yolo
+                    && choices.shared_shell == SharedShellMode::ByLevel;
+                let review = review_command(reader, reading, &forms, &choices.git, |visit| {
+                    may_run_unasked =
+                        may_run_unasked && !requires_terminal_confirmation(visit, &choices);
+                });
+                (review, may_run_unasked)
             })
             .await?;
-        match review {
-            Err(reason) => return deny(reason),
-            Ok(_) if level == PermissionLevel::Sandboxed => {
-                return Ok(ToolCallVerdict::Settled(
-                    CallbackToolApprovalOutcome::Allow {
-                        basis: CallbackToolApprovalBasis::ProviderSandbox,
-                    },
-                ));
-            }
-            Ok(false)
-                if level == PermissionLevel::Yolo
-                    && choices.shared_shell == SharedShellMode::ByLevel
-                    && !(choices.yolo_confirm_git
-                        && category == ApprovalCategory::DestructiveGit) =>
-            {
-                return Ok(ToolCallVerdict::Settled(
-                    CallbackToolApprovalOutcome::Allow {
-                        basis: CallbackToolApprovalBasis::Policy,
-                    },
-                ));
-            }
-            Ok(_) => {}
+        if let Some(reason) = review.refusal {
+            return deny(reason);
+        }
+        if level == PermissionLevel::Sandboxed {
+            return Ok(ToolCallVerdict::Settled(
+                CallbackToolApprovalOutcome::Allow {
+                    basis: CallbackToolApprovalBasis::ProviderSandbox,
+                },
+            ));
+        }
+        if may_run_unasked
+            && !(choices.yolo_confirm_git && review.category == ApprovalCategory::DestructiveGit)
+        {
+            return Ok(ToolCallVerdict::Settled(
+                CallbackToolApprovalOutcome::Allow {
+                    basis: CallbackToolApprovalBasis::Policy,
+                },
+            ));
         }
         let card_words = format!("{} · {target}", action.command_line().expect("a command"));
         if card_words.chars().count() > FILE_PATH_MAX_LEN {
@@ -98,7 +96,7 @@ impl PermissionCheck {
             holder: ApprovalHolder::Run {
                 run_id: invocation.run_id,
             },
-            category,
+            category: review.category,
             action,
             card_words,
             rule_subject: None,
@@ -108,5 +106,19 @@ impl PermissionCheck {
             input_digest: digest_call_input(invocation.tool_name.as_str(), input),
         })
         .await
+    }
+}
+
+fn requires_terminal_confirmation(
+    visit: ShellVisit<'_>,
+    choices: &CommandApprovalSettings,
+) -> bool {
+    match visit {
+        ShellVisit::IncompleteLine => choices.yolo_confirm_unknown,
+        ShellVisit::PossibleCommand { .. } => false,
+        ShellVisit::Command { command, .. } => {
+            choices.yolo_confirm_unknown && command.is_program_undecided()
+                || choices.yolo_confirm_removals && command.removes_files()
+        }
     }
 }

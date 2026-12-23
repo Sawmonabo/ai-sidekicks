@@ -318,7 +318,7 @@ async fn a_steps_card_offers_a_rule_only_over_one_plain_command(
 #[rstest]
 #[case::subcommand("stand-in-a agents")]
 #[case::flag("stand-in-a --bg x")]
-#[case::shell_string("sh -c 'stand-in-a --bg x'")]
+#[case::shell_string_after_git("git reset --hard && sh -c 'stand-in-a --bg x'")]
 #[tokio::test]
 async fn a_command_step_starting_background_work_is_refused_at_every_level(#[case] line: &str) {
     let fixture = CheckFixture::new().await;

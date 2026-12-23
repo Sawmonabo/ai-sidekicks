@@ -23,12 +23,12 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::tool_call_approval::{ASKING_TOOL_REFUSAL, requires_tool_call_approval};
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
+use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_workflow::runs::step_action::StepAction;
 use tokio::task::JoinError;
 
-use crate::ask_description::{category_of, read_command_line};
+use super::review_command;
 
 /// What the failed step reads when Sandboxed refuses a write outside the step's checkout.
 pub(crate) const OUTSIDE_CHECKOUT_REFUSAL: &str =
@@ -193,23 +193,20 @@ impl StepActionAsk for StepAction {
                 background_work_refusal: None,
             },
             Self::Command { line, .. } => {
-                let action = ProviderAskAction::Command {
-                    command: line.clone(),
-                };
-                let read_action = action.clone();
+                let line = line.clone();
                 let background_work = background_work.for_provider(provider);
-                read_command_line(shell_lines, &action, move |reader, reading| {
-                    StepActionReading {
-                        background_work_refusal: reading.and_then(|reading| {
-                            refuse_shell_command(&background_work, &[], reader, reading)
-                        }),
-                        category: category_of(reader, reading, &read_action, &git),
-                        rule_subject: reading
-                            .and_then(|line| line.plain_command_words())
-                            .and_then(|_| read_action.command_line().map(str::to_owned)),
-                    }
-                })
-                .await?
+                shell_lines
+                    .read(line.len(), move |reader| {
+                        let reading = reader.read(&line);
+                        let review =
+                            review_command(reader, Some(&reading), &background_work, &git, |_| {});
+                        StepActionReading {
+                            background_work_refusal: review.refusal,
+                            category: review.category,
+                            rule_subject: reading.plain_command_words().map(|_| line),
+                        }
+                    })
+                    .await?
             }
             Self::Code { .. } => StepActionReading {
                 category: ApprovalCategory::ToolExecution,

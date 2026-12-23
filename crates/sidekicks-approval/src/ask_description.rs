@@ -5,11 +5,9 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::approval::{ApprovalCategory, ApprovalScope, RememberedScopeKind};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
-use sidekicks_contracts::machine::settings::GitApprovalSettings;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
-use sidekicks_policy::destructive_git::requires_git_confirmation;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading};
 use sidekicks_provider::port::permission_ask::{
@@ -54,19 +52,23 @@ pub(crate) fn tool_binding(ask: &ProviderPermissionAsk) -> Option<&McpServerBind
     ask.mcp_tool.as_ref()?.binding.as_ref()
 }
 
-/// Describes one ask the approval service raises for a person's answer, whatever the provider
-/// sent: an ask whose action names no target, or names it with no text, stands on its tool's
-/// name, and one whose tool is nameless too on its action's kind, so no ask the provider raised is
-/// refused for how it is worded. `reading` is the reading `reader` made of a command action's
-/// line, `None` for any other action; a command with none reads as a line not read.
+/// Describe a provider ask using the command check's category and literal words. A missing
+/// target falls back to the tool name or action kind so the person can still answer the ask.
 pub(crate) fn describe_provider_ask(
-    reader: &mut ShellLineReader,
     reading: Option<&ShellLineReading>,
     ask: &ProviderPermissionAsk,
-    git: &GitApprovalSettings,
+    command_category: ApprovalCategory,
 ) -> ProviderAskDescription {
     let action = &ask.action;
-    let category = category_of(reader, reading, action, git);
+    let category = match action {
+        ProviderAskAction::Command { .. } => command_category,
+        ProviderAskAction::FileChange { .. } => ApprovalCategory::FileWrite,
+        ProviderAskAction::Network { .. } => ApprovalCategory::NetworkAccess,
+        ProviderAskAction::CommandInput { .. }
+        | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. }
+        | ProviderAskAction::Tool { .. } => ApprovalCategory::ToolExecution,
+    };
     let derived_subject = match (&ask.action, &ask.command_rule) {
         (ProviderAskAction::Command { command }, Some(CommandRuleOffer::Exact { .. })) => {
             Some(command.clone())
@@ -175,31 +177,6 @@ pub(crate) async fn read_command_line<T: Send + 'static>(
 /// whoever raised its card: never on destructive git, and never without a subject to name.
 pub(crate) fn may_allow_stand_over(category: ApprovalCategory, subject: Option<&str>) -> bool {
     category != ApprovalCategory::DestructiveGit && subject.is_some()
-}
-
-/// A selected Git operation needs a fresh decision, even inside a longer command.
-pub(crate) fn category_of(
-    reader: &mut ShellLineReader,
-    reading: Option<&ShellLineReading>,
-    action: &ProviderAskAction,
-    git: &GitApprovalSettings,
-) -> ApprovalCategory {
-    match action {
-        // What a line not read whole still shows of a destructive git command counts.
-        ProviderAskAction::Command { .. } => {
-            if reading.is_some_and(|reading| requires_git_confirmation(reader, reading, git)) {
-                ApprovalCategory::DestructiveGit
-            } else {
-                ApprovalCategory::ToolExecution
-            }
-        }
-        ProviderAskAction::FileChange { .. } => ApprovalCategory::FileWrite,
-        ProviderAskAction::Network { .. } => ApprovalCategory::NetworkAccess,
-        ProviderAskAction::CommandInput { .. }
-        | ProviderAskAction::FileRead { .. }
-        | ProviderAskAction::Search { .. }
-        | ProviderAskAction::Tool { .. } => ApprovalCategory::ToolExecution,
-    }
 }
 
 /// `text` as the wire carries a scope or a subject: no NUL, cut to the bound on a whole character,

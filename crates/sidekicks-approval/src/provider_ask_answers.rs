@@ -29,13 +29,8 @@ pub(crate) enum ProviderAskAnswer {
     },
 }
 
-/// The daemon's own answer to an ask for `action`, or `None` when it has none and the ask goes on
-/// to the person. `command_refusal` is what `refuse_shell_command` read from a command action's
-/// line on the ask's reader. `agent_memory_folder` is the one all-projects agent-memory folder; a
-/// file is in it when its path, every link resolved, lies beneath that folder's, so a configuration
-/// home's link to the folder counts and a link out of it does not, and a change is allowed only
-/// when every file it touches is such a note and no ask rule of the provider's raised the ask
-/// (`is_asked_by_rule`). Fails when a path cannot be resolved for a reason other than its absence.
+/// Apply a command refusal or allow access confined to agent notes unless a rule raised the ask.
+/// Returns no decision for other asks and fails on path resolution errors except absent files.
 pub(crate) async fn answer_provider_ask(
     action: &ProviderAskAction,
     is_asked_by_rule: bool,

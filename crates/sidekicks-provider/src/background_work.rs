@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_policy::destructive_git::read_git_run_settings;
-use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading, WordText, is_option};
+use sidekicks_policy::shell_commands::{
+    ShellLineReader, ShellLineReading, ShellVisit, WordText, is_option,
+};
 
 use crate::driver::{BackgroundWork, ProviderDescriptor};
 
@@ -61,63 +62,41 @@ impl BackgroundWorkForms {
                 .collect(),
         }
     }
+
+    /// The first provider or agent restriction that applies to this command. A partial line
+    /// can still name a forbidden program in its visible words.
+    pub fn refusal(
+        &self,
+        visit: ShellVisit<'_>,
+        denied_programs: &[(&str, &'static str)],
+    ) -> Option<&'static str> {
+        match visit {
+            ShellVisit::IncompleteLine => None,
+            ShellVisit::PossibleCommand { program, arguments } => command_refusal(
+                self,
+                denied_programs,
+                program,
+                &arguments.iter().map(String::as_str),
+            ),
+            ShellVisit::Command { command, .. } => command_refusal(
+                self,
+                denied_programs,
+                command.program(),
+                &command.argument_words(),
+            ),
+        }
+    }
 }
 
-/// The reason a command starts forbidden background work or runs one of the agent's
-/// `denied_programs`, or `None` if it does neither. The lines its listed programs hand a shell,
-/// the here-document or here-string a shell reads as its input on its own statement and the lines
-/// its git settings hand a shell are reread on `reader` and judged as the line is; a shell fed by
-/// a pipe or a file is not read; a line not read whole is also judged by the words it shows.
+/// Check provider and agent restrictions throughout the line, including nested shell input
+/// and commands from Git settings.
 pub fn refuse_shell_command(
     forms: &BackgroundWorkForms,
     denied_programs: &[(&str, &'static str)],
     reader: &mut ShellLineReader,
     reading: &ShellLineReading,
 ) -> Option<&'static str> {
-    inspect_lines(forms, denied_programs, reader, reading, |_| {})
-}
-
-/// Inspect nested shell commands too. Only the person's selected cases add a terminal prompt.
-pub fn check_shared_shell_line(
-    forms: &BackgroundWorkForms,
-    reader: &mut ShellLineReader,
-    reading: &ShellLineReading,
-    choices: &sidekicks_contracts::machine::settings::CommandApprovalSettings,
-) -> Result<bool, &'static str> {
-    let mut needs_confirmation = false;
-    let refusal = inspect_lines(forms, &[], reader, reading, |line| {
-        needs_confirmation |= choices.yolo_confirm_unknown && !line.is_whole()
-            || line.commands().any(|command| {
-                choices.yolo_confirm_unknown && command.is_program_undecided()
-                    || choices.yolo_confirm_removals && command.removes_files()
-            });
-    });
-    match refusal {
-        Some(reason) => Err(reason),
-        None => Ok(needs_confirmation),
-    }
-}
-
-fn inspect_lines(
-    forms: &BackgroundWorkForms,
-    denied_programs: &[(&str, &'static str)],
-    reader: &mut ShellLineReader,
-    reading: &ShellLineReading,
-    mut inspect: impl FnMut(&ShellLineReading),
-) -> Option<&'static str> {
-    inspect(reading);
-    // The strings still to judge, so a nesting depth costs a list entry and never a stack frame.
-    let mut rereads: Vec<Arc<ShellLineReading>> = Vec::new();
-    if let Some(refusal) = refusal_in(forms, denied_programs, reader, reading, &mut rereads) {
-        return Some(refusal);
-    }
-    while let Some(reread) = rereads.pop() {
-        inspect(&reread);
-        if let Some(refusal) = refusal_in(forms, denied_programs, reader, &reread, &mut rereads) {
-            return Some(refusal);
-        }
-    }
-    None
+    reader.visit_commands(reading, |visit| forms.refusal(visit, denied_programs))
 }
 
 /// Each of `forms`' background-work forms written plainly, `<program> <subcommand or flag>`, once
@@ -137,47 +116,6 @@ pub fn plain_background_work_forms(forms: &BackgroundWorkForms) -> Vec<String> {
         }
     }
     plain
-}
-
-// The refusal for a command of `reading` that starts background work, or for the words the line
-// shows when it is not read whole, as the destructive-git reader reads both; each string a
-// command hands a shell, or its git settings do, or a listed shell or `eval` in a run of a line
-// not read whole does, is read and left in `rereads` to be judged in its place. A command is read
-// by the words its text spells, so one whose program only the run decides is judged by those
-// words alone.
-fn refusal_in(
-    forms: &BackgroundWorkForms,
-    denied_programs: &[(&str, &'static str)],
-    reader: &mut ShellLineReader,
-    reading: &ShellLineReading,
-    rereads: &mut Vec<Arc<ShellLineReading>>,
-) -> Option<&'static str> {
-    if !reading.is_whole() {
-        for run in reading.unread_word_runs() {
-            rereads.extend(reader.read_run_strings(&run));
-            for (index, word) in run.iter().enumerate() {
-                let program = word.rsplit('/').next().unwrap_or(word);
-                let arguments = run[index + 1..].iter().map(String::as_str);
-                if let Some(refusal) = command_refusal(forms, denied_programs, program, &arguments)
-                {
-                    return Some(refusal);
-                }
-            }
-        }
-    }
-    for command in reading.commands() {
-        rereads.extend(reader.read_command_strings(command));
-        if let Some(settings) = read_git_run_settings(reading, command) {
-            rereads.extend(settings.shell_lines().map(|line| reader.read(line)));
-        }
-        let arguments = command.argument_words();
-        if let Some(refusal) =
-            command_refusal(forms, denied_programs, command.program(), &arguments)
-        {
-            return Some(refusal);
-        }
-    }
-    None
 }
 
 fn command_refusal<W: WordText>(
