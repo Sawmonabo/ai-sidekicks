@@ -65,11 +65,11 @@ const STATUS_OUTPUT_CAP: usize = 64 * 1024;
 /// Bound the status command before falling back to the process that fetches the profile.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
 
-/// The host Claude Code's claude.ai sign-in page is served from.
-const CLAUDE_SIGN_IN_HOST: &str = "claude.com";
+/// Exact hosts used by Claude Code for subscription sign-in.
+const CLAUDE_SIGN_IN_HOSTS: [&str; 2] = ["claude.ai", "claude.com"];
 
-/// The text Claude Code writes before the sign-in address, which runs to the line's end.
-const VISIT_MARKER: &[u8] = b"If the browser didn't open, visit: ";
+/// Claude Code prints the address after this label, sometimes on the next line.
+const VISIT_MARKER: &[u8] = b"If the browser didn't open, visit:";
 
 /// The prompt Claude Code writes, with no line end, once it waits for a pasted code.
 const CODE_PROMPT: &[u8] = b"Paste code here if prompted > ";
@@ -270,15 +270,15 @@ pub(super) async fn start_claude_sign_in(
     let custom = rules
         .environment_value(&executable.environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
         .and_then(|value| url::Url::parse(value).ok());
-    let mut hosts = vec![CLAUDE_SIGN_IN_HOST];
+    let mut hosts = CLAUDE_SIGN_IN_HOSTS.to_vec();
     if let Some(host) = custom.as_ref().and_then(url::Url::host_str) {
         hosts.push(host);
     }
     let address = match tokio::time::timeout(ADDRESS_WAIT, flow.read_address()).await {
         Ok(Ok(line)) => read_sign_in_address(strip_terminal_controls(&line).trim(), &hosts)
-            .ok_or_else(|| DriverError::from(ClaudeSignInError::AddressRefused)),
+            .ok_or_else(|| sign_in_unavailable(ClaudeSignInError::AddressRefused, None)),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(ClaudeSignInError::NoAddress.into()),
+        Err(_) => Err(sign_in_unavailable(ClaudeSignInError::NoAddress, None)),
     };
     let verification_uri = match address {
         Ok(address) => address,
@@ -445,12 +445,10 @@ impl OutputScan {
             self.keep_tail(VISIT_MARKER.len());
             return None;
         };
-        let text_start = start + VISIT_MARKER.len();
-        let end = text_start
-            + self.pending[text_start..]
-                .iter()
-                .position(|byte| *byte == b'\n')?;
-        let line = self.pending[text_start..end].to_vec();
+        let address = self.pending[start + VISIT_MARKER.len()..].trim_ascii_start();
+        let length = memchr::memchr(b'\n', address)?;
+        let end = self.pending.len() - address.len() + length;
+        let line = address[..length].to_vec();
         self.pending.drain(..=end);
         Some(line)
     }
@@ -472,6 +470,20 @@ impl OutputScan {
         let excess = self.pending.len().saturating_sub(keep);
         self.pending.drain(..excess);
     }
+}
+
+fn sign_in_unavailable(error: ClaudeSignInError, reason: Option<ErrorReason>) -> DriverError {
+    let detail = reason.map(|reason| {
+        sanitize_sign_in_failure_reason(reason.as_str(), PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN)
+    });
+    provider_failure_refusal(
+        &DESCRIPTOR.provider_id(),
+        "Claude Code could not start the sign-in",
+        RefusalCode::ProviderUnavailable,
+        detail.as_deref(),
+        error,
+    )
+    .into()
 }
 
 impl Flow {
@@ -504,21 +516,10 @@ impl Flow {
         if errors_open {
             self.drain_errors(line, &mut last_error).await;
         }
-        let Some(reason) = last_error else {
-            return Err(ClaudeSignInError::NoAddress.into());
-        };
-        let reason = sanitize_sign_in_failure_reason(
-            reason.as_str(),
-            PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
-        );
-        Err(provider_failure_refusal(
-            &DESCRIPTOR.provider_id(),
-            "Claude Code could not start the sign-in",
-            RefusalCode::ProviderUnavailable,
-            Some(&reason),
+        Err(sign_in_unavailable(
             ClaudeSignInError::NoAddress,
-        )
-        .into())
+            last_error,
+        ))
     }
 
     // Reports each wait for a code, writes each code, and stops the flow on a cancel, at its bound

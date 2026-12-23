@@ -3,6 +3,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
@@ -10,6 +11,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::NO_BROWSER_OPENER;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderSignInLegs};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::RecordedEvents;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_std::file::atomic_write::write_file_atomically;
@@ -20,7 +22,7 @@ use crate::session::scripted::claude_test_driver_services;
 mod failed_stop;
 
 /// The address the stand-in's sign-in page sits at.
-const SIGN_IN_ADDRESS: &str = "https://claude.com/cai/oauth/authorize?code=true&state=test";
+const SIGN_IN_ADDRESS: &str = "https://claude.ai/oauth/authorize?code=true&state=test";
 
 /// The code the person pastes.
 const PASTED_CODE: &str = "pasted-code-7f3a#state-test";
@@ -43,7 +45,7 @@ fn login_stand_in(folder: &Path, address: &str, refuses_first: bool) -> String {
     format!(
         "#!/bin/sh\nenv > '{folder}/environment'\necho $$ > '{folder}/pid'\n\
              printf 'Opening browser to sign in\\n'\n\
-             printf \"If the browser didn't open, visit: \\033]8;;%s\\007%s\\033]8;;\\007\\n\" \
+             printf \"If the browser didn't open, visit:\\n\\033]8;;%s\\007%s\\033]8;;\\007\\n\" \
              '{address}' '{address}'\n\
              printf 'Paste code here if prompted > '\nread -r code\n{refusal}\
              printf '%s\\n' \"$code\" > '{folder}/code'\nprintf 'Login successful.\\n'\n",
@@ -193,14 +195,19 @@ async fn a_sign_in_address_on_another_host_refuses_and_stops_the_child() {
         login_stand_in(&record, "https://claude.com.example.test/oauth", false),
     )
     .await;
-    legs.start_sign_in(
-        test_provider_account_id(),
-        home(elsewhere.path()),
-        ProviderSignInArm::DeviceCode,
-    )
-    .await
-    .err()
-    .expect("an address on another host fails the start");
+    let error = legs
+        .start_sign_in(
+            test_provider_account_id(),
+            home(elsewhere.path()),
+            ProviderSignInArm::DeviceCode,
+        )
+        .await
+        .err()
+        .expect("an address on another host fails the start");
+    assert!(matches!(
+        error,
+        DriverError::Refused(refusal) if refusal.code == RefusalCode::ProviderUnavailable
+    ));
     let pid = tokio::fs::read_to_string(record.join("pid"))
         .await
         .expect("the stand-in recorded its process id");
