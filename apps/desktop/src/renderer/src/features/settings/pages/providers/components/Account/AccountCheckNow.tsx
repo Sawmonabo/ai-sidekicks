@@ -1,6 +1,12 @@
+import type {
+  ProviderAccountProbeOutcome,
+  ProviderAccountProbeResponse,
+} from "@ai-sidekicks/contracts/provider/account/methods";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import { useState, type ReactNode } from "react";
 
+import { formatDateTime } from "#renderer/lib/wire/figures.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -10,19 +16,22 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 /** The subsystem name a refused check carries when the call raised no refusal of its own. */
 const ACCOUNT_CHECK_REFUSAL_ORIGIN = "provider-account-check";
 
-/**
- * `Check now` on one account, settling in place.
- *
- * The daemon decides whether the press reads again or answers with a read under a minute old,
- * so the page keeps no timer and draws the same settled line either way. A settled check asks
- * for a fresh registry read, since the row's state comes from the registry.
- */
+const CHECK_WORDS: Readonly<Record<ProviderAccountProbeOutcome, string>> = {
+  checked: "That account was checked again.",
+  busy: "This account is busy. Try again after the turn ends.",
+  held: "The provider asked us to wait before checking again.",
+  unanswered: "The provider gave no new reading.",
+  unavailable: "This sign-in has no usage reading.",
+};
+
+/** Check the named account without changing which account a session uses. */
 export function AccountCheckNow(props: {
   readonly accountId: ProviderAccountId;
   readonly probe: ProviderAccountProbeCall;
   readonly onChecked: () => void;
 }): ReactNode {
   const { accountId, probe, onChecked } = props;
+  const locale = useClockLocale();
   const [check, setCheck] = useState<AccountCheck>({ kind: "idle" });
   return (
     <div className="meridian-settings-page__state">
@@ -33,8 +42,8 @@ export function AccountCheckNow(props: {
         onClick={() => {
           setCheck({ kind: "checking" });
           probe({ accountId }).then(
-            () => {
-              setCheck({ kind: "checked" });
+            (reply) => {
+              setCheck({ kind: "checked", reply });
               onChecked();
             },
             (error: unknown) => {
@@ -49,7 +58,15 @@ export function AccountCheckNow(props: {
         Check now
       </button>
       {check.kind === "checked" ? (
-        <AnnouncedLine element="p" words="That account was checked again" politeness="polite" />
+        <AnnouncedLine
+          element="p"
+          words={
+            check.reply.heldUntil === undefined
+              ? CHECK_WORDS[check.reply.outcome]
+              : `The provider asked us to wait until ${formatDateTime(check.reply.heldUntil, locale)}.`
+          }
+          politeness="polite"
+        />
       ) : null}
       {check.kind === "refused" ? (
         // No live role: the refusal announces itself through the app's announcer.
@@ -65,5 +82,5 @@ export function AccountCheckNow(props: {
 type AccountCheck =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
-  | { readonly kind: "checked" }
+  | { readonly kind: "checked"; readonly reply: ProviderAccountProbeResponse }
   | { readonly kind: "refused"; readonly refusal: Refusal };

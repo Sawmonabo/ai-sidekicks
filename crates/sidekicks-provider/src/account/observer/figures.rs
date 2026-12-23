@@ -13,11 +13,13 @@ use std::sync::LazyLock;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 
-use crate::account::observer::window_store::read_usage_windows;
+use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::observer::window_store::query_usage_windows;
 use crate::account::observer::{ObserverShared, ProviderAccountObserverError};
 use crate::account::registry::{RegisteredAccount, refusal_or_failure};
 use crate::driver::contract::account::ProviderAccountFigures;
@@ -54,13 +56,14 @@ impl ObserverShared {
             account.account_id.clone(),
             figures.windows.clone(),
         );
-        let recorded = if self.token_limits_legs_of(account).is_some() {
+        let is_whole = self.token_limits_legs_of(account).is_none() && !windows.is_empty();
+        let recorded = if is_whole {
             self.usage
-                .record_quota_windows(provider, account_id, windows)
+                .record_whole_quota_windows(provider, account_id, windows)
                 .await
         } else {
             self.usage
-                .record_whole_quota_windows(provider, account_id, windows)
+                .record_quota_windows(provider, account_id, windows)
                 .await
         };
         recorded.map_err(ProviderAccountObserverError::WindowsNotRecorded)?;
@@ -70,7 +73,8 @@ impl ObserverShared {
                 sql: Cow::Borrowed(RECORD_READ_SQL.as_str()),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@account_id", account.account_id.as_str()),
-                    text_binding("@read_at", read_at.as_str()),
+                    // A sparse read says nothing about windows the provider omitted.
+                    nullable_text_binding("@read_at", is_whole.then_some(read_at.as_str())),
                     nullable_text_binding(
                         "@email",
                         identity.email.as_ref().map(FreeFormText::as_str),
@@ -96,11 +100,15 @@ impl ObserverShared {
             }])
             .await
             .map_err(refusal_or_failure)?;
-        for window in read_usage_windows(&self.database_reads, Some(account.provider.clone()))
-            .await?
-            .into_iter()
-            .filter(|window| window.account_id == account.account_id)
-        {
+        let account_id = account.account_id.clone();
+        let windows = self
+            .database_reads
+            .read(ReadLength::Short, move |reader| {
+                query_usage_windows(reader, None, Some(&account_id))
+                    .map_err(ProviderAccountRegistryError::from)
+            })
+            .await?;
+        for window in windows {
             self.publisher
                 .publish(ProviderAccountNotification::UsageWindowUpdated {
                     account_id: window.account_id.clone(),

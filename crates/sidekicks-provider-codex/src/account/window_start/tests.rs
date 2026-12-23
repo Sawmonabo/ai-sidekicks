@@ -186,7 +186,7 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
         std::fs::write(root.join("record-release"), "").expect("the turn is released");
     };
     let (answer, ()) = tokio::join!(
-        legs.start_window(test_provider_account_id(), folders),
+        legs.start_window(test_provider_account_id(), folders, None),
         exported_turn
     );
 
@@ -277,14 +277,24 @@ fn write_stand_in(root: &Path, record: &Path, exit_code: u8) -> std::path::PathB
         root,
         "codex",
         &StandInProgram {
-            answers_by_argument: vec![(
-                "mcp".to_owned(),
-                StandInAnswer {
-                    standard_output: r#"[{"name":"docs","enabled":true}]"#.to_owned(),
-                    argument_record: Some(with_suffix("list")),
-                    ..StandInAnswer::default()
-                },
-            )],
+            answers_by_argument: vec![
+                (
+                    "debug".to_owned(),
+                    StandInAnswer {
+                        standard_output: json!({"models": [{"slug": CODEX_SMALL_MODEL}]})
+                            .to_string(),
+                        ..StandInAnswer::default()
+                    },
+                ),
+                (
+                    "mcp".to_owned(),
+                    StandInAnswer {
+                        standard_output: r#"[{"name":"docs","enabled":true}]"#.to_owned(),
+                        argument_record: Some(with_suffix("list")),
+                        ..StandInAnswer::default()
+                    },
+                ),
+            ],
             otherwise: StandInAnswer {
                 standard_output: TURN_EVENTS.to_owned(),
                 exit_code,

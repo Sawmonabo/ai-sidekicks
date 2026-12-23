@@ -6,10 +6,14 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::account::methods::{
-    ProviderAccountProbe, ProviderAccountProbeRequest, ProviderAccountProbeResponse,
+    ProviderAccountProbe, ProviderAccountProbeOutcome, ProviderAccountProbeRequest,
+    ProviderAccountProbeResponse,
 };
 use sidekicks_contracts::provider::account::record::ProviderAccountHealthState;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
+
+use sidekicks_provider::account::observer::AccountReadAnswer;
+use sidekicks_provider::driver::contract::account::ProviderObservation;
 
 use super::ProviderAccountMethodSources;
 
@@ -26,13 +30,38 @@ pub(super) fn register_provider_account_probe(
             let sources = Arc::clone(&sources);
             async move {
                 let device = context.calling_device(ProviderAccountProbe::DESCRIPTOR.method)?;
-                sources
+                let answer = sources
                     .observer
                     .check_now(request.account_id.clone())
                     .await?;
                 let account = sources.accounts.read(request.account_id).await?;
                 sources.publish_change(ProviderAccountProbe::DESCRIPTOR.method, &device, &account);
+                let held_until = match &answer {
+                    AccountReadAnswer::Held { until } => Some(until.clone()),
+                    AccountReadAnswer::Read(_) | AccountReadAnswer::NotNow { .. } => None,
+                };
+                let outcome = match answer {
+                    AccountReadAnswer::Held { .. } => ProviderAccountProbeOutcome::Held,
+                    AccountReadAnswer::NotNow { .. } => ProviderAccountProbeOutcome::Busy,
+                    AccountReadAnswer::Read(reading) => match reading.observation {
+                        Some(
+                            ProviderObservation::SignInGone { .. }
+                            | ProviderObservation::Figures(_),
+                        ) => ProviderAccountProbeOutcome::Checked,
+                        Some(ProviderObservation::OutOfScope) => {
+                            ProviderAccountProbeOutcome::Unavailable
+                        }
+                        Some(
+                            ProviderObservation::RefusedInBand
+                            | ProviderObservation::SignInRefusedBeforeAnswer
+                            | ProviderObservation::Unanswered,
+                        )
+                        | None => ProviderAccountProbeOutcome::Unanswered,
+                    },
+                };
                 Ok(ProviderAccountProbeResponse {
+                    outcome,
+                    held_until,
                     health_state: account
                         .health
                         .as_ref()

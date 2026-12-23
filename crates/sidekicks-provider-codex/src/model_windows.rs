@@ -299,20 +299,12 @@ pub(crate) fn join_codex_model_windows(
 // Reads the dump row by row: a row that fails is left out among the rejected rows, and a row with
 // neither window is left out. Fails when the dump is not JSON or has no `models` array.
 fn read_model_windows(dump: &str) -> Result<ModelWindowReading, ModelCatalogUnreadable> {
-    let parsed: Value = serde_json::from_str(dump).map_err(|error| {
-        catalog_unreadable(&format!(
-            "the output is not JSON ({})",
-            describe_error(&error)
-        ))
-    })?;
-    let Some(rows) = parsed.get("models").and_then(Value::as_array) else {
-        return Err(catalog_unreadable("the output has no `models` array"));
-    };
+    let rows = read_catalog_models(dump)?;
     let mut reading = ModelWindowReading {
         windows: HashMap::new(),
         rejected_rows: Vec::new(),
     };
-    for row in rows {
+    for row in &rows {
         match read_model_row(row) {
             Ok((slug, window)) => {
                 if window.context_window.is_some() || window.max_context_window.is_some() {
@@ -330,6 +322,21 @@ fn read_model_windows(dump: &str) -> Result<ModelWindowReading, ModelCatalogUnre
         }
     }
     Ok(reading)
+}
+
+/// The catalog rows, including models without reported window sizes.
+pub(crate) fn read_catalog_models(dump: &str) -> Result<Vec<Value>, ModelCatalogUnreadable> {
+    let mut parsed: Value = serde_json::from_str(dump).map_err(|error| {
+        catalog_unreadable(&format!(
+            "the output is not JSON ({})",
+            describe_error(&error)
+        ))
+    })?;
+    parsed
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .ok_or_else(|| catalog_unreadable("the output has no `models` array"))
 }
 
 // A row's slug and windows, its usable share defaulting as Codex defaults it; a row's other

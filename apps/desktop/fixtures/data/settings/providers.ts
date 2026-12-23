@@ -30,6 +30,9 @@ import {
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   type ProviderAccountCurrentUpdateResponse,
   type ProviderAccountProbeResponse,
+  type ProviderAccountUpdateRequest,
+  type ProviderAccountUpdateResponse,
+  type ProviderAccountUsageListResponse,
   type ProviderAccountRemedyDetails,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import {
@@ -190,6 +193,8 @@ const DAEMON_STATUS: DaemonStatusReadResponse = {
 export const PROVIDERS_PAGE_REPLIES: readonly ScenarioReply[] = [
   // Computed, so a moved default and a re-supplied token read back applied.
   { call: "provider.account.list", resultFor: answerAccountList },
+  { call: "provider.account.usage.list", resultFor: answerUsageList },
+  { call: "provider.account.update", resultFor: answerAccountUpdate },
   { call: "daemon.status.read", result: DAEMON_STATUS },
   // Computed, so each attempt carries its own id and its completion names that one.
   {
@@ -286,10 +291,97 @@ function answerAccountProbe(
   return account === undefined
     ? undefined
     : {
+        outcome: "checked",
         accountId: account.accountId,
         healthState: account.healthState,
         credentialGeneration: account.credentialGeneration,
       };
+}
+
+function answerAccountUpdate(
+  request: unknown,
+  settledAtMilliseconds: number,
+  _computedReplyOrdinal: number,
+  answeredRequestsFor: AnsweredRequests,
+): ProviderAccountUpdateResponse | undefined {
+  const account = accountNamedBy(
+    request,
+    currentAccounts(answeredRequestsFor, settledAtMilliseconds),
+  );
+  return account === undefined ? undefined : { account: updateAccount(account, request) };
+}
+
+function updateAccount(account: ProviderAccount, request: unknown): ProviderAccount {
+  const update = request as ProviderAccountUpdateRequest;
+  return update.accountId === account.accountId
+    ? {
+        ...account,
+        billingMode: update.billingMode ?? account.billingMode,
+        probeEnabled: update.probeEnabled ?? account.probeEnabled,
+        windowStartEnabled: update.windowStartEnabled ?? account.windowStartEnabled,
+        wakeForWindowStartEnabled:
+          update.wakeForWindowStartEnabled ?? account.wakeForWindowStartEnabled,
+      }
+    : account;
+}
+
+// Only the work account has a recorded turn. Other accounts have a settled zero.
+function answerUsageList(
+  request: unknown,
+  settledAtMilliseconds: number,
+  _computedReplyOrdinal: number,
+  answeredRequestsFor: AnsweredRequests,
+): ProviderAccountUsageListResponse {
+  const scope = readMember(request, "scope");
+  const accounts = currentAccounts(answeredRequestsFor, settledAtMilliseconds)
+    .filter(
+      (account) =>
+        account.accountId === readMember(scope, "accountId") ||
+        account.provider === readMember(scope, "provider"),
+    )
+    .map(({ accountId, billingMode }) => {
+      const paid = accountId === WORK_ACCOUNT_ID;
+      const tokens = paid ? 6_380 : 0;
+      const costUsdMicros = paid ? 45_600 : 0;
+      return {
+        accountId,
+        billingMode,
+        costUsdMicros,
+        tokens,
+        todayTokens: tokens,
+        todayCostUsdMicros: costUsdMicros,
+        thisWeekTokens: tokens,
+        thisWeekCostUsdMicros: costUsdMicros,
+      };
+    });
+  const work = accounts.find((account) => account.accountId === WORK_ACCOUNT_ID);
+  const costUsdMicros = work?.costUsdMicros ?? 0;
+  const tokens = work?.todayTokens ?? 0;
+  const groupBy = readMember(request, "groupBy");
+  return {
+    accounts,
+    costUsdMicros,
+    byBillingMode: [...new Set(accounts.map((account) => account.billingMode))].map(
+      (billingMode) => ({
+        billingMode,
+        costUsdMicros: billingMode === work?.billingMode ? costUsdMicros : 0,
+      }),
+    ),
+    todayTokens: tokens,
+    todayCostUsdMicros: costUsdMicros,
+    tightest: work === undefined ? null : (USAGE_WINDOWS[0] ?? null),
+    rows:
+      work === undefined && groupBy !== undefined
+        ? []
+        : [
+            {
+              tokens,
+              costUsdMicros,
+              ...(groupBy === "day" ? { day: "2026-01-01" } : {}),
+              ...(groupBy === "model" ? { model: "Opus" } : {}),
+            },
+          ],
+  };
 }
 
 /** The registry as the daemon would read it now, with one readiness entry per provider. */
@@ -360,7 +452,11 @@ function currentAccounts(
   const resupplies = answeredRequestsFor("provider.account.register").filter(
     (request) => readMember(request, "accountId") !== undefined,
   );
-  const resupplied = SCRIPTED_ACCOUNTS.map((account): ProviderAccount => {
+  const updated = answeredRequestsFor("provider.account.update").reduce<readonly ProviderAccount[]>(
+    (accounts, request) => accounts.map((account) => updateAccount(account, request)),
+    SCRIPTED_ACCOUNTS,
+  );
+  const resupplied = updated.map((account): ProviderAccount => {
     const count = resupplies.filter(
       (request) => readMember(request, "accountId") === account.accountId,
     ).length;

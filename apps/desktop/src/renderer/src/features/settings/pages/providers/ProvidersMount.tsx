@@ -2,7 +2,7 @@ import { VoiceChoice } from "./components/VoiceChoice.js";
 // The Providers page over this window's bridge. The registry read, the sign-in, its
 // cancellation, the token registration, the account check and the default move go through
 // `callDaemon`, which takes each reply as the method's generated type. The service's
-// status, whose secrets file names where a pasted token is kept, is read once apart from them.
+// status names the pasted token's storage and the wake helper shared by all accounts.
 // The registry's tail, opened before the first read, reaches the account fold through
 // `ProviderAccountDeliveries`: each read's snapshot is loaded into the fold with the tail held
 // across it, and the page draws the fold's accounts and quota rows, the read's readiness, and
@@ -35,7 +35,7 @@ import { useProviderSections } from "#renderer/store/providers/hooks/useProvider
 import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { useSecretsPlace } from "./hooks/useSecretsPlace.js";
+import { secretsPlaceOf } from "./secrets-place.js";
 import { ProvidersPage, type AccountListReading, type AccountOperations } from "./ProvidersPage.js";
 
 /** Names the registry read in a refusal, so a failure says which read failed. */
@@ -87,7 +87,13 @@ export function ProvidersMount(): ReactNode {
     registryRead.refresh("terminal-event");
   }, [registryRead]);
   const operations = useMemo(() => accountOperationsOver(bridge), [bridge]);
-  const secretsPlace = useSecretsPlace(bridge);
+  const status = useDaemonRead(
+    useCallback(
+      (signal: AbortSignal) => callDaemon(bridge, "daemon.status.read", {}, { signal }),
+      [bridge],
+    ),
+  );
+  const machine = status.reply?.status === "served" ? status.reply.value : undefined;
 
   const state = usePushDrivenRead(registryRead);
   if (state.kind === "failed") {
@@ -110,7 +116,8 @@ export function ProvidersMount(): ReactNode {
           readiness: state.value.readiness,
           usageWindows: fold.usageWindows(),
           signIns: deliveries.signIns,
-          secretsPlace,
+          secretsPlace: machine === undefined ? undefined : secretsPlaceOf(machine.secretsFile),
+          wakeHelper: machine?.wakeHelper,
         };
   return (
     <>
@@ -125,6 +132,7 @@ export function ProvidersMount(): ReactNode {
         registry={registry}
         requestRegistryRead={requestRegistryRead}
         operations={operations}
+        refreshWakeHelper={status.retry}
       />
       {sections.map((section) =>
         section.voiceKinds.length === 0 ? null : (
@@ -230,6 +238,7 @@ function loadRegistrySnapshot(
   for (const account of registry.accounts) {
     fold.putAccount(account, sectionOfProvider(account.provider));
   }
+  fold.retainUsageWindows(registry.usageWindows);
   for (const usageWindow of registry.usageWindows) {
     deliveries.mergeUsageWindow(usageWindow);
   }

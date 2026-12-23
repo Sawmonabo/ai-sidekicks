@@ -36,16 +36,17 @@ afterEach(() => {
 describe("ProvidersPage", () => {
   it("keeps quota readings with their account and marks a superseded credential", () => {
     const { container } = mountAccountsPage({ registry: ACCOUNT_REGISTRY });
-    const table = (): HTMLElement => screen.getByRole("table");
-    const priorCredential = "Behind this account’s credential";
+    const work = screen.getByRole("table", { name: /sam/u });
+    const batch = screen.getByRole("table", { name: /batch/u });
+    const priorCredential = "From before this account’s credential changed";
 
-    expect(within(table()).getByText("Weekly, Opus")).not.toBeNull();
-    expect(within(table()).queryByText(priorCredential)).toBeNull();
+    expect(within(work).getByText("Weekly, Opus")).not.toBeNull();
+    expect(within(work).queryByText(priorCredential)).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /batch@example\.com/u }));
-    expect(within(table()).getByText("Weekly, all models")).not.toBeNull();
-    expect(within(table()).queryByText("Weekly, Opus")).toBeNull();
-    expect(within(table()).getByText(priorCredential)).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /batch/u }));
+    expect(within(batch).getByText("Weekly, all models")).not.toBeNull();
+    expect(within(batch).queryByText("Weekly, Opus")).toBeNull();
+    expect(within(batch).getByText(priorCredential)).not.toBeNull();
     for (const limitId of WIRE_LIMIT_IDS) {
       expect(container.textContent).not.toContain(limitId);
     }

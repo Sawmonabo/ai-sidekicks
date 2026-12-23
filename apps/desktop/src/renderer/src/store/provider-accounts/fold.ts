@@ -6,11 +6,11 @@
 // different lengths under one limit id. A window is named by its length, or by its label where
 // the provider sent no length.
 //
-// Supersession is two rules in one order. A same-window reading never moves backward, and that
-// guard runs first: consumption inside one window rises monotonically, so a lower
+// The newer credential generation wins. Within one generation a same-window reading never
+// moves backward. Consumption inside one window rises monotonically, so a lower
 // `usedPercent` for the same `limitId` and `resetsAt` is an erroneous or out-of-order
 // reading, and storing it on timestamp alone would hide imminent exhaustion. Only then does
-// observation time decide, with arrival order breaking an exact tie. A moved `resetsAt` is a
+// observation time decide, with a complete read winning a tie against a push. A moved `resetsAt` is a
 // window reset, not a regression, so a lower reading under a new `resetsAt` is stored normally.
 //
 // A reading behind its own account's current `credentialGeneration` is stale as a fact, since a
@@ -78,15 +78,19 @@ export type UsageWindowMergeDisposition = (typeof USAGE_WINDOW_MERGE_DISPOSITION
 /**
  * Which of two readings for one key is current.
  *
- * The high-water guard runs before observation time, so a lower same-window reading loses
- * however new it claims to be. `isCandidateLaterArrival` breaks an exact `observedAt` tie and
- * decides nothing else.
+ * Credential generation precedes the high-water mark and observation time. Arrival order
+ * breaks ties within a single source.
  */
 export function decideUsageWindowMerge(
   candidate: ProviderAccountUsageWindow,
   held: ProviderAccountUsageWindow,
   isCandidateLaterArrival: boolean,
 ): UsageWindowMergeDisposition {
+  if (candidate.observedCredentialGeneration !== held.observedCredentialGeneration) {
+    return candidate.observedCredentialGeneration > held.observedCredentialGeneration
+      ? "stored"
+      : "held";
+  }
   if (isSameWindow(candidate, held) && candidate.usedPercent < held.usedPercent) {
     return "dropped-below-high-water";
   }
@@ -96,6 +100,7 @@ export function decideUsageWindowMerge(
     "newest-first",
   );
   if (ranked === 0) {
+    if (candidate.source !== held.source) return candidate.source === "probe" ? "stored" : "held";
     return isCandidateLaterArrival ? "stored" : "held";
   }
   return ranked < 0 ? "stored" : "held";
@@ -113,14 +118,18 @@ export function compareWindowLengths(left: number | undefined, right: number | u
  * Whether two readings describe the same limit window.
  *
  * Only readings under one key are compared, so the account and the length already match. An
- * absent `resetsAt` on both sides compares equal: a provider with no reset horizon publishes
- * one continuing window, and treating those readings as different would disable the guard.
+ * absent reset cannot prove the readings belong to one window. A credential change can also
+ * replace the underlying account, so its first reading starts a new high-water mark.
  */
 function isSameWindow(
   candidate: ProviderAccountUsageWindow,
   held: ProviderAccountUsageWindow,
 ): boolean {
-  return candidate.limitId === held.limitId && candidate.resetsAt === held.resetsAt;
+  return (
+    candidate.limitId === held.limitId &&
+    candidate.resetsAt !== undefined &&
+    candidate.resetsAt === held.resetsAt
+  );
 }
 
 /** One quota row with the arrival ordinal that breaks an exact `observedAt` tie. */
@@ -165,6 +174,14 @@ export class ProviderAccountFold {
       if (held.usageWindow.accountId === accountId) {
         this.#windowsByKey.delete(key);
       }
+    }
+  }
+
+  /** A complete limits read may retire a window without replacing it. Apply held pushes after. */
+  public retainUsageWindows(windows: readonly ProviderAccountUsageWindow[]): void {
+    const current = new Set(windows.map(quotaKey));
+    for (const key of this.#windowsByKey.keys()) {
+      if (!current.has(key)) this.#windowsByKey.delete(key);
     }
   }
 
@@ -242,6 +259,21 @@ export class ProviderAccountFold {
   }
 }
 
+/**
+ * The `(accountId, limitId, window)` key, spelled once through the console's tuple encoder, the
+ * window by its length or, with none, by its label. `limitId` is free-form on the wire, so a
+ * plain separator join could fold two limits of one account onto one reading.
+ */
+export function quotaKey(usageWindow: ProviderAccountUsageWindow): string {
+  const { windowMins } = usageWindow;
+  return structuralKey([
+    usageWindow.accountId,
+    usageWindow.limitId,
+    windowMins === undefined ? "label" : "length",
+    windowMins === undefined ? (usageWindow.label ?? "") : String(windowMins),
+  ]);
+}
+
 /** One window and its account, as a view renders the pair. */
 function readingFor(
   usageWindow: ProviderAccountUsageWindow,
@@ -258,21 +290,6 @@ function readingFor(
     observedAt: usageWindow.observedAt,
     isStale: usageWindow.observedCredentialGeneration < account.credentialGeneration,
   };
-}
-
-/**
- * The `(accountId, limitId, window)` key, spelled once through the console's tuple encoder, the
- * window by its length or, with none, by its label. `limitId` is free-form on the wire, so a
- * plain separator join could fold two limits of one account onto one reading.
- */
-function quotaKey(usageWindow: ProviderAccountUsageWindow): string {
-  const { windowMins } = usageWindow;
-  return structuralKey([
-    usageWindow.accountId,
-    usageWindow.limitId,
-    windowMins === undefined ? "label" : "length",
-    windowMins === undefined ? (usageWindow.label ?? "") : String(windowMins),
-  ]);
 }
 
 /**

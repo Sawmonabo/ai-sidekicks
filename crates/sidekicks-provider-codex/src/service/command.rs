@@ -16,6 +16,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
@@ -23,8 +24,8 @@ use tokio::process::Command;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_home};
 use crate::service::process::CodexProcessLaunch;
 use crate::service::registry::home_exec_switches;
-use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::compose_codex_native_launch;
+use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 
 /// The most a short command may print; the catalog dump, the largest, measured near 660 KB.
@@ -380,12 +381,22 @@ pub(crate) async fn read_codex_model_catalog_dump(
         .resolve(&home)
         .await
         .map_err(CodexError::Driver)?;
+    let text = read_home_model_catalog(dependencies, &executable, &home).await?;
+    Ok(CodexCatalogDump { owner, text })
+}
+
+/// Runs the model dump in the given home. A mounted credential home needs its own guest database.
+pub(crate) async fn read_home_model_catalog(
+    dependencies: &CodexServiceDependencies,
+    executable: &ResolvedProviderExecutable,
+    home: &CodexServiceHome,
+) -> Result<String, CodexError> {
     let mut arguments = home_exec_switches(&home.kind);
     arguments.extend(["debug".to_owned(), "models".to_owned()]);
-    let mut launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
+    let mut launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
         .await?
         .launch;
-    let database = if let Some((guest, _)) = mounted
+    let database = if let Some(guest) = dependencies.guest.as_deref()
         && matches!(home.kind, CodexHomeKind::Account(_))
     {
         let credentials = guest
@@ -425,11 +436,10 @@ pub(crate) async fn read_codex_model_catalog_dump(
     if let Some(database) = database {
         database.remove().await;
     }
-    let text = result.map_err(|error| CodexError::Transport {
+    result.map_err(|error| CodexError::Transport {
         detail: "Codex's model catalog could not be read.".to_owned(),
         cause: Some(Box::new(error)),
-    })?;
-    Ok(CodexCatalogDump { owner, text })
+    })
 }
 
 /// The home a short Codex command for `service` runs on to sign in as `provider_account_id`: on

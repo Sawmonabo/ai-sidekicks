@@ -6,8 +6,7 @@
 //! - Every stored window counts, of every length: one is closed when its reset has passed or none
 //!   is stored, and one whose reset lies ahead is running.
 //! - A closed window is started when the account's last window-start turn came at or after its
-//!   reset, or, with no reset stored, within the five hours before now, as far ahead as a window
-//!   that turn started can reset. One turn starts every closed window of the account, and its
+//!   reset. A missing reset never re-arms a window. One turn covers every closed window and its
 //!   time is written on the account's row in the write of its usage row, so a restart or a second
 //!   trigger spends no second turn on one reset.
 //! - It is looked at on the timer armed for the account's earliest reset ahead, re-armed at each
@@ -15,8 +14,7 @@
 //!   after each limits read.
 //! - It runs only under the observer's opt-out and the account's own switch, and never while a
 //!   turn is live on the account, a turn that starts the window itself, nor on a login or a home
-//!   gone. A pasted token whose limits are read by a turn takes none, since each of those reads
-//!   is the turn.
+//!   gone. A pasted token uses its own limits read for the turn and restarts its cadence.
 //! - With the account's wake switch on, the machine's wake helper books a wake for the timer's
 //!   reset, so a machine asleep then wakes a minute before it; the booking follows the timer and
 //!   is canceled once the switch or the window start is off or the account is removed. A time
@@ -47,23 +45,23 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::{
-    ObserverShared, ProviderAccountObserverError, READ_BOUND, ladder, log_read_failure,
+    AccountReading, ObserverShared, ProviderAccountObserverError, READ_BOUND, ladder,
+    log_read_failure,
 };
-use crate::account::registry::{RegisteredAccount, refusal_or_failure};
+use crate::account::registry::{HealthObserver, RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
 use crate::account::usage_turns::{mint_sessionless_turn_id, sessionless_usage_turn_statement};
 use crate::account::wake_helper::MachineWakeHelper;
 use crate::driver::contract::account::{ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnSpend};
 use crate::driver::ports::HeldRequest;
 
-// How long after a window-start turn a window with no stored reset still counts as started: the
-// longest a window that turn started runs before it resets.
-const STARTED_WITHIN: jiff::SignedDuration = jiff::SignedDuration::from_hours(5);
-
 const WINDOW_START_JOB: &str = "provider account window start";
 
-const SELECT_WINDOW_RESETS_SQL: &str =
-    "SELECT resets_at FROM provider_account_usage_windows WHERE account_id = ?";
+const SELECT_WINDOW_RESETS_SQL: &str = "SELECT COALESCE(windows.resets_at, windows.last_reset_at)
+       FROM provider_account_usage_windows AS windows
+       JOIN provider_accounts AS accounts USING (account_id)
+      WHERE account_id = ?
+        AND windows.observed_credential_generation = accounts.credential_generation";
 
 const SELECT_WINDOW_START_SENT_SQL: &str = "
   SELECT window_start_sent_at
@@ -249,7 +247,7 @@ impl AccountWindows {
             .any(|reset| match (*reset, self.last_sent) {
                 (Some(reset), _) if reset > now => false,
                 (Some(reset), Some(sent)) => sent < reset,
-                (None, Some(sent)) => now.duration_since(sent) >= STARTED_WITHIN,
+                (None, Some(_)) => false,
                 (_, None) => true,
             })
     }
@@ -327,19 +325,8 @@ impl ObserverShared {
         provider_account_id: ProviderAccountId,
     ) -> Result<(), ProviderAccountObserverError> {
         let account = self.registry.read(provider_account_id.clone()).await?;
-        let is_off = !account.probe_enabled
-            || !account.window_start_enabled
-            || self.token_limits_legs_of(&account).is_some()
-            || account.health.as_ref().is_some_and(|health| {
-                matches!(
-                    health.state,
-                    ProviderAccountHealthState::ReauthRequired
-                        | ProviderAccountHealthState::HomeMissing
-                )
-            });
-        if is_off {
-            self.window_timers.forget(&provider_account_id);
-            self.window_wakes.book(&provider_account_id, None).await;
+        if !self.can_start_windows(&account) {
+            self.schedule_reset(&account, None).await?;
             return Ok(());
         }
         let Some(legs) = self.window_turn_legs.get(&account.provider).cloned() else {
@@ -348,16 +335,9 @@ impl ObserverShared {
         let now = ladder::timestamp(self.wall_clock.now());
         let windows =
             AccountWindows::read(&self.database_reads, provider_account_id.clone()).await?;
-        let next_reset = windows.next_reset(now);
-        self.window_timers.arm(&provider_account_id, next_reset)?;
-        let wake = next_reset.filter(|_| account.wake_for_window_start_enabled);
-        self.window_wakes.book(&provider_account_id, wake).await;
-        if !windows.has_unstarted_closed_window(now)
-            || !self
-                .live_turns
-                .sessions_with_live_turns(&provider_account_id)
-                .is_empty()
-        {
+        self.schedule_reset(&account, windows.next_reset(now))
+            .await?;
+        if !windows.has_unstarted_closed_window(now) {
             return Ok(());
         }
         let shared = Arc::clone(self);
@@ -379,6 +359,29 @@ impl ObserverShared {
         }
     }
 
+    async fn schedule_reset(
+        &self,
+        account: &RegisteredAccount,
+        reset: Option<SystemTime>,
+    ) -> Result<(), ProviderAccountObserverError> {
+        self.window_timers.arm(&account.account_id, reset)?;
+        let wake = reset.filter(|_| account.wake_for_window_start_enabled);
+        self.window_wakes.book(&account.account_id, wake).await;
+        Ok(())
+    }
+
+    fn can_start_windows(&self, account: &RegisteredAccount) -> bool {
+        account.probe_enabled
+            && account.window_start_enabled
+            && !account.health.as_ref().is_some_and(|health| {
+                matches!(
+                    health.state,
+                    ProviderAccountHealthState::ReauthRequired
+                        | ProviderAccountHealthState::HomeMissing
+                )
+            })
+    }
+
     // Under the home's hold: the windows read again, since a turn that ended since the look may
     // have started them, and one turn spent where a closed window is still not started.
     async fn send_window_turn(
@@ -386,25 +389,65 @@ impl ObserverShared {
         account: RegisteredAccount,
         legs: Arc<dyn ProviderWindowTurnLegs>,
     ) -> Result<(), ProviderAccountObserverError> {
-        let now = ladder::timestamp(self.wall_clock.now());
-        let windows =
-            AccountWindows::read(&self.database_reads, account.account_id.clone()).await?;
-        if !windows.has_unstarted_closed_window(now) {
-            return Ok(());
-        }
         let one_at_a_time = self.one_reader_at_a_time.get(&account.provider).cloned();
         let _reader_turn = match &one_at_a_time {
             Some(one_at_a_time) => Some(one_at_a_time.lock().await),
             None => None,
         };
+        // A switch, sign-in or regular turn may have arrived while waiting for the reader.
+        let account_id = account.account_id;
+        let account = self.registry.read(account_id.clone()).await?;
+        if !self.can_start_windows(&account)
+            || self.accounts_in_flight.is_in_flight(&account_id)
+            || !self
+                .live_turns
+                .sessions_with_live_turns(&account_id)
+                .is_empty()
+        {
+            return Ok(());
+        }
+        let windows = AccountWindows::read(&self.database_reads, account_id).await?;
+        if !windows.has_unstarted_closed_window(ladder::timestamp(self.wall_clock.now())) {
+            return Ok(());
+        }
         let folders = self
             .account_reader
             .resolve_account_folders(account.account_id.clone())
             .await
             .map_err(ProviderAccountObserverError::Folders)?;
+        if let Some(token_legs) = self.token_limits_legs_of(&account) {
+            if ladder::hold_in_force(&self.registry, &account.account_id, self.wall_clock.now())
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let reading = AccountReading {
+                observation: self
+                    .read_token_limits(&account, token_legs, folders)
+                    .await?,
+                read_at: ladder::wire_instant(self.wall_clock.now()),
+            };
+            self.store(&account, &reading, HealthObserver::Background)
+                .await?;
+            self.schedule.restart(&account.account_id)?;
+            let account = self.registry.read(account.account_id).await?;
+            let reset = if self.can_start_windows(&account) {
+                AccountWindows::read(&self.database_reads, account.account_id.clone())
+                    .await?
+                    .next_reset(ladder::timestamp(self.wall_clock.now()))
+            } else {
+                None
+            };
+            return self.schedule_reset(&account, reset).await;
+        }
         match tokio::time::timeout(
             READ_BOUND,
-            legs.start_window(account.account_id.clone(), folders),
+            legs.start_window(
+                account.account_id.clone(),
+                folders,
+                account.observed_auth_mode,
+            ),
         )
         .await
         {

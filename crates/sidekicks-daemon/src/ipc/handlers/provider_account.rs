@@ -40,6 +40,7 @@ pub(crate) mod notifications;
 mod probe;
 mod registration;
 mod sign_in;
+mod usage;
 
 /// What the `provider.account.*` methods act through.
 pub(crate) struct ProviderAccountMethodSources {
@@ -81,7 +82,7 @@ pub(crate) struct ProviderAccountMethodSources {
     pub(crate) account_switch: Arc<AccountSwitch>,
 }
 
-/// Registers every `provider.account.*` method but the usage read, over `sources`. Fails the
+/// Registers every `provider.account.*` method over `sources`. Fails the
 /// start when a method is already registered.
 pub(crate) fn register_provider_account_methods(
     registry: &mut MethodRegistryBuilder,
@@ -89,6 +90,7 @@ pub(crate) fn register_provider_account_methods(
 ) -> Result<(), RegistrationError> {
     let sources = Arc::new(sources);
     list::register_provider_account_list(registry, &sources)?;
+    usage::register_account_usage(registry, &sources)?;
     registration::register_provider_account_registration(registry, &sources)?;
     probe::register_provider_account_probe(registry, &sources)?;
     credential_home::register_provider_account_credential_home_reset(registry, &sources)?;

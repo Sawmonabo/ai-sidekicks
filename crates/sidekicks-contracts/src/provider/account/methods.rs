@@ -17,6 +17,7 @@ use crate::provider::account::record::{
     BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
     ProviderAccount, ProviderAccountHealthState, ProviderAccountId, ProviderAccountListRequest,
     ProviderAccountListResponse, ProviderAccountMemoryImportOutcome, ProviderAccountNotification,
+    ProviderAccountUsageWindow,
 };
 use crate::provider::account::sign_in::{
     ProviderAccountCredentialHomeResetRequest, ProviderAccountCredentialHomeResetResponse,
@@ -39,7 +40,7 @@ use crate::workflow::run::id::WorkflowRunId;
 
 ts_constants! {
     /// The longest model id on a usage row, as the provider names it.
-    pub const PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN: usize = 128;
+    pub const PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN: usize = crate::event::version::EVENT_FIELD_MAX_LEN;
     /// The longest reason the wake helper did not install, in the installer's own words.
     pub const PROVIDER_WAKE_HELPER_REASON_MAX_LEN: usize = 1024;
     /// The update renamed an account the person did not name: only an account added from a
@@ -277,11 +278,38 @@ pub struct ProviderAccountProbeRequest {
     pub account_id: ProviderAccountId,
 }
 
+/// What happened when the person asked for a reading, independent of the last stored health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderAccountProbeOutcome {
+    /// The provider supplied an answer, including a definitive sign-in failure.
+    Checked,
+    /// A live turn or another operation holds the account.
+    Busy,
+    /// The provider has asked the service to wait before another attempt.
+    Held,
+    /// The provider gave no new reading.
+    Unanswered,
+    /// The provider offers no quota read for this sign-in.
+    Unavailable,
+}
+
 /// The account's health as the probe read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ProviderAccountProbeResponse {
+    /// Whether this check could give an answer.
+    pub outcome: ProviderAccountProbeOutcome,
+    /// The provider's next allowed attempt, present while checks are held.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
+    #[garde(dive)]
+    pub held_until: Option<WireInstant>,
     /// The account.
     pub account_id: ProviderAccountId,
     /// The health read.
@@ -399,14 +427,64 @@ pub struct ProviderAccountUsageRow {
     pub model: Option<FreeFormText<PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN>>,
     /// The tokens.
     pub tokens: SafeInt<0>,
-    /// What they cost.
+    /// The priced requests' cost, null while no request in a nonempty group is priced.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<UsdMicros>")]
+    pub cost_usd_micros: Option<UsdMicros>,
+}
+
+/// One account's spend and token counts in the requested interval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderAccountUsageSummary {
+    /// The account that paid.
+    pub account_id: ProviderAccountId,
+    /// How this account pays for its work.
+    pub billing_mode: BillingMode,
+    /// All committed spend over the interval.
+    pub cost_usd_micros: UsdMicros,
+    /// All tokens in the interval.
+    pub tokens: SafeInt<0>,
+    /// Tokens since midnight on this computer.
+    pub today_tokens: SafeInt<0>,
+    /// Spend since midnight on this computer.
+    pub today_cost_usd_micros: UsdMicros,
+    /// Tokens since Monday on this computer.
+    pub this_week_tokens: SafeInt<0>,
+    /// Spend since Monday on this computer.
+    pub this_week_cost_usd_micros: UsdMicros,
+}
+
+/// Committed spend for the accounts in one billing mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderAccountBillingTotal {
+    /// The billing mode whose accounts the total covers.
+    pub billing_mode: BillingMode,
+    /// Their committed spend over the interval.
     pub cost_usd_micros: UsdMicros,
 }
 
-/// The usage rows for the requested range and grouping.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+/// The usage rows for the requested range and grouping, with totals from the same reading.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
 pub struct ProviderAccountUsageListResponse {
+    /// Each account, including those that have spent nothing.
+    pub accounts: Vec<ProviderAccountUsageSummary>,
+    /// The committed spend of all accounts together.
+    pub cost_usd_micros: UsdMicros,
+    /// Their spend split by how it is paid.
+    pub by_billing_mode: Vec<ProviderAccountBillingTotal>,
+    /// Their tokens since local midnight.
+    pub today_tokens: SafeInt<0>,
+    /// Their committed spend since local midnight.
+    pub today_cost_usd_micros: UsdMicros,
+    /// The current window with the highest share used, excluding stale and reset readings.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<ProviderAccountUsageWindow>")]
+    #[garde(dive)]
+    pub tightest: Option<ProviderAccountUsageWindow>,
     /// The rows.
     #[garde(dive)]
     pub rows: Vec<ProviderAccountUsageRow>,
@@ -573,12 +651,15 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccountCurrentUpdateResponse>(),
         Definition::read::<ProviderAccountRemedyDetails>(),
         Definition::read::<ProviderAccountProbeRequest>(),
+        Definition::read::<ProviderAccountProbeOutcome>(),
         Definition::read::<ProviderAccountProbeResponse>(),
         Definition::read::<ProviderAccountMemoryImportRequest>(),
         Definition::read::<ProviderAccountUsageScope>(),
         Definition::read::<ProviderAccountUsageGrouping>(),
         Definition::read::<ProviderAccountUsageListRequest>(),
         Definition::read::<ProviderAccountUsageRow>(),
+        Definition::read::<ProviderAccountUsageSummary>(),
+        Definition::read::<ProviderAccountBillingTotal>(),
         Definition::read::<ProviderAccountUsageListResponse>(),
     ],
     constants: TS_CONSTANTS,

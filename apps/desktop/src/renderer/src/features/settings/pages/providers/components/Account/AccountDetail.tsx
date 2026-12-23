@@ -14,8 +14,8 @@ import { DefinitionGrid, type DefinitionGridEntry } from "../DefinitionGrid.js";
 import { estimatedReloginDaysAfterSignIn } from "../../quota-rows.js";
 
 /**
- * The selected account's details: its credential generation, when it was signed in, whether the
- * background observer runs for it, and roughly how long a credential of its kind lasts. Its
+ * The selected account's details: its credential generation, when it was signed in, and
+ * roughly how long a credential of its kind lasts. Its
  * daemon-minted id is never shown; the heading above names it.
  *
  * The re-login horizon is omitted where the registry carries none: an estimate with no anchor
@@ -34,17 +34,6 @@ export function AccountDetail(props: { readonly account: ProviderAccount }): Rea
           value={formatCount(account.credentialGeneration)}
           hoverLabel={String(account.credentialGeneration)}
         />
-      ),
-    },
-    {
-      key: "probeEnabled",
-      term: <span>Background observation</span>,
-      definition: (
-        <span>
-          {account.probeEnabled
-            ? "The observer refreshes this account's reading on its own"
-            : "Off · updates only when asked"}
-        </span>
       ),
     },
   ];

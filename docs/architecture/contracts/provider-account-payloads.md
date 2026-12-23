@@ -488,6 +488,8 @@ interface ProviderAccountProbeRequest {
   accountId: ProviderAccountId;
 }
 interface ProviderAccountProbeResponse {
+  outcome: "checked" | "busy" | "held" | "unanswered" | "unavailable";
+  heldUntil?: string; // earliest next attempt when held
   accountId: ProviderAccountId;
   healthState: ProviderAccountHealthState;
   credentialGeneration: number; // the generation the probe observed; a later bump invalidates this reading
@@ -509,57 +511,43 @@ type ProviderAccountMemoryImportOutcome =
   | { outcome: "imported"; count: number; importedAt: string }
   | { outcome: "nothingToImport" };
 
-// The service's own per-turn usage table, summed: each row names the account that paid for its turn,
-// its model, its tokens and its cost in integer micro-dollars. Every figure is served from the
-// committed-spend accessor (Plan-013), never assembled by a client, and carries its account's billing
-// mode, the one label a figure carries; no cost-provenance member. Every figure is the service's own —
-// no provider report of totals, streaks or peak days is read — so it never disagrees with the usage
-// windows beside it by counting something different. `tokens` is the sum of the row's input, output,
-// cache-read, cache-write and reasoning counts.
-type ProviderAccountUsageListRequest = (
-  | { accountId: ProviderAccountId }
-  | { provider: ProviderId }
-) & {
-  groupBy?: "day" | "model"; // absent = no grouped rows
-};
-interface ProviderAccountUsageFigure {
+// The per-turn projection names the account that paid, including work outside a session.
+// A provider read covers all its accounts in one snapshot. Token counts use the reported total
+// where available, else normalized input, cache reads, cache writes and output. Output already
+// includes reasoning. The service sums committed micro-dollars before any display rounding.
+interface ProviderAccountUsageListRequest {
+  scope: { accountId: ProviderAccountId } | { provider: ProviderId };
+  from?: string; // inclusive RFC 3339 instant, default first recorded turn
+  to?: string; // exclusive RFC 3339 instant, default through now
+  groupBy?: "day" | "model"; // absent gives a single row for the interval
+}
+interface ProviderAccountUsageSummary {
+  accountId: ProviderAccountId;
+  billingMode: BillingMode;
   tokens: number;
   costUsdMicros: number;
-  billingMode: BillingMode;
+  todayTokens: number;
+  todayCostUsdMicros: number;
+  thisWeekTokens: number;
+  thisWeekCostUsdMicros: number;
 }
-type ProviderAccountUsageListResponse =
-  | {
-      scope: "account";
-      accountId: ProviderAccountId;
-      lifetime: ProviderAccountUsageFigure;
-      today: ProviderAccountUsageFigure; // the calendar day on this machine's clock
-      thisWeek: ProviderAccountUsageFigure;
-      rows: Array<
-        ProviderAccountUsageFigure & {
-          day?: string; // present when grouped by day: the calendar date on this machine's clock
-          modelId?: string; // present when grouped by model, as the provider names it
-        }
-      >;
-    }
-  | {
-      // One provider's line across its accounts: `All accounts · today <n> tokens · <cost>`.
-      scope: "provider";
-      provider: ProviderId;
-      todayTokens: number; // summed over the provider's accounts' rows for today
-      todayCostUsdMicros: number; // 0 before any spend
-      byBillingMode: Array<{ billingMode: BillingMode; costUsdMicros: number }>; // more than one entry = the total spans billing modes, and says so
-      // The one stored quota window, over every account of this provider, whose share used is
-      // highest; a share is never summed or averaged across accounts, because a limit belongs to
-      // one account. `accountLabel` is `accountLabel()`'s composition of the provider-reported
-      // identity and the plan. null = no stored window.
-      tightest: {
-        accountId: ProviderAccountId;
-        accountLabel: string;
-        limitId: string;
-        label: string;
-        usedPercent: number;
-      } | null;
-    };
+interface ProviderAccountUsageListResponse {
+  // All totals use the requested interval. Today starts at local midnight, the week on Monday.
+  accounts: ProviderAccountUsageSummary[];
+  costUsdMicros: number;
+  byBillingMode: Array<{ billingMode: BillingMode; costUsdMicros: number }>;
+  todayTokens: number;
+  todayCostUsdMicros: number;
+  // Highest current share, excluding reset windows and older credentials. Resolve accountId
+  // to the account's current label using the same registry reading that names the accounts.
+  tightest: ProviderAccountUsageWindow | null;
+  rows: Array<{
+    day?: string; // local calendar day
+    model?: string; // omitted on work with no reported model
+    tokens: number;
+    costUsdMicros: number | null; // null when a nonempty group has no priced request
+  }>;
+}
 
 // Brokered interactive sign-in (ADR-026 D1; Spec-025 §Brokered interactive sign-in). The daemon
 // constructs the invocation, spawns the provider's UNMODIFIED binary with this account's home

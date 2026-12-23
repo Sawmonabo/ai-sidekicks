@@ -405,7 +405,9 @@ async fn update_account(
     {
         wake_helper = Some(remove_unused_wake_helper(sources, helper).await?);
     }
-    if is_window_change {
+    if request.probe_enabled.is_some() {
+        sources.observer.watch(&account)?;
+    } else if is_window_change {
         sources.observer.look_at_windows(account.account_id.clone());
     }
     Ok((account, wake_helper))

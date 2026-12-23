@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import {
   BILLING_MODE_WORDS,
@@ -45,42 +45,53 @@ export function AccountRow(props: {
       : observationAgeInDays(account.healthObservedAt, nowMilliseconds);
   const isStale = ageInDays !== undefined && ageInDays >= STALE_OBSERVATION_DAYS;
   return (
-    <li>
-      <button
-        type="button"
-        className="meridian-accounts__row"
-        aria-current={selected ? "true" : undefined}
-        onClick={() => {
-          onSelect(account);
-        }}
-      >
-        <span className="meridian-accounts__identity">{account.label}</span>
-        <span className="meridian-accounts__row-chips">
-          <Chip label={providerName} />
-          {/* The billing-mode label beside every money figure, so plan-included usage is never
-              presented as billed currency; it rides the row because quota figures are read from
-              here down. */}
-          <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
-          {account.isDefault ? <Chip label="Default" tone="accent" glyph="check" /> : null}
-          <Chip
-            label={PROVIDER_READINESS_STATE_WORDS[account.healthState](providerName)}
-            tone={account.healthState === "authenticated" && !isStale ? "neutral" : "attention"}
-          />
-        </span>
-        <span className="meridian-accounts__row-observed">
-          {account.healthObservedAt === null ? (
-            <span className="meridian-settings-page__aside">Never observed</span>
-          ) : (
-            <>
-              <span className="meridian-settings-page__aside">Observed </span>
+    <button
+      type="button"
+      className="meridian-accounts__row"
+      aria-current={selected ? "true" : undefined}
+      onClick={() => {
+        onSelect(account);
+      }}
+    >
+      <span className="meridian-accounts__identity">{account.label}</span>
+      <span className="meridian-accounts__row-chips">
+        <Chip label={providerName} />
+        {/* The billing-mode label beside every money figure, so plan-included usage is never
+            presented as billed currency; it rides the row because quota figures are read from
+            here down. */}
+        <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
+        {account.isDefault ? <Chip label="Default" tone="accent" glyph="check" /> : null}
+        <Chip
+          label={PROVIDER_READINESS_STATE_WORDS[account.healthState](providerName)}
+          tone={account.healthState === "authenticated" && !isStale ? "neutral" : "attention"}
+        />
+      </span>
+      <span className="meridian-accounts__row-observed">
+        {account.healthObservedAt === null ? (
+          <span className="meridian-settings-page__aside">Last checked · Not known</span>
+        ) : (
+          <>
+            <span className="meridian-settings-page__aside">Last checked </span>
+            <WireFigure
+              value={formatRelativeTime(account.healthObservedAt, nowMilliseconds)}
+              hoverLabel={formatZonedDateTime(account.healthObservedAt, clockLocale)}
+            />
+          </>
+        )}
+        {account.observedAuthMode !== "oauthToken" && account.observedAuthMode !== "apiKey" && (
+          <>
+            <span className="meridian-settings-page__aside">· last refreshed</span>
+            {account.lastRefreshObservedAt === null ? (
+              "Not known"
+            ) : (
               <WireFigure
-                value={formatDateTime(account.healthObservedAt, clockLocale)}
-                hoverLabel={formatZonedDateTime(account.healthObservedAt, clockLocale)}
+                value={formatRelativeTime(account.lastRefreshObservedAt, nowMilliseconds)}
+                hoverLabel={formatZonedDateTime(account.lastRefreshObservedAt, clockLocale)}
               />
-            </>
-          )}
-        </span>
-      </button>
-    </li>
+            )}
+          </>
+        )}
+      </span>
+    </button>
   );
 }

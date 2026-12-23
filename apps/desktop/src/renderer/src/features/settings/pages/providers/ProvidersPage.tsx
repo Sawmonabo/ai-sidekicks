@@ -28,9 +28,9 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { ACCOUNT_LIST_READ_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { AccountDetail } from "./components/Account/AccountDetail.js";
-import { AccountRow } from "./components/Account/AccountRow.js";
-import { accountQuotaRowsFrom, readinessForProvider } from "./quota-rows.js";
-import { QuotaTable } from "./components/QuotaTable.js";
+import { ProviderUsage } from "./components/ProviderUsage.js";
+import { readinessForProvider } from "./quota-rows.js";
+import type { ProviderWakeHelperState } from "@ai-sidekicks/contracts/provider/account/methods";
 import { ReadinessRow } from "./components/ReadinessRow.js";
 import type { SecretsPlace } from "./secrets-place.js";
 import {
@@ -44,7 +44,6 @@ import {
   type ProviderAccountRegisterCall,
 } from "./sign-in/flow.js";
 import { RemoveAccount } from "./components/Account/RemoveAccount.js";
-import { AccountCheckNow } from "./components/Account/AccountCheckNow.js";
 import { AccountDefaultControl } from "./components/Account/AccountDefaultControl.js";
 import { useAccountDefaultMove } from "./hooks/useAccountDefaultMove.js";
 import { ProviderImport } from "./import/ProviderImport.js";
@@ -70,6 +69,7 @@ export interface ReadAccountList extends ProviderAccountReadout {
   readonly phase: "read";
   /** `undefined` while the service's status names no place, read or refused. */
   readonly secretsPlace: SecretsPlace | undefined;
+  readonly wakeHelper?: ProviderWakeHelperState | undefined;
 }
 
 /** What the page renders the account list from: nothing read yet, or the list. */
@@ -84,6 +84,7 @@ export function ProvidersPage(props: {
   /** Asks for a fresh registry read once a sign-in flow has ended. Held stable by the caller. */
   readonly requestRegistryRead: () => void;
   readonly operations: AccountOperations;
+  readonly refreshWakeHelper?: () => void;
 }): ReactNode {
   const { registry, requestRegistryRead, operations } = props;
   // The scenario's frozen clock under the fixture, so an observation's age is measured on the
@@ -241,69 +242,57 @@ export function ProvidersPage(props: {
         {registry.accounts.length === 0 ? (
           <Nothing kind="empty" placement="block" title="No provider accounts yet" />
         ) : (
-          <ul className="meridian-accounts__rows">
-            {registry.accounts.map((account) => (
-              <AccountRow
-                key={account.accountId}
-                account={account}
-                selected={account.accountId === selected?.accountId}
-                nowMilliseconds={clock.now()}
-                onSelect={(chosen: ListedProviderAccount) => {
-                  setSelectedAccountId(chosen.accountId);
-                  // Pressing the row does exactly what `Set as default` does.
-                  if (!chosen.isDefault) {
-                    setAsDefault(chosen.accountId);
-                  }
-                }}
-              />
-            ))}
-          </ul>
+          providerSections.map((section) => (
+            <ProviderUsage
+              key={section.provider}
+              section={section}
+              registry={registry}
+              selected={selected}
+              probe={operations.probe}
+              onChecked={requestRegistryRead}
+              onUpdated={(helper) => {
+                requestRegistryRead();
+                if (helper !== undefined) props.refreshWakeHelper?.();
+              }}
+              onSelect={(chosen: ListedProviderAccount) => {
+                setSelectedAccountId(chosen.accountId);
+                if (!chosen.isDefault) setAsDefault(chosen.accountId);
+              }}
+            />
+          ))
         )}
       </section>
 
       {selected === undefined ? null : (
-        <>
-          <section className="meridian-settings-page__block" aria-label={selected.label}>
-            <p className="meridian-accounts__identity">{selected.label}</p>
-            <AccountDetail account={selected} />
-            <AccountDefaultControl
-              account={selected}
-              move={defaultMove}
-              onSetAsDefault={setAsDefault}
-            />
-            {remedyKind === "pasteToken" && (
-              <TokenResupplyForm
-                key={selected.accountId}
-                account={selected}
-                register={operations.register}
-                secretsPlace={registry.secretsPlace}
-                onTokenStored={requestRegistryRead}
-              />
-            )}
-            {remedyKind === "signIn" && renderSignIn({ accountId: selected.accountId })}
-            <AccountCheckNow
+        <section className="meridian-settings-page__block" aria-label={selected.label}>
+          <p className="meridian-accounts__identity">{selected.label}</p>
+          <AccountDetail account={selected} />
+          <AccountDefaultControl
+            account={selected}
+            move={defaultMove}
+            onSetAsDefault={setAsDefault}
+          />
+          {remedyKind === "pasteToken" && (
+            <TokenResupplyForm
               key={selected.accountId}
-              accountId={selected.accountId}
-              probe={operations.probe}
-              onChecked={requestRegistryRead}
-            />
-            <RemoveAccount
-              key={`remove-${selected.accountId}`}
               account={selected}
-              onRemoved={requestRegistryRead}
+              register={operations.register}
+              secretsPlace={registry.secretsPlace}
+              onTokenStored={requestRegistryRead}
             />
-            {readinessForProvider(registry.readiness, selected.provider) === undefined ? (
-              <p className="meridian-settings-page__aside">
-                The registry answered with no readiness entry for this account’s provider.
-              </p>
-            ) : null}
-          </section>
-
-          <section className="meridian-settings-page__block">
-            <h3 className="meridian-settings-page__section-head">Usage</h3>
-            <QuotaTable rows={accountQuotaRowsFrom(registry, selected)} />
-          </section>
-        </>
+          )}
+          {remedyKind === "signIn" && renderSignIn({ accountId: selected.accountId })}
+          <RemoveAccount
+            key={`remove-${selected.accountId}`}
+            account={selected}
+            onRemoved={requestRegistryRead}
+          />
+          {readinessForProvider(registry.readiness, selected.provider) === undefined ? (
+            <p className="meridian-settings-page__aside">
+              The registry answered with no readiness entry for this account’s provider.
+            </p>
+          ) : null}
+        </section>
       )}
 
       <section className="meridian-settings-page__block">

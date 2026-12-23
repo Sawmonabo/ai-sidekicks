@@ -33,7 +33,8 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::{
-    ProviderAccountHealthState, ProviderAccountId, ProviderAccountNotification,
+    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
+    ProviderAccountNotification,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -215,6 +216,7 @@ enum ReadAsker {
 // What the observer remembers of an account between reads.
 #[derive(Default)]
 struct AccountMemory {
+    generation: Option<CredentialGeneration>,
     last: Option<AccountReading>,
     unanswered_in_a_row: u32,
 }
@@ -331,7 +333,7 @@ impl ProviderAccountObserver {
     pub async fn start(&self) -> Result<(), ProviderAccountObserverError> {
         let mut by_provider: HashMap<ProviderId, Vec<ProviderAccountId>> = HashMap::new();
         for account in self.shared.registry.list(None).await? {
-            if self.shared.legs.contains_key(&account.provider) {
+            if account.probe_enabled && self.shared.legs.contains_key(&account.provider) {
                 by_provider
                     .entry(account.provider)
                     .or_default()
@@ -357,10 +359,12 @@ impl ProviderAccountObserver {
     /// sign-in just read it, and looks at its windows now; an account of a provider with no limits
     /// read is not scheduled. Refused once the scheduler has stopped.
     pub fn watch(&self, account: &RegisteredAccount) -> Result<(), ProviderAccountObserverError> {
-        if self.shared.legs.contains_key(&account.provider) {
+        if account.probe_enabled && self.shared.legs.contains_key(&account.provider) {
             self.shared
                 .schedule
                 .watch(account.account_id.clone(), schedule::OBSERVATION_INTERVAL)?;
+        } else {
+            self.shared.schedule.forget(&account.account_id);
         }
         Arc::clone(&self.shared).spawn_window_start(account.account_id.clone());
         Ok(())
@@ -492,15 +496,14 @@ impl ObserverShared {
         self: &Arc<Self>,
         provider_account_id: ProviderAccountId,
     ) -> Result<(), ProviderAccountObserverError> {
-        let provider = self
-            .registry
-            .read(provider_account_id.clone())
-            .await?
-            .provider;
-        if !self
-            .legs
-            .get(&provider)
-            .is_some_and(|legs| legs.reads_at_turn_end())
+        let account = self.registry.read(provider_account_id.clone()).await?;
+        // A turn on a pasted token already supplied the figures that another paid turn would.
+        if !account.probe_enabled
+            || self.token_limits_legs_of(&account).is_some()
+            || !self
+                .legs
+                .get(&account.provider)
+                .is_some_and(|legs| legs.reads_at_turn_end())
         {
             return Ok(());
         }
@@ -558,9 +561,16 @@ impl ObserverShared {
         let account = self.registry.read(provider_account_id.clone()).await?;
         let last = lock(&self.accounts)
             .get(&provider_account_id)
+            .filter(|memory| memory.generation == Some(account.credential_generation))
             .and_then(|memory| memory.last.clone());
         if asker != ReadAsker::CheckNow && !account.probe_enabled {
             return Ok(AccountReadAnswer::NotNow { last });
+        }
+        let now = self.wall_clock.now();
+        if let Some(until) =
+            ladder::hold_in_force(&self.registry, &provider_account_id, now).await?
+        {
+            return Ok(AccountReadAnswer::Held { until });
         }
         if asker == ReadAsker::CheckNow
             && let Some(last) = last.as_ref().filter(|last| self.is_under_floor(last))
@@ -574,12 +584,6 @@ impl ObserverShared {
         {
             return Ok(AccountReadAnswer::NotNow { last });
         }
-        let now = self.wall_clock.now();
-        if let Some(until) =
-            ladder::hold_in_force(&self.registry, &provider_account_id, now).await?
-        {
-            return Ok(AccountReadAnswer::Held { until });
-        }
         let legs = self
             .legs
             .get(&account.provider)
@@ -590,16 +594,9 @@ impl ObserverShared {
             .reads
             .run_if_free(provider_account_id.clone(), move || {
                 async move {
-                    // Read under the home's hold: a sign-in puts its account in flight before it
-                    // holds the home to note the generation its save compares, so a read either
-                    // finds it in flight or is stored before that note.
-                    if shared.accounts_in_flight.is_in_flight(&account.account_id) {
-                        return Ok(None);
-                    }
                     shared
                         .take_reading(account, legs, asker.writer())
                         .await
-                        .map(Some)
                         .map_err(Arc::new)
                 }
                 .boxed()
@@ -630,12 +627,23 @@ impl ObserverShared {
         account: RegisteredAccount,
         legs: Arc<dyn ProviderObserveLegs>,
         writer: HealthObserver,
-    ) -> Result<AccountReading, ProviderAccountObserverError> {
+    ) -> Result<Option<AccountReading>, ProviderAccountObserverError> {
         let one_at_a_time = self.one_reader_at_a_time.get(&account.provider).cloned();
         let _reader_turn = match &one_at_a_time {
             Some(one_at_a_time) => Some(one_at_a_time.lock().await),
             None => None,
         };
+        // The provider queue may have kept this home waiting while its switches changed.
+        let account = self.registry.read(account.account_id).await?;
+        if (writer == HealthObserver::Background && !account.probe_enabled)
+            || self.accounts_in_flight.is_in_flight(&account.account_id)
+            || !self
+                .live_turns
+                .sessions_with_live_turns(&account.account_id)
+                .is_empty()
+        {
+            return Ok(None);
+        }
         let folders = match self
             .account_reader
             .resolve_account_folders(account.account_id.clone())
@@ -645,7 +653,7 @@ impl ObserverShared {
             Err(AccountFoldersError::CredentialHomeUnavailable)
                 if is_home_absent(&account.credential_home).await =>
             {
-                return self.store_home_missing(&account, writer).await;
+                return self.store_home_missing(&account, writer).await.map(Some);
             }
             Err(error) => return Err(ProviderAccountObserverError::Folders(error)),
         };
@@ -661,7 +669,7 @@ impl ObserverShared {
             read_at: ladder::wire_instant(now),
         };
         self.store(&account, &reading, writer).await?;
-        Ok(reading)
+        Ok(Some(reading))
     }
 
     // The provider's limits read, bounded; `None` where it failed or took too long.
@@ -704,12 +712,10 @@ impl ObserverShared {
         let now = self.wall_clock.now();
         let unanswered_before = lock(&self.accounts)
             .get(account_id)
+            .filter(|memory| memory.generation == Some(account.credential_generation))
             .map_or(0, |memory| memory.unanswered_in_a_row);
         let (stored, unanswered_in_a_row) = match &reading.observation {
-            Some(ProviderObservation::Figures(figures)) => {
-                self.store_figures(account, figures, &reading.read_at)
-                    .await?;
-                self.registry.clear_read_hold(account_id).await?;
+            Some(ProviderObservation::Figures(_)) => {
                 (Some((ProviderAccountHealthState::Authenticated, writer)), 0)
             }
             Some(ProviderObservation::SignInGone { .. }) => (
@@ -767,24 +773,32 @@ impl ObserverShared {
         unanswered_in_a_row: u32,
     ) -> Result<(), ProviderAccountObserverError> {
         let account_id = &account.account_id;
-        let is_rewritten = stored.is_some()
-            || matches!(reading.observation, Some(ProviderObservation::Figures(_)));
-        if let Some((state, writer)) = stored {
+        let generation = if let Some((state, writer)) = stored {
             let observation = HealthObservation {
                 state,
                 observed_at: reading.read_at.clone(),
             };
             self.registry
                 .record_health(account_id, &observation, writer)
+                .await?
+        } else {
+            account.credential_generation
+        };
+        // A successful manual check can itself advance the generation. File its figures under
+        // that generation so a newly repaired sign-in does not immediately read as stale.
+        if let Some(ProviderObservation::Figures(figures)) = &reading.observation {
+            self.store_figures(account, figures, &reading.read_at)
                 .await?;
+            self.registry.clear_read_hold(account_id).await?;
         }
         {
             let mut accounts = lock(&self.accounts);
             let memory = accounts.entry(account_id.clone()).or_default();
+            memory.generation = Some(generation);
             memory.last = Some(reading.clone());
             memory.unanswered_in_a_row = unanswered_in_a_row;
         }
-        if is_rewritten {
+        if stored.is_some() {
             let account = self.registry.read(account_id.clone()).await?;
             self.publisher
                 .publish(ProviderAccountNotification::AccountChanged {

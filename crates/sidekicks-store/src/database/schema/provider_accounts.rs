@@ -90,7 +90,7 @@ CREATE TABLE provider_accounts (
   -- for each read the provider throttled or refused since. Kept here so a restart resumes it.
   read_hold_rung            INTEGER NOT NULL DEFAULT 0 CHECK(read_hold_rung >= 0),
   read_held_until           TEXT,               -- when the latest hold ends; NULL until one is set
-  -- When the last limits read that answered figures was taken; NULL before the first. It names
+  -- When the last complete limits read was taken, NULL for sparse readings. It names
   -- the account's whole set, so each stored window reads as read no earlier, and a read that
   -- changed no window writes only this, never an event.
   limits_read_at            TEXT,
@@ -215,6 +215,7 @@ CREATE TABLE provider_account_usage_windows (
   -- Not capped at 100: a provider may report over-consumption.
   used_percent  REAL NOT NULL CHECK(used_percent >= 0),
   resets_at     TEXT,                           -- NULL is unknown, never now
+  last_reset_at TEXT,                           -- Last reported reset, retained across a NULL
   -- The ordering key: the later reading is current; source breaks exact ties.
   observed_at   TEXT NOT NULL,
   -- The account's generation when read. A home rebuild keeps these rows, so this stamp marks a

@@ -1,5 +1,5 @@
-//! Window turns in a distribution use the account service's in-memory sign-in. Only a
-//! credential operation may run Codex against the mounted Windows home.
+//! Window turns on pasted keys and in distributions use the account service's in-memory
+//! sign-in. A standalone command has neither that key nor the guest's sign-in.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,9 +16,7 @@ use super::{CODEX_WINDOW_TURN_DEADLINE, CODEX_WINDOW_TURN_LINE, compose_spend, e
 use crate::DESCRIPTOR;
 use crate::account::CodexAccountLegs;
 use crate::app_server_protocol::TURN_START_METHOD;
-use crate::lifecycle::naming::{
-    CODEX_SMALL_MODEL, CODEX_SMALL_MODEL_EFFORT, Pass, compose_quiet_turn, start_quiet_thread,
-};
+use crate::lifecycle::naming::{Pass, choose_title_model, compose_quiet_turn, start_quiet_thread};
 use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::{
     CodexDetachedFrames, read_thread_frame, stop_detached_turn,
@@ -30,19 +28,19 @@ use crate::thread::view::read_turn_id;
 pub(super) async fn start(
     legs: &CodexAccountLegs,
     account: ProviderAccountId,
-    guest: Arc<GuestHome>,
+    guest: Option<Arc<GuestHome>>,
 ) -> Result<WindowTurnAnswer, DriverError> {
     let registry = Arc::clone(&legs.registry);
     let dependencies = Arc::clone(&legs.dependencies);
     let stop = CancellationToken::new();
     let _on_drop = stop.clone().drop_guard();
     let task = tokio::spawn(async move {
-        let guest = &guest;
+        let guest = guest.as_ref();
         registry
-            .read_on_account_home(&account, Some(guest), |service| async move {
+            .read_on_account_home(&account, guest, |service| async move {
                 run_in_read_folder(
                     &dependencies.data_folder,
-                    Some(guest),
+                    guest.map(Arc::as_ref),
                     &[DESCRIPTOR.id, "window-start"],
                     async |folder| run_turn(&service, folder, &stop).await,
                 )
@@ -63,11 +61,12 @@ async fn run_turn(
 ) -> Result<WindowTurnAnswer, DriverError> {
     let (events, mut frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
+    let choice = choose_title_model(Some(&connection), None).await;
     let (thread_id, _reply) = start_quiet_thread(
         &connection,
         service,
         folder,
-        Some(CODEX_SMALL_MODEL.to_owned()),
+        choice.model.clone(),
         &Pass::Window,
     )
     .await?;
@@ -81,7 +80,7 @@ async fn run_turn(
     let turn = compose_quiet_turn(
         thread_id.clone(),
         CODEX_WINDOW_TURN_LINE.to_owned(),
-        Some(CODEX_SMALL_MODEL_EFFORT),
+        choice.effort,
         None,
     );
     let started = connection.request(TURN_START_METHOD, &turn);
@@ -94,7 +93,7 @@ async fn run_turn(
         }
     };
     let turn_id = read_turn_id(&reply, TURN_START_METHOD)?;
-    let mut meter = CopyTurnMeter::new(thread_id.clone(), Some(CODEX_SMALL_MODEL), None);
+    let mut meter = CopyTurnMeter::new(thread_id.clone(), choice.model.as_deref(), None);
     let mut spend = Vec::new();
     let completed = loop {
         let frame = tokio::select! {

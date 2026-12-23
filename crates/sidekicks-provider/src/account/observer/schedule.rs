@@ -50,9 +50,22 @@ impl ObservationSchedule {
         account_id: ProviderAccountId,
         first_delay: Duration,
     ) -> Result<(), ScheduleError> {
+        let mut jobs = lock(&self.jobs);
+        let job = self.schedule(&account_id, first_delay)?;
+        if let Some(replaced) = jobs.insert(account_id, job) {
+            replaced.cancel();
+        }
+        Ok(())
+    }
+
+    fn schedule(
+        &self,
+        account_id: &ProviderAccountId,
+        first_delay: Duration,
+    ) -> Result<ScheduledJobHandle, ScheduleError> {
         let on_due = Arc::clone(&self.on_due);
         let due_account = account_id.clone();
-        let job = self.scheduler.schedule_repeating(
+        self.scheduler.schedule_repeating(
             OBSERVATION_JOB,
             JobCondition::Always,
             OBSERVATION_INTERVAL,
@@ -61,18 +74,16 @@ impl ObservationSchedule {
                 on_due(due_account.clone());
                 async { Ok(()) }.boxed()
             },
-        )?;
-        if let Some(replaced) = lock(&self.jobs).insert(account_id, job) {
-            replaced.cancel();
-        }
-        Ok(())
+        )
     }
 
     /// Starts `account_id`'s interval again from now, where it is watched. Refused once the
     /// scheduler has stopped.
     pub(super) fn restart(&self, account_id: &ProviderAccountId) -> Result<(), ScheduleError> {
-        if lock(&self.jobs).contains_key(account_id) {
-            self.watch(account_id.clone(), OBSERVATION_INTERVAL)?;
+        // A concurrent opt-out must not be undone between the lookup and replacement.
+        if let Some(job) = lock(&self.jobs).get_mut(account_id) {
+            let next = self.schedule(account_id, OBSERVATION_INTERVAL)?;
+            std::mem::replace(job, next).cancel();
         }
         Ok(())
     }

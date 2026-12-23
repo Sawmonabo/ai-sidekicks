@@ -1,19 +1,18 @@
 import { useMemo, type ReactNode } from "react";
 
-import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { codeWords } from "#renderer/lib/code-words.js";
 import {
+  formatClockTime,
   formatDateTime,
   formatDuration,
   formatWholeDuration,
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { MILLISECONDS_PER_MINUTE } from "#renderer/lib/instant.js";
-import { structuralKey } from "#renderer/lib/structural-key.js";
+import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
+import { quotaKey } from "#renderer/store/provider-accounts/fold.js";
 import type { AccountQuotaRow } from "../quota-rows.js";
 
 /**
@@ -25,87 +24,81 @@ import type { AccountQuotaRow } from "../quota-rows.js";
  */
 const UTILIZATION_BAR_FULL_SCALE = 1;
 
-/**
- * One account's per-window quota table, one row per window of each limit the provider publishes.
- *
- * Keyed by limit and window length together: one provider's limits share one 10080-minute window,
- * and another's one limit carries two windows of different lengths. The limit identifier is a
- * wire spelling and is never drawn; a row is named by the provider's label, or by its window
- * length where none was published, and a window the provider sent with no length by its label
- * alone. The percentage is clamped for display and the wire figure is
- * not, so over-consumption against a soft limit is still reported. A reading taken under an
- * older credential generation says so: a credential-home rebuild does not clear stored readings,
- * so such a row is true about the provider and behind this account.
- */
-export function QuotaTable(props: { readonly rows: readonly AccountQuotaRow[] }): ReactNode {
+/** A provider may publish many limits of the same length, or several lengths for one limit. */
+export function QuotaTable(props: {
+  readonly rows: readonly AccountQuotaRow[];
+  readonly now: number;
+  readonly label: string;
+  readonly readsByTurn: boolean;
+}): ReactNode {
   const clockLocale = useClockLocale();
   if (props.rows.length === 0) {
-    return (
-      <Nothing
-        kind="empty"
-        placement="inline"
-        title="No quota reading has been stored for this account"
-        detail={
-          "A reading is recorded when a run spends against the account or " +
-          "when a probe asks for one."
-        }
-      />
-    );
+    return <Nothing kind="empty" placement="inline" title="Not read yet" />;
   }
   return (
-    <table className="meridian-accounts__quota">
+    <table className="meridian-accounts__quota" aria-label={`Usage · ${props.label}`}>
+      <caption>Usage</caption>
       <thead>
         <tr>
           <th scope="col">Limit</th>
-          <th scope="col">Window</th>
           <th scope="col">Used</th>
           <th scope="col">Resets</th>
           <th scope="col">Observed</th>
         </tr>
       </thead>
       <tbody>
-        {props.rows.map(({ window, behindAccountGeneration }) => (
-          <tr
-            key={structuralKey([
-              window.limitId,
-              window.windowMins === undefined ? (window.label ?? "") : String(window.windowMins),
-            ])}
-          >
-            <th scope="row">{window.label ?? <WindowLength window={window} />}</th>
-            <td>
-              <WindowLength window={window} />
-            </td>
-            <td>
-              <progress
-                className="meridian-accounts__quota-bar"
-                max={UTILIZATION_BAR_FULL_SCALE}
-                value={Math.min(window.usedPercent / 100, UTILIZATION_BAR_FULL_SCALE)}
-              />
-              <WirePercentFigure percent={window.usedPercent} />
-            </td>
-            <td>
-              {window.resetsAt === undefined ? (
-                <span className="meridian-settings-page__aside">Not published</span>
-              ) : (
-                <WireFigure
-                  value={formatDateTime(window.resetsAt, clockLocale)}
-                  hoverLabel={formatZonedDateTime(window.resetsAt, clockLocale)}
+        {props.rows.map(({ window }) => {
+          const reset = window.resetsAt === undefined ? undefined : parseInstant(window.resetsAt);
+          const hasReset =
+            reset !== undefined &&
+            reset.kind !== "malformed" &&
+            reset.epochMilliseconds <= props.now;
+          const used = hasReset ? 0 : window.usedPercent;
+          return (
+            <tr key={quotaKey(window)}>
+              <th scope="row">
+                {window.label && <span>{window.label}</span>}
+                {window.label && window.windowMins !== undefined ? " · " : null}
+                <WindowLength window={window} />
+              </th>
+              <td>
+                <progress
+                  aria-label={window.label ?? "Usage"}
+                  className="meridian-accounts__quota-bar"
+                  max={UTILIZATION_BAR_FULL_SCALE}
+                  value={Math.min(used / 100, UTILIZATION_BAR_FULL_SCALE)}
                 />
-              )}
-            </td>
-            <td>
-              <WireFigure
-                value={formatDateTime(window.observedAt, clockLocale)}
-                hoverLabel={formatZonedDateTime(window.observedAt, clockLocale)}
-              />{" "}
-              <Chip label={codeWords(window.source)} />
-              {behindAccountGeneration ? (
-                <Chip label="Behind this account’s credential" tone="attention" glyph="alert" />
-              ) : null}
-            </td>
-          </tr>
-        ))}
+                {hasReset && "Reset · "}
+                <WirePercentFigure percent={used} /> used
+              </td>
+              <td>
+                {window.resetsAt === undefined ? (
+                  <span className="meridian-settings-page__aside">Not known</span>
+                ) : (
+                  <WireFigure
+                    value={formatDateTime(window.resetsAt, clockLocale)}
+                    hoverLabel={formatZonedDateTime(window.resetsAt, clockLocale)}
+                  />
+                )}
+              </td>
+              <td>
+                {window.source === "run" && !props.readsByTurn ? "from its last turn · " : "read "}
+                <WireFigure
+                  value={formatClockTime(window.observedAt, clockLocale)}
+                  hoverLabel={formatZonedDateTime(window.observedAt, clockLocale)}
+                />
+              </td>
+            </tr>
+          );
+        })}
       </tbody>
+      {props.rows.some((row) => row.behindAccountGeneration) && (
+        <tfoot>
+          <tr>
+            <td colSpan={4}>From before this account’s credential changed</td>
+          </tr>
+        </tfoot>
+      )}
     </table>
   );
 }

@@ -98,7 +98,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         .expect("the account's store is made");
 
     let answer = legs
-        .start_window(test_provider_account_id(), folders.clone())
+        .start_window(test_provider_account_id(), folders.clone(), None)
         .await
         .expect("the turn answers");
     let WindowTurnAnswer::Spent(spends) = answer else {

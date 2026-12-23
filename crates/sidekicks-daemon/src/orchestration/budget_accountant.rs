@@ -1,8 +1,6 @@
 //! Session limits, spend checks and receipts all take one snapshot. Reusing a total beyond
 //! the snapshot could lose a late price after close or show an account's old billing mode.
 
-pub(crate) mod limits;
-
 use std::sync::Arc;
 
 use sidekicks_contracts::session::cost::{SessionBudgetState, SessionCostReceipt, UsdMicros};
@@ -21,6 +19,9 @@ use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_
 use tokio::sync::watch;
 
 use crate::daemon::configuration::DaemonConfiguration;
+
+pub(crate) mod account_usage;
+pub(crate) mod limits;
 
 #[derive(Debug, thiserror::Error)]
 enum BudgetAccountantError {

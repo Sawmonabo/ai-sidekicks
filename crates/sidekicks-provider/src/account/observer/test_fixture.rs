@@ -351,6 +351,7 @@ impl ProviderWindowTurnLegs for ScriptedTurns {
         &self,
         _provider_account_id: ProviderAccountId,
         _folders: ProviderAccountFolders,
+        _auth_mode: Option<ProviderAuthMode>,
     ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
         self.window_starts.fetch_add(1, Ordering::SeqCst);
         async { Ok(WindowTurnAnswer::Spent(vec![turn_spend()])) }.boxed()

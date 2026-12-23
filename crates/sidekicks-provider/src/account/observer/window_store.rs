@@ -60,6 +60,7 @@ use crate::account::usage_turns::credential_generation_binding;
 const DELETE_UNNAMED_WINDOWS_SQL: &str = "DELETE FROM provider_account_usage_windows
  WHERE account_id = @account_id
    AND observed_at <= @observed_at
+   AND observed_credential_generation <= @observed_credential_generation
    AND NOT EXISTS (SELECT 1 FROM json_each(@whole_set) AS named
                     WHERE json_extract(named.value, '$[0]') = limit_id
                       AND json_extract(named.value, '$[1]') = IFNULL(window_mins, label))";
@@ -71,24 +72,31 @@ static WRITE_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     let run = <&'static str>::from(ProviderAccountUsageWindowSource::Run);
     format!(
         "INSERT INTO provider_account_usage_windows
-  (account_id, limit_id, window_mins, label, used_percent, resets_at, observed_at,
+  (account_id, limit_id, window_mins, label, used_percent, resets_at, last_reset_at, observed_at,
    observed_credential_generation, source)
-SELECT account_id, @limit_id, @window_mins, @label, @used_percent, @resets_at, @observed_at,
+SELECT account_id, @limit_id, @window_mins, @label, @used_percent, @resets_at,
+  @resets_at, @observed_at,
   @observed_credential_generation, @source
 FROM provider_accounts WHERE account_id = @account_id
 ON CONFLICT (account_id, limit_id, IFNULL(window_mins, label)) DO UPDATE
    SET label = excluded.label,
        used_percent = excluded.used_percent,
        resets_at = excluded.resets_at,
+       last_reset_at = CASE
+           WHEN excluded.observed_credential_generation = provider_account_usage_windows.observed_credential_generation
+             THEN COALESCE(excluded.resets_at, provider_account_usage_windows.last_reset_at)
+           ELSE excluded.resets_at END,
        observed_at = excluded.observed_at,
        observed_credential_generation = excluded.observed_credential_generation,
        source = excluded.source
- WHERE (excluded.observed_at > provider_account_usage_windows.observed_at
+ WHERE excluded.observed_credential_generation > provider_account_usage_windows.observed_credential_generation
+    OR (excluded.observed_credential_generation = provider_account_usage_windows.observed_credential_generation
+   AND (excluded.observed_at > provider_account_usage_windows.observed_at
         OR (excluded.observed_at = provider_account_usage_windows.observed_at
             AND excluded.source = '{probe}'
             AND provider_account_usage_windows.source = '{run}'))
    AND NOT (COALESCE(excluded.resets_at = provider_account_usage_windows.resets_at, 0)
-            AND excluded.used_percent < provider_account_usage_windows.used_percent)"
+            AND excluded.used_percent < provider_account_usage_windows.used_percent))"
     )
 });
 
@@ -97,11 +105,17 @@ ON CONFLICT (account_id, limit_id, IFNULL(window_mins, label)) DO UPDATE
 // account's whole set, so a set it left unchanged was read then too.
 const SELECT_USAGE_WINDOWS_SQL: &str = "
   SELECT windows.account_id, limit_id, window_mins, label, used_percent, resets_at,
-         MAX(windows.observed_at, COALESCE(accounts.limits_read_at, windows.observed_at)),
-         observed_credential_generation, source
+         CASE WHEN windows.observed_credential_generation = accounts.credential_generation
+                    AND accounts.limits_read_at > windows.observed_at
+              THEN accounts.limits_read_at ELSE windows.observed_at END,
+         observed_credential_generation,
+         CASE WHEN windows.observed_credential_generation = accounts.credential_generation
+                    AND accounts.limits_read_at >= windows.observed_at
+              THEN ?2 ELSE source END
     FROM provider_account_usage_windows AS windows
     JOIN provider_accounts AS accounts ON accounts.account_id = windows.account_id
    WHERE accounts.removal_intent = 0 AND (?1 IS NULL OR accounts.provider = ?1)
+     AND (?3 IS NULL OR windows.account_id = ?3)
    ORDER BY windows.account_id, limit_id, window_mins";
 
 // Every reading is the sentinel session's, so its rebuild clears them all.
@@ -137,16 +151,30 @@ pub async fn read_usage_windows(
 ) -> Result<Vec<ProviderAccountUsageWindow>, ProviderAccountRegistryError> {
     reads
         .read(ReadLength::Short, move |connection| {
-            let mut statement = connection.prepare_cached(SELECT_USAGE_WINDOWS_SQL)?;
-            let windows = statement
-                .query_map(
-                    [provider.as_ref().map(ProviderId::as_str)],
-                    read_usage_window,
-                )?
-                .collect::<Result<_, _>>()?;
-            Ok(windows)
+            Ok(query_usage_windows(connection, provider.as_ref(), None)?)
         })
         .await
+}
+
+/// Reads the stored windows in the caller's snapshot so spend and limits agree on the account.
+pub fn query_usage_windows(
+    connection: &rusqlite::Connection,
+    provider: Option<&ProviderId>,
+    account: Option<&ProviderAccountId>,
+) -> rusqlite::Result<Vec<ProviderAccountUsageWindow>> {
+    connection
+        .prepare_cached(SELECT_USAGE_WINDOWS_SQL)?
+        .query_map(
+            [
+                provider.map(ProviderId::as_str),
+                Some(<&'static str>::from(
+                    ProviderAccountUsageWindowSource::Probe,
+                )),
+                account.map(ProviderAccountId::as_str),
+            ],
+            read_usage_window,
+        )?
+        .collect()
 }
 
 impl SessionProjection for UsageWindowsProjection {
@@ -202,6 +230,10 @@ fn push_window_statements(
             bindings: StatementBindings::Named(vec![
                 text_binding("@account_id", account_id),
                 text_binding("@observed_at", observed_at),
+                credential_generation_binding(
+                    "@observed_credential_generation",
+                    updated.credential_generation,
+                ),
                 text_binding("@whole_set", &compose_named_windows(whole_set.as_slice())),
             ]),
             expected_row_count: None,

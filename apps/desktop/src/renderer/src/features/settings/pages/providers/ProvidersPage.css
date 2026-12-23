@@ -98,9 +98,33 @@
   background: var(--meridian-surface-sunken);
 }
 
+.meridian-accounts__controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--meridian-space-2);
+  margin-block: var(--meridian-space-2);
+  padding-inline-start: var(--meridian-space-3);
+}
+
+.meridian-accounts__figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-3);
+  margin-block: var(--meridian-space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-accounts__quota caption {
+  text-align: start;
+  margin-block-start: var(--meridian-space-2);
+}
+
 .meridian-accounts__quota {
   width: 100%;
   border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
   font-size: var(--meridian-text-sm);
 }
 
@@ -125,6 +149,7 @@
 .meridian-accounts__quota-bar {
   display: block;
   width: 7rem;
+  max-width: 100%;
   height: var(--meridian-space-2);
   margin-bottom: var(--meridian-space-1);
 }

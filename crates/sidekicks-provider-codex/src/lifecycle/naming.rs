@@ -153,11 +153,11 @@ enum TitleThread {
 }
 
 /// The model and effort a title turn runs on.
-struct TitleModel {
+pub(crate) struct TitleModel {
     /// The model, `None` for the home's default.
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     /// The effort, `None` for the model's own.
-    effort: Option<&'static str>,
+    pub(crate) effort: Option<&'static str>,
 }
 
 // The model a title conversation's start answers it runs.
@@ -735,10 +735,8 @@ pub(crate) fn compose_quiet_turn(
     }
 }
 
-// The daemon's pick for its title call: the small model at low effort where the catalog
-// `connection` lists for the account offers it, since a title is a short call, else
-// `session_model` at its own effort; a catalog that cannot be read offers nothing.
-async fn choose_title_model(
+/// Picks Codex's small model when listed, otherwise the supplied model or its own default.
+pub(crate) async fn choose_title_model(
     connection: Option<&CodexAppServerConnection>,
     session_model: Option<&str>,
 ) -> TitleModel {
@@ -750,7 +748,7 @@ async fn choose_title_model(
             Err(error) => {
                 tracing::info!(
                     error = &error as &(dyn std::error::Error + 'static),
-                    "codex's model catalog could not be read for a title pass"
+                    "Codex’s model catalog could not be read for a short turn"
                 );
                 false
             }

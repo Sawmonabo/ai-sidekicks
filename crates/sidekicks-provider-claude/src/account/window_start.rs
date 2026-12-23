@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
@@ -134,6 +134,7 @@ impl ProviderWindowTurnLegs for ClaudeAccountLegs {
         &self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
+        _auth_mode: Option<ProviderAuthMode>,
     ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
         start_claude_window(self, provider_account_id, folders).boxed()
     }

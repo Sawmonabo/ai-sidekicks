@@ -414,17 +414,17 @@ pub struct TokenLimitsReading {
     pub spend: Option<WindowTurnSpend>,
 }
 
-/// A provider's smallest turn in an account's home, in a throwaway process holding no session,
-/// which starts the account's closed usage windows.
+/// A sessionless turn that starts the closed windows of one account using its own sign-in.
 pub trait ProviderWindowTurnLegs: Send + Sync {
     /// Sends one short message to the provider's smallest model on `provider_account_id`'s
-    /// account, run in `folders` and no other home, and answers what the turn spent or the
+    /// account, using `auth_mode` to select its credential in `folders`, and answers its spend or the
     /// provider's refusal. Has no bound of its own, the caller bounds it. Fails with the driver's
     /// error when the turn could not start or no answer came.
     fn start_window(
         &self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
+        auth_mode: Option<ProviderAuthMode>,
     ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>>;
 }
 
