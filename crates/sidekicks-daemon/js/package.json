@@ -13,9 +13,9 @@
     "build": "node bundle.mjs"
   },
   "dependencies": {
+    "@ai-sidekicks/worker": "workspace:*",
     "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@shikijs/langs": "4.5.0",
-    "@simplewebauthn/server": "catalog:",
     "jsonata": "2.2.2",
     "picomatch": "4.0.7",
     "re2js": "2.8.6"

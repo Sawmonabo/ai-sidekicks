@@ -8,6 +8,9 @@
   "engines": {
     "node": ">=24.21.0"
   },
+  "exports": {
+    "./passkey": "./passkey.mjs"
+  },
   "dependencies": {
     "@noble/curves": "2.4.0",
     "@simplewebauthn/server": "catalog:"

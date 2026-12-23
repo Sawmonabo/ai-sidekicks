@@ -39,7 +39,7 @@ async fn run_check(options: String) -> rquickjs::Result<String> {
             llrt_crypto::init(&context)?;
             let (module, ready) = Module::declare(context.clone(), "passkey", ENGINE)?.eval()?;
             ready.into_future::<()>().await?;
-            let verify: Function = module.get("verifyAuthentication")?;
+            let verify: Function = module.get("verifyAssertion")?;
             let verdict: Promise = verify.call((options,))?;
             verdict.into_future::<String>().await
         })

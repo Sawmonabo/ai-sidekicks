@@ -396,15 +396,15 @@ importers:
 
   crates/sidekicks-daemon/js:
     dependencies:
+      '@ai-sidekicks/worker':
+        specifier: workspace:*
+        version: link:../../sidekicks-control-plane/js
       '@anthropic-ai/sandbox-runtime':
         specifier: 0.0.83
         version: 0.0.83
       '@shikijs/langs':
         specifier: 4.5.0
         version: 4.5.0
-      '@simplewebauthn/server':
-        specifier: 'catalog:'
-        version: 14.0.3
       jsonata:
         specifier: 2.2.2
         version: 2.2.2

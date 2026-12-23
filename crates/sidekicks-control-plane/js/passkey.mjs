@@ -1,8 +1,5 @@
-// The WebAuthn checks of the Worker's passkey verify legs, run by @simplewebauthn/server. Each
-// function takes the library's options as a JSON string and answers its verdict as a JSON string,
-// so only plain strings cross wasm-bindgen. Every throw, which is how the library refuses all but
-// a bad signature, answers `{"verified": false}`, and a refused verdict carries nothing else; the
-// thrown message is logged first, so a fault on the Worker's side shows in its logs.
+// The Worker returns JSON through wasm-bindgen. Its logs omit exception text because the
+// library can include the assertion or challenge in a refusal.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import { cose, decodeCredentialPublicKey, isoBase64URL } from "@simplewebauthn/server/helpers";
@@ -12,9 +9,8 @@ const RSA_MODULUS_BITS_MAX = 8192;
 
 const REFUSED = JSON.stringify({ verified: false });
 
-// Logs what `leg` threw and answers the refusal.
-function refuseThrown(leg, error) {
-  console.error(`passkey ${leg} check threw: ${error instanceof Error ? error.message : error}`);
+function refuseThrown(leg) {
+  console.error(`passkey ${leg} check threw`);
   return REFUSED;
 }
 
@@ -55,20 +51,25 @@ export async function verifyRegistration(checkJson) {
       aaguid: info.aaguid,
       counter: info.credential.counter,
     });
-  } catch (error) {
-    return refuseThrown("registration", error);
+  } catch {
+    return refuseThrown("registration");
   }
 }
 
-/** Checks the assertion and returns the new counter on success, or a refusal. */
+/** Checks the same assertion in the Worker and the daemon. A rejected promise carries no verdict. */
+export async function verifyAssertion(checkJson) {
+  const check = JSON.parse(checkJson);
+  check.credential.publicKey = isoBase64URL.toBuffer(check.credential.publicKey);
+  const result = await verifyAuthenticationResponse(check);
+  if (result.verified !== true) return REFUSED;
+  return JSON.stringify({ verified: true, newCounter: result.authenticationInfo.newCounter });
+}
+
+/** Converts library exceptions to refusals for the Worker's authentication route. */
 export async function verifyAuthentication(checkJson) {
   try {
-    const check = JSON.parse(checkJson);
-    check.credential.publicKey = isoBase64URL.toBuffer(check.credential.publicKey);
-    const result = await verifyAuthenticationResponse(check);
-    if (!result.verified) return REFUSED;
-    return JSON.stringify({ verified: true, newCounter: result.authenticationInfo.newCounter });
-  } catch (error) {
-    return refuseThrown("authentication", error);
+    return await verifyAssertion(checkJson);
+  } catch {
+    return refuseThrown("authentication");
   }
 }
