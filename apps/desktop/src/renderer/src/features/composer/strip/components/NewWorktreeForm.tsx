@@ -59,6 +59,13 @@ export function NewWorktreeForm(props: NewWorktreeFormProps): React.JSX.Element 
   const ready = !pending && check.accepted && branches.listing !== undefined && !mismatch;
   return (
     <form
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing)
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!pending) props.onCancel();
+      }}
       onSubmit={(event) => {
         event.preventDefault();
         if (workspace === undefined || !ready) return;
@@ -80,7 +87,7 @@ export function NewWorktreeForm(props: NewWorktreeFormProps): React.JSX.Element 
         <label className="meridian-composer-worktrees__name">
           <span>{suggestion.fixedPart}</span>
           <input
-            className="meridian-form__input"
+            className="meridian-form__input meridian-form__input--wire"
             aria-label="Worktree name"
             value={tail}
             onChange={(event) => {
@@ -143,16 +150,18 @@ export function NewWorktreeForm(props: NewWorktreeFormProps): React.JSX.Element 
             attempt={failure}
           />
         )}
-        <button type="button" className="meridian-clickable-word" onClick={props.onCancel}>
-          Cancel
-        </button>
-        <button
-          type="submit"
-          className="meridian-clickable-word"
-          disabled={workspace === undefined || !ready}
-        >
-          Create and move here
-        </button>
+        <div className="meridian-composer-worktrees__actions">
+          <button type="button" className="meridian-clickable-word" onClick={props.onCancel}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="meridian-action-button meridian-action-button--small meridian-action-button--outline"
+            disabled={workspace === undefined || !ready}
+          >
+            Create and move here
+          </button>
+        </div>
       </fieldset>
     </form>
   );

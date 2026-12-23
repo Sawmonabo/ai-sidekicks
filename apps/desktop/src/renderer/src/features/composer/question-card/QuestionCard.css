@@ -1,24 +1,43 @@
-/* The question card (`QuestionCard`). Its typed, number and secret fields wear the shared form
-   parts from `styles/form.css`. */
-
-.meridian-input-ask {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
-  margin: 0;
-  padding: var(--meridian-space-2);
-  min-width: 0;
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
-  max-height: 50vh;
-  overflow: auto;
-}
-
+.meridian-input-ask,
+.meridian-input-ask__fields,
 .meridian-input-ask__question {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
-  min-width: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.meridian-input-ask {
+  max-block-size: min(50vh, calc(var(--meridian-session-flow-height, 100vh) / 2));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.meridian-input-ask__fields {
+  flex: none;
+  gap: var(--meridian-space-2);
+  padding: 0;
+  border: 0;
+}
+
+.meridian-input-ask__fields:disabled,
+.meridian-input-ask__actions button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.meridian-input-ask__header {
+  min-inline-size: 0;
+  max-inline-size: 32ch;
+  padding-inline: var(--meridian-space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
 }
 
 .meridian-input-ask__prompt {
@@ -30,75 +49,168 @@
 .meridian-input-ask__heading {
   margin: 0;
   color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-12);
   overflow-wrap: anywhere;
 }
 
 .meridian-input-ask__receipt {
-  padding: var(--meridian-space-2) var(--meridian-space-3);
+  padding: var(--meridian-space-2) var(--meridian-space-4);
   font-size: var(--meridian-text-sm);
 }
 
-.meridian-input-ask__options {
+/* The preview shares the available width until a narrow pane needs a second line. */
+.meridian-input-ask__choices {
   display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--meridian-space-2);
+  margin-block-start: var(--meridian-space-1);
+}
+
+.meridian-input-ask__options,
+.meridian-input-ask__preview {
+  flex: 1 1 28ch;
+  min-inline-size: 0;
   margin: 0;
   padding: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.meridian-input-ask__options {
+  display: grid;
+  gap: var(--meridian-space-1);
   list-style: none;
 }
 
-/*
- * The label is what the answer carries; the description is the agent's. The row wraps
- * rather than truncating either.
- */
+.meridian-input-ask__preview {
+  max-block-size: var(--meridian-enumeration-max-height);
+  padding: var(--meridian-space-2);
+  overflow: auto;
+  background: var(--meridian-surface-sunken);
+  border-radius: var(--meridian-radius-md);
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-xs);
+}
+
+/* The mark and number stay aligned while the label and description wrap between them. */
 .meridian-input-ask__option {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
   gap: var(--meridian-space-2);
-  width: 100%;
-  background: none;
-  border-color: var(--meridian-edge);
-  color: inherit;
+  inline-size: 100%;
+  min-block-size: var(--meridian-space-5);
   padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 0;
+  border-radius: var(--meridian-radius-md);
   text-align: start;
+  font-size: var(--meridian-text-12);
+  background: none;
+  color: inherit;
+}
+
+.meridian-input-ask__option:is(:hover, :focus-visible):enabled {
+  background: var(--meridian-hover);
 }
 
 .meridian-input-ask__option[aria-pressed="true"] {
-  border-color: var(--meridian-accent);
+  background: color-mix(in oklab, var(--meridian-accent) 12%, transparent);
+}
+
+.meridian-input-ask__option:disabled {
+  color: var(--meridian-text-muted);
+  cursor: default;
+}
+
+.meridian-composer-answer {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 var(--meridian-space-2);
+  font-weight: 500;
+}
+
+.meridian-composer-answer__recommended {
+  color: var(--meridian-accent-text);
+  font-size: var(--meridian-text-xs);
 }
 
 .meridian-input-ask__option-description {
   color: var(--meridian-text-muted);
+  font-weight: 400;
 }
 
-/*
- * Every answer control dims while an answer is on the wire or taken; a refusal leaves its
- * control pressable.
- */
-.meridian-input-ask__option:disabled {
-  cursor: default;
-  opacity: 0.5;
+.meridian-input-ask__option kbd {
+  min-inline-size: var(--meridian-space-4);
+  color: var(--meridian-text-faint);
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-xs);
+  text-align: center;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
 }
 
-.meridian-input-ask__free-text {
-  align-items: flex-start;
+.meridian-input-ask__radio,
+.meridian-input-ask__box {
+  display: grid;
+  place-content: center;
+  inline-size: 1em;
+  block-size: 1em;
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-sm);
+}
+
+.meridian-input-ask__radio {
+  border-radius: 50%;
+}
+
+.meridian-input-ask__option[aria-pressed="true"] .meridian-input-ask__radio {
+  border-color: var(--meridian-accent);
+}
+
+.meridian-input-ask__option[aria-pressed="true"] .meridian-input-ask__radio::after {
+  content: "";
+  inline-size: var(--meridian-space-2);
+  block-size: var(--meridian-space-2);
+  border-radius: inherit;
+  background: var(--meridian-accent);
+}
+
+.meridian-input-ask__option[aria-pressed="true"] .meridian-input-ask__box {
+  border-color: var(--meridian-accent);
+  background: var(--meridian-accent);
+  color: var(--meridian-accent-ink);
 }
 
 .meridian-input-ask__field {
   align-self: stretch;
+  min-inline-size: 0;
+  font-size: var(--meridian-text-12);
+}
+
+.meridian-input-ask__free-text .meridian-input-ask__field {
   resize: vertical;
 }
 
-/*
- * A number question's field: the box wears the form's input edge and holds the number with its
- * unit inside, after it.
- */
+.meridian-input-ask__choices + .meridian-input-ask__free-text .meridian-input-ask__field {
+  border-style: dashed;
+  background: transparent;
+}
+
+.meridian-input-ask__field:focus-within {
+  outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+  outline-offset: 0;
+}
+
+/* The number and its unit share the input's edge. */
 .meridian-input-ask__number {
   align-items: flex-start;
 }
 
 .meridian-input-ask__number-box {
+  box-sizing: border-box;
+  max-inline-size: 100%;
   display: flex;
   align-items: baseline;
   gap: var(--meridian-space-1);
@@ -106,7 +218,7 @@
 
 .meridian-input-ask__number-input {
   flex: 1;
-  min-width: 0;
+  min-inline-size: 0;
   padding: 0;
   border: none;
   background: none;
@@ -118,78 +230,10 @@
   color: var(--meridian-text-muted);
 }
 
-/* Text the number field cannot read, refused under it. */
 .meridian-input-ask__issue {
   margin: 0;
-  color: var(--meridian-text);
+  color: var(--meridian-red-text);
   font-size: var(--meridian-text-xs);
-  font-weight: 600;
-}
-
-.meridian-input-ask__headline,
-.meridian-input-ask__actions,
-.meridian-input-ask__choices {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-  flex-wrap: wrap;
-}
-.meridian-input-ask__fields {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-.meridian-input-ask__fields:disabled {
-  opacity: 0.55;
-}
-.meridian-input-ask__actions {
-  justify-content: flex-end;
-}
-.meridian-input-ask__eyebrow {
-  font-size: var(--meridian-text-xs);
-  text-transform: uppercase;
-}
-.meridian-input-ask__header {
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-  min-width: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  overflow: hidden;
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-sm);
-  padding-inline: var(--meridian-space-1);
-}
-.meridian-input-ask__options,
-.meridian-input-ask__preview {
-  min-width: 0;
-  flex: 1;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.meridian-input-ask__option kbd {
-  margin-inline-start: auto;
-}
-.meridian-input-ask__radio,
-.meridian-input-ask__box {
-  width: 1em;
-  height: 1em;
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-sm);
-}
-.meridian-input-ask__radio {
-  border-radius: 50%;
-}
-.meridian-input-ask__option[aria-pressed="true"]
-  :is(.meridian-input-ask__box, .meridian-input-ask__radio) {
-  background: var(--meridian-accent);
-}
-.meridian-input-ask__choices + .meridian-input-ask__free-text .meridian-input-ask__field {
-  border-style: dashed;
 }
 
 .meridian-input-ask__address {
@@ -199,4 +243,15 @@
 
 .meridian-input-ask__address strong {
   color: var(--meridian-text);
+}
+
+.meridian-input-ask__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--meridian-space-3);
+  font-size: var(--meridian-text-xs);
+  font-weight: 500;
+  --meridian-clickable-word-color: var(--meridian-text-muted);
 }

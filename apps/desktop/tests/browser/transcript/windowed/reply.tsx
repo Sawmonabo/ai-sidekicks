@@ -6,7 +6,7 @@ import { act, render } from "@testing-library/react";
 import { useState } from "react";
 import { onTestFinished, vi } from "vitest";
 
-import { liveBridgeWrapper } from "../../../helpers/app/frame-fixtures.js";
+import { liveBridgeWrapper, withAnnouncer } from "../../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../../helpers/app/harness.js";
 import { crossMacrotaskBoundary } from "../../../helpers/macrotask-boundary.js";
 import { PaintedFrameReader } from "../painted-frames.js";
@@ -207,7 +207,7 @@ export async function mountBodies(
   });
   const handle: BodiesHandle = {};
   const drawnSources = new DrawnWindowSources();
-  const Wrapper = liveBridgeWrapper();
+  const Wrapper = withAnnouncer(liveBridgeWrapper());
 
   // One reader for each body, as each row's preparation holds its own.
   const windowedBlocks = bodyBlocksForTest();

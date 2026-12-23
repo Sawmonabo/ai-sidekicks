@@ -17,6 +17,9 @@ import {
 
 /** Screens the reader wheels each way: far enough that the window lets its head go. */
 const SCREEN_COUNT = 15;
+/** Leave the top call in view even when a run header and the jump control share the screen. */
+const TURN_PX = (FEED_HEIGHT_PX * 5) / 6;
+const TURN_COUNT = (SCREEN_COUNT * FEED_HEIGHT_PX) / TURN_PX;
 /** The case scrolls forty-five screens one real-time gesture at a time, past the default. */
 const CASE_TIMEOUT_MS = 60_000;
 
@@ -50,17 +53,17 @@ function shiftOf(scroller: HTMLElement, position: number, fromTopPx: number): nu
 }
 
 /**
- * Wheels one screen toward the head, checking every row on screen moved by exactly the turn and
+ * Wheels toward the head, checking every row on screen moved by exactly the turn and
  * that a sampled row stood only before it or after it on every frame and change; answers whether
  * the list's height changed, which a take-back at the head does.
  */
 async function turnTowardHead(scroller: HTMLElement, turn: string): Promise<boolean> {
   const before = rowTopsOnScreen(scroller);
   const scrollHeightBeforePx = scroller.scrollHeight;
-  // A row the turn leaves on screen, so it is drawn on every frame: one crossing the box's top.
+  // A row the turn leaves on screen, so it is drawn on every frame.
   const [referencePosition, referenceTopPx] =
-    [...before].find(([, topPx]) => topPx + FEED_HEIGHT_PX < scroller.clientHeight) ??
-    expect.fail("a row crosses the box's top");
+    [...before].find(([, topPx]) => topPx + TURN_PX < scroller.clientHeight) ??
+    expect.fail("a call is visible across the wheel turn");
   const seenShifts = new Set<number | undefined>();
   const sample = (): void => {
     seenShifts.add(shiftOf(scroller, referencePosition, referenceTopPx));
@@ -80,7 +83,7 @@ async function turnTowardHead(scroller: HTMLElement, turn: string): Promise<bool
     attributes: true,
     attributeFilter: ["style"],
   });
-  await userEvent.wheel(scroller, { delta: { y: -FEED_HEIGHT_PX } });
+  await userEvent.wheel(scroller, { delta: { y: -TURN_PX } });
   await endGesture(scroller);
   isSampling = false;
   changes.disconnect();
@@ -95,12 +98,11 @@ async function turnTowardHead(scroller: HTMLElement, turn: string): Promise<bool
     turn,
     isAnyRowStillOnScreen: true,
   });
-  const strayRowShifts = shifts.filter((shift) => !isWithinGrain(shift, FEED_HEIGHT_PX));
+  const strayRowShifts = shifts.filter((shift) => !isWithinGrain(shift, TURN_PX));
   expect({ turn, strayRowShifts }).toEqual({ turn, strayRowShifts: [] });
   // Before the turn and after it, never between, never gone.
   const strayShifts = [...seenShifts].filter(
-    (shift) =>
-      shift === undefined || !(isWithinGrain(shift, 0) || isWithinGrain(shift, FEED_HEIGHT_PX)),
+    (shift) => shift === undefined || !(isWithinGrain(shift, 0) || isWithinGrain(shift, TURN_PX)),
   );
   expect({ turn, strayShifts }).toEqual({ turn, strayShifts: [] });
   return scroller.scrollHeight !== scrollHeightBeforePx;
@@ -114,20 +116,20 @@ describe("reading back over a window that takes rows back at its head", () => {
       const { scroller, historyReads } = await mountLongToolHistory();
       let headTakeBackCount = 0;
       // From the tail the session opens at, back through pages its history serves.
-      for (let screen = 0; screen < SCREEN_COUNT; screen += 1) {
-        if (await turnTowardHead(scroller, `first read back, screen ${String(screen)}`)) {
+      for (let turn = 0; turn < TURN_COUNT; turn += 1) {
+        if (await turnTowardHead(scroller, `first read back, turn ${String(turn)}`)) {
           headTakeBackCount += 1;
         }
       }
       const readsOnTheWayUp = historyReads.length;
       expect(readsOnTheWayUp).toBeGreaterThan(0);
       // Down again, so the window lets its head go, then back over it.
-      for (let screen = 0; screen < SCREEN_COUNT; screen += 1) {
-        await userEvent.wheel(scroller, { delta: { y: FEED_HEIGHT_PX } });
+      for (let turn = 0; turn < TURN_COUNT; turn += 1) {
+        await userEvent.wheel(scroller, { delta: { y: TURN_PX } });
         await endGesture(scroller);
       }
-      for (let screen = 0; screen < SCREEN_COUNT; screen += 1) {
-        if (await turnTowardHead(scroller, `second read back, screen ${String(screen)}`)) {
+      for (let turn = 0; turn < TURN_COUNT; turn += 1) {
+        if (await turnTowardHead(scroller, `second read back, turn ${String(turn)}`)) {
           headTakeBackCount += 1;
         }
       }

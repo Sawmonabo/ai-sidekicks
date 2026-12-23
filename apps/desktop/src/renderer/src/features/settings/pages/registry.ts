@@ -242,7 +242,7 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         "sandbox",
         "shared shell",
       ],
-      note: "Manage accounts and approvals. Sign-ins stay on this computer.",
+      note: "Manage provider commands, accounts and approvals. Sign-ins stay on this computer.",
       body: () => import("./providers/body.js"),
     },
     {

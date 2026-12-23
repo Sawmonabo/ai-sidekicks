@@ -1,0 +1,47 @@
+.meridian-transcript-user-message,
+.meridian-transcript-user-message__files {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+}
+
+.meridian-transcript-user-message__line {
+  display: flex;
+  max-inline-size: 100%;
+  gap: var(--meridian-space-2);
+  align-items: flex-start;
+}
+
+/* Keep a full-width paste inside the column even when it has a drag handle. */
+.meridian-transcript-user-message__bubble {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border: 1px solid color-mix(in oklch, var(--meridian-accent) 20%, transparent);
+  border-radius: var(--meridian-radius-lg);
+  border-end-end-radius: var(--meridian-radius-sm);
+  background: color-mix(in oklch, var(--meridian-accent) 12%, transparent);
+  background-clip: padding-box;
+}
+
+.meridian-transcript-user-message__bubble[data-waiting="true"] {
+  border-color: var(--meridian-edge-strong);
+  background: transparent;
+  color: var(--meridian-text-faint);
+}
+
+.meridian-transcript-user-message__grip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  block-size: 1lh;
+  margin-block-start: var(--meridian-space-2);
+}
+
+.meridian-transcript-user-message__grip:empty {
+  display: none;
+}

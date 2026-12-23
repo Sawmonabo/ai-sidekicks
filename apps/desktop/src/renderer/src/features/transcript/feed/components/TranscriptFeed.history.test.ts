@@ -114,7 +114,7 @@ function firstRowOnScreen(
 
 describe("the transcript feed — reading earlier history", () => {
   it("reads one stretch near the top per gesture, holding the row being read", async () => {
-    withLaidOutViewport({ content: "laid-out" });
+    withLaidOutViewport({ content: "laid-out", heightPx: 800 });
     const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const log = scriptedTranscriptLog(DAEMON_LOG_ROWS);
     const headIndex = DAEMON_LOG_ROWS - WINDOW_ROWS - 1;
@@ -186,7 +186,7 @@ describe("the transcript feed — reading earlier history", () => {
   });
 
   it("reads before the head on `Load earlier` and `Try again`, then leaves", async () => {
-    withLaidOutViewport({ content: "laid-out" });
+    withLaidOutViewport({ content: "laid-out", heightPx: 800 });
     // Ten rows lie before the head: the first stretch reads them all and ends the history.
     const headIndex = 9;
     const log = scriptedTranscriptLog(headIndex + 1 + WINDOW_ROWS);
@@ -227,7 +227,7 @@ describe("the transcript feed — reading earlier history", () => {
 
 describe("the transcript feed — a session off screen", () => {
   it("keeps its newest rows off screen and reads the rest back when the reader returns", async () => {
-    withLaidOutViewport({ content: "laid-out" });
+    withLaidOutViewport({ content: "laid-out", heightPx: 800 });
     const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const log = scriptedTranscriptLog(READ_THROUGH + 1);
     // Every `transcript.read` waits until the case lets it land, so the stream can deliver rows

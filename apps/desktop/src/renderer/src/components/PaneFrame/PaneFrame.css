@@ -91,3 +91,11 @@
   overflow: auto;
   overscroll-behavior-y: contain;
 }
+
+.meridian-pane--transcript {
+  background: transparent;
+}
+
+.meridian-pane--transcript > .meridian-pane__body {
+  overflow: clip;
+}

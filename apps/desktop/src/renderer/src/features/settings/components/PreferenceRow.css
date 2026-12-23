@@ -1,16 +1,11 @@
-/* The preference row's frame, label and changed mark around its switch or choice; its lines take
- * the shared row-line class from `settings-page.css`. */
-
-/* --- One preference row -------------------------------------------------- */
-
 .meridian-settings-row {
   /* A failed read's strip drawn in the control's place sits on the label's line. */
   --meridian-refusal-inline-margin-block-start: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: var(--meridian-settings-row-wrap, nowrap);
-  gap: var(--meridian-space-4);
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2) var(--meridian-space-4);
   min-width: 0;
 }
 
@@ -19,29 +14,45 @@
   border-block-start: 1px solid var(--meridian-edge);
 }
 
-/* Let the label wrap before the selection is clipped. In a very narrow pane, stack them. */
-.meridian-settings-row:has(> .meridian-settings-row__choice) {
-  flex-wrap: wrap;
-  row-gap: var(--meridian-space-2);
-}
-
-.meridian-settings-row:has(> .meridian-settings-row__choice) > .meridian-settings-row__text {
-  flex: 1 1 22ch;
-}
-
 .meridian-settings-row__choice {
   flex: none;
+  field-sizing: content;
+  max-inline-size: 100%;
+  min-inline-size: min(16ch, 100%);
+  cursor: pointer;
+}
+
+.meridian-settings-row__choice:disabled {
+  cursor: default;
+}
+
+.meridian-settings-row input {
+  box-sizing: border-box;
   max-inline-size: 100%;
   min-inline-size: 0;
 }
 
+.meridian-settings-row__limit {
+  inline-size: min(16ch, 100%);
+}
+
+.meridian-settings-row__limit input {
+  inline-size: 100%;
+}
+
 .meridian-settings-row__text {
   display: flex;
+  flex: 1 1 22ch;
   flex-direction: column;
   gap: var(--meridian-space-1);
   min-width: 0;
-  max-width: 56ch;
+  max-inline-size: 56ch;
   overflow-wrap: anywhere;
+}
+
+/* Keep a switch beside its label even when wider controls need a line of their own. */
+.meridian-settings-row:has(> [role="switch"]) > .meridian-settings-row__text {
+  flex-basis: 0;
 }
 
 /* The label and, while the value is not its default, the changed mark after it. */
@@ -60,7 +71,7 @@
 .meridian-settings-row__label {
   color: var(--meridian-text);
   font-family: var(--meridian-settings-row-label-font, inherit);
-  font-size: var(--meridian-settings-row-label-size, var(--meridian-text-md));
+  font-size: var(--meridian-settings-row-label-size, var(--meridian-text-sm));
 }
 
 /* Only a label tied to a drawn control takes a press; a row whose control is not drawn does not. */

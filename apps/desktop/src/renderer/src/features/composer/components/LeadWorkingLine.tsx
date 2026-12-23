@@ -1,19 +1,26 @@
-import { useContext, useMemo, useState, useSyncExternalStore } from "react";
+import { useContext, useMemo, useSyncExternalStore } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
-import { childActivityWords, runningChildrenWords } from "#renderer/lib/child-run-words.js";
+import { childActivityWords } from "#renderer/lib/child-run-words.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import {
   createChildRunLinks,
   readChildRunLinks,
 } from "#renderer/services/daemon/child-run-links.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
+import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
+import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import {
@@ -58,6 +65,18 @@ export function LeadWorkingLine(
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const run = leadRunOf(target, runs);
+  const { sentMessages } = sessionStore;
+  const isSending = useSyncExternalStore(sentMessages.subscribe, () =>
+    sentMessages
+      .snapshot()
+      .some(
+        (entry) =>
+          entry.kind === "sent" &&
+          !entry.isReported &&
+          entry.failedCopy === undefined &&
+          entry.editOf === undefined,
+      ),
+  );
   const providerSwitch = useContext(ComposerLeadContext)?.providerSwitch;
   const controls = runControlCommandRows(run);
   const compacting = useSyncExternalStore(
@@ -71,54 +90,87 @@ export function LeadWorkingLine(
   const children = usePushDrivenRead(links);
   const liveChildren = children.kind === "loaded" ? children.value.counts.live : 0;
   const frozen =
-    run === undefined && children.kind === "loaded" ? children.value.interruptedLead : undefined;
-  // Keep the same run mounted while the tree catches up to its interruption.
+    run === undefined && !isSending && children.kind === "loaded"
+      ? children.value.interruptedLead
+      : undefined;
+  // Keep the turn clock and its last token reading mounted while the tree catches up.
   const stopped =
-    run === undefined && frozen === undefined && liveChildren > 0 && target.agentId !== undefined
+    run === undefined && frozen === undefined && !isSending && target.agentId !== undefined
       ? runForControls(resolveAddressedRun(runs, target.agentId, true))
       : undefined;
   const shown =
     run ?? stopped ?? (frozen && { runId: frozen.runId, state: "interrupted" as const });
   const body = shown === undefined ? undefined : runs[shown.runId]?.body;
+  const turnId = readWireString(body?.["providerTurnId"]);
+  const startedAt = frozen?.startedAt ?? readWireString(body?.["turnStartedAt"]);
+  const canInterruptEverything = shown?.state === "interrupted" && liveChildren > 0;
+  const controlRun = run ?? (canInterruptEverything ? shown : undefined);
+  const { value: failure, publish: setFailure } = useSubjectScopedState<string | undefined>(
+    sessionStore,
+    controlRun === undefined
+      ? undefined
+      : structuralKey([controlRun.runId, controlRun.state, turnId ?? "", startedAt ?? ""]),
+    () => undefined,
+  );
   const everything = useInterruptEverything(
     bridge,
     sessionStore,
     run !== undefined || liveChildren > 0,
   );
+  const directory = useSessionDirectory(
+    sessionDirectoryFeedFor(bridge),
+    everything.failures.length > 0,
+  );
   const rows = useContext(RunningCommandsContext)?.rows;
   const running = rows?.findLast(
     ({ command }) => command.runId === run?.runId && command.waitingInForeground,
   );
-  const [failure, setFailure] = useState<Refusal>();
   const step = useSessionStore(sessionStore, (state) =>
     shown === undefined || frozen !== undefined
       ? undefined
       : selectTranscript(state).findLast(
           (event) =>
-            (event.kind === "agent.turn.started" || event.kind === "agent.toolCall.invoked") &&
-            event.payload?.["runId"] === shown.runId,
+            event.payload?.["runId"] === shown.runId &&
+            (event.kind === "agent.turn.started" ||
+              event.kind === "agent.toolCall.invoked" ||
+              (event.kind === "agent.toolCall.completed" &&
+                payloadOf(event, "agent.toolCall.completed")?.action !== undefined)),
         ),
   );
   const action =
     step?.kind === "agent.toolCall.invoked"
       ? payloadOf(step, "agent.toolCall.invoked")?.action
-      : frozen?.activity;
+      : step?.kind === "agent.toolCall.completed"
+        ? payloadOf(step, "agent.toolCall.completed")?.action
+        : frozen?.activity;
   const words = childActivityWords(action ?? null);
+  const isThinking = useSessionStore(sessionStore, (state) => {
+    if (run?.state !== "running" || !words || compacting || running) return false;
+    const last = selectTranscript(state).findLast(
+      (event) =>
+        event.payload?.["runId"] === run.runId &&
+        (event.kind === "agent.thinking.updated" ||
+          event.kind === "agent.message.sent" ||
+          event.kind === "agent.toolCall.invoked"),
+    );
+    const content = last?.kind === "agent.thinking.updated" ? last.content : undefined;
+    return (
+      content?.status === "available" &&
+      content.body instanceof StreamedText &&
+      !content.body.isComplete
+    );
+  });
   const activity = compacting
     ? "Compacting…"
     : shown === undefined
-      ? undefined
-      : shown.state === "starting" || shown.state === "queued"
+      ? isSending
         ? "Sending…"
-        : shown.state === "waitingForApproval"
-          ? "Waiting for approval"
-          : shown.state === "waitingForInput"
-            ? "Waiting for an answer"
-            : running !== undefined
-              ? "Running " + running.command.name
-              : words === undefined
-                ? "Thinking"
-                : words.slice(0, 1).toUpperCase() + words.slice(1);
+        : undefined
+      : running !== undefined
+        ? "Running " + running.command.name
+        : words === undefined
+          ? "Thinking"
+          : words.slice(0, 1).toUpperCase() + words.slice(1);
   if (
     stage === "answered" &&
     question === undefined &&
@@ -126,7 +178,6 @@ export function LeadWorkingLine(
     warnings.length === 0 &&
     providerSwitch === undefined &&
     activity === undefined &&
-    liveChildren === 0 &&
     failure === undefined &&
     everything.failures.length === 0 &&
     !rows?.length
@@ -154,35 +205,55 @@ export function LeadWorkingLine(
         runId={shown?.runId}
         state={shown?.state}
         activity={activity}
+        isThinking={isThinking}
         switchingTo={providerSwitch?.name}
-        turnId={readWireString(body?.["providerTurnId"])}
-        startedAt={frozen?.startedAt ?? readWireString(body?.["turnStartedAt"])}
+        turnId={turnId}
+        startedAt={startedAt}
         stoppedAt={frozen?.interruptedAt ?? readWireString(body?.["stateChangedAt"])}
         tokensReceived={frozen?.tokensReceived}
+        liveChildren={liveChildren}
+        controls={controls.map((row) => ({
+          control: row.control,
+          disabled:
+            (providerSwitch !== undefined &&
+              (providerSwitch.interrupt === undefined || providerSwitch.isWriting)) ||
+            dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control)),
+          press: () => {
+            setFailure(undefined);
+            void dispatchRunControlCommand(row, { run, dispatchState }).catch((reason: unknown) =>
+              setFailure(refusedActWords(row.control, coerceToRefusal(reason, "lead-control"))),
+            );
+          },
+        }))}
       >
-        {run === undefined && liveChildren > 0 ? (
-          <>
-            <span>{runningChildrenWords(liveChildren)}</span>
+        {canInterruptEverything ? (
+          <HoverLabel text={everything.title} textRole="description">
             <button
-              className="meridian-running-list__action"
+              className="meridian-clickable-word"
               type="button"
-              title={everything.title}
               disabled={everything.busy}
               onClick={() => {
                 setFailure(undefined);
                 void everything
                   .stop()
-                  .catch((reason: unknown) => setFailure(coerceToRefusal(reason, "lead-control")));
+                  .catch((reason: unknown) =>
+                    setFailure(
+                      refusedActWords(
+                        "interrupt everything",
+                        coerceToRefusal(reason, "lead-control"),
+                      ),
+                    ),
+                  );
               }}
             >
               Interrupt everything
             </button>
-          </>
+          </HoverLabel>
         ) : null}
         {providerSwitch?.interrupt !== undefined &&
         controls.some((row) => row.control === "interrupt") ? (
           <button
-            className="meridian-running-list__action"
+            className="meridian-clickable-word"
             type="button"
             disabled={providerSwitch.isWriting || dispatchState.inFlightKeys.size > 0}
             onClick={providerSwitch.interrupt}
@@ -190,40 +261,30 @@ export function LeadWorkingLine(
             Interrupt and switch
           </button>
         ) : null}
-        {controls.map((row) => {
-          const interrupt = row.control === "interrupt";
-          return (
-            <button
-              key={row.control}
-              className="meridian-running-list__action"
-              type="button"
-              aria-pressed={
-                interrupt ? undefined : run?.state === "pausing" || run?.state === "paused"
-              }
-              disabled={
-                (providerSwitch !== undefined &&
-                  (providerSwitch.interrupt === undefined || providerSwitch.isWriting)) ||
-                dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control))
-              }
-              onClick={() => {
-                setFailure(undefined);
-                void dispatchRunControlCommand(row, { run, dispatchState }).catch(
-                  (reason: unknown) => setFailure(coerceToRefusal(reason, "lead-control")),
-                );
-              }}
-            >
-              {interrupt ? "Interrupt" : "Pause"}
-            </button>
-          );
-        })}
       </WorkingLine>
-      {failure === undefined ? null : <InlineRefusal {...failure} />}
-      {everything.failures.map((outcome) => (
-        <div role="alert" key={outcome.sessionId}>
-          {outcome.sessionId === sessionStore.sessionId ? "Interrupt" : outcome.sessionId} ·{" "}
-          {outcome.failure}
-        </div>
-      ))}
+      {failure === undefined ? null : (
+        <AnnouncedLine
+          element="div"
+          className="meridian-composer-control-failure"
+          politeness="assertive"
+          words={failure}
+        />
+      )}
+      {everything.failures.map((outcome) => {
+        const name =
+          outcome.sessionId === sessionStore.sessionId
+            ? undefined
+            : listedSessionName(directory, outcome.sessionId);
+        return (
+          <AnnouncedLine
+            key={outcome.sessionId}
+            element="div"
+            className="meridian-composer-control-failure"
+            politeness="assertive"
+            words={["Couldn't interrupt", name, outcome.failure].filter(Boolean).join(" · ")}
+          />
+        );
+      })}
     </>
   );
 }

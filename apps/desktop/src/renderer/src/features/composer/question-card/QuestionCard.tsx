@@ -7,6 +7,8 @@ import type {
   QuestionResolveRequest,
 } from "@ai-sidekicks/contracts/question";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import {
   useQuestionDrafts,
   type QuestionDraft,
@@ -83,14 +85,22 @@ export function AnswerRows({
                 <span
                   aria-hidden="true"
                   className={several ? "meridian-input-ask__box" : "meridian-input-ask__radio"}
-                />
-                <span>
-                  {label}
-                  {label !== row.label ? " · Recommended" : null}
+                >
+                  {several && row.isPressed ? <Glyph name="check" size={GLYPH_SIZE_ROW} /> : null}
                 </span>
-                {row.description === undefined ? null : (
-                  <span className="meridian-input-ask__option-description">{row.description}</span>
-                )}
+                <span className="meridian-composer-answer">
+                  <span>
+                    {label}
+                    {label !== row.label ? (
+                      <span className="meridian-composer-answer__recommended"> · Recommended</span>
+                    ) : null}
+                  </span>
+                  {row.description === undefined ? null : (
+                    <span className="meridian-input-ask__option-description">
+                      {row.description}
+                    </span>
+                  )}
+                </span>
                 {index < 9 ? <kbd aria-hidden="true">{index + 1}</kbd> : null}
               </button>
             </li>
@@ -209,7 +219,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   return (
     <form
       ref={form}
-      className="meridian-input-ask"
+      className="meridian-composer-prompt meridian-input-ask"
       noValidate
       onKeyDown={keyDown}
       onSubmit={(event) => {
@@ -217,9 +227,9 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
         advance(false);
       }}
     >
-      <QuestionHeader header={current.header}>
+      <QuestionHeader header={current.header} title={current.text}>
         {isTool || questions.length === 1 ? null : (
-          <span>
+          <span className="meridian-composer-prompt__page">
             {page + 1} of {questions.length}
           </span>
         )}
@@ -233,7 +243,9 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
           if (draft === undefined || (!isTool && index !== page)) return null;
           return (
             <section key={index} className="meridian-input-ask__question">
-              <p className="meridian-input-ask__prompt">{prompt.text}</p>
+              {isTool && index > 0 ? (
+                <h3 className="meridian-composer-prompt__title">{prompt.text}</h3>
+              ) : null}
               {prompt.description === undefined ? null : (
                 <p className="meridian-input-ask__heading">{prompt.description}</p>
               )}
@@ -292,7 +304,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
           )}
           <button
             type="submit"
-            className="meridian-action-button meridian-action-button--regular meridian-accent-fill"
+            className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
             disabled={!canContinue}
           >
             {isTool ? "Accept" : isLast ? "Answer" : "Next"}
@@ -360,6 +372,7 @@ function AnswerFields(props: {
           />
           {hasOptions && prompt.required !== undefined ? null : (
             <TypedAnswerField
+              isAlternative={hasOptions}
               label={hasOptions ? "Something else…" : prompt.text}
               placeholder={prompt.placeholder ?? (hasOptions ? "Something else…" : undefined)}
               draft={draft.typedText}

@@ -105,10 +105,7 @@ export interface ShellStream {
   readonly scope: "shell";
 }
 
-/**
- * A stream of a session's agents: the list, then each agent as it changes. It carries no
- * session-event kind, and the fixture scripts no agent, so it delivers nothing there.
- */
+/** A session's agent list, then each agent as it changes. It carries no session events. */
 export interface SessionAgentsStream {
   readonly scope: "session-agents";
 }
@@ -122,18 +119,14 @@ export interface SessionDraftStream {
 }
 
 /**
- * A stream of what the composer offers and aims at: the skills, a session's running commands, or
- * its tool servers.
- * It carries no session-event kind, and the fixture scripts neither, so it delivers nothing there.
+ * A stream the composer reads outside the session log, such as the turn's usage, available
+ * skills or running commands.
  */
 export interface ComposerOfferStream {
   readonly scope: "composer-offers";
 }
 
-/**
- * A session's context reading and live inbox addresses. The stream carries no session-event
- * kind, and the fixture scripts no updates.
- */
+/** A session's context reading and live inbox addresses, separate from the session log. */
 export interface SessionContextStream {
   readonly scope: "session-context";
 }

@@ -25,7 +25,7 @@ export function RunningCommandList(props: {
         />
       ))}
       {props.childRunId === undefined ? (
-        <button className="meridian-running-list__action" type="button" onClick={props.stopAll}>
+        <button className="meridian-clickable-word" type="button" onClick={props.stopAll}>
           Stop all commands
         </button>
       ) : null}

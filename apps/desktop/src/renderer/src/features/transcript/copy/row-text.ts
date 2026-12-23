@@ -1,9 +1,7 @@
-import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
 // A whole row's text, read from the source the row is drawn from rather than from its drawing, so
 // a selection copies the rows the window let go between its ends. Each kind gives what its card
-// draws: a message row its body alone; a tool row and a system message their author, time and
-// line, as their layout lays them out, a system message with any last lines a process printed
-// under it and its summary while it is open; a run group header its line.
+// draws: a message its body, a tool its word, input and result, a system message its time and
+// line with any last lines a process printed and its summary while open, a group header its line.
 //   - A reply's body is its live lane, else what it drew while the log held it, else the body the
 //     log stores for it; an open tool row's output is its live lane, else its stored body.
 //   - A body the log holds as its size alone is copied whole, as a copy reads it in full before it
@@ -14,7 +12,7 @@ import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
 //     reasoning recorded, even when its newest three lines alone are drawn.
 
 import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
-import { formatClockTime, formatWireString } from "#renderer/lib/wire/figures.js";
+import { formatClockTime, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { type RowRevealContextValue } from "../reveal/components/RowRevealProvider.js";
@@ -22,9 +20,16 @@ import { publishedTextOf, type PublishedText } from "#renderer/lib/text/publishe
 import { withoutResidualEscapesInPieces } from "../rows/ansi/escape-sequences.js";
 import { UNREAD_BODY_TITLE } from "../rows/bodies/MachineBody.js";
 import { UNAVAILABLE_BODY_TITLE } from "../rows/bodies/UnavailableBody.js";
-import { describeRowKind, classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
+import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
-import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
+import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
+import {
+  holdsToolInput,
+  isShortToolOutput,
+  toolResultLine,
+  toolRowHeadingOf,
+  toolRowHeadingText,
+} from "../rows/tool-heading.js";
 import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
@@ -153,12 +158,12 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
   }
   const systemMessage = transcriptWindow.systemMessageByRowId.get(row.id);
   if (systemMessage !== undefined) {
-    return plainPart([
-      clockTimeOf(systemMessage.timestamp, sources),
-      // The last lines a dead provider process printed, and an open summary, are part of the row
-      // as it is drawn.
-      ...systemMessageLinesOf(systemMessage, sources.openedSummaryRowIds.has(row.id)),
-    ]);
+    const [label, ...details] = systemMessageLinesOf(
+      systemMessage,
+      sources.openedSummaryRowIds.has(row.id),
+    );
+    const time = formatClockTime(systemMessage.timestamp, sources.clockLocale, "minute");
+    return plainPart([[label, time].join(" "), ...details]);
   }
   switch (classifyTranscriptRow(row)?.kind) {
     case "plan": {
@@ -197,29 +202,44 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
 }
 
 /**
- * A tool row's author, time and line, and its open output in pieces below them: at once, or once
- * a long output is stripped of its escape sequences in slices.
+ * The tool line and its result, with a long output stripped of its escape sequences in slices.
  */
 function readToolRowText(
   row: ProjectedTranscriptRow,
   sources: RowTextSources,
 ): SelectedPart | Promise<SelectedPart> {
   if (row.sessionTool !== undefined) {
-    const { word, subject, result, body, files } = sessionToolReading(row);
+    const { word, subject, result, failed, body, files } = sessionToolReading(
+      row,
+      false,
+      sources.clockLocale,
+    );
+    const { durationMs } = row.sessionTool;
     const open = sessionToolOpen(row, sources.densityOf(row.id) === "collapsed");
-    return plainPart([
-      [word, subject].join(" ").trim(),
-      ...(result === "" ? [] : [result]),
-      ...(open ? [body, ...files] : []),
-    ]);
+    const elapsed = durationMs === undefined ? undefined : formatToolDuration(durationMs);
+    return plainPart(
+      [
+        [word, subject, failed ? "Failed" : undefined, elapsed].filter(Boolean).join(" "),
+        result,
+        ...(open ? [body, ...files] : []),
+      ].filter(Boolean),
+    );
   }
-  const heading = [
-    row.actor ?? describeRowKind("tool-call").label,
-    clockTimeOf(row.timestamp, sources),
-    toolRowHeadingText(toolRowHeadingOf(row)),
-  ].join("\n");
+  const reading = toolRowHeadingOf(row);
+  const line = toolRowHeadingText(reading);
   const body = rowBodyOf(row, sources);
-  if (body === undefined) {
+  const live = sources.reveal.publishedTextFor(row.id);
+  const stored = holdsToolInput(row) || reading.patchCall ? undefined : storedBodyOf(row.content);
+  const summary =
+    body === undefined || reading.failed || reading.outcome !== undefined
+      ? toolResultLine(reading, live ?? stored)
+      : "";
+  const result = [reading.exit, summary].filter(Boolean).join(" ");
+  const heading = result ? line + "\n" + result : line;
+  if (
+    body === undefined ||
+    (reading.failed && !reading.outcome && !live && stored && isShortToolOutput(stored))
+  ) {
     return { flavor: "text", text: heading };
   }
   const partOf = (output: PiecedText): SelectedPart => ({
@@ -233,11 +253,6 @@ function readToolRowText(
 /** Lines of plain text, each on a line of its own, as a row's blocks are read. */
 function plainPart(lines: readonly string[]): SelectedPart {
   return { flavor: "text", text: lines.join("\n") };
-}
-
-/** A row's time as its layout draws it. */
-function clockTimeOf(timestamp: string, sources: RowTextSources): string {
-  return formatWireString(formatClockTime(timestamp, sources.clockLocale));
 }
 
 /**
@@ -260,8 +275,9 @@ function rowBodyOf(row: ProjectedTranscriptRow, sources: RowBodySources): RowBod
         : { from: "drawing", text: drawn.text, flavor: drawn.flavor };
     }
     case "tool-call": {
-      if (row.sessionTool !== undefined) return undefined;
+      if (row.sessionTool || row.toolDecision || toolRowHeadingOf(row).patchCall) return undefined;
       const liveText = sources.reveal.publishedTextFor(row.id);
+      if (!liveText && holdsToolInput(row)) return undefined;
       const isOpen =
         isFoldableCall(row, liveText !== undefined) && sources.densityOf(row.id) === "expanded";
       return !isOpen

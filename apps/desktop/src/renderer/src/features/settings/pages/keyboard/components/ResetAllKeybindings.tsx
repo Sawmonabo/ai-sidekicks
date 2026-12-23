@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { describeShippedChords } from "./KeybindingRowBody.js";
 import type { KeybindingRow } from "../keybinding-map.js";
@@ -12,37 +11,26 @@ export interface ResetAllKeybindingsProps {
   readonly onResetAll: () => void;
 }
 
-/**
- * The bulk reset: what it would restore, then the control that restores it.
- *
- * Renders the "nothing to reset" empty state itself so "is anything changed" is answered in one
- * place.
- */
+/** Names what a bulk reset restores and replaces the button when nothing has changed. */
 export function ResetAllKeybindings(props: ResetAllKeybindingsProps): ReactNode {
-  if (props.changedRows.length === 0) {
-    return (
-      <Nothing kind="empty" placement="inline" title="Every chord is the one the app ships." />
-    );
-  }
+  const count = props.changedRows.length;
+  const label = `Reset all ${formatCount(count)} changed ${count === 1 ? "shortcut" : "shortcuts"}`;
   return (
-    <div>
-      <button
-        type="button"
-        className={
-          "meridian-keymap__reset-all meridian-action-button meridian-action-button--compact"
-        }
-        aria-label={
-          `Reset all ${formatCount(props.changedRows.length)} changed ` +
-          `${props.changedRows.length === 1 ? "shortcut" : "shortcuts"} to the ones the app ` +
-          `ships: ${props.changedRows
+    <div className="meridian-keymap__reset-all">
+      {count === 0 ? (
+        <p className="meridian-keymap__empty">Every chord is the one the app ships.</p>
+      ) : (
+        <button
+          type="button"
+          className="meridian-action-button meridian-settings-page__action"
+          aria-label={`${label} to the ones the app ships: ${props.changedRows
             .map((row) => `${row.title} to ${describeShippedChords(row.shippedChords)}`)
-            .join("; ")}`
-        }
-        onClick={props.onResetAll}
-      >
-        Reset all {formatCount(props.changedRows.length)} changed{" "}
-        {props.changedRows.length === 1 ? "shortcut" : "shortcuts"}
-      </button>
+            .join("; ")}`}
+          onClick={props.onResetAll}
+        >
+          {label}
+        </button>
+      )}
     </div>
   );
 }

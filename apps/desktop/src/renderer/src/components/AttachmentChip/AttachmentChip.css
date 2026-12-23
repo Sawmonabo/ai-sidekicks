@@ -1,25 +1,60 @@
 .meridian-attachment-chip {
-  display: flex;
-  flex-wrap: wrap;
+  box-sizing: border-box;
+  display: inline-flex;
+  max-inline-size: 100%;
+  min-block-size: var(--meridian-space-5);
   gap: var(--meridian-space-1);
-  align-items: baseline;
+  align-items: center;
+  vertical-align: middle;
+  padding-inline: var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-sunken);
+  color: var(--meridian-text);
   font-size: var(--meridian-text-xs);
+  white-space: nowrap;
+  --meridian-glyph-color: var(--meridian-text-muted);
 }
 
+.meridian-attachment-chip[data-review="true"] {
+  --meridian-glyph-color: var(--meridian-accent);
+}
+
+.meridian-attachment-chip__open,
 .meridian-attachment-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
   padding: 0;
   font: inherit;
-  color: var(--meridian-text);
-  text-decoration: underline;
+  color: inherit;
   cursor: pointer;
   background: none;
   border: none;
+  border-radius: var(--meridian-radius-sm);
 }
 
 .meridian-attachment-chip__open {
-  display: inline-flex;
-  align-items: baseline;
   min-inline-size: 0;
   gap: var(--meridian-space-1);
-  font-size: inherit;
+}
+
+.meridian-attachment-chip__size {
+  color: var(--meridian-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-attachment-chip__remove {
+  --meridian-glyph-color: var(--meridian-text-muted);
+  padding-inline: var(--meridian-space-1);
+  margin-inline-end: calc(-1 * var(--meridian-space-1));
+}
+
+.meridian-attachment-chip__open:hover,
+.meridian-attachment-chip__remove:hover {
+  background: var(--meridian-hover);
+}
+
+.meridian-attachment-chip__remove:hover {
+  --meridian-glyph-color: var(--meridian-text);
 }

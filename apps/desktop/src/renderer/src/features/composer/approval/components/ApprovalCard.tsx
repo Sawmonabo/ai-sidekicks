@@ -19,6 +19,8 @@ import type {
 import { useCallback, useId, useRef, useState } from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { Chip } from "#renderer/components/Chip/Chip.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { clampedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
@@ -42,6 +44,8 @@ import "./ApprovalCard.css";
 /** One approval record, whether its answer is in flight, and how the last one was refused. */
 export interface ApprovalCardProps {
   readonly record: ApprovalProjectionRow;
+  /** The position beside the heading when several approvals are waiting. */
+  readonly position?: string | undefined;
   /** True while this record's own resolve call is in flight. */
   readonly isResolving: boolean;
   /** The refusal this record's last answer came back with, if any. */
@@ -68,7 +72,7 @@ const APPROVAL_CARD_ID_ATTRIBUTE = "data-approval-id";
 const APPROVAL_ANSWER_ATTRIBUTE = "data-approval-answer";
 
 /** The faces' shared size; each adds its own look. */
-const ANSWER_FACE_CLASS = "meridian-action-button meridian-action-button--regular";
+const ANSWER_FACE_CLASS = "meridian-action-button meridian-action-button--compact";
 
 /** `Decline`'s look: an outline marked red. */
 const DECLINE_FACE_CLASS = "meridian-action-button--outline meridian-action-button--destructive";
@@ -151,38 +155,51 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 
   return (
     <article
-      className="meridian-approval-card"
+      className="meridian-composer-prompt meridian-approval-card"
       aria-labelledby={titleId}
       // A JSX attribute name is syntax, so this spells out `APPROVAL_CARD_ID_ATTRIBUTE`.
       data-approval-id={record.id}
     >
-      <header className="meridian-approval-card__head">
-        <h3 className="meridian-approval-card__title" id={titleId}>
-          {APPROVAL_CATEGORY_LABELS[record.category]}
-        </h3>
-        <Chip
-          label={APPROVAL_STATE_LABELS[record.state]}
-          tone={APPROVAL_STATE_TONES[record.state]}
-        />
-      </header>
+      <div className="meridian-approval-card__details">
+        <header className="meridian-composer-prompt__heading">
+          <HoverLabel text={APPROVAL_STATE_LABELS[record.state]} textRole="description">
+            <span className="meridian-composer-prompt__eyebrow">Approval</span>
+          </HoverLabel>
+          {props.position === undefined ? null : (
+            <span className="meridian-composer-prompt__page">{props.position}</span>
+          )}
+          <h3
+            className="meridian-composer-prompt__title meridian-approval-card__title"
+            id={titleId}
+          >
+            {approvalTitle(record)}
+          </h3>
+          {record.state === "pending" ? null : (
+            <Chip
+              label={APPROVAL_STATE_LABELS[record.state]}
+              tone={APPROVAL_STATE_TONES[record.state]}
+            />
+          )}
+        </header>
 
-      <p className="meridian-approval-card__summary">
-        {approvalSummaryLine(record.action, props.place, props.askedBy)}
-      </p>
-      {record.reason === undefined ? null : (
-        <p className="meridian-approval-card__reason">{record.reason}</p>
-      )}
-      {record.action === undefined ? null : (
-        <AskedAbout
-          label={APPROVAL_ACTION_BLOCK_LABELS[record.action.kind]}
-          targets={record.action.targets}
-        />
-      )}
+        <p className="meridian-approval-card__summary">
+          {approvalSummaryLine(record.action, props.place, props.askedBy)}
+        </p>
+        {record.reason === undefined ? null : (
+          <p className="meridian-approval-card__reason">{record.reason}</p>
+        )}
+        {record.action === undefined ? null : (
+          <AskedAbout
+            label={APPROVAL_ACTION_BLOCK_LABELS[record.action.kind]}
+            targets={record.action.targets}
+          />
+        )}
 
-      {props.children}
+        {props.children}
+      </div>
 
       {answerable ? (
-        <>
+        <div className="meridian-approval-card__answer">
           <div
             className="meridian-approval-card__actions"
             ref={actionRowRef}
@@ -248,12 +265,37 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               }}
             />
           )}
-        </>
+        </div>
       ) : null}
 
-      {props.refusal === undefined ? null : <RefusalWithRemedy refusal={props.refusal} />}
+      {props.refusal === undefined ? null : (
+        <div className="meridian-composer-approval-refusal">
+          <RefusalWithRemedy refusal={props.refusal} />
+        </div>
+      )}
     </article>
   );
+}
+
+// The standing rule can cover a shorter prefix. The title identifies the actual command.
+function approvalTitle(record: ApprovalProjectionRow): React.ReactNode {
+  const action = record.action;
+  if (action?.kind === "command" && record.category === "toolExecution") {
+    const command = action.targets[0];
+    if (command !== undefined)
+      return (
+        <>
+          Run <WireFigure value={command} truncate hoverLabel={command} />
+        </>
+      );
+  }
+  if (action?.kind === "network")
+    return (
+      <>
+        Reach <WireFigure value={record.subject} truncate hoverLabel={record.subject} />
+      </>
+    );
+  return APPROVAL_CATEGORY_LABELS[record.category];
 }
 
 /**

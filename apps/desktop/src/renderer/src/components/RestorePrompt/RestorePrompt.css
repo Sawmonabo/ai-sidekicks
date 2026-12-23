@@ -26,3 +26,32 @@
   color: var(--meridian-red-text);
   font-size: var(--meridian-text-xs);
 }
+
+.meridian-restore--message {
+  margin-inline-start: auto;
+  padding: 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-12);
+}
+
+.meridian-restore--message:not([data-editing="true"]) {
+  box-sizing: border-box;
+  inline-size: min(100%, 52ch);
+  margin-block-start: var(--meridian-space-1);
+  padding: var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-raised);
+  box-shadow: var(--meridian-shadow-float);
+}
+
+.meridian-restore--message:not([data-editing="true"]) .meridian-restore__title {
+  color: var(--meridian-text);
+  font-weight: 600;
+}
+
+.meridian-restore--message .meridian-restore__actions {
+  flex-wrap: wrap;
+  align-self: flex-end;
+  margin-block-start: var(--meridian-space-1);
+}

@@ -26,8 +26,6 @@ import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settin
 import { useCommitEditedFieldOnLeave } from "./hooks/useCommitEditedFieldOnLeave.js";
 import { useFocusShownPane } from "./hooks/useFocusShownPane.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useLastSettingsPageId } from "./hooks/useLastSettingsPageId.js";
 import { PendingSearchHit } from "./pending-search-hit.js";
 import { useSettingsPageIdleWarm } from "./hooks/useSettingsPageIdleWarm.js";
@@ -157,12 +155,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     >
       <header className="meridian-settings__header">
         <h1>Settings</h1>
-        {currentPageId === undefined ? null : (
-          <>
-            <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
-            <span>{SETTINGS_PAGE_LABELS[currentPageId]}</span>
-          </>
-        )}
+        {currentPageId && <span>{SETTINGS_PAGE_LABELS[currentPageId]}</span>}
         {goneSessionRaise === undefined ? null : (
           <div className="meridian-settings__gone-session">
             <MissingTargetLine
@@ -178,15 +171,17 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
         hidden={isOneAtATime && isShowingPage}
       >
         <SettingsSearchField
+          label="Search settings"
           query={search.query}
           onQueryChange={search.setQuery}
-          onKeyDown={search.onFieldKeyDown}
-          hitsId={search.isSearching && search.hits.length > 0 ? hitsId : undefined}
-          highlightedHitId={
-            search.isSearching && search.highlightedIndex !== undefined
-              ? hitIdAt(search.highlightedIndex)
-              : undefined
-          }
+          results={{
+            onKeyDown: search.onFieldKeyDown,
+            hitsId: search.isSearching && search.hits.length > 0 ? hitsId : undefined,
+            highlightedHitId:
+              search.isSearching && search.highlightedIndex !== undefined
+                ? hitIdAt(search.highlightedIndex)
+                : undefined,
+          }}
         />
         {search.isSearching ? (
           <SettingsSearchResults

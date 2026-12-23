@@ -5,6 +5,11 @@
 import type { SubscribeAcknowledgmentResponse } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 
 import type {
+  AGENT_LIST_STREAM,
+  SESSION_CONTEXT_STREAM,
+  TURN_USAGE_STREAM,
+} from "#shared/daemon/streams.js";
+import type {
   DaemonResult,
   DaemonStreamEmission,
   RegisteredDaemonMethod,
@@ -140,21 +145,29 @@ export type ScenarioNotice = {
 }[MachineNoticeStreamName];
 
 /**
- * The frame a machine stream sends first, the moment it is opened, as `workflow.subscribe` sends
+ * The frame a stream sends first, the moment it is opened, as `workflow.subscribe` sends
  * the current start hold before anything else. Composed when the subscriber opens the stream,
  * from the writes the playback has answered by then, so a hold switched on earlier opens on. Keyed
  * by the stream, so its frame is that stream's generated emission, or its subscribe's result where
  * that carries more than the subscription's id.
  */
 export type ScenarioOpeningNotice = {
-  readonly [Stream in MachineNoticeStreamName]: {
+  readonly [Stream in OpeningStreamName]: {
     readonly stream: Stream;
+    /** Restrict a session or run's opening frame to the subscriber that asked for it. */
+    readonly matches?: (request: unknown) => boolean;
     readonly payloadAtOpen: (
       answeredRequestsFor: AnsweredRequests,
       readRequestStamp: RequestStampReader,
     ) => DaemonStreamEmission<Stream> | OpeningResult<WindowMethodTypes[Stream]["result"]>;
   };
-}[MachineNoticeStreamName];
+}[OpeningStreamName];
+
+type OpeningStreamName =
+  | MachineNoticeStreamName
+  | typeof AGENT_LIST_STREAM
+  | typeof SESSION_CONTEXT_STREAM
+  | typeof TURN_USAGE_STREAM;
 
 /** What every canned reply carries, whichever way it settles. */
 interface ScenarioReplyBase<Call extends RegisteredDaemonMethod> {

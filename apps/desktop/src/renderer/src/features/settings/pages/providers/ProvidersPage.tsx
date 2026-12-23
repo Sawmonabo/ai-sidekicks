@@ -2,6 +2,7 @@ import "./ProvidersPage.css";
 
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
@@ -32,7 +33,8 @@ import { AccountActions } from "./components/Account/AccountActions.js";
 import { RemoveAccount, RemovedAccountFailure } from "./components/Account/RemoveAccount.js";
 import { ProviderUsage } from "./components/ProviderUsage.js";
 import { readinessForProvider } from "./quota-rows.js";
-import { ReadinessRow } from "./components/ReadinessRow.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import {
   signInTargetKey,
   startProviderSignIn,
@@ -333,13 +335,20 @@ export function ProvidersPage(props: {
             onDismiss={removal.clear}
           />
         )}
+      {bridge.app.platform === "win32" &&
+        registry.accounts.length === 0 &&
+        providerSections.some(({ places }) =>
+          places.some(({ place }) => typeof place === "object"),
+        ) && (
+          <p className="meridian-settings-page__aside">
+            The Windows app and the Linux app in WSL keep separate accounts. Sign in here to use
+            your account on Windows.
+          </p>
+        )}
       {providerSections.map((section) => {
         const { provider, name } = section;
         const accounts = registry.accounts.filter((account) => account.provider === provider);
         const readiness = readinessForProvider(registry.readiness, provider);
-        const installed = section.places.some(
-          ({ installation }) => installation?.state === "installed",
-        );
         return (
           <section
             key={provider}
@@ -347,18 +356,27 @@ export function ProvidersPage(props: {
             aria-label={name}
             data-provider={provider}
           >
+            <h3 className="meridian-settings-provider__title">
+              <Glyph name="star" size={GLYPH_SIZE_CHROME} />
+              {name}
+            </h3>
+            <ProviderCommands section={section} accounts={accounts} readiness={readiness} />
+            <ProviderImport provider={provider} />
+            <h4 className="meridian-settings-page__section-head">Accounts</h4>
+            <ProviderUsage
+              section={section}
+              accounts={accounts}
+              registry={registry}
+              selected={selected}
+              renderAccountControls={renderAccountControls}
+              onSelect={chooseAccount}
+            />
             <div
               role="group"
               className="meridian-accounts__registration"
               aria-label="Register an account"
               {...settingsControlAnchor({ id: providerAccountControlId(provider), label: name })}
             >
-              <ReadinessRow
-                section={section}
-                readiness={readiness}
-                hasAccounts={accounts.length > 0}
-                installed={installed}
-              />
               {renderSignIn({ provider }, accounts.length > 0 ? "Add account" : "Sign in")}
               <TokenRegistrationForm
                 register={operations.register}
@@ -369,21 +387,14 @@ export function ProvidersPage(props: {
               {destination?.provider === provider &&
                 destination.accountId !== undefined &&
                 accountTarget === undefined && (
-                  <p className="meridian-settings-page__aside" role="status">
-                    The account selected for this session is no longer listed for {name}.
-                  </p>
+                  <AnnouncedLine
+                    element="p"
+                    className="meridian-settings-page__aside"
+                    words={`The account selected for this session is no longer listed for ${name}.`}
+                    politeness="polite"
+                  />
                 )}
             </div>
-            <ProviderUsage
-              section={section}
-              accounts={accounts}
-              registry={registry}
-              selected={selected}
-              renderAccountControls={renderAccountControls}
-              onSelect={chooseAccount}
-            />
-            <ProviderCommands section={section} accounts={accounts} installed={installed} />
-            <ProviderImport provider={provider} />
           </section>
         );
       })}

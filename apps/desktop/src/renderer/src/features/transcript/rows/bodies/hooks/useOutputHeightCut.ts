@@ -15,7 +15,6 @@ import {
   TranscriptBodyViewportContext,
   type TranscriptBodyViewport,
 } from "#renderer/components/TranscriptBodyViewport/context.js";
-import { flowCutHeightPx } from "../flow-cut.js";
 
 /** One output's cut, as `useOutputHeightCut` reads it. */
 export interface OutputHeightCut {
@@ -23,8 +22,8 @@ export interface OutputHeightCut {
   readonly bodyRef: React.RefObject<HTMLPreElement | null>;
   /** The output's content inside the box, measured at its whole height. */
   readonly contentRef: React.RefObject<HTMLSpanElement | null>;
-  /** The cut's height in CSS pixels, before it rounds down to whole lines; unset when uncut. */
-  readonly cutHeightPx: number | undefined;
+  /** The measured flow height in CSS pixels, unset when the output is uncut. */
+  readonly flowHeightPx: number | undefined;
   /** Whether the output runs past the cut, so the rest is one press away. */
   readonly isCut: boolean;
 }
@@ -40,9 +39,7 @@ export function useOutputHeightCut(isCutAtFlowHeight: boolean, rowKey: string): 
   const viewport = useContext(TranscriptBodyViewportContext);
   // Outside a viewport there is no flow to cut at, so the output is drawn whole.
   const flowHeightPx = useVisibleFlowHeight(null);
-  const cutHeightPx =
-    isCutAtFlowHeight && flowHeightPx !== undefined ? flowCutHeightPx(flowHeightPx) : undefined;
-  const isArmed = cutHeightPx !== undefined;
+  const isArmed = isCutAtFlowHeight && flowHeightPx !== undefined;
 
   useLayoutEffect(() => {
     const body = bodyRef.current;
@@ -136,7 +133,12 @@ export function useOutputHeightCut(isCutAtFlowHeight: boolean, rowKey: string): 
     };
   }, [isArmed, viewport, rowKey]);
 
-  return { bodyRef, contentRef, cutHeightPx, isCut: isArmed && runsPastCut };
+  return {
+    bodyRef,
+    contentRef,
+    flowHeightPx: isArmed ? flowHeightPx : undefined,
+    isCut: isArmed && runsPastCut,
+  };
 }
 
 /** Under half a pixel is the layout's rounding, not a line past the cut. */

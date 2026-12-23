@@ -4,8 +4,11 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { requestLayoutRead } from "#renderer/components/TranscriptBodyViewport/layout-reads.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
 
-/** Count wrapped lines inside a clipped reading, including when the type or column width changes. */
-export function useDrawnLineCount(isWatching: boolean): {
+/** Report a wrapped line count only when it can change the disclosure. */
+export function useDrawnLineCount(
+  isWatching: boolean,
+  limit = 0,
+): {
   readonly contentRef: React.RefObject<HTMLDivElement | null>;
   readonly lineCount: number;
 } {
@@ -15,9 +18,16 @@ export function useDrawnLineCount(isWatching: boolean): {
     const content = contentRef.current;
     if (!isWatching || content === null) return;
     const view = getWindow(content);
+    let reported: number | undefined;
     const measure = (height: number): void => {
       const lineHeight = parseFloat(view.getComputedStyle(content).lineHeight);
-      if (lineHeight > 0) setLineCount(Math.round(height / lineHeight));
+      if (lineHeight <= 0) return;
+      const lines = Math.round(height / lineHeight);
+      const count = lines > limit ? lines : 0;
+      if (count !== reported) {
+        reported = count;
+        setLineCount(count);
+      }
     };
     const cancelRead = requestLayoutRead(() => measure(content.getBoundingClientRect().height));
     const stop = observeElementResize(content, (entries) => {
@@ -27,6 +37,6 @@ export function useDrawnLineCount(isWatching: boolean): {
       stop();
       cancelRead();
     };
-  }, [isWatching]);
+  }, [isWatching, limit]);
   return { contentRef, lineCount };
 }

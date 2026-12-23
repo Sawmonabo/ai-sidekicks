@@ -59,13 +59,42 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--meridian-font-mono);
-  max-height: calc(var(--meridian-session-flow-height) / 4);
-}
-
-.meridian-running-command[data-list] .meridian-running-command__tail {
   max-height: 8lh;
 }
 
 .meridian-running-command__failure {
   color: var(--meridian-red-text);
+}
+
+.meridian-running-command__word {
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-12);
+}
+
+.meridian-running-command__elapsed,
+.meridian-running-command .meridian-running-command__disclosure {
+  flex: none;
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-running-command__disclosure {
+  display: inline-flex;
+}
+
+.meridian-running-command .meridian-running-command__disclosure:hover {
+  color: var(--meridian-text);
+}
+
+.meridian-running-command__held {
+  font-family: var(--meridian-font-sans);
+  color: var(--meridian-text-muted);
+}
+
+.meridian-running-command:not([data-list]) .meridian-running-command__held::before {
+  content: "└" / "";
+  margin-inline-end: var(--meridian-space-2);
+  font-family: var(--meridian-font-mono);
+  color: var(--meridian-text-faint);
 }

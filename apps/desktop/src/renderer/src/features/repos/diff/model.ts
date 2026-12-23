@@ -159,6 +159,19 @@ export function diffLineText(line: DiffLine): string {
   return text;
 }
 
+/** Count all changed lines once across the files in a comparison or a tool call. */
+export function diffChangeCounts(files: readonly DiffFile[]): DiffFileChangeCounts {
+  return files.reduce(
+    (total, file) => {
+      const { insertions, deletions } = diffFileChangeCounts(file);
+      total.insertions += insertions;
+      total.deletions += deletions;
+      return total;
+    },
+    { insertions: 0, deletions: 0 },
+  );
+}
+
 /**
  * Count one file's changed lines over the hunks' own lines only: `precedingContext` is
  * context, so counting it would make totals depend on how much of the gaps a reader expanded.

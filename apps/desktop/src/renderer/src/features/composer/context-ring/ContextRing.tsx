@@ -80,7 +80,11 @@ function CompactionControl({
           <Meter usedPercent={usedPercent} boundPercent={percent} />
         </Popover.Trigger>
       </HoverLabel>
-      <OverlayPopoverPopup className="meridian-composer-compaction" side="top">
+      <OverlayPopoverPopup
+        className="meridian-composer-popover meridian-composer-compaction"
+        side="top"
+        sideOffset={4}
+      >
         <Popover.Title className="meridian-composer-compaction__label">
           Compact automatically at {formatExactPercent(percent)} · of{" "}
           {formatCompactCount(bound.modelWindowTokens)}

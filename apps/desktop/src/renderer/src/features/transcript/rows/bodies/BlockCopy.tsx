@@ -5,7 +5,11 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 /** One of a markdown block's own copies, such as a code block's `Copy`, written through main. */
 export function BlockCopy(props: { readonly offer: BlockCopyOffer }): React.JSX.Element {
   return (
-    <CopyButton label={props.offer.label} clipboardCopy={useClipboardCopy(props.offer.content)} />
+    <CopyButton
+      look="action"
+      label={props.offer.label}
+      clipboardCopy={useClipboardCopy(props.offer.content)}
+    />
   );
 }
 

@@ -8,25 +8,26 @@
 //     past-tense receipt with superseded turns inside it.
 //   - The reviewer's run runs, fails a tool call and is paused, so its run group carries the
 //     pause system message and stays parked at the pinned frame.
-//   - The architect's run is still live at the last beat, mid-turn, so the frame always has
-//     something streaming.
+//   - The architect's run is still live at the last beat, waiting for an answer mid-turn.
 //
 // A single-lane script cannot show several of these true at once in different hues. The
 // empty session is the one composition no script reaches, and it lives in `empty-session.ts`.
 //
 // `fixtures/data/script-entries.ts` carries the shared payload builders.
 //
-// Deliberately not scripted:
-//
-//   - An approval card. The run reaches `waitingForApproval` and returns to `running`, the
-//     part of that story the log tells; the card belongs to the approvals view.
-//   - A cost or token reading. No meter is on the transcript frame, the run groups or the
-//     seams; `concurrent-streaming.ts` moves the meter.
-//
-// `agent.message.*`, `agent.thinking.*` and `agent.toolCall.*` payloads describe their body and
-// never carry it; the body is stored beside the beat, as `content_payload` holds it, and a read
-// returns it with its row.
+// The approval is already settled when the question arrives. Only the question needs a card.
 
+import type { AgentSubscribeResponse } from "@ai-sidekicks/contracts/agent/methods";
+import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
+import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { QuestionAskedPayload, QuestionId } from "@ai-sidekicks/contracts/question";
+import type { RepoMountId, WorkspaceId } from "@ai-sidekicks/contracts/repo/mount";
+import type { AgentTurnStartedPayload } from "@ai-sidekicks/contracts/run/events";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
+import type { SessionSubscribeResponse } from "@ai-sidekicks/contracts/session/directory";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
+import type { ProviderTurnId } from "@ai-sidekicks/contracts/turn";
 import {
   composeScenarioInstant,
   composeScriptBeats,
@@ -37,28 +38,30 @@ import {
 import { defineScenario, type Scenario, type ScenarioBeat } from "../scenario.js";
 import {
   BODY_BLOCKS,
-  CODE_BLOCKS,
   COMMAND_OUTPUT,
-  EDIT_OUTPUT,
   PROSE_BLOCKS,
   blockAt,
   bodyOf,
 } from "../data/transcript-bodies.js";
 import {
   type ScenarioAgent,
+  composeLeadAgent,
   composeOpeningEntry,
   composeResolvedAgent,
   findScenarioMember,
 } from "../data/opening-entries.js";
+import { attachedProject } from "../data/project-list.js";
+import { readMember } from "../data/requests.js";
 import { sessionReadReply } from "../data/session-record.js";
 import { PROVIDER_LIST_REPLY } from "../data/provider-list.js";
 import { NO_CHILD_RUN_LINKS_REPLY } from "../data/child-run-links.js";
+import { WORK_ACCOUNT } from "../data/settings/providers.js";
 
 // The cast and its clock: every identifier in one place. Ids are UUID v7 values whose leading
 // bytes are this scenario's start instant.
 
 /** The scenario's session id. */
-export const SESSION_ID = "019b793b-7b60-75e5-8510-ada11a5a44a5";
+export const SESSION_ID = "019b793b-7b60-75e5-8510-ada11a5a44a5" as SessionId;
 
 /**
  * The stem this scenario's row ids are minted from. It differs from `SESSION_ID` on purpose,
@@ -76,7 +79,33 @@ const AGENT_REVIEWER = "019b793b-7b60-7a6e-8130-d1a4c1150103";
 /** The implementer's run, the lane that finishes behind a rewind boundary. */
 export const RUN_IMPLEMENTER = "019b793b-7b60-740e-8110-d1a4c1150111";
 const RUN_REVIEWER = "019b793b-7b60-740e-8120-d1a4c1150112";
-const RUN_ARCHITECT = "019b793b-7b60-740e-8130-d1a4c1150113";
+const RUN_ARCHITECT = "019b793b-7b60-740e-8130-d1a4c1150113" as RunId;
+const ARCHITECT_TURN = "turn_architect_1" as ProviderTurnId;
+const WINDOW_TOKENS = 200_000;
+const CONTEXT: SessionContextReading = {
+  sessionId: SESSION_ID,
+  windowTokens: WINDOW_TOKENS,
+  compaction: {
+    modelWindowTokens: WINDOW_TOKENS,
+    boundPercent: 80,
+    topStopPercent: 95,
+    bottomStopPercent: 14,
+    sessionOverride: false,
+  },
+  usage: {
+    usedTokens: 34_000,
+    usedPercent: 17,
+    breakdown: {
+      kind: "buckets",
+      categories: [
+        { name: "System prompt", kind: "used", tokens: 8_000 },
+        { name: "Messages", kind: "used", tokens: 26_000 },
+        { name: "Free space", kind: "free", tokens: 166_000 },
+      ],
+    },
+  },
+  isCompacting: false,
+};
 
 /**
  * The child run the architect's turn opens, the only run here with a parent. It is not a
@@ -99,6 +128,41 @@ export const SUBAGENT_REVIEWER = "sub_01k9wq4m2h";
 export const startedAtMs: number = Date.UTC(2026, 0, 1, 11, 5);
 
 const STARTED_AT_ISO: string = new Date(startedAtMs).toISOString();
+
+const PROJECT = {
+  ...attachedProject(
+    "019b793b-7b60-7061-8510-ada11a5a2401",
+    "sidekicks",
+    "/work/sidekicks",
+    "active",
+  ),
+  repoMountId: "019b793b-7b60-7061-8510-ada11a5a2402" as RepoMountId,
+  vcsType: "git",
+  sessionCount: 1,
+  runningSessionId: SESSION_ID,
+  sessionTally: { running: 1, waiting: 0, done: 0 },
+} satisfies ProjectListEntry;
+const BRANCH = "feat/session-store";
+const EDIT_CALL_ID = "call-implementer-1";
+const STORE_PATH = "src/session/store.ts";
+const STORE_WINDOW = [
+  "  const rows = store.readWindow(cursor);",
+  "  return rows.filter((row) => row.visible);",
+];
+const EDIT = {
+  path: STORE_PATH,
+  additions: STORE_WINDOW.length,
+  deletions: 1,
+  patch: [
+    `--- a/${STORE_PATH}`,
+    `+++ b/${STORE_PATH}`,
+    "@@ -42 +42,2 @@",
+    "-  return store.rows;",
+    ...STORE_WINDOW.map((line) => "+" + line),
+    "",
+  ].join("\n"),
+};
+const TEST_COMMAND = "pnpm --filter @ai-sidekicks/desktop test transcript";
 
 // The three lanes, as the `agents` projection carries them. Drivers are mixed so a view sees a
 // two-provider session.
@@ -140,6 +204,39 @@ const REVIEWER_TOOL_CALL_ID = "call-reviewer-1";
 // The reviewer's provider, read off the cast: a subagent is keyed by
 // `(runId, provider, subagentId)`, so it must match the reviewer's own runs.
 const REVIEWER_PROVIDER = findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_REVIEWER).providerName;
+const LEAD = findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_ARCHITECT);
+const IMPLEMENTER = composeResolvedAgent({
+  agent: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_IMPLEMENTER),
+  lead: LEAD,
+  resolvedAt: composeScenarioInstant(startedAtMs, 320),
+});
+const REVIEWER = composeResolvedAgent({
+  agent: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_REVIEWER),
+  lead: LEAD,
+  resolvedAt: composeScenarioInstant(startedAtMs, 960),
+});
+
+const ARCHITECT_QUESTION = {
+  atMs: 3_140,
+  kind: "question.asked",
+  actorId: AGENT_ARCHITECT,
+  payload: {
+    questionId: "019b793b-7b60-7a21-9f14-6b0c2a7d0e11" as QuestionId,
+    sessionId: SESSION_ID,
+    runId: RUN_ARCHITECT,
+    state: "open",
+    isAgentWaiting: true,
+    questions: [
+      {
+        text: "Keep the old session store behind a flag while the lanes move over?",
+        kind: "choice",
+        options: [{ label: "Keep it" }, { label: "Remove it" }],
+        severalAnswers: false,
+        secret: false,
+      },
+    ],
+  } satisfies QuestionAskedPayload,
+} satisfies ScriptEntry;
 
 const lane = createRunEntryBuilders(SESSION_ID);
 
@@ -148,7 +245,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     sessionId: SESSION_ID,
     shape: "project",
     openedBy: USER_YOU,
-    lead: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_ARCHITECT),
+    lead: LEAD,
     createdAt: STARTED_AT_ISO,
   }),
   {
@@ -169,11 +266,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 320,
     runVersion: 1,
     newState: "queued",
-    resolvedAgent: composeResolvedAgent({
-      agent: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_IMPLEMENTER),
-      lead: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_ARCHITECT),
-      resolvedAt: composeScenarioInstant(startedAtMs, 320),
-    }),
+    resolvedAgent: IMPLEMENTER,
     actorId: USER_YOU,
   }),
   lane.transition(RUN_IMPLEMENTER, {
@@ -206,15 +299,18 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 760,
     kind: "agent.toolCall.invoked",
     toolName: "edit_file",
-    toolCallId: "call-implementer-1",
+    toolWord: "Edit",
+    action: { kind: "fileChange", subject: STORE_PATH },
+    toolCallId: EDIT_CALL_ID,
   }),
   lane.tool(RUN_IMPLEMENTER, {
     atMs: 900,
     kind: "agent.toolCall.completed",
     toolName: "edit_file",
-    toolCallId: "call-implementer-1",
+    toolCallId: EDIT_CALL_ID,
     durationMs: 140,
-    body: EDIT_OUTPUT,
+    omittedPatches: [{ path: STORE_PATH, size: new TextEncoder().encode(EDIT.patch).byteLength }],
+    body: JSON.stringify({ files: [EDIT] }),
   }),
 
   // Lane two — the reviewer.
@@ -222,11 +318,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 960,
     runVersion: 1,
     newState: "queued",
-    resolvedAgent: composeResolvedAgent({
-      agent: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_REVIEWER),
-      lead: findScenarioMember(TRANSCRIPT_STATES_AGENTS, AGENT_ARCHITECT),
-      resolvedAt: composeScenarioInstant(startedAtMs, 960),
-    }),
+    resolvedAgent: REVIEWER,
     actorId: USER_YOU,
   }),
   lane.transition(RUN_REVIEWER, {
@@ -252,6 +344,9 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 1_240,
     kind: "agent.toolCall.invoked",
     toolName: "run_tests",
+    toolWord: "Command",
+    action: { kind: "command", subject: TEST_COMMAND },
+    body: TEST_COMMAND,
     toolCallId: REVIEWER_TOOL_CALL_ID,
   }),
 
@@ -331,6 +426,17 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     previousState: "starting",
     newState: "running",
   }),
+  {
+    atMs: 2_500,
+    kind: "agent.turn.started",
+    payload: {
+      sessionId: SESSION_ID,
+      runId: RUN_ARCHITECT,
+      runVersion: 3,
+      turnNumber: 1,
+      providerTurnId: ARCHITECT_TURN,
+    } satisfies AgentTurnStartedPayload,
+  },
   lane.output(RUN_ARCHITECT, {
     atMs: 2_540,
     kind: "agent.thinking.updated",
@@ -393,6 +499,8 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     atMs: 2_820,
     kind: "agent.toolCall.invoked",
     toolName: "read_file",
+    toolWord: "Read",
+    action: { kind: "fileRead", subject: STORE_PATH, line: 42 },
     toolCallId: "call-implementer-2",
   }),
   {
@@ -408,7 +516,7 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     toolName: "read_file",
     toolCallId: "call-implementer-2",
     durationMs: 62,
-    body: blockAt(CODE_BLOCKS, 8),
+    body: STORE_WINDOW.join("\n"),
   }),
   lane.transition(RUN_ARCHITECT_CHILD, {
     atMs: 2_940,
@@ -430,29 +538,13 @@ const TRANSCRIPT_STATES_SCRIPT: readonly ScriptEntry[] = [
     body: bodyOf([blockAt(PROSE_BLOCKS, 9), blockAt(BODY_BLOCKS, 27)]),
   }),
 
-  // The open question is the last beat: an agent blocked on a question needs an answer from a
-  // person, so the session ends on the composition the question card is measured against.
-  {
-    atMs: 3_140,
-    kind: "question.asked",
-    actorId: AGENT_ARCHITECT,
-    payload: {
-      questionId: "019b793b-7b60-7a21-9f14-6b0c2a7d0e11",
-      sessionId: SESSION_ID,
-      runId: RUN_ARCHITECT,
-      state: "open",
-      isAgentWaiting: true,
-      questions: [
-        {
-          text: "Keep the old session store behind a flag while the lanes move over?",
-          kind: "choice",
-          options: [{ label: "Keep it" }, { label: "Remove it" }],
-          severalAnswers: false,
-          secret: false,
-        },
-      ],
-    },
-  },
+  ARCHITECT_QUESTION,
+  lane.transition(RUN_ARCHITECT, {
+    atMs: ARCHITECT_QUESTION.atMs,
+    runVersion: 4,
+    previousState: "running",
+    newState: "waitingForInput",
+  }),
 ];
 
 function composeTranscriptStatesBeats(): readonly ScenarioBeat[] {
@@ -464,20 +556,73 @@ function composeTranscriptStatesBeats(): readonly ScenarioBeat[] {
   });
 }
 
+function matchesSession(request: unknown): boolean {
+  return readMember(request, "sessionId") === SESSION_ID;
+}
+
 /** The id of the transcript-states scenario. */
 export const TRANSCRIPT_STATES_SCENARIO_ID = "transcript-states";
 
-/** Three runs ending in three conditions at once: finished behind a rewind, parked, streaming. */
+/** Three runs ending in three conditions at once: finished behind a rewind, parked, waiting. */
 export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
   {
     id: TRANSCRIPT_STATES_SCENARIO_ID,
     label: "Three lanes",
     purpose:
       "A session whose three runs end in three different conditions at once — " +
-      "one finished behind a rewind boundary, one parked, one still streaming " +
+      "one finished behind a rewind boundary, one parked, one waiting for an answer " +
       "— so the run groups and the seams all have something to render.",
     sessionId: SESSION_ID,
     startedAtIso: STARTED_AT_ISO,
+    openingNotices: [
+      { stream: "project.subscribe", payloadAtOpen: () => ({ projects: [PROJECT] }) },
+      {
+        stream: "session.subscribe",
+        payloadAtOpen: (): SessionSubscribeResponse => ({
+          subscriptionId: "019b793b-7b60-7061-8510-ada11a5a2403" as SubscriptionId,
+          sessions: [
+            {
+              shape: "project",
+              sessionId: SESSION_ID,
+              projectId: PROJECT.projectId,
+              name: "Split the session store",
+              branch: BRANCH,
+              state: "active",
+              activity: "running",
+              activityRenewedAt: STARTED_AT_ISO,
+              muted: false,
+              lastActivityAt: STARTED_AT_ISO,
+              workStartedAt: STARTED_AT_ISO,
+            },
+          ],
+          chatCount: 0,
+          isComplete: true,
+        }),
+      },
+      {
+        stream: "agent.subscribe",
+        matches: matchesSession,
+        payloadAtOpen: (): AgentSubscribeResponse => ({
+          subscriptionId: "019b793b-7b60-7061-8510-ada11a5a2404" as SubscriptionId,
+          agents: [composeLeadAgent(LEAD, STARTED_AT_ISO), IMPLEMENTER, REVIEWER],
+        }),
+      },
+      {
+        stream: "session.context.subscribe",
+        matches: matchesSession,
+        payloadAtOpen: () => ({ reading: CONTEXT }),
+      },
+      {
+        stream: "agent.turn.usage.subscribe",
+        matches: (request) =>
+          matchesSession(request) && readMember(request, "runId") === RUN_ARCHITECT,
+        payloadAtOpen: () => ({
+          runId: RUN_ARCHITECT,
+          turnId: ARCHITECT_TURN,
+          tokensReceived: 1_284,
+        }),
+      },
+    ],
   },
   () => {
     const beats = composeTranscriptStatesBeats();
@@ -486,6 +631,115 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
       replies: [
         PROVIDER_LIST_REPLY,
         NO_CHILD_RUN_LINKS_REPLY,
+        { call: "agent.queueItem.list", result: { items: [] } },
+        { call: "approval.list", result: { approvals: [] } },
+        { call: "plan.pending", result: { isHandingOff: false, failures: [] } },
+        { call: "cloud.task.availability.read", result: { state: "absent" } },
+        {
+          call: "transcript.patch.list",
+          resultFor: (request) =>
+            readMember(request, "toolCallId") === EDIT_CALL_ID
+              ? { files: [EDIT], next: null }
+              : undefined,
+        },
+        {
+          call: "git.diff.summary",
+          resultFor: (request) => {
+            const { path, additions, deletions } = EDIT;
+            return {
+              additions,
+              deletions,
+              files: 1,
+              ...(readMember(request, "includePaths") === true
+                ? { paths: [{ path, additions, deletions }] }
+                : {}),
+            };
+          },
+        },
+        {
+          call: "git.diff.read",
+          result: {
+            base: BRANCH,
+            head: "Working tree",
+            files: [{ kind: "modified", ...EDIT }],
+          },
+        },
+        {
+          call: "question.list",
+          resultFor: (_request, now) => ({
+            questions:
+              now >= startedAtMs + ARCHITECT_QUESTION.atMs ? [ARCHITECT_QUESTION.payload] : [],
+          }),
+        },
+        {
+          call: "workspace.list",
+          result: {
+            workspaces: [
+              {
+                id: "019b793b-7b60-7061-8510-ada11a5a2405" as WorkspaceId,
+                repoMountId: PROJECT.repoMountId,
+                executionMode: "boundRoot",
+                state: "ready",
+                fsRoot: PROJECT.folderPath,
+              },
+            ],
+          },
+        },
+        {
+          call: "worktree.status.read",
+          result: {
+            repoRoot: { path: PROJECT.folderPath, branchName: BRANCH, hasUncommittedWork: true },
+            worktrees: [],
+          },
+        },
+        {
+          call: "provider.account.list",
+          result: {
+            accounts: [{ ...WORK_ACCOUNT, isDefault: true }],
+            usageWindows: [],
+            readiness: [
+              {
+                provider: WORK_ACCOUNT.provider,
+                state: "authenticated",
+                resolvedAccountId: WORK_ACCOUNT.accountId,
+              },
+            ],
+          },
+        },
+        {
+          call: "provider.model.list",
+          result: {
+            providers: [
+              {
+                providerName: WORK_ACCOUNT.provider,
+                models: [
+                  {
+                    id: LEAD.modelId,
+                    name: "Opus 5.5",
+                    contextWindow: CONTEXT.windowTokens,
+                    capabilities: [],
+                    effortLevels: ["low", "medium", "high"],
+                    fast: false,
+                    largerWindow: false,
+                    isDefault: true,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          call: "provider.lead.read",
+          result: {
+            modelId: LEAD.modelId,
+            effort: "high",
+            permissionLevel: "ask",
+            sessionMode: "build",
+            modes: ["ask"],
+            compaction: CONTEXT.compaction,
+            additionalWritableFolders: [],
+          },
+        },
         // The run-scoped reasoning read, on its `available` arm with a bounded page. The empty arms
         // need no scripted entries (a run this reply does not name gets the fixture's refusal),
         // while the entries are what no beat in this session produces.

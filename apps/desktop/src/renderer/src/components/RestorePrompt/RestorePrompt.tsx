@@ -9,6 +9,8 @@ import "./RestorePrompt.css";
 /** The owner supplies the current reading and answers only that specific question. */
 export interface RestorePromptProps {
   readonly reading: RestoreReading;
+  /** A conversation asks under the message and shows an edit in its bubble. */
+  readonly isOnMessage?: boolean;
   readonly sessionName: (sessionId: string) => string;
   readonly onInclude: (checked: boolean) => void;
   readonly onCancel: () => void;
@@ -67,7 +69,10 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
   const paths = new Set(shared.flatMap((other) => other.paths));
   return (
     <div
-      className="meridian-restore"
+      className={
+        props.isOnMessage ? "meridian-restore meridian-restore--message" : "meridian-restore"
+      }
+      data-editing={editing}
       aria-busy={busy}
       onKeyDown={(event) => {
         if (event.key === "Escape" && !editing) {
@@ -77,7 +82,12 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
         }
       }}
     >
-      <AnnouncedLine element="div" words={title} politeness="polite" />
+      <AnnouncedLine
+        element="div"
+        className="meridian-restore__title"
+        words={title}
+        politeness="polite"
+      />
       {editing || explanation.length === 0 ? null : (
         <AnnouncedLine
           element="div"
@@ -114,7 +124,11 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
           <button
             type="button"
             disabled={busy}
-            className="meridian-disclosure-trigger"
+            className={
+              props.isOnMessage
+                ? "meridian-action-button meridian-action-button--compact meridian-action-button--outline"
+                : "meridian-disclosure-trigger"
+            }
             onClick={onCancel}
           >
             Cancel
@@ -122,7 +136,7 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
           <button
             type="button"
             disabled={busy}
-            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+            className={`meridian-action-button meridian-action-button--compact ${props.isOnMessage ? "meridian-accent-fill" : "meridian-action-button--raised"}`}
             onClick={onConfirm}
           >
             {action}

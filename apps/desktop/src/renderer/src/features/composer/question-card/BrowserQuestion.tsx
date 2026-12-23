@@ -39,7 +39,7 @@ export function BrowserQuestion(props: {
   };
   return (
     <section
-      className="meridian-input-ask"
+      className="meridian-composer-prompt meridian-input-ask"
       onKeyDown={(event) => {
         if (event.key === "Escape" && !waiting && !event.nativeEvent.isComposing) {
           event.preventDefault();
@@ -48,8 +48,7 @@ export function BrowserQuestion(props: {
         }
       }}
     >
-      <QuestionHeader header={prompt.header} />
-      <p className="meridian-input-ask__prompt">{prompt.text}</p>
+      <QuestionHeader header={prompt.header} title={prompt.text} />
       <p dir="ltr" className="meridian-input-ask__heading meridian-input-ask__address">
         {address.protocol + "//"}
         <strong>{address.host}</strong>
@@ -68,7 +67,7 @@ export function BrowserQuestion(props: {
         <button
           ref={primary}
           type="button"
-          className="meridian-action-button meridian-action-button--regular meridian-accent-fill"
+          className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
           disabled={waiting}
           aria-disabled={status === "opening"}
           onClick={opened ? props.onDone : open}

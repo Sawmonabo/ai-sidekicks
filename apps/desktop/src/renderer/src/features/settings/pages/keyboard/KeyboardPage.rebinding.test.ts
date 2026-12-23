@@ -25,14 +25,14 @@ describe("keyboard page — what it changes", () => {
     await recordChordOnto(container, "Workflows", RECORDED_PRESS);
 
     await waitFor(() => {
-      expect(keybindingOverrides.overrides["frame.goToWorkflows"]).toBe("Alt+F8");
+      expect(keybindingOverrides.overrides["frame.goToWorkflows"]).toBe("Shift+F8");
     });
     // The seam the frame installs from, not a copy the page keeps.
     expect(
       keybindingOverrides.snapshot.bindings.find(
         (binding) => binding.commandId === "frame.goToWorkflows",
       )?.chord,
-    ).toBe("Alt+F8");
+    ).toBe("Shift+F8");
     expect(rowOf(container, "Workflows").textContent ?? "").toContain("Reset");
   });
 
@@ -40,7 +40,7 @@ describe("keyboard page — what it changes", () => {
     const { container } = renderKeyboardPage();
     await recordChordOnto(container, "Workflows", RECORDED_PRESS);
     await waitFor(() => {
-      expect(keybindingOverrides.overrides["frame.goToWorkflows"]).toBe("Alt+F8");
+      expect(keybindingOverrides.overrides["frame.goToWorkflows"]).toBe("Shift+F8");
     });
 
     await recordChordOnto(container, "Sessions list", RECORDED_PRESS);
@@ -61,33 +61,39 @@ describe("keyboard page — what it changes", () => {
     const { container } = renderKeyboardPage();
     expect(keybindingOverrides.overrides["frame.toggleSessionsList"]).toBe("Alt+F8");
 
-    const reset = within(rowOf(container, "Sessions list")).queryByRole("button", {
+    const reset = within(rowOf(container, "Sessions list")).getByRole("button", {
       name: (name) => name.startsWith("Reset Sessions list to "),
     });
-    expect(reset).not.toBeNull();
     await act(async () => {
-      fireEvent.click(reset as Element);
+      reset.focus();
+      fireEvent.click(reset);
       await crossMacrotaskBoundary();
     });
 
     await waitFor(() => {
       expect(keybindingOverrides.overrides["frame.toggleSessionsList"]).toBeUndefined();
     });
+    expect(container.ownerDocument.activeElement).toBe(recorderOf(container, "Sessions list"));
     expect(politeText(container)).toContain("back to the chord the app ships");
   });
 
   it("negative control: a modifier held on its own does not complete a recording", async () => {
-    // Guards against the recorder settling on ⌥ on the way to ⌥F8.
     const { container } = renderKeyboardPage();
     await recordChordOnto(container, "Workflows", {
-      key: "Alt",
-      code: "AltLeft",
-      altKey: true,
+      key: "Shift",
+      code: "ShiftLeft",
+      shiftKey: true,
     });
 
     expect(keybindingOverrides.overrides["frame.goToWorkflows"]).toBeUndefined();
     // Still armed, so the next press is the chord.
-    expect(recorderOf(container, "Workflows").getAttribute("aria-pressed")).toBe("true");
+    const recorder = recorderOf(container, "Workflows");
+    expect(container.ownerDocument.activeElement).toBe(recorder);
+    expect(recorder.getAttribute("aria-pressed")).toBe("true");
+    expect(keybindingOverrides.snapshot.recording).toBe(true);
+    fireEvent.keyDown(recorder, { key: "Escape", code: "Escape" });
+    expect(keybindingOverrides.snapshot.recording).toBe(false);
+    expect(keybindingOverrides.overrides["frame.goToWorkflows"]).toBeUndefined();
     expect(politeText(container)).toBe("");
   });
 });

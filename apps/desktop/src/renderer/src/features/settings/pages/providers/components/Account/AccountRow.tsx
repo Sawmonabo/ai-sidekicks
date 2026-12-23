@@ -54,17 +54,21 @@ export function AccountRow(props: {
       }}
     >
       <span className="meridian-accounts__identity">{account.label}</span>
-      <span className="meridian-accounts__row-chips">
-        {account.billingMode !== "unknown" && (
-          <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
-        )}
-        {account.isDefault ? <Chip label="Default" tone="accent" glyph="check" /> : null}
-        <Chip
-          label={PROVIDER_READINESS_STATE_WORDS[account.healthState](providerName)}
-          tone={account.healthState === "authenticated" && !isStale ? "neutral" : "attention"}
-        />
-      </span>
+      {account.billingMode !== "unknown" && (
+        <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
+      )}
+      {account.isDefault && <Chip label="Default" tone="accent" glyph="check" />}
       <span className="meridian-accounts__row-observed">
+        <span
+          className={
+            account.healthState !== "authenticated" || isStale
+              ? "meridian-settings-provider__attention"
+              : undefined
+          }
+        >
+          {PROVIDER_READINESS_STATE_WORDS[account.healthState](providerName)}
+        </span>
+        {" · "}
         {account.healthObservedAt === null ? (
           "Last check unknown"
         ) : (

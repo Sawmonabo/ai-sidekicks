@@ -1,6 +1,6 @@
 // One file's rows as the conversation's flow draws them: its lines, a quiet separator wherever the
-// file's lines are skipped between hunks, and no file or hunk header; a file with no lines keeps
-// its header alone, and a patch this version cannot read is drawn under it as sent. The flow's
+// file's lines are skipped between hunks, and a file header when a call changed several files
+// or a file has no lines. A patch this version cannot read is drawn under it as sent. The flow's
 // gutter numbers each line once, by the new file, so its width is read off the same walk.
 
 import { DIFF_FLOW_FILE_BLOCK_SCREENS, DIFF_FLOW_SHARE_DIVISOR } from "../measures.js";
@@ -20,7 +20,7 @@ import type { DiffRow } from "./model.js";
 export interface DiffFlowRows {
   /** The index the rows address, over a model holding this one file. */
   readonly index: DiffRowIndex;
-  /** The rows drawn, in order: lines and separators, or the header of a file with no lines. */
+  /** The rows drawn, in order: a file header where needed, then lines and separators. */
   readonly rows: readonly DiffRow[];
   /** How many of the rows are lines of the file. */
   readonly lineCount: number;
@@ -132,12 +132,12 @@ export const DIFF_FLOW_STEP_ATTRIBUTE = "data-diff-flow-step";
 
 /**
  * The flow's rows of one file of `diff`. A hunk after the first opens with the separator that
- * stands for the lines skipped above it; the first hunk opens on its first line. Only a file with
- * no lines draws its header, with what changed about it written where its lines would be.
+ * stands for the lines skipped above it. A single file with lines takes its name from the tool
+ * row. In a change to several files each block names its own file.
  */
 function diffFlowRowsOf(diff: DiffModel, file: DiffFile): DiffFlowRows {
   const index = new DiffRowIndex({ baseRef: diff.baseRef, headRef: diff.headRef, files: [file] });
-  const hasHeader = file.hunks.length === 0;
+  const noLines = file.hunks.length === 0;
   const rows: DiffRow[] = [];
   let lineCount = 0;
   let widestNumber = 0;
@@ -147,7 +147,7 @@ function diffFlowRowsOf(diff: DiffModel, file: DiffFile): DiffFlowRows {
       continue;
     }
     if (row.kind === "file-header") {
-      if (hasHeader) {
+      if (noLines || diff.files.length > 1) {
         rows.push(row);
       }
     } else if (row.kind === "unshown-reason") {
@@ -172,7 +172,7 @@ function diffFlowRowsOf(diff: DiffModel, file: DiffFile): DiffFlowRows {
     rows,
     lineCount,
     gutterDigitCount: diffGutterDigitCount(widestNumber),
-    bodyNotes: hasHeader
+    bodyNotes: noLines
       ? [
           ...diffFileChangeNotes(file, "header"),
           ...(unshownReason === undefined ? [] : [unshownReason]),

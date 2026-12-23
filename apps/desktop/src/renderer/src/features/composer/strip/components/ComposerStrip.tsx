@@ -57,7 +57,7 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
       ) : null}
       <div className="meridian-composer-strip">
         {session?.shape === "project" && project !== undefined ? (
-          <>
+          <div className="meridian-composer-strip__project">
             <WorkspaceChip projectName={projectFolderLabel(project)} />
             {project.vcsType === "git" && canUseProjectFolder(project) ? (
               <WorktreeSwitcher
@@ -66,24 +66,21 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
                 sessionId={props.sessionId}
                 sessionStore={props.sessionStore}
                 project={project}
-                currentName={
-                  session.worktreeBase === undefined
-                    ? (session.worktreeName ?? session.branch ?? project.name)
-                    : `${session.worktreeName ?? session.branch ?? project.name} off ${session.worktreeBase}`
-                }
+                currentName={session.worktreeName ?? session.branch ?? project.name}
+                currentBase={session.worktreeBase}
                 sessionNameOf={(id) => listedSessionName(directory, id)}
                 openDetails={props.openDetails}
               />
             ) : null}
-          </>
+          </div>
         ) : null}
         {session?.shape === "chat" ? (
           <>
             <WorkspaceChip />
-            <span>{sessionNotesLabel(session)}</span>
+            <span className="meridian-composer-strip__notes">{sessionNotesLabel(session)}</span>
             <button
               type="button"
-              className="meridian-clickable-word"
+              className="meridian-composer-chip"
               onClick={() => {
                 setIsConverting(true);
               }}
@@ -93,13 +90,11 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
           </>
         ) : null}
         {props.voice}
-        <span className="meridian-composer-strip__end">
-          <SidekicksBadge
-            bridge={props.bridge}
-            sessionStore={props.sessionStore}
-            openSidekicks={props.openSidekicks}
-          />
-        </span>
+        <SidekicksBadge
+          bridge={props.bridge}
+          sessionStore={props.sessionStore}
+          openSidekicks={props.openSidekicks}
+        />
       </div>
     </>
   );

@@ -114,8 +114,10 @@ import StopFace from "~icons/signature/stop";
 import RewindFace from "~icons/signature/rewind";
 // Two square-cornered rectangles; Tabler rounds both with an explicit radius.
 import CopyFace from "~icons/signature/copy";
+import ForkFace from "~icons/tabler/git-fork";
 // Straight sides throughout; Tabler closes its eraser end with an arc.
 import PencilFace from "~icons/signature/pencil";
+import TrashFace from "~icons/tabler/trash";
 // A container plus an arrow; Tabler rounds the frame with a radius rather than the join.
 import ExternalFace from "~icons/signature/external";
 // Two corners pulled apart along the diagonal, plain lines and the join.
@@ -186,7 +188,9 @@ export const GLYPH_ICONS: Readonly<Record<GlyphName, GlyphIcon>> = {
   stop: StopFace,
   rewind: RewindFace,
   copy: CopyFace,
+  fork: ForkFace,
   pencil: PencilFace,
+  trash: TrashFace,
   external: ExternalFace,
   expand: ExpandFace,
   more: MoreFace,

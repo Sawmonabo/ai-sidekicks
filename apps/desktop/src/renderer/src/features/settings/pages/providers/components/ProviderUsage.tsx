@@ -4,6 +4,7 @@ import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFi
 import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
 import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import {
   dayClockChangesAt,
@@ -37,19 +38,26 @@ export function ProviderUsage(props: {
   ) => ReactNode;
 }): ReactNode {
   const { section, accounts } = props;
-  if (accounts.length === 0) return null;
+  if (accounts.length === 0) {
+    return (
+      <p className="meridian-settings-provider__empty">
+        {PROVIDER_READINESS_STATE_WORDS.noAccount(section.name)}. Sign in to run work on this
+        provider.
+      </p>
+    );
+  }
   return (
     <div className="meridian-accounts">
-      {!accounts.some((account) => account.isDefault) && (
+      {accounts.some((account) => account.isDefault) ? (
+        <p className="meridian-settings-page__aside">
+          New sessions run on the account marked Default. A sidekick or a workflow step can be set
+          to a specific account instead.
+          {accounts.length > 1 &&
+            " Running sessions switch at the next model request after pending tool calls finish."}
+        </p>
+      ) : (
         <p className="meridian-settings-page__state meridian-settings-page__state--failed">
           Set a default account to start new sessions with {section.name}.
-        </p>
-      )}
-      {accounts.length > 1 && (
-        <p className="meridian-settings-page__aside">
-          New sessions use the default account. Running sessions switch at the next model request
-          after pending tool calls finish. Sidekicks and workflow steps with a specific account keep
-          it.
         </p>
       )}
       <AccountList {...props} />

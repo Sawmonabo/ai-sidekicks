@@ -28,13 +28,14 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
   const [hasBlurred, setBlurred] = useState(false);
   const integer = prompt.kind === "integer";
   const issue = isUnreadable
-    ? "That is not a number"
+    ? "That is not a number."
     : integer && !Number.isInteger(Number(props.draft))
       ? "That is not a whole number"
       : prompt.required === true && props.draft === "" && props.attempted
         ? "Fill in this field"
         : undefined;
-  const showIssue = issue !== undefined && (props.attempted || hasBlurred);
+  // Bad input leaves the answer empty, so there may be no enabled submit button to press.
+  const showIssue = issue !== undefined && (isUnreadable || props.attempted || hasBlurred);
   return (
     <div className="meridian-input-ask__number meridian-form__field">
       <label htmlFor={fieldId} className="meridian-visually-hidden">

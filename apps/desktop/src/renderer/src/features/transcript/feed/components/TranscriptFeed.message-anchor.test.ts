@@ -131,7 +131,7 @@ describe("the transcript feed — opened at a message", () => {
     expect(document.activeElement).toBe(scrollContainerOf(feed));
   });
 
-  it("lands once on a message inside a run group, so a reader who folds the group keeps it", () => {
+  it("lands once on a call inside a run group, so a reader who folds the group keeps it", () => {
     withLaidOutViewport();
     const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
     const feed = renderFeed(openSessionStoreWithTerminalRunGroup(), undefined, RowIdBody, {
@@ -151,7 +151,7 @@ describe("the transcript feed — opened at a message", () => {
     fireEvent.click(disclosure as Element);
     expect(disclosure?.getAttribute("aria-expanded")).toBe("false");
     expect(isMounted(feed, 1)).toBe(false);
-    // Opening it again brings the message back without landing on it again: focus stays on the
+    // Opening it again brings the call back without landing on it again: focus stays on the
     // disclosure the reader pressed.
     fireEvent.click(disclosure as Element);
     expect(isMounted(feed, 1)).toBe(true);

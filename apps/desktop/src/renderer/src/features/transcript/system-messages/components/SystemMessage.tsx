@@ -2,13 +2,9 @@ import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSett
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
-import { useContext, useId, useMemo, useState } from "react";
+import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
-import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
@@ -23,13 +19,10 @@ import { FolderRecovery } from "./FolderRecovery.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import {
-  TranscriptRowLayout,
-  hueStepOf,
-} from "../../components/TranscriptRowLayout/TranscriptRowLayout.js";
+import { TranscriptRowLayout } from "../../components/TranscriptRowLayout/TranscriptRowLayout.js";
+import { TranscriptTime } from "../../components/TranscriptTime/TranscriptTime.js";
 import { flowCutHeightPx } from "../../rows/bodies/flow-cut.js";
-import { FullBodyReadsContext } from "../../rows/full-body-reads.js";
-import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";
+import { FullBody } from "../../rows/bodies/FullBody.js";
 import { briefSummaryKey } from "../content.js";
 import { SYSTEM_MESSAGE_BINDINGS } from "../kinds.js";
 import { type SystemMessageReading } from "../classifier.js";
@@ -40,8 +33,6 @@ import "./SystemMessage.css";
 export interface SystemMessageProps {
   readonly systemMessage: SystemMessageReading;
   readonly failures?: SentMessages;
-  /** The actor's allocated hue, or `undefined` on an unattributed row. */
-  readonly agentHue?: AgentHueAssignment | undefined;
   /** Whether the row's summary is open under it; held by the feed, so it outlives the row. */
   readonly isSummaryOpen: boolean;
   readonly isBriefOpen?: boolean;
@@ -65,10 +56,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
   const openSummary = props.isSummaryOpen ? summary : undefined;
   const isSummaryOpen = openSummary !== undefined;
   return (
-    <TranscriptRowLayout
-      agentHueStep={hueStepOf(props.agentHue)}
-      occurredAtIso={systemMessage.timestamp}
-    >
+    <TranscriptRowLayout>
       {systemMessage.briefBy === undefined ? null : (
         <HandOverBrief
           rowId={systemMessage.rowId}
@@ -79,51 +67,52 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
           }
         />
       )}
-      <div
-        className="meridian-system-message"
-        data-tone={binding.tone}
-        data-has-detail={systemMessage.detail !== undefined || undefined}
-      >
-        {systemMessage.parent !== undefined ? (
-          <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
-        ) : summary === undefined ? (
-          <span className="meridian-system-message__label">{systemMessage.label}</span>
-        ) : (
-          <SummaryButton
-            label={systemMessage.label}
-            labelId={labelId}
-            summaryId={summaryId}
-            isOpen={isSummaryOpen}
-            onToggle={() => onToggleSummary(systemMessage.rowId)}
-          />
-        )}
-        {systemMessage.freshSessionId !== undefined && (
-          <OpenFreshSession sessionId={systemMessage.freshSessionId} />
-        )}
-        {systemMessage.sweptFrom === undefined ? null : (
-          <SweptWorktree worktreeId={systemMessage.sweptFrom} />
-        )}
-        {systemMessage.limit === undefined ? null : (
-          <LimitAction limit={systemMessage.limit} session={sessionStore} />
-        )}
-        {systemMessage.commit === undefined ? null : (
-          <GitCommitReference commit={systemMessage.commit} />
-        )}
-        {systemMessage.command === undefined ? null : (
-          <OpenProviderCommand request={systemMessage.command} />
-        )}
-        {systemMessage.signInAccount === undefined ? null : (
-          <SignInAgain accountId={systemMessage.signInAccount} />
-        )}
-        {systemMessage.file === undefined ? null : <SettingsFileAction file={systemMessage.file} />}
-        {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
-          <FolderRecovery
-            rowKey={failure.key}
-            folder={failure.folder}
-            sessionStore={sessionStore}
-            messages={messages}
-          />
-        ) : null}
+      <div className="meridian-system-message__line">
+        <div className="meridian-system-message" data-tone={binding.tone}>
+          {systemMessage.parent !== undefined ? (
+            <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
+          ) : summary === undefined ? (
+            <span className="meridian-system-message__label">{systemMessage.label}</span>
+          ) : (
+            <SummaryButton
+              label={systemMessage.label}
+              labelId={labelId}
+              summaryId={summaryId}
+              isOpen={isSummaryOpen}
+              onToggle={() => onToggleSummary(systemMessage.rowId)}
+            />
+          )}
+          {systemMessage.freshSessionId !== undefined && (
+            <OpenFreshSession sessionId={systemMessage.freshSessionId} />
+          )}
+          {systemMessage.sweptFrom === undefined ? null : (
+            <SweptWorktree worktreeId={systemMessage.sweptFrom} />
+          )}
+          {systemMessage.limit === undefined ? null : (
+            <LimitAction limit={systemMessage.limit} session={sessionStore} />
+          )}
+          {systemMessage.commit === undefined ? null : (
+            <GitCommitReference commit={systemMessage.commit} />
+          )}
+          {systemMessage.command === undefined ? null : (
+            <OpenProviderCommand request={systemMessage.command} />
+          )}
+          {systemMessage.signInAccount === undefined ? null : (
+            <SignInAgain accountId={systemMessage.signInAccount} />
+          )}
+          {systemMessage.file === undefined ? null : (
+            <SettingsFileAction file={systemMessage.file} />
+          )}
+          {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
+            <FolderRecovery
+              rowKey={failure.key}
+              folder={failure.folder}
+              sessionStore={sessionStore}
+              messages={messages}
+            />
+          ) : null}{" "}
+          <TranscriptTime instant={systemMessage.timestamp} />
+        </div>
       </div>
       {systemMessage.aside === undefined ? null : <SideQuestion {...systemMessage.aside} />}
       {systemMessage.detail === undefined ? null : (
@@ -150,6 +139,7 @@ function SummaryButton(props: {
     <button
       type="button"
       className="meridian-system-message__disclosure"
+      data-copy-as-text=""
       aria-expanded={props.isOpen}
       aria-controls={props.isOpen ? props.summaryId : undefined}
       onClick={props.onToggle}
@@ -183,46 +173,12 @@ function HandOverBrief(props: {
       </div>
       {props.isOpen ? (
         <div id={summaryId}>
-          <BriefBody rowId={props.rowId} labelId={labelId} />
+          <FullBody rowId={props.rowId} name="hand-over brief">
+            {(summary) => <SystemMessageSummary labelId={labelId} summary={summary} />}
+          </FullBody>
         </div>
       ) : null}
     </>
-  );
-}
-
-// Keep the brief out of the transcript's searchable text. Only its open panel holds the body.
-function BriefBody({
-  rowId,
-  labelId,
-}: {
-  readonly rowId: string;
-  readonly labelId: string;
-}): React.JSX.Element {
-  const reads = useContext(FullBodyReadsContext);
-  const clock = useClock();
-  const request = useMemo(
-    () => reads && ((signal: AbortSignal) => reads.readFullBody(rowId, signal)),
-    [reads, rowId],
-  );
-  const { reply, retry } = useDaemonRead(request);
-  const unavailable = <span>The hand-over brief is unavailable on this device.</span>;
-  if (reads === undefined) return unavailable;
-  if (reply === undefined) {
-    return <LoadingNotice clock={clock} placement="block" title="Loading hand-over brief…" />;
-  }
-  if (reply.status === "refused") {
-    return (
-      <InlineRefusal
-        code={reply.refusal.code}
-        detail="Couldn't load the hand-over brief"
-        onTryAgain={retry}
-      />
-    );
-  }
-  return reply.value.status === "unavailable" ? (
-    unavailable
-  ) : (
-    <SystemMessageSummary labelId={labelId} summary={reply.value.body} />
   );
 }
 
@@ -262,7 +218,7 @@ function SideQuestion({
         <div>{question}</div>
         <div>{answer}</div>
         <div className="meridian-system-message__actions">
-          <CopyButton label="Copy" clipboardCopy={copy} />
+          <CopyButton look="action" label="Copy" clipboardCopy={copy} />
           <button type="button" className="meridian-clickable-word" onClick={() => setFork(true)}>
             Fork
           </button>

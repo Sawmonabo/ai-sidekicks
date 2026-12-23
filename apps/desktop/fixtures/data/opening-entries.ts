@@ -60,24 +60,25 @@ export function findScenarioMember(cast: readonly ScenarioAgent[], agentId: stri
   return member;
 }
 
-/**
- * The `session.created` payload, its lead shaped as the live agent list shapes it. The lead's
- * binding names no account and no effort, and its ancestry is empty because a lead has no
- * parent. Typed against the generated payload.
- */
+/** The lead has no parent and follows its provider's current account and default effort. */
+export function composeLeadAgent(lead: ScenarioAgent, createdAt: string): AgentSubscribeEntry {
+  return {
+    agentId: lead.agentId as AgentId,
+    name: lead.name,
+    binding: unaccountedBinding(lead),
+    ancestry: [],
+    createdAt,
+  };
+}
+
+/** The `session.created` payload, its lead shaped as the live agent list shapes it. */
 export function composeSessionCreatedPayload(
   input: SessionCreatedInput,
 ): Readonly<Record<string, unknown>> {
   const payload = {
     sessionId: input.sessionId as SessionId,
     shape: input.shape,
-    mainAgent: {
-      agentId: input.lead.agentId as AgentId,
-      name: input.lead.name,
-      binding: unaccountedBinding(input.lead),
-      ancestry: [],
-      createdAt: input.createdAt,
-    },
+    mainAgent: composeLeadAgent(input.lead, input.createdAt),
     actor: input.openedBy as UserId,
   } satisfies SessionCreatedPayload;
   return payload;

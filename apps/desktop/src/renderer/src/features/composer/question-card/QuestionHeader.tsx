@@ -1,19 +1,23 @@
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
-/** The record's source and current page sit beside the question eyebrow. */
+/** Keep the prompt beside its source and page count. A workflow supplies its own title. */
 export function QuestionHeader(props: {
   readonly header: string | undefined;
+  readonly title?: string;
   readonly children?: React.ReactNode;
 }): React.JSX.Element {
   return (
-    <div className="meridian-input-ask__headline">
-      <span className="meridian-input-ask__eyebrow">Question</span>
+    <header className="meridian-composer-prompt__heading">
+      <span className="meridian-composer-prompt__eyebrow">Question</span>
       {props.header === undefined ? null : (
         <HoverLabel text={props.header} textRole="visible-text">
           <span className="meridian-input-ask__header">{props.header}</span>
         </HoverLabel>
       )}
       {props.children}
-    </div>
+      {props.title === undefined ? null : (
+        <h3 className="meridian-composer-prompt__title">{props.title}</h3>
+      )}
+    </header>
   );
 }

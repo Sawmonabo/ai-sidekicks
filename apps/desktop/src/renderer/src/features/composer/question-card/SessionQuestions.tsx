@@ -140,7 +140,10 @@ export function SessionPrompts(): React.JSX.Element {
               WorkflowSession !== undefined
             ) {
               return (
-                <section key={asked.questionId} className="meridian-input-ask">
+                <section
+                  key={asked.questionId}
+                  className="meridian-composer-prompt meridian-input-ask"
+                >
                   <QuestionHeader header={asked.questions[0].header} />
                   <WorkflowSession
                     question={{ kind: "form", step: asked.formStep, onAnswered: reading.refresh }}

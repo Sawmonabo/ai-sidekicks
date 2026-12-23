@@ -118,7 +118,6 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
       return (
         <ToolRow
           row={props.row}
-          agentHue={props.agentHue}
           density={props.density}
           footnotes={footnotes}
           {...(props.row.content === undefined ? {} : { content: props.row.content })}
@@ -145,7 +144,6 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
       const card: MessageRowProps = {
         row: props.row,
         rowKind,
-        agentHue: props.agentHue,
         density: props.density,
         footnotes,
         ...(props.row.content === undefined ? {} : { content: props.row.content }),

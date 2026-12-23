@@ -1,42 +1,35 @@
-/* The chrome every settings page body is drawn inside: the block, its section head, the fact
- * grid, the action row and the wire-vocabulary list. Shared by every page and owned by none, so
- * it lives beside the shared page components rather than in one page's directory. The classes
- * are named for the shapes every page composes (a block under a section head, facts and rows),
- * not for any one page.
- */
-
-.meridian-settings-page {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-4);
-  min-width: 0;
-}
-
+.meridian-settings-page,
 .meridian-settings-page__block {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-3);
   min-width: 0;
+  font-size: var(--meridian-text-sm);
+  overflow-wrap: anywhere;
 }
 
 .meridian-settings-page__block:not(:first-child) {
-  padding-block-start: var(--meridian-space-4);
+  padding-block-start: var(--meridian-space-3);
   border-block-start: 1px solid var(--meridian-edge);
 }
 
 .meridian-settings-page__section-head {
   margin: 0;
-  color: var(--meridian-text);
-  font-size: var(--meridian-text-md);
-  font-weight: 600;
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-10);
+  font-weight: 500;
+  letter-spacing: var(--meridian-tracking-heading);
+  text-transform: uppercase;
 }
 
 .meridian-settings-page__aside,
-.meridian-settings-page__state {
+.meridian-settings-page__state,
+.meridian-settings-page__row-description,
+.meridian-settings-page__prose {
   margin: 0;
-  max-width: 62ch;
+  max-inline-size: 62ch;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-12);
   line-height: 1.5;
 }
 
@@ -57,10 +50,6 @@
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
-  max-width: 62ch;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
-  line-height: 1.5;
 }
 
 .meridian-settings-page__prose p {
@@ -87,7 +76,7 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--meridian-space-1);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-12);
   min-inline-size: 0;
   overflow-wrap: anywhere;
 }
@@ -95,7 +84,7 @@
 .meridian-settings-page__facts--install .meridian-settings-page__fact:first-child {
   flex-basis: 100%;
   justify-content: space-between;
-  font-size: var(--meridian-text-md);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-settings-page__facts--install .meridian-settings-page__fact:first-child dt {
@@ -117,12 +106,15 @@
 .meridian-settings-page__actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--meridian-space-2);
+  min-inline-size: 0;
 }
 
 /* Write-only credentials and codes stay within the pane on narrow pages. */
 .meridian-accounts__resupply,
 .meridian-accounts__resupply input {
+  box-sizing: border-box;
   max-width: 100%;
 }
 
@@ -133,24 +125,32 @@
   gap: var(--meridian-space-2);
 }
 
-/* A page action wears the shared action button class from `styles/action-buttons.css`;
-   these rules add its size, face and hover. */
 .meridian-settings-page__action {
-  padding: var(--meridian-space-2) var(--meridian-space-4);
-  border-color: var(--meridian-edge);
-  background: transparent;
+  padding: calc(var(--meridian-space-1) / 2) var(--meridian-space-3);
+  min-block-size: var(--meridian-space-5);
+  border-radius: var(--meridian-radius-md);
+  border-color: var(--meridian-edge-strong);
+  background: var(--meridian-surface);
   color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-12);
+  font-weight: 500;
   transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
-.meridian-settings-page__action:hover {
+.meridian-settings-page__action:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--meridian-surface-raised);
+  border-color: currentColor;
 }
 
 .meridian-settings-page__action--primary {
   border-color: var(--meridian-accent);
-  color: var(--meridian-accent);
+  color: var(--meridian-accent-text);
+}
+
+.meridian-settings-page__action:is(:disabled, [aria-disabled="true"]) {
+  background: var(--meridian-surface-sunken);
+  border-color: var(--meridian-edge);
+  color: var(--meridian-text-faint);
 }
 
 /* The act a confirm asks about when it ends work: the palette's red on text and edge only, as
@@ -160,46 +160,12 @@
   color: var(--meridian-red-text);
 }
 
-.meridian-settings-page__progress-label {
-  color: var(--meridian-text);
-}
-
 .meridian-settings-page__progress {
   display: block;
   width: 100%;
-  height: 4px;
+  height: var(--meridian-space-1);
+  accent-color: var(--meridian-accent);
   margin: var(--meridian-space-2) 0;
-}
-
-/* The update path: numbered steps on one wrapping line, those behind the current one ticked in
-   the text ink, the current one in the accent, the ones ahead faint. */
-.meridian-settings-page__update-path {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-1) var(--meridian-space-4);
-  margin: 0;
-  padding: 0;
-  list-style-position: inside;
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
-}
-
-.meridian-settings-page__update-step {
-  display: list-item;
-}
-
-.meridian-settings-page__update-step .meridian-glyph {
-  margin-right: var(--meridian-space-1);
-  vertical-align: middle;
-}
-
-.meridian-settings-page__update-step[data-progress="done"] {
-  color: var(--meridian-text);
-}
-
-.meridian-settings-page__update-step[data-progress="now"] {
-  color: var(--meridian-accent);
-  font-weight: 500;
 }
 
 /* A wire vocabulary: the closed set a page's rows will speak. Two columns rather than the
@@ -239,14 +205,6 @@
      the definition complete and inside the page; the alternative measured at that width is
      a page that scrolls sideways, which SC 1.4.10 is about. */
   overflow-wrap: break-word;
-  font-size: var(--meridian-text-sm);
-  line-height: 1.5;
-}
-
-/* A line under a settings row's name that says what it does, on every page's rows. */
-.meridian-settings-page__row-description {
-  margin: 0;
-  color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
   line-height: 1.5;
 }

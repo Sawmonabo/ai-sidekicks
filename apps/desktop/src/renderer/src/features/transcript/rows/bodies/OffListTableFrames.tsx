@@ -75,7 +75,7 @@ function OffListTableFrame(props: {
   );
   return (
     <div style={{ width: `${String(rowWidthPx)}px` }}>
-      <TranscriptRowLayout agentHueStep={0} occurredAtIso={UNDRAWN_TIME} timePlacement="none">
+      <TranscriptRowLayout>
         <div className="meridian-message-card meridian-message-card--agent-message">
           <div className="meridian-message-card__body">
             <div className="meridian-machine-body">
@@ -89,6 +89,3 @@ function OffListTableFrame(props: {
     </div>
   );
 }
-
-/** The time a hidden row carries, which it never draws. */
-const UNDRAWN_TIME = "1970-01-01T00:00:00.000Z";

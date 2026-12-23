@@ -23,7 +23,7 @@ import { BasePicker } from "../../acts/components/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
-import { diffFileChangeCounts, type DiffModel } from "../model.js";
+import { diffChangeCounts, type DiffModel } from "../model.js";
 import {
   selectAllCommits,
   type HostedReview,
@@ -180,19 +180,7 @@ export function CheckoutReview({
       }),
     [notes, comparison, diff],
   );
-  const counts = useMemo(
-    () =>
-      diff?.files.reduce(
-        (total, file) => {
-          const { insertions, deletions } = diffFileChangeCounts(file);
-          total.insertions += insertions;
-          total.deletions += deletions;
-          return total;
-        },
-        { insertions: 0, deletions: 0 },
-      ),
-    [diff],
-  );
+  const counts = useMemo(() => diff && diffChangeCounts(diff.files), [diff]);
   function openRequest(changeRequestNumber: number): void {
     select({ scope: "changeRequest", changeRequestNumber, sessionId });
   }

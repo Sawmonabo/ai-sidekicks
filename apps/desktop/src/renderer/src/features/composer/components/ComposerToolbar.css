@@ -1,9 +1,7 @@
 /* The composer's toolbar: quiet chrome around one strip of figures. */
 
 .meridian-composer__toolbar {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
+  margin-inline-start: calc(-1 * var(--meridian-space-1));
 }
 
 .meridian-composer__toolbar-cluster {
@@ -30,7 +28,7 @@
   display: flex;
   inline-size: max-content;
   white-space: nowrap;
-  gap: var(--meridian-space-2);
+  gap: var(--meridian-space-1);
   align-items: center;
 }
 
@@ -44,22 +42,19 @@
 }
 
 .meridian-composer__overflow {
-  max-inline-size: var(--available-width);
-  max-block-size: var(--available-height);
-  overflow: auto;
   padding: var(--meridian-space-1);
-  background: var(--meridian-surface-raised);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
+  min-inline-size: min(24ch, var(--available-width, 100vi));
 }
 
 .meridian-composer__attach {
-  display: inline-flex;
-  padding: 0;
-  color: var(--meridian-text-muted);
-  cursor: pointer;
-  background: none;
-  border: none;
+  justify-content: center;
+  inline-size: var(--meridian-space-5);
+  block-size: var(--meridian-space-5);
+}
+
+.meridian-composer__attach:disabled {
+  cursor: default;
+  color: var(--meridian-text-faint);
 }
 
 .meridian-composer-tool-servers {
@@ -67,7 +62,6 @@
   flex-direction: column;
   gap: var(--meridian-space-1);
   padding: var(--meridian-space-2);
-  font-size: var(--meridian-text-xs);
 }
 
 .meridian-composer-tool-servers__list {
@@ -99,6 +93,7 @@
   flex-wrap: wrap;
   gap: var(--meridian-space-2);
   align-items: center;
+  min-block-size: var(--meridian-space-5);
 }
 
 .meridian-composer-tool-server--dim {

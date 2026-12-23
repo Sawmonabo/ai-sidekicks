@@ -1,0 +1,34 @@
+.meridian-settings__search {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-1) var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-ground);
+  color: var(--meridian-text-muted);
+  cursor: text;
+}
+
+.meridian-settings__search:focus-within {
+  background: var(--meridian-surface-raised);
+  border-color: var(--meridian-edge-strong);
+  outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+}
+
+.meridian-settings__search-input {
+  flex: 1 1 auto;
+  inline-size: 20ch;
+  min-inline-size: 0;
+  border: 0;
+  padding: 0;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text);
+}
+
+.meridian-settings__search-input::placeholder {
+  color: var(--meridian-text-muted);
+}

@@ -23,6 +23,7 @@ import {
   MILLISECONDS_PER_DAY,
   MILLISECONDS_PER_HOUR,
   MILLISECONDS_PER_MINUTE,
+  MILLISECONDS_PER_SECOND,
   parseInstant,
 } from "../instant.js";
 import {
@@ -84,7 +85,7 @@ const TRANSCRIPT_ROW_NUMBER_STYLES: readonly NumberStyle[] = [
  * frame.
  */
 export function prepareTranscriptRowFormatters(clockLocale: string): void {
-  dateTimeFormatFor("clockTime", clockLocale);
+  dateTimeFormatFor("clockMinute", clockLocale);
   for (const style of TRANSCRIPT_ROW_NUMBER_STYLES) {
     numberFormatFor(style);
   }
@@ -230,14 +231,29 @@ export function formatUnitDuration(milliseconds: number, locale?: string): strin
   if (milliseconds < 1000) {
     return `${whole.format(Math.floor(milliseconds))} ms`;
   }
-  const wholeSeconds = Math.floor(milliseconds / 1000);
+  return wholeDurationUnits(milliseconds, whole, " ");
+}
+
+/** Compact elapsed time beside a tool call, in tenths of a second until the first minute. */
+export function formatToolDuration(milliseconds: number, locale?: string): string {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return UNREADABLE_FIGURE;
+  if (milliseconds >= MILLISECONDS_PER_MINUTE) {
+    return wholeDurationUnits(milliseconds, numberFormatFor("wholeNumber", locale), "");
+  }
+  const seconds = milliseconds / MILLISECONDS_PER_SECOND;
+  const format = numberFormatFor("upToOneDecimal", locale);
+  return seconds > 0 && seconds < 0.05 ? `<${format.format(0.1)}s` : `${format.format(seconds)}s`;
+}
+
+function wholeDurationUnits(milliseconds: number, whole: Intl.NumberFormat, gap: string): string {
+  const wholeSeconds = Math.floor(milliseconds / MILLISECONDS_PER_SECOND);
   const hours = Math.floor(wholeSeconds / 3600);
   const minutes = Math.floor((wholeSeconds % 3600) / 60);
   const seconds = wholeSeconds % 60;
   const parts = [
-    ...(hours > 0 ? [`${whole.format(hours)} h`] : []),
-    ...(hours > 0 || minutes > 0 ? [`${whole.format(minutes)} m`] : []),
-    `${whole.format(seconds)} s`,
+    ...(hours > 0 ? [`${whole.format(hours)}${gap}h`] : []),
+    ...(hours > 0 || minutes > 0 ? [`${whole.format(minutes)}${gap}m`] : []),
+    `${whole.format(seconds)}${gap}s`,
   ];
   return parts.join(" ");
 }
@@ -341,15 +357,21 @@ export function ageChangesAt(fromIso: string, nowMilliseconds: number): number {
 }
 
 /**
- * A wall-clock time for a transcript row, on the machine's own clock (`2:20:05 PM`), with
- * seconds; the date is shown separately by the day divider, never per row.
+ * A wall-clock time on the machine’s own clock. The transcript omits seconds and shows
+ * the date separately in its day divider.
  */
-export function formatClockTime(iso: string, locale: string): string {
+export function formatClockTime(
+  iso: string,
+  locale: string,
+  precision: "minute" | "second" = "second",
+): string {
   const instant = parseInstant(iso);
   if (instant.kind === "malformed") {
     return UNREADABLE_FIGURE;
   }
-  return dateTimeFormatFor("clockTime", locale).format(instant.epochMilliseconds);
+  return dateTimeFormatFor(precision === "minute" ? "clockMinute" : "clockTime", locale).format(
+    instant.epochMilliseconds,
+  );
 }
 
 /**

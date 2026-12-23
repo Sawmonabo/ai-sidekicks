@@ -1,11 +1,14 @@
-import { CloudTaskRow } from "../cloud/CloudTaskRow.js";
 import { useState, useSyncExternalStore } from "react";
+
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
 import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { cloudTaskLinkOf, projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
+import { CloudTaskRow } from "../cloud/CloudTaskRow.js";
 import { ForkPrompt } from "./ForkPrompt.js";
 import { MessageRow, type MessageRowProps } from "./MessageRow.js";
 
@@ -43,49 +46,58 @@ export function DeliveredMessage({
       edit,
     );
   }
+  const isEditing = prompt?.reading.phase === "editing";
+  const restorePrompt = prompt && <RestorePrompt {...prompt} isOnMessage />;
+  const question =
+    prompt && !isEditing ? (
+      restorePrompt
+    ) : fork ? (
+      <ForkPrompt
+        sessionId={row.sessionId}
+        anchorCursor={row.cursor}
+        onCancel={() => setFork(false)}
+      />
+    ) : undefined;
   return (
     <MessageRow
       {...card}
-      isEditing={prompt?.reading.edit === true && prompt.reading.question !== undefined}
+      editingSummary={isEditing ? restorePrompt : undefined}
       isDimmed={dimmed}
       editControl={
         <>
           <button
             type="button"
-            className="meridian-clickable-word"
+            className="meridian-icon-action"
             onClick={() => {
               card.holdRowInPlace?.();
               prompt?.onCancel();
               setFork(true);
             }}
           >
+            <Glyph name="fork" size={GLYPH_SIZE_ROW} />
             Fork
           </button>
           {cloud === undefined ? (
-            <button type="button" className="meridian-clickable-word" onClick={() => begin(true)}>
+            <button type="button" className="meridian-icon-action" onClick={() => begin(true)}>
+              <Glyph name="pencil" size={GLYPH_SIZE_ROW} />
               Edit
             </button>
           ) : null}
-          <button type="button" className="meridian-clickable-word" onClick={() => begin(false)}>
+          <button type="button" className="meridian-icon-action" onClick={() => begin(false)}>
+            <Glyph name="undo" size={GLYPH_SIZE_ROW} />
             Undo
           </button>
         </>
       }
       notice={
-        <>
-          {cloud === undefined ? null : (
+        cloud === undefined ? (
+          question
+        ) : (
+          <>
             <CloudTaskRow session={session} link={cloud} messageCursor={row.cursor} />
-          )}
-          {prompt !== undefined ? (
-            <RestorePrompt {...prompt} />
-          ) : fork ? (
-            <ForkPrompt
-              sessionId={row.sessionId}
-              anchorCursor={row.cursor}
-              onCancel={() => setFork(false)}
-            />
-          ) : null}
-        </>
+            {question}
+          </>
+        )
       }
     />
   );

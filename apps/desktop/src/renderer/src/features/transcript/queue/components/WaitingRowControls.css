@@ -1,9 +1,7 @@
-/* A waiting row's lines and acts. The acts are quiet clickable words
-   (`meridian-clickable-word`); this sheet adds their row, the grip beside the message, the pending
-   state and the lines under the words. */
-
 .meridian-waiting-row__acts {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--meridian-space-2);
 }

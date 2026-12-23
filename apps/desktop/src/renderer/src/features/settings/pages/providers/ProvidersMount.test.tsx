@@ -2,14 +2,23 @@
 // the scenario's scripted replies through `callDaemon`, and the registry's tail reaching the page;
 // and the account list's own words while it is read and after a refused read.
 
-import { cleanup, fireEvent, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import type { DistroName } from "@ai-sidekicks/contracts/place";
+import type { ProviderInstallUpdateProgress } from "@ai-sidekicks/contracts/provider/install";
+import type {
+  ProviderPlaceRequest,
+  ProviderSection,
+} from "@ai-sidekicks/contracts/provider/settings";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import {
   createFixtureBridge,
   type FixtureBridge,
 } from "#renderer/services/platform/bridge.fixture.js";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { providerSection } from "#renderer/store/providers/sections.test-support.js";
+import { withDaemonCall, withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
 import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { drawnText, liveRegionText } from "#test/helpers/live-region.js";
@@ -84,6 +93,109 @@ describe("ProvidersMount", () => {
     fireEvent.click(screenButton(container, "Try again"));
     await settleScheduledRead(fixture.scenarioEngine.clock);
     expect(container.textContent).toContain("sam@example.com · Max");
+  });
+
+  it("keeps an update on its Windows command when the Windows app has no accounts", async () => {
+    const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
+    const place = {
+      installation: { state: "installed", rawVersion: "1.0", latestVersion: "1.1" },
+      commandPath: null,
+      checkedAt: "2026-01-01T07:00:00.000Z",
+    } as const;
+    const section: ProviderSection = {
+      ...providerSection("claude", "Claude Code"),
+      places: [
+        { ...place, place: "windows" },
+        { ...place, place: { distro: "Ubuntu" as DistroName } },
+      ],
+    };
+    const { provider } = section;
+    const { bridge, calls } = withDaemonCall(fixture.bridge, async ({ method }, pass) => {
+      if (method === "provider.installUpdate.start") return {};
+      if (method === "provider.probe") return { settings: section };
+      if (method !== "provider.account.list") return pass();
+      return {
+        accounts: [],
+        usageWindows: [],
+        readiness: [{ provider, state: "noAccount", remedy: { kind: "register", provider } }],
+      };
+    });
+    let update: ((frame: ProviderInstallUpdateProgress) => void) | undefined;
+    let disconnect: (() => void) | undefined;
+    const subscribed = withDaemonSubscribe(bridge, (pass, deliver, request, end, event) => {
+      if (
+        event !== "provider.installUpdate.subscribe" ||
+        (request as ProviderPlaceRequest).place !== "windows"
+      )
+        return pass();
+      update = deliver;
+      disconnect = () => end?.({ reason: "failed", message: "Service restarted" });
+      return () => {
+        update = undefined;
+        disconnect = undefined;
+      };
+    });
+    const windows = { ...subscribed, app: { ...subscribed.app, platform: "win32" as const } };
+    const copy = vi.spyOn(windows.native, "copyToClipboard");
+    const { container } = render(
+      <FixtureBridgeProvider fixture={{ ...fixture, bridge: windows }}>
+        <ProviderSectionsContext.Provider
+          value={{
+            state: { status: "served", sections: [section] },
+            readAgain: () => () => undefined,
+          }}
+        >
+          <LiveAnnouncerProvider>
+            <ProvidersMount />
+          </LiveAnnouncerProvider>
+        </ProviderSectionsContext.Provider>
+      </FixtureBridgeProvider>,
+    );
+    await settleScheduledRead(fixture.scenarioEngine.clock);
+    expect(drawnText(container)).toContain("No accounts for Claude Code");
+    expect(drawnText(container)).toContain("Linux app in WSL");
+    expect(drawnText(container)).not.toContain("Not signed in");
+    const native = within(container).getByRole("group", { name: "Windows" });
+    const distribution = within(container).getByRole("group", { name: "Ubuntu (WSL)" });
+    const failure: ProviderInstallUpdateProgress = {
+      provider,
+      state: "notUpdated",
+      reason: "Access denied",
+      version: "1.0",
+      command: "claude update",
+    };
+    await settle(() => update?.(failure));
+    expect(native.textContent).toContain("Access denied");
+    expect(liveRegionText(container, "assertive")).not.toContain("Access denied");
+    fireEvent.click(screenButton(native, "Update"));
+    await settle();
+    expect(calls).toContainEqual({
+      method: "provider.installUpdate.start",
+      params: { provider, place: "windows" },
+    });
+    expect(screenButton(native, "Updating…").disabled).toBe(true);
+    expect(screenButton(distribution, "Update").disabled).toBe(false);
+    expect(native.textContent).not.toContain("Access denied");
+    await settle(() => update?.({ ...failure }));
+    expect(liveRegionText(container, "assertive")).toContain(
+      "Claude Code did not update: Access denied",
+    );
+    expect(native.textContent).toContain("Update available · 1.1");
+    expect(distribution.textContent).not.toContain("Access denied");
+    fireEvent.click(screenButton(native, "Copy command"));
+    await settle();
+    expect(copy).toHaveBeenCalledWith({ text: failure.command });
+
+    // The job was running when the service restarted. The new stream has nothing to replay.
+    fireEvent.click(screenButton(native, "Update"));
+    await settle(() => update?.({ provider, state: "running" }));
+    expect(screenButton(native, "Check again").disabled).toBe(true);
+    await settle(disconnect);
+    expect(screenButton(native, "Update").disabled).toBe(false);
+    expect(native.textContent).toContain("Couldn't confirm whether Claude Code updated");
+    fireEvent.click(screenButton(native, "Check again"));
+    await settle();
+    expect(native.textContent).not.toContain("Couldn't confirm");
   });
 
   it("draws the scenario's scripted registry and starts a sign-in through it", async () => {

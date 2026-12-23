@@ -6,7 +6,7 @@ import { readWireString } from "#renderer/lib/wire/strings.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { codeWords, refusalCause } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ChildConversationProps } from "#renderer/registries/transcript/child.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -105,30 +105,21 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const press = (act: PaletteRunControl) => {
     setFailure(undefined);
     void control(act).catch((error: unknown) => {
-      const refusal = coerceToRefusal(error, "child-control");
-      setFailure(
-        codeWords(act) + " failed · " + refusalCause(refusal.code, undefined, refusal.detail),
-      );
+      setFailure(refusedActWords(act, coerceToRefusal(error, "child-control")));
     });
   };
+  const controls = offeredRunControls(child.state);
   useInterruptKeybinding(
     "child",
-    isFocused && offeredRunControls(child.state).includes("interrupt")
-      ? () => press("interrupt")
-      : undefined,
+    isFocused && controls.includes("interrupt") ? () => press("interrupt") : undefined,
   );
-  const paused = child.state === "paused" || child.state === "pausing";
   const cause = runFailureWords(child.head.failureReason?.failureCause, useClockLocale());
   const status =
-    child.state === "running"
-      ? (childActivityWords(child.head.activity) ?? "Thinking")
-      : child.state === "failed" && cause !== undefined
-        ? "Failed · " + cause
-        : child.state === "waitingForApproval"
-          ? "Waiting for approval"
-          : child.state === "waitingForInput"
-            ? "Waiting on you"
-            : codeWords(child.state);
+    child.state === "failed"
+      ? cause === undefined
+        ? "Failed"
+        : "Failed · " + cause
+      : (childActivityWords(child.head.activity) ?? "Thinking");
   return (
     <footer className="meridian-run-composer__foot">
       <WorkingLine
@@ -141,19 +132,11 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         activity={status}
         startedAt={child.head.startedAt}
         stoppedAt={child.head.endedAt ?? readWireString(body?.["stateChangedAt"])}
-      >
-        {offeredRunControls(child.state).map((act) =>
-          act === "interrupt" ? (
-            <button key={act} type="button" onClick={() => press(act)}>
-              Interrupt
-            </button>
-          ) : (
-            <button key="pause" type="button" aria-pressed={paused} onClick={() => press(act)}>
-              Pause
-            </button>
-          ),
-        )}
-      </WorkingLine>
+        controls={controls.map((act) => ({
+          control: act,
+          press: () => press(act),
+        }))}
+      />
       {backgroundFailure === undefined && failure === undefined && !lostHold ? null : (
         <div className="meridian-run-composer__failure">
           {backgroundFailure ?? failure ?? "Couldn't resume · the pause was lost"}

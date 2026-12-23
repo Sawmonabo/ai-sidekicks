@@ -25,6 +25,7 @@ import "./InlineDiffBlock.css";
 import { memo, useContext, useState, useSyncExternalStore } from "react";
 
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
+import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { MeasuringFrames } from "#renderer/components/MeasuringFrames/MeasuringFrames.js";
 import {
   TranscriptBodyViewportContext,
@@ -35,6 +36,7 @@ import {
   LAST_UNDRAWN_ITEM_ATTRIBUTE,
   UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
 } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { type OffScreenMeasurement } from "#renderer/lib/off-screen-measurement.js";
 import { isHighSurrogate } from "#renderer/lib/text/pieces.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -80,6 +82,10 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   // A patch shown as sent is what the cut holds; the rows above it are the header alone.
   const cutElement = rawPatch === undefined ? rowsElement : rawElement;
   const copiedPatch = diffFileCopiedPatch(props.file);
+  const workspace = useContext(WorkspaceFiles);
+  const openInReview = workspace
+    ? () => void workspace.open({ path: props.file.path }, true)
+    : undefined;
   const viewport = useContext(TranscriptBodyViewportContext);
   const isWindowed = isOpen && viewport !== undefined;
 
@@ -132,6 +138,10 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
     // No section or footer: either can be a landmark, one per file in the conversation.
     <div
       className="meridian-diff-block"
+      onClick={(event) => {
+        if (!openInReview || (event.target as Element).closest("button, a")) return;
+        if (event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier)) openInReview();
+      }}
       // The row height has one home, `measures.ts`; the block's sheets read it from here.
       style={DIFF_BLOCK_STYLE}
     >
@@ -207,6 +217,19 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
           {copiedPatch === undefined ? null : (
             <PatchCopy patch={copiedPatch} hasSeparator={flowRows.lineCount > 0 || isCut} />
           )}
+          {openInReview ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                className="meridian-link-button"
+                title={props.file.path}
+                onClick={openInReview}
+              >
+                Open in Review <span aria-hidden="true">→</span>
+              </button>
+            </>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -415,7 +438,7 @@ function PatchCopy(props: {
   return (
     <>
       {props.hasSeparator ? <span aria-hidden="true">·</span> : null}
-      <CopyButton label="Copy patch" clipboardCopy={clipboardCopy} look="link" />
+      <CopyButton label="Copy patch" clipboardCopy={clipboardCopy} look="action" />
     </>
   );
 }

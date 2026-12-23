@@ -35,14 +35,12 @@ export function PlanRow({
   const copy = useClipboardCopy(() => replyClipboardContent(joinIntoPieces([text])));
   return (
     <TranscriptRowLayout
-      agentHueStep={-1}
       occurredAtIso={timestamp}
-      isFullWidth
       timePlacement="footer"
       footerVisibility="always"
       footer={
         <span className="meridian-transcript-row-layout__revealed">
-          <CopyButton label="Copy" clipboardCopy={copy} />
+          <CopyButton look="action" label="Copy" clipboardCopy={copy} />
         </span>
       }
     >

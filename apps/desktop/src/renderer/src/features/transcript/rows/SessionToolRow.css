@@ -1,45 +1,13 @@
-.meridian-transcript-session-tool {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--meridian-space-1) var(--meridian-space-2);
-  font: var(--meridian-text-sm) var(--meridian-font-mono);
-  color: var(--meridian-text-muted);
-}
-
-.meridian-transcript-session-tool__icon {
-  color: var(--meridian-tool-hue-browser);
-}
-
-.meridian-transcript-session-tool__heading {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-}
-
-.meridian-transcript-session-tool__subject {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.meridian-transcript-session-tool__result,
-.meridian-transcript-session-tool__details {
-  grid-column: 2;
-  overflow-wrap: anywhere;
-}
-
-.meridian-transcript-session-tool[data-faint] {
-  color: var(--meridian-text-faint);
-}
-
-.meridian-transcript-session-tool[data-failed] {
-  color: var(--meridian-red-text);
-}
-
 .meridian-transcript-session-tool__body {
   margin: 0;
-  font: inherit;
+  font: var(--meridian-text-sm) / var(--meridian-reading-line-height) var(--meridian-font-sans);
+  color: var(--meridian-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.meridian-transcript-session-tool__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1);
 }

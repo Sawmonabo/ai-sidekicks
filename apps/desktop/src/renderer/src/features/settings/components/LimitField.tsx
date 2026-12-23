@@ -50,7 +50,7 @@ export function LimitField(props: {
           : { defaultDescription: placeholder + " by default" }
       }
       renderControl={(description) => (
-        <div>
+        <div className="meridian-settings-row__limit">
           <input
             className="meridian-form__input"
             id={id}
@@ -90,9 +90,13 @@ export function LimitField(props: {
             }}
           />
           {error && (
-            <div id={id + "-error"}>
-              <AnnouncedLine element="div" words={error} politeness="assertive" />
-            </div>
+            <AnnouncedLine
+              element="div"
+              className="meridian-settings-page__state meridian-settings-page__state--failed"
+              id={id + "-error"}
+              words={error}
+              politeness="assertive"
+            />
           )}
         </div>
       )}

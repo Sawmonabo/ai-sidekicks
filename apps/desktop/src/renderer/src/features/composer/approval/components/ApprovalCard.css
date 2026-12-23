@@ -1,103 +1,107 @@
-/* The approval card's sheet. Colors, spaces and radii are tokens; the amber and red marks come
-   through `Chip` and `Refusal`. The answers wear the shared action button from
-   `styles/action-buttons.css`, so this sheet adds their disabled state and how a face meets its
-   arrow. */
-
+/* The answers sit beside a request when both fit, below it in a narrow pane. */
 .meridian-approval-card {
   display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
-  min-width: 0;
-  padding: var(--meridian-space-3);
-  background: var(--meridian-surface-raised);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2) var(--meridian-space-4);
 }
 
-.meridian-approval-card__head {
+.meridian-approval-card__details {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-2);
-  align-items: center;
-  min-width: 0;
+  flex-direction: column;
+  flex: 1 1 32ch;
+  min-inline-size: 0;
+  gap: var(--meridian-space-1);
 }
 
 .meridian-approval-card__title {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-  color: var(--meridian-text);
-  font-size: var(--meridian-text-md);
-  font-weight: 500;
+  display: flex;
+  gap: var(--meridian-space-1);
+  align-items: baseline;
 }
 
 .meridian-approval-card__summary,
 .meridian-approval-card__reason {
   margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.meridian-approval-card__summary {
-  color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-12);
+  color: var(--meridian-text-muted);
 }
 
 .meridian-approval-card__reason {
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text-faint);
 }
 
-/* What the ask is about, whole: it wraps rather than cuts, and past a height kept to a share of
-   the window it scrolls inside itself, so the answers below stay in reach. */
+/* The complete command, path or input wraps here even when the title shortens. */
 .meridian-approval-card__asked {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
-  padding: var(--meridian-space-2);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge);
   background: var(--meridian-surface-sunken);
-  border-radius: var(--meridian-radius-sm);
+  border-radius: var(--meridian-radius-md);
 }
 
 .meridian-approval-card__asked-label {
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-9-5);
+  letter-spacing: var(--meridian-tracking-label);
+  text-transform: uppercase;
+  font-weight: 600;
 }
 
 .meridian-approval-card__asked-targets {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
-  max-height: 40vh;
+  max-block-size: min(var(--meridian-enumeration-max-height), 25vh);
   overflow-y: auto;
+  user-select: text;
 }
 
 .meridian-approval-card__asked-target {
   margin: 0;
-  color: var(--meridian-text);
   font-family: var(--meridian-font-mono);
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-xs);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-/* One filled primary action per card: `Approve once` wears `meridian-accent-fill`, last in the
-   row. `Decline` is an outline marked red, and the standing allow a plain outline. */
+.meridian-approval-card__answer {
+  display: flex;
+  flex-direction: column;
+  margin-inline-start: auto;
+  max-inline-size: 100%;
+  gap: var(--meridian-space-2);
+}
+
 .meridian-approval-card__actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--meridian-space-2);
   align-items: center;
+  justify-content: flex-end;
+  font-weight: 500;
+}
+
+.meridian-approval-card__action {
+  justify-content: center;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .meridian-approval-card__action:disabled,
 .meridian-approval-card__arrow:is(:disabled, [aria-disabled="true"]) {
-  cursor: not-allowed;
+  cursor: default;
   opacity: 0.55;
 }
 
-/* A face and its arrow read as one control: the seam between them has one edge. */
+/* A face and its arrow share the edge between them. */
 .meridian-approval-card__split {
   display: inline-flex;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .meridian-approval-card__split > .meridian-approval-card__action {
@@ -106,8 +110,7 @@
 }
 
 .meridian-approval-card__arrow {
-  display: inline-flex;
-  align-items: center;
+  flex: none;
   padding-inline: var(--meridian-space-1);
   border-inline-start-width: 0;
   border-start-start-radius: 0;
@@ -117,12 +120,7 @@
 .meridian-approval-card__scope-menu {
   display: flex;
   flex-direction: column;
-  margin-block: var(--meridian-space-1);
   padding: var(--meridian-space-1);
-  background: var(--meridian-surface-raised);
-  border: 1px solid var(--meridian-edge-strong);
-  border-radius: var(--meridian-radius-sm);
-  font-size: var(--meridian-text-sm);
 }
 
 .meridian-approval-card__scope-row {
@@ -131,27 +129,28 @@
   align-items: center;
   justify-content: space-between;
   padding: var(--meridian-space-1) var(--meridian-space-2);
-  color: var(--meridian-text);
   border-radius: var(--meridian-radius-sm);
   cursor: pointer;
 }
 
 .meridian-approval-card__scope-row[data-highlighted] {
-  background: var(--meridian-surface-sunken);
+  background: var(--meridian-hover);
 }
 
-/* The optional `why not` line a first press on `Decline` opens, the full width under the faces. */
 .meridian-approval-card__decline-reason {
-  width: 100%;
-  min-width: 0;
+  min-inline-size: 0;
+}
+
+.meridian-composer-approval-refusal {
+  flex-basis: 100%;
+  min-inline-size: 0;
 }
 
 .meridian-pending-approvals {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-2);
-  min-height: 0;
-  max-height: calc(var(--meridian-session-flow-height) * 0.5);
+  min-block-size: 0;
+  max-block-size: calc(var(--meridian-session-flow-height, 100vh) / 2);
   overflow-y: auto;
   overscroll-behavior: contain;
 }

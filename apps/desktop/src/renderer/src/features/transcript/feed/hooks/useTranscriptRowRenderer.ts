@@ -24,7 +24,6 @@ export function useTranscriptRowRenderer(
     foldedCallRowIds,
     openedOutputRowIds,
     openedSummaryRowIds,
-    hueForAgent,
     toggleRunGroup,
     toggleSummary,
     runCallWindows,
@@ -52,7 +51,6 @@ export function useTranscriptRowRenderer(
         foldedCallRowIds,
         openedOutputRowIds,
         openedSummaryRowIds,
-        hueForAgent,
         toggleRunGroup,
         toggleSummary,
         runCallWindows,
@@ -80,7 +78,6 @@ export function useTranscriptRowRenderer(
     [
       previousKey,
       locale,
-      hueForAgent,
       transcriptWindow,
       foldedRunGroupKeys,
       foldedCallRowIds,

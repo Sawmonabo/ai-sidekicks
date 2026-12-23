@@ -54,17 +54,6 @@ function headerButtons(feed: HTMLElement): HTMLButtonElement[] {
   return [...feed.querySelectorAll<HTMLButtonElement>(RUN_GROUP_HEADER_BUTTON)];
 }
 
-/** The header button of the run whose newest state is `runState`, refusing rather than null. */
-function headerButtonOf(feed: HTMLElement, runState: string): HTMLButtonElement {
-  const header = headerButtons(feed).find((button) =>
-    (button.textContent ?? "").includes(runState),
-  );
-  if (header === undefined) {
-    throw new Error(`the feed drew no run group header reading ${runState}`);
-  }
-  return header;
-}
-
 describe("the transcript feed — find reaches a match a fold hides", () => {
   it("counts it with the rest, and a step opens its group and lands on it", () => {
     withLaidOutViewport();
@@ -86,7 +75,9 @@ describe("the transcript feed — find reaches a match a fold hides", () => {
     ]);
     const feed = renderFeed(sessionStore, undefined, RowIdBody);
     const landings = vi.spyOn(boundController(bindings).landing, "landOnRow");
-    const header = (): HTMLButtonElement => headerButtonOf(feed, "agent.run.running");
+    const header = (): HTMLButtonElement =>
+      headerButtons(feed)[0] ?? expect.fail("the feed drew no run group header");
+    expect(header().textContent).toContain("Read 1 · 1 notification");
     const drawnSystemMessageCount = (): number =>
       feed.querySelectorAll(".meridian-system-message").length;
     fireEvent.click(header());
@@ -151,11 +142,11 @@ describe("the transcript feed — a compaction's summary", () => {
     const panels = (): HTMLElement[] => [
       ...feed.querySelectorAll<HTMLElement>(".meridian-system-message__summary"),
     ];
-    expect(systemMessages().map((line) => line.textContent)).toStrictEqual([
-      "Context compacted",
-      "Context compacted",
-      "Context compacted",
-    ]);
+    expect(
+      systemMessages().map(
+        (line) => line.querySelector(".meridian-system-message__label")?.textContent,
+      ),
+    ).toStrictEqual(["Context compacted", "Context compacted", "Context compacted"]);
     // The first compaction carries no summary: a plain line with nothing to press.
     expect(pressOf(0)).toBeNull();
     expect(pressOf(1)?.getAttribute("aria-expanded")).toBe("false");

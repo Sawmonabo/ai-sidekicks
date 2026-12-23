@@ -8,9 +8,6 @@ import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id"
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import type { TranscriptRowContent } from "@ai-sidekicks/contracts/transcript/row";
 
-import { clockLocaleFor, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import { FIXTURE_APP_META } from "#renderer/services/platform/bridge.fixture.js";
-import { HOVER_LABEL_TEXT_ATTRIBUTE } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
@@ -22,20 +19,6 @@ const SAMPLE_RUN_ID = "01J0000000000000000000000B" as RunId;
 
 /** When a sample run row happened, unless a caller gives it another time. */
 const SAMPLE_RUN_ROW_TIMESTAMP = "2026-09-02T10:00:00.000Z";
-
-const SAMPLE_RUN_ROW_ZONED_TIME = formatZonedDateTime(
-  SAMPLE_RUN_ROW_TIMESTAMP,
-  clockLocaleFor(FIXTURE_APP_META),
-);
-
-const SAMPLE_RUN_ROW_HOVER_LABEL = `[${HOVER_LABEL_TEXT_ATTRIBUTE}="${SAMPLE_RUN_ROW_ZONED_TIME}"]`;
-
-/**
- * A sample run row's drawn time under the fixture's machine clock, found by the zoned instant its
- * hover label reads.
- */
-export const SAMPLE_RUN_ROW_TIME_SELECTOR: string =
-  ".meridian-figure--wire" + SAMPLE_RUN_ROW_HOVER_LABEL;
 
 /** The session a sample message's payload names, in the id form its contract parses. */
 const SAMPLE_PAYLOAD_SESSION_ID = "11111111-2222-4333-8444-555555555555";

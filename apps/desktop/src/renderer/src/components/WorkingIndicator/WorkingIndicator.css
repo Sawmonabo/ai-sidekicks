@@ -23,8 +23,7 @@
 }
 
 .meridian-working-indicator[data-paused] > span {
-  animation: none;
-  opacity: 1;
+  animation-play-state: paused;
 }
 
 @keyframes meridian-working-indicator-step {

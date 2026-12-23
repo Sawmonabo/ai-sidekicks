@@ -7,6 +7,10 @@ import { act, fireEvent, render, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { createStubBridge, type TextClipboardContent } from "#shared/preload-api.js";
+import {
+  WorkspaceFiles,
+  type WorkspaceFileLinks,
+} from "#renderer/components/Markdown/WorkspaceFile.js";
 import { createLiveBridge } from "#renderer/services/platform/live-bridge.js";
 import { FIXTURE_APP_META, FIXTURE_WINDOW_ID } from "#renderer/services/platform/bridge.fixture.js";
 import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
@@ -18,8 +22,12 @@ import { InlineDiffBlock } from "./InlineDiffBlock.js";
 /** A patch the provider sent in a form this version cannot read, with a byte no ASCII holds. */
 const RAW_PATCH = "*** Begin Patch\n*** Update File: docs/café.md\r\n+naïve line\n*** End Patch\n";
 
-/** The block of a call's one left-out file, and every text the block's copies wrote. */
-function drawBlock(file: TranscriptPatchFile): {
+/** The last file of a call, and every text the block's copies wrote. */
+function drawBlock(
+  file: TranscriptPatchFile,
+  preceding: readonly TranscriptPatchFile[] = [],
+  workspace?: WorkspaceFileLinks,
+): {
   readonly block: HTMLElement;
   readonly copied: readonly string[];
 } {
@@ -35,20 +43,22 @@ function drawBlock(file: TranscriptPatchFile): {
       },
     },
   };
-  const model = diffModelFromPatchList([{ files: [file], next: null }], {
+  const model = diffModelFromPatchList([{ files: [...preceding, file], next: null }], {
     baseRef: "main",
     headRef: "feature",
   });
   const { container } = render(
-    <InlineDiffBlock
-      file={model.files[0] ?? expectFile()}
-      rowKey="row-1"
-      flowRows={new DiffFlowRowsByFile(model).rowsOf(0)}
-      flowHeightPx={600}
-      rowHeightPx={20}
-      isOpen={false}
-      onOpen={() => undefined}
-    />,
+    <WorkspaceFiles value={workspace}>
+      <InlineDiffBlock
+        file={model.files[preceding.length] ?? expectFile()}
+        rowKey="row-1"
+        flowRows={new DiffFlowRowsByFile(model).rowsOf(preceding.length)}
+        flowHeightPx={600}
+        rowHeightPx={20}
+        isOpen={false}
+        onOpen={() => undefined}
+      />
+    </WorkspaceFiles>,
     { wrapper: withAlignmentWorker(bridgeWrapper(bridge)) },
   );
   const block = container.querySelector<HTMLElement>(".meridian-diff-block");
@@ -95,4 +105,29 @@ describe("InlineDiffBlock — a file whose patch cannot be drawn", () => {
     });
     expect(copied).toStrictEqual([RAW_PATCH]);
   });
+});
+
+it("opens the right change in Review when two edited files have the same name", () => {
+  const edited = (path: string): TranscriptPatchFile => ({
+    path,
+    additions: 1,
+    deletions: 1,
+    patch: [`--- a/${path}`, `+++ b/${path}`, "@@ -1 +1 @@", "-old", "+new", ""].join("\n"),
+  });
+  const opened: string[] = [];
+  const { block } = drawBlock(edited("api/index.ts"), [edited("web/index.ts")], {
+    subscribe: () => () => undefined,
+    file: () => undefined,
+    open: ({ path }) => {
+      opened.push(path);
+      return Promise.resolve();
+    },
+  });
+  const table = within(block).getByRole("table");
+  expect(table.textContent).toContain("api/index.ts");
+  fireEvent.click(table);
+  expect(opened).toEqual([]);
+  fireEvent.click(table, { ctrlKey: true, metaKey: true });
+  fireEvent.click(within(block).getByRole("button", { name: "Open in Review" }));
+  expect(opened).toEqual(["api/index.ts", "api/index.ts"]);
 });

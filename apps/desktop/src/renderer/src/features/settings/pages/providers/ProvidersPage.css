@@ -2,45 +2,52 @@
 .meridian-settings-provider {
   container: provider / inline-size;
   min-inline-size: 0;
-  padding-inline: var(--meridian-space-4);
+  padding: var(--meridian-space-4);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   background: var(--meridian-surface);
   overflow-wrap: anywhere;
 }
 
-.meridian-accounts__registration {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--meridian-space-2);
-  padding-block: var(--meridian-space-4);
-}
-
-.meridian-settings-provider__identity {
-  flex: 1 1 18ch;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
-}
-
 .meridian-settings-provider__title {
   display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-1) var(--meridian-space-2);
-  margin-block-end: var(--meridian-space-1);
-}
-
-.meridian-settings-provider__title h3 {
+  align-items: center;
+  gap: var(--meridian-space-2);
   margin: 0;
+  padding-block-end: var(--meridian-space-2);
   color: var(--meridian-text);
   font-size: var(--meridian-text-lg);
   font-weight: 600;
 }
 
+.meridian-settings-provider__title svg {
+  color: var(--meridian-accent-text);
+}
+
+.meridian-settings-provider__identity {
+  flex: 1 1 24ch;
+}
+
 .meridian-settings-provider__attention {
   color: var(--meridian-amber-text);
+}
+
+.meridian-settings-provider__empty {
+  margin: var(--meridian-space-3) 0 0;
+  padding: var(--meridian-space-4);
+  border: 1px dashed var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  text-align: center;
+}
+
+.meridian-accounts__registration {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  padding-block-start: var(--meridian-space-3);
 }
 
 .meridian-accounts__registration > :is(p, form, .meridian-accounts__signin) {
@@ -111,7 +118,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
-  padding-block-end: var(--meridian-space-3);
+  padding-block-start: var(--meridian-space-2);
 }
 
 .meridian-accounts__rows {
@@ -172,13 +179,6 @@
   margin-inline-end: auto;
   font-weight: 500;
   overflow-wrap: anywhere;
-}
-
-.meridian-accounts__row-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-1);
-  min-inline-size: 0;
 }
 
 .meridian-accounts__row-observed {
@@ -319,12 +319,5 @@
 
   .meridian-accounts__quota :is(th, td) {
     padding-inline: var(--meridian-space-1);
-  }
-}
-
-/* Keep both registration actions on the same line when the provider name needs its own. */
-@container provider (max-width: 26rem) {
-  .meridian-settings-provider__identity {
-    flex-basis: 100%;
   }
 }

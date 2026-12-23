@@ -29,7 +29,7 @@
 .meridian-diff-block {
   display: flex;
   flex-direction: column;
-  margin-inline-start: var(--meridian-space-3);
+  margin-inline-start: var(--meridian-diff-indent, var(--meridian-space-3));
   border-inline-start: 1px solid var(--meridian-edge);
   border-start-end-radius: var(--meridian-radius-md);
   border-end-end-radius: var(--meridian-radius-md);
@@ -167,4 +167,15 @@
   color: var(--meridian-text-faint);
   font-family: var(--meridian-font-sans);
   text-align: center;
+}
+
+.meridian-repos-flow__counts {
+  flex: none;
+  font-size: var(--meridian-text-12);
+  font-weight: normal;
+  color: var(--meridian-red-text);
+}
+
+.meridian-repos-flow__counts > :first-child {
+  color: var(--meridian-ansi-green);
 }

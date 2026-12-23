@@ -1,54 +1,48 @@
-// A run group header's line, read once from the run group: who ran it, its newest state, the
-// account it was billed to and how many entries it holds. The header draws it, and a copy of a
-// header the window let go reads its text from the same reading, so both say the same words.
-
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { type RunGroup } from "./groups.js";
 
-/** What a run group header's line draws, each part absent where the run group has none. */
+/** The tool counts and current activity shared by the disclosure and a copy of it. */
 export interface RunGroupHeading {
-  readonly actorId: string | undefined;
-  readonly runState: string | undefined;
-  readonly payingAccountId: string | undefined;
   readonly tools: readonly { readonly word: string; readonly count: string }[];
-  readonly entryCount: string;
-  /** The word after the entry count, read with it: `" entry"` or `" entries"`. */
-  readonly entryWord: string;
+  readonly notifications: string | undefined;
+  readonly failed: string | undefined;
+  readonly running: string | undefined;
 }
 
-/** The words before the billed account. */
-export const BILLED_TO_LABEL = "billed to ";
-
-/**
- * The line a run group header draws, counting the whole stretch, in its window or not, and the
- * drawn rows the store let go at either end of it.
- */
+/** Count the whole stretch, including calls beyond either edge of a long run's window. */
 export function runGroupHeadingOf(runGroup: RunGroup): RunGroupHeading {
-  const entryCount =
-    (runGroup.releasedEarlier?.count ?? 0) +
-    runGroup.drawnRowPositions.length +
-    (runGroup.releasedLater?.count ?? 0);
+  const counts = new Map<string, number>();
+  const { releasedEarlier, releasedLater } = runGroup;
+  let notifications =
+    (releasedEarlier?.count ?? 0) + runGroup.drawnRowPositions.length + (releasedLater?.count ?? 0);
+  let failed = 0;
+  for (const stretch of [releasedEarlier, runGroup, releasedLater]) {
+    if (stretch === undefined) continue;
+    failed += stretch.failedCount;
+    for (const [word, count] of stretch.toolCounts) {
+      counts.set(word, (counts.get(word) ?? 0) + count);
+      notifications -= count;
+    }
+  }
   return {
-    actorId: runGroup.actorId,
-    runState: runGroup.runStateEventType,
-    payingAccountId: runGroup.payingAccountId,
-    tools: Array.from(runGroup.toolCounts?.entries() ?? [], ([word, count]) => ({
-      word,
-      count: formatCount(count),
-    })),
-    entryCount: formatCount(entryCount),
-    entryWord: entryCount === 1 ? " entry" : " entries",
+    tools: Array.from(counts, ([word, count]) => ({ word, count: formatCount(count) })),
+    notifications:
+      notifications > 0
+        ? `${formatCount(notifications)} ${notifications === 1 ? "notification" : "notifications"}`
+        : undefined,
+    failed: failed > 0 ? `${formatCount(failed)} failed` : undefined,
+    running: runGroup.running,
   };
 }
 
 /** The line's words as one string, in the order the header draws them. */
 export function runGroupHeadingText(heading: RunGroupHeading): string {
   return [
-    ...(heading.actorId === undefined ? [] : [heading.actorId]),
-    ...(heading.runState === undefined ? [] : [heading.runState]),
-    ...(heading.payingAccountId === undefined ? [] : [BILLED_TO_LABEL + heading.payingAccountId]),
-    heading.tools.length
-      ? heading.tools.map(({ word, count }) => `${word} ${count}`).join(" · ")
-      : heading.entryCount + heading.entryWord,
-  ].join(" ");
+    ...heading.tools.map(({ word, count }) => `${word} ${count}`),
+    heading.notifications,
+    heading.failed,
+    heading.running === undefined ? undefined : `running ${heading.running}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }

@@ -9,7 +9,7 @@ import type { TranscriptBodyReadResponse } from "@ai-sidekicks/contracts/transcr
 
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
-import type { SessionStore } from "#renderer/store/session/store.js";
+import { SessionStore } from "#renderer/store/session/store.js";
 import { FullBodyReads } from "./full-body-reads.js";
 
 const ROW_ID = "event-large";
@@ -43,7 +43,9 @@ function pagedBody(): { readonly readBody: TranscriptBodyRead; readonly offsets:
 function sessionStoreAdmitting(
   admitFullBody: (rowId: string, body: TranscriptBodyReadResponse) => void,
 ): SessionStore {
-  return { sessionId: "session-1", admitFullBody } as unknown as SessionStore;
+  const store = new SessionStore({ sessionId: "session-1" });
+  vi.spyOn(store, "admitFullBody").mockImplementation(admitFullBody);
+  return store;
 }
 
 /** The drawn offsets a body's block starts carry, each a little-endian u32. */

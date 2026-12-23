@@ -2,8 +2,8 @@
 // each body fills. The transcript renders them (`features/transcript/rows/InlineCards.tsx`);
 // the repos, composer and inspector features register the bodies. Neither side imports the other.
 //
-// Props carry identity only: size, media type and allow-list verdict are not wire members, and
-// the renderer must not invent them. Each body fetches with the identity its arm carries.
+// Each body reads from the identity its arm carries. The patch renderer passes its counts back
+// to the row along with the diff so the two share the same read.
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ToolCallId } from "@ai-sidekicks/contracts/provider/tool-call";
@@ -75,6 +75,11 @@ export interface InlineCardPropsByKind {
     readonly kind: "patches";
     readonly sessionId: SessionId;
     readonly toolCallId: ToolCallId;
+    readonly open: boolean;
+    readonly renderChanges: (
+      body: React.ReactNode,
+      counts?: { readonly insertions: number; readonly deletions: number },
+    ) => React.JSX.Element;
   };
   readonly attachment: AttachmentInlineCardProps;
   readonly artifact: ArtifactInlineCardProps;

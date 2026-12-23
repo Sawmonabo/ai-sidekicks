@@ -1,6 +1,8 @@
 import type { Clock } from "#renderer/lib/clock.js";
 import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "../LoadingNotice/LoadingNotice.js";
 import { WireFigure } from "../WireFigure/WireFigure.js";
 import "./AttachmentChip.css";
@@ -22,38 +24,38 @@ export function AttachmentChip(props: {
   const content = (
     <>
       <Glyph
-        name={props.review === true || props.markCount !== undefined ? "comment" : "artifact"}
+        name={props.review ? "diff" : props.markCount !== undefined ? "comment" : "artifact"}
+        size={GLYPH_SIZE_ROW}
       />
-      <WireFigure value={props.name} truncate hoverLabel={props.name} />
+      {props.review ? (
+        props.name
+      ) : (
+        <WireFigure value={props.name} truncate hoverLabel={props.name} />
+      )}
       {size === undefined ? null : props.copying === undefined ? (
-        <WireFigure value={size.text} hoverLabel={size.exactText} />
+        <HoverLabel text={size.exactText} textRole="description">
+          <span className="meridian-attachment-chip__size">{size.text}</span>
+        </HoverLabel>
       ) : (
         <LoadingNotice title="Copying…" placement="inline" clock={props.copying} />
       )}
     </>
   );
   return (
-    <span className="meridian-attachment-chip">
+    <span className="meridian-attachment-chip" data-review={props.review}>
       {props.open === undefined ? (
         content
       ) : (
-        <button
-          type="button"
-          className="meridian-clickable-word meridian-attachment-chip__open"
-          onClick={props.open}
-        >
+        <button type="button" className="meridian-attachment-chip__open" onClick={props.open}>
           {content}
         </button>
       )}
       {props.remove === undefined ? null : (
-        <button
-          type="button"
-          className="meridian-attachment-chip__remove"
-          aria-label={`Remove ${props.name}`}
-          onClick={props.remove}
-        >
-          <Glyph name="close" />
-        </button>
+        <HoverLabel text={`Remove ${props.name}`} textRole="name">
+          <button type="button" className="meridian-attachment-chip__remove" onClick={props.remove}>
+            <Glyph name="close" size={GLYPH_SIZE_ROW} />
+          </button>
+        </HoverLabel>
       )}
     </span>
   );

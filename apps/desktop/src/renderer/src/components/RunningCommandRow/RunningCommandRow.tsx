@@ -7,7 +7,8 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import type { CommandTail, LiveCommand } from "#renderer/lib/running-command.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
-import { formatDuration } from "#renderer/lib/wire/figures.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
+import { formatToolDuration } from "#renderer/lib/wire/figures.js";
 import "./RunningCommandRow.css";
 
 /** One running command, with the working list's link or the transcript's input and move control. */
@@ -16,6 +17,8 @@ export function RunningCommandRow(props: {
   readonly clock: Clock;
   readonly locale: string;
   readonly onShow?: () => void;
+  /** The transcript supplies its own output cut. The list has a scrollable tail. */
+  readonly output?: React.ReactNode;
 }): React.JSX.Element {
   const { row, clock, locale, onShow } = props;
   const { command } = row;
@@ -32,7 +35,7 @@ export function RunningCommandRow(props: {
   return (
     <div className="meridian-running-command" data-list={isList || undefined}>
       <div className="meridian-running-command__line">
-        {!isList ? <span>Command</span> : null}
+        {!isList ? <span className="meridian-running-command__word">Command</span> : null}
         {isList && command.toolCallId !== undefined ? (
           <button
             type="button"
@@ -48,23 +51,31 @@ export function RunningCommandRow(props: {
           </span>
         )}
         {started === undefined ? null : (
-          <span>{formatDuration(Math.max(0, now - started), locale)}</span>
+          <span className="meridian-running-command__elapsed">
+            {formatToolDuration(Math.max(0, now - started), locale)}
+          </span>
         )}
         <button type="button" onClick={row.stop}>
           Stop
         </button>
+        {hasTranscriptControls && command.canMoveToBackground && !command.outputHeld ? (
+          <button type="button" onClick={row.move}>
+            Move to background
+          </button>
+        ) : null}
         <button
           type="button"
+          className="meridian-running-command__disclosure"
           aria-label={"Output of " + command.name}
           aria-expanded={opened}
           onClick={() => setOpened(!opened)}
         >
-          <Glyph name={opened ? "chevron-down" : "chevron-right"} />
+          <Glyph size={GLYPH_SIZE_CHROME} name={opened ? "chevron-down" : "chevron-right"} />
         </button>
       </div>
       {opened ? (
         command.outputHeld ? (
-          <div>
+          <div className="meridian-running-command__held">
             Output lands when the command ends
             {!hasTranscriptControls || !command.canMoveToBackground ? null : (
               <>
@@ -77,14 +88,7 @@ export function RunningCommandRow(props: {
             )}
           </div>
         ) : (
-          <>
-            <OutputTail tail={row.tail} />
-            {hasTranscriptControls && command.canMoveToBackground ? (
-              <button type="button" onClick={row.move}>
-                Move to background
-              </button>
-            ) : null}
-          </>
+          (props.output ?? <OutputTail tail={row.tail} />)
         )
       ) : null}
       {hasTranscriptControls && (command.acceptsInput || command.prompt !== undefined) ? (

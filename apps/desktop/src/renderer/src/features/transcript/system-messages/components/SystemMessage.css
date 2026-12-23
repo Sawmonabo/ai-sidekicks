@@ -1,15 +1,40 @@
+.meridian-system-message__line {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-3);
+}
+
+.meridian-system-message__line::before,
+.meridian-system-message__line::after {
+  content: "";
+  flex: 1;
+  block-size: 1px;
+  background: var(--meridian-edge);
+}
+
 .meridian-system-message {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--meridian-space-2);
   margin: 0;
+  min-inline-size: 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
   overflow-wrap: anywhere;
 }
 
-.meridian-system-message[data-has-detail] {
-  text-align: center;
+.meridian-system-message__line > .meridian-system-message[data-tone="quiet"] {
+  max-inline-size: max(52%, min(100%, 32ch));
 }
 
-.meridian-system-message > .meridian-clickable-word,
-.meridian-system-message > span:not(.meridian-system-message__label) {
-  margin-inline-start: var(--meridian-space-2);
+.meridian-system-message__detail,
+.meridian-system-message__aside {
+  margin-block-start: var(--meridian-space-2);
+  padding-inline-start: var(--meridian-space-3);
+  border-inline-start: 1px solid var(--meridian-edge);
+  color: var(--meridian-text-muted);
 }
 
 .meridian-system-message__aside {

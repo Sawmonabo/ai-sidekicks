@@ -8,6 +8,7 @@
 import "./OutputHeightCut.css";
 
 import { byteFigurePart } from "#renderer/lib/figure-sentence.js";
+import { OUTPUT_CUT_FLOW_SHARE } from "./flow-cut.js";
 import { FullOutputControl } from "./FullOutputControl.js";
 import { useOutputHeightCut } from "./hooks/useOutputHeightCut.js";
 
@@ -53,9 +54,9 @@ export function OutputHeightCut(props: OutputHeightCutProps): React.JSX.Element 
       <pre
         ref={cut.bodyRef}
         className={
-          cut.cutHeightPx === undefined ? props.className : `${props.className} ${cutClassName}`
+          cut.flowHeightPx === undefined ? props.className : `${props.className} ${cutClassName}`
         }
-        style={cut.cutHeightPx === undefined ? undefined : outputCutHeightOf(cut.cutHeightPx)}
+        style={cut.flowHeightPx === undefined ? undefined : outputCutHeightOf(cut.flowHeightPx)}
         aria-label={props.label}
       >
         <span ref={cut.contentRef} className="meridian-output-cut__content">
@@ -80,6 +81,9 @@ interface OutputCutHeight extends React.CSSProperties {
   readonly "--meridian-output-cut-height": string;
 }
 
-function outputCutHeightOf(cutHeightPx: number): OutputCutHeight {
-  return { "--meridian-output-cut-height": `${String(cutHeightPx)}px` };
+function outputCutHeightOf(flowHeightPx: number): OutputCutHeight {
+  // Use the scroller's current height in layout. A viewport without a size container supplies
+  // its measured height instead.
+  const height = `var(--meridian-transcript-flow-height, ${String(flowHeightPx)}px)`;
+  return { "--meridian-output-cut-height": `calc(${height} * ${String(OUTPUT_CUT_FLOW_SHARE)})` };
 }

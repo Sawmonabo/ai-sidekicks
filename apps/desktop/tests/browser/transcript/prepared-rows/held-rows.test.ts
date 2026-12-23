@@ -172,9 +172,9 @@ function rowsOnScreen(scrollContainer: HTMLElement): Map<string, number> {
 }
 
 describe("a held reply joining the list", () => {
-  // The page read back holds rows 0 to 35; the reply at 30 waits on its picture, and the rows
-  // above it wait with it, so the list starts at 31 until it joins at the head. No painted frame,
-  // from the page's read to the join, shows one row over another.
+  // Leave enough messages after the held reply to scroll away from both ends. The messages
+  // above it wait with it, so its neighbor is at the head until the picture lands.
+  const heldIndex = Math.floor(LOG_ROW_COUNT / 2);
   for (const placement of ["at the top of the box", "above the box"] as const) {
     it(
       `moves no row on screen when the list's head is ${placement}`,
@@ -185,19 +185,22 @@ describe("a held reply joining the list", () => {
           endWorkersWithTest(startDiagramWorker),
           () => undefined,
         );
-        const history = heldHistoryRead(
-          new Map([[FORMULA_AND_DIAGRAM_INDEX, formulaAndDiagramReply("store")]]),
-        );
+        const history = heldHistoryRead(new Map([[heldIndex, formulaAndDiagramReply("store")]]));
         const decodes = holdImageDecodes();
         const container = await mountFeed(history.read, pictures);
-        const replyId = transcriptFixtureEventId(FORMULA_AND_DIAGRAM_INDEX);
-        const neighborId = transcriptFixtureEventId(FORMULA_AND_DIAGRAM_INDEX + 1);
+        const replyId = transcriptFixtureEventId(heldIndex);
+        const neighborId = transcriptFixtureEventId(heldIndex + 1);
         const scrollContainer =
           container.querySelector<HTMLElement>(".meridian-transcript-viewport__scroll-container") ??
           expect.fail("the feed drew no scroll container");
-        await waitFor(() => {
-          expect(history.requests.length).toBeGreaterThan(0);
-        });
+        // The history must join an existing list, even on a cold start of the parser.
+        await waitFor(
+          () => {
+            expect(history.requests.length).toBeGreaterThan(0);
+            expect(rowsOnScreen(scrollContainer).size).toBeGreaterThan(0);
+          },
+          { timeout: CASE_TIMEOUT_MS / 2 },
+        );
         const overlaps = new PaintedOverlapRecorder();
         await act(async () => {
           history.release();
@@ -209,19 +212,23 @@ describe("a held reply joining the list", () => {
           },
           { timeout: CASE_TIMEOUT_MS / 2 },
         );
-        // The reader scrolls up: to the top of the list, or two box heights short of it.
+        // Keep the join within the drawn band, whether just on screen or half a screen above.
         await changeLayout(() => {
           readerScrollsTo(
             scrollContainer,
-            placement === "at the top of the box" ? 0 : 2 * scrollContainer.clientHeight,
+            placement === "at the top of the box" ? 0 : scrollContainer.clientHeight / 2,
           );
         });
         const listedRowIds = [
           ...scrollContainer.querySelectorAll<HTMLElement>("[data-row-id]"),
         ].map((row) => row.dataset["rowId"]);
         expect(listedRowIds).not.toContain(replyId);
-        expect(listedRowIds).not.toContain(transcriptFixtureEventId(FORMULA_AND_DIAGRAM_INDEX - 1));
+        expect(listedRowIds).not.toContain(transcriptFixtureEventId(heldIndex - 1));
         const before = rowsOnScreen(scrollContainer);
+        expect(before.size).toBeGreaterThan(0);
+        expect(scrollContainer.scrollTop + scrollContainer.clientHeight).toBeLessThan(
+          scrollContainer.scrollHeight,
+        );
         expect(before.has(neighborId)).toBe(placement === "at the top of the box");
 
         decodes.release();

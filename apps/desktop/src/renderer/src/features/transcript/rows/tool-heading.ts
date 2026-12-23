@@ -1,9 +1,23 @@
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
-import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
+import type {
+  ToolActivityPayload,
+  ToolCallEndCause,
+  ToolCallFailedPayload,
+} from "@ai-sidekicks/contracts/event/declared-variants";
+import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
-import { formatDuration } from "#renderer/lib/wire/figures.js";
+import type { PublishedText } from "#renderer/lib/text/published.js";
+import { formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import { withoutResidualEscapes } from "./ansi/escape-sequences.js";
+
+const END_CAUSE_LABELS: Record<ToolCallEndCause, string> = {
+  stopped: "Stopped",
+  daemonRestart: "Background service restarted",
+  daemonStop: "Background service stopped",
+  processExit: "Process exited",
+};
 
 /** Read the provider's display fields. A completion may supply a query or a server learned later. */
 export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
@@ -16,8 +30,10 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
       ? (payload as unknown as AgentCommandEndedPayload)
       : undefined);
   const action = result?.action ?? input.action;
-  const word = result?.toolWord ?? input.toolWord ?? (ending ? "Command" : "Tool");
+  const originalName = result?.toolName ?? input.toolName;
+  const word = result?.toolWord ?? input.toolWord ?? originalName ?? (ending ? "Command" : "Tool");
   const subject = action?.kind === "tool" ? undefined : action?.subject;
+  const patches = result?.omittedPatches ?? input.omittedPatches ?? row.omittedPatches;
   const file =
     action && subject && (action.kind === "fileRead" || action.kind === "fileChange")
       ? {
@@ -25,44 +41,103 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
           ...(action.line === undefined ? {} : { line: action.line }),
           ...(action.column === undefined ? {} : { column: action.column }),
         }
-      : undefined;
+      : patches?.[0]
+        ? { path: patches[0].path }
+        : undefined;
   const duration = ending?.durationMs ?? result?.durationMs ?? input.durationMs;
   const parts = result?.toolArgumentSummary ?? input.toolArgumentSummary;
   const argument = file
     ? [file.path, file.line, file.column].filter((part) => part !== undefined).join(":")
     : (subject ?? parts?.join(" ") ?? "");
+  const failed =
+    ending?.ending !== "endedByPerson" &&
+    (row.type === "agent.toolCall.failed" ||
+      row.toolResult?.failed === true ||
+      ending?.ending === "failed");
+  const cause = ((result ?? input) as ToolCallFailedPayload).endCause;
+  const decision = row.toolDecision;
   return {
     word,
+    originalName,
     argument,
     file,
+    patchCall: patches?.length ? (result?.toolCallId ?? input.toolCallId) : undefined,
     server: result?.mcpServerLabel ?? input.mcpServerLabel,
-    elapsed: duration === undefined ? undefined : formatDuration(duration),
-    failed:
-      row.type === "agent.toolCall.failed" ||
-      row.toolResult?.failed === true ||
-      ending?.ending === "failed",
+    elapsed: duration === undefined ? undefined : formatToolDuration(duration),
+    failed: failed || decision !== undefined,
+    exit:
+      failed && ending?.exitCode !== undefined ? `exit ${formatCount(ending.exitCode)}` : undefined,
+    outcome: decision
+      ? [decision.kind === "blocked" ? "Blocked" : "Declined", decision.reason]
+          .filter(Boolean)
+          .join(" · ")
+      : ending?.ending === "endedByPerson"
+        ? "Stopped by you"
+        : cause
+          ? END_CAUSE_LABELS[cause]
+          : undefined,
   };
 }
 
-/** Text in card order for copy and Find. */
+/** Text in row order for copy and Find. */
 export function toolRowHeadingText(heading: ToolRowHeading): string {
   return [
     heading.word,
     heading.server === undefined ? undefined : `· ${heading.server}`,
     heading.argument,
-    heading.elapsed,
     heading.failed ? "Failed" : undefined,
+    heading.elapsed,
   ]
     .filter(Boolean)
     .join(" ");
 }
 
-/** The same heading drives the card, Find, the group counts and a copy of an undrawn row. */
+/** A paired call puts its input aside once the result replaces it on the same row. */
+export function holdsToolInput(row: ProjectedTranscriptRow): boolean {
+  return (
+    row.type === TOOL_CALL_OPENING_EVENT_TYPE &&
+    !row.toolResult &&
+    (row.content?.status === "available" || row.content?.status === "large")
+  );
+}
+
+// Bound the read even when the program printed its entire result on a single line.
+const RESULT_PREVIEW_LENGTH = 1024;
+
+/** Short results fit under the word without an additional disclosure. */
+export function isShortToolOutput(output: PublishedText): boolean {
+  if (output.length > RESULT_PREVIEW_LENGTH) return false;
+  const newline = output.indexOf("\n", 0);
+  return newline < 0 || newline === output.length - 1;
+}
+
+/** The one-line result left when a call closes, or the reason above a failed command. */
+export function toolResultLine(heading: ToolRowHeading, output: PublishedText | undefined): string {
+  if (heading.outcome !== undefined) return heading.outcome;
+  if (!output?.length) return "";
+  const limit = RESULT_PREVIEW_LENGTH;
+  if (heading.failed) {
+    const tail = withoutResidualEscapes(output.slice(Math.max(0, output.length - limit))).trimEnd();
+    return (
+      (output.length > limit && !tail.includes("\n") ? "…" : "") +
+      tail.slice(tail.lastIndexOf("\n") + 1)
+    );
+  }
+  const first = withoutResidualEscapes(output.slice(0, limit));
+  const end = first.indexOf("\n");
+  return end < 0 ? first + (output.length > limit ? "…" : "") : first.slice(0, end).trimEnd();
+}
+
+/** The same heading drives the row, Find, the group counts and a copy of an undrawn row. */
 interface ToolRowHeading {
   readonly word: string;
+  readonly originalName: string | undefined;
   readonly server: string | undefined;
   readonly argument: string;
   readonly file: TranscriptFile | undefined;
+  readonly patchCall: ToolActivityPayload["toolCallId"];
   readonly elapsed: string | undefined;
   readonly failed: boolean;
+  readonly exit: string | undefined;
+  readonly outcome: string | undefined;
 }

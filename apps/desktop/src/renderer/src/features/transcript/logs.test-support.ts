@@ -4,6 +4,7 @@
 // Every event carries a real row id, because the hydrated-event read is keyed by it.
 
 import { CONTENT_LENGTH_PAYLOAD_KEY } from "@ai-sidekicks/contracts/event/declared-variants";
+import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import {
   validateEventCursor,
   type EventCursor,
@@ -64,7 +65,7 @@ export function transcriptFixtureEventId(sequence: number): string {
  * to that message names. Not the row id, so a lookup that confused the two would find nothing.
  */
 export function transcriptFixtureStreamCursor(sequence: number): EventCursor {
-  return checkedValue(validateEventCursor, `stream-position-${String(sequence)}`);
+  return checkedValue(validateEventCursor, encodeEventCursor(sequence));
 }
 
 /** The length a tool row's unread body is counted at. */
@@ -134,7 +135,7 @@ export function transcriptReadRowAt(index: number): TranscriptReadRow {
     id: transcriptFixtureEventId(index),
     sessionId: PAGED_SESSION_ID as SessionId,
     sequence: index,
-    cursor: transcriptFixtureStreamCursor(index) as EventCursor,
+    cursor: transcriptFixtureStreamCursor(index),
     category: "interactiveRequest",
     type: "user.message.sent",
     timestamp: transcriptFixtureStampAt(index),

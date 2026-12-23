@@ -14,6 +14,7 @@ export function GitCommitReference({
       <button
         type="button"
         className="meridian-clickable-word"
+        data-copy-as-text=""
         aria-label={`Copy commit ID ${commit.shortId}`}
         onClick={copy}
       >

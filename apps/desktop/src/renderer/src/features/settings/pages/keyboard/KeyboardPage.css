@@ -1,101 +1,160 @@
-/* The keyboard page's rows and controls: the page's own sheet, since nothing else draws the
- * filter, the row list, the recorder or the reset controls. Every value is a Meridian token.
- * The filter wears the shared field and input from `styles/form.css`; the recorder and the
- * reset controls wear the shared action button at its compact size from
- * `styles/action-buttons.css` and keep their own face here.
- */
-
-/* --- The keyboard map ----------------------------------------------------- */
-/* A scannable list rather than a table: every row carries the same three things, and a chord
-   is read by shape rather than by column position. */
-
 .meridian-keymap__filter {
-  margin-bottom: var(--meridian-space-4);
+  max-inline-size: 40ch;
+}
+
+.meridian-keymap__instructions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-5);
+  max-inline-size: 62ch;
+}
+
+.meridian-keymap__note {
+  max-inline-size: 68ch;
+}
+
+.meridian-keymap__group {
+  margin-block-start: var(--meridian-space-2);
 }
 
 .meridian-keymap {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-3);
-  margin: 0;
+  margin: var(--meridian-space-1) calc(-1 * var(--meridian-space-2)) 0;
   padding: 0;
   list-style: none;
 }
 
 .meridian-keymap__row {
+  --meridian-refusal-inline-margin-block-start: 0;
+  --meridian-refusal-quiet-color: var(--meridian-red-text);
+  --meridian-refusal-quiet-font-size: var(--meridian-text-12);
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
-  padding-bottom: var(--meridian-space-3);
-  border-bottom: 1px solid var(--meridian-edge);
+  padding: var(--meridian-space-2);
+  border-block-start: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  overflow-wrap: anywhere;
 }
 
-.meridian-keymap__row:last-child {
-  padding-bottom: 0;
-  border-bottom: 0;
+.meridian-keymap__row:is(:hover, :focus-within) {
+  background: var(--meridian-hover);
 }
 
-.meridian-keymap__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--meridian-space-2);
+.meridian-keymap__row:has(.meridian-keymap__record[aria-pressed="true"]) {
+  outline: 1px solid var(--meridian-accent);
+  outline-offset: -1px;
+  background: color-mix(in oklch, var(--meridian-accent) 10%, transparent);
 }
 
-.meridian-keymap__title {
-  color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
-}
-
-.meridian-keymap__unavailable {
-  margin: 0;
-  color: var(--meridian-red-text);
-  font-size: var(--meridian-text-xs);
-  line-height: 1.5;
-}
-
-.meridian-keymap__row:not(:hover, :focus-within) .meridian-keymap__controls {
-  opacity: 0;
-  pointer-events: none;
-}
-
+.meridian-keymap__head,
+.meridian-keymap__keys,
 .meridian-keymap__controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--meridian-space-2);
-  margin-top: var(--meridian-space-1);
+}
+
+.meridian-keymap__head {
+  column-gap: var(--meridian-space-4);
+}
+
+.meridian-keymap__text {
+  flex: 1 1 22ch;
+  min-inline-size: 0;
+}
+
+.meridian-keymap__title {
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+  font-weight: 500;
+}
+
+.meridian-keymap__keys {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-keymap__controls {
+  gap: var(--meridian-space-1);
+}
+
+/* Reserve the buttons' space so revealing them never moves a key or wraps the row. */
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  :root:not([data-screen-reader-mode])
+    .meridian-keymap__row:not(:hover, :focus-within)
+    .meridian-keymap__controls {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .meridian-keymap__record,
-.meridian-keymap__reset,
-.meridian-keymap__reset-all {
-  color: var(--meridian-text);
-  background: var(--meridian-surface-raised);
-  border-color: var(--meridian-edge-strong);
-  transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
+.meridian-keymap__reset {
+  border-radius: var(--meridian-radius-md);
+  font-size: var(--meridian-text-12);
+  line-height: 1.2;
 }
 
-.meridian-keymap__record:hover,
-.meridian-keymap__reset:hover,
-.meridian-keymap__reset-all:hover {
-  background: var(--meridian-surface);
-}
-
-/* Armed. The border carries the state as well as the pressed attribute, since recording is
-   the one moment the keyboard behaves differently from every other. */
-.meridian-keymap__record[aria-pressed="true"] {
+.meridian-keymap__record:is(:hover, :focus-visible) {
   border-color: var(--meridian-accent);
   color: var(--meridian-accent-text);
 }
 
-.meridian-keymap__recording-hint {
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
+.meridian-keymap__reset {
+  background: transparent;
+  border-color: transparent;
+  color: var(--meridian-red-text);
+}
+
+.meridian-keymap__reset:is(:hover, :focus-visible) {
+  background: var(--meridian-red-ground);
+}
+
+.meridian-keymap__recording-hint,
+.meridian-keymap__message {
+  margin: 0;
+  color: var(--meridian-accent-text);
+  font-size: var(--meridian-text-12);
+}
+
+.meridian-keymap__unavailable {
+  margin: 0;
+  color: var(--meridian-red-text);
+  font-size: var(--meridian-text-12);
+}
+
+.meridian-keymap__unbound {
+  padding-inline: var(--meridian-space-1);
+  border: 1px dashed var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface-raised);
+  font-size: var(--meridian-text-12);
 }
 
 .meridian-keymap__reset-all {
   align-self: flex-start;
-  margin-top: var(--meridian-space-2);
+  margin-block-start: var(--meridian-space-3);
+}
+
+.meridian-keymap__empty,
+.meridian-keymap__system {
+  padding: var(--meridian-space-4);
+  border: 1px dashed var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+}
+
+.meridian-keymap__empty {
+  margin: 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-12);
+  text-align: center;
+}
+
+.meridian-keymap__system {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
 }

@@ -6,7 +6,7 @@ import { appMarkdownTrees } from "#renderer/components/Markdown/parse/trees.js";
 import { appMarkdownWorkers } from "#test/helpers/markdown-worker.js";
 import { giveEverySliceTime } from "#test/helpers/slice-clock.js";
 import { StreamingMarkdown } from "./StreamingMarkdown.js";
-import { liveBridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
+import { liveBridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { windowedBlockKeyOf } from "../markdown/block-window/layout.js";
 import { type MarkdownBodyBlocks } from "../markdown/body-blocks/reader.js";
 import { bodyBlocksForTest } from "../markdown/body-blocks/reader.test-support.js";
@@ -14,9 +14,9 @@ import { type MarkdownBodyBlocksSnapshot } from "../markdown/body-blocks/snapsho
 import { FootnoteRegistry } from "../markdown/footnotes/registry.js";
 import { publishedTextOf, type PublishedText } from "#renderer/lib/text/published.js";
 
-/** A markdown body drawn inside a window, which supplies its code colors. */
+/** A markdown body with the window's code colors and announcer for footnotes. */
 function renderInWindow(body: React.JSX.Element): RenderResult {
-  return render(body, { wrapper: liveBridgeWrapper() });
+  return render(body, { wrapper: withAnnouncer(liveBridgeWrapper()) });
 }
 
 /** A body whose first two blocks repeat, with two more behind them so both settle. */

@@ -25,6 +25,9 @@
  * mechanisms moving one scroller would rock the column when a row above the reader resizes.
  */
 .meridian-transcript-viewport__scroll-container {
+  /* Output previews must resize with this box, before the list measures their rows. */
+  container-type: size;
+  --meridian-transcript-flow-height: 100cqh;
   position: relative;
   overflow-y: auto;
   overflow-anchor: none;

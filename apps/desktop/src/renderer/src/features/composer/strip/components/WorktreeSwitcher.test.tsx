@@ -109,6 +109,8 @@ describe("the worktree chip's pending move", () => {
 
     // Even an ignored file alone needs an explicit discard on the first confirmation.
     fireEvent.click(screen.getByRole("button", { name: "Remove feature" }));
+    // Let the popover see focus enter the confirmation before Cancel removes that button.
+    await settle();
     const warning = "1 ignored file · A copy is kept until you delete it";
     expect(screen.getByText(warning)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Discard and remove" })).toBeTruthy();
@@ -119,6 +121,7 @@ describe("the worktree chip's pending move", () => {
     await settleScheduledRead(clock);
     expect(calls.filter((call) => call.method === "worktree.status.read")).toHaveLength(3);
     fireEvent.click(screen.getByRole("button", { name: "Remove feature" }));
+    await settle();
     expect(screen.getByText("Clean and unused")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     await settle();

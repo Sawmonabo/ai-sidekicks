@@ -1,14 +1,8 @@
-// One row of the keyboard map: what runs, the line saying what it does, on what keys, and the two
-// controls that change it.
-// The page composes rows, announces and owns the acts; this draws one row and reads one
-// keystroke, and `readChordFromEvent` decides the recorder's grammar as a pure function.
-
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
 
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import {
@@ -37,113 +31,110 @@ export function describeShippedChords(chords: readonly string[]): string {
     : chords.map((chord) => formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)).join(" or ");
 }
 
-/**
- * One row: what runs, on what keys, and how to change it.
- *
- * Both controls carry the command's name in their accessible label, since a list of buttons all
- * called "Rebind" cannot be navigated by screen reader; the visible word stays inside it.
- */
+/** Each control names the command it changes so it can be found in a screen reader's button list. */
 export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
   const { row, recording } = props;
-  // The keys held while this recorder is armed. Local because it concerns one press in one
-  // row; cleared by the page's `recording` flag, since no keys are held once recording stops.
+  const recorder = useRef<HTMLButtonElement>(null);
   const [heldModifiers, setHeldModifiers] = useState<readonly string[]>([]);
-  const heldChord = heldModifiers.join("+");
   return (
     <>
       <div className="meridian-keymap__head">
-        <span className="meridian-keymap__title">{row.title}</span>
-        {row.chords.length === 0 ? (
-          <Nothing kind="empty" placement="inline" title="No chord" />
-        ) : (
-          <ChordChoices chords={row.chords} />
-        )}
-      </div>
-      {row.description === undefined ? null : (
-        <p className="meridian-settings-page__row-description">{row.description}</p>
-      )}
-      <div className="meridian-keymap__controls">
-        <button
-          type="button"
-          className={
-            "meridian-keymap__record meridian-action-button meridian-action-button--compact"
-          }
-          aria-pressed={recording}
-          aria-label={recording ? `Press a chord for ${row.title}` : `Rebind ${row.title}`}
-          onClick={() => {
-            setHeldModifiers([]);
-            props.onStartRecording();
-          }}
-          onBlur={() => {
-            if (recording) {
-              setHeldModifiers([]);
-              props.onRecorded({ outcome: "canceled" });
-            }
-          }}
-          onKeyDown={(event) => {
-            if (!recording) {
-              return;
-            }
-            // The press belongs to the recorder, not to the button's Space/Enter activation or
-            // anything listening above.
-            event.preventDefault();
-            event.stopPropagation();
-            const read = readChordFromEvent(event.nativeEvent);
-            if (read.outcome === "incomplete") {
-              // A chord in progress is drawn, so a person sees the app received `⌘` before
-              // the completing key.
-              setHeldModifiers(read.heldModifiers);
-              return;
-            }
-            setHeldModifiers([]);
-            props.onRecorded(read, event.nativeEvent);
-          }}
-          onKeyUp={(event) => {
-            if (!recording) {
-              return;
-            }
-            // A release corrects the hint, or it would say "Holding ⇧" after the key is up.
-            // Recomputed rather than cleared, since releasing ⇧ on the way to ⌥⇧J leaves ⌥
-            // held, and read through the same function as the chord so both name modifiers alike.
-            event.preventDefault();
-            event.stopPropagation();
-            setHeldModifiers(readHeldModifiersFromEvent(event.nativeEvent));
-          }}
-        >
-          {recording ? "Press a chord" : "Rebind"}
-        </button>
-        {row.overridden ? (
-          <button
-            type="button"
-            className={
-              "meridian-keymap__reset meridian-action-button meridian-action-button--compact"
-            }
-            aria-label={
-              `Reset ${row.title} to ${describeShippedChords(row.shippedChords)}, ` +
-              "the chord the app ships"
-            }
-            onClick={props.onReset}
-          >
-            Reset
-          </button>
-        ) : null}
-        {recording ? (
-          <span className="meridian-keymap__recording-hint">
-            {heldChord === "" ? (
-              "Nothing held yet. Escape leaves it alone; Backspace clears it."
-            ) : (
-              <>
-                Holding <ChordHint chord={heldChord} /> — the chord is not complete until a
-                non-modifier key lands. Escape leaves it alone; Backspace clears it.
-              </>
-            )}
-          </span>
-        ) : null}
+        <div className="meridian-keymap__text">
+          <span className="meridian-keymap__title">{row.title}</span>
+          {row.description === undefined ? null : (
+            <p className="meridian-settings-page__row-description">{row.description}</p>
+          )}
+        </div>
+        <div className="meridian-keymap__keys">
+          {recording ? (
+            <span className="meridian-keymap__recording-hint">
+              {heldModifiers.length === 0 ? (
+                "Press the chord to use…"
+              ) : (
+                <ChordHint chord={`${heldModifiers.join("+")}+…`} />
+              )}
+            </span>
+          ) : (
+            <ChordChoices chords={row.chords} />
+          )}
+          <div className="meridian-keymap__controls">
+            <button
+              ref={recorder}
+              type="button"
+              className={
+                "meridian-keymap__record meridian-action-button meridian-action-button--small " +
+                "meridian-action-button--outline"
+              }
+              aria-pressed={recording}
+              aria-label={`Rebind ${row.title}`}
+              onClick={(event) => {
+                setHeldModifiers([]);
+                if (recording) {
+                  props.onRecorded({ outcome: "canceled" });
+                  return;
+                }
+                event.currentTarget.focus();
+                props.onStartRecording();
+              }}
+              onBlur={() => {
+                if (recording) {
+                  setHeldModifiers([]);
+                  props.onRecorded({ outcome: "canceled" });
+                }
+              }}
+              onKeyDown={(event) => {
+                if (!recording) {
+                  return;
+                }
+                // Keep Space and Enter from activating the button during capture.
+                event.preventDefault();
+                event.stopPropagation();
+                const read = readChordFromEvent(event.nativeEvent);
+                if (read.outcome === "incomplete") {
+                  setHeldModifiers(read.heldModifiers);
+                  return;
+                }
+                setHeldModifiers([]);
+                props.onRecorded(read, event.nativeEvent);
+              }}
+              onKeyUp={(event) => {
+                if (!recording) {
+                  return;
+                }
+                // Releasing Shift can leave other modifiers held.
+                event.preventDefault();
+                event.stopPropagation();
+                setHeldModifiers(readHeldModifiersFromEvent(event.nativeEvent));
+              }}
+            >
+              Rebind
+            </button>
+            {row.overridden ? (
+              <button
+                type="button"
+                className="meridian-keymap__reset meridian-action-button meridian-action-button--small"
+                aria-label={
+                  `Reset ${row.title} to ${describeShippedChords(row.shippedChords)}, ` +
+                  "the chord the app ships"
+                }
+                onClick={() => {
+                  // Reset disappears when the shipped chord is restored.
+                  recorder.current?.focus();
+                  props.onReset();
+                }}
+              >
+                Reset
+              </button>
+            ) : null}
+          </div>
+        </div>
       </div>
       {row.unavailableReason === undefined ? null : (
         <p className="meridian-keymap__unavailable">{row.unavailableReason}</p>
       )}
-      {props.message === undefined ? null : <p>{props.message}</p>}
+      {props.message === undefined ? null : (
+        <p className="meridian-keymap__message">{props.message}</p>
+      )}
       {props.refusal === undefined ? null : (
         <InlineRefusal {...props.refusal} isQuiet onTryAgain={props.onTryAgain} />
       )}
@@ -151,8 +142,10 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
   );
 }
 
-/** Show all the ways of invoking a command on the same settings row. */
 function ChordChoices({ chords }: { readonly chords: readonly string[] }): ReactNode {
+  if (chords.length === 0) {
+    return <span className="meridian-keymap__unbound">No chord</span>;
+  }
   return chords.map((chord, index) => (
     <Fragment key={chord}>
       {index === 0 ? null : " or "}

@@ -8,6 +8,8 @@ import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 
 /** What the card hands one question's typed field. */
 export interface TypedAnswerFieldProps {
+  /** An alternative to the offered rows starts as one row too. */
+  readonly isAlternative: boolean;
   /** The typed text the card holds for this question. */
   readonly label: string;
   readonly placeholder: string | undefined;
@@ -32,7 +34,7 @@ export function TypedAnswerField(props: TypedAnswerFieldProps): React.JSX.Elemen
         fieldClassName="meridian-form__text-area"
         placeholder={props.placeholder ?? ""}
         value={props.draft}
-        rows={2}
+        rows={props.isAlternative ? 1 : 2}
         onChange={(event) => {
           props.onDraftChange(event.target.value);
         }}

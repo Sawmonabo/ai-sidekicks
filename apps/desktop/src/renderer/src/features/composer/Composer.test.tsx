@@ -5,7 +5,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
-import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
 import { DraftStore } from "#renderer/store/drafts.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { WindowStore } from "#renderer/store/window/store.js";
@@ -15,7 +15,10 @@ import { MessageComposer } from "./Composer.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { createFixture } from "#test/helpers/fixture/bridge.js";
 import { openSessionStore } from "./draft-line/components/DraftLine.test-support.js";
+import { SESSION_ID } from "./draft-line/send/router.test-support.js";
 import { bridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
+
+const SESSION_ROUTE: AppRoute = { kind: "session", sessionId: SESSION_ID };
 
 afterEach(() => {
   commandRegistry.unregister(WORKFLOW_COMMAND_ROOT);
@@ -30,7 +33,7 @@ function mountComposerLine(): HTMLTextAreaElement {
       bridge={bridge}
       draftStore={draftStore}
       frameStore={new WindowStore()}
-      route={DEFAULT_ROUTE}
+      route={SESSION_ROUTE}
     />,
     { wrapper: withAnnouncer(bridgeWrapper(bridge)) },
   );
@@ -46,7 +49,7 @@ describe("the palette's workflow entry over unsent words", () => {
     const line = mountComposerLine();
     act(() => {
       fireEvent.change(line, { target: { value: "ship the parser fix" } });
-      readComposerCommands(DEFAULT_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
+      readComposerCommands(SESSION_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
     });
     const question = screen.getByRole("group", { name: "Replace the draft" });
     expect(line.value).toBe("ship the parser fix");
@@ -55,7 +58,7 @@ describe("the palette's workflow entry over unsent words", () => {
     expect(screen.queryByRole("group", { name: "Replace the draft" })).toBeNull();
 
     act(() => {
-      readComposerCommands(DEFAULT_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
+      readComposerCommands(SESSION_ROUTE).invoke(WORKFLOW_COMMAND_ROOT);
     });
     const reopened = screen.getByRole("group", { name: "Replace the draft" });
     fireEvent.click(within(reopened).getByRole("button", { name: "Replace" }));

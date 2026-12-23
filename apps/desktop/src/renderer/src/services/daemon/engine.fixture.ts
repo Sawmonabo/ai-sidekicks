@@ -13,7 +13,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import { reportTripwire } from "#renderer/lib/tripwires/registry.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
-import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
+import type { DeliveredScenarioEvent } from "./session/log.fixture.js";
 import { HeldReplyQueue, type ScenarioReplyOutcome } from "./held-reply-queue.fixture.js";
 import {
   ScenarioDelivery,
@@ -118,7 +118,7 @@ export class ScenarioEngine {
    * derives from the log can be answered from it here too, instead of serving the opening state
    * for the whole playback.
    */
-  public deliveredEvents(): readonly ProjectedSessionEvent[] {
+  public deliveredEvents(): readonly DeliveredScenarioEvent[] {
     return this.#delivery.deliveredEvents();
   }
 
@@ -157,7 +157,7 @@ export class ScenarioEngine {
     this.#heldNotices.releaseThrough(this.#elapsedMs);
     if (due.length > 0) {
       this.#deliveredBeatCount += due.length;
-      this.#delivery.admitScriptedBeats(due.map((beat) => beat.event));
+      this.#delivery.admitScriptedBeats(due);
     }
   }
 

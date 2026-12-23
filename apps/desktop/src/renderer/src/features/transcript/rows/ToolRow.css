@@ -1,55 +1,19 @@
-/* The tool row. */
-
-/* One line: `min-width: 0` on the tool lets it be the part that gives, not the header wrap. */
-.meridian-tool-card__header {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-  min-width: 0;
-}
-
-.meridian-tool-card__name {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--meridian-font-mono);
-  font-size: var(--meridian-text-sm);
-}
-
-.meridian-tool-card {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--meridian-space-1) var(--meridian-space-2);
-  font: var(--meridian-text-sm) var(--meridian-font-mono);
-}
-
-.meridian-tool-card__path,
-.meridian-tool-card__subject {
-  min-width: 0;
-  flex: 0 1 auto;
-  margin-inline-end: auto;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .meridian-tool-card__path {
-  position: relative;
-  z-index: 1;
   display: flex;
+  max-width: 100%;
+  min-width: 0;
   padding: 0;
   background: none;
   border: none;
   font: inherit;
   color: inherit;
+}
+
+button.meridian-tool-card__path {
   cursor: pointer;
 }
 
-.meridian-tool-card__path:hover,
-.meridian-tool-card__path:focus-visible {
+button.meridian-tool-card__path:is(:hover, :focus-visible) {
   text-decoration: underline;
 }
 
@@ -57,96 +21,62 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--meridian-text-muted);
+  color: var(--meridian-text-faint);
 }
 
 .meridian-tool-card__filename {
   flex: none;
+  color: var(--meridian-text);
 }
 
-.meridian-tool-card__result {
-  grid-column: 2;
-  overflow-wrap: anywhere;
+.meridian-transcript-tool__reason,
+.meridian-transcript-tool__counts {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
 }
 
-.meridian-tool-card__arguments {
-  color: var(--meridian-text-muted);
-}
-
-.meridian-tool-card__arguments pre {
-  white-space: pre-wrap;
-  font: inherit;
-}
-
-.meridian-tool-card__failure {
+.meridian-transcript-tool__counts {
+  flex: none;
+  margin-inline-end: auto;
+  font-size: var(--meridian-text-12);
+  gap: var(--meridian-space-1);
   color: var(--meridian-red-text);
 }
 
-.meridian-tool-card__elapsed {
-  flex: none;
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
+.meridian-transcript-tool__counts > :first-child {
+  color: var(--meridian-ansi-green);
 }
 
-/* Revealed by focus as well as hover: a control that appears only under a pointer is
-   unreachable by keyboard. */
-.meridian-tool-card__disclosure {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--meridian-space-1);
-  flex: none;
-  padding: 0 var(--meridian-space-1);
-  border: 1px solid transparent;
-  border-radius: var(--meridian-radius-sm);
-  background: none;
-  color: var(--meridian-text-muted);
-  font: inherit;
-  font-size: var(--meridian-text-xs);
-  cursor: pointer;
+.meridian-transcript-tool__summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
 }
 
-/* The row-hover arm belongs to the row layout's sheet, reached through the class the
-   disclosure carries; naming that class here would make the reveal depend on stylesheet order. */
-.meridian-tool-card__disclosure:focus-visible,
-.meridian-tool-card__disclosure[aria-expanded="true"] {
-  opacity: 1;
-}
-
-/* The disclosure's target covers the header. File links remain independent controls. */
-.meridian-tool-card__header .meridian-tool-card__disclosure::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-}
-
-.meridian-tool-card__failure > span {
-  display: none;
-}
-
-:root[data-screen-reader-mode] .meridian-tool-card {
-  display: block;
-  font-family: inherit;
-}
-
-:root[data-screen-reader-mode] .meridian-tool-card__mark,
-:root[data-screen-reader-mode] .meridian-tool-card__failure > .meridian-glyph {
-  display: none;
-}
-
-:root[data-screen-reader-mode] .meridian-tool-card__failure > span {
-  display: inline;
-}
-
-:root[data-screen-reader-mode] .meridian-tool-card__header {
-  flex-wrap: wrap;
-  align-items: baseline;
-}
-
-:root[data-screen-reader-mode]
-  .meridian-tool-card__header
-  :is(.meridian-tool-card__name, .meridian-tool-card__subject, .meridian-tool-card__path) {
-  font: inherit;
-  margin-inline-end: 0;
-  white-space: normal;
+.meridian-transcript-tool__summary[data-complete] {
+  min-width: 0;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.meridian-transcript-tool__exit {
+  flex: none;
+  padding-inline: var(--meridian-space-1);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-red-ground);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-transcript-tool__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-3);
+}
+
+.meridian-transcript-tool__tail {
+  white-space: pre-wrap;
+  margin: 0;
+  font: inherit;
 }

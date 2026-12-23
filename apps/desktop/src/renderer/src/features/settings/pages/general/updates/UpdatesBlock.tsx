@@ -29,6 +29,8 @@ import { GENERAL_CONTROLS, UPDATES_HEADING } from "../controls.js";
 import { RESTART_TO_FINISH, updateStateLine } from "./state-words.js";
 import { UpdateReadOut } from "./UpdateReadOut.js";
 
+import "./UpdatesBlock.css";
+
 /** The subsystem a refused updater control names as its author. */
 const UPDATER_CONTROL_ORIGIN = "updater-control";
 
@@ -76,22 +78,22 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
 
   return (
     <section className="meridian-settings-page__block" aria-label="Application updates">
-      <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
-
-      <UpdateReadOut
-        reading={reading}
-        runningVersion={props.runningVersion}
-        clock={clock}
-        onReadAgain={props.onReadAgain}
-        onTryAgain={() => {
-          if (reading.kind === "state" && reading.state.status === "error") {
-            const { request, failedDetail } = stepAgain(updater, reading.state.step);
-            press(request, failedDetail);
-          }
-        }}
-      />
-
-      <div className="meridian-settings-page__actions">
+      <div className="meridian-settings-updates">
+        <div className="meridian-settings-updates__status">
+          <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
+          <UpdateReadOut
+            reading={reading}
+            runningVersion={props.runningVersion}
+            clock={clock}
+            onReadAgain={props.onReadAgain}
+            onTryAgain={() => {
+              if (reading.kind === "state" && reading.state.status === "error") {
+                const { request, failedDetail } = stepAgain(updater, reading.state.step);
+                press(request, failedDetail);
+              }
+            }}
+          />
+        </div>
         {status === "idle" || status === "checking" ? (
           <button
             type="button"

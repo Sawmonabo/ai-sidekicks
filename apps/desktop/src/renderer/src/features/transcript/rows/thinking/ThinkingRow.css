@@ -1,24 +1,38 @@
 .meridian-reasoning-surface {
   display: flex;
   gap: var(--meridian-space-2);
-  min-width: 0;
+  min-inline-size: 0;
   color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-12-5);
   user-select: text;
-}
-
-.meridian-reasoning-surface[role="button"] {
-  cursor: pointer;
 }
 
 .meridian-reasoning-surface__verb {
   display: inline-flex;
   align-items: center;
   align-self: flex-start;
-  gap: var(--meridian-space-1);
+  gap: var(--meridian-space-2);
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-12);
+  user-select: none;
+}
+
+.meridian-reasoning-surface__verb:enabled,
+.meridian-reasoning-surface__verb:enabled + .meridian-reasoning-surface__reading {
+  cursor: pointer;
+}
+
+.meridian-reasoning-surface__verb:enabled:is(:hover, :focus-visible) {
+  color: var(--meridian-text);
 }
 
 .meridian-reasoning-surface__verb svg {
-  color: var(--meridian-code-keyword);
+  color: var(--meridian-tool-hue-thinking);
 }
 
 .meridian-reasoning-surface__reading {
@@ -43,7 +57,7 @@
   min-width: 0;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  cursor: text;
+  font-style: italic;
 }
 
 .meridian-reasoning-surface__entry :is(p, ol, ul, li, blockquote, code) {

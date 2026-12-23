@@ -15,6 +15,7 @@ import {
 } from "@ai-sidekicks/contracts/session/id";
 
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
+import { TURN_USAGE_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 import { FixtureBridgeError } from "../refusal.fixture.js";
@@ -43,7 +44,7 @@ const NO_HELD_DRAFT: HeldSessionDraft = { draft: { text: "", extras: {} }, revis
  * Deliver a scenario's beats to one subscriber, filtered by what it subscribed to.
  *
  * `services/daemon/session/event/streams.ts` owns which names are streams and what each carries;
- * this function does no routing of its own. `session.subscribe` streams the whole log, catch up,
+ * this function does no routing of its own. `session.event.subscribe` streams the log, catch up,
  * then follow, in the frames `event/envelope.fixture.ts` composes; opened with an `afterCursor` it
  * catches up on what follows that change alone (on the whole log after the start-of-log cursor),
  * and one this playback never delivered ends the subscription refused, as the daemon refuses a
@@ -59,8 +60,7 @@ const NO_HELD_DRAFT: HeldSessionDraft = { draft: { text: "", extras: {} }, revis
  * notices its settled replies push, live, with no catch-up. The shell streams deliver the
  * scenario's scripted shells (`shells.fixture.ts`), the only frames here that carry bytes. The
  * draft stream delivers the empty draft at revision 0 on open, as the daemon does for a session no
- * one has typed in; the agent, skill, running-command and context-reading streams are accepted and
- * deliver nothing.
+ * one has typed in. The agent list, context and turn usage open on their scripted readings.
  */
 export function subscribeToScenario(
   engine: ScenarioEngine,
@@ -83,10 +83,15 @@ export function subscribeToScenario(
   if (stream?.scope === "shell") {
     return subscribeToScenarioShells(engine, subscriptionName, request, deliver);
   }
-  if (stream?.scope === "machine-notices") {
+  if (
+    stream?.scope === "machine-notices" ||
+    stream?.scope === "session-agents" ||
+    stream?.scope === "session-context" ||
+    subscriptionName === TURN_USAGE_STREAM
+  ) {
     const unsubscribe = engine.subscribeToNotices(subscriptionName, deliver);
     for (const opening of engine.scenario.openingNotices ?? []) {
-      if (opening.stream === subscriptionName) {
+      if (opening.stream === subscriptionName && (opening.matches?.(request) ?? true)) {
         const payload = opening.payloadAtOpen(
           (...calls) => engine.answeredRequests(...calls),
           requestStampReaderFor(opening.stream),

@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -34,14 +35,17 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
   };
   return (
     <section className="meridian-settings-page__block" aria-label="Self-hosted git hosts">
-      <h3>Self-hosted git hosts</h3>
-      <p>A self-hosted forge registered here lights the pull-request half of Review.</p>
+      <h3 className="meridian-settings-page__section-head">Self-hosted git hosts</h3>
+      <p className="meridian-settings-page__aside">
+        A self-hosted forge registered here lights the pull-request half of Review.
+      </p>
       {reply?.status === "served" ? (
         reply.value.hosts.map((item) => (
           <div className="meridian-settings-site" key={item.host}>
-            <span>{item.host}</span>
+            <WireFigure value={item.host} />
             <button
               type="button"
+              className="meridian-clickable-word"
               disabled={pending}
               onClick={() => {
                 void change("git.host.remove", item.host);
@@ -66,6 +70,7 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
         }}
       >
         <input
+          className="meridian-form__input"
           type="text"
           aria-label="Add a host"
           placeholder="Add a host, such as gitlab.internal.lan"
@@ -76,7 +81,11 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
             setHost(event.target.value);
           }}
         />
-        <button type="submit" disabled={pending || host.trim() === ""}>
+        <button
+          className="meridian-settings-page__action meridian-action-button"
+          type="submit"
+          disabled={pending || host.trim() === ""}
+        >
           Add host
         </button>
       </form>

@@ -19,6 +19,7 @@ import type { ApprovalCommandInput } from "../contributions/commands.js";
 import type { ApprovalPlace } from "../summary.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -220,11 +221,11 @@ export function PendingApprovals(props: { readonly runId?: RunId }): React.JSX.E
           onTryAgain={retry}
         />
       )}
-      {shown.map((record) =>
+      {shown.map((record, index) =>
         record.holder.kind === "wait" &&
         record.holder.nodeId === undefined &&
         WorkflowSession !== undefined ? (
-          <section key={record.id} className="meridian-input-ask">
+          <section key={record.id} className="meridian-composer-prompt meridian-input-ask">
             <QuestionHeader header={record.requestedBy} />
             <WorkflowSession
               question={{
@@ -238,6 +239,11 @@ export function PendingApprovals(props: { readonly runId?: RunId }): React.JSX.E
           <ApprovalCard
             key={record.id}
             record={record}
+            position={
+              shown.length > 1
+                ? `${formatCount(index + 1)} of ${formatCount(shown.length)}`
+                : undefined
+            }
             place={place}
             askedBy={requester(record)}
             isResolving={resolvingApprovalIds.has(record.id)}

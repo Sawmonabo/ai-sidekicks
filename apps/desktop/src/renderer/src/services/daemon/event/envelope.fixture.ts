@@ -13,9 +13,11 @@ import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/ca
 import { STREAM_FRAME_MAX_CHANGES } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import type { EventCategory } from "@ai-sidekicks/contracts/event/envelope";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import type { TranscriptRunStamp } from "@ai-sidekicks/contracts/transcript/row";
+import type { SessionStreamChange } from "@ai-sidekicks/contracts/session/methods";
+import { transcriptRowContentOf } from "@ai-sidekicks/contracts/transcript/content";
 
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
+import type { DeliveredScenarioEvent } from "../session/log.fixture.js";
 
 /**
  * The envelope version every composed beat carries, as `"MAJOR.MINOR"`. No beat states it and no
@@ -43,12 +45,12 @@ export interface ScenarioEventEnvelopeCandidate {
   readonly version: string;
 }
 
-/** One composed change on the session stream: a beat's envelope, its cursor and its run stamp. */
-export interface ScenarioSessionStreamChange {
+/** One change on the session stream with the event and any transcript text it delivers. */
+export interface ScenarioSessionStreamChange extends Readonly<
+  Pick<SessionStreamChange, "runStamp" | "content" | "piece" | "endedRows">
+> {
   readonly cursor: string;
   readonly event: ScenarioEventEnvelopeCandidate;
-  /** The daemon's turn stamp, present exactly when the beat belongs to a run. */
-  readonly runStamp?: TranscriptRunStamp;
 }
 
 /** One cut of a stream's changes, at most `STREAM_FRAME_MAX_CHANGES` of them, oldest first. */
@@ -86,19 +88,15 @@ export function composeScenarioEventEnvelope(
 
 /**
  * Compose the `session.event.subscribe` frames one batch of beats is delivered in, cut as
- * {@link composeScenarioStreamFrames} cuts them. Each change carries its beat's cursor and the
- * run stamp the beat was given.
+ * {@link composeScenarioStreamFrames} cuts them.
  */
 export function composeScenarioSessionFrames(
-  events: readonly ProjectedSessionEvent[],
+  events: readonly DeliveredScenarioEvent[],
 ): readonly ScenarioSessionStreamFrame[] {
-  return composeScenarioStreamFrames(
-    events.map((event) => ({
-      cursor: event.cursor,
-      event: composeScenarioEventEnvelope(event),
-      ...(event.runStamp === undefined ? {} : { runStamp: event.runStamp }),
-    })),
-  ).map((frame) => ({ kind: "changes", ...frame }));
+  return composeScenarioStreamFrames(events.map(composeSessionChange)).map((frame) => ({
+    kind: "changes",
+    ...frame,
+  }));
 }
 
 /**
@@ -114,4 +112,24 @@ export function composeScenarioStreamFrames<Change>(
     frames.push({ changes: changes.slice(start, start + STREAM_FRAME_MAX_CHANGES) });
   }
   return frames;
+}
+
+function composeSessionChange(event: DeliveredScenarioEvent): ScenarioSessionStreamChange {
+  const change = {
+    cursor: event.cursor,
+    event: composeScenarioEventEnvelope(event),
+    ...(event.runStamp === undefined ? {} : { runStamp: event.runStamp }),
+  };
+  const isPiece =
+    event.runStamp !== undefined &&
+    (event.kind === "agent.message.sent" || event.kind === "agent.thinking.updated");
+  if (!isPiece && event.storedBody === undefined) return change;
+  const content = transcriptRowContentOf(event.payload, event.storedBody);
+  if (!isPiece) return { ...change, content };
+  // A scripted reply or thought is complete in one beat, so its only piece ends the row.
+  return {
+    ...change,
+    piece: { rowId: event.id, offset: 0, content },
+    endedRows: [{ rowId: event.id }],
+  };
 }

@@ -1,0 +1,133 @@
+.meridian-working-line {
+  --meridian-clickable-word-color: var(--meridian-text-muted);
+  --meridian-composer-word-gap: var(--meridian-space-5);
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-1) var(--meridian-composer-word-gap);
+  margin-inline: var(--meridian-space-4);
+  padding-block: var(--meridian-space-2);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+  overflow: clip;
+  overflow-clip-margin: var(--meridian-space-1);
+}
+
+.meridian-composer-activity,
+.meridian-composer-readings,
+.meridian-composer-run-controls,
+.meridian-composer-warning-count {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-composer-word-gap);
+}
+
+.meridian-composer-activity {
+  min-inline-size: 0;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-working-line__action {
+  min-inline-size: 0;
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-composer-warning-count {
+  gap: var(--meridian-space-1);
+}
+
+/* The dot occupies only the gap. At a line break it falls outside the clipped edge. */
+.meridian-working-line > *,
+.meridian-composer-readings > *,
+.meridian-composer-run-controls > * {
+  position: relative;
+}
+
+.meridian-working-line > * + :not(.meridian-composer-retry)::before,
+.meridian-composer-readings > * + *::before,
+.meridian-composer-run-controls > * + *::before {
+  content: "·" / "";
+  position: absolute;
+  inset-inline-end: 100%;
+  inline-size: var(--meridian-composer-word-gap);
+  color: var(--meridian-text-faint);
+  text-align: center;
+  pointer-events: none;
+}
+
+.meridian-composer-elapsed {
+  color: var(--meridian-text);
+}
+
+.meridian-working-line[data-stopped] :is(.meridian-composer-readings, .meridian-composer-elapsed),
+.meridian-working-line[data-stopped] .meridian-working-line__action,
+.meridian-working-line__arrow {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-composer-run-controls [aria-pressed="true"] {
+  color: var(--meridian-amber-text);
+}
+
+.meridian-working-line--disconnected {
+  --meridian-working-indicator-color: var(--meridian-amber-mark);
+}
+
+.meridian-working-line--disconnected .meridian-working-line__action {
+  color: var(--meridian-amber-text);
+}
+
+.meridian-composer-retry {
+  margin-inline-start: auto;
+}
+
+.meridian-composer-control-failure {
+  padding: 0 var(--meridian-space-4) var(--meridian-space-2);
+  color: var(--meridian-red-text);
+  font-size: var(--meridian-text-xs);
+  overflow-wrap: anywhere;
+}
+
+.meridian-working-line__update {
+  padding: var(--meridian-space-2) var(--meridian-space-4);
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-faint);
+  overflow-wrap: anywhere;
+}
+
+.meridian-composer-popover.meridian-composer-working-menu {
+  --meridian-clickable-word-color: var(--meridian-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  max-inline-size: min(64ch, var(--available-width, 100vi));
+  max-block-size: min(60vh, var(--available-height, 100vb));
+  padding: var(--meridian-space-3);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-composer-task-count {
+  margin: 0;
+  font: inherit;
+  color: var(--meridian-text);
+  font-weight: 500;
+}
+
+.meridian-working-line__mark[data-state="done"] {
+  color: var(--meridian-ansi-green);
+}
+
+.meridian-working-line__mark[data-state="inProgress"] {
+  color: var(--meridian-accent-text);
+}
+
+.meridian-working-line__warning {
+  white-space: pre-wrap;
+}

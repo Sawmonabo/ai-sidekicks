@@ -65,3 +65,19 @@
   align-self: start;
   padding: var(--meridian-space-5) var(--meridian-space-4);
 }
+
+.meridian-transcript-run-member {
+  position: relative;
+  min-inline-size: 0;
+  padding-inline-start: var(--meridian-space-5);
+}
+
+.meridian-transcript-run-member::before {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--meridian-space-1) + var(--meridian-space-3) / 2);
+  inline-size: 1px;
+  background: var(--meridian-edge);
+  content: "";
+  pointer-events: none;
+}

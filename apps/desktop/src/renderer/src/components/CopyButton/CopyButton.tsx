@@ -1,3 +1,6 @@
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
+import { Glyph } from "../Glyph/Glyph.js";
+
 /** Where a copy control stands: at rest, or showing how its last press ended. */
 export type ClipboardCopyStatus = "rest" | "copied" | "failed";
 
@@ -7,11 +10,8 @@ export interface ClipboardCopy {
   readonly copy: () => void;
 }
 
-/**
- * How a Copy control is drawn: the quiet text control beside what it lifts, or a link in the
- * accent among links, as in a diff's footer.
- */
-export type CopyButtonLook = "trigger" | "link";
+/** A quiet word, an accent link or a labeled glyph beside other actions. */
+export type CopyButtonLook = "trigger" | "link" | "action";
 
 /** What one Copy control says at rest, the copy it presses, and how it is drawn. */
 export interface CopyButtonProps {
@@ -30,6 +30,7 @@ export function CopyButton(props: CopyButtonProps): React.JSX.Element {
   const { status, copy } = props.clipboardCopy;
   return (
     <button type="button" className={COPY_BUTTON_CLASSES[props.look ?? "trigger"]} onClick={copy}>
+      {props.look === "action" ? <Glyph name="copy" size={GLYPH_SIZE_ROW} /> : null}
       {status === "rest" ? props.label : OUTCOME_LABELS[status]}
     </button>
   );
@@ -38,6 +39,7 @@ export function CopyButton(props: CopyButtonProps): React.JSX.Element {
 const COPY_BUTTON_CLASSES: Readonly<Record<CopyButtonLook, string>> = {
   trigger: "meridian-disclosure-trigger",
   link: "meridian-link-button",
+  action: "meridian-icon-action",
 };
 
 const OUTCOME_LABELS: Readonly<Record<Exclude<ClipboardCopyStatus, "rest">, string>> = {

@@ -1,12 +1,14 @@
 /* The composer: the message box and its toolbar cluster in one column. */
 
 .meridian-composer {
+  --meridian-composer-inset: var(--meridian-space-4);
+  --meridian-refusal-inline-margin-block-start: 0;
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
   /* Shorter than its parts on a short window, where the open command list gives way. */
   min-height: 0;
-  padding: var(--meridian-space-3) var(--meridian-space-3) 0;
+  padding: var(--meridian-space-3) var(--meridian-composer-inset) 0;
   border-radius: inherit;
 }
 
@@ -20,19 +22,22 @@
 
 .meridian-composer__discard {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--meridian-space-2);
   align-items: center;
   font-size: var(--meridian-text-sm);
 }
 
-/* Hold one input row beside Send before the draft has been measured. */
+/* Center the last line of text on Send. The resting space reserves the same single row. */
 .meridian-composer__send {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  --meridian-text-box-padding: var(--meridian-space-2);
+  gap: var(--meridian-space-1);
+  --meridian-text-box-padding: calc((var(--meridian-space-6) - 1lh) / 2);
   font-size: var(--meridian-text-sm);
-  min-block-size: max(var(--meridian-space-6), 1lh + 2 * var(--meridian-text-box-padding));
+  min-block-size: var(--meridian-space-6);
+  flex: none;
 }
 
 /*
@@ -48,7 +53,10 @@
     (var(--meridian-session-flow-height) - var(--meridian-composer-chrome-height)) / 4
   );
   color: var(--meridian-text);
+  caret-color: var(--meridian-accent);
   font: inherit;
+  /* Snap the line box before splitting the space around it between the two scroll edges. */
+  line-height: round(up, 1lh, 1px);
   /* The card is the frame: the line draws no ground or edge of its own. */
   background: transparent;
   border: 0;
@@ -75,6 +83,7 @@
   flex-wrap: wrap;
   gap: var(--meridian-space-2);
   align-items: flex-end;
+  margin-inline-start: calc(-1 * var(--meridian-space-1));
 }
 
 .meridian-composer__line-row > .meridian-composer__line {
@@ -84,6 +93,7 @@
 
 .meridian-composer__send-refusal {
   flex-basis: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* A command's late answer is held to the row's width, so words longer than the row end in an
@@ -107,4 +117,70 @@
   flex-basis: 100%;
   margin-inline: var(--meridian-space-2);
   font-size: var(--meridian-text-sm);
+}
+
+/* A question or approval divides the card between the working line and the draft. */
+.meridian-composer-prompt {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  padding: var(--meridian-space-3) var(--meridian-space-4);
+  border-block-end: 1px solid var(--meridian-edge);
+  box-shadow: inset 0 var(--meridian-leading-edge)
+    color-mix(in oklab, var(--meridian-accent) 45%, transparent);
+  font-size: var(--meridian-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.meridian-composer-prompt__heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+}
+
+.meridian-composer-prompt__eyebrow {
+  color: var(--meridian-accent-text);
+  font-size: var(--meridian-text-10);
+  font-weight: 600;
+  letter-spacing: var(--meridian-tracking-caps);
+  text-transform: uppercase;
+}
+
+.meridian-composer-prompt__page {
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-composer-prompt__heading > .meridian-composer-prompt__title {
+  flex: 1 1 20ch;
+}
+
+.meridian-composer-prompt__title {
+  min-inline-size: 0;
+  margin: 0;
+  font-size: var(--meridian-text-sm);
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+
+.meridian-composer-prompt button:focus-visible {
+  outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+  outline-offset: calc(var(--meridian-space-1) / 2);
+}
+
+/* The controls open over the card, including when they share the overflow menu. */
+.meridian-composer-popover {
+  box-sizing: border-box;
+  max-inline-size: var(--available-width, 100vi);
+  max-block-size: var(--available-height, 100vb);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  box-shadow: var(--meridian-shadow-float);
 }

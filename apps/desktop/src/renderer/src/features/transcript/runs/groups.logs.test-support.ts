@@ -39,12 +39,14 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
       sessionId: SESSION_ID,
       sequence: 1,
       cursor: transcriptFixtureStreamCursor(1),
-      kind: "agent.message.sent",
+      kind: "agent.toolCall.invoked",
       occurredAt: transcriptFixtureStampAt(1),
       payload: {
         sessionId: SESSION_ID,
         runId: TERMINAL_RUN_ID,
-        providerMessageId: "msg_reply_1",
+        toolWord: "Read",
+        toolName: "read",
+        toolCallId: "read-1",
       },
       runStamp: { runId: TERMINAL_RUN_ID as RunId, position: 1, epoch: 0 },
     },
@@ -83,12 +85,14 @@ export function openSessionStoreWithTerminalRunGroup(): SessionStore {
       sessionId: SESSION_ID,
       sequence: 5,
       cursor: transcriptFixtureStreamCursor(5),
-      kind: "agent.message.sent",
+      kind: "agent.toolCall.invoked",
       occurredAt: transcriptFixtureStampAt(5),
       payload: {
         sessionId: SESSION_ID,
         runId: LIVE_RUN_ID,
-        providerMessageId: "msg_reply_5",
+        toolWord: "Read",
+        toolName: "read",
+        toolCallId: "read-5",
       },
       runStamp: { runId: LIVE_RUN_ID as RunId, position: 1, epoch: 0 },
     },
@@ -126,12 +130,14 @@ export function openSessionStoreWithSystemMessage(): SessionStore {
       sessionId: SESSION_ID,
       sequence: 2,
       cursor: transcriptFixtureStreamCursor(2),
-      kind: "agent.message.sent",
+      kind: "agent.toolCall.invoked",
       occurredAt: transcriptFixtureStampAt(2),
       payload: {
         sessionId: SESSION_ID,
         runId: LIVE_RUN_ID,
-        providerMessageId: "msg_reply_2",
+        toolWord: "Read",
+        toolName: "read",
+        toolCallId: "read-2",
       },
       runStamp: { runId: LIVE_RUN_ID as RunId, position: 2, epoch: 0 },
     },
@@ -154,7 +160,7 @@ const RUNS_AMONG_MESSAGES = {
   eventCount: 30,
 } as const;
 
-/** A store holding `RUNS_AMONG_MESSAGES`: messages outside any run, and two runs of replies. */
+/** A store holding `RUNS_AMONG_MESSAGES`: messages outside any run, and two stretches of tool calls. */
 export function openSessionStoreWithRunsAmongMessages(): SessionStore {
   return openSessionStoreWithRunsAt(RUNS_AMONG_MESSAGES);
 }
@@ -195,7 +201,7 @@ function openSessionStoreWithRunsAt(positions: RunPositions): SessionStore {
             ? "agent.run.running"
             : index === positions.endedRunLast
               ? "agent.run.completed"
-              : "agent.message.sent",
+              : "agent.toolCall.invoked",
         );
       }
       if (index >= positions.liveRunFirst && index <= positions.liveRunLast) {
@@ -204,7 +210,7 @@ function openSessionStoreWithRunsAt(positions: RunPositions): SessionStore {
           index,
           LIVE_RUN_ID,
           position,
-          position === 0 ? "agent.run.running" : "agent.message.sent",
+          position === 0 ? "agent.run.running" : "agent.toolCall.invoked",
         );
       }
       return {
@@ -228,6 +234,7 @@ function runEventAt(
   position: number,
   kind: string,
 ): ProjectedSessionEvent {
+  const toolWord = runId === LIVE_RUN_ID ? "Command" : "Read";
   return {
     id: transcriptFixtureEventId(index),
     sessionId: SESSION_ID,
@@ -238,7 +245,7 @@ function runEventAt(
     // A state change names the state its kind announces, as the daemon's always does.
     payload: kind.startsWith("agent.run.")
       ? { sessionId: SESSION_ID, runId, newState: kind.slice("agent.run.".length) }
-      : { sessionId: SESSION_ID, runId },
+      : { sessionId: SESSION_ID, runId, toolWord, toolName: toolWord, toolCallId: `call-${index}` },
     runStamp: { runId: runId as RunId, position, epoch: 0 },
   };
 }

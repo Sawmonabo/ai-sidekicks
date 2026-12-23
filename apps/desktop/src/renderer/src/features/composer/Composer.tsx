@@ -1,13 +1,4 @@
-// The composer host: the region, and the palette's replace question, the attachment strip, the
-// draft line with Send, the command list, the toolbar with its chips and Attach, and the strip
-// under it, mounted in that order. It owns the provider-command enumeration holder and hands it to
-// the command list, whose enumeration is read live and never cached; it follows and saves the
-// session's held draft, whose words land in the line and whose skill picks and staged files ride
-// with them; it follows the session's context reading, which `/compact` waits on; it holds the one
-// send controller, with the commands the line runs, which Send draws and the command list sends a
-// picked row's line through; it holds the lead's run controls, which `Send now` acts through and a
-// child that alone follows the lead's run contributes to the palette; and it answers Ctrl+B for its
-// session.
+// Send, the command list and the draft share one controller for the addressed session.
 
 import { isElement } from "@floating-ui/utils/dom";
 import { useCallback, useContext, useMemo, useRef, useSyncExternalStore } from "react";
@@ -22,6 +13,7 @@ import { type SubjectScopedDisposal } from "#renderer/lib/subject-scoped/disposa
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CloudMessageOptions } from "./cloud/CloudMessageOptions.js";
 import { useCloudMessage } from "./cloud/hooks/useCloudMessage.js";
@@ -285,23 +277,6 @@ function ComposerBody({
         {cloud.failure === undefined ? null : (
           <AnnouncedLine element="div" words={cloud.failure} politeness="assertive" />
         )}
-        {staging === undefined ? null : (
-          <ComposerAttachmentStrip
-            region={regionRef}
-            frameStore={props.frameStore}
-            bridge={props.bridge}
-            sessionStore={props.sessionStore}
-            review={
-              editor === undefined && props.sessionStore.snapshot().shape === "project"
-                ? props
-                : undefined
-            }
-            files={reading.files}
-            staging={staging.staging}
-            snapshot={staging.snapshot}
-            isDraggingFiles={staging.isDraggingFiles}
-          />
-        )}
         {cloud.options === undefined ? (
           <CommandList
             {...props}
@@ -315,6 +290,21 @@ function ComposerBody({
             sendLine={sendController.send}
           />
         ) : null}
+        {staging === undefined ? null : (
+          <ComposerAttachmentStrip
+            region={regionRef}
+            frameStore={props.frameStore}
+            bridge={props.bridge}
+            sessionStore={props.sessionStore}
+            review={
+              editor === undefined && props.sessionStore.snapshot().shape === "project"
+                ? props
+                : undefined
+            }
+            files={reading.files}
+            {...staging}
+          />
+        )}
         <DraftLine
           {...props}
           draftStore={draftStore}
@@ -454,15 +444,6 @@ function FirstMessage(
         aria-label="Message composer"
         ref={region}
       >
-        {staging === undefined ? null : (
-          <ComposerAttachmentStrip
-            region={region}
-            frameStore={props.frameStore}
-            bridge={props.bridge}
-            files={[]}
-            {...staging}
-          />
-        )}
         <CommandChoices
           {...props}
           draftKey={draftId}
@@ -473,6 +454,15 @@ function FirstMessage(
           target={undefined}
           sendLine={send}
         />
+        {staging === undefined ? null : (
+          <ComposerAttachmentStrip
+            region={region}
+            frameStore={props.frameStore}
+            bridge={props.bridge}
+            files={[]}
+            {...staging}
+          />
+        )}
         <MessageLine
           draftKey={draftId}
           draftStore={draftStore}
@@ -525,7 +515,10 @@ function focusFromPadding(event: React.PointerEvent<HTMLElement>): void {
     !card.contains(target) ||
     !target.matches(
       ".meridian-composer, .meridian-composer__send, .meridian-composer__line-row, " +
-        ".meridian-composer__toolbar-cluster, .meridian-composer__chip-space, .meridian-composer-strip",
+        ".meridian-composer__toolbar-cluster, .meridian-composer__chip-space, " +
+        ".meridian-composer__chips, .meridian-composer__meters, .meridian-composer-strip, " +
+        ".meridian-composer-strip__project, .meridian-composer-attachments, " +
+        ".meridian-composer-attachments__list",
     ) ||
     card.querySelector('[aria-expanded="true"]') !== null
   )
@@ -539,14 +532,15 @@ function AttachButton(props: {
   readonly disabled?: boolean;
 }): React.JSX.Element {
   return (
-    <button
-      type="button"
-      className="meridian-composer__attach"
-      aria-label="Attach"
-      disabled={props.disabled}
-      onClick={props.pickFiles}
-    >
-      <Glyph name="paperclip" />
-    </button>
+    <HoverLabel text="Attach" textRole="name">
+      <button
+        type="button"
+        className="meridian-icon-action meridian-composer__attach"
+        disabled={props.disabled}
+        onClick={props.pickFiles}
+      >
+        <Glyph name="paperclip" />
+      </button>
+    </HoverLabel>
   );
 }

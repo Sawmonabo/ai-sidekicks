@@ -11,6 +11,7 @@ import type { QueueItemState } from "@ai-sidekicks/contracts/run/queue";
 
 import { handBackOf, isHandOffSeed } from "../item-words.js";
 import { MessageFiles } from "./MessageFiles.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -18,6 +19,7 @@ import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhen
 import { refusalWords } from "#renderer/lib/code-words.js";
 import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered-words.js";
 import { commandFailedLine } from "#renderer/registries/commands/refusal.js";
+import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
 import type { WaitingRow } from "../placement.js";
 import {
   notDeliveredReasonLine,
@@ -119,6 +121,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
       {item.kind === "message" ? (
         <WaitingRowAction
           word="Edit"
+          icon="pencil"
           isPending={isPending}
           onPress={() => {
             runAct(rowKey, "Edit", "queue-edit", () =>
@@ -140,6 +143,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
       ) : null}
       <WaitingRowAction
         word="Remove"
+        icon="trash"
         isPending={isPending}
         onPress={() => {
           runAct(rowKey, "Remove", "queue-cancel", () => queue.cancelItem(queueItemId));
@@ -148,6 +152,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
       {waitingRows.hasActiveTurn ? (
         <WaitingRowAction
           word="Send now"
+          icon="bolt"
           isPending={isPending}
           onPress={() => {
             runAct(rowKey, "Send now", "queue-send-now", () =>
@@ -240,20 +245,21 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
   );
 }
 
-// One act on the row, a quiet word; a refusal it ends in is said under the row.
 function WaitingRowAction(props: {
   readonly word: WaitingRowAct;
+  readonly icon: GlyphName;
   readonly isPending: boolean;
   readonly onPress: () => void;
 }): React.JSX.Element {
   return (
     <button
       type="button"
-      className="meridian-clickable-word meridian-waiting-row__action"
+      className="meridian-icon-action meridian-waiting-row__action"
       disabled={props.isPending}
       aria-busy={props.isPending}
       onClick={props.onPress}
     >
+      <Glyph name={props.icon} size={GLYPH_SIZE_ROW} />
       {props.word}
     </button>
   );

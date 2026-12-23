@@ -69,7 +69,7 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
     >
       <p className="meridian-composer-convert__line">Copies chat files to the repo</p>
       <input
-        className="meridian-composer-convert__path"
+        className="meridian-form__input meridian-form__input--wire meridian-composer-convert__path"
         ref={field}
         aria-label="Project folder"
         autoComplete="off"

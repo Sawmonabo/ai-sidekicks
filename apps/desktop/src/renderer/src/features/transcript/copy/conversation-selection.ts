@@ -194,8 +194,10 @@ function selectedContentOf(
   for (const marker of content.querySelectorAll("sup[data-identifier][data-label]")) {
     marker.textContent = marker.getAttribute("data-label");
   }
-  // A pressable file path or address is still part of the author's sentence.
-  for (const link of content.querySelectorAll("button.meridian-web-link")) {
+  // A file path, address or row label remains part of the selected text when it's pressable.
+  for (const link of content.querySelectorAll(
+    "button.meridian-web-link, button[data-copy-as-text]",
+  )) {
     const address = link.getAttribute("data-address");
     if (address === null) {
       link.replaceWith(...link.childNodes);

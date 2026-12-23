@@ -15,6 +15,7 @@
 // of the event types the contracts generate, so a scenario plays only what the wire sends.
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentSubscribeEntry } from "@ai-sidekicks/contracts/agent/methods";
 import { RUN_INITIAL_STATE, type RunState } from "@ai-sidekicks/contracts/run/state";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
@@ -159,8 +160,11 @@ interface AssistantOutputInput {
   readonly body: string;
 }
 
-/** What one tool-activity beat says. */
-interface ToolActivityInput {
+/** The call's display fields use the same names and values as its provider's report. */
+interface ToolActivityInput extends Pick<
+  ToolActivityPayload,
+  "toolWord" | "action" | "omittedPatches"
+> {
   readonly atMs: number;
   readonly sessionId: string;
   readonly runId: string;
@@ -173,7 +177,7 @@ interface ToolActivityInput {
   /** Pairs an invocation with its settlement, which is what a tool card renders. */
   readonly toolCallId: string;
   readonly durationMs?: number;
-  /** The output stored beside a settlement, whose UTF-8 byte length the payload carries. */
+  /** Input on invocation or output on settlement, stored outside the payload. */
   readonly body?: string;
 }
 
@@ -272,20 +276,15 @@ export function assistantOutputEntry(input: AssistantOutputInput): ScriptEntry {
 
 /** One tool call, invocation or settlement, in the registered shape. */
 export function toolActivityEntry(input: ToolActivityInput): ScriptEntry {
+  const { atMs, kind, body, ...payload } = input;
   return {
-    atMs: input.atMs,
-    kind: input.kind,
+    atMs,
+    kind,
     payload: {
-      sessionId: input.sessionId,
-      runId: input.runId,
-      toolName: input.toolName,
-      toolCallId: input.toolCallId,
-      ...(input.durationMs === undefined ? {} : { durationMs: input.durationMs }),
-      ...(input.body === undefined
-        ? {}
-        : { contentLength: new TextEncoder().encode(input.body).byteLength }),
+      ...payload,
+      ...(body === undefined ? {} : { contentLength: new TextEncoder().encode(body).byteLength }),
     },
-    ...(input.body === undefined ? {} : { body: input.body }),
+    ...(body === undefined ? {} : { body }),
   };
 }
 

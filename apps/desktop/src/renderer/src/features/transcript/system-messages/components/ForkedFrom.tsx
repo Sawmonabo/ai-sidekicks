@@ -21,6 +21,7 @@ export function ForkedFrom({
     <button
       type="button"
       className="meridian-clickable-word"
+      data-copy-as-text=""
       onClick={() => destinations.openSession(parent)}
     >
       {label}

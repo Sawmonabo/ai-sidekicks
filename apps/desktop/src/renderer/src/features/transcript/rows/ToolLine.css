@@ -1,0 +1,168 @@
+.meridian-tool-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--meridian-space-2);
+  row-gap: var(--meridian-space-1);
+  font: var(--meridian-text-12-5) / var(--meridian-reading-line-height) var(--meridian-font-mono);
+  --meridian-diff-indent: 0;
+  --meridian-ansi-padding: 0;
+  --meridian-ansi-border: 0;
+  --meridian-ansi-background: transparent;
+  --meridian-ansi-output-font: var(--meridian-text-12-5) / var(--meridian-reading-line-height)
+    var(--meridian-font-mono);
+  color: var(--meridian-text-muted);
+}
+
+.meridian-tool-card > .meridian-tool-card__mark {
+  align-self: start;
+  min-height: 1lh;
+}
+
+.meridian-tool-card__header {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+
+.meridian-tool-card__header[data-foldable] {
+  cursor: pointer;
+}
+
+.meridian-transcript-tool__line {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  min-width: 0;
+}
+
+.meridian-tool-card__name,
+.meridian-tool-card__subject {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-tool-card__name {
+  flex: none;
+  max-width: 50%;
+  color: var(--meridian-text-faint);
+  font: var(--meridian-text-12) / var(--meridian-reading-line-height) var(--meridian-font-mono);
+}
+
+.meridian-tool-card__subject:not([data-has-changes]) {
+  margin-inline-end: auto;
+}
+
+.meridian-tool-card[data-session] .meridian-tool-card__subject,
+.meridian-tool-card[data-session] .meridian-tool-card__result {
+  font-family: var(--meridian-font-sans);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-tool-card__mark,
+.meridian-tool-card__failure,
+.meridian-tool-card__disclosure {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.meridian-tool-card__elapsed {
+  flex: none;
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-tool-card__disclosure {
+  align-self: stretch;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--meridian-text-faint);
+  cursor: pointer;
+}
+
+.meridian-tool-card__header:hover .meridian-tool-card__disclosure,
+.meridian-tool-card__disclosure:focus-visible {
+  color: var(--meridian-text);
+}
+
+.meridian-transcript-tool__details,
+.meridian-tool-card__result {
+  grid-column: 2;
+  overflow-wrap: anywhere;
+  color: var(--meridian-text-muted);
+}
+
+.meridian-tool-card__result {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--meridian-space-2);
+}
+
+.meridian-tool-card__result::before {
+  content: "└" / "";
+  color: var(--meridian-text-faint);
+  font-family: var(--meridian-font-mono);
+}
+
+.meridian-tool-card[data-quiet] :is(.meridian-tool-card__subject, .meridian-tool-card__name) {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-tool-card__failure,
+.meridian-tool-card__result[data-failed] {
+  color: var(--meridian-red-text);
+}
+
+.meridian-transcript-tool__details {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+}
+
+.meridian-transcript-tool__details:empty {
+  display: none;
+}
+
+.meridian-transcript-tool__details > :not(button) {
+  align-self: stretch;
+  min-width: 0;
+}
+
+.meridian-tool-card__failure > span {
+  display: none;
+}
+
+:root[data-screen-reader-mode] .meridian-tool-card,
+:root[data-screen-reader-mode] .meridian-tool-card__header,
+:root[data-screen-reader-mode] .meridian-tool-card__result {
+  display: block;
+  font-family: inherit;
+}
+
+:root[data-screen-reader-mode] .meridian-tool-card__mark,
+:root[data-screen-reader-mode] .meridian-tool-card__result::before,
+:root[data-screen-reader-mode] .meridian-tool-card__failure > .meridian-glyph {
+  display: none;
+}
+
+:root[data-screen-reader-mode] .meridian-tool-card__failure > span {
+  display: inline;
+}
+
+:root[data-screen-reader-mode] .meridian-transcript-tool__line {
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+:root[data-screen-reader-mode] :is(.meridian-tool-card__name, .meridian-tool-card__subject) {
+  font: inherit;
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

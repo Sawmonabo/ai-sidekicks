@@ -3,7 +3,10 @@ import type {
   ProviderSection,
   ProviderUpdateRequest,
 } from "@ai-sidekicks/contracts/provider/settings";
-import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
+import type {
+  ProviderAccount,
+  ProviderReadiness,
+} from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -18,22 +21,29 @@ import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProv
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { ProviderDisclosure } from "../components/ProviderDisclosure.js";
+import { ReadinessRow } from "../components/ReadinessRow.js";
 import { ProviderLimits } from "../components/ProviderLimits.js";
 import { VoiceChoice } from "../components/VoiceChoice.js";
 import { ProviderRules } from "../components/ProviderRules.js";
 import { CommandRow } from "./CommandRow.js";
-import { commandControlId, placeName, placeReading } from "./place.js";
+import {
+  commandControlId,
+  installationState,
+  installationWords,
+  placeName,
+  placeReading,
+} from "./place.js";
 import "./ProviderCommands.css";
 
 /** The provider and its commands, one per place in the service's order. */
 export function ProviderCommands({
   section,
   accounts,
-  installed,
+  readiness,
 }: {
   readonly section: ProviderSection;
   readonly accounts: readonly ProviderAccount[];
-  readonly installed: boolean;
+  readonly readiness: ProviderReadiness | undefined;
 }): ReactNode {
   const stopped = useStoppedDistributions();
   const bridge = usePlatformBridge();
@@ -57,16 +67,19 @@ export function ProviderCommands({
     ]),
   ]);
   const first = places[0];
-  const hasUpdate = places.some(
-    ({ installation }) =>
-      installation?.state === "installed" && installation.latestVersion !== undefined,
+  const state = installationState(section);
+  const unavailableReason =
+    state === "notInstalled"
+      ? `Install the ${name} command to turn this on.`
+      : installationWords(state);
+  const summary = (
+    <ReadinessRow
+      section={section}
+      readiness={readiness}
+      hasAccounts={accounts.length > 0}
+      state={state}
+    />
   );
-
-  const commandHint = !installed
-    ? "Check installation"
-    : hasUpdate
-      ? "Update available"
-      : undefined;
 
   async function save(request: ProviderUpdateRequest): Promise<void> {
     setFailure(undefined);
@@ -94,19 +107,19 @@ export function ProviderCommands({
   };
   return (
     <div className="meridian-provider-command">
-      <ProviderDisclosure
-        control={{
-          id: `${provider}-command`,
-          label: "Command",
-          ...(commandHint ? { hint: commandHint } : {}),
-        }}
-        defaultOpen={!installed}
-      >
-        <p className="meridian-settings-page__aside">
-          {first.place === undefined
-            ? "Leave the path empty to find the command automatically. Saving a new path checks it again."
-            : "Each session uses the command where its project folder is."}
-        </p>
+      {first.place !== undefined && (
+        <>
+          <div className="meridian-provider-command__summary">{summary}</div>
+          <div className="meridian-provider-command__label">
+            <h4>Command</h4>
+            <p className="meridian-settings-page__row-description">
+              Where this provider’s command lives. A session uses the one where its project folder
+              is.
+            </p>
+          </div>
+        </>
+      )}
+      <div className="meridian-provider-command__places">
         {places.map((reading) => {
           const label = placeName(reading.place);
           const distro = typeof reading.place === "object" ? reading.place.distro : undefined;
@@ -114,31 +127,39 @@ export function ProviderCommands({
           return (
             <div
               key={label}
+              role="group"
+              aria-label={label || `${name} command`}
               {...settingsControlAnchor({
                 id: commandControlId(provider, reading.place),
                 label: name,
               })}
             >
               {reading.installation?.state === "distributionNeedsWsl2" ? (
-                <span className="meridian-settings-page__aside">{label} · Needs WSL 2</span>
+                <span className="meridian-settings-page__aside">
+                  {label} · {installationWords(reading.installation.state)}
+                </span>
               ) : (
-                <CommandRow section={section} reading={reading} isStopped={isStopped} />
+                <CommandRow section={section} reading={reading} isStopped={isStopped}>
+                  {reading.place === undefined && summary}
+                </CommandRow>
               )}
             </div>
           );
         })}
-      </ProviderDisclosure>
-      <ProviderDisclosure control={{ id: `${provider}-settings`, label: "Session settings" }}>
+      </div>
+      <div className="meridian-provider-command__availability">
         <PreferenceToggleRow
           control={{ id: provider + "-available", label: "Available for new sessions" }}
-          descriptionLines={installed ? [] : [`Install the ${name} command to use this provider.`]}
+          descriptionLines={state === "installed" ? [] : [unavailableReason]}
           checked={section.availableForNewSessions}
           checkedByDefault
-          isPending={!installed || saving}
+          isPending={state !== "installed" || saving}
           onCheckedChange={(availableForNewSessions) =>
             void save({ provider, availableForNewSessions })
           }
         />
+      </div>
+      <ProviderDisclosure control={{ id: `${provider}-settings`, label: "Session settings" }}>
         <ProviderLimits section={section} />
         {section.rows.map((row) => (
           <div
@@ -170,15 +191,15 @@ export function ProviderCommands({
             hasDefault={current !== undefined}
           />
         ))}
-        {failure !== undefined && (
-          <InlineRefusal
-            code={failure.code}
-            attempt={failure}
-            isQuiet
-            detail={distributionRefusal(failure) ?? refusedActWords("save", failure)}
-          />
-        )}
       </ProviderDisclosure>
+      {failure !== undefined && (
+        <InlineRefusal
+          code={failure.code}
+          attempt={failure}
+          isQuiet
+          detail={distributionRefusal(failure) ?? refusedActWords("save", failure)}
+        />
+      )}
       <ProviderDisclosure
         control={{ id: `${provider}-rules`, label: "Standing rules and protected paths" }}
       >
@@ -345,18 +366,13 @@ function PlaceSwitch({
   const canToggle = installation?.state === "installed";
   const where =
     place === undefined ? "" : place === "windows" ? " on Windows" : ` in ${place.distro}`;
-  const why = canToggle
-    ? undefined
-    : installation == null
-      ? "Not checked yet"
-      : installation.state === "distributionNeedsWsl2"
-        ? "Needs WSL 2"
-        : installation.state === "indeterminate"
-          ? "Cannot tell right now."
-          : place === undefined
-            ? `${section.name} is not installed.`
-            : "Not installed.";
-  const title = why === "Not installed." ? `${section.name} is not installed${where}.` : why;
+  const missing = installation?.state === "notInstalled";
+  const title = missing
+    ? `${section.name} is not installed${where}.`
+    : canToggle
+      ? undefined
+      : installationWords(installation?.state);
+  const why = missing && place !== undefined ? installationWords(installation.state) : title;
   return (
     <div className="meridian-provider-command__switch" title={title}>
       <label htmlFor={switchId}>

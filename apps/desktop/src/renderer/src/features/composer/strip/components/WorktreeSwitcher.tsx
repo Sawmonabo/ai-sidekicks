@@ -27,6 +27,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { WorktreeRemovalConfirm } from "#renderer/components/FolderRemovalConfirm/WorktreeRemovalConfirm.js";
 import { busyFolderWords, occupancyCount } from "#renderer/lib/worktree-removal.js";
@@ -58,6 +59,8 @@ export interface WorktreeSwitcherProps {
   readonly project: ProjectListEntry;
   /** The name the chip reads: the tree the session works in now. */
   readonly currentName: string;
+  /** The branch the tree was cut from, when the project knows it. */
+  readonly currentBase?: string | undefined;
   /** The session name a busy tree's reason names, by session id. */
   readonly sessionNameOf: (sessionId: string) => string | undefined;
   /** Open the inspector on the session's tree. */
@@ -248,6 +251,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
     pendingName === undefined
       ? props.currentName
       : `${props.currentName} → ${pendingName} when this run ends`;
+  const base = pendingName === undefined ? props.currentBase : undefined;
   // A refused move's line stays on its row, and stands in for it once a later read drops the tree.
   const unlistedRefusalRow =
     moveRefusal !== undefined && reading.kind === "loaded"
@@ -297,10 +301,28 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       }}
     >
       <Popover.Trigger className="meridian-composer-chip meridian-composer-strip__worktree">
-        <Glyph name="worktree" />
-        <WireFigure value={chipWords} hoverLabel={chipWords} truncate />
+        <Glyph name="worktree" size={GLYPH_SIZE_ROW} />
+        <HoverLabel
+          text={base === undefined ? chipWords : `${chipWords} off ${base}`}
+          textRole="visible-text"
+        >
+          <span className="meridian-composer-strip__branch">
+            <WireFigure value={chipWords} />
+            {base === undefined ? null : (
+              <>
+                {" off "}
+                <WireFigure value={base} />
+              </>
+            )}
+          </span>
+        </HoverLabel>
+        <Glyph name="chevron-down" size={GLYPH_SIZE_ROW} />
       </Popover.Trigger>
-      <OverlayPopoverPopup className="meridian-composer-worktrees" sideOffset={4}>
+      <OverlayPopoverPopup
+        className="meridian-composer-popover meridian-composer-worktrees"
+        side="top"
+        sideOffset={4}
+      >
         {/* Drawn at once from the project; the read names the checkout's branch once it lands. */}
         <div className="meridian-composer-worktrees__row">
           <button
@@ -443,7 +465,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                           }
                         }}
                       >
-                        <Glyph name="close" />
+                        <Glyph name="trash" size={GLYPH_SIZE_ROW} />
                       </button>
                     </HoverLabel>
                   )}

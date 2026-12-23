@@ -19,7 +19,10 @@ import {
 } from "#test/helpers/fixture/bridge.js";
 import type { Scenario, ScenarioBeat } from "#fixtures/scenario.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
+import { appendTranscriptChange } from "#renderer/store/session/apply/streamed-rows.js";
+import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { callDaemon, unwrapDaemonReply } from "../reply.js";
+import { readSessionStreamFrame } from "../session/event/payload.js";
 import { readSessionId } from "../wire/identifiers.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { SESSION_EVENT_STREAM } from "#shared/daemon/streams.js";
@@ -29,10 +32,10 @@ import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 const PAST_EVERY_BEAT_MS = lastScriptedBeatMs(CONCURRENT_STREAMING_SCENARIO) + 100;
 
 describe("fixture bridge — the whole-session stream is catch up, then follow", () => {
-  /** Far enough in to have delivered part of the concurrent-streaming script and not all of it. */
-  const MID_SCRIPT_MS = 100;
+  /** A reply on the catch-up side and more replies and tool results still to come. */
+  const MID_SCRIPT_MS = 1_500;
 
-  it("hands a subscriber attaching mid-script the beats it missed, then tails", () => {
+  it("catches up and follows with the same text a later transcript read returns", async () => {
     const fixture = createFixture();
 
     fixture.engine.advance(MID_SCRIPT_MS);
@@ -50,6 +53,27 @@ describe("fixture bridge — the whole-session stream is catch up, then follow",
     expect(received.events().map((envelope) => envelope.sequence)).toStrictEqual(
       CONCURRENT_STREAMING_SCENARIO.beats.map((beat) => beat.event.sequence),
     );
+
+    const rows: ProjectedSessionEvent[] = [];
+    for (const frame of received.frames) {
+      for (const event of readSessionStreamFrame(frame, [], undefined).events) {
+        appendTranscriptChange(rows, event);
+      }
+    }
+    const sessionId =
+      readSessionId(fixture.engine.scenario.sessionId) ?? expect.fail("no session id");
+    const { entries } = unwrapDaemonReply(
+      await callDaemon(fixture.bridge, "transcript.read", { sessionId }),
+    );
+    const stored = CONCURRENT_STREAMING_SCENARIO.beats.map((beat) => beat.storedBody);
+    expect(
+      rows.map(({ content }) =>
+        content?.status === "available" ? content.body.slice(0) : undefined,
+      ),
+    ).toStrictEqual(stored);
+    expect(
+      entries.map(({ content }) => (content.status === "available" ? content.body : undefined)),
+    ).toStrictEqual(stored);
   });
 });
 

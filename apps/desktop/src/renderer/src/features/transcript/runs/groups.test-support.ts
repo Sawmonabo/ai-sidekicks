@@ -4,7 +4,7 @@ import { type RunGroup } from "./groups.js";
 import { generalRow, runRow } from "../event-rows.test-support.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
-/** Two interleaved runs that each reply, and a session row: run A is live, run B has completed. */
+/** Two interleaved runs that each call a tool, and a session row: run A is live, run B has completed. */
 export function mixedWindow(): readonly ProjectedTranscriptRow[] {
   return [
     runRow({
@@ -25,8 +25,8 @@ export function mixedWindow(): readonly ProjectedTranscriptRow[] {
       actor: "agent-two",
     }),
     runRow({ id: "a2", sequence: 4, type: "agent.run.running", runId: "run-a", position: 2 }),
-    runRow({ id: "a3", sequence: 5, type: "agent.message.sent", runId: "run-a", position: 3 }),
-    runRow({ id: "b2", sequence: 6, type: "agent.message.sent", runId: "run-b", position: 2 }),
+    runRow({ id: "a3", sequence: 5, type: "agent.toolCall.invoked", runId: "run-a", position: 3 }),
+    runRow({ id: "b2", sequence: 6, type: "agent.toolCall.invoked", runId: "run-b", position: 2 }),
     runRow({ id: "b3", sequence: 7, type: "agent.run.completed", runId: "run-b", position: 3 }),
   ];
 }

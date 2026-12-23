@@ -1,16 +1,15 @@
 // Who is listening to a scenario, and what each of them is handed. The engine decides what is due;
 // this decides who gets it, and it holds no clock and no elapsed figure. The delivered log is held
-// here because `session.subscribe` is catch up, then follow: a late sink is handed the prefix from
-// the record of what was delivered. Liveness stays with the engine: it guards every call, and
-// teardown reaches here as `clear()`.
+// here because `session.event.subscribe` catches up before following. The engine guards each
+// delivery and calls `clear()` on teardown.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter, type EmitterSink } from "#renderer/lib/emitter.js";
-import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
-import { ScenarioSessionLog } from "../session/log.fixture.js";
+import type { ScenarioBeat } from "#fixtures/scenario.js";
+import { ScenarioSessionLog, type DeliveredScenarioEvent } from "../session/log.fixture.js";
 
 /** A subscriber to delivered beats; the emitter's sink type under the scenario's own name. */
-export type ScenarioSink = EmitterSink<readonly ProjectedSessionEvent[]>;
+export type ScenarioSink = EmitterSink<readonly DeliveredScenarioEvent[]>;
 
 /** What one subscriber asks beyond being handed later beats. */
 export interface ScenarioSubscribeOptions {
@@ -26,7 +25,7 @@ export interface ScenarioSubscribeOptions {
 export class ScenarioDelivery {
   // The emitter delivers to a snapshot of sinks, so a pane that unsubscribes mid-beat cannot make
   // a sibling miss it, and a throwing sink does not silence the others.
-  readonly #beats = new Emitter<readonly ProjectedSessionEvent[]>("scenario beat");
+  readonly #beats = new Emitter<readonly DeliveredScenarioEvent[]>("scenario beat");
   // The record a late subscriber catches up from.
   readonly #log = new ScenarioSessionLog();
 
@@ -46,12 +45,12 @@ export class ScenarioDelivery {
   }
 
   /** Record one advance's due beats in the log and deliver them. */
-  public admitScriptedBeats(events: readonly ProjectedSessionEvent[]): void {
-    this.#beats.emit(this.#log.admitScriptedBeats(events));
+  public admitScriptedBeats(beats: readonly ScenarioBeat[]): void {
+    this.#beats.emit(this.#log.admitScriptedBeats(beats));
   }
 
   /** The frames this playback has already delivered, in log order. */
-  public deliveredEvents(): readonly ProjectedSessionEvent[] {
+  public deliveredEvents(): readonly DeliveredScenarioEvent[] {
     return this.#log.delivered();
   }
 

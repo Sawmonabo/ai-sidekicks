@@ -93,7 +93,7 @@ export function ForkPrompt({
 
   return (
     <div
-      className="meridian-restore"
+      className="meridian-restore meridian-restore--message"
       aria-busy={busy}
       onKeyDown={(event) => {
         if (event.key === "Escape" && !busy) {
@@ -106,6 +106,7 @@ export function ForkPrompt({
         <>
           <AnnouncedLine
             element="div"
+            className="meridian-restore__title"
             words={`Fork ${quantity(preview.turnCount, "turn")}?`}
             politeness="polite"
           />
@@ -132,7 +133,7 @@ export function ForkPrompt({
         <button
           type="button"
           disabled={busy}
-          className="meridian-disclosure-trigger"
+          className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
           onClick={onCancel}
         >
           {forkId === undefined ? "Cancel" : "Close"}
@@ -141,7 +142,7 @@ export function ForkPrompt({
           <button
             type="button"
             disabled={busy}
-            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+            className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
             onClick={() => {
               void fork();
             }}

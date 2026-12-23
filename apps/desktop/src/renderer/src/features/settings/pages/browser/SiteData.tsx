@@ -1,11 +1,17 @@
-import "./SiteData.css";
 import { useCallback, useEffect, useState } from "react";
 import type { BrowserChromiumReadResponse } from "@ai-sidekicks/contracts/browser";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { formatDate, formatDateTime } from "#renderer/lib/wire/figures.js";
+import {
+  formatCount,
+  formatDate,
+  formatDateTime,
+  formatZonedDateTime,
+} from "#renderer/lib/wire/figures.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -32,7 +38,51 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
   const sites = reply?.status === "served" ? reply.value.sites : [];
   return (
     <section className="meridian-settings-page__block" aria-label="Sites with saved data">
-      <h3>Sites with saved data</h3>
+      <div className="meridian-settings-site">
+        <h3 className="meridian-settings-page__section-head">Sites with saved data</h3>
+        {sites.length > 0 && !confirm && (
+          <button
+            type="button"
+            className="meridian-settings-page__action meridian-action-button"
+            disabled={action.pending}
+            onClick={() => setConfirm(true)}
+          >
+            Clear all site data
+          </button>
+        )}
+      </div>
+      {sites.length > 0 && confirm && (
+        <div className="meridian-settings-site">
+          <span className="meridian-settings-site__identity">
+            Clear site data for {formatCount(sites.length)} {sites.length === 1 ? "site" : "sites"}?
+            Every saved login goes with it.
+          </span>
+          <div className="meridian-settings-page__actions">
+            <button
+              type="button"
+              className="meridian-settings-page__action meridian-action-button"
+              disabled={action.pending}
+              onClick={() => setConfirm(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="meridian-settings-page__action meridian-settings-page__action--destructive meridian-action-button"
+              disabled={action.pending}
+              onClick={() => {
+                action.perform(
+                  "clear site data",
+                  () => callDaemon(bridge, "browser.siteData.clear", {}),
+                  () => setConfirm(false),
+                );
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
       {reply?.status === "refused" ? (
         <InlineRefusal
           code={reply.refusal.code}
@@ -42,94 +92,61 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
       ) : null}
       {sites.map(({ origin, hasCookies, lastUsedAt }) => (
         <div key={origin} className="meridian-settings-site">
-          <span>
-            {new URL(origin).host}
-            <small>
+          <div className="meridian-settings-site__identity">
+            <WireFigure value={new URL(origin).host} />
+            <span className="meridian-settings-page__aside">
               {hasCookies ? "Saved cookies" : "Saved site data"} ·{" "}
-              {formatDateTime(lastUsedAt, locale)}
-            </small>
-          </span>
-          <HoverLabel
-            textRole="description"
-            text={
-              hasCookies
-                ? "Clears this site's cookies, its parent domain's included. The site's other saved data stays."
-                : "Signing in opens the site in a page of its own, and the login is kept here."
-            }
-          >
-            <button
-              type="button"
-              disabled={action.pending}
-              onClick={() => {
-                action.perform(hasCookies ? "clear cookies" : "sign in", () =>
-                  callDaemon(bridge, hasCookies ? "browser.cookie.clear" : "browser.site.signIn", {
-                    origin,
-                  }),
-                );
-              }}
+              <WireFigure
+                value={formatDateTime(lastUsedAt, locale)}
+                hoverLabel={formatZonedDateTime(lastUsedAt, locale)}
+              />
+            </span>
+          </div>
+          <div className="meridian-settings-page__actions">
+            <HoverLabel
+              textRole="description"
+              text={
+                hasCookies
+                  ? "Clears this site's cookies, its parent domain's included. The site's other saved data stays."
+                  : "Signing in opens the site in a page of its own, and the login is kept here."
+              }
             >
-              {hasCookies ? "Clear cookies" : "Sign in"}
-            </button>
-          </HoverLabel>
-          <button
-            type="button"
-            disabled={action.pending}
-            onClick={() => {
-              action.perform("forget this site", () =>
-                callDaemon(bridge, "browser.siteData.forget", { origin }),
-              );
-            }}
-          >
-            Forget
-          </button>
-        </div>
-      ))}
-      {reply?.status === "served" && sites.length === 0 ? <p>No sites have saved data.</p> : null}
-      {sites.length > 0 ? (
-        <div className="meridian-settings-site">
-          {confirm ? (
-            <>
-              <span>
-                Clear site data for {sites.length} {sites.length === 1 ? "site" : "sites"}? Every
-                saved login goes with it.
-              </span>
               <button
                 type="button"
+                className="meridian-settings-page__action meridian-action-button"
                 disabled={action.pending}
                 onClick={() => {
-                  setConfirm(false);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={action.pending}
-                onClick={() => {
-                  action.perform(
-                    "clear site data",
-                    () => callDaemon(bridge, "browser.siteData.clear", {}),
-                    () => {
-                      setConfirm(false);
-                    },
+                  action.perform(hasCookies ? "clear cookies" : "sign in", () =>
+                    callDaemon(
+                      bridge,
+                      hasCookies ? "browser.cookie.clear" : "browser.site.signIn",
+                      {
+                        origin,
+                      },
+                    ),
                   );
                 }}
               >
-                Clear
+                {hasCookies ? "Clear cookies" : "Sign in"}
               </button>
-            </>
-          ) : (
+            </HoverLabel>
             <button
+              className="meridian-clickable-word"
               type="button"
               disabled={action.pending}
               onClick={() => {
-                setConfirm(true);
+                action.perform("forget this site", () =>
+                  callDaemon(bridge, "browser.siteData.forget", { origin }),
+                );
               }}
             >
-              Clear all site data
+              Forget
             </button>
-          )}
+          </div>
         </div>
+      ))}
+      {reply?.status === "served" && sites.length === 0 ? (
+        <p className="meridian-settings-page__state">No site data is saved.</p>
       ) : null}
       {action.failure}
     </section>
@@ -144,13 +161,13 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
     [bridge],
   );
   const { reply, retry } = useDaemonRead(read);
-  const [started, setStarted] = useState(false);
   const action = useSiteAction(retry);
   const current = reply?.status === "served" ? reply.value : undefined;
+  const isFetching = action.pending || current?.fetchingVersion !== undefined;
   const fault = current?.cannotStart;
   return (
     <section className="meridian-settings-page__block" aria-label="Browser in use">
-      <h3>Browser in use</h3>
+      <h3 className="meridian-settings-page__section-head">Browser in use</h3>
       {reply?.status === "refused" ? (
         <InlineRefusal
           code={reply.refusal.code}
@@ -160,17 +177,14 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
       ) : null}
       {current ? (
         <div className="meridian-settings-site">
-          <span>{browserName(current, locale)}</span>
+          <span className="meridian-settings-page__aside">{browserName(current, locale)}</span>
           <button
+            className="meridian-settings-page__action meridian-action-button"
             type="button"
-            disabled={action.pending || current.fetchingVersion !== undefined}
+            disabled={isFetching}
             onClick={() => {
-              action.perform(
-                "fetch the browser",
-                () => callDaemon(bridge, "browser.chromium.fetch", {}),
-                () => {
-                  setStarted(true);
-                },
+              action.perform("fetch the browser", () =>
+                callDaemon(bridge, "browser.chromium.fetch", {}),
               );
             }}
           >
@@ -179,7 +193,7 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
         </div>
       ) : null}
       {fault ? (
-        <p>
+        <p className="meridian-settings-page__state meridian-settings-page__state--failed">
           {fault.reason === "sandboxAsRoot" ? (
             "Chromium’s sandbox cannot run as root."
           ) : (
@@ -190,8 +204,13 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
           )}
         </p>
       ) : null}
-      {started || current?.fetchingVersion ? (
-        <p role="status">The browser is being fetched again.</p>
+      {isFetching ? (
+        <AnnouncedLine
+          className="meridian-settings-page__state"
+          element="p"
+          politeness="polite"
+          words="The browser is being fetched again."
+        />
       ) : null}
       {action.failure}
     </section>

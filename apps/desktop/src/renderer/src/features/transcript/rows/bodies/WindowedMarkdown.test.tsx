@@ -17,7 +17,7 @@ import {
 } from "#renderer/components/Markdown/worker/connection.test-support.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
-import { liveBridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
+import { liveBridgeWrapper, withAnnouncer } from "#test/helpers/app/frame-fixtures.js";
 import { giveEverySliceTime } from "#test/helpers/slice-clock.js";
 import { MARKDOWN_BLOCK_INDEX_ATTRIBUTE } from "../markdown/block-window/markers.js";
 import { FootnoteRegistry } from "../markdown/footnotes/registry.js";
@@ -99,7 +99,7 @@ function mountWindow(
       />
     </SuiteWindowViewportProvider>,
     {
-      wrapper: liveBridgeWrapper(),
+      wrapper: withAnnouncer(liveBridgeWrapper()),
       container: scroller.appendChild(document.createElement("div")),
     },
   );

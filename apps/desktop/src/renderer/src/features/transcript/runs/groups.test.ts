@@ -1,32 +1,35 @@
 // The run group fold, held to what `groups.ts` must never do. Each rule fails silently (a header
 // standing over another run's rows, or a live run read as ended, still renders).
 
-import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { TranscriptRunFactsFold } from "@ai-sidekicks/contracts/transcript/run-facts";
 import { describe, expect, it } from "vitest";
 
 import { runEntityOfFacts } from "#renderer/store/session/events/run/facts.js";
 import { RunGroupIndex, groupRowsByRun, type RunEntitiesByRunId } from "./groups.js";
 import { findRunGroup, mixedWindow } from "./groups.test-support.js";
-import { runGroupHeadingOf } from "./heading.js";
+import { runGroupHeadingOf, runGroupHeadingText } from "./heading.js";
+import { longRunEvents, onlyRunGroupOf } from "./call-window.test-support.js";
+import { TranscriptWindowDerivation } from "../window/transcript-window.js";
 import { generalRow, runRow } from "../event-rows.test-support.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
-/** A call and its result of `runId`, the `call`th pair in the log from `sequence`. */
-function callPair(runId: string, sequence: number): readonly ProjectedTranscriptRow[] {
+/** Two calls with the second one still running. */
+function twoCalls(runId: string, sequence: number): readonly ProjectedTranscriptRow[] {
   return [
     runRow({
       id: `${runId}-call-${String(sequence)}`,
       sequence,
-      type: "agent.toolCall.invoked",
+      type: "agent.toolCall.completed",
+      payload: { toolWord: "Read" },
       runId,
       position: sequence,
     }),
     runRow({
-      id: `${runId}-result-${String(sequence + 1)}`,
+      id: `${runId}-command-${String(sequence + 1)}`,
       sequence: sequence + 1,
-      type: "agent.toolCall.completed",
+      type: "agent.toolCall.invoked",
+      payload: { toolWord: "Command", toolArgumentSummary: ["pnpm", "test"] },
       runId,
       position: sequence + 1,
     }),
@@ -62,7 +65,7 @@ function indexOf(
 
 describe("run groups — rows join a run group by runId and by nothing else", () => {
   it("groups each run's rows and leaves an unattributed row out of every run group", () => {
-    // The session row draws no card and run b replies after run a's last card, so no run is
+    // The session row draws no card and run b calls a tool after run a's last card, so no run is
     // broken.
     const runGroups = groupRowsByRun(mixedWindow(), NO_RUN_ENTITIES, fixtureMessageContext);
     expect(runGroups.map((runGroup) => runGroup.runId)).toStrictEqual(["run-a", "run-b"]);
@@ -72,7 +75,13 @@ describe("run groups — rows join a run group by runId and by nothing else", ()
   it("keeps each run group's rows in the order the log delivered them", () => {
     const runGroups = groupRowsByRun(
       [
-        runRow({ id: "a2", sequence: 9, type: "agent.message.sent", runId: "run-a", position: 2 }),
+        runRow({
+          id: "a2",
+          sequence: 9,
+          type: "agent.toolCall.invoked",
+          runId: "run-a",
+          position: 2,
+        }),
         runRow({ id: "a1", sequence: 4, type: "agent.run.queued", runId: "run-a", position: 1 }),
       ],
       NO_RUN_ENTITIES,
@@ -85,7 +94,7 @@ describe("run groups — rows join a run group by runId and by nothing else", ()
 });
 
 describe("run groups — one unbroken stretch of a run under each header", () => {
-  it("goes on under a new header after another agent's reply, each counting its drawn rows", () => {
+  it("keeps replies and thinking out of tool folds and counts only each stretch's calls", () => {
     const runGroups = groupRowsByRun(
       [
         runRow({
@@ -95,7 +104,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
           runId: "run-a",
           position: 1,
         }),
-        ...callPair("run-a", 2),
+        ...twoCalls("run-a", 2),
         runRow({
           id: "b-reply",
           sequence: 4,
@@ -103,27 +112,65 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
           runId: "run-b",
           position: 1,
         }),
-        ...callPair("run-a", 5),
-        ...callPair("run-a", 7),
+        runRow({
+          id: "a-thought",
+          sequence: 5,
+          type: "agent.thinking.updated",
+          runId: "run-a",
+          position: 5,
+        }),
+        ...twoCalls("run-a", 6),
+        ...twoCalls("run-a", 8),
       ],
       runEntitiesHolding({ "run-a": { stateEventType: "agent.run.running" } }),
       fixtureMessageContext,
     );
 
-    // The running row draws nothing, so the first header counts only its call and result.
     expect(
-      runGroups.map((runGroup) => [runGroup.key, runGroupHeadingOf(runGroup).entryCount]),
+      runGroups.map((group) => [group.key, runGroupHeadingText(runGroupHeadingOf(group))]),
     ).toStrictEqual([
-      ["run-a:a-running", "2"],
-      ["run-b:b-reply", "1"],
-      ["run-a:run-a-call-5", "4"],
+      ["run-a:a-running", "Read 1 · Command 1"],
+      ["run-a:run-a-call-6", "Read 2 · Command 2 · running pnpm test"],
     ]);
-    // Only the newest header says what the run is doing now.
-    expect(runGroups.map((runGroup) => runGroup.runStateEventType)).toStrictEqual([
-      undefined,
-      undefined,
-      "agent.run.running",
-    ]);
+  });
+
+  it("counts a late failure once, excluding declines and reviewer blocks", () => {
+    const derivation = new TranscriptWindowDerivation();
+    const events = longRunEvents(9).map((event, index) => ({
+      ...event,
+      payload: { ...event.payload, toolWord: "Read", toolCallId: String(index) },
+    }));
+    const openings = events.slice(0, 3);
+    const heading = (rows: typeof events) =>
+      runGroupHeadingText(
+        runGroupHeadingOf(
+          onlyRunGroupOf(derivation.derive(rows, NO_RUN_ENTITIES, fixtureMessageContext)),
+        ),
+      );
+    expect(heading(openings)).toBe("Read 3 · running Read");
+    const result = events.slice(3, 6).map((event, index) => ({
+      ...event,
+      kind: "agent.toolCall.failed",
+      payload: { ...event.payload, toolCallId: String(index) },
+    }));
+    const request = {
+      ...events[6]!,
+      kind: "approval.requested",
+      payload: { ...events[6]!.payload, toolCallId: "1", approvalRequestId: "ask" },
+    };
+    const decline = {
+      ...events[7]!,
+      kind: "approval.rejected",
+      payload: { ...events[7]!.payload, approvalRequestId: "ask", declineReason: "Skip this" },
+    };
+    const block = {
+      ...events[8]!,
+      kind: "approval.reviewer.denied",
+      payload: { ...events[8]!.payload, eventId: openings[2]!.id },
+    };
+    const failed = [...openings, ...result];
+    expect(heading(failed)).toBe("Read 3 · 3 failed");
+    expect(heading([...failed, request, decline, block])).toBe("Read 3 · 1 failed");
   });
 
   it("ends the stretch at a person's message, even one stamped with the run it steers", () => {
@@ -134,12 +181,12 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
       runId: "run-a",
       position: 3,
     });
-    const rows = [...callPair("run-a", 1), steer, ...callPair("run-a", 4)];
+    const rows = [...twoCalls("run-a", 1), steer, ...twoCalls("run-a", 4)];
     const runGroupIndex = indexOf(rows, NO_RUN_ENTITIES);
 
     expect(runGroupIndex.runGroups().map((runGroup) => runGroup.rowIds)).toStrictEqual([
-      ["run-a-call-1", "run-a-result-2"],
-      ["run-a-call-4", "run-a-result-5"],
+      ["run-a-call-1", "run-a-command-2"],
+      ["run-a-call-4", "run-a-command-5"],
     ]);
     expect(runGroupIndex.runGroupKeyByRowId().has("steer")).toBe(false);
   });
@@ -149,7 +196,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
       [
         // Before the run has a call, so it stands on its own.
         generalRow({ id: "early-notice", sequence: 1, type: "session.context.compacted" }),
-        ...callPair("run-a", 2),
+        ...twoCalls("run-a", 2),
         generalRow({ id: "session-notice", sequence: 4, type: "session.context.compacted" }),
         // Another run's notification is not run a's, so it neither joins nor breaks run a.
         runRow({
@@ -159,14 +206,14 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
           runId: "run-b",
           position: 1,
         }),
-        ...callPair("run-a", 6),
+        ...twoCalls("run-a", 6),
       ],
       NO_RUN_ENTITIES,
       fixtureMessageContext,
     );
 
     expect(runGroups.map((runGroup) => runGroup.rowIds)).toStrictEqual([
-      ["run-a-call-2", "run-a-result-3", "session-notice", "run-a-call-6", "run-a-result-7"],
+      ["run-a-call-2", "run-a-command-3", "session-notice", "run-a-call-6", "run-a-command-7"],
     ]);
   });
 
@@ -187,7 +234,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
         runId: "run-b",
         position: 1,
       }),
-      ...callPair("run-a", 3),
+      ...twoCalls("run-a", 3),
     ];
     expect(
       groupRowsByRun(rows, NO_RUN_ENTITIES, fixtureMessageContext).map(
@@ -196,7 +243,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
     ).toStrictEqual(["run-a"]);
 
     const runGroups = groupRowsByRun(
-      [...rows, ...callPair("run-b", 5)],
+      [...rows, ...twoCalls("run-b", 5)],
       NO_RUN_ENTITIES,
       fixtureMessageContext,
     );
@@ -207,25 +254,16 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
   });
 });
 
-describe("run groups — what a header says of its run, from the store's facts", () => {
-  it("reads who acts, who pays, the state and the ending from the run's facts, never its rows", () => {
+describe("run groups — which calls can still be running", () => {
+  it("reads the ending from the store's facts even when its event is outside the window", () => {
     const runGroupIndex = indexOf(
       mixedWindow(),
       runEntitiesHolding({
-        "run-a": {
-          actor: "agent-from-facts",
-          admittedProviderAccountId: "acct-7" as ProviderAccountId,
-          stateEventType: "agent.run.running",
-        },
+        "run-a": { stateEventType: "agent.run.running" },
         "run-b": { stateEventType: "agent.run.completed" },
       }),
     );
-    const runA = findRunGroup(runGroupIndex.runGroups(), "run-a");
-    expect([runA.actorId, runA.payingAccountId, runA.runStateEventType]).toStrictEqual([
-      "agent-from-facts",
-      "acct-7",
-      "agent.run.running",
-    ]);
+    expect(findRunGroup(runGroupIndex.runGroups(), "run-b").running).toBeUndefined();
     expect([...runGroupIndex.liveRunIds()]).toStrictEqual(["run-a"]);
     // A run the store holds no facts for has not been seen to end, and neither has a completion
     // a rewind came after.
@@ -241,7 +279,7 @@ describe("run groups — what a header says of its run, from the store's facts",
 
   it("seals again only the headers newer facts move, and moves a run that ended", () => {
     const rows = [
-      ...callPair("run-a", 1),
+      ...twoCalls("run-a", 1),
       runRow({
         id: "b-reply",
         sequence: 3,
@@ -249,7 +287,7 @@ describe("run groups — what a header says of its run, from the store's facts",
         runId: "run-b",
         position: 1,
       }),
-      ...callPair("run-a", 4),
+      ...twoCalls("run-a", 4),
     ];
     const running = runEntitiesHolding({
       "run-a": { actor: "agent-one", stateEventType: "agent.run.running" },
@@ -270,17 +308,14 @@ describe("run groups — what a header says of its run, from the store's facts",
     expect(runGroupIndex.admitRunEntities(completed)).toBe(true);
     const resealed = runGroupIndex.sealTouched();
     expect(keysOf(resealed)).toStrictEqual(["run-a:run-a-call-4"]);
-    expect(resealed[0]?.runStateEventType).toBe("agent.run.completed");
+    expect(resealed[0]?.running).toBeUndefined();
     expect([...runGroupIndex.liveRunIds()]).toStrictEqual(["run-b"]);
 
-    // Every header of the run names its actor, so a new actor seals each of them again.
+    // A change in attribution doesn't change the calls.
     const renamed = runEntitiesHolding({
       "run-a": { actor: "agent-two", stateEventType: "agent.run.completed" },
     });
-    expect(runGroupIndex.admitRunEntities(renamed)).toBe(true);
-    expect(keysOf(runGroupIndex.sealTouched())).toStrictEqual([
-      "run-a:run-a-call-1",
-      "run-a:run-a-call-4",
-    ]);
+    expect(runGroupIndex.admitRunEntities(renamed)).toBe(false);
+    expect(runGroupIndex.sealTouched()).toStrictEqual([]);
   });
 });

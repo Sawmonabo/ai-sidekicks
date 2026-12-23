@@ -3,9 +3,11 @@
 // right-click's is, names its anchor.
 
 import { Menu } from "@base-ui/react/menu";
+import { useContext } from "react";
 
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { OverlayFinalFocusContext } from "./final-focus.js";
 import { overlayClassName } from "./overlay-class-name.js";
 
 /** Props for `OverlayMenuPopup`. */
@@ -26,6 +28,7 @@ export interface OverlayMenuPopupProps {
 export function OverlayMenuPopup(props: OverlayMenuPopupProps): React.JSX.Element {
   const ownerWindow = useOwnerWindow();
   const airspaceRef = useAirspaceRegistration();
+  const finalFocus = useContext(OverlayFinalFocusContext);
   return (
     <Menu.Portal container={props.container ?? ownerWindow.document.body}>
       <Menu.Positioner
@@ -34,7 +37,11 @@ export function OverlayMenuPopup(props: OverlayMenuPopupProps): React.JSX.Elemen
         sideOffset={props.sideOffset}
         anchor={props.anchor}
       >
-        <Menu.Popup ref={airspaceRef} className={overlayClassName(props.className)}>
+        <Menu.Popup
+          ref={airspaceRef}
+          className={overlayClassName(props.className)}
+          finalFocus={finalFocus}
+        >
           {props.children}
         </Menu.Popup>
       </Menu.Positioner>

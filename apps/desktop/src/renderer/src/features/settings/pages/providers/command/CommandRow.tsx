@@ -1,34 +1,36 @@
 import { useMemo, useState, type ReactNode } from "react";
-import type { ProviderInstallUpdateProgress } from "@ai-sidekicks/contracts/provider/install";
 import {
   PROVIDER_COMMAND_PATH_NOT_RUNNABLE_CODE,
-  type ProviderInstallation,
   type ProviderPlaceReading,
   type ProviderPlaceRequest,
   type ProviderSection,
 } from "@ai-sidekicks/contracts/provider/settings";
 import { PROVIDER_INSTALL_STREAM, PROVIDER_UPDATE_STREAM } from "#shared/daemon/streams.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { formatDate } from "#renderer/lib/wire/figures.js";
+import { formatDate, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useInstallation } from "./hooks/useInstallation.js";
-import { placeName } from "./place.js";
+import { InstallationOutcome } from "./InstallationOutcome.js";
+import { commandVersion, installationWords, placeName } from "./place.js";
 
 /** A command belongs to exactly one provider and place. A stopped distribution needs a press. */
 export function CommandRow({
   section,
   reading,
   isStopped,
+  children,
 }: {
   readonly section: ProviderSection;
   readonly reading: ProviderPlaceReading;
   readonly isStopped: boolean;
+  readonly children: ReactNode;
 }): ReactNode {
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
@@ -54,8 +56,8 @@ export function CommandRow({
   const [operation, setOperation] = useState<Operation>();
   const [failure, setFailure] = useState<{ action: string; refusal: ExtendedRefusal }>();
   const [confirmed, setConfirmed] = useState(false);
-  const isInstalling = install.frame?.state === "running";
-  const isUpdating = update.frame?.state === "running";
+  const isInstalling = install.isStarting || install.frame?.state === "running";
+  const isUpdating = update.isStarting || update.frame?.state === "running";
   const isBusy = operation !== undefined || isUpdating || isInstalling;
   const value = draft ?? commandPath ?? "";
   const changed = value !== (commandPath ?? "");
@@ -74,11 +76,11 @@ export function CommandRow({
         case "check":
           return callDaemon(bridge, "provider.probe", request);
         case "install":
-          return callDaemon(bridge, "provider.install.start", request);
+          return install.start();
         case "cancel":
           return callDaemon(bridge, "provider.install.stop", request);
         case "update":
-          return callDaemon(bridge, "provider.installUpdate.start", request);
+          return update.start();
       }
     })();
     setOperation(undefined);
@@ -86,140 +88,170 @@ export function CommandRow({
       setFailure({ action, refusal: result.refusal });
       return;
     }
+    if (install.isInterrupted) install.clearInterruption();
+    if (update.isInterrupted) update.clearInterruption();
     if (action === "save") setDraft(undefined);
     if (action === "check") setConfirmed(true);
   }
 
   const error = failure?.refusal ?? install.refusal ?? update.refusal;
   const unavailable = installation?.state === "noBuildForSystem";
-  // A single installation already carries its version beside the provider's name.
-  const showReading = place !== undefined || installation?.state !== "installed";
+  const installed = installation?.state === "installed";
+  const version = installed ? commandVersion(installation) : undefined;
+  // An update can lose the command. A later install can also supersede an old failure.
+  const lastUpdate = update.frame;
+  const showUpdate =
+    lastUpdate?.state === "notUpdated"
+      ? version === undefined || version.value === lastUpdate.version
+      : installed &&
+        (lastUpdate?.state !== "current" ||
+          (version?.value === lastUpdate.version && installation.latestVersion === undefined));
   const checkLabel = checkedAt === null ? "Check" : "Check again";
+  const check = !unavailable && (
+    <button
+      type="button"
+      className="meridian-settings-page__action meridian-action-button"
+      title={isStopped && distro !== undefined ? `Checking starts ${distro}.` : undefined}
+      disabled={isBusy}
+      onClick={() => void run(changed ? "save" : "check")}
+    >
+      {operation === "check" || operation === "save" ? "Checking…" : changed ? "Save" : checkLabel}
+    </button>
+  );
+  const path = !unavailable && (
+    <input
+      className="meridian-form__input meridian-form__input--wire"
+      aria-label={`${name} command ${label}`.trim()}
+      value={value}
+      placeholder="Auto-detect"
+      autoComplete="off"
+      spellCheck={false}
+      disabled={isBusy}
+      onChange={(event) => {
+        setDraft(event.target.value);
+        setFailure(undefined);
+        setConfirmed(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Enter" && changed) {
+          event.preventDefault();
+          void run("save");
+        }
+        if (event.key === "Escape" && draft !== undefined) {
+          event.stopPropagation();
+          event.preventDefault();
+          setDraft(undefined);
+          setFailure(undefined);
+        }
+      }}
+    />
+  );
+  const action = isInstalling ? (
+    <>
+      <span>Installing {name}…</span>
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        disabled={operation !== undefined}
+        onClick={() => void run("cancel")}
+      >
+        Cancel
+      </button>
+    </>
+  ) : installation?.state === "notInstalled" ? (
+    <button
+      type="button"
+      className="meridian-settings-page__action meridian-action-button"
+      disabled={isBusy || changed}
+      onClick={() => void run("install")}
+    >
+      {place === undefined
+        ? "Install"
+        : place === "windows"
+          ? "Install on Windows"
+          : `Install in ${place.distro}`}
+    </button>
+  ) : installed ? (
+    <button
+      type="button"
+      className="meridian-settings-page__action meridian-action-button"
+      disabled={isBusy || changed}
+      aria-busy={isUpdating}
+      onClick={() => void run("update")}
+    >
+      {isUpdating ? "Updating…" : "Update"}
+    </button>
+  ) : null;
   return (
     <div className="meridian-provider-command__place">
-      <div className="meridian-provider-command__controls">
-        {label !== "" && <span>{label}</span>}
-        {!unavailable && (
-          <input
-            className="meridian-form__input meridian-form__input--wire"
-            aria-label={`${name} command ${label}`.trim()}
-            value={value}
-            placeholder="Auto-detect"
-            autoComplete="off"
-            spellCheck={false}
-            disabled={isBusy}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setFailure(undefined);
-              setConfirmed(false);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && changed) {
-                event.preventDefault();
-                void run("save");
-              }
-              if (event.key === "Escape" && draft !== undefined) {
-                event.stopPropagation();
-                event.preventDefault();
-                setDraft(undefined);
-                setFailure(undefined);
-              }
-            }}
-          />
-        )}
-        {changed && (
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            disabled={isBusy}
-            onClick={() => {
-              void run("save");
-            }}
-          >
-            Save
-          </button>
-        )}
-        {showReading && (
+      {place === undefined ? (
+        <div className="meridian-provider-command__summary">
+          {children}
+          {action}
+        </div>
+      ) : (
+        <div className="meridian-provider-command__controls">
+          <span className="meridian-provider-command__name">{label}</span>
+          {path}
           <span>
-            {readingWords(installation)}
-            {isStopped && checkedAt !== null ? ` · checked ${formatDate(checkedAt, locale)}` : ""}
-          </span>
-        )}
-        {!unavailable && (
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            title={isStopped && distro !== undefined ? `Checking starts ${distro}.` : undefined}
-            disabled={isBusy || changed}
-            onClick={() => {
-              void run("check");
-            }}
-          >
-            {operation === "check" ? "Checking…" : checkLabel}
-          </button>
-        )}
-        {isInstalling ? (
-          <>
-            <span>Installing {name}…</span>
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              disabled={operation !== undefined}
-              onClick={() => {
-                void run("cancel");
-              }}
-            >
-              Cancel
-            </button>
-          </>
-        ) : installation?.state === "notInstalled" ? (
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            disabled={isBusy || changed}
-            onClick={() => {
-              void run("install");
-            }}
-          >
-            {place === undefined
-              ? "Install"
-              : place === "windows"
-                ? "Install on Windows"
-                : `Install in ${place.distro}`}
-          </button>
-        ) : null}
-        {installation?.state === "installed" && (
-          <>
-            {installation.latestVersion !== undefined && (
-              <span>
-                Update available · <WireFigure value={installation.latestVersion} />
-              </span>
+            {version ? <WireFigure {...version} /> : installationWords(installation?.state)}
+            {isStopped && checkedAt !== null && (
+              <>
+                {" · checked "}
+                <WireFigure
+                  value={formatDate(checkedAt, locale, "monthDay")}
+                  hoverLabel={formatZonedDateTime(checkedAt, locale)}
+                />
+              </>
             )}
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              disabled={isBusy || changed}
-              onClick={() => {
-                void run("update");
-              }}
-            >
-              {isUpdating ? "Updating…" : "Update"}
-            </button>
-          </>
-        )}
-      </div>
-      {confirmed && installation?.state === "installed" && (
-        <span role="status">{name} command verified.</span>
-      )}
-      {install.frame?.state === "failed" && installation?.state !== "installed" && (
-        <div role="alert">
-          {name} did not install: {install.frame.reason}
-          <pre>{install.frame.command}</pre>
+          </span>
+          <div className="meridian-provider-command__actions">
+            {check}
+            {action}
+          </div>
         </div>
       )}
-      {installation?.state === "installed" &&
-        update.frame !== undefined &&
-        updateOutcome(name, update.frame)}
+      {installed && installation.latestVersion !== undefined && (
+        <span className="meridian-settings-provider__attention">
+          Update available · <WireFigure value={installation.latestVersion} />
+        </span>
+      )}
+      {!isInstalling &&
+        !isUpdating &&
+        (!installed && install.frame?.state === "failed" ? (
+          <InstallationOutcome name={name} result={install.frame} isReplay={install.isReplay} />
+        ) : showUpdate && lastUpdate ? (
+          <InstallationOutcome name={name} result={lastUpdate} isReplay={update.isReplay} />
+        ) : null)}
+      {place === undefined && !unavailable && (
+        <div className="meridian-provider-command__controls meridian-provider-command__path">
+          <div className="meridian-provider-command__label">
+            <h4>Command</h4>
+            <p className="meridian-settings-page__row-description">
+              Where this provider’s command lives. It is checked again when the path changes.
+            </p>
+          </div>
+          {path}
+          {check}
+        </div>
+      )}
+      {confirmed && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-settings-page__aside"
+          words={`${name} was checked again where it lives now.`}
+          politeness="polite"
+        />
+      )}
+      {!error && !isBusy && (install.isInterrupted || update.isInterrupted) && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-settings-page__state meridian-settings-page__state--failed"
+          words={`Couldn't confirm whether ${name} ${install.isInterrupted ? "installed" : "updated"}. Check the command before trying again.`}
+          politeness="assertive"
+        />
+      )}
       {error !== undefined && (
         <InlineRefusal
           isQuiet
@@ -238,47 +270,3 @@ export function CommandRow({
 }
 
 type Operation = "check" | "save" | "install" | "cancel" | "update";
-
-function readingWords(installation: ProviderInstallation | null): ReactNode {
-  if (installation === null) return "Not checked yet";
-  switch (installation.state) {
-    case "installed":
-      return <WireFigure value={installation.rawVersion} />;
-    case "notInstalled":
-      return "Not installed.";
-    case "indeterminate":
-      return "Cannot tell right now.";
-    case "noBuildForSystem":
-      return "No build for this system.";
-    case "distributionNeedsWsl2":
-      return "Needs WSL 2";
-  }
-}
-
-function updateOutcome(name: string, result: ProviderInstallUpdateProgress): ReactNode {
-  switch (result.state) {
-    case "running":
-      return null;
-    case "updated":
-      return (
-        <span role="status">
-          Updated · {result.fromVersion} → {result.toVersion}
-        </span>
-      );
-    case "current":
-      return <span role="status">Up to date · {result.version}</span>;
-    case "notUpdated":
-      return (
-        <div role="alert">
-          {name} did not update: {result.reason}
-          <pre>{result.command}</pre>
-        </div>
-      );
-    case "needsAdministrator":
-      return (
-        <div>
-          This update needs an administrator.<pre>{result.command}</pre>
-        </div>
-      );
-  }
-}

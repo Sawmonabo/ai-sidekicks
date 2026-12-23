@@ -64,7 +64,7 @@ export function paneRegionName(kind: PaneKind): string {
   return kind === "transcript" ? "conversation" : TITLE_BY_PANE_KIND[kind].toLowerCase();
 }
 
-/** The visible heading names both the focusable pane and its resize handles. */
+/** The heading names the focusable pane and its resize handles. */
 export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
   const mintedHeadingId = useId();
   const hostControls = usePaneControls();
@@ -73,8 +73,12 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
   const registerDragHandle = hostControls?.registerDragHandle;
   const fullWidth = hostControls?.fullWidth;
   const title = props.heading ?? TITLE_BY_PANE_KIND[props.kind];
-  // The conversation draws no bar, its right edge being the ask rail's, so the transcript's body
-  // attaches none either.
+  const hasHeader =
+    props.kind !== "transcript" ||
+    hostControls !== undefined ||
+    props.onBack !== undefined ||
+    onClose !== undefined ||
+    props.actions != null;
   const bodyScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>(undefined, {
     start: "on-first-interaction",
     isEnabled: props.kind !== "transcript",
@@ -87,70 +91,76 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
       tabIndex={-1}
       onKeyDownCapture={props.onKeyDownCapture}
     >
-      <header className="meridian-pane__head" ref={registerDragHandle}>
-        {props.onBack ? (
-          <button
-            type="button"
-            className="meridian-pane__control"
-            aria-label="Back"
-            onClick={props.onBack}
-          >
-            <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
-          </button>
-        ) : (
-          <span className="meridian-pane__kind">
-            <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} />
-          </span>
-        )}
-        <HoverLabel text={title} textRole="visible-text">
-          <span id={headingId} className="meridian-pane__heading">
-            {title}
-          </span>
-        </HoverLabel>
-        <span className="meridian-pane__controls">
-          {props.actions}
-          {hostControls?.window ? (
-            <HoverLabel text={hostControls.window.label} textRole="visible-text">
-              <button
-                type="button"
-                className="meridian-pane__control"
-                aria-label={hostControls.window.label}
-                onClick={hostControls.window.toggle}
-              >
-                <Glyph name="copy" size={GLYPH_SIZE_CHROME} />
-              </button>
-            </HoverLabel>
-          ) : null}
-          {fullWidth === undefined ? null : (
-            // A toggle keeps one name and carries its state in `aria-pressed`; only the hover
-            // title flips, and while held its words are spoken as the description.
-            <HoverLabel
-              text={fullWidth.isHeld ? "Back to the side (Esc)" : "Full width"}
-              textRole={fullWidth.isHeld ? "description" : "visible-text"}
-            >
-              <button
-                type="button"
-                className="meridian-pane__control"
-                aria-label="Full width"
-                aria-pressed={fullWidth.isHeld}
-                onClick={fullWidth.toggle}
-              >
-                <Glyph name="expand" size={GLYPH_SIZE_CHROME} />
-              </button>
-            </HoverLabel>
-          )}
-          {onClose === undefined ? null : (
+      {hasHeader ? (
+        <header className="meridian-pane__head" ref={registerDragHandle}>
+          {props.onBack ? (
             <button
               type="button"
               className="meridian-pane__control"
-              onClick={onClose}
-              aria-label="Close this pane"
+              aria-label="Back"
+              onClick={props.onBack}
             >
-              <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+              <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
             </button>
+          ) : (
+            <span className="meridian-pane__kind">
+              <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} />
+            </span>
           )}
+          <HoverLabel text={title} textRole="visible-text">
+            <span id={headingId} className="meridian-pane__heading">
+              {title}
+            </span>
+          </HoverLabel>
+          <span className="meridian-pane__controls">
+            {props.actions}
+            {hostControls?.window ? (
+              <HoverLabel text={hostControls.window.label} textRole="visible-text">
+                <button
+                  type="button"
+                  className="meridian-pane__control"
+                  aria-label={hostControls.window.label}
+                  onClick={hostControls.window.toggle}
+                >
+                  <Glyph name="copy" size={GLYPH_SIZE_CHROME} />
+                </button>
+              </HoverLabel>
+            ) : null}
+            {fullWidth === undefined ? null : (
+              // A toggle keeps one name and carries its state in `aria-pressed`; only the hover
+              // title flips, and while held its words are spoken as the description.
+              <HoverLabel
+                text={fullWidth.isHeld ? "Back to the side (Esc)" : "Full width"}
+                textRole={fullWidth.isHeld ? "description" : "visible-text"}
+              >
+                <button
+                  type="button"
+                  className="meridian-pane__control"
+                  aria-label="Full width"
+                  aria-pressed={fullWidth.isHeld}
+                  onClick={fullWidth.toggle}
+                >
+                  <Glyph name="expand" size={GLYPH_SIZE_CHROME} />
+                </button>
+              </HoverLabel>
+            )}
+            {onClose === undefined ? null : (
+              <button
+                type="button"
+                className="meridian-pane__control"
+                onClick={onClose}
+                aria-label="Close this pane"
+              >
+                <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+              </button>
+            )}
+          </span>
+        </header>
+      ) : (
+        <span className="meridian-visually-hidden" id={headingId}>
+          {title}
         </span>
-      </header>
+      )}
       <div className="meridian-pane__body" ref={bodyScrollbarRef}>
         {props.children}
       </div>

@@ -4,7 +4,6 @@
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";
 import {
   readRunWindowEdgeKey,
   type RunCallWindows,
@@ -30,7 +29,6 @@ export interface TranscriptRowDispatchOptions {
   readonly openedOutputRowIds: ReadonlySet<string>;
   /** The system messages whose summary a person opened. */
   readonly openedSummaryRowIds: ReadonlySet<string>;
-  readonly hueForAgent: (actorId: string) => AgentHueAssignment | undefined;
   /** Fold or open a run group, holding its header where it stands. */
   readonly toggleRunGroup: (runGroupKey: string) => void;
   /** Open or close a system message's summary, holding its row where it stands. */
@@ -51,7 +49,7 @@ export interface TranscriptRowDispatchProps extends TranscriptRowDispatchOptions
 
 /** Draws one key of the viewport's list as the thing it names. */
 export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.JSX.Element {
-  const { transcriptWindow, hueForAgent } = props;
+  const { transcriptWindow } = props;
   const label = transcriptWindow.undone?.labelByKey.get(props.row.key);
   if (label !== undefined) {
     const isOpen = props.openedSummaryRowIds.has(props.row.key);
@@ -75,7 +73,6 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
       <RunGroupHeader
         runGroup={runGroup}
         isOpen={!props.foldedRunGroupKeys.has(runGroup.key)}
-        agentHue={runGroup.actorId === undefined ? undefined : hueForAgent(runGroup.actorId)}
         onToggle={props.toggleRunGroup}
       />
     );
@@ -85,12 +82,14 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
     edgeRow === undefined ? undefined : props.runCallWindows.resolvedWindowOf(edgeRow.runGroup.key);
   if (edgeRow !== undefined && edgeWindow !== undefined) {
     return (
-      <RunWindowEdge
-        runGroup={edgeRow.runGroup}
-        edge={edgeRow.edge}
-        count={edgeRow.edge === "earlier" ? edgeWindow.earlierCount : edgeWindow.laterCount}
-        onOpen={props.openRunStretch}
-      />
+      <div className="meridian-transcript-run-member">
+        <RunWindowEdge
+          runGroup={edgeRow.runGroup}
+          edge={edgeRow.edge}
+          count={edgeRow.edge === "earlier" ? edgeWindow.earlierCount : edgeWindow.laterCount}
+          onOpen={props.openRunStretch}
+        />
+      </div>
     );
   }
   const projected = transcriptWindow.rowsByKey.get(props.row.key);
@@ -101,7 +100,6 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
   }
   const dispatch = props.renderDispatch(projected.id);
   if (dispatch !== undefined) return dispatch;
-  const agentHue = projected.actor === undefined ? undefined : hueForAgent(projected.actor);
   const isSuperseded = transcriptWindow.supersededRowIds.has(projected.id);
   // A system message is the transcript's own row, drawn before the row renderer is asked: it has
   // no body, being a change in the run's condition laid on one line. Delegating it would render
@@ -111,7 +109,6 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
     systemMessage !== undefined ? (
       <SystemMessage
         systemMessage={systemMessage}
-        agentHue={agentHue}
         // Read from the session's folds, not the row, so an opened summary stays open when its
         // row scrolls out of the drawn window and back.
         isSummaryOpen={props.openedSummaryRowIds.has(projected.id)}
@@ -124,7 +121,6 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
     ) : (
       <TranscriptFeedRow
         row={projected}
-        agentHue={agentHue}
         isSuperseded={isSuperseded}
         // Read from the session's folds, not the row, so a folded call stays folded when it
         // scrolls out of the drawn window and back.
@@ -134,13 +130,18 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
         renderTranscriptRow={props.renderTranscriptRow}
       />
     );
+  const member = transcriptWindow.runGroupKeyByRowId.has(projected.id) ? (
+    <div className="meridian-transcript-run-member">{content}</div>
+  ) : (
+    content
+  );
   if (projected.kind !== "general" && projected.unseen !== undefined) {
     return (
       <>
-        {content}
+        {member}
         <div className="meridian-transcript-feed__unseen">not in the agent's context</div>
       </>
     );
   }
-  return content;
+  return member;
 }

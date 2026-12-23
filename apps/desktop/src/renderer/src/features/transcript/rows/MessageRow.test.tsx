@@ -75,7 +75,6 @@ function renderMessageCard(
           <MessageRow
             row={row}
             rowKind={rowKind}
-            agentHue={undefined}
             density="expanded"
             footnotes={new FootnoteRegistry()}
             thinkingRow={undefined}

@@ -73,11 +73,10 @@ const LAID_OUT_CONTENT_HEIGHT_PX = 10_000;
  * box.
  */
 export function withLaidOutViewport(
-  options: { readonly content?: "tall" | "laid-out" | "none" } = {},
+  options: { readonly content?: "tall" | "laid-out" | "none"; readonly heightPx?: number } = {},
 ): void {
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(
-    LAID_OUT_VIEWPORT_HEIGHT_PX,
-  );
+  const heightPx = options.heightPx ?? LAID_OUT_VIEWPORT_HEIGHT_PX;
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(heightPx);
   const content = options.content ?? "tall";
   if (content === "tall") {
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(
@@ -92,7 +91,7 @@ export function withLaidOutViewport(
       const sizer = this.querySelector(":scope > .meridian-transcript-viewport__sizer");
       const sizedHeightPx =
         sizer instanceof HTMLElement ? Number.parseFloat(sizer.style.height) : 0;
-      return Math.max(LAID_OUT_VIEWPORT_HEIGHT_PX, Number.isNaN(sizedHeightPx) ? 0 : sizedHeightPx);
+      return Math.max(heightPx, Number.isNaN(sizedHeightPx) ? 0 : sizedHeightPx);
     });
   }
 }

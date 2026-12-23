@@ -157,7 +157,11 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
           <Popover.Trigger className="meridian-composer-chip">{content}</Popover.Trigger>
         )}
       </ComposerChip>
-      <OverlayPopoverPopup className="meridian-composer-tool-servers" side="top" sideOffset={4}>
+      <OverlayPopoverPopup
+        className="meridian-composer-popover meridian-composer-tool-servers"
+        side="top"
+        sideOffset={4}
+      >
         {frame === undefined || (frame.kind === "listed" && !frame.hasProviderReported) ? (
           <LoadingNotice title="Loading…" placement="block" clock={clock} />
         ) : frame.kind === "lost" ? (

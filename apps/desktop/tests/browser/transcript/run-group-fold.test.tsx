@@ -78,34 +78,34 @@ async function mountPane(sessionStore: SessionStore): Promise<MountedPane> {
   return { pane: container, scrollContainer };
 }
 
-/** The header button of the run whose newest state is `runState`, if the list mounted it. */
-function mountedHeaderButtonOf(pane: HTMLElement, runState: string): HTMLButtonElement | undefined {
+/** The header button of the stretch that counts `toolWord`, if the list mounted it. */
+function mountedHeaderButtonOf(pane: HTMLElement, toolWord: string): HTMLButtonElement | undefined {
   return [...pane.querySelectorAll<HTMLButtonElement>(RUN_GROUP_HEADER_BUTTON)].find((button) =>
-    (button.textContent ?? "").includes(runState),
+    (button.textContent ?? "").includes(toolWord),
   );
 }
 
-/** The header button of the run whose newest state is `runState`, refusing rather than null. */
-function headerButtonOf(pane: HTMLElement, runState: string): HTMLButtonElement {
-  const header = mountedHeaderButtonOf(pane, runState);
+/** The header button of the stretch that counts `toolWord`, refusing rather than null. */
+function headerButtonOf(pane: HTMLElement, toolWord: string): HTMLButtonElement {
+  const header = mountedHeaderButtonOf(pane, toolWord);
   if (header === undefined) {
-    throw new Error(`the pane drew no run group header reading ${runState}`);
+    throw new Error(`the pane drew no run group header reading ${toolWord}`);
   }
   return header;
 }
 
 /** How far below the top of the scroll container a run's header stands on screen. */
-function headerOffsetPx(mounted: MountedPane, runState: string): number {
+function headerOffsetPx(mounted: MountedPane, toolWord: string): number {
   return (
-    headerButtonOf(mounted.pane, runState).getBoundingClientRect().top -
+    headerButtonOf(mounted.pane, toolWord).getBoundingClientRect().top -
     mounted.scrollContainer.getBoundingClientRect().top
   );
 }
 
 /** Presses a run's header, and lets the fold lay out and the hold land. */
-async function pressHeader(mounted: MountedPane, runState: string): Promise<void> {
+async function pressHeader(mounted: MountedPane, toolWord: string): Promise<void> {
   await changeLayout(() => {
-    headerButtonOf(mounted.pane, runState).click();
+    headerButtonOf(mounted.pane, toolWord).click();
   });
 }
 
@@ -123,24 +123,24 @@ describe("browser — a press on a run group header holds the header where it st
     // The control: a box that does not scroll has no scroll position for a hold to move.
     expect(scrollContainer.scrollHeight).toBeGreaterThan(scrollContainer.clientHeight);
 
-    for (const runState of ["agent.run.completed", "agent.run.running"]) {
+    for (const toolWord of ["Read", "Command"]) {
       // The list mounts only the rows near the view, so the reader scrolls down from the top until
       // the header is drawn.
       await changeLayout(() => {
         readerScrollsTo(scrollContainer, 0);
       });
-      while (mountedHeaderButtonOf(mounted.pane, runState) === undefined) {
+      while (mountedHeaderButtonOf(mounted.pane, toolWord) === undefined) {
         const scrollTopBeforePx = scrollContainer.scrollTop;
         await changeLayout(() => {
           readerScrollsTo(scrollContainer, scrollTopBeforePx + scrollContainer.clientHeight / 2);
         });
         if (scrollContainer.scrollTop === scrollTopBeforePx) {
-          throw new Error(`the list drew no header reading ${runState} anywhere in the box`);
+          throw new Error(`the list drew no header reading ${toolWord} anywhere in the box`);
         }
       }
       // Near the bottom of the box, so the rows left below a folded header still fill it and the
       // scroll position a hold asks for is one the box can take.
-      const header = headerButtonOf(mounted.pane, runState);
+      const header = headerButtonOf(mounted.pane, toolWord);
       const headerTopInContentPx =
         header.getBoundingClientRect().top -
         scrollContainer.getBoundingClientRect().top +
@@ -149,17 +149,17 @@ describe("browser — a press on a run group header holds the header where it st
       await changeLayout(() => {
         readerScrollsTo(scrollContainer, Math.max(0, headerTopInContentPx - boxBottomPx));
       });
-      expect(headerButtonOf(mounted.pane, runState).getAttribute("aria-expanded")).toBe("true");
+      expect(headerButtonOf(mounted.pane, toolWord).getAttribute("aria-expanded")).toBe("true");
       // Every row's tree has landed, so no row is still being listed when the reader presses.
       await settleFrames();
-      const offsetBeforePx = headerOffsetPx(mounted, runState);
+      const offsetBeforePx = headerOffsetPx(mounted, toolWord);
 
-      await pressHeader(mounted, runState);
+      await pressHeader(mounted, toolWord);
       // And the rows the fold brings into the window have landed theirs too.
       await settleFrames();
 
-      expect(headerButtonOf(mounted.pane, runState).getAttribute("aria-expanded")).toBe("false");
-      expect(Math.abs(headerOffsetPx(mounted, runState) - offsetBeforePx)).toBeLessThanOrEqual(
+      expect(headerButtonOf(mounted.pane, toolWord).getAttribute("aria-expanded")).toBe("false");
+      expect(Math.abs(headerOffsetPx(mounted, toolWord) - offsetBeforePx)).toBeLessThanOrEqual(
         HELD_TOLERANCE_PX,
       );
     }
@@ -168,7 +168,7 @@ describe("browser — a press on a run group header holds the header where it st
   it("opens the group ending the log at the tail with its header where it stood", async () => {
     const mounted = await mountPane(openSessionStoreWithLiveRunAtTail());
     const { scrollContainer } = mounted;
-    await pressHeader(mounted, "agent.run.running");
+    await pressHeader(mounted, "Command");
     await changeLayout(() => {
       readerScrollsTo(scrollContainer, scrollContainer.scrollHeight - scrollContainer.clientHeight);
     });
@@ -177,20 +177,18 @@ describe("browser — a press on a run group header holds the header where it st
       scrollContainer.scrollHeight - scrollContainer.clientHeight - scrollContainer.scrollTop,
     ).toBeLessThanOrEqual(HELD_TOLERANCE_PX);
     expect(scrollContainer.scrollTop).toBeGreaterThan(0);
-    const offsetAtTailPx = headerOffsetPx(mounted, "agent.run.running");
+    const offsetAtTailPx = headerOffsetPx(mounted, "Command");
     const scrollHeightFoldedPx = scrollContainer.scrollHeight;
 
     // The open lays the group's rows out below its header at the end of the log; the list's anchor
     // at its end would lift the header by their height, and the press holds it instead.
-    await pressHeader(mounted, "agent.run.running");
+    await pressHeader(mounted, "Command");
 
-    expect(headerButtonOf(mounted.pane, "agent.run.running").getAttribute("aria-expanded")).toBe(
-      "true",
-    );
+    expect(headerButtonOf(mounted.pane, "Command").getAttribute("aria-expanded")).toBe("true");
     // The control: the open grew the list, so the end anchor had height to lift the header by.
     expect(scrollContainer.scrollHeight).toBeGreaterThan(scrollHeightFoldedPx);
-    expect(
-      Math.abs(headerOffsetPx(mounted, "agent.run.running") - offsetAtTailPx),
-    ).toBeLessThanOrEqual(HELD_TOLERANCE_PX);
+    expect(Math.abs(headerOffsetPx(mounted, "Command") - offsetAtTailPx)).toBeLessThanOrEqual(
+      HELD_TOLERANCE_PX,
+    );
   });
 });

@@ -8,16 +8,14 @@ import { useCallback, useContext, useMemo, useState } from "react";
 import type { UserMessageSentPayload } from "@ai-sidekicks/contracts/run/queue";
 
 import { readWireString } from "#renderer/lib/wire/strings.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { MessageFiles } from "../queue/components/MessageFiles.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import type { OutputOpening } from "./bodies/OutputHeightCut.js";
 import { FullBodyReadsContext } from "./full-body-reads.js";
 import { useDrawnLineCount } from "./hooks/useDrawnLineCount.js";
 import { type CopyFlavor } from "#renderer/components/Markdown/drawn-text.js";
-import {
-  TranscriptRowLayout,
-  hueStepOf,
-} from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
+import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { type InlineCardProps } from "#renderer/registries/inline-cards/registry.js";
 import { type RowKindDescriptor } from "./kind.js";
 import type { TranscriptCardProps } from "./card-props.js";
@@ -27,6 +25,7 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 import { MarkdownFirstDrawContext } from "./bodies/markdown-first-draw.js";
 import { MessageContent } from "./bodies/MessageContent.js";
 import { PreparedMarkdown } from "./bodies/PreparedMarkdown.js";
+import { UserMessageBubble } from "./UserMessageBubble.js";
 import { userMessageTextOf } from "./user-message.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { replyClipboardContent } from "../copy/clipboard-flavors.js";
@@ -47,8 +46,10 @@ export interface MessageRowProps extends TranscriptCardProps {
    * optional, so a mount that forgot it fails to compile instead of reading as a deliberate none.
    */
   readonly editControl: React.ReactNode | undefined;
+  /** The prompt under the actions. */
   readonly notice?: React.ReactNode;
-  readonly isEditing?: boolean;
+  /** The editing summary shown in place of the original message. */
+  readonly editingSummary?: React.ReactNode;
   readonly isDimmed?: boolean;
   readonly outputOpening?: OutputOpening;
   /**
@@ -142,8 +143,8 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
   });
   const hasCopy = isReply
     ? replyText.hasText
-    : copyText !== undefined || (needsReasoningRead && fullBodyReads !== undefined);
-  const copyButton = <CopyButton label="Copy" clipboardCopy={clipboardCopy} />;
+    : (copyText?.length ?? 0) > 0 || (needsReasoningRead && fullBodyReads !== undefined);
+  const copyButton = <CopyButton look="action" label="Copy" clipboardCopy={clipboardCopy} />;
   const copyControl = !hasCopy ? undefined : isReply ? (
     <span className="meridian-transcript-row-layout__revealed">{copyButton}</span>
   ) : (
@@ -161,15 +162,44 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
       copyControl
     );
 
+  // Even an edit or a file-only send needs a selection boundary, so time and notices stay out.
+  const hasUserBody =
+    props.editingSummary === undefined && (waiting?.isEditing || Boolean(userMessage));
+  const body = (
+    <div className="meridian-message-card__body" {...{ [COPY_FLAVOR_ATTRIBUTE]: copyFlavor }}>
+      {isUser && !hasUserBody ? null : waiting?.isEditing ? (
+        <p className="meridian-message-card__editing">Editing…</p>
+      ) : isUser ? (
+        <UserMessageBody
+          sourceId={props.row.id}
+          footnotes={props.footnotes}
+          opening={props.outputOpening}
+        />
+      ) : rowKind.kind === "thinking" ? (
+        props.thinkingRow
+      ) : (
+        <MarkdownFirstDrawContext.Provider value={reportMarkdownDrawn}>
+          <MessageContent
+            content={props.row.content}
+            liveText={props.liveText}
+            contentType={assistantMediaType}
+            sourceId={props.row.id}
+            footnotes={props.footnotes}
+            label={rowKind.label}
+            holdRowInPlace={props.holdRowInPlace}
+          />
+        </MarkdownFirstDrawContext.Provider>
+      )}
+    </div>
+  );
   return (
     <TranscriptRowLayout
-      isFullWidth
-      agentHueStep={hueStepOf(props.agentHue)}
       occurredAtIso={props.row.timestamp}
-      authorLabel={props.row.actor ?? rowKind.label}
+      authorLabel={isUser ? "You" : rowKind.label}
       footer={footer}
-      timePlacement={isUser || (isReply && replyText.hasText) ? "footer" : "none"}
+      timePlacement={isUser ? "footer-end" : isReply && replyText.hasText ? "footer" : "none"}
       footerVisibility={isReply ? "always" : "on-hover"}
+      afterFooter={props.notice}
     >
       <div
         ref={waiting?.cardRef}
@@ -180,47 +210,27 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
           (props.isDimmed ? " meridian-message-card--dimmed" : "")
         }
       >
-        {waiting === undefined ? null : (
-          <span className="meridian-message-card__grip-line">
-            <span className="meridian-message-card__grip meridian-transcript-row-layout__revealed">
-              {waiting.grip}
-            </span>
-          </span>
+        {isUser ? (
+          <UserMessageBubble
+            isWaiting={waiting !== undefined}
+            grip={waiting?.grip}
+            files={
+              waiting !== undefined ? (
+                waiting.notice
+              ) : props.editingSummary !== undefined ? null : (
+                <MessageFiles
+                  sessionId={props.row.sessionId}
+                  attachments={payload["attachments"] as UserMessageSentPayload["attachments"]}
+                />
+              )
+            }
+          >
+            {hasUserBody ? body : props.editingSummary}
+          </UserMessageBubble>
+        ) : (
+          body
         )}
-        {/* The body alone is what a selection in the conversation copies out of this row. */}
-        <div className="meridian-message-card__body" {...{ [COPY_FLAVOR_ATTRIBUTE]: copyFlavor }}>
-          {props.isEditing ? null : waiting?.isEditing === true ? (
-            <p className="meridian-message-card__editing">Editing…</p>
-          ) : isUser ? (
-            <UserMessageBody
-              sourceId={props.row.id}
-              footnotes={props.footnotes}
-              opening={props.outputOpening}
-            />
-          ) : rowKind.kind === "thinking" ? (
-            props.thinkingRow
-          ) : (
-            <MarkdownFirstDrawContext.Provider value={reportMarkdownDrawn}>
-              <MessageContent
-                content={props.row.content}
-                {...(props.liveText === undefined ? {} : { liveText: props.liveText })}
-                {...(assistantMediaType === undefined ? {} : { contentType: assistantMediaType })}
-                sourceId={props.row.id}
-                footnotes={props.footnotes}
-                label={rowKind.label}
-                holdRowInPlace={props.holdRowInPlace}
-              />
-            </MarkdownFirstDrawContext.Provider>
-          )}
-        </div>
-        {isUser && waiting === undefined && !props.isEditing ? (
-          <MessageFiles
-            sessionId={props.row.sessionId}
-            attachments={payload["attachments"] as UserMessageSentPayload["attachments"]}
-          />
-        ) : null}
-        {waiting?.notice}
-        {props.notice}
+        {isUser && !hasUserBody ? body : null}
         <InlineCards cards={props.inlineCards ?? []} rowKey={props.row.id} />
       </div>
     </TranscriptRowLayout>
@@ -236,11 +246,17 @@ function UserMessageBody(props: {
   readonly opening: OutputOpening | undefined;
 }): React.JSX.Element {
   const canClip = props.opening?.isOpened === false;
-  const { contentRef, lineCount } = useDrawnLineCount(canClip);
-  const limit = 12;
+  const { contentRef, lineCount } = useDrawnLineCount(canClip, MESSAGE_LINE_LIMIT);
+  const isClipped = canClip && lineCount > 0;
   return (
     <>
-      <div style={canClip ? { maxBlockSize: String(limit) + "lh", overflow: "clip" } : undefined}>
+      <div
+        style={
+          canClip
+            ? { maxBlockSize: String(MESSAGE_LINE_LIMIT) + "lh", overflow: "clip" }
+            : undefined
+        }
+      >
         <div ref={contentRef}>
           <PreparedMarkdown
             sourceId={props.sourceId}
@@ -249,15 +265,18 @@ function UserMessageBody(props: {
           />
         </div>
       </div>
-      {canClip && lineCount > limit ? (
+      {isClipped ? (
         <button
-          className="meridian-clickable-word meridian-message-card__show-all"
+          className="meridian-link-button meridian-message-card__show-all"
           type="button"
           onClick={props.opening?.open}
         >
-          Show all {lineCount} lines
+          Show all {formatCount(lineCount)} lines
         </button>
       ) : null}
     </>
   );
 }
+
+// Use the bubble's own line height so the cut moves with the reader's text size.
+const MESSAGE_LINE_LIMIT = 12;

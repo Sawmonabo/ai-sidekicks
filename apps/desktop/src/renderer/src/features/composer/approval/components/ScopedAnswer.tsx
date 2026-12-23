@@ -70,7 +70,11 @@ export function ScopedAnswer(props: ScopedAnswerProps): React.JSX.Element {
             <Glyph name="chevron-down" size={GLYPH_SIZE_ROW} />
           </Menu.Trigger>
         </HoverLabel>
-        <OverlayMenuPopup className="meridian-approval-card__scope-menu">
+        <OverlayMenuPopup
+          className="meridian-composer-popover meridian-approval-card__scope-menu"
+          side="top"
+          sideOffset={4}
+        >
           {arrow.rows.map((row) => (
             <Menu.Item
               key={row.label}

@@ -3,7 +3,7 @@
 // in full in its control's place, and a long table's undrawn rows read in their spacer's place, by
 // the markdown worker for a long part.
 
-import { render } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import type { TextClipboardContent } from "#shared/preload-api.js";
 import { renderToString } from "katex";
 import type { Nodes, Table } from "mdast";
@@ -17,13 +17,9 @@ import { inThreadMarkdownWorker } from "#renderer/components/Markdown/worker/con
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
-import { type SessionStore } from "#renderer/store/session/store.js";
+import { SessionStore } from "#renderer/store/session/store.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
-import {
-  SAMPLE_RUN_ROW_TIME_SELECTOR,
-  sampleRunRow,
-  sampleUserMessageRow,
-} from "#test/helpers/transcript/event-row-samples.js";
+import { sampleRunRow, sampleUserMessageRow } from "#test/helpers/transcript/event-row-samples.js";
 import { PreparedBodiesContext } from "../rows/prepared-bodies.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { prepareRowBodiesForTest } from "../rows/preparation.test-support.js";
@@ -201,7 +197,6 @@ describe("a selection across the conversation", () => {
             <MessageRow
               row={asked}
               rowKind={askedKind}
-              agentHue={undefined}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               thinkingRow={undefined}
@@ -211,7 +206,6 @@ describe("a selection across the conversation", () => {
           <div {...{ [WINDOWED_ROW_INDEX_ATTRIBUTE]: "1" }}>
             <ToolRow
               row={ran}
-              agentHue={undefined}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               onDensityToggle={() => undefined}
@@ -220,38 +214,48 @@ describe("a selection across the conversation", () => {
         </PreparedBodiesContext>
       </FixtureBridgeProvider>,
     );
-    const toolTime = container.querySelector(
-      `[data-index="1"] ${SAMPLE_RUN_ROW_TIME_SELECTOR}`,
-    )?.textContent;
-
     expect(await copyOfDrawnRows(container)).toStrictEqual({
-      text: [
-        "line one\n\nline two",
-        `Claude\n${toolTime ?? ""}\nbash\nfirst line\n  second line`,
-      ].join("\n\n"),
+      text: ["line one\n\nline two", "bash\nfirst line\n  second line"].join("\n\n"),
     });
   });
 
-  it("copies a call's large output in its control's place, from where the selection begins", async () => {
+  it("copies large output from a selection and reads large input separately on demand", async () => {
     const output = "first line\n  second line";
-    const ran = sampleRunRow({
-      id: "ran",
-      type: "agent.toolCall.completed",
+    const opening = sampleRunRow({
+      id: "request",
+      type: "agent.toolCall.invoked",
       actor: "Claude",
       payload: { toolName: "bash", contentLength: LARGE_OUTPUT_BYTES },
       content: { status: "large", contentLength: LARGE_OUTPUT_BYTES },
     });
-    // The control is drawn and never pressed, so no body is read and no store is reached.
-    const fullBodyReads = new FullBodyReads({} as SessionStore, () =>
-      expect.fail("a copy's reads are made before it builds"),
+    const ran = {
+      ...opening,
+      toolResult: { id: "result", arguments: opening.content, payload: undefined, failed: false },
+    };
+    const reads: string[] = [];
+    const fullBodyReads = new FullBodyReads(
+      new SessionStore({ sessionId: ran.sessionId }),
+      async ({ rowId }) => {
+        reads.push(rowId);
+        return {
+          status: "served",
+          value: {
+            status: "available",
+            offset: 0,
+            nextOffset: null,
+            body: rowId === "request" ? "complete input" : output,
+          },
+        };
+      },
     );
+    const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
+    const copiedOutput = vi.spyOn(fixture.bridge.native, "copyToClipboard");
     const { container } = render(
-      <FixtureBridgeProvider fixture={createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO })}>
+      <FixtureBridgeProvider fixture={fixture}>
         <FullBodyReadsContext value={fullBodyReads}>
           <div {...{ [WINDOWED_ROW_INDEX_ATTRIBUTE]: "0" }}>
             <ToolRow
               row={ran}
-              agentHue={undefined}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               onDensityToggle={() => undefined}
@@ -279,6 +283,14 @@ describe("a selection across the conversation", () => {
       },
     );
     expect(copied).toStrictEqual({ text: `sh\n${output}` });
+    expect(reads).toEqual([]);
+    fireEvent.click(within(container).getByText(/^Input \(/));
+    expect(await within(container).findByText("complete input")).toBeDefined();
+    await act(async () => {
+      fireEvent.click(within(container).getByRole("button", { name: "Copy output" }));
+    });
+    expect(reads).toEqual(["request", "result"]);
+    expect(copiedOutput.mock.calls[0]?.[0]).toEqual({ text: output });
   });
 
   it("rebuilds a reply's code block as its fence, with no word from the block's corner", async () => {
@@ -300,7 +312,6 @@ describe("a selection across the conversation", () => {
             <MessageRow
               row={reply}
               rowKind={replyKind}
-              agentHue={undefined}
               density="expanded"
               footnotes={new FootnoteRegistry()}
               thinkingRow={undefined}

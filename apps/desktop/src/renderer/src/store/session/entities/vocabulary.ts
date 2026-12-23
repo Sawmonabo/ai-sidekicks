@@ -158,6 +158,13 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly hasSessionOpening?: true;
           /** The command's ending, filed on the tool call that started it. */
           readonly commandEnd?: AgentCommandEndedPayload;
+          /** The latest event of each kind that supplies the call's result, timing or decision. */
+          readonly toolSourceIds?: Readonly<Record<string, string>>;
+          /** A person or the provider's reviewer stopped the call before it could run. */
+          readonly toolDecision?: {
+            readonly kind: "declined" | "blocked";
+            readonly reason: string | undefined;
+          };
           /** The result is drawn on its opening. Large bodies are still read by the result's id. */
           readonly toolResult?: {
             readonly id: string;

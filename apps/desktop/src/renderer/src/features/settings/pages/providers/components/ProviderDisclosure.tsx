@@ -8,18 +8,16 @@ import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 /** Keep edits mounted and let a settings search open the panel around its destination. */
 export function ProviderDisclosure({
   control,
-  defaultOpen = false,
   actions,
   children,
 }: {
   readonly control: SettingsControl;
-  readonly defaultOpen?: boolean;
   readonly actions?: ReactNode;
   readonly children: ReactNode;
 }): React.JSX.Element {
   const hintId = useId();
   return (
-    <Collapsible.Root className="meridian-settings-provider__disclosure" defaultOpen={defaultOpen}>
+    <Collapsible.Root className="meridian-settings-provider__disclosure">
       <div className="meridian-settings-provider__summary">
         <Collapsible.Trigger
           className="meridian-disclosure-trigger meridian-settings-provider__trigger"

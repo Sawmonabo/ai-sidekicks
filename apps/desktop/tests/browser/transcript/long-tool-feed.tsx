@@ -7,7 +7,6 @@
 import { getConfig } from "@testing-library/react";
 import { expect, vi } from "vitest";
 
-import { CONTENT_LENGTH_PAYLOAD_KEY } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { TranscriptReadRequest } from "@ai-sidekicks/contracts/transcript/operations";
 
@@ -16,6 +15,7 @@ import { letFramesPassUntilStill } from "../../helpers/animation-frame.js";
 import { bridgeWrapper } from "../../helpers/app/frame-fixtures.js";
 import { renderSettled } from "../../helpers/app/harness.js";
 import { settleFrames } from "./windowed/reply.js";
+import { toolOutputEventAt } from "./colored-output-event.js";
 
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -74,8 +74,6 @@ export const COMPOSER_TEXT = "Composer below the transcript";
 const CALLS_PER_RUN = 10;
 /** A run's events: it starts running, makes its calls, and completes. */
 const EVENTS_PER_RUN = CALLS_PER_RUN + 2;
-/** The length a tool call's unread body is counted at. */
-const TOOL_BODY_LENGTH = 64;
 /** Longer than the pause that ends one scroll gesture, so each wheel step admits on its own. */
 const GESTURE_PAUSE_MS = 200;
 /** The frames the list holds still for once a gesture's scroll has been heard and drawn. */
@@ -255,15 +253,16 @@ function toolRunEventAt(index: number): ProjectedSessionEvent {
       },
     };
   }
+  // The opening page and every history read carry the same result, so a row read back from
+  // history keeps the height the reader saw it at.
+  const result = toolOutputEventAt(index, `Processed file ${String(callIndex)}`);
   return {
+    ...result,
     ...common,
-    kind: "agent.toolCall.invoked",
     payload: {
-      sessionId: PAGED_SESSION_ID,
+      ...result.payload,
       runId,
       toolName: `tool_${String(callIndex)}`,
-      toolCallId: `call-${String(callIndex)}`,
-      [CONTENT_LENGTH_PAYLOAD_KEY]: TOOL_BODY_LENGTH,
     },
   };
 }

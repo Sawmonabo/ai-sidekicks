@@ -11,6 +11,7 @@ import { SESSION_ID, transcriptFixtureStreamCursor } from "../logs.test-support.
 import { RunCallWindows, runWindowEdgeKey, type RunWindowMeasure } from "../runs/call-window.js";
 import { longRunEvents, onlyRunGroupOf } from "../runs/call-window.test-support.js";
 import { runGroupHeadingOf } from "../runs/heading.js";
+import { rowSourceSpanReader } from "../window/row-sources.js";
 import { TranscriptWindowDerivation } from "../window/transcript-window.js";
 import { keptEventCursors } from "./kept-events.js";
 import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
@@ -48,7 +49,56 @@ function storeHolding(events: readonly ProjectedSessionEvent[]): SessionStore {
 }
 
 describe("letting go of the calls a long run's window leaves out", () => {
-  it("keeps the header's entries and both edges' counts, through the release and read-back", () => {
+  it("keeps overlapping calls counted once and settled whichever end of the run it releases", () => {
+    const events = longRunEvents(4).map((event, index) => ({
+      ...event,
+      kind:
+        index < 2 ? event.kind : index === 2 ? "agent.toolCall.failed" : "agent.toolCall.completed",
+      payload: { ...event.payload, toolWord: "Read", toolCallId: String(index % 2) },
+    }));
+    const measure = { screenHeightPx: () => 1, rowHeightPx: () => 10 };
+    for (const held of [0, 1]) {
+      const store = storeHolding(events);
+      const derivation = new TranscriptWindowDerivation();
+      const derive = () =>
+        derivation.derive(
+          store.snapshot().transcript,
+          store.snapshot().partitions.run,
+          fixtureMessageContext,
+        );
+      const model = derive();
+      const group = onlyRunGroupOf(model);
+      const windows = new RunCallWindows();
+      if (held === 0) windows.openStretch(group, "earlier", measure);
+      const drawn = new RunGroupFold().fold(model, new Set(), {
+        windows,
+        measureOf: () => measure,
+        moveCount: 0,
+      });
+      const sources = { unfurledWindow: model, transcriptWindow: drawn };
+      const opening = events[held]!;
+      const result = events[held + 2]!;
+      expect(rowSourceSpanReader(sources)(opening.id)?.last.cursor).toBe(result.cursor);
+      const kept = keptEventCursors([], drawn.viewportRows, {
+        ...sources,
+        log: events,
+        callWindowOf: (key) => windows.resolvedWindowOf(key),
+      })!;
+      store.releaseOutside(kept.firstKeptCursor, kept.lastKeptCursor, kept.releasedBetween);
+      const released = derive();
+      const remaining = onlyRunGroupOf(released);
+      expect(remaining.drawnRowPositions.map((position) => remaining.rowIds[position])).toEqual([
+        opening.id,
+      ]);
+      expect(released.rowsByKey.get(opening.id)?.toolResult?.id).toBe(result.id);
+      expect(runGroupHeadingOf(remaining)).toEqual(runGroupHeadingOf(group));
+      expect(held === 0 ? remaining.releasedLater?.count : remaining.releasedEarlier?.count).toBe(
+        1,
+      );
+    }
+  });
+
+  it("keeps the header's tool counts and both edges' counts, through the release and read-back", () => {
     const events = runBetweenMessages(RUN_EVENT_COUNT);
     const store = storeHolding(events);
     const derivation = new TranscriptWindowDerivation();
@@ -63,7 +113,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
       const runGroup = onlyRunGroupOf(derive());
       const window = windows.windowOf(runGroup, MEASURE);
       return {
-        entries: runGroupHeadingOf(runGroup).entryCount,
+        tools: runGroupHeadingOf(runGroup).tools,
         earlier: window.earlierCount,
         later: window.laterCount,
         releasedEarlier: runGroup.releasedEarlier?.count,
@@ -122,7 +172,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
     const [earlierStretch, laterStretch] = store.snapshot().releasedStretches;
     pageInside(earlierStretch!, "backward", 30);
     const partly = figures();
-    expect(partly).toMatchObject({ entries: before.entries, earlier: before.earlier });
+    expect(partly).toMatchObject({ tools: before.tools, earlier: before.earlier });
     expect(partly.releasedEarlier).toBeLessThan(before.earlier);
     pageInside(store.snapshot().releasedStretches[0]!, "backward", RUN_EVENT_COUNT);
     pageInside(laterStretch!, "forward", RUN_EVENT_COUNT);
@@ -157,7 +207,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
         moveCount: 0,
       });
       return {
-        entries: runGroupHeadingOf(runGroup).entryCount,
+        tools: runGroupHeadingOf(runGroup).tools,
         rows: drawn.viewportRows.map((row) =>
           row.key === runGroup.key
             ? "header"
@@ -184,7 +234,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
 
     // The notice still stands under the header, the five calls counted past the earlier edge.
     expect(drawnKeys()).toEqual({
-      entries: before.entries,
+      tools: before.tools,
       rows: [message!.id, "header", "earlier", ...runEvents.slice(6).map((event) => event.id)],
     });
   });

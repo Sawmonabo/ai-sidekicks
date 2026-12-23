@@ -70,9 +70,8 @@ describe("a whole row's copied text", () => {
       }),
       content: { status: "unavailable", reason: "absent" },
     } as const;
-    // The heading reads its result from the stored body, as the card's does.
-    expect((await readRowText(toolRow.id, sourcesHolding(toolRow, "expanded")))?.text).toMatch(
-      /\nread_file Body unavailable\n/,
+    expect((await readRowText(toolRow.id, sourcesHolding(toolRow, "expanded")))?.text).toBe(
+      `read_file\n${UNAVAILABLE_BODY_TITLE}`,
     );
     const emptyReply = {
       ...sampleRunRow({ id: "event-04", type: "agent.message.sent" }),
@@ -108,6 +107,6 @@ describe("a whole row's copied text", () => {
     const text = part?.text ?? "";
     const output = lines.join("\n");
     expect(text.slice(-output.length - 1)).toBe(`\n${output}`);
-    expect(text.slice(0, -output.length - 1)).toMatch(/\nrun_tests[^\n]*$/u);
+    expect(text.slice(0, -output.length - 1)).toBe("run_tests");
   });
 });

@@ -111,7 +111,11 @@ async function typeLongDraft(size: { width: number; height: number }): Promise<L
 
 async function typePastTheCap(line: HTMLTextAreaElement): Promise<void> {
   line.focus();
-  await press("line{Shift>}{Enter}{/Shift}".repeat(TYPED_LINE_COUNT - 1) + "last");
+  // Flush each line's input and selection changes before starting the next one.
+  for (let i = 1; i < TYPED_LINE_COUNT; i += 1) {
+    await press("line{Shift>}{Enter}{/Shift}");
+  }
+  await press("last");
   expect(line.value.split("\n")).toHaveLength(TYPED_LINE_COUNT);
 }
 

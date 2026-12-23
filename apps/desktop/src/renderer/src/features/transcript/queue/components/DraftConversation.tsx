@@ -2,12 +2,10 @@ import { useSyncExternalStore } from "react";
 
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
-import {
-  TranscriptRowLayout,
-  hueStepOf,
-} from "../../components/TranscriptRowLayout/TranscriptRowLayout.js";
+import { TranscriptRowLayout } from "../../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { SystemMessage } from "../../system-messages/components/SystemMessage.js";
 import { EmptyTranscript } from "../../viewport/components/EmptyTranscript.js";
+import { UserMessageBubble } from "../../rows/UserMessageBubble.js";
 import { MessageFiles } from "./MessageFiles.js";
 import "./DraftConversation.css";
 
@@ -43,14 +41,15 @@ export function DraftConversation({
         ) : (
           <TranscriptRowLayout
             key={entry.key}
-            agentHueStep={hueStepOf(undefined)}
             occurredAtIso={entry.sentAt}
             authorLabel="You"
+            timePlacement="footer-end"
           >
-            <div className="meridian-transcript-draft__message">
-              {entry.content}
-              <MessageFiles files={entry.files} />
-            </div>
+            <UserMessageBubble isWaiting files={<MessageFiles files={entry.files} />}>
+              {entry.content ? (
+                <div className="meridian-transcript-draft__message">{entry.content}</div>
+              ) : null}
+            </UserMessageBubble>
           </TranscriptRowLayout>
         ),
       )}

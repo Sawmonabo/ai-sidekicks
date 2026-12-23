@@ -10,6 +10,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { FilePathRef } from "#shared/preload-api.js";
+import { draftLineIn } from "../../draft-line/caret.js";
 import {
   type ComposerStaging,
   NOTHING_STAGING,
@@ -69,10 +70,12 @@ export function useComposerStaging(
     if (staging === undefined) {
       return;
     }
+    // The native picker hands keyboard focus back to the control that had it on entry.
+    if (region.current) draftLineIn(region.current)?.focus({ preventScroll: true });
     staging.choose(
       async () => (await bridge.native.showOpenDialog({ purpose: "attachFiles" })).refs,
     );
-  }, [bridge, staging]);
+  }, [bridge, staging, region]);
   return staging === undefined ? undefined : { staging, snapshot, isDraggingFiles, pickFiles };
 }
 

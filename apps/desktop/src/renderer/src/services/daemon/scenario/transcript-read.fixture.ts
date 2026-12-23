@@ -61,12 +61,12 @@ import {
   type TranscriptRunBeat,
 } from "@ai-sidekicks/contracts/transcript/run-facts";
 
-import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { mergeStandingEvents } from "#renderer/store/session/standing-events.js";
 import type { ScenarioEngine } from "../engine.fixture.js";
 import { composeScenarioEventEnvelope } from "../event/envelope.fixture.js";
+import type { DeliveredScenarioEvent } from "../session/log.fixture.js";
 import type { ScenarioRefusalEnvelope } from "./reply.fixture.js";
 import { ScenarioTurnAttribution } from "./turn-attribution.fixture.js";
 
@@ -80,10 +80,9 @@ export function readScenarioTranscript(engine: ScenarioEngine, request: unknown)
     request,
   );
   const log = engine.deliveredEvents();
-  const storedBodies = storedBodiesOf(engine);
   const pageLimit = limit ?? TRANSCRIPT_READ_LIMIT_MAX;
   if (aroundCursor !== undefined) {
-    return readAround(log, storedBodies, aroundCursor, pageLimit);
+    return readAround(log, aroundCursor, pageLimit);
   }
   const head = log.at(-1)?.sequence ?? START_OF_LOG_POSITION;
   const afterPosition =
@@ -91,9 +90,9 @@ export function readScenarioTranscript(engine: ScenarioEngine, request: unknown)
   const beforePosition =
     beforeCursor === undefined ? undefined : positionWithin(beforeCursor, head);
   if (beforePosition !== undefined && afterCursor === undefined) {
-    return readBackward(log, storedBodies, beforePosition, pageLimit);
+    return readBackward(log, beforePosition, pageLimit);
   }
-  return readForward(log, storedBodies, afterPosition, beforePosition, pageLimit);
+  return readForward(log, afterPosition, beforePosition, pageLimit);
 }
 
 /**
@@ -140,7 +139,7 @@ export function readScenarioTranscriptBody(engine: ScenarioEngine, request: unkn
     throw refusal;
   }
   try {
-    return storedBodyContentOf(event.payload, storedBodiesOf(engine).get(rowId), offset);
+    return storedBodyContentOf(event.payload, event.storedBody?.body, offset);
   } catch (error: unknown) {
     if (!(error instanceof BodyReadOffsetRefusedError)) {
       throw error;
@@ -173,19 +172,6 @@ export function withDeliveredLog(engine: ScenarioEngine, record: unknown): unkno
   };
 }
 
-/** The body each scripted event stores, by event id. */
-function storedBodiesOf(engine: ScenarioEngine): StoredBodies {
-  const storedBodies = new Map<string, string>();
-  for (const beat of engine.scenario.beats) {
-    if (beat.storedBody !== undefined) {
-      storedBodies.set(beat.event.id, beat.storedBody);
-    }
-  }
-  return storedBodies;
-}
-
-type StoredBodies = ReadonlyMap<string, string>;
-
 /** The refusal for a row the session's log does not hold. */
 const TRANSCRIPT_ROW_NOT_FOUND_CODE = "transcript.row.notFound" satisfies RefusalCode;
 
@@ -204,8 +190,7 @@ function joinedThroughOf(log: readonly ProjectedSessionEvent[]): string | undefi
 
 /** The oldest rows after `afterPosition`, up to `beforePosition` when one bounds the window. */
 function readForward(
-  log: readonly ProjectedSessionEvent[],
-  storedBodies: StoredBodies,
+  log: readonly DeliveredScenarioEvent[],
   afterPosition: number,
   beforePosition: number | undefined,
   limit: number,
@@ -215,7 +200,7 @@ function readForward(
     .slice(0, limit + 1)
     .filter((event) => beforePosition === undefined || event.sequence <= beforePosition);
   const stretch = candidates.slice(0, limit);
-  const rows = rowsOf(log, storedBodies, stretch);
+  const rows = rowsOf(log, stretch);
   const stretchRuns = servedRunFactsOf(runBeatsOf(log), runIdsNamedBy(rows));
   // Counted from the oldest end, so a budget cut keeps the rows nearest `afterCursor`.
   const pageCount = countEntriesFittingOneFrame(rows, limit, rowBudgetBeside(stretchRuns));
@@ -234,14 +219,13 @@ function readForward(
 
 /** The newest rows at or below `beforePosition`, returned oldest first. */
 function readBackward(
-  log: readonly ProjectedSessionEvent[],
-  storedBodies: StoredBodies,
+  log: readonly DeliveredScenarioEvent[],
   beforePosition: number,
   limit: number,
 ): unknown {
   const candidates = log.filter((event) => event.sequence <= beforePosition).slice(-(limit + 1));
   const stretch = candidates.slice(-limit);
-  const rows = rowsOf(log, storedBodies, stretch);
+  const rows = rowsOf(log, stretch);
   const stretchRuns = servedRunFactsOf(runBeatsOf(log), runIdsNamedBy(rows));
   // Counted from the newest end, so a budget cut drops the rows farthest from the cursor.
   const pageCount = countEntriesFittingOneFrame(
@@ -277,8 +261,7 @@ function readBackward(
  * never the row itself. The page continues toward the start as a backward page does.
  */
 function readAround(
-  log: readonly ProjectedSessionEvent[],
-  storedBodies: StoredBodies,
+  log: readonly DeliveredScenarioEvent[],
   aroundCursor: EventCursor,
   limit: number,
 ): unknown {
@@ -294,7 +277,7 @@ function readAround(
   const laterLimit = limit - 1 - earlierLimit;
   const earlierStart = Math.max(0, anchorIndex - earlierLimit);
   const stretch = log.slice(earlierStart, anchorIndex + 1 + laterLimit);
-  const rows = rowsOf(log, storedBodies, stretch);
+  const rows = rowsOf(log, stretch);
   const stretchRuns = servedRunFactsOf(runBeatsOf(log), runIdsNamedBy(rows));
   const anchorAt = anchorIndex - earlierStart;
   // Nearest first: the anchor, then one row after and one before in turn.
@@ -386,20 +369,16 @@ function decodedPosition(cursor: EventCursor): number | undefined {
  */
 function rowsOf(
   log: readonly ProjectedSessionEvent[],
-  storedBodies: StoredBodies,
-  stretch: readonly ProjectedSessionEvent[],
+  stretch: readonly DeliveredScenarioEvent[],
 ): readonly Readonly<Record<string, unknown>>[] {
   const attribution = new ScenarioTurnAttribution(() => log);
-  return stretch.map((event) =>
-    rowOf(event, attribution.attribute(event), storedBodies.get(event.id)),
-  );
+  return stretch.map((event) => rowOf(event, attribution.attribute(event)));
 }
 
 /** One delivered event as the daemon projects it into a row: general, run or rollback boundary. */
 function rowOf(
-  event: ProjectedSessionEvent,
+  event: DeliveredScenarioEvent,
   runStamp: TranscriptRunStamp | undefined,
-  storedBody: string | undefined,
 ): Readonly<Record<string, unknown>> {
   const category = SESSION_EVENT_CATEGORY_BY_TYPE.get(event.kind as SessionEventType);
   const common = {
@@ -412,12 +391,7 @@ function rowOf(
     timestamp: event.occurredAt,
     ...(event.actorId === undefined ? {} : { actor: event.actorId }),
     payload: event.payload ?? {},
-    content: transcriptRowContentOf(
-      event.payload,
-      storedBody === undefined
-        ? undefined
-        : { byteLength: measureUtf8ByteLength(storedBody), body: storedBody },
-    ),
+    content: transcriptRowContentOf(event.payload, event.storedBody),
   };
   if (runStamp === undefined) {
     return { ...common, kind: "general" };

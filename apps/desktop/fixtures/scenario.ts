@@ -20,10 +20,7 @@ import type {
 export interface ScenarioBeat {
   readonly atMs: number;
   readonly event: ProjectedSessionEvent;
-  /**
-   * The body the daemon stores beside the event, which a read returns with the event's row and
-   * the stream never carries.
-   */
+  /** The complete body the session stream and transcript reads share, outside the event payload. */
   readonly storedBody?: string;
 }
 
@@ -53,7 +50,7 @@ export interface Scenario {
   readonly sessionId: string;
   readonly beats: readonly ScenarioBeat[];
   readonly replies: readonly ScenarioReply[];
-  /** The frames machine streams open with, where the daemon sends one first. */
+  /** The frames streams open with, where the daemon sends one first. */
   readonly openingNotices?: readonly ScenarioOpeningNotice[];
   /** The session's shells, in tab order; a scenario with none lists nothing. */
   readonly shells?: readonly ScenarioShell[];

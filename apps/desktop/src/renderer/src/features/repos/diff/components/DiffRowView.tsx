@@ -2,7 +2,12 @@ import { memo, useSyncExternalStore } from "react";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { diffFileChangeNotes, diffFileUnshownReason, type DiffViewMode } from "../model.js";
+import {
+  diffFileChangeCounts,
+  diffFileChangeNotes,
+  diffFileUnshownReason,
+  type DiffViewMode,
+} from "../model.js";
 import type { DiffRow } from "../rows/model.js";
 import type { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
@@ -77,9 +82,10 @@ export const DiffRowView: React.MemoExoticComponent<
 
   if (row.kind === "file-header") {
     const file = index.model.files[row.fileIndex];
-    // What happened to the file. A rename-only or mode-only file has no hunks, so in Review this
-    // row is the only place its change appears; the flow draws a header only for a file with no
-    // lines, and writes its notes where its lines would be instead (`InlineDiffBlock.tsx`).
+    // In the flow, files without lines carry notes beneath their headers. Multi-file patches
+    // keep the counts beside each name to distinguish them from the call's totals.
+    const counts =
+      props.look === "flow" && file?.hunks.length ? diffFileChangeCounts(file) : undefined;
     const changeNotes =
       file === undefined || props.look === "flow" ? [] : diffFileChangeNotes(file, "header");
     return (
@@ -97,6 +103,12 @@ export const DiffRowView: React.MemoExoticComponent<
             <>
               <Glyph name="diff" size={GLYPH_SIZE_ROW} />
               {file?.path ?? ""}
+              {counts ? (
+                <span className="meridian-repos-flow__counts">
+                  <span>+{formatCount(counts.insertions)}</span>{" "}
+                  <span>−{formatCount(counts.deletions)}</span>
+                </span>
+              ) : null}
             </>
           )}
           {file?.stepName === undefined ? null : <DiffStepMark stepName={file.stepName} />}

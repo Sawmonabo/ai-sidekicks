@@ -1,6 +1,7 @@
 // The events of the log one row of a window is drawn from: a run group's header from every event of
 // its stretch, the ones the store let go included, a reply's foot from every row of the reply, and
-// a child run's summary from the child's own rows; any other row from its own event.
+// a child run's summary from the child's own rows. A tool call includes the later events drawn
+// on its opening.
 
 import { type TranscriptWindowModel } from "./transcript-window.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
@@ -25,10 +26,11 @@ export interface RowSourceSpan {
 /**
  * Reads a window row's key as the span of events it is drawn from, or `undefined` for a key the
  * log no longer carries. A run group's header spans its whole stretch, past the rows the store let
- * go at either end. Each child run's span is gathered once, on the first key that asks for one.
+ * go at either end. A release keeps a tool's later events individually, outside the row's span.
  */
 export function rowSourceSpanReader(
   sources: RowSourceWindows,
+  purpose: "copy" | "release" = "copy",
 ): (rowKey: string) => RowSourceSpan | undefined {
   const { unfurledWindow, transcriptWindow } = sources;
   let spanByRunId: ReadonlyMap<string, RowSourceSpan> | undefined;
@@ -64,6 +66,12 @@ export function rowSourceSpanReader(
         : undefined;
     return widestSpan([
       { first: row, last: row },
+      ...(purpose === "copy" && row.toolSourceIds
+        ? Object.values(row.toolSourceIds).flatMap((id) => {
+            const source = unfurledWindow.rowsByKey.get(id);
+            return source === undefined ? [] : [{ first: source, last: source }];
+          })
+        : []),
       ...replyRows.map((replyRow) => ({ first: replyRow, last: replyRow })),
       ...(childRun === undefined ? [] : [childRun]),
     ]);

@@ -9,10 +9,11 @@ import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/
 import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
+import { BoundChordHint, ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
+import { SettingsSearchField } from "../../components/SettingsSearchField.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
 import { CHORDS_HEADING, KEYBOARD_CONTROLS } from "./controls.js";
 import { KeybindingRowBody } from "./components/KeybindingRowBody.js";
@@ -23,9 +24,6 @@ import {
   type AppliedChordRecording,
   type KeybindingRow,
 } from "./keybinding-map.js";
-
-/** The filter field's id, so its label points at it rather than wrapping it. */
-const FILTER_FIELD_ID = "meridian-keyboard-filter";
 
 /** The shortcuts a person can change and the outcome of the latest change. */
 export function KeyboardPage(): ReactNode {
@@ -127,39 +125,31 @@ export function KeyboardPage(): ReactNode {
     <div className="meridian-settings-page">
       <section className="meridian-settings-page__block" aria-label={CHORDS_HEADING}>
         <div
-          className="meridian-keymap__filter meridian-form__field"
+          className="meridian-keymap__filter"
           {...settingsControlAnchor(KEYBOARD_CONTROLS.shortcutSearch)}
         >
-          <label className="meridian-visually-hidden" htmlFor={FILTER_FIELD_ID}>
-            {KEYBOARD_CONTROLS.shortcutSearch.label}
-          </label>
-          <input
-            id={FILTER_FIELD_ID}
-            className="meridian-form__input"
-            type="text"
-            value={query}
-            spellCheck={false}
-            autoComplete="off"
-            placeholder={KEYBOARD_CONTROLS.shortcutSearch.label}
-            onChange={(event) => {
-              setQuery(event.target.value);
-            }}
+          <SettingsSearchField
+            label={KEYBOARD_CONTROLS.shortcutSearch.label}
+            query={query}
+            onQueryChange={setQuery}
           />
         </div>
-        <p className="meridian-settings-page__row-description">
-          Press Rebind on a row and then the chord to use. Escape leaves the chord alone, and
-          Backspace or Delete leaves that act with no chord at all. The rest of the keyboard stops
-          answering while a chord is being recorded.
-        </p>
-        <p className="meridian-settings-page__row-description">
-          In the terminal, keys with {mac ? "⌘" : "Ctrl+Shift"} act here. Everything else goes to
-          the program.
-        </p>
+        <div className="meridian-keymap__instructions">
+          <p className="meridian-settings-page__row-description">
+            Press Rebind on a row and then the chord to use. Escape leaves the chord alone, and
+            Backspace or Delete leaves that act with no chord at all. The rest of the keyboard stops
+            answering while a chord is being recorded.
+          </p>
+          <p className="meridian-settings-page__row-description">
+            In the terminal, keys with {mac ? "⌘" : "Ctrl+Shift"} act here. Everything else goes to
+            the program.
+          </p>
+        </div>
         {rows.length > 0 && visibleRows.length === 0 ? (
-          <Nothing kind="empty" placement="block" title="No shortcut matches that." />
+          <p className="meridian-keymap__empty">No shortcut matches that.</p>
         ) : (
           [...new Set(visibleRows.map((row) => row.group))].map((group) => (
-            <section key={group} aria-label={group}>
+            <section key={group} className="meridian-keymap__group" aria-label={group}>
               <h3 className="meridian-settings-page__section-head">{group}</h3>
               <ul className="meridian-keymap">
                 {visibleRows
@@ -191,7 +181,7 @@ export function KeyboardPage(): ReactNode {
             </section>
           ))
         )}
-        <p className="meridian-settings-page__row-description">
+        <p className="meridian-keymap__note meridian-settings-page__row-description">
           Claude Code and Codex keep their own keys. In the terminal, type /keybindings or /keymap
           to change them.
         </p>
@@ -213,11 +203,17 @@ export function KeyboardPage(): ReactNode {
           detail={`${titleOf(commandId)} kept its shipped chord. ${refusal.detail}`}
         />
       ))}
-      <section className="meridian-settings-page__block">
+      <section className="meridian-keymap__system">
         <h3 className="meridian-settings-page__section-head">Keys this page does not hold</h3>
         <p className="meridian-settings-page__row-description">
-          {mac ? "⌘W" : "Ctrl+W"} closes the focused session view. When it is the only view, it
-          closes the window.{mac ? null : " Alt+F4 closes the window."}
+          <BoundChordHint commandId="window.close" /> closes the focused session view. When it is
+          the only view, it closes the window.
+          {mac ? null : (
+            <>
+              {" "}
+              <ChordHint chord="Alt+F4" /> closes the window.
+            </>
+          )}
         </p>
       </section>
     </div>

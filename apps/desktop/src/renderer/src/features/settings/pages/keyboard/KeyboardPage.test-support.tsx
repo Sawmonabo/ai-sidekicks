@@ -25,13 +25,8 @@ const TEST_COMMAND_IDS = [
   "bridge.checkForUpdates",
 ] as const;
 
-/**
- * A chord no platform reads differently.
- *
- * `$mod` resolves against the host; `Alt` is the same key everywhere, and the seam is under
- * test, not the modifier.
- */
-export const RECORDED_PRESS = { key: "F8", code: "F8", altKey: true } as const;
+/** Shift works across hosts. Happy DOM reports Alt as AltGraph too. */
+export const RECORDED_PRESS = { key: "F8", code: "F8", shiftKey: true } as const;
 
 /** Render the keyboard page under the announcer it needs. */
 export function renderKeyboardPage(): ReturnType<typeof render> {
@@ -55,9 +50,7 @@ export function rowOf(container: HTMLElement, title: string): HTMLElement {
 
 /** The recorder button on one row, by the name it carries resting or armed. */
 export function recorderOf(container: HTMLElement, title: string): HTMLElement {
-  return within(rowOf(container, title)).getByRole("button", {
-    name: (name) => name === `Rebind ${title}` || name === `Press a chord for ${title}`,
-  });
+  return within(rowOf(container, title)).getByRole("button", { name: `Rebind ${title}` });
 }
 
 /** Arm the recorder on a row and press one chord into it. */

@@ -8,6 +8,7 @@ import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { UpdateReading } from "#renderer/store/update/reading.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import {
   lastCheckedLine,
   UPDATE_FAILED_DETAIL,
@@ -79,8 +80,8 @@ export function UpdateReadOut(props: {
   const line = <FigureSentence parts={updateStateLine(state, props.runningVersion, clockLocale)} />;
   if (state.status === "downloading") {
     return (
-      <div className="meridian-settings-page__state">
-        <label className="meridian-settings-page__progress-label" htmlFor={progressId}>
+      <>
+        <label htmlFor={progressId}>
           {line} <WirePercentFigure percent={state.percent} />
         </label>
         <progress
@@ -90,7 +91,7 @@ export function UpdateReadOut(props: {
           value={state.percent}
         />
         {path}
-      </div>
+      </>
     );
   }
   const isBusy = state.status === "checking" || state.status === "verifying";
@@ -115,18 +116,20 @@ function UpdatePath(props: {
 }): React.JSX.Element {
   const currentIndex = UPDATE_PATH_STEPS.indexOf(props.currentStep);
   return (
-    <ol className="meridian-settings-page__update-path">
+    <ol className="meridian-settings-updates__path">
       {UPDATE_PATH_STEPS.map((step, index) => {
         const progress = index < currentIndex ? "done" : index === currentIndex ? "now" : "todo";
         return (
           <li
             key={step}
-            className="meridian-settings-page__update-step"
+            className="meridian-settings-updates__step"
             data-progress={progress}
             aria-current={progress === "now" ? "step" : undefined}
           >
-            {progress === "done" ? <Glyph name="check" /> : null}
-            {step}
+            <span className="meridian-settings-updates__label">
+              {progress === "done" ? <Glyph name="check" size={GLYPH_SIZE_ROW} /> : null}
+              {step}
+            </span>
           </li>
         );
       })}

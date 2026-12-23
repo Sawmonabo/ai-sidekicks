@@ -18,6 +18,11 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/run/events";
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
+import type {
+  ApprovalRequestedPayload,
+  ApprovalResolvedPayload,
+  ApprovalReviewerDeniedPayload,
+} from "@ai-sidekicks/contracts/approval";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
 import {
@@ -38,7 +43,7 @@ import {
 import { type SystemMessageContext } from "../system-messages/kinds.js";
 import { type ViewportRow } from "../viewport/snapshot.js";
 import { PublishedKeyedList } from "./published-keyed-list.js";
-import { SessionToolRows } from "./session-tools.js";
+import { callKey, SessionToolRows } from "./session-tools.js";
 import { ReplyIndex } from "./reply-rows.js";
 import { appendedStretchOf } from "./row-positions.js";
 import { hasSameMembers } from "./row-retention.js";
@@ -186,11 +191,14 @@ class WindowAccumulation {
     (systemMessage) => systemMessage,
   );
   readonly #childRunIndex = new ChildRunIndex();
-  readonly #sessionTools = new SessionToolRows(this.#rows);
+  readonly #sessionTools = new SessionToolRows(this.#rows, (position, row, source) =>
+    this.#updateCall(position, row, source),
+  );
   readonly #questions = new Map<string, number>();
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
   readonly #callOpenings = new Map<string, number>();
+  readonly #callByApproval = new Map<string, { position: number; requestEventId: string }>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
   /** The superseded set this stretch is adding to, copied from the published one on first need. */
@@ -243,7 +251,7 @@ class WindowAccumulation {
           (contextChanged && this.#classifier.recognizes(projected)))
           ? { ...projected }
           : projected;
-      this.#admitRow(row, messageContext);
+      this.#admitRow(row, messageContext, previous?.rowsByKey.get(row.id));
       admittedRows.push(row);
     }
     if (previous !== undefined) {
@@ -257,9 +265,15 @@ class WindowAccumulation {
       this.#replyIndex.retainRowLists(previous.replyRowIdsByFootRowId);
     }
     const runGroupKeyByRowId = this.#runGroupIndex.runGroupKeyByRowId();
-    this.#viewportRows = admittedRows.map((row) =>
-      identityOf(row, runGroupKeyByRowId.get(row.id), previousIdentityByKey.get(row.id)),
-    );
+    this.#viewportRows = admittedRows.map((row, position) => {
+      // A later event may have paired a result or decision with this row after projection.
+      const joined = this.#rows.at(position)!;
+      if (previous !== undefined && joined !== row) {
+        const retained = retain(joined);
+        if (retained !== joined) this.#rows.set(position, retained);
+      }
+      return identityOf(row, runGroupKeyByRowId.get(row.id), previousIdentityByKey.get(row.id));
+    });
     return this.#publish(undefined);
   }
 
@@ -309,9 +323,16 @@ class WindowAccumulation {
   #admitRow(
     projected: ProjectedTranscriptRow,
     messageContext: SystemMessageContext,
+    previous?: ProjectedTranscriptRow,
   ): string | undefined {
     this.#pairQuestion(projected);
-    const row = this.#pairCommand(this.#sessionTools.admit(this.#pairWorkflow(projected)));
+    this.#pairToolDecision(projected);
+    let row = this.#pairCommand(this.#sessionTools.admit(this.#pairWorkflow(projected)));
+    // Parallel calls can finish after the first opening the window still holds. Its released
+    // neighbor already counts once at the edge, so its retained result must not draw again.
+    if (previous?.hasToolOpening && !row.hasToolOpening) row = { ...row, hasToolOpening: true };
+    if (previous?.hasSessionOpening && !row.hasSessionOpening)
+      row = { ...row, hasSessionOpening: true };
     const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.
@@ -413,6 +434,65 @@ class WindowAccumulation {
     return row;
   }
 
+  // Only the request names the held call. A reviewer block names the opening event directly.
+  #pairToolDecision(row: ProjectedTranscriptRow): void {
+    if (row.type === "approval.requested" && row.kind === "run") {
+      const request = row.payload as unknown as ApprovalRequestedPayload;
+      if (request.toolCallId === undefined) return;
+      const position = this.#callOpenings.get(callKey(row, row.runId, request.toolCallId));
+      if (position !== undefined)
+        this.#callByApproval.set(request.approvalRequestId, { position, requestEventId: row.id });
+      return;
+    }
+    if (row.type === "approval.reviewer.denied") {
+      const block = projectedPayload(row) as unknown as ApprovalReviewerDeniedPayload;
+      if (block.eventId === undefined) return;
+      const position = this.#rows.positionOf(block.eventId);
+      if (position !== undefined) {
+        this.#updateCall(
+          position,
+          {
+            ...this.#rows.at(position)!,
+            toolDecision: { kind: "blocked", reason: block.reason },
+          },
+          row,
+        );
+      }
+      return;
+    }
+    if (
+      row.type !== "approval.rejected" &&
+      row.type !== "approval.approved" &&
+      row.type !== "approval.canceled"
+    )
+      return;
+    const answer = projectedPayload(row);
+    const requestId = answer["approvalRequestId"] as string;
+    const call = this.#callByApproval.get(requestId);
+    this.#callByApproval.delete(requestId);
+    if (call !== undefined && row.type === "approval.rejected") {
+      const { declineReason } = answer as unknown as ApprovalResolvedPayload;
+      const opening = this.#rows.at(call.position)!;
+      this.#updateCall(
+        call.position,
+        {
+          ...opening,
+          toolSourceIds: { ...opening.toolSourceIds, "approval.requested": call.requestEventId },
+          toolDecision: { kind: "declined", reason: declineReason },
+        },
+        row,
+      );
+    }
+  }
+
+  #updateCall(position: number, row: ProjectedTranscriptRow, source: ProjectedTranscriptRow): void {
+    this.#runGroupIndex.updateCall(this.#rows.at(position)!, row);
+    this.#rows.set(position, {
+      ...row,
+      toolSourceIds: { ...row.toolSourceIds, [source.type]: source.id },
+    });
+  }
+
   // A command can outlive the tool result and the turn. Its own ending freezes the opening's
   // timer. A late ending names its original epoch, so it cannot settle a rerun of that call.
   #pairCommand(row: ProjectedTranscriptRow): ProjectedTranscriptRow {
@@ -426,7 +506,7 @@ class WindowAccumulation {
       return row;
     const callId = transcriptToolCallIdOf(row.category, row.payload);
     if (callId === undefined) return row;
-    const key = `${row.runId}:${row.epoch}:${callId}`;
+    const key = callKey(row, row.runId, callId);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
       this.#callOpenings.set(key, this.#rows.length);
       return row;
@@ -446,22 +526,24 @@ class WindowAccumulation {
     const payload = command ? prior?.payload : (row.payload as unknown as ToolActivityPayload);
     const keepOutput =
       prior !== undefined &&
-      (command
-        ? !hasToolBody(row)
-        : opening.commandEnd !== undefined && opening.content !== undefined);
+      (command ? !hasToolBody(row) : opening.commandEnd !== undefined && hasToolBody(opening));
     const { content, ...header } = opening;
     const output = keepOutput ? content : row.content;
-    this.#rows.set(position, {
-      ...header,
-      ...(ending === undefined ? {} : { commandEnd: ending }),
-      ...(output === undefined ? {} : { content: output }),
-      toolResult: {
-        id: keepOutput ? prior.id : row.id,
-        payload,
-        failed: row.type === "agent.toolCall.failed" || prior?.failed === true,
-        arguments: prior ? prior.arguments : content,
+    this.#updateCall(
+      position,
+      {
+        ...header,
+        ...(ending === undefined ? {} : { commandEnd: ending }),
+        ...(output === undefined ? {} : { content: output }),
+        toolResult: {
+          id: keepOutput ? prior.id : row.id,
+          payload,
+          failed: row.type === "agent.toolCall.failed" || prior?.failed === true,
+          arguments: prior ? prior.arguments : content,
+        },
       },
-    });
+      row,
+    );
     if (payload && ending) this.#callOpenings.delete(key);
     return { ...row, hasToolOpening: true };
   }

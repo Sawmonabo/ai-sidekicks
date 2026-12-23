@@ -1,149 +1,38 @@
-/*
- * A transcript row is a flush-left line drawn as a three-column grid: the 2 px edge, a fixed
- * gutter, one measure. The edge spans both grid rows so a footer leaves no gap in the
- * attribution. Hand-authored composition; every value comes from the generated `meridian.css`
- * as a custom property.
- */
 .meridian-transcript-row-layout {
-  display: grid;
-  grid-template-areas:
-    "edge gutter body"
-    "edge gutter footer";
-  grid-template-columns: var(--meridian-leading-edge) minmax(0, 16ch) minmax(0, 1fr);
-  column-gap: var(--meridian-space-3);
-  /* Half the one gap between rows above and below, so two rows sit one gap apart. */
-  padding-block: calc(var(--meridian-transcript-row-gap) / 2);
-  padding-inline-end: var(--meridian-space-4);
-  transition: background-color var(--meridian-motion-quick) var(--meridian-ease-settle);
-}
-
-.meridian-transcript-row-layout:hover {
-  background: var(--meridian-surface-sunken);
-}
-
-.meridian-transcript-row-layout__edge {
-  grid-area: edge;
-  border-radius: 1px;
-  background: var(--meridian-row-hue);
-}
-
-/* No agent owns this row, so the edge reads as a boundary: dimmed, never colored. */
-.meridian-transcript-row-layout--unattributed .meridian-transcript-row-layout__edge {
-  opacity: 0.6;
-}
-
-.meridian-transcript-row-layout__gutter {
-  display: flex;
-  grid-area: gutter;
-  flex-direction: column;
-  gap: 2px;
   min-inline-size: 0;
-}
-
-.meridian-transcript-row-layout__actor {
-  margin: 0;
-  overflow: hidden;
-  color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* The gutter's and the footer's figures are the quietest reading; ask the figure for its faint
-   face through its own custom properties. */
-.meridian-transcript-row-layout__gutter,
-.meridian-transcript-row-layout__footer {
-  --meridian-figure-wire-color: var(--meridian-text-faint);
-  --meridian-figure-wire-size: var(--meridian-text-xs);
+  padding-block: calc(var(--meridian-transcript-row-gap) / 2);
 }
 
 .meridian-transcript-row-layout__body {
-  grid-area: body;
-  max-inline-size: 78ch;
-  min-inline-size: 0;
   color: var(--meridian-text);
   font-size: var(--meridian-text-sm);
   line-height: var(--meridian-reading-line-height);
+  overflow-wrap: anywhere;
 }
 
-/* A row's secondary controls, and on a reply its time, sit in its footer under the body. */
 .meridian-transcript-row-layout__footer {
+  font-size: var(--meridian-text-xs);
   display: flex;
-  grid-area: footer;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--meridian-space-2);
-  /* A reply's foot, not a row of its own: half the gap between rows under the body. */
   margin-block-start: calc(var(--meridian-transcript-row-gap) / 2);
 }
 
-.meridian-transcript-row-layout__body:has(> .meridian-message-card--user-message)
-  + .meridian-transcript-row-layout__footer {
+.meridian-transcript-row-layout__footer[data-align="end"] {
   justify-content: flex-end;
+}
 
-  > :first-child {
-    order: 1;
+/* Keep the controls in flow so a hover never moves the line being read. */
+@media (hover: hover) and (pointer: fine) {
+  :root:not([data-screen-reader-mode]) .meridian-transcript-row-layout:not(:hover, :focus-within) {
+    .meridian-transcript-row-layout__footer[data-visibility="on-hover"] {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .meridian-transcript-row-layout__revealed {
+      opacity: 0;
+    }
   }
-}
-
-/*
- * A footer revealed on hover. `:focus-within` keeps it reachable by keyboard; `pointer-events`
- * stops an invisible control from swallowing a click while Tab still reaches it.
- */
-.meridian-transcript-row-layout__footer--on-hover {
-  opacity: 0;
-  transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
-  pointer-events: none;
-}
-
-.meridian-transcript-row-layout:hover .meridian-transcript-row-layout__footer--on-hover,
-.meridian-transcript-row-layout:focus-within .meridian-transcript-row-layout__footer--on-hover {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * The same reveal as a class a row can put its own control in (a card's disclosure, say), so
- * this layout owns when a thing is revealed and the row owns what it is. `pointer-events` is
- * absent, unlike the hover footer: an inline control is over nothing, and a guard would break a
- * click on a disclosure a row keeps permanently visible.
- */
-.meridian-transcript-row-layout__revealed {
-  opacity: 0;
-  transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
-}
-
-.meridian-transcript-row-layout:hover .meridian-transcript-row-layout__revealed,
-.meridian-transcript-row-layout:focus-within .meridian-transcript-row-layout__revealed {
-  opacity: 1;
-}
-
-.meridian-transcript-row-layout--full {
-  grid-template-areas: "body" "footer";
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.meridian-transcript-row-layout--full .meridian-transcript-row-layout__edge,
-.meridian-transcript-row-layout--full .meridian-transcript-row-layout__gutter {
-  display: none;
-}
-
-.meridian-transcript-row-layout--full .meridian-transcript-row-layout__body {
-  max-inline-size: none;
-}
-
-:root[data-screen-reader-mode] .meridian-transcript-row-layout {
-  display: block;
-}
-
-:root[data-screen-reader-mode] .meridian-transcript-row-layout__gutter {
-  display: flex;
-  flex-flow: row wrap;
-  align-items: baseline;
-  gap: var(--meridian-space-2);
-}
-
-:root[data-screen-reader-mode] .meridian-transcript-row-layout__actor {
-  white-space: normal;
-  overflow-wrap: anywhere;
 }

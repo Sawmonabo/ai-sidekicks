@@ -1,0 +1,21 @@
+.meridian-tool-card__arguments[open] {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.meridian-tool-card__arguments summary {
+  color: var(--meridian-text-faint);
+  cursor: pointer;
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-tool-card__arguments pre {
+  white-space: pre-wrap;
+  margin: 0;
+  font: inherit;
+}
+
+.meridian-tool-card[data-session] .meridian-tool-card__arguments pre {
+  font: var(--meridian-text-sm) / var(--meridian-reading-line-height) var(--meridian-font-sans);
+  color: var(--meridian-text);
+}

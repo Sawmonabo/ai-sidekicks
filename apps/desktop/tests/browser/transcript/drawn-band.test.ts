@@ -223,10 +223,12 @@ function watchHeadCut(scroller: HTMLElement): {
  */
 async function wheelToTakeBack(scroller: HTMLElement, minimumGestureCount: number): Promise<void> {
   for (let gesture = 0; gesture < SCREEN_COUNT; gesture += 1) {
-    const scrollHeightPx = scroller.scrollHeight;
+    const scrollTopPx = scroller.scrollTop;
     await userEvent.wheel(scroller, { delta: { y: -FEED_HEIGHT_PX } });
     await endGesture(scroller);
-    if (gesture + 1 >= minimumGestureCount && scroller.scrollHeight > scrollHeightPx) {
+    // A take-back moves the offset down despite the upward wheel. A simultaneous cut at the
+    // tail can leave the list shorter than it was before the take-back.
+    if (gesture + 1 >= minimumGestureCount && scroller.scrollTop > scrollTopPx) {
       return;
     }
   }

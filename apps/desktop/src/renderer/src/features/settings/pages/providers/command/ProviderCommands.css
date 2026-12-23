@@ -4,6 +4,7 @@
   font-weight: 500;
 }
 
+.meridian-provider-command__places,
 .meridian-provider-command__place,
 .meridian-provider-command__setting,
 .meridian-provider-command__field {
@@ -35,14 +36,86 @@
   max-inline-size: min(100%, 28ch);
 }
 
+.meridian-provider-command__summary,
+.meridian-provider-command__actions,
 .meridian-provider-command__controls,
+.meridian-provider-command__manual,
 .meridian-provider-command__switch {
   --meridian-clickable-word-color: var(--meridian-accent-text);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--meridian-space-2) var(--meridian-space-3);
+  gap: var(--meridian-space-2);
   font-size: var(--meridian-text-sm);
+}
+
+.meridian-provider-command__summary,
+.meridian-provider-command__availability,
+.meridian-provider-command > .meridian-provider-command__label,
+.meridian-provider-command__path {
+  padding-block-start: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-provider-command__summary {
+  padding-block-end: var(--meridian-space-1);
+}
+
+.meridian-provider-command__availability {
+  margin-block-start: var(--meridian-space-3);
+  padding-block-end: var(--meridian-space-3);
+}
+
+.meridian-provider-command__path,
+.meridian-provider-command > .meridian-provider-command__label {
+  margin-block-start: var(--meridian-space-2);
+}
+
+.meridian-provider-command__label {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 32ch;
+  gap: var(--meridian-space-1);
+  margin-inline-end: var(--meridian-space-2);
+}
+
+.meridian-provider-command > .meridian-provider-command__label {
+  margin-block-end: var(--meridian-space-3);
+}
+
+.meridian-provider-command__name {
+  flex: 0 0 14ch;
+  color: var(--meridian-text-muted);
+}
+
+.meridian-provider-command__controls input {
+  flex: 1 1 18ch;
+  min-width: 0;
+}
+
+.meridian-provider-command__actions {
+  margin-inline-start: auto;
+}
+
+.meridian-provider-command__result {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.meridian-provider-command__result:is([data-state="failed"], [data-state="notUpdated"]) {
+  color: var(--meridian-red-text);
+}
+
+.meridian-provider-command__result[data-state="needsAdministrator"] {
+  color: var(--meridian-amber-text);
+}
+
+.meridian-provider-command__manual {
+  justify-content: space-between;
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-ground);
+  color: var(--meridian-text);
 }
 
 .meridian-provider-command__switch {
@@ -53,25 +126,23 @@
   margin-inline-end: auto;
 }
 
-.meridian-provider-command__controls input {
-  flex: 1 1 24ch;
-  min-width: 0;
-}
-
 .meridian-provider-command__field :is(select, input[type="text"]) {
   align-self: end;
   max-inline-size: 100%;
   box-sizing: border-box;
 }
 
-.meridian-provider-command__place pre {
-  margin: var(--meridian-space-1) 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
+@container provider (max-width: 34rem) {
+  .meridian-provider-command__label,
+  .meridian-provider-command__name {
+    flex-basis: 100%;
+  }
 
-@container provider (max-width: 26rem) {
-  .meridian-provider-command {
-    --meridian-settings-row-wrap: wrap;
+  .meridian-provider-command__places {
+    gap: var(--meridian-space-4);
+  }
+
+  .meridian-provider-command__controls:not(.meridian-provider-command__path) input {
+    flex-basis: 100%;
   }
 }

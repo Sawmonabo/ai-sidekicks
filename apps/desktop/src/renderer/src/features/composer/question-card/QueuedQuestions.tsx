@@ -108,7 +108,7 @@ export function QuestionCount(): React.JSX.Element | null {
   return (
     <button
       type="button"
-      className="meridian-running-list__action"
+      className="meridian-clickable-word"
       aria-expanded={questions.isOpen}
       onClick={() => questions.setOpen(!questions.isOpen)}
     >

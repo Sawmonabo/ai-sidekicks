@@ -1,10 +1,18 @@
-import { useContext, useEffect, useId, useRef, useState } from "react";
+import { Popover } from "@base-ui/react/popover";
+import { useContext, useEffect, useState } from "react";
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import type { TurnTask, TurnTasksUpdate, TurnUsageUpdate } from "@ai-sidekicks/contracts/turn";
+import { BoundChordContext } from "#renderer/components/ChordHint/ChordHint.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
+import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ServiceBootStage } from "#renderer/store/window/main-process-state.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
@@ -30,9 +38,11 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
+import type { PaletteRunControl } from "../run/controls/gating.js";
 import type { ProviderWarning } from "../provider-notices.js";
 import { RunningCommandList } from "./RunningCommandList.js";
-import "./RunningCommandList.css";
+import "./WorkingLine.css";
 
 /** The active conversation's working line. Only one of its lists opens at a time. */
 export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
@@ -47,8 +57,6 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   );
   const warnings = props.warnings ?? [];
   const [open, setOpen] = useState<WorkingList>();
-  const root = useRef<HTMLDivElement | null>(null);
-  const id = useId();
   const locale = useClockLocale();
   const rows = commands?.rows.filter((row) => !isChild || row.command.runId === wireRun) ?? [];
   const latest = rows.at(-1);
@@ -67,7 +75,8 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const stopAll = (): void => {
     for (const row of rows) row.stop();
   };
-  const toggle = (which: WorkingList): void => setOpen(open === which ? undefined : which);
+  const changeList = (which: WorkingList) => (show: boolean) =>
+    setOpen((current) => (show ? which : current === which ? undefined : current));
   useBindComposerControls(
     isChild
       ? {}
@@ -78,7 +87,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
                 tasks: {
                   press: (argument: string) => {
                     if (argument !== "") return false;
-                    toggle("tasks");
+                    setOpen("tasks");
                     return true;
                   },
                 },
@@ -117,38 +126,27 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         ? warnings.length > 0
         : rows.length > 0);
   useEffect(() => {
-    const line = root.current;
-    if (open === undefined || line === null) return;
-    if (!available) {
-      setOpen(undefined);
-      return;
-    }
-    const outside = (event: PointerEvent): void => {
-      if (!event.composedPath().includes(line)) setOpen(undefined);
-    };
-    const key = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setOpen(undefined);
-      }
-    };
-    const document = line.ownerDocument;
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("keydown", key, true);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("keydown", key, true);
-    };
-  }, [open, available]);
+    if (!available) setOpen(undefined);
+  }, [available]);
 
   const paused = state === "paused" || state === "pausing";
-  const stopped = paused || state === "interrupted";
-  const activity =
-    props.activity ?? (latest === undefined ? undefined : "Running " + latest.command.name);
+  const stopped = paused || (state !== undefined && !active);
+  const pendingCommand =
+    (state === "pausing" || state === "interrupted") &&
+    rows.some((row) => row.command.runId === wireRun && row.command.waitingInForeground);
+  const starting = state === "queued" || state === "starting";
+  const activity = starting
+    ? "Sending…"
+    : state === "waitingForApproval"
+      ? "Waiting for approval"
+      : state === "waitingForInput"
+        ? "Waiting for an answer"
+        : (props.activity ?? (latest === undefined ? undefined : "Running " + latest.command.name));
   const failure = failures.tasks ?? failures.usage;
   const start =
-    props.startedAt === undefined ? undefined : parseInstant(props.startedAt).epochMilliseconds;
+    starting || props.startedAt === undefined
+      ? undefined
+      : parseInstant(props.startedAt).epochMilliseconds;
   if (offline) {
     return (
       <ConnectionLine
@@ -158,90 +156,126 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
       />
     );
   }
-  if (activity === undefined && !props.children && !props.questionCount && warnings.length === 0) {
+  if (
+    activity === undefined &&
+    props.switchingTo === undefined &&
+    !props.questionCount &&
+    warnings.length === 0
+  ) {
     return null;
   }
   return (
-    <div className="meridian-running-list" ref={root}>
-      {open === undefined || !available ? null : (
-        <div className="meridian-running-list__rows" id={id}>
-          {open === "warnings" ? (
-            <WarningList warnings={warnings} />
-          ) : open === "tasks" ? (
-            <TaskList count={count} tasks={list} />
-          ) : (
-            <RunningCommandList
-              rows={rows}
-              childRunId={isChild ? wireRun : undefined}
-              stopAll={stopAll}
-              show={(row) => {
-                setOpen(undefined);
-                commands?.show.emit({
-                  command: row.command,
-                  childRunId: isChild ? wireRun : undefined,
-                });
-              }}
-            />
-          )}
-        </div>
-      )}
+    <>
       <div className="meridian-working-line" data-stopped={stopped || undefined}>
-        {active || stopped ? <WorkingIndicator isPaused={stopped} /> : null}
-        {activity === undefined ? null : latest === undefined ? (
-          <span className="meridian-working-line__action">{activity}</span>
-        ) : (
-          <button
-            className="meridian-running-list__action meridian-working-line__action"
-            type="button"
-            title="What is running"
-            aria-expanded={open === "commands"}
-            aria-controls={open === "commands" ? id : undefined}
-            onClick={() => toggle("commands")}
-          >
-            {activity}
-          </button>
+        {activity === undefined ? null : (
+          <span className="meridian-composer-activity">
+            <WorkingIndicator isPaused={stopped} />
+            {latest === undefined ? (
+              <HoverLabel text={activity} textRole="visible-text">
+                <span className="meridian-working-line__action">{activity}</span>
+              </HoverLabel>
+            ) : (
+              <Popover.Root open={open === "commands"} onOpenChange={changeList("commands")}>
+                <HoverLabel text="What is running" textRole="description">
+                  <Popover.Trigger className="meridian-clickable-word meridian-working-line__action">
+                    {activity}
+                  </Popover.Trigger>
+                </HoverLabel>
+                <OverlayPopoverPopup
+                  className="meridian-composer-popover meridian-composer-working-menu"
+                  side="top"
+                  sideOffset={4}
+                >
+                  <Popover.Title className="meridian-visually-hidden">
+                    What is running
+                  </Popover.Title>
+                  <RunningCommandList
+                    rows={rows}
+                    childRunId={isChild ? wireRun : undefined}
+                    stopAll={stopAll}
+                    show={(row) => {
+                      setOpen(undefined);
+                      commands?.show.emit({
+                        command: row.command,
+                        childRunId: isChild ? wireRun : undefined,
+                      });
+                    }}
+                  />
+                </OverlayPopoverPopup>
+              </Popover.Root>
+            )}
+          </span>
         )}
         {start === undefined ? null : (
-          <>
+          <span className="meridian-composer-readings">
             <Elapsed start={start} stopped={stopped} stoppedAt={props.stoppedAt} />
-            <span title={formatCount(tokens, locale)}>
-              <span className="meridian-working-line__arrow">↓</span>{" "}
-              {formatCompactCount(tokens, locale).toLowerCase()}
-            </span>
-          </>
+            {isChild ? null : (
+              <HoverLabel text={formatCount(tokens, locale)} textRole="description">
+                <span>
+                  <span className="meridian-working-line__arrow">↓</span>{" "}
+                  {formatCompactCount(tokens, locale).toLowerCase()}
+                </span>
+              </HoverLabel>
+            )}
+          </span>
         )}
-        {stopped ? (
-          <span>{state === "pausing" ? "Pausing" : paused ? "Paused" : "Interrupted"}</span>
+        {props.isThinking && !props.switchingTo ? <span>Thinking</span> : null}
+        {paused ? <span>{state === "pausing" ? "Pausing" : "Paused"}</span> : null}
+        {state === "interrupted" ? <span>Interrupted</span> : null}
+        {pendingCommand ? <span>a command still running</span> : null}
+        {state === "interrupted" && props.liveChildren ? (
+          <span>{runningChildrenWords(props.liveChildren)}</span>
+        ) : state === "interrupted" && !pendingCommand ? (
+          <span>waiting</span>
         ) : null}
+        {state === "completed" ? <span>Done</span> : null}
+        {state === "stopped" ? <span>Stopped</span> : null}
         {props.switchingTo === undefined ? null : <span>switching to {props.switchingTo}</span>}
         {list.length === 0 ? null : (
-          <button
-            className="meridian-running-list__action"
-            type="button"
-            aria-expanded={open === "tasks"}
-            aria-controls={open === "tasks" ? id : undefined}
-            onClick={() => toggle("tasks")}
-          >
-            {count} {list.length === 1 ? "task" : "tasks"}
-          </button>
+          <Popover.Root open={open === "tasks"} onOpenChange={changeList("tasks")}>
+            <Popover.Trigger className="meridian-clickable-word">
+              {count} {list.length === 1 ? "task" : "tasks"}
+            </Popover.Trigger>
+            <OverlayPopoverPopup
+              className="meridian-composer-popover meridian-composer-working-menu"
+              side="top"
+              sideOffset={4}
+            >
+              <TaskList count={count} tasks={list} />
+            </OverlayPopoverPopup>
+          </Popover.Root>
         )}
         {props.questionCount}
         {warnings.length === 0 ? null : (
-          <button
-            className="meridian-running-list__action"
-            type="button"
-            aria-expanded={open === "warnings"}
-            aria-controls={open === "warnings" ? id : undefined}
-            onClick={() => toggle("warnings")}
-          >
-            <span aria-hidden="true">⚠ </span>
-            {formatCount(warnings.length, locale)} {warnings.length === 1 ? "warning" : "warnings"}
-          </button>
+          <Popover.Root open={open === "warnings"} onOpenChange={changeList("warnings")}>
+            <Popover.Trigger className="meridian-clickable-word meridian-composer-warning-count">
+              <Glyph name="alert" size={GLYPH_SIZE_ROW} />
+              {formatCount(warnings.length, locale)}{" "}
+              {warnings.length === 1 ? "warning" : "warnings"}
+            </Popover.Trigger>
+            <OverlayPopoverPopup
+              className="meridian-composer-popover meridian-composer-working-menu"
+              side="top"
+              sideOffset={4}
+            >
+              <Popover.Title className="meridian-visually-hidden">Warnings</Popover.Title>
+              <WarningList warnings={warnings} />
+            </OverlayPopoverPopup>
+          </Popover.Root>
         )}
         {props.children}
+        {props.controls.length === 0 ? null : (
+          <RunControls controls={props.controls} paused={paused} />
+        )}
       </div>
-      {active && failure !== undefined ? <InlineRefusal {...failure} /> : null}
-    </div>
+      {active && failure !== undefined ? (
+        <InlineRefusal
+          code={failure.code}
+          detail={failures.tasks ? "Couldn't load tasks" : "Couldn't load token count"}
+          isQuiet
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -262,7 +296,54 @@ interface WorkingLineProps {
   readonly switchingTo?: string | undefined;
   readonly questionCount?: React.ReactNode;
   readonly warnings?: readonly ProviderWarning[];
-  readonly children: React.ReactNode;
+  readonly isThinking?: boolean;
+  readonly liveChildren?: number;
+  readonly controls: readonly {
+    readonly control: PaletteRunControl;
+    readonly disabled?: boolean;
+    readonly press: () => void;
+  }[];
+  readonly children?: React.ReactNode;
+}
+
+function RunControls(props: {
+  readonly controls: WorkingLineProps["controls"];
+  readonly paused: boolean;
+}): React.JSX.Element {
+  const chord = useContext(BoundChordContext)?.("composer.interrupt");
+  return (
+    <span className="meridian-composer-run-controls">
+      {props.controls.map(({ control, disabled, press }) =>
+        control === "interrupt" ? (
+          <HoverLabel
+            key={control}
+            text={chord && "Interrupt · " + formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)}
+            textRole="description"
+          >
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={disabled}
+              onClick={press}
+            >
+              Interrupt
+            </button>
+          </HoverLabel>
+        ) : (
+          <button
+            key="pause"
+            type="button"
+            className="meridian-clickable-word"
+            aria-pressed={props.paused}
+            disabled={disabled}
+            onClick={press}
+          >
+            Pause
+          </button>
+        ),
+      )}
+    </span>
+  );
 }
 
 function ConnectionLine(props: {
@@ -274,31 +355,35 @@ function ConnectionLine(props: {
   const [failure, setFailure] = useState<Refusal>();
   const status = props.canRetry ? "Not connected" : "Reconnecting…";
   return (
-    <div className="meridian-running-list">
+    <>
       <AnnouncedLine
         element="div"
         className="meridian-working-line meridian-working-line--disconnected"
         words={`Connection lost · ${status}`}
         politeness="assertive"
       >
-        <WorkingIndicator isPaused={props.canRetry} />
-        <span className="meridian-working-line__action">Connection lost</span>
+        <span className="meridian-composer-activity">
+          <WorkingIndicator isPaused={props.canRetry} />
+          <span className="meridian-working-line__action">Connection lost</span>
+        </span>
         {props.start === undefined ? null : <Elapsed start={props.start} stopped={false} />}
         <span>{status}</span>
         {props.canRetry ? (
-          <TryAgainButton
-            word="Retry"
-            onPress={() => {
-              setFailure(undefined);
-              void retry().catch((error: unknown) => {
-                setFailure(coerceToRefusal(error, "daemon-start"));
-              });
-            }}
-          />
+          <span className="meridian-composer-retry">
+            <TryAgainButton
+              word="Retry"
+              onPress={() => {
+                setFailure(undefined);
+                void retry().catch((error: unknown) => {
+                  setFailure(coerceToRefusal(error, "daemon-start"));
+                });
+              }}
+            />
+          </span>
         ) : null}
       </AnnouncedLine>
       {props.canRetry && failure !== undefined ? <InlineRefusal {...failure} /> : null}
-    </div>
+    </>
   );
 }
 
@@ -315,7 +400,11 @@ function Elapsed({
   const now = useDrawnInstant(clock, [start, stopped], stopped ? frozen : nextSecondMark);
   const end = stopped && stoppedAt !== undefined ? parseInstant(stoppedAt).epochMilliseconds : now;
   const elapsed = Math.max(0, (end ?? now) - start);
-  return <span>{formatElapsedClock(elapsed, useClockLocale())}</span>;
+  return (
+    <span className="meridian-composer-elapsed">
+      {formatElapsedClock(elapsed, useClockLocale())}
+    </span>
+  );
 }
 function frozen(): number {
   return Infinity;
@@ -351,7 +440,7 @@ function TaskList(props: {
 }): React.JSX.Element {
   return (
     <>
-      <span>Tasks · {props.count}</span>
+      <Popover.Title className="meridian-composer-task-count">Tasks · {props.count}</Popover.Title>
       {props.tasks.map((task, index) => (
         <div key={String(index) + task.text}>
           <span className="meridian-working-line__mark" data-state={task.state}>

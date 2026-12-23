@@ -2,13 +2,18 @@
 
 .meridian-context-ring {
   display: inline-grid;
+  inline-size: var(--meridian-space-6);
+  block-size: var(--meridian-space-6);
   place-items: center;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  border-radius: 50%;
   font: inherit;
 }
 
 .meridian-context-ring__figure {
   grid-area: 1 / 1;
-  font-size: var(--meridian-text-xs);
+  font-size: var(--meridian-text-9-5);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--meridian-text-muted);
 }
@@ -16,8 +21,8 @@
 /* Turned a quarter back, so the arc starts at the top and runs clockwise. */
 .meridian-context-ring__meter {
   grid-area: 1 / 1;
-  inline-size: var(--meridian-space-6);
-  block-size: var(--meridian-space-6);
+  inline-size: 100%;
+  block-size: 100%;
   transform: rotate(-90deg);
 }
 
@@ -25,11 +30,11 @@
 .meridian-context-ring__fill,
 .meridian-context-ring__notch {
   fill: none;
-  stroke-width: 1;
+  stroke-width: 2;
 }
 
 .meridian-context-ring__track {
-  stroke: var(--meridian-surface-sunken);
+  stroke: var(--meridian-edge);
 }
 
 .meridian-context-ring__fill {
@@ -39,7 +44,7 @@
 
 /* Faint: a mark on the arc, not a second meter. */
 .meridian-context-ring__notch {
-  stroke: var(--meridian-text-muted);
+  stroke: var(--meridian-text);
   stroke-opacity: 0.6;
 }
 
@@ -50,16 +55,14 @@ button.meridian-context-ring {
   cursor: pointer;
 }
 
+button.meridian-context-ring:is(:hover, [aria-expanded="true"]) .meridian-context-ring__figure {
+  color: var(--meridian-text);
+}
+
 .meridian-composer-compaction {
   display: grid;
   gap: var(--meridian-space-1);
-  max-inline-size: var(--available-width);
   padding: var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface-raised);
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
   font-variant-numeric: tabular-nums;
 }
 

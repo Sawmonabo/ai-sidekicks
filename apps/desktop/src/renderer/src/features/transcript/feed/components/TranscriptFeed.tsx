@@ -255,14 +255,6 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     [find.isOpen, find.result.query, find.selected, currentRow, scrollController, rowStartPx],
   );
 
-  // The store's wheel, so one agent wears one color on every row. `assignmentFor` never
-  // allocates: an actor the wheel never admitted, the person or a device among them, gets
-  // `undefined` and the row renders unattributed.
-  const hueForAgent = useCallback(
-    (actorId: string) => props.sessionStore.hueAllocator.assignmentFor(actorId),
-    [props.sessionStore],
-  );
-
   // Every fold is held, then made: the viewport reads where the pressed row stands before the
   // press changes the rows, and keeps it there once they are laid out again.
   const { holdRowInPlace, holdRowNearestMiddle } = viewport;
@@ -376,7 +368,6 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     foldedCallRowIds,
     openedOutputRowIds,
     openedSummaryRowIds,
-    hueForAgent,
     toggleRunGroup,
     toggleSummary,
     runCallWindows,

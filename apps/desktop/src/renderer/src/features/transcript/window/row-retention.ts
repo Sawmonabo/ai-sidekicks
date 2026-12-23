@@ -1,4 +1,3 @@
-import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 // When a transcript window is derived again from a whole log, a row read anew, from an event the
 // store replaced, that equals the one the last window published under its id is published as that
 // same object, so unchanged rows keep the identity the memos below the feed key on and the
@@ -12,10 +11,7 @@ import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vo
  * payload gets a fresh `{}` each projection, so it takes a new identity and redraws; that is
  * correct, and it costs one row.
  */
-export function hasSameMembers(
-  previous: ProjectedTranscriptRow,
-  candidate: ProjectedTranscriptRow,
-): boolean {
+export function hasSameMembers(previous: object, candidate: object): boolean {
   // Walked in place rather than through `Object.entries`: a whole log is compared row by row.
   let candidateMemberCount = 0;
   for (const memberName in candidate) {
@@ -23,12 +19,24 @@ export function hasSameMembers(
       continue;
     }
     candidateMemberCount += 1;
+    if (!Object.hasOwn(previous, memberName)) return false;
+    const before: unknown = Reflect.get(previous, memberName);
+    const after: unknown = Reflect.get(candidate, memberName);
+    if (Object.is(before, after)) continue;
+    // Replaying a pair builds a fresh wrapper around the same input, result or decision.
     if (
-      !Object.hasOwn(previous, memberName) ||
-      !Object.is(Reflect.get(previous, memberName), Reflect.get(candidate, memberName))
-    ) {
-      return false;
-    }
+      (memberName === "toolResult" ||
+        memberName === "toolSourceIds" ||
+        memberName === "toolDecision" ||
+        memberName === "sessionTool") &&
+      typeof before === "object" &&
+      before !== null &&
+      typeof after === "object" &&
+      after !== null &&
+      hasSameMembers(before, after)
+    )
+      continue;
+    return false;
   }
   let previousMemberCount = 0;
   for (const memberName in previous) {

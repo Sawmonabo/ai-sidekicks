@@ -28,10 +28,12 @@ import {
   type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
 import { SessionStore } from "#renderer/store/session/store.js";
+import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 import { type WaitingOnPersonRecords } from "#renderer/store/session/waiting-on-person/register.js";
 import { DrawnRowFilter } from "../feed/drawn-rows.js";
 import { type RunEntitiesByRunId } from "../runs/groups.js";
 import { runGroupHeadingOf } from "../runs/heading.js";
+import { longRunEvents } from "../runs/call-window.test-support.js";
 import { RunGroupFold } from "../feed/run-group-fold.js";
 import {
   fixedRunWindowInputs,
@@ -135,6 +137,34 @@ class HeldWindows {
 }
 
 describe("the transcript windows held across a session's revisions", () => {
+  it("keeps a command's output when a bodyless ending arrives before or after the tool result", () => {
+    const events = longRunEvents(3);
+    const opening = events[0]!;
+    const output = projectedContentOf({ status: "available", body: "Build complete" });
+    const absent = { status: "unavailable", reason: "absent" } as const;
+    for (const endingFirst of [true, false]) {
+      const derivation = new TranscriptWindowDerivation();
+      const ending = {
+        ...events[endingFirst ? 1 : 2]!,
+        kind: "agent.command.ended",
+        payload: { ...opening.payload, ending: "finished", durationMs: 12 },
+        content: absent,
+      };
+      const result = {
+        ...events[endingFirst ? 2 : 1]!,
+        kind: "agent.toolCall.completed",
+        payload: { ...opening.payload },
+        content: output,
+      };
+      const rows = [opening, ...(endingFirst ? [ending, result] : [result, ending])];
+      derivation.derive(rows.slice(0, 2), {}, fixtureMessageContext);
+      const paired = derivation.derive(rows, {}, fixtureMessageContext).rowsByKey.get(opening.id);
+      expect(paired?.content).toBe(output);
+      expect(paired?.toolResult?.id).toBe(result.id);
+      expect(paired?.commandEnd?.durationMs).toBe(12);
+    }
+  });
+
   it("publish what a whole derivation of each revision's log publishes", () => {
     const { headEvents, longRunEvents, tailEvents } = scriptedSession();
     const store = new SessionStore({ sessionId: SESSION_ID });
@@ -410,8 +440,7 @@ function withMintedRunGroupKeys(windows: Windows, text: string): string {
 }
 
 /**
- * Each run group the held windows draw counts the entries, and holds the drawn rows, that its
- * stretch has in `wholeLog`, the log as if the store had let nothing go.
+ * A stretch keeps its counts from the whole log and every drawn row still in the window.
  */
 function expectStretchesAsInWholeLog(
   windows: Windows,
@@ -431,7 +460,7 @@ function expectStretchesAsInWholeLog(
     return runGroup === undefined
       ? undefined
       : {
-          entries: runGroupHeadingOf(runGroup).entryCount,
+          tools: runGroupHeadingOf(runGroup).tools,
           drawnRows: runGroup.drawnRowPositions
             .map((position) => runGroup.rowIds[position] ?? "")
             .filter((drawnRowId) => held.rowsByKey.has(drawnRowId)),
@@ -457,7 +486,7 @@ function withoutReleasedCounts(text: string): string {
 /** One text for a published value, keeping a member set to `undefined` apart from an absent one. */
 function plainText(value: unknown): string {
   return JSON.stringify(value, (_key, member: unknown) =>
-    member === undefined ? "(undefined)" : member,
+    member === undefined ? "(undefined)" : member instanceof Map ? [...member] : member,
   );
 }
 

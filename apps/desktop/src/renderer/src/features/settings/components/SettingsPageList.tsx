@@ -11,25 +11,10 @@
 import { useCallback, useRef } from "react";
 
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { useWindowedRovingIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 import { SETTINGS_PAGE_LABELS } from "../pages/labels.js";
-
-const PAGE_ICONS: Readonly<Record<SettingsPageId, GlyphName>> = {
-  general: "settings",
-  providers: "agent",
-  "mcp-servers": "plug",
-  projects: "workspace",
-  browser: "globe",
-  keyboard: "terminal",
-  appearance: "moon",
-  notifications: "bell",
-  runtime: "gauge",
-  devices: "browser",
-};
 
 /** Props for {@link SettingsPageList}. */
 export interface SettingsPageListProps {
@@ -88,14 +73,13 @@ export function SettingsPageList(props: SettingsPageListProps): React.JSX.Elemen
             {(targetProps) => (
               <button
                 type="button"
-                className="meridian-settings__page-entry"
+                className="meridian-settings__page-entry meridian-focus-inset"
                 aria-current={pageId === currentPageId ? "page" : undefined}
                 onClick={() => {
                   onOpenPage(pageId);
                 }}
                 {...targetProps}
               >
-                <Glyph name={PAGE_ICONS[pageId]} size={GLYPH_SIZE_CHROME} />
                 {SETTINGS_PAGE_LABELS[pageId]}
               </button>
             )}

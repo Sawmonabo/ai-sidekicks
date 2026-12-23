@@ -1,61 +1,60 @@
-/* A run group's header: the one button that folds it, carrying actor, state and counts. */
-
-/*
- * One run, on one line that folds and opens it, above its rows. The 2 px inline-start
- * edge is the leading edge a transcript row wears, set from the agent hue wheel by the
- * component; the neutral border is the fallback for an unattributed run group.
- */
 .meridian-run-group-header {
+  padding-block: calc(var(--meridian-transcript-row-gap) / 2);
+}
+
+/* The chevron centers over the guide shared by the calls below it. */
+.meridian-run-group-header__disclosure.meridian-disclosure-trigger {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--meridian-space-2);
-  /* Half the one gap between rows above and below, as every transcript row pads. */
-  padding: calc(var(--meridian-transcript-row-gap) / 2) var(--meridian-space-3);
-  border-inline-start: var(--meridian-leading-edge) solid var(--meridian-edge);
+  width: 100%;
+  padding: 0 var(--meridian-space-1);
+  font-size: var(--meridian-text-12);
+  color: var(--meridian-text-faint);
+  border-radius: var(--meridian-radius-sm);
+}
+
+.meridian-run-group-header__disclosure:hover {
   background: var(--meridian-surface-sunken);
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-sm);
 }
 
-/* The whole line is the button: a full row of the header, its parts wrapping inside it. */
-.meridian-run-group-header__disclosure {
-  display: flex;
-  flex: 1 0 100%;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--meridian-space-2);
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
+.meridian-transcript-run-counts {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
-.meridian-run-group-header__actor {
-  color: var(--meridian-text);
+.meridian-transcript-run-tool {
+  display: inline-block;
+  max-width: 100%;
+  --meridian-figure-derived-color: currentColor;
 }
 
-.meridian-run-group-header__state {
-  font-family: var(--meridian-font-mono);
-  font-size: var(--meridian-text-xs);
-  color: var(--meridian-text);
+.meridian-transcript-run-tool > span:first-child {
+  font-weight: 500;
 }
 
-.meridian-run-group-header__counts,
-.meridian-run-group-header__account {
-  font-size: var(--meridian-text-xs);
-}
-
-.meridian-run-group-header__tool {
+.meridian-transcript-run-failed,
+.meridian-transcript-run-running {
   display: inline-flex;
   align-items: center;
   gap: var(--meridian-space-1);
-  font-family: var(--meridian-font-mono);
 }
 
-.meridian-run-group-header__word {
-  color: var(--meridian-text);
+.meridian-transcript-run-failed {
+  color: var(--meridian-red-text);
+}
+
+.meridian-transcript-run-running {
+  flex: 1 0 13ch;
+  min-width: 0;
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-transcript-run-subject {
+  overflow: hidden;
+  font-family: var(--meridian-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

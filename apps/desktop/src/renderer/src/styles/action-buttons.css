@@ -13,7 +13,7 @@
  * the disabled face too. A size or face no other control shares stays in that control's class.
  *
  * `meridian-disclosure-trigger` is a quiet text control that opens or acts on the content beside
- * it (a details toggle, a message's Copy) and holds the whole treatment.
+ * it, such as a details toggle. `meridian-icon-action` pairs a short label with its glyph.
  *
  * `meridian-clickable-word` is a faint word in the line's own type with no box, border or icon,
  * underlined under the pointer while it can be pressed: every try-again, and the transcript's
@@ -116,6 +116,26 @@
   color: var(--meridian-text);
 }
 
+:where(.meridian-icon-action) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  border: 0;
+  padding: 0 var(--meridian-space-1);
+  border-radius: var(--meridian-radius-sm);
+  background: transparent;
+  color: var(--meridian-text-muted);
+  font: inherit;
+  font-size: var(--meridian-text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:where(.meridian-icon-action:is(:hover, :focus-visible):enabled) {
+  color: var(--meridian-text);
+  background: var(--meridian-hover);
+}
+
 /* --- the clickable word ------------------------------------------------------ */
 
 :where(.meridian-clickable-word) {
@@ -155,6 +175,7 @@
   display: inline-flex;
   gap: var(--meridian-space-1);
   align-items: center;
+  min-block-size: var(--meridian-space-5);
   padding: 0 var(--meridian-space-2);
   font: inherit;
   font-size: var(--meridian-text-xs);
@@ -165,8 +186,9 @@
   border-radius: var(--meridian-radius-sm);
 }
 
-button.meridian-composer-chip:hover:not(:disabled, [aria-disabled="true"]) {
-  background: var(--meridian-surface-raised);
+button.meridian-composer-chip:is(:hover, :focus-visible):not(:disabled, [aria-disabled="true"]) {
+  color: var(--meridian-text);
+  background: var(--meridian-hover);
 }
 
 .meridian-composer-chip:is(:disabled, [aria-disabled="true"]) {

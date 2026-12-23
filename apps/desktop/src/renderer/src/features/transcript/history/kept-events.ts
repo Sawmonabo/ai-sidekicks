@@ -52,7 +52,7 @@ export function keptEventCursors(
   heldRows: readonly ViewportRow[],
   sources: KeptEventSources,
 ): KeptEventCursors | undefined {
-  const spanOf = rowSourceSpanReader(sources);
+  const spanOf = rowSourceSpanReader(sources, "release");
   const heldSpans: RowSourceSpan[] = [];
   const cutSpans: RowSourceSpan[] = [];
   for (const heldRow of heldRows) {
@@ -82,17 +82,52 @@ export function keptEventCursors(
   const prunedSpans = [...letGoRowKeys.flatMap((rowKey) => spanOf(rowKey) ?? []), ...cutSpans];
   const isHeadLetGo = prunedSpans.some((span) => span.first.sequence < first.sequence);
   const isTailLetGo = prunedSpans.some((span) => span.last.sequence > last.sequence);
-  const stretches = releasedStretchesOf(cutSpans, heldSpans, log, first.sequence, last.sequence);
-  if (!isHeadLetGo && !isTailLetGo && stretches.length === 0) {
-    return undefined;
+  if (!isHeadLetGo && !isTailLetGo && cutSpans.length === 0) return undefined;
+  const cuts = releasedIntervals(cutSpans, heldSpans, first.sequence, last.sequence);
+  const from = isHeadLetGo ? first.sequence : oldest.sequence;
+  const to = isTailLetGo ? last.sequence : newest.sequence;
+  const releasedBetween: ReleasedStretchBounds[] = [];
+  const keptSources = new Set<string>();
+  let firstKept: ProjectedSessionEvent | undefined;
+  let lastKept: ProjectedSessionEvent | undefined;
+  let cutIndex = 0;
+  let skipped = false;
+  // Each opening precedes its result. Keep the few events that supply a held call, even when
+  // they arrived past its window, without pinning the other calls between them.
+  for (const event of log) {
+    while (cutIndex < cuts.length && cuts[cutIndex]!.to < event.sequence) cutIndex += 1;
+    const cut = cuts[cutIndex];
+    if (
+      (event.sequence < from || event.sequence > to || (cut && cut.from <= event.sequence)) &&
+      !keptSources.has(event.id)
+    ) {
+      skipped = true;
+      continue;
+    }
+    const updates = sources.unfurledWindow.rowsByKey.get(event.id)?.toolSourceIds;
+    if (updates) {
+      for (const id of Object.values(updates)) keptSources.add(id);
+    }
+    if (skipped && lastKept) {
+      releasedBetween.push({
+        lastHeldCursorBefore: heldIdAsWireId(lastKept.cursor),
+        firstHeldCursorAfter: heldIdAsWireId(event.cursor),
+      });
+    }
+    skipped = false;
+    firstKept ??= event;
+    lastKept = event;
   }
+  if (
+    !firstKept ||
+    !lastKept ||
+    (firstKept === oldest && lastKept === newest && !releasedBetween.length)
+  )
+    return undefined;
   return {
-    firstKeptCursor: isHeadLetGo ? first.cursor : heldIdAsWireId(oldest.cursor),
-    lastKeptCursor: isTailLetGo ? last.cursor : heldIdAsWireId(newest.cursor),
-    releasedBetween: stretches.map(({ before, after }) => ({
-      lastHeldCursorBefore: heldIdAsWireId(before.cursor),
-      firstHeldCursorAfter: heldIdAsWireId(after.cursor),
-    })),
+    firstKeptCursor: heldIdAsWireId(firstKept.cursor),
+    lastKeptCursor: heldIdAsWireId(lastKept.cursor),
+    releasedBetween,
   };
 }
 
@@ -132,58 +167,26 @@ function runGroupHeldSpan(
   return spanBetween(window.firstRowPosition, window.lastRowPosition);
 }
 
-/** Two held events of the log and every event between them, which the store lets go. */
-interface HeldStretchBounds {
-  readonly before: ProjectedSessionEvent;
-  readonly after: ProjectedSessionEvent;
-}
-
-/**
- * The stretches strictly inside the kept span that the runs' windows left out and no held row is
- * drawn from, each bounded by two events the store keeps; stretches with no event between them
- * are one.
- */
-function releasedStretchesOf(
+/** Stretches inside the window that its runs left out, in sequence order. */
+function releasedIntervals(
   cutSpans: readonly RowSourceSpan[],
   heldSpans: readonly RowSourceSpan[],
-  log: readonly ProjectedSessionEvent[],
   firstKeptSequence: number,
   lastKeptSequence: number,
-): readonly HeldStretchBounds[] {
-  // Each cut span's sequences inside the kept span, less every held row's.
-  const intervals = cutSpans.flatMap((cut) =>
-    heldSpans.reduce<readonly SequenceInterval[]>(
-      (remaining, held) => remaining.flatMap((interval) => intervalOutside(interval, held)),
-      [
-        {
-          from: Math.max(cut.first.sequence, firstKeptSequence + 1),
-          to: Math.min(cut.last.sequence, lastKeptSequence - 1),
-        },
-      ],
-    ),
-  );
-  // Each interval as the log positions it holds, in log order, merged where no event parts them.
-  const positionRanges = intervals
-    .map(({ from, to }) => ({
-      first: log.findIndex((event) => event.sequence >= from),
-      last: log.findLastIndex((event) => event.sequence <= to),
-    }))
-    .filter(({ first, last }) => first !== -1 && first <= last)
-    .toSorted((left, right) => left.first - right.first);
-  const merged: { first: number; last: number }[] = [];
-  for (const range of positionRanges) {
-    const previous = merged.at(-1);
-    if (previous !== undefined && range.first <= previous.last + 1) {
-      previous.last = Math.max(previous.last, range.last);
-    } else {
-      merged.push({ ...range });
-    }
-  }
-  return merged.flatMap(({ first, last }) => {
-    const before = log[first - 1];
-    const after = log[last + 1];
-    return before === undefined || after === undefined ? [] : [{ before, after }];
-  });
+): readonly SequenceInterval[] {
+  return cutSpans
+    .flatMap((cut) =>
+      heldSpans.reduce<readonly SequenceInterval[]>(
+        (remaining, held) => remaining.flatMap((interval) => intervalOutside(interval, held)),
+        [
+          {
+            from: Math.max(cut.first.sequence, firstKeptSequence + 1),
+            to: Math.min(cut.last.sequence, lastKeptSequence - 1),
+          },
+        ],
+      ),
+    )
+    .toSorted((left, right) => left.from - right.from);
 }
 
 /** A closed run of sequences. */

@@ -22,7 +22,7 @@ const OTHER_RUN_ID = "019b793b-7b60-740e-8110-d1a4c1150222";
 function oneRunLog(memberCount: number): readonly ProjectedSessionEvent[] {
   return runLog(
     Array.from({ length: memberCount }, (_unused, index) =>
-      index === memberCount - 1 ? "agent.run.completed" : "agent.message.sent",
+      index === memberCount - 1 ? "agent.run.completed" : "agent.toolCall.invoked",
     ),
   );
 }
@@ -90,14 +90,13 @@ describe("a person's fold stays with its stretch as the window around it moves",
     ).toBe(true);
   });
 
-  // The run's reply, its running row that draws nothing, another agent's reply, then two more of
-  // the run's replies: two stretches of the run, which the running row may sit in either of.
+  // A reply separates two stretches of calls. The hidden lifecycle event may join either one.
   const twoStretchLog = eventsOf([
-    { id: "reply-1", kind: "agent.message.sent", runId: RUN_ID },
+    { id: "call-1", kind: "agent.toolCall.invoked", runId: RUN_ID },
     { id: "running", kind: "agent.run.running", runId: RUN_ID },
     { id: "other-reply", kind: "agent.message.sent", runId: OTHER_RUN_ID },
-    { id: "reply-2", kind: "agent.message.sent", runId: RUN_ID },
-    { id: "reply-3", kind: "agent.message.sent", runId: RUN_ID },
+    { id: "call-2", kind: "agent.toolCall.invoked", runId: RUN_ID },
+    { id: "call-3", kind: "agent.toolCall.invoked", runId: RUN_ID },
   ]);
 
   /** The key of the stretch `rowId` sits in, or throws where it sits in none. */
@@ -120,24 +119,24 @@ describe("a person's fold stays with its stretch as the window around it moves",
 
   it("keeps two stretches apart when pages land through a row that draws nothing", () => {
     const log = eventsOf([
-      { id: "reply-1", kind: "agent.message.sent", runId: RUN_ID },
+      { id: "call-1", kind: "agent.toolCall.invoked", runId: RUN_ID },
       { id: "other-reply", kind: "agent.message.sent", runId: OTHER_RUN_ID },
       { id: "running", kind: "agent.run.running", runId: RUN_ID },
-      { id: "reply-2", kind: "agent.message.sent", runId: RUN_ID },
+      { id: "call-2", kind: "agent.toolCall.invoked", runId: RUN_ID },
     ]);
     const derivation = new TranscriptWindowDerivation();
     const folded = new Set([
       stretchKeyOf(
         derivation.derive(log.slice(3), runEntitiesOf(log), fixtureMessageContext),
-        "reply-2",
+        "call-2",
       ),
     ]);
     derivation.derive(log.slice(2), runEntitiesOf(log), fixtureMessageContext);
     const model = derivation.derive(log, runEntitiesOf(log), fixtureMessageContext);
 
-    // Both of the run's stretches and the other agent's reply each stand under a header.
-    expect(model.runGroupByHeaderKey.size).toBe(3);
-    expect(foldedAwayRowIds(model, folded)).toStrictEqual(["reply-2"]);
+    // The reply stands between the two tool groups and can never fold away with either.
+    expect(model.runGroupByHeaderKey.size).toBe(2);
+    expect(foldedAwayRowIds(model, folded)).toStrictEqual(["call-2"]);
   });
 
   it("keeps a fold on its stretch when an earlier stretch of the run is let go", () => {
@@ -147,19 +146,15 @@ describe("a person's fold stays with its stretch as the window around it moves",
       runEntitiesOf(twoStretchLog),
       fixtureMessageContext,
     );
-    const foldedEarlier = new Set([stretchKeyOf(whole, "reply-1")]);
-    const foldedLater = new Set([stretchKeyOf(whole, "reply-2")]);
+    const foldedEarlier = new Set([stretchKeyOf(whole, "call-1")]);
+    const foldedLater = new Set([stretchKeyOf(whole, "call-2")]);
     const released = derivation.derive(
       twoStretchLog.slice(1),
       runEntitiesOf(twoStretchLog),
       fixtureMessageContext,
     );
 
-    expect(foldedAwayRowIds(released, foldedLater)).toStrictEqual([
-      "running",
-      "reply-2",
-      "reply-3",
-    ]);
+    expect(foldedAwayRowIds(released, foldedLater)).toStrictEqual(["running", "call-2", "call-3"]);
     expect(foldedAwayRowIds(released, foldedEarlier)).toStrictEqual([]);
   });
 
@@ -172,7 +167,7 @@ describe("a person's fold stays with its stretch as the window around it moves",
           runEntitiesOf(twoStretchLog),
           fixtureMessageContext,
         ),
-        "reply-2",
+        "call-2",
       ),
     ]);
 
@@ -181,6 +176,6 @@ describe("a person's fold stays with its stretch as the window around it moves",
         derivation.derive(twoStretchLog, runEntitiesOf(twoStretchLog), fixtureMessageContext),
         folded,
       ),
-    ).toStrictEqual(["reply-2", "reply-3"]);
+    ).toStrictEqual(["call-2", "call-3"]);
   });
 });

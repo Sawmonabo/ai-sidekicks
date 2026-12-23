@@ -5,14 +5,12 @@
 
 .meridian-ansi__body {
   margin: 0;
-  padding: var(--meridian-space-2) var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
+  padding: var(--meridian-ansi-padding, var(--meridian-space-2) var(--meridian-space-3));
+  border: var(--meridian-ansi-border, 1px solid var(--meridian-edge));
   border-radius: var(--meridian-radius-md);
   color: var(--meridian-ansi-default-foreground);
-  background: var(--meridian-ansi-default-background);
-  font-family: var(--meridian-font-mono);
-  font-size: var(--meridian-text-sm);
-  line-height: 1.5;
+  background: var(--meridian-ansi-background, var(--meridian-ansi-default-background));
+  font: var(--meridian-ansi-output-font, var(--meridian-text-sm) / 1.5 var(--meridian-font-mono));
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

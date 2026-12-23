@@ -1,0 +1,6 @@
+.meridian-transcript-time {
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

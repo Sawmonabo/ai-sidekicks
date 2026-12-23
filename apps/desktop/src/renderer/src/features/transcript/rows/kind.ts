@@ -55,7 +55,7 @@ const DESCRIPTORS_BY_ROW_KIND: { readonly [TKind in TranscriptRowKind]: Descript
   },
   thinking: {
     kind: "thinking",
-    glyph: "dot",
+    glyph: "brain",
     label: "Reasoning",
   },
   plan: { kind: "plan", glyph: "agent", label: "Plan" },
@@ -120,13 +120,17 @@ export function isFoldableCall(row: ProjectedTranscriptRow, hasLiveText: boolean
 
 /** Whether the service recorded a body for this tool activity. */
 export function hasToolBody(row: ProjectedTranscriptRow): boolean {
-  if (row.toolResult) {
+  const { content, toolResult } = row;
+  if (content?.status === "available") return content.body.length > 0;
+  if (
+    content?.status === "large" ||
+    (content?.status === "unavailable" && content.reason !== "absent")
+  )
+    return true;
+  if (toolResult) {
     return (
-      (row.content?.status === "available"
-        ? row.content.body.length > 0
-        : row.content !== undefined) ||
-      (row.toolResult.payload?.contentLength ?? 0) > 0 ||
-      (row.toolResult.payload?.omittedPatches?.length ?? 0) > 0
+      (toolResult.payload?.contentLength ?? 0) > 0 ||
+      (toolResult.payload?.omittedPatches?.length ?? 0) > 0
     );
   }
   return (readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY) ?? 0) > 0;
@@ -134,6 +138,8 @@ export function hasToolBody(row: ProjectedTranscriptRow): boolean {
 
 /** The tool's icon and color are shared by its row and the group's count. */
 export function toolMark(word: string): { readonly glyph: GlyphName; readonly color: string } {
+  if (word.startsWith("Session"))
+    return { glyph: "sessions", color: "var(--meridian-tool-hue-browser)" };
   if (word.startsWith("Browser"))
     return { glyph: "browser", color: "var(--meridian-tool-hue-browser)" };
   if (word.startsWith("Workflow"))

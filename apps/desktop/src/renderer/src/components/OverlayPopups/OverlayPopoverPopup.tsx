@@ -3,9 +3,11 @@
 // through `aria-controls`).
 
 import { Popover } from "@base-ui/react/popover";
+import { useContext } from "react";
 
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { OverlayFinalFocusContext } from "./final-focus.js";
 import { overlayClassName } from "./overlay-class-name.js";
 
 /** Props for `OverlayPopoverPopup`. */
@@ -26,6 +28,7 @@ export interface OverlayPopoverPopupProps {
 export function OverlayPopoverPopup(props: OverlayPopoverPopupProps): React.JSX.Element {
   const ownerWindow = useOwnerWindow();
   const airspaceRef = useAirspaceRegistration();
+  const finalFocus = useContext(OverlayFinalFocusContext);
   return (
     <Popover.Portal container={props.container ?? ownerWindow.document.body}>
       <Popover.Positioner
@@ -35,6 +38,7 @@ export function OverlayPopoverPopup(props: OverlayPopoverPopupProps): React.JSX.
       >
         <Popover.Popup
           ref={airspaceRef}
+          finalFocus={finalFocus}
           id={props.popupId}
           className={overlayClassName(props.className)}
         >

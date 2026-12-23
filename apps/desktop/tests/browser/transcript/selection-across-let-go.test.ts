@@ -332,7 +332,7 @@ describe("a selection across more of the log than the window keeps", () => {
       ]);
       const copiedAcrossEnd =
         (await copyNow())?.text ?? expect.fail("the selection across the end is copied");
-      expect(copiedAcrossEnd.startsWith(`l_${String(anchoredPosition)} `)).toBe(true);
+      expect(copiedAcrossEnd.startsWith(`l_${String(anchoredPosition)}\n`)).toBe(true);
       expect(copiedAcrossEnd.endsWith(wholeRowText.get(TOOL_ROW_COUNT - 1) ?? "")).toBe(true);
       expect(copiedAcrossEnd.includes(COMPOSER_TEXT)).toBe(false);
       expect(

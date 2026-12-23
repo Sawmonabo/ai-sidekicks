@@ -6,6 +6,8 @@
 // page's one loading delay. A refused write leaves its switch where it was and draws the refusal in
 // the strip under it, with `Try again` sending the same change again.
 
+import "./BrowserPage.css";
+
 import { Fragment } from "react";
 
 import type { Clock } from "#renderer/lib/clock.js";
@@ -59,10 +61,10 @@ export function BrowserPage(props: BrowserPageProps): React.JSX.Element {
   const { preferences, clock } = props;
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
   return (
-    <div className="meridian-settings-page">
-      <section className="meridian-settings-page__block" aria-label="Browser">
-        {BROWSER_SWITCH_ROWS.map((row) => (
-          <Fragment key={row.member}>
+    <section className="meridian-settings-page" aria-label="Browser">
+      {BROWSER_SWITCH_ROWS.map((row) => (
+        <Fragment key={row.member}>
+          <div className="meridian-settings-page__block">
             <MachineSettingSwitchRow
               preferences={preferences}
               member={row.member}
@@ -70,11 +72,11 @@ export function BrowserPage(props: BrowserPageProps): React.JSX.Element {
               descriptionLines={[row.descriptionLine]}
               isPastLoadingDelay={isPastLoadingDelay}
             />
-            {row.member === "rememberSiteData" ? props.sites : null}
-          </Fragment>
-        ))}
-      </section>
+          </div>
+          {row.member === "rememberSiteData" ? props.sites : null}
+        </Fragment>
+      ))}
       {props.installation}
-    </div>
+    </section>
   );
 }

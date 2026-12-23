@@ -14,10 +14,15 @@ export class SessionToolRows {
   readonly #messages = new Map<string, number>();
   readonly #waiting = new Map<string, SessionMessageUpdatedPayload>();
   readonly #rows: PublishedKeyedList<Row, Row>;
+  readonly #updateCall: (position: number, row: Row, source: Row) => void;
   #queue: number | undefined;
 
-  public constructor(rows: PublishedKeyedList<Row, Row>) {
+  public constructor(
+    rows: PublishedKeyedList<Row, Row>,
+    updateCall: (position: number, row: Row, source: Row) => void,
+  ) {
     this.#rows = rows;
+    this.#updateCall = updateCall;
   }
 
   /** Attach an update to an earlier row or publish it here when the opening is outside the page. */
@@ -62,7 +67,11 @@ export class SessionToolRows {
   #merge(row: Row, change: SessionToolActivity, position: number): Row {
     if (position === this.#rows.length) return { ...row, sessionTool: change };
     const opening = this.#rows.at(position)!;
-    this.#rows.set(position, { ...opening, sessionTool: { ...opening.sessionTool, ...change } });
+    this.#updateCall(
+      position,
+      { ...opening, sessionTool: { ...opening.sessionTool, ...change } },
+      row,
+    );
     return { ...row, hasSessionOpening: true };
   }
 
@@ -111,8 +120,9 @@ export class SessionToolRows {
   }
 }
 
-type Row = ProjectedTranscriptRow;
-
-function callKey(row: Row, run: string, tool: string): string {
+/** A call id may repeat in a later turn or a rerun of the same turn. */
+export function callKey(row: Row, run: string, tool: string): string {
   return run + ":" + (row.kind === "run" ? row.epoch : "") + ":" + tool;
 }
+
+type Row = ProjectedTranscriptRow;

@@ -3,12 +3,7 @@
 // `TRANSCRIPT_ROW_OWNER`) and the pane reads it back through `findTranscriptRowRenderer`. One
 // renderer, owner-scoped: the same owner may re-register (a hot reload), a different owner is
 // refused by name.
-// The props carry decisions the list makes, not facts a row holds: `agentHue` comes from
-// `AgentHueAllocator` over the session log, `isSuperseded` is whether a rollback cut the row,
-// read by the list, and `density` is whether a person folded the row.
-
 import { type DiagramPictures } from "#renderer/components/Markdown/diagram/pictures.js";
-import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";
 import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
 import { type OutputReach } from "./ansi/preparation.js";
@@ -29,13 +24,6 @@ export type TranscriptRowDensity = (typeof TRANSCRIPT_ROW_DENSITIES)[number];
 export interface TranscriptRowProps {
   /** The projected row, wire-verbatim, as `@ai-sidekicks/contracts` defines it. */
   readonly row: ProjectedTranscriptRow;
-  /**
-   * The author's place on the twelve-step wheel, or `undefined` for a row with no attributable
-   * agent. The whole assignment, not a color string: past twelve agents the wheel wraps and two
-   * agents share a step. `undefined`, not step zero, which
-   * belongs to somebody.
-   */
-  readonly agentHue: AgentHueAssignment | undefined;
   /** Whether a rollback boundary later in the list supersedes this row. */
   readonly isSuperseded: boolean;
   readonly density: TranscriptRowDensity;

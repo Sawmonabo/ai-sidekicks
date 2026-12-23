@@ -132,7 +132,7 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
           />
         )}
       </section>
-      <div className="meridian-settings-page__block meridian-settings-appearance__reading">
+      <div className="meridian-settings-page__block">
         <PreferenceRow
           control={textSize}
           controlElementId={undefined}

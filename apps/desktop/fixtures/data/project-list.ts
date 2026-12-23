@@ -41,7 +41,7 @@ export const PROJECT_LIST_OPENING_NOTICES: readonly ScenarioOpeningNotice[] = [
 ];
 
 /** One attached project with no sessions, setup or environment of its own. */
-function attachedProject(
+export function attachedProject(
   projectId: string,
   name: string,
   folderPath: string,
