@@ -1,11 +1,12 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useId, useState } from "react";
+import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definition/check";
+import { useKindList } from "../hooks/useKindList.js";
+import { useWorkflowChecks } from "../param-form/hooks/useWorkflowChecks.js";
+import { kindOf } from "../canvas/kinds.js";
 import { Popover } from "@base-ui/react/popover";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
-import type {
-  WorkflowDefinitionId,
-  WorkflowTriggerNode,
-} from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import { PackageWarnings } from "../components/PackageWarnings.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -21,11 +22,6 @@ import { readPickedFolder } from "../param-form/answers.js";
 import { useWorkflowQuery } from "../hooks/useWorkflowQuery.js";
 import type { WorkflowStart, PartialExecution } from "../hooks/useWorkflowStart.js";
 import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
-
-/** Partial runs inherit the trigger's repository unless only a parent could supply it. */
-export function needsRepositoryChoice(trigger: WorkflowTriggerNode): boolean {
-  return trigger.kind === "trigger.chat" || trigger.kind === "trigger.subWorkflow";
-}
 
 /** Ask for inputs before starting a saved version. Library rows read the document only on demand. */
 export function RunNow(props: StartProps): React.JSX.Element {
@@ -61,11 +57,20 @@ export function RunNow(props: StartProps): React.JSX.Element {
     >
       {open && definition !== undefined && definition.packageWarnings.length > 0 ? (
         <PackageWarnings definition={definition} />
-      ) : open && definition !== undefined ? (
-        <RunForm
-          key={JSON.stringify([definition.workflowVersionId, execution?.nodeId, execution?.scope])}
-          hasPreviousInput={props.hasPreviousInput === true}
+      ) : open && definition !== undefined && props.saved === undefined ? (
+        <LibraryRunForm
+          key={definition.workflowVersionId}
           definition={definition}
+          bridge={bridge}
+          label={label}
+          start={start}
+        />
+      ) : open && props.saved !== undefined ? (
+        <RunForm
+          key={JSON.stringify([props.saved.workflowVersionId, execution?.nodeId, execution?.scope])}
+          hasPreviousInput={props.hasPreviousInput === true}
+          definition={props.saved}
+          repositoryParam={props.repositoryParam}
           bridge={bridge}
           execution={execution}
           label={label}
@@ -84,7 +89,11 @@ export function RunNow(props: StartProps): React.JSX.Element {
 }
 
 type StartProps = (
-  | { readonly saved: WorkflowDefinitionReadResponse; readonly latestVersionId?: never }
+  | {
+      readonly saved: WorkflowDefinitionReadResponse;
+      readonly repositoryParam: string | undefined;
+      readonly latestVersionId?: never;
+    }
   | {
       readonly saved?: never;
       readonly latestVersionId: WorkflowDefinitionReadResponse["workflowVersionId"];
@@ -97,48 +106,86 @@ type StartProps = (
   readonly start: WorkflowStart;
 };
 
-function RunForm(props: {
+interface RunFormProps {
   readonly definition: WorkflowDefinitionReadResponse;
   readonly bridge: PlatformBridge;
   readonly execution: PartialExecution | undefined;
   readonly hasPreviousInput: boolean;
   readonly label: string;
   readonly start: WorkflowStart;
-}): React.JSX.Element {
-  const { definition, execution, bridge, start } = props;
+  readonly repositoryParam: string | undefined;
+}
+
+// A Library row has no open graph. Load the same trigger capabilities only while its form is open.
+function LibraryRunForm(
+  props: Pick<RunFormProps, "definition" | "bridge" | "label" | "start">,
+): React.JSX.Element {
+  const catalog = useKindList(props.bridge);
+  const checks = useWorkflowChecks(true);
+  const clock = useClock();
+  if (catalog.state.kind === "failed")
+    return (
+      <WorkflowRefusal
+        action="load workflow steps"
+        refusal={catalog.state.refusal}
+        onTryAgain={catalog.retry}
+      />
+    );
+  if (checks.state === "failed")
+    return (
+      <span role="alert">
+        Couldn’t load workflow checks <TryAgainButton onPress={checks.loadAgain} />
+      </span>
+    );
+  if (catalog.state.kind !== "loaded" || checks.state !== "ready")
+    return <LoadingNotice title="Loading…" clock={clock} />;
+  const { trigger } = props.definition.document;
+  const spec = kindOf(catalog.state.value.kinds, trigger);
+  const repositoryParam =
+    spec === undefined ? undefined : deriveWorkflowHandles(spec, trigger).repositoryParam;
+  return (
+    <RunForm
+      {...props}
+      repositoryParam={repositoryParam}
+      execution={undefined}
+      hasPreviousInput={false}
+    />
+  );
+}
+
+function RunForm(props: RunFormProps): React.JSX.Element {
+  const { definition, execution, bridge, start, repositoryParam } = props;
   const trigger = definition.document.trigger;
   const fields = trigger.inputs ?? [];
-  const asksRepository = execution === undefined || needsRepositoryChoice(trigger);
+  const asksRepository = execution === undefined || repositoryParam === undefined;
   const canReuse = execution !== undefined && props.hasPreviousInput && fields.length > 0;
   const [reuse, setReuse] = useState(false);
   const refusedInputs =
     start.state.kind === "refused" ? start.state.refusal.workflowInputs : undefined;
   const reuseInput = canReuse && reuse && refusedInputs === undefined;
+  const initialProject =
+    repositoryParam === undefined ? undefined : trigger.params[repositoryParam];
   const [repository, setRepository] = useState(
-    execution === undefined && typeof trigger.params["project"] === "string"
-      ? trigger.params["project"]
-      : "",
+    typeof initialProject === "string" ? initialProject : "",
   );
   const [answers, setAnswers] = useState<Record<string, unknown>>(() =>
     Object.fromEntries(fields.map((field) => [field.name, field.default])),
   );
-  const [issues, setIssues] = useState<Record<string, string>>({});
+  const [issues, setIssues] = useState<ReadonlySet<string>>(() => new Set());
   const prefix = useId();
   function inputNeeded(name: string): string {
     return `${name} is needed before this can run.`;
   }
   function submit(): void {
-    const errors: Record<string, string> = {};
+    const errors = new Set<string>();
     const values = Object.fromEntries(
       (reuseInput ? [] : fields).map((field) => {
         const answer = answers[field.name];
         if (
           field.required === true &&
-          (answer === undefined ||
-            answer === null ||
-            (typeof answer === "string" && answer.trim() === ""))
+          (answer === undefined || answer === null || (typeof answer === "string" && answer === ""))
         ) {
-          errors[field.name] = inputNeeded(field.name);
+          errors.add(field.name);
         }
         const picked = field.type === "path" ? readPickedFolder(answer) : undefined;
         return [
@@ -148,7 +195,7 @@ function RunForm(props: {
       }),
     );
     setIssues(errors);
-    if (Object.keys(errors).length > 0) return;
+    if (errors.size > 0) return;
     start.take({
       definition,
       execution,
@@ -173,7 +220,7 @@ function RunForm(props: {
             onChange={(next) => {
               start.reset();
               setReuse(false);
-              setIssues({});
+              setIssues(new Set());
               setRepository(next);
             }}
           />
@@ -187,7 +234,7 @@ function RunForm(props: {
               onChange={(event) => {
                 start.reset();
                 setReuse(event.target.checked);
-                setIssues({});
+                setIssues(new Set());
               }}
             />
             Reuse previous input from this repository when available
@@ -209,8 +256,9 @@ function RunForm(props: {
               }}
               answer={answers[field.name]}
               issue={
-                issues[field.name] ??
-                (refusedInputs?.includes(field.name) ? inputNeeded(field.name) : undefined)
+                issues.has(field.name) || refusedInputs?.includes(field.name)
+                  ? inputNeeded(field.name)
+                  : undefined
               }
               isDisabled={busy}
               pickFolder={() => bridge.native.showOpenDialog({ purpose: "pickFolder" })}
@@ -218,12 +266,9 @@ function RunForm(props: {
                 setReuse(false);
                 start.reset();
                 setIssues((previous) => {
-                  const refused = (refusedInputs ?? []).map((name) => [name, inputNeeded(name)]);
-                  const { [field.name]: _resolved, ...rest } = {
-                    ...previous,
-                    ...Object.fromEntries(refused),
-                  };
-                  return rest;
+                  const remaining = new Set([...previous, ...(refusedInputs ?? [])]);
+                  remaining.delete(field.name);
+                  return remaining;
                 });
                 setAnswers((current) => ({ ...current, [field.name]: value }));
               }}

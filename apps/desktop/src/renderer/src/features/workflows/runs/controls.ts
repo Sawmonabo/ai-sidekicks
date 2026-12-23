@@ -29,6 +29,13 @@ export function runHeaderControls(run: WorkflowRunReadResponse): readonly RunHea
   return hasQuietWait(run) ? WAIT_CONTROLS : EVERY_HEADER_CONTROL;
 }
 
+/** The builder shows one action for the attached run until it ends. */
+export function builderRunControl(run: WorkflowRunReadResponse): "resume" | "cancel" | undefined {
+  if (runHeaderControls(run).includes("resume") && resumeAvailability(run).kind === "allowed")
+    return "resume";
+  return cancelAvailability(run).kind === "allowed" ? "cancel" : undefined;
+}
+
 /** Whether a header control may act on this run. */
 export function runHeaderControlAvailability(
   control: RunHeaderControl,

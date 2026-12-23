@@ -1,7 +1,11 @@
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkflowRefusal } from "./WorkflowRefusal.js";
 import type { WorkflowCallState } from "../hooks/useWorkflowCall.js";
-import type { RunControlAvailability } from "../runs/controls.js";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { runHeaderControlAvailability, type RunControlAvailability } from "../runs/controls.js";
+import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
 import { ActionButton } from "./ActionButton.js";
 
 /**
@@ -36,5 +40,28 @@ export function RunControl(props: {
         <WorkflowRefusal action={props.label.toLowerCase()} refusal={act.refusal} />
       ) : null}
     </span>
+  );
+}
+
+/** Cancel or resume the displayed execution from the run page or builder toolbar. */
+export function RunProgressControl(props: {
+  readonly run: WorkflowRunReadResponse;
+  readonly bridge: PlatformBridge;
+  readonly action: "cancel" | "resume";
+}): React.JSX.Element {
+  const { action, bridge, run } = props;
+  const method = action === "cancel" ? "workflow.run.cancel" : "workflow.run.resume";
+  const call = useWorkflowCall(() =>
+    callDaemon(bridge, method, { workflowRunId: run.workflowRunId }),
+  );
+  return (
+    <RunControl
+      label={action === "cancel" ? "Cancel" : "Resume"}
+      availability={runHeaderControlAvailability(action, run)}
+      act={call.state}
+      onPress={() => {
+        call.take(undefined);
+      }}
+    />
   );
 }

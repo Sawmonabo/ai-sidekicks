@@ -25,7 +25,10 @@ import { TRIGGER_KIND_WORDS, startedByWords } from "#renderer/features/workflows
 import { isGoing, runHeaderControlAvailability, runHeaderControls } from "../../controls.js";
 import { runHeaderLines, runLiveLine } from "../header-lines.js";
 import { currentStep } from "../../steps.js";
-import { RunControl } from "#renderer/features/workflows/components/RunControl.js";
+import {
+  RunControl,
+  RunProgressControl,
+} from "#renderer/features/workflows/components/RunControl.js";
 import { OpenInReview, type ReviewOpener } from "./OpenInReview.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import { useGoneSessionLine } from "#renderer/features/workflows/hooks/useGoneSessionLine.js";
@@ -82,12 +85,6 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
     (started) => {
       props.onOpenRun(started.workflowRunId);
     },
-  );
-  const cancel = useWorkflowCall(() =>
-    callDaemon(bridge, "workflow.run.cancel", { workflowRunId }),
-  );
-  const resume = useWorkflowCall(() =>
-    callDaemon(bridge, "workflow.run.resume", { workflowRunId }),
   );
   const { chainRoot } = run;
   const isChained = chainRoot !== undefined && chainRoot.runId !== workflowRunId;
@@ -251,26 +248,11 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
             }}
           />
         ) : null}
-        {controls.includes("cancel") ? (
-          <RunControl
-            label="Cancel"
-            availability={runHeaderControlAvailability("cancel", run)}
-            act={cancel.state}
-            onPress={() => {
-              cancel.take(undefined);
-            }}
-          />
-        ) : null}
-        {controls.includes("resume") ? (
-          <RunControl
-            label="Resume"
-            availability={runHeaderControlAvailability("resume", run)}
-            act={resume.state}
-            onPress={() => {
-              resume.take(undefined);
-            }}
-          />
-        ) : null}
+        {controls.map((action) =>
+          action === "rerun" ? null : (
+            <RunProgressControl key={action} run={run} bridge={bridge} action={action} />
+          ),
+        )}
         {/* The state is said once: beside the controls here, as a fact on a full header. */}
         {isQuiet ? statusChip : null}
         {review === undefined ? null : (

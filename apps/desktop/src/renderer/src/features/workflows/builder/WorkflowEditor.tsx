@@ -3,24 +3,26 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import type { WorkflowVersionId } from "@ai-sidekicks/contracts/workflow/definition/document";
+import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { workflowPinHash } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { RunProgressControl } from "../components/RunControl.js";
+import { builderRunControl } from "../runs/controls.js";
+import { currentStep } from "../runs/steps.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { WorkflowPopover } from "../components/WorkflowPopover.js";
 import { RunStatusChip } from "../components/RunStatusChip.js";
 import { layoutCanvas } from "../canvas/node-box.js";
-import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
 import { createRunRead } from "../reading.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
 import { PackageWarnings } from "../components/PackageWarnings.js";
 import { WorkflowRefusal } from "../components/WorkflowRefusal.js";
 import { useWorkflowStart, type PartialExecution } from "../hooks/useWorkflowStart.js";
-import { RunNow, needsRepositoryChoice } from "../start/RunNow.js";
+import { RunNow } from "../start/RunNow.js";
 import { RUN_STATUS_WORDS } from "../words.js";
 import { DefinitionSettings } from "./components/DefinitionSettings.js";
 import { Versions } from "./components/Versions.js";
@@ -46,18 +48,9 @@ export function WorkflowEditor(props: {
   const created = useRef(location.pendingRun);
   const summary = location.definitions.find((row) => row.id === saved?.id);
   const latest = summary?.lastRun?.workflowRunId;
-  const [copied] = useState(location.copy?.workflowRunId);
-  const [started, setStarted] = useState<{
-    id: WorkflowRunId;
-    previous: WorkflowRunId | undefined;
-  }>();
-  // A copied run stays on screen until we start another. Then follow the list once it catches up.
-  const runId =
-    started === undefined
-      ? (copied ?? latest)
-      : latest === undefined || latest === started.previous
-        ? started.id
-        : latest;
+  // Another trigger may fire while this window is controlling the run it started.
+  const [selectedRun, setSelectedRun] = useState(location.copy?.workflowRunId);
+  const runId = selectedRun ?? latest;
   const { state: read, read: live } = useWindowTriggeredRead(
     sources.bridge.transportReconnect,
     sources,
@@ -65,6 +58,7 @@ export function WorkflowEditor(props: {
     () => (runId === undefined ? undefined : createRunRead(sources, runId)),
   );
   const run = read.kind === "loaded" ? read.value : undefined;
+  const deleted = read.kind === "failed" && read.refusal.code === WORKFLOW_RUN_NOT_FOUND_CODE;
   const { read: pinned, readAgain } = useRunDocument(
     sources.bridge,
     run?.definitionId,
@@ -95,11 +89,9 @@ export function WorkflowEditor(props: {
     run !== undefined && pinned.kind === "read" && pins.hashes !== undefined
       ? pinned.document
       : undefined;
-  const running = run?.status === "running" || run?.status === "new" || run?.status === "waiting";
-  const cancel = useWorkflowCall((workflowRunId: WorkflowRunId) =>
-    callDaemon(sources.bridge, "workflow.run.cancel", { workflowRunId }),
-  );
+  const control = run === undefined ? undefined : builderRunControl(run);
   const trigger = document.trigger;
+  const repositoryParam = trigger && editing.graph.nodeHandles[trigger.id]?.repositoryParam;
   const launchRun = useWorkflowStart(sources.bridge, afterStart);
   const { panel, setPanel } = launchRun;
   const starting = launchRun.state.kind === "sending";
@@ -107,13 +99,17 @@ export function WorkflowEditor(props: {
   const runnable =
     trigger !== undefined &&
     !starting &&
+    (selectedRun === undefined || run !== undefined || deleted) &&
     !editing.saving &&
     editing.unfinished.size === 0 &&
     editing.issues.length === 0 &&
     (unsaved !== undefined || !hasPackageWarnings);
-  useAnnounceWhenChanged(run === undefined ? undefined : RUN_STATUS_WORDS[run.status], "polite");
+  useAnnounceWhenChanged(
+    run === undefined ? undefined : `Run ${RUN_STATUS_WORDS[run.status].toLowerCase()}`,
+    "polite",
+  );
   function afterStart(id: WorkflowRunId): void {
-    setStarted({ id, previous: latest });
+    setSelectedRun(id);
     location.refresh();
   }
   function launch(
@@ -121,7 +117,7 @@ export function WorkflowEditor(props: {
     workflowVersionId: WorkflowVersionId,
   ): void {
     if (trigger === undefined) return;
-    if (execution !== "manual" && !needsRepositoryChoice(trigger) && !trigger.inputs?.length) {
+    if (execution !== "manual" && repositoryParam !== undefined && !trigger.inputs?.length) {
       launchRun.take({ definition: { workflowVersionId, name: document.name }, execution });
       return;
     }
@@ -278,23 +274,22 @@ export function WorkflowEditor(props: {
           </WorkflowPopover>
         )}
         {saveButton("save")}
-        {running && run !== undefined ? (
-          <ActionButton
-            disabled={cancel.state.kind === "sending"}
-            onClick={() => {
-              cancel.take(run.workflowRunId);
-            }}
-          >
-            Cancel
-          </ActionButton>
+        {control !== undefined && run !== undefined ? (
+          <RunProgressControl
+            key={`${run.workflowRunId}/${control}`}
+            action={control}
+            run={run}
+            bridge={sources.bridge}
+          />
         ) : saved !== undefined && unsaved === undefined && editing.issues.length === 0 ? (
           <RunNow
             bridge={sources.bridge}
             definitionId={saved.id}
             saved={saved}
+            repositoryParam={repositoryParam}
             start={launchRun}
             disabled={!runnable}
-            hasPreviousInput={runId !== undefined}
+            hasPreviousInput={run !== undefined}
           />
         ) : (
           <ActionButton
@@ -353,7 +348,7 @@ export function WorkflowEditor(props: {
         <span className="meridian-workflow-spacer" />
         {run !== undefined && (
           <>
-            <RunStatusChip status={run.status} />
+            <RunStatusChip status={run.status} waitCause={currentStep(run)?.waitCause} />
             <ActionButton
               onClick={() => {
                 openRun(run.workflowRunId);
@@ -363,14 +358,18 @@ export function WorkflowEditor(props: {
             </ActionButton>
           </>
         )}
-        {read.kind === "failed" && (
-          <ActionButton
-            onClick={() => {
-              live?.refresh("user-request");
-            }}
-          >
-            {refusedActWords("load this run", read.refusal)} · Try again
-          </ActionButton>
+        {deleted ? (
+          <span role="status">The previous run has been deleted.</span>
+        ) : (
+          read.kind === "failed" && (
+            <ActionButton
+              onClick={() => {
+                live?.refresh("user-request");
+              }}
+            >
+              {refusedActWords("load this run", read.refusal)} · Try again
+            </ActionButton>
+          )
         )}
         {pinned.kind === "failed" && (
           <ActionButton onClick={readAgain}>
@@ -386,7 +385,9 @@ export function WorkflowEditor(props: {
           runDocument={overlay}
           dirty={dirty}
           sources={sources}
-          startRun={running || !runnable || panel !== undefined ? undefined : startRun}
+          startRun={
+            control !== undefined || !runnable || panel !== undefined ? undefined : startRun
+          }
           askSave={
             canSave
               ? () => {
@@ -404,9 +405,6 @@ export function WorkflowEditor(props: {
         )}
         {editing.leave === undefined && failures}
         {pins.issue !== undefined && <strong role="alert">{pins.issue}</strong>}
-        {cancel.state.kind === "refused" && (
-          <strong role="alert">{refusedActWords("cancel this run", cancel.state.refusal)}</strong>
-        )}
         {panel === undefined && launchRun.state.kind === "refused" && (
           <WorkflowRefusal
             action="start this run"
