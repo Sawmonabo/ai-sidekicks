@@ -22,18 +22,8 @@ import type { McpMutationOutcome } from "../mutation.js";
 import { SessionName, sessionNameWords } from "./SessionName.js";
 
 /**
- * What the last change to one control did, in place: `Sending…`, or the control's own in-flight
- * words, while it is on its way, once past the short delay; then one line for each grade the
- * service answered, saying when the change takes effect, and one line for each running session it
- * failed on, named as the session list names it; or, for a sign-in, that its page opened in the
- * browser. An added server draws no grade line, since its new row in the list shows it. A
- * reconnect's answer is the row's own state word, so it draws nothing here. Handed `onTryAgain`, a refusal draws as the
- * strip ending in `Try again`. A session the list does not name yet gets its line only once its
- * name arrives, so no placeholder is ever read out as a name.
- *
- * A partial outcome reads as one: a change can be saved and still miss one running session, and
- * a single verdict would leave that session on the old setting while the person believes it
- * moved. No grade, outcome value, error code or session id reaches the screen.
+ * The latest result of a single action, including failures in individual sessions.
+ * A later status update cannot erase what happened during a reconnect.
  */
 export function MutationOutcomeLine(props: {
   readonly outcome: McpMutationOutcome;
@@ -86,6 +76,20 @@ export function MutationOutcomeLine(props: {
         />
       </div>
     );
+  }
+  if (outcome.kind === "reconnect") {
+    return outcome.failedLegs.map((leg) => {
+      const entry = listedSessionOf(sessionDirectory, leg.sessionId);
+      const name = entry ? sessionNameWords(entry) : "a running session";
+      return (
+        <InlineRefusal
+          key={mcpLiveLegKeyOf(leg)}
+          code="mcp-reconnect-failed"
+          detail={`Couldn't reconnect in ${name}`}
+          attempt={outcome}
+        />
+      );
+    });
   }
   const { settlement } = outcome;
   const failedResults = (settlement.liveResults ?? []).filter(

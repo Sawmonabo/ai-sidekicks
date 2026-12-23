@@ -19,6 +19,7 @@ import type {
   McpServerDeleteRequest,
   McpServerDeleteResponse,
   McpServerEnabledUpdateRequest,
+  McpServerLegStatus,
   McpServerMutationResponse,
   McpServerReconnectRequest,
   McpServerReconnectResponse,
@@ -59,6 +60,11 @@ export type McpMutationOutcome =
       readonly kind: "settled" | "serverSent";
       readonly binding: McpServerBindingRef;
       readonly settlement: McpChangeSettlement;
+    }
+  | {
+      readonly kind: "reconnect";
+      readonly binding: McpServerBindingRef;
+      readonly failedLegs: readonly McpServerLegStatus[];
     }
   | { readonly kind: "signInPageOpened"; readonly binding: McpServerBindingRef }
   | {

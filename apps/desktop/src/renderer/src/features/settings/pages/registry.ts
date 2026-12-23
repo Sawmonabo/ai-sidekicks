@@ -255,10 +255,10 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         "overrides",
         "reconnect",
         "authorize",
+        "check all servers",
+        "status",
       ],
-      note:
-        "The tool servers Claude Code and Codex connect to, and what each is allowed to do. " +
-        "Read live from the background service.",
+      note: "Check connections and choose which tools your sidekicks can use.",
       body: () => import("./mcp-servers/body.js"),
     },
     {

@@ -1,25 +1,20 @@
-/* The MCP servers page's styles: the server list beside the selected server, and the lists
- * inside it.
- *
- * Page-local, since a shared settings sheet would carry every page's rules; `McpServersPage.tsx`
- * imports it. Nothing outside `meridian-mcp__` appears, so no rule outlives the body. Every
- * color is a Meridian custom property and every space a step on the scale. Nothing is sized in
- * absolute units: each list is a wrapping row of chips and wire strings, and a fixed width
- * would truncate the identifiers a person reads this page to compare.
- */
-
 /* The list and the selected server side by side, the selected one taking the wider share; a
    pane too narrow for both stacks them. */
 .meridian-mcp {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--meridian-space-3);
+  gap: var(--meridian-space-4);
+  overflow-wrap: anywhere;
 }
 
 .meridian-mcp__list {
   display: flex;
-  flex: 1 1 16rem;
+  flex: 1 1 17rem;
+  position: relative;
+  max-block-size: 65vh;
+  overflow-y: auto;
+  padding: var(--meridian-space-1);
   flex-direction: column;
   gap: var(--meridian-space-2);
   min-width: 0;
@@ -39,16 +34,18 @@
   display: flex;
   gap: var(--meridian-space-1);
   padding: var(--meridian-space-2) var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
+  border: 1px solid transparent;
   border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
+  background: transparent;
   color: var(--meridian-text);
 }
 
 .meridian-mcp__entry {
   flex-direction: column;
+  box-sizing: border-box;
   width: 100%;
   font: inherit;
+  overflow-wrap: anywhere;
   text-align: left;
   cursor: pointer;
 }
@@ -63,19 +60,37 @@
   background: var(--meridian-surface-raised);
 }
 
-/* The selected server carries a hairline in the accent at its leading edge, as the page list's
-   current entry does. */
 .meridian-mcp__entry[aria-current="true"] {
-  box-shadow: inset var(--meridian-leading-edge) 0 0 0 var(--meridian-accent);
+  background: color-mix(in oklch, var(--meridian-accent) 12%, transparent);
+  box-shadow: inset var(--meridian-leading-edge) 0 0 var(--meridian-accent);
+}
+
+.meridian-mcp__group {
+  padding: var(--meridian-space-2) var(--meridian-space-3) var(--meridian-space-1);
+}
+
+.meridian-mcp__updated {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-12);
 }
 
 .meridian-mcp__entry-identity,
 .meridian-mcp__detail-head,
-.meridian-mcp__config {
+.meridian-mcp__section-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--meridian-space-2);
+}
+
+.meridian-mcp__entry-identity,
+.meridian-mcp__section-head {
+  justify-content: space-between;
+  inline-size: 100%;
+}
+
+.meridian-mcp__entry-identity > :first-child {
+  font-weight: 600;
 }
 
 .meridian-mcp__entry-place,
@@ -86,10 +101,11 @@
 .meridian-mcp__detail {
   display: flex;
   flex: 2 1 24rem;
+  box-sizing: border-box;
   flex-direction: column;
   gap: var(--meridian-space-2);
   min-width: 0;
-  padding: var(--meridian-space-3);
+  padding: var(--meridian-space-4);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   background: var(--meridian-surface);
@@ -97,20 +113,38 @@
 
 .meridian-mcp__detail-title {
   margin: 0;
-  font-size: var(--meridian-text-md);
-  font-weight: 500;
+  font-size: var(--meridian-text-lg);
+  font-weight: 600;
 }
 
 .meridian-mcp__detail-block {
   display: flex;
   flex-direction: column;
+  gap: var(--meridian-space-2);
+  border-block-start: 1px solid var(--meridian-edge);
+  margin-block-start: var(--meridian-space-1);
+  padding-block-start: var(--meridian-space-3);
+}
+
+.meridian-mcp__detail-block > button {
+  align-self: flex-start;
+}
+
+.meridian-mcp__config {
+  display: flex;
+  flex-direction: column;
   gap: var(--meridian-space-1);
+  padding: var(--meridian-space-3);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface-sunken);
 }
 
 /* Every enumeration on this pane is bounded and scrolls inside its own box, so many legs,
    tools, names or arguments do not push the controls off the page. The box is a wrapper, not the
    list, because the bar is drawn inside it and a list holds only its items. */
 .meridian-mcp__scroller {
+  position: relative;
+  min-inline-size: 0;
   max-height: var(--meridian-enumeration-max-height);
   overflow-y: auto;
 }
@@ -135,7 +169,6 @@
 }
 
 .meridian-mcp__leg,
-.meridian-mcp__tool,
 .meridian-mcp__tool-setting {
   display: flex;
   flex-wrap: wrap;
@@ -143,11 +176,36 @@
   gap: var(--meridian-space-2);
 }
 
-/* A per-tool choice: its caption, then the choice it names. */
+.meridian-mcp__tool {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-2);
+}
+
+.meridian-mcp__tool + .meridian-mcp__tool {
+  border-block-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-mcp__tool-setting {
+  justify-content: space-between;
+}
+
 .meridian-mcp__tool-choice {
   display: inline-flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--meridian-space-2);
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  min-width: 0;
+}
+
+.meridian-mcp__tool-choice span {
+  flex: 1 1 auto;
+}
+
+.meridian-mcp__tool-choice select {
+  max-inline-size: 100%;
 }
 
 .meridian-mcp__names {
@@ -173,8 +231,7 @@
   font-weight: 500;
 }
 
-/* `Add a server` and `Browse servers` under the list: their line and buttons, then whichever is
-   open, each a column of fields or results. */
+/* Opening the form or search leaves the server list and its selection in place. */
 .meridian-mcp__adding,
 .meridian-mcp__add-form,
 .meridian-mcp__browse,
@@ -186,11 +243,27 @@
   min-width: 0;
 }
 
-.meridian-mcp__adding {
-  margin-top: var(--meridian-space-3);
+.meridian-mcp__adding-head,
+.meridian-mcp__check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2);
 }
 
-.meridian-mcp__adding-head,
+.meridian-mcp__check {
+  flex: 1 1 24rem;
+}
+
+.meridian-mcp__check > span {
+  flex: 1 1 15rem;
+}
+
+.meridian-mcp__check button:disabled {
+  color: var(--meridian-text-muted);
+  background: var(--meridian-surface-sunken);
+}
+
 .meridian-mcp__add-actions,
 .meridian-mcp__pair,
 .meridian-mcp__figure-field {

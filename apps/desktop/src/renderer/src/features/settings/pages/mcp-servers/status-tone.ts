@@ -5,16 +5,11 @@
 import type { ChipTone } from "#renderer/components/Chip/Chip.js";
 import type { McpServerStatus } from "@ai-sidekicks/contracts/mcp/server";
 
-/**
- * The mapping.
- *
- * `unknown` is `attention`, not `failure`: lost observability is not a fault. `starting` is
- * neutral because a transition is not news.
- */
+// Reserve attention for sign-in. A missing observation needs no intervention.
 const TONE_FOR_SERVER_STATUS: Readonly<Record<McpServerStatus, ChipTone>> = {
   failed: "failure",
   needsAuth: "attention",
-  unknown: "attention",
+  unknown: "neutral",
   starting: "neutral",
   connected: "accent",
 };

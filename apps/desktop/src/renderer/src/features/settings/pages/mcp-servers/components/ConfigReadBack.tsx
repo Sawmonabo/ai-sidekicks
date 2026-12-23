@@ -1,22 +1,12 @@
 import type { ReactNode } from "react";
 
-import { Chip } from "#renderer/components/Chip/Chip.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
 import { SERVER_TRANSPORT_WORDS } from "../transport-words.js";
 
-/**
- * One binding's configuration, exactly as the daemon serves it back.
- *
- * This is the redacted view and nothing else: the wire carries `envVarNames`, `headerNames`
- * and `urlQueryParamNames`, so a value is not withheld here, it never arrived. The URL arrives
- * with its query and any user name or password stripped at the daemon and is rendered
- * verbatim, since a second redaction rule here would drift from the first. Names render as
- * names, not as a table with a blank value column, which would read as an empty value.
- * Arguments are rendered, not counted, because `--read-only` and `--allow-write` are the same
- * command with opposite grants.
- */
+/** Show the service’s redacted declaration. Managed addresses expose only their host. */
 export function ConfigReadBack(props: {
   readonly hostOnly: boolean;
   readonly config: McpServerInventoryEntry["config"];
@@ -24,7 +14,9 @@ export function ConfigReadBack(props: {
   const { config } = props;
   return (
     <div className="meridian-mcp__config">
-      <Chip label={SERVER_TRANSPORT_WORDS[config.transport]} />
+      <span className="meridian-settings-page__aside">
+        {props.hostOnly && "url" in config ? "Host" : SERVER_TRANSPORT_WORDS[config.transport]}
+      </span>
       {config.transport === "stdio" ? (
         <>
           <WireFigure value={config.command} />
@@ -32,7 +24,7 @@ export function ConfigReadBack(props: {
           {renderNameList("Environment variables", config.envVarNames)}
         </>
       ) : config.transport === "unknown" ? null : props.hostOnly ? (
-        <WireFigure value={URL.parse(config.url)?.host ?? "Unknown host"} />
+        <ManagedHost address={config.url} />
       ) : (
         <>
           <WireFigure value={config.url} />
@@ -45,8 +37,24 @@ export function ConfigReadBack(props: {
           )}
         </>
       )}
+      {"startupTimeoutSec" in config && config.startupTimeoutSec !== undefined && (
+        <span className="meridian-settings-page__aside">
+          Start-up timeout · <WireFigure value={quantity(config.startupTimeoutSec, "second")} />
+        </span>
+      )}
+      {"toolTimeoutSec" in config && config.toolTimeoutSec !== undefined && (
+        <span className="meridian-settings-page__aside">
+          Tool timeout · <WireFigure value={quantity(config.toolTimeoutSec, "second")} />
+        </span>
+      )}
     </div>
   );
+}
+
+// A provider can supply either a bare host with a port or a redacted address.
+function ManagedHost({ address }: { readonly address: string }): ReactNode {
+  const host = URL.parse(address.includes("://") ? address : `https://${address}`)?.host;
+  return host ? <WireFigure value={host} /> : <span>Host unavailable</span>;
 }
 
 /** One rendered wire string, and the identity the list around it keys it by. */

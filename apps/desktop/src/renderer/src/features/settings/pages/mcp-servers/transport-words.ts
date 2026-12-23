@@ -9,5 +9,5 @@ export const SERVER_TRANSPORT_WORDS: Readonly<Record<McpServerConfigView["transp
   http: "An address",
   sse: "An address",
   ws: "An address",
-  unknown: "Unknown connection",
+  unknown: "Connection details unavailable",
 };

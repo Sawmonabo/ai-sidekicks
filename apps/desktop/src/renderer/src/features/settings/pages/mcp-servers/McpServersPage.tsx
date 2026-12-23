@@ -1,6 +1,6 @@
 import "./McpServersPage.css";
 
-import { Fragment, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useId, useRef, useState, type ReactNode } from "react";
 
 import type {
   McpProviderReadFailure,
@@ -24,16 +24,19 @@ import { REOPEN_FAILED_FALLBACK } from "#renderer/services/transport/reopening-s
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
+import { MCP_PROBE_FAILURE, MCP_PROBE_NOTICE } from "#renderer/lib/mcp/server-status-words.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
+import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { policySource, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import {
-  createMcpInventoryRead,
-  type ListMcpInventory,
-  type SubscribeMcpInventoryChanges,
+import type {
+  ListMcpInventory,
+  SubscribeMcpInventoryChanges,
 } from "#renderer/services/daemon/mcp/inventory.js";
 import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import {
@@ -108,7 +111,8 @@ export function McpServersPage(props: {
   const mintKey = props.mintKey ?? mintIdempotencyKey;
   // The scenario's frozen clock under the fixture, the real one otherwise.
   const clock = useClock();
-  const [isPaused, setPaused] = useState(false);
+  const listRef = useDrawOverlayScrollbar<HTMLDivElement>();
+  const checkScopeId = useId();
   // The selected server's binding key, the first server's until a person picks another; a
   // selection whose server leaves the inventory selects nothing.
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
@@ -119,46 +123,42 @@ export function McpServersPage(props: {
   // The last number handed to an opening of the add form, kept for the page's whole life; a ref,
   // since handing out a number draws nothing.
   const lastOpening = useRef(0);
-  const subject = useMemo(() => ({ operations, bridge }), [operations, bridge]);
-  const { state, read: inventoryRead } = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    subject,
-    "inventory",
-    () =>
-      createMcpInventoryRead({
-        listInventory: operations.listInventory,
-        subscribeInventoryChanges: (onChange) =>
-          operations.subscribeInventoryChanges(
-            onChange,
-            ({ serverBindingId, outcome, failureReason }) => {
-              publishOutcomes((held) => {
-                const key = signInOutcomeKeyOf(serverBindingId);
-                const current = held.get(key);
-                if (
-                  current?.kind !== "signInPageOpened" &&
-                  current?.kind !== "browserUnavailable" &&
-                  current?.kind !== "sending"
-                )
-                  return held;
-                const next = new Map(held);
-                if (outcome === "success") next.delete(key);
-                else
-                  next.set(key, {
-                    kind: "refused",
-                    binding: current.binding,
-                    refusal: {
-                      ...refuse(MCP_MUTATION_ORIGIN, "mcp-sign-in-failed", "Couldn't sign in"),
-                      ...(failureReason ? { providerFailureDetail: failureReason } : {}),
-                    },
-                  });
-                return next;
-              });
+  const {
+    state,
+    read: inventoryRead,
+    paused: isPaused,
+    probeState,
+    probe,
+    retry: readAgain,
+  } = useToolInventory({
+    bridge,
+    operations,
+    clock,
+    onSignIn: ({ serverBindingId, outcome, failureReason }) => {
+      publishOutcomes((held) => {
+        const key = signInOutcomeKeyOf(serverBindingId);
+        const current = held.get(key);
+        if (
+          current?.kind !== "signInPageOpened" &&
+          current?.kind !== "browserUnavailable" &&
+          current?.kind !== "sending"
+        )
+          return held;
+        const next = new Map(held);
+        if (outcome === "success") next.delete(key);
+        else
+          next.set(key, {
+            kind: "refused",
+            binding: current.binding,
+            refusal: {
+              ...refuse(MCP_MUTATION_ORIGIN, "mcp-sign-in-failed", "Couldn't sign in"),
+              ...(failureReason ? { providerFailureDetail: failureReason } : {}),
             },
-            setPaused,
-          ),
-        clock,
-      }),
-  );
+          });
+        return next;
+      });
+    },
+  });
 
   // The update form: two presses settling in one tick would each write the map they read at
   // render and the second would erase the first, and an update refused because the bridge has
@@ -295,8 +295,12 @@ export function McpServersPage(props: {
   };
   const reconnect = (binding: McpServerBindingRef): void => {
     sendChange(reconnectOutcomeKeyOf(binding), binding, async () => {
-      await operations.sendReconnect(binding);
-      return { kind: "settled", binding, settlement: { grades: [], liveResults: undefined } };
+      const { legs } = await operations.sendReconnect(binding);
+      return {
+        kind: "reconnect",
+        binding,
+        failedLegs: legs.filter((leg) => leg.status === "failed"),
+      };
     });
   };
   // Only the facet pressed is sent: a set names that facet alone and a clear clears it alone, so
@@ -329,6 +333,11 @@ export function McpServersPage(props: {
 
   const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
   const { providerSections, accounts, accountRead } = useMcpAccounts(bridge, clock, servers);
+  const missingStatusCount =
+    probeState === "checked"
+      ? servers.filter((server) => server.status === "unknown" && !server.proofOfPossessionRequired)
+          .length
+      : 0;
   const attachedProjects = attachedProjectsOf(projects.state);
   const groups = Map.groupBy(servers, (entry) =>
     entry.scope === "connector"
@@ -342,9 +351,6 @@ export function McpServersPage(props: {
   // Where the app's own re-reads of a reply that named a failed part stand; `Try again` waits on
   // them being spent.
   const retryStanding = state.kind === "loaded" ? state.retryStanding : undefined;
-  const readAgain = (): void => {
-    inventoryRead.refresh("user-request");
-  };
   const observedStamps = observedStampsOf(servers);
   const nowMilliseconds = useRelativeTimesNow(clock, observedStamps);
   // How the removal of the server last selected settled, which stands where that server stood.
@@ -366,7 +372,11 @@ export function McpServersPage(props: {
   const providersWithNone = providerSections.filter(
     (section) =>
       !servers.some((entry) => entry.provider === section.provider) &&
-      !failedProviders.some((failure) => failure.provider === section.provider),
+      state.kind === "loaded" &&
+      !failedProviders.some((failure) => failure.provider === section.provider) &&
+      !failedRoots.some((failure) => failure.provider === section.provider) &&
+      !state.value.failedAccounts.some((failure) => failure.provider === section.provider) &&
+      !state.value.failedConfigFiles.some((failure) => failure.provider === section.provider),
   );
   const firstServer = servers[0];
   if (selectedKey === undefined && firstServer !== undefined) {
@@ -378,6 +388,55 @@ export function McpServersPage(props: {
   // Keep the add form mounted across every inventory state.
   return (
     <>
+      <ServerAdding
+        statusCheck={
+          state.kind === "loaded" && (
+            <div className="meridian-mcp__check">
+              <button
+                type="button"
+                className="meridian-settings-page__action meridian-action-button"
+                aria-describedby={checkScopeId}
+                disabled={probeState === "checking"}
+                onClick={probe}
+              >
+                Check all servers
+              </button>
+              <span id={checkScopeId} className="meridian-settings-page__aside">
+                {MCP_PROBE_NOTICE}
+              </span>
+            </div>
+          )
+        }
+        mintOpening={() => {
+          lastOpening.current += 1;
+          return lastOpening.current;
+        }}
+        outcomeFor={(opening) => outcomes.get(addServerOutcomeKeyOf(opening)) ?? IDLE_MCP_MUTATION}
+        onAdd={(opening, binding, config, keep) =>
+          saveServer(addServerOutcomeKeyOf(opening), binding, config, keep)
+        }
+        onDropOutcome={(opening) => {
+          dropOutcome(addServerOutcomeKeyOf(opening));
+        }}
+        searchRegistry={operations.searchRegistry}
+        projects={projects}
+        sessionDirectory={sessionDirectory}
+        clock={clock}
+      />
+      {probeState === "checking" && (
+        <LoadingNotice clock={clock} placement="inline" title="Checking connections…" />
+      )}
+      {probeState === "failed" && state.kind === "loaded" && (
+        <InlineRefusal isQuiet code="mcp-probe" detail={MCP_PROBE_FAILURE} />
+      )}
+      {missingStatusCount > 0 && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-settings-page__state"
+          words={`Connection status unavailable for ${quantity(missingStatusCount, "server")}`}
+          politeness="polite"
+        />
+      )}
       {isPaused && <InlineRefusal {...REOPEN_FAILED_FALLBACK} isQuiet />}
       {accountRead.state.kind === "failed" && accountRead.state.retryStanding === "spent" && (
         <InlineRefusal
@@ -448,7 +507,7 @@ export function McpServersPage(props: {
         </>
       ) : (
         <div className="meridian-mcp">
-          <div className="meridian-mcp__list">
+          <div className="meridian-mcp__list" ref={listRef}>
             <ul className="meridian-mcp__entries" aria-label="Tool servers">
               {Array.from(groups, ([group, entries]) => {
                 const first = entries[0];
@@ -467,8 +526,8 @@ export function McpServersPage(props: {
                 return (
                   <Fragment key={group}>
                     {heading && (
-                      <li>
-                        <h4 className="meridian-settings-page__section-head">{heading}</h4>
+                      <li className="meridian-mcp__group">
+                        <h3 className="meridian-settings-page__section-head">{heading}</h3>
                       </li>
                     )}
                     {entries.map((entry) => {
@@ -479,6 +538,7 @@ export function McpServersPage(props: {
                           entry={entry}
                           policy={serverPolicy(entry, attachedProjects, accounts)}
                           connectorPlaceName={connector.connectorPlaceName}
+                          hasChecked={probeState === "checked"}
                           isSelected={entry === selected}
                           onSelect={() => setSelectedKey(key)}
                           attachedProjects={attachedProjects}
@@ -501,6 +561,7 @@ export function McpServersPage(props: {
           <ServerDetail
             key={selected === undefined ? undefined : mcpBindingKeyOf(selected)}
             entry={selected}
+            hasChecked={probeState === "checked"}
             policy={selected && serverPolicy(selected, attachedProjects, accounts)}
             providerName={selected ? providerNameOf(providerSections, selected.provider) : ""}
             outcome={
@@ -549,23 +610,6 @@ export function McpServersPage(props: {
           />
         </div>
       )}
-      <ServerAdding
-        mintOpening={() => {
-          lastOpening.current += 1;
-          return lastOpening.current;
-        }}
-        outcomeFor={(opening) => outcomes.get(addServerOutcomeKeyOf(opening)) ?? IDLE_MCP_MUTATION}
-        onAdd={(opening, binding, config, keep) =>
-          saveServer(addServerOutcomeKeyOf(opening), binding, config, keep)
-        }
-        onDropOutcome={(opening) => {
-          dropOutcome(addServerOutcomeKeyOf(opening));
-        }}
-        searchRegistry={operations.searchRegistry}
-        projects={projects}
-        sessionDirectory={sessionDirectory}
-        clock={clock}
-      />
     </>
   );
 }

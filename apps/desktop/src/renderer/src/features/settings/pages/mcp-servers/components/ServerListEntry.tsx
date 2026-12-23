@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 
-import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
@@ -11,24 +10,18 @@ import {
   placedOrigins,
   type ServerPolicy,
 } from "#renderer/lib/mcp/override-origins.js";
+import { placedPath } from "#renderer/lib/place.js";
 import { isSwitchedOffIn } from "#renderer/lib/mcp/project-roots.js";
 import { MCP_SCOPE_WORDS } from "#renderer/lib/mcp/scope-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 
-/**
- * One server in the list, pressed to select it: its name, provider, where it applies and its
- * state word, with `Off in` each attached project it is switched off in, by the project's name and
- * once each, `Off by policy` where a managed layer keeps
- * it out, and the reading's age, and, for a copy not used in a project or set aside by the
- * organization's own copy, which one takes its place, as the daemon served it.
- *
- * Two same-named servers in two places are two entries, told apart by their place words.
- */
+/** Keep the provider and project folder visible to distinguish servers with the same name. */
 export function ServerListEntry(props: {
   readonly entry: McpServerInventoryEntry;
   readonly policy: ServerPolicy;
   readonly connectorPlaceName: string | undefined;
+  readonly hasChecked: boolean;
   readonly isSelected: boolean;
   readonly onSelect: () => void;
   /** The projects attached to this computer, none until the project list is served. */
@@ -52,29 +45,14 @@ export function ServerListEntry(props: {
       >
         <span className="meridian-mcp__entry-identity">
           <WireFigure value={displayName} />
-          <Chip label={providerName} />
-          <ServerStatusChip entry={entry} providerName={providerName} />
-          {switchedOffProjects.map((project) => (
-            <span key={project.projectId} className="meridian-settings-page__aside">
-              · Off in {project.name}
-            </span>
-          ))}
-          {props.policy.markers.map((marker) => (
-            <span key={marker} className="meridian-settings-page__aside">
-              · {marker}
-            </span>
-          ))}
-          {entry.observedAt === undefined ? null : (
-            <>
-              <span className="meridian-settings-page__aside">· updated</span>
-              <WireFigure
-                value={formatRelativeTime(entry.observedAt, nowMilliseconds)}
-                hoverLabel={formatZonedDateTime(entry.observedAt, clockLocale)}
-              />
-            </>
-          )}
+          <ServerStatusChip
+            entry={entry}
+            providerName={providerName}
+            hasChecked={props.hasChecked}
+          />
         </span>
         <span className="meridian-mcp__entry-place meridian-settings-page__aside">
+          {providerName} ·{" "}
           {entry.scope === "plugin" ? (
             <>
               From plugin <WireFigure value={entry.scopeRef} />
@@ -85,6 +63,30 @@ export function ServerListEntry(props: {
             MCP_SCOPE_WORDS[entry.scope]
           )}
         </span>
+        {(entry.scope === "local" || entry.scope === "project") && (
+          <span className="meridian-settings-page__aside">
+            <WireFigure value={placedPath(entry.scopeRef, entry.place)} />
+          </span>
+        )}
+        {entry.observedAt && (
+          <span className="meridian-mcp__updated">
+            Updated{" "}
+            <WireFigure
+              value={formatRelativeTime(entry.observedAt, nowMilliseconds)}
+              hoverLabel={formatZonedDateTime(entry.observedAt, clockLocale)}
+            />
+          </span>
+        )}
+        {switchedOffProjects.map((project) => (
+          <span key={project.projectId} className="meridian-settings-page__aside">
+            Off in {project.name}
+          </span>
+        ))}
+        {props.policy.markers.map((marker) => (
+          <span key={marker} className="meridian-settings-page__aside">
+            {marker}
+          </span>
+        ))}
         {placedOrigins(entry.supersededIn).map((origin) => (
           <span
             key={originName(origin, [])}

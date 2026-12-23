@@ -18,14 +18,11 @@ import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import type { ProjectListReading } from "#renderer/features/settings/components/ProjectListStatus.js";
 
 /**
- * `Add a server` and `Browse servers` under the page's one line about them, and whichever of the
- * two is open: the registry search, or the add form, empty or filled in from the registry result
- * picked. Each opening of the form has its own number, never one an earlier opening had, and its
- * own outcome, so an answer settles only the form that sent it. A server the service took closes
- * its form. A send still on its way when its form closed stands under the buttons, and no form
- * sends again until it settles. A late refusal stays there until the next form opens.
+ * Add a server directly or from the registry. A pending request stays visible after the
+ * form closes, and its answer can settle only the form that sent it.
  */
 export function ServerAdding(props: {
+  readonly statusCheck: ReactNode;
   /** Hands out the number of a new opening of the form, never one handed out before. */
   readonly mintOpening: () => number;
   /** The outcome of the send made from one opening of the form. */
@@ -80,10 +77,11 @@ export function ServerAdding(props: {
   return (
     <section className="meridian-mcp__adding" aria-label="Add a server">
       <div className="meridian-mcp__adding-head">
+        {props.statusCheck}
         <span className="meridian-mcp__add-actions">
           <button
             type="button"
-            className="meridian-settings-page__action meridian-action-button"
+            className="meridian-settings-page__action meridian-settings-page__action--primary meridian-action-button"
             onClick={() => {
               openForm(EMPTY_SERVER_DRAFT);
             }}

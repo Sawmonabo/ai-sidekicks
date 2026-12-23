@@ -174,6 +174,59 @@ function selectServer(container: HTMLElement, serverName: string, nth = 0): Elem
 }
 
 describe("McpServersPage", () => {
+  it("checks connections only on request and keeps later status notices authoritative", async () => {
+    let changed = (): void => undefined;
+    let server: McpServerInventoryEntry = { ...FILESYSTEM, status: "unknown" };
+    const listInventory = vi.fn<McpServerOperations["listInventory"]>(async (signal, probe) => {
+      if (probe) server = { ...server, observedAt: "2026-01-01T08:55:00.000Z" };
+      return await operationsServing([server]).listInventory(signal);
+    });
+    const { container, clock } = await renderSettledMcpPage(
+      operationsServing([], {
+        listInventory,
+        sendReconnect: async () =>
+          await Promise.resolve({
+            legs: [
+              { sessionId: SESSION_A, bindingId: LEG_A, status: "connected" as const },
+              { sessionId: SESSION_B, bindingId: LEG_B, status: "failed" as const },
+            ],
+          }),
+        subscribeInventoryChanges: (onChange) => {
+          changed = onChange;
+          return () => undefined;
+        },
+      }),
+    );
+    const detail = within(container).getByRole("region", { name: "Selected server" });
+    expect(drawnText(detail)).toContain("No status yet");
+    const check = within(container).getByRole("button", { name: "Check all servers" });
+    fireEvent.click(check);
+    expect(check).toHaveProperty("disabled", true);
+    await settleScheduledRead(clock);
+    expect(check).toHaveProperty("disabled", false);
+    expect(drawnText(detail)).toContain("Status unavailable");
+    expect(drawnText(detail)).not.toContain("Connected");
+
+    server = { ...FILESYSTEM, status: "failed", failureReason: "The server did not start" };
+    act(() => changed());
+    await settleScheduledRead(clock);
+    expect(drawnText(detail)).toContain("The server did not start");
+    expect(drawnText(detail)).not.toContain("Status unavailable");
+    server = FILESYSTEM;
+    fireEvent.click(within(detail).getByRole("button", { name: "Reconnect" }));
+    await act(crossMacrotaskBoundary);
+    await settleScheduledRead(clock);
+    expect(drawnText(detail)).toContain("Connected");
+    expect(drawnText(detail)).toContain("Couldn't reconnect in Tidy the docs");
+    expect(drawnText(detail)).not.toContain("Couldn't reconnect in Fix login");
+    expect(listInventory.mock.calls.map(([, probe]) => probe)).toEqual([
+      undefined,
+      true,
+      undefined,
+      undefined,
+    ]);
+  });
+
   it("removes only the confirmed binding when two scopes share the same server name", async () => {
     const sendDelete = vi.fn(async () => ({ applied: "userConfigWrite" as const }));
     const { container, clock } = await renderSettledMcpPage(

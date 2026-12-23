@@ -42,11 +42,12 @@ import {
 } from "../mutation.js";
 
 /** What `Reconnect` reads while the provider is asked. */
-const RECONNECTING_WORDS = "Asking for the connection again…";
+const RECONNECTING_WORDS = "Reconnecting…";
 
 /** The selected server and its controls, each settled independently. */
 export function ServerDetail(props: {
   readonly entry: McpServerInventoryEntry | undefined;
+  readonly hasChecked: boolean;
   /** The outcome of the binding's own switch. */
   readonly outcome: McpMutationOutcome;
   readonly toolOutcomeFor: (toolName: string, facet: McpToolOverrideFacet) => McpMutationOutcome;
@@ -153,11 +154,22 @@ export function ServerDetail(props: {
         <h3 className="meridian-mcp__detail-title">
           <WireFigure value={displayName} />
         </h3>
-        <ServerStatusChip entry={entry} providerName={props.providerName} />
+        <ServerStatusChip
+          entry={entry}
+          providerName={props.providerName}
+          hasChecked={props.hasChecked}
+        />
         {"required" in entry.config && entry.config.required === true ? (
           <Chip label="Must start for a run to start" />
         ) : null}
       </div>
+      {entry.status === "unknown" && enabled !== false && !entry.proofOfPossessionRequired && (
+        <p className="meridian-settings-page__aside">
+          {props.hasChecked || entry.observedAt || entry.legs?.length
+            ? "The overall connection status is unavailable"
+            : "Check all servers or start a session to request a status"}
+        </p>
+      )}
       {entry.description && (
         <p className="meridian-settings-page__aside">
           <WireFigure value={entry.description} />
@@ -169,7 +181,7 @@ export function ServerDetail(props: {
         </p>
       )}
       {entry.failureReason === undefined ? null : (
-        <p className="meridian-settings-page__aside">
+        <p className="meridian-settings-page__state meridian-settings-page__state--failed">
           <WireFigure value={entry.failureReason} />
         </p>
       )}
@@ -179,10 +191,9 @@ export function ServerDetail(props: {
         </p>
       ))}
 
-      <ConfigReadBack config={entry.config} hostOnly={entry.scope === "managed"} />
-
       <div className="meridian-mcp__detail-block">
-        <span className="meridian-mcp__add-actions">
+        <div className="meridian-mcp__section-head">
+          <h4 className="meridian-settings-page__section-head">Running sessions</h4>
           <button
             type="button"
             className={
@@ -198,7 +209,12 @@ export function ServerDetail(props: {
           >
             Reconnect
           </button>
-        </span>
+        </div>
+        <ServerLegs
+          legs={entry.legs}
+          sessionDirectory={sessionDirectory}
+          nowMilliseconds={props.nowMilliseconds}
+        />
         <MutationOutcomeLine
           outcome={reconnectOutcome}
           sessionDirectory={sessionDirectory}
@@ -206,20 +222,14 @@ export function ServerDetail(props: {
           sendingWords={RECONNECTING_WORDS}
           refusalLineFor={(refusal) => ({
             code: "mcp-reconnect-refused",
-            detail: refusedActWords("reconnect", refusal),
+            detail:
+              refusal.code === "mcp.server.notRunning" && !refusal.providerFailureDetail
+                ? "Couldn't reconnect · No eligible running session"
+                : refusedActWords("reconnect", refusal),
           })}
           onTryAgain={() => {
             onReconnect(binding);
           }}
-        />
-      </div>
-
-      <div className="meridian-mcp__detail-block">
-        <h4 className="meridian-settings-page__section-head">Running sessions</h4>
-        <ServerLegs
-          legs={entry.legs}
-          sessionDirectory={sessionDirectory}
-          nowMilliseconds={props.nowMilliseconds}
         />
       </div>
 
@@ -300,33 +310,60 @@ export function ServerDetail(props: {
         </div>
       ) : null}
 
-      {editing ? (
-        <AddServerForm
-          draft={editing}
-          outcome={props.editOutcome}
-          projects={projects}
-          isAnotherSendInFlight={removalOutcome.kind === "sending"}
-          onSend={props.onSave}
-          onCancel={() => setEditing(undefined)}
-          sessionDirectory={sessionDirectory}
-          clock={clock}
-        />
-      ) : writableBinding === undefined ? null : (
-        <div className="meridian-mcp__detail-block">
-          {isConfirmingRemoval ? (
-            <RemoveServerConfirm
-              serverName={displayName}
-              onCancel={() => {
-                setIsConfirmingRemoval(false);
-              }}
-              onRemove={() => {
-                setIsConfirmingRemoval(false);
-                onRemove(writableBinding);
-              }}
-            />
-          ) : (
-            <span className="meridian-mcp__add-actions">
-              {entry.config.transport !== "ws" && entry.config.transport !== "unknown" && (
+      <div className="meridian-mcp__detail-block">
+        <h4 className="meridian-settings-page__section-head">Configuration</h4>
+        {entry.config.transport === "unknown" && entry.scope === "connector" ? (
+          <p className="meridian-settings-page__aside">
+            Connection managed by {props.providerName}
+          </p>
+        ) : (
+          <ConfigReadBack config={entry.config} hostOnly={entry.scope === "managed"} />
+        )}
+        {editing ? (
+          <AddServerForm
+            draft={editing}
+            outcome={props.editOutcome}
+            projects={projects}
+            isAnotherSendInFlight={removalOutcome.kind === "sending"}
+            onSend={props.onSave}
+            onCancel={() => setEditing(undefined)}
+            sessionDirectory={sessionDirectory}
+            clock={clock}
+          />
+        ) : writableBinding === undefined ? null : (
+          <>
+            {isConfirmingRemoval ? (
+              <RemoveServerConfirm
+                serverName={displayName}
+                onCancel={() => {
+                  setIsConfirmingRemoval(false);
+                }}
+                onRemove={() => {
+                  setIsConfirmingRemoval(false);
+                  onRemove(writableBinding);
+                }}
+              />
+            ) : (
+              <span className="meridian-mcp__add-actions">
+                {entry.config.transport !== "ws" && entry.config.transport !== "unknown" && (
+                  <button
+                    type="button"
+                    className="meridian-settings-page__action meridian-action-button"
+                    disabled={
+                      props.editOutcome.kind === "sending" || removalOutcome.kind === "sending"
+                    }
+                    onClick={() => {
+                      if (entry.config.transport === "ws" || entry.config.transport === "unknown")
+                        return;
+                      props.onEdit();
+                      setEditing(
+                        editServerDraft(writableBinding, entry.config, entry.hasSecretArgs),
+                      );
+                    }}
+                  >
+                    Edit
+                  </button>
+                )}
                 <button
                   type="button"
                   className="meridian-settings-page__action meridian-action-button"
@@ -334,43 +371,30 @@ export function ServerDetail(props: {
                     props.editOutcome.kind === "sending" || removalOutcome.kind === "sending"
                   }
                   onClick={() => {
-                    if (entry.config.transport === "ws" || entry.config.transport === "unknown")
-                      return;
-                    props.onEdit();
-                    setEditing(editServerDraft(writableBinding, entry.config, entry.hasSecretArgs));
+                    setIsConfirmingRemoval(true);
                   }}
                 >
-                  Edit
+                  Remove
                 </button>
-              )}
-              <button
-                type="button"
-                className="meridian-settings-page__action meridian-action-button"
-                disabled={props.editOutcome.kind === "sending" || removalOutcome.kind === "sending"}
-                onClick={() => {
-                  setIsConfirmingRemoval(true);
-                }}
-              >
-                Remove
-              </button>
-            </span>
-          )}
-          <MutationOutcomeLine
-            outcome={props.editOutcome}
-            sessionDirectory={sessionDirectory}
-            clock={clock}
-          />
-          <MutationOutcomeLine
-            outcome={removalOutcome}
-            refusalLineFor={(refusal) => ({
-              code: "mcp-remove-refused",
-              detail: refusedActWords(`remove ${displayName}`, refusal),
-            })}
-            sessionDirectory={sessionDirectory}
-            clock={clock}
-          />
-        </div>
-      )}
+              </span>
+            )}
+            <MutationOutcomeLine
+              outcome={props.editOutcome}
+              sessionDirectory={sessionDirectory}
+              clock={clock}
+            />
+            <MutationOutcomeLine
+              outcome={removalOutcome}
+              refusalLineFor={(refusal) => ({
+                code: "mcp-remove-refused",
+                detail: refusedActWords(`remove ${displayName}`, refusal),
+              })}
+              sessionDirectory={sessionDirectory}
+              clock={clock}
+            />
+          </>
+        )}
+      </div>
 
       {entry.bindingStoreUnavailable === true ? (
         retryStanding === "spent" && (
@@ -382,15 +406,18 @@ export function ServerDetail(props: {
           />
         )
       ) : (
-        <ToolSettingList
-          tools={entry.tools}
-          outcomeFor={toolOutcomeFor}
-          onChangeTool={(toolName, facet, change) => {
-            onChangeTool(binding, toolName, facet, change);
-          }}
-          sessionDirectory={sessionDirectory}
-          clock={clock}
-        />
+        <div className="meridian-mcp__detail-block">
+          <h4 className="meridian-settings-page__section-head">Tools</h4>
+          <ToolSettingList
+            tools={entry.tools}
+            outcomeFor={toolOutcomeFor}
+            onChangeTool={(toolName, facet, change) => {
+              onChangeTool(binding, toolName, facet, change);
+            }}
+            sessionDirectory={sessionDirectory}
+            clock={clock}
+          />
+        </div>
       )}
     </section>
   );

@@ -10,7 +10,11 @@ import { bindingOf, mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import { originName, placedOrigins, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { isProjectRoot } from "#renderer/lib/mcp/project-roots.js";
 import { MCP_SCOPE_WORDS } from "#renderer/lib/mcp/scope-words.js";
-import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp/server-status-words.js";
+import {
+  MCP_PROBE_FAILURE,
+  MCP_PROBE_NOTICE,
+  MCP_SERVER_STATUS_WORDS,
+} from "#renderer/lib/mcp/server-status-words.js";
 import {
   APPROVAL_MODE_WORDS,
   IDEMPOTENCY_CLASS_WORDS,
@@ -20,6 +24,7 @@ import {
 import { placedPath } from "#renderer/lib/place.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
+import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
 import { useMcpAccounts } from "#renderer/services/daemon/hooks/useMcpAccounts.js";
 import { missingSourceCount } from "#renderer/services/daemon/mcp/inventory.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
@@ -28,7 +33,6 @@ import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js
 import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list.js";
 import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { ActionButton } from "../../components/ActionButton.js";
-import { useToolInventory } from "../hooks/useToolInventory.js";
 import type { Inspection } from "./context.js";
 import { toolLabels } from "./tool-labels.js";
 
@@ -42,7 +46,8 @@ export function McpToolField(props: {
 }): React.JSX.Element {
   const { inspection, serverLabel, toolLabel, set } = props;
   const { bridge, clock } = inspection.location.sources;
-  const { state, paused, probing, probe, retry } = useToolInventory(inspection.location.sources);
+  const { state, paused, probeState, probe, retry } = useToolInventory(inspection.location.sources);
+  const probing = probeState === "checking";
   const inventory = state.kind === "loaded" ? state.value : undefined;
   const servers = inventory?.servers ?? [];
   const { providerSections, accounts, accountRead } = useMcpAccounts(bridge, clock, servers);
@@ -162,6 +167,7 @@ export function McpToolField(props: {
           <ActionButton disabled={probing} onClick={probe}>
             Refresh tools
           </ActionButton>
+          <small>{MCP_PROBE_NOTICE}</small>
         </div>
       )}
       {(state.kind === "not-loaded" ||
@@ -169,6 +175,9 @@ export function McpToolField(props: {
         projects.status === "reading" ||
         pendingAccounts ||
         probing) && <LoadingNotice clock={clock} title="Loading…" />}
+      {probeState === "failed" && state.kind === "loaded" && (
+        <InlineRefusal isQuiet code="mcp-probe" detail={MCP_PROBE_FAILURE} />
+      )}
       {paused && <InlineRefusal {...REOPEN_FAILED_FALLBACK} isQuiet />}
       {state.kind === "failed" && (
         <InlineRefusal
