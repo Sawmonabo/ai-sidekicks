@@ -100,6 +100,11 @@ export class RepairReplay {
     let transcriptTail: TranscriptWindowTail;
     if (isTailDetached) {
       transcriptTail = visible.transcriptTail;
+    } else if (
+      this.#state.transcriptTail.following === "live" &&
+      this.#state.transcriptTail.cursor === this.#state.streamAfterCursor
+    ) {
+      transcriptTail = this.#state.transcriptTail;
     } else if (newest === undefined || newest.sequence >= this.#state.cursor) {
       transcriptTail = liveTailAfter(transcript);
     } else {

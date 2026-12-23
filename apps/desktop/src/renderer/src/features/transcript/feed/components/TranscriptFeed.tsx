@@ -261,6 +261,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     toggleCall,
     openedOutputRowIds,
     openOutput,
+    toggleOutput,
     openedSummaryRowIds,
     foldEveryRunGroup,
     unfoldEveryRunGroup,
@@ -310,9 +311,13 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
         holdRowInPlace(rowId);
         openOutput(rowId);
       },
+      toggleOutput: (rowId) => {
+        holdRowInPlace(rowId);
+        toggleOutput(rowId);
+      },
       holdRowInPlace,
     }),
-    [toggleCallOncePrepared, holdRowInPlace, toggleCall, openOutput],
+    [toggleCallOncePrepared, holdRowInPlace, toggleCall, openOutput, toggleOutput],
   );
   // Named off the props object because the callback below keys on it and `props` is a fresh
   // object every render; depending on the whole object rebuilt `renderRow` on every render and

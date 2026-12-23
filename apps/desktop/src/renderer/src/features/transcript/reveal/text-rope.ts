@@ -14,8 +14,9 @@ import { type PublishedText } from "#renderer/lib/text/published.js";
  */
 export class RevealTextRope implements PublishedText {
   readonly #laneId: string;
-  /** The source, revealed or not: the rope's own copy, which no reader is handed. */
-  readonly #source = new PackedText();
+  /** Live rows write the source once in the store. Speculative lanes own their source. */
+  readonly #source: PackedText;
+  readonly #ownsSource: boolean;
   /** The rewrites that cut revealed text, newest last: what `keepsPrefix` answers from. */
   readonly #retractions: Retraction[] = [];
 
@@ -24,8 +25,10 @@ export class RevealTextRope implements PublishedText {
   /** The newest retraction dropped from the log; a reader older than it cannot be answered. */
   #forgottenRetractionRevision = NO_REVISION;
 
-  public constructor(laneId: string) {
+  public constructor(laneId: string, source?: PackedText) {
     this.#laneId = laneId;
+    this.#ownsSource = source === undefined;
+    this.#source = source ?? new PackedText();
   }
 
   /**
@@ -57,7 +60,7 @@ export class RevealTextRope implements PublishedText {
    * more of it. Afterwards the rope is settled.
    */
   public releasePending(): void {
-    this.#truncateSource(this.#revealedLength);
+    if (this.#ownsSource) this.#truncateSource(this.#revealedLength);
   }
 
   /**

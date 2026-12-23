@@ -1,41 +1,46 @@
-// The reasoning row with its read. Its own component because hooks bind a component, not
-// a tree: only a reasoning row builds a read, and the ordinary row does not pay for one.
-
-import { useCallback } from "react";
-
-import { type PublishedText } from "#renderer/lib/text/published.js";
-import { ThinkingRow } from "./ThinkingRow.js";
-import { useReasoningRead } from "./hooks/useReasoningRead.js";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
+import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useReasoningRead } from "./hooks/useReasoningRead.js";
+import { REASONING_AVAILABILITY_COPY } from "./reasoning-reading.js";
 
-/** The props of a reasoning row with its read. */
-export interface ThinkingRowWithReadProps {
-  /** The run this row's reasoning belongs to, or `undefined` where none is attributed. */
+/** Read the row by run and event id when its envelope arrived without an inline body. */
+export function ThinkingRowWithRead(props: {
   readonly runId: RunId | undefined;
-  /** Text the reveal engine is publishing for this row right now, while it streams. */
-  readonly liveText: PublishedText | undefined;
-  /** The reasoning entry the row a read returned carries, or `undefined` on a streamed row. */
-  readonly storedText: PublishedText | undefined;
-  /** Hold the row where it stands while the read's answer grows it. */
+  readonly rowId: string;
   readonly holdRowInPlace: () => void;
-}
-
-/** One reasoning row, fed by its own on-demand read. */
-export function ThinkingRowWithRead(props: ThinkingRowWithReadProps): React.JSX.Element {
-  const reasoningRead = useReasoningRead(props.runId);
-  const { holdRowInPlace } = props;
-  const expand = reasoningRead.expand;
-  const expandHeld = useCallback(() => {
-    holdRowInPlace();
+}): React.JSX.Element | null {
+  const { reading, expand } = useReasoningRead(props.runId, props.rowId);
+  const read = (): void => {
+    props.holdRowInPlace();
     expand();
-  }, [holdRowInPlace, expand]);
-  return (
-    <ThinkingRow
-      runId={props.runId}
-      liveText={props.liveText}
-      storedText={props.storedText}
-      reading={reasoningRead.reading}
-      onExpand={expandHeld}
-    />
-  );
+  };
+  switch (reading.status) {
+    case "not-asked":
+      return props.runId === undefined ? null : (
+        <button type="button" className="meridian-clickable-word" onClick={read}>
+          Show reasoning
+        </button>
+      );
+    case "reading":
+      return <Nothing kind="not-loaded" placement="block" title="Loading…" />;
+    case "refused":
+      return (
+        <Nothing
+          kind="error"
+          placement="block"
+          title="Couldn't load reasoning"
+          attempt={reading.refusal}
+          action={<TryAgainButton onPress={read} />}
+        />
+      );
+    case "read": {
+      const response = reading.response;
+      if (response.availability === "available" && response.reasoningEntries.length > 0) {
+        return <>{response.reasoningEntries.map((entry) => entry.content).join("")}</>;
+      }
+      const copy = REASONING_AVAILABILITY_COPY[response.availability];
+      return <Nothing kind="empty" placement="block" title={copy.title} detail={copy.detail} />;
+    }
+  }
 }

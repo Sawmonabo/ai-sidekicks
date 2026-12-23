@@ -76,6 +76,15 @@
   margin-block-start: calc(var(--meridian-transcript-row-gap) / 2);
 }
 
+.meridian-transcript-row-layout__body:has(> .meridian-message-card--user-message)
+  + .meridian-transcript-row-layout__footer {
+  justify-content: flex-end;
+
+  > :first-child {
+    order: 1;
+  }
+}
+
 /*
  * A footer revealed on hover. `:focus-within` keeps it reachable by keyboard; `pointer-events`
  * stops an invisible control from swallowing a click while Tab still reaches it.

@@ -76,14 +76,15 @@ export class SequenceReconciler {
    * sequence at or below the cursor that the set lacks sits inside a recorded hole, and a hole
    * never arrives later in an ascending batch than the event that opened it.
    */
-  public reconcile(sequence: number): SequenceAdmission {
+  public reconcile(sequence: number, skippedBefore = 0): SequenceAdmission {
     if (this.#admittedSequences.has(sequence) || sequence <= this.#cursor) {
       return DUPLICATE;
     }
     if (!this.#isPlaced) {
       return this.#placeAt(sequence);
     }
-    const missingBefore = sequence - (this.#cursor + 1);
+    // Task-list calls are deliberately absent. A missing change before them is still a gap.
+    const missingBefore = sequence - skippedBefore - (this.#cursor + 1);
     if (this.#missingSequenceCount + missingBefore > MAX_REPAIRABLE_SEQUENCE_GAP) {
       // Admitting it would put the cursor where no authoritative read need answer, and the
       // base-state guard would then refuse every real repair as a rewind.
@@ -91,7 +92,7 @@ export class SequenceReconciler {
     }
     let openedGap: SequenceGap | undefined;
     if (missingBefore > 0) {
-      openedGap = { fromSequence: this.#cursor + 1, toSequence: sequence - 1 };
+      openedGap = { fromSequence: this.#cursor + 1, toSequence: sequence - skippedBefore - 1 };
       this.#gaps.push(openedGap);
       this.#missingSequenceCount += missingBefore;
     }

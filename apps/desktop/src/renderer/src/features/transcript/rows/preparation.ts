@@ -14,6 +14,7 @@
 import { appMarkdownTrees } from "#renderer/components/Markdown/parse/trees.js";
 import { publishedTextOf, type PublishedText } from "#renderer/lib/text/published.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
+import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { StrippedText } from "./ansi/escape-sequences.js";
@@ -23,6 +24,7 @@ import { DrawnBlockWaits } from "./drawn-block-waits.js";
 import { type RowParse } from "./prepared-bodies.js";
 import { classifyTranscriptRow, isFoldableCall } from "./kind.js";
 import { userMessageMarkdownOf } from "./user-message.js";
+import { JsonReply } from "./markdown/json-reply.js";
 import { MarkdownBodyBlocks } from "./markdown/body-blocks/reader.js";
 import { type MarkdownBodyBlocksSnapshot } from "./markdown/body-blocks/snapshot.js";
 import {
@@ -42,7 +44,7 @@ export const prepareTranscriptRow: TranscriptRowPreparer = (row, sources, onRead
   let preparation: MessageRowPreparation | ToolRowPreparation;
   if (rowKind === "tool-call") {
     preparation = new ToolRowPreparation(row, sources, onReady);
-  } else if (rowKind === "user-message" || rowKind === "agent-message") {
+  } else if (rowKind === "user-message" || rowKind === "agent-message" || rowKind === "thinking") {
     preparation = new MessageRowPreparation(row, sources, onReady);
   } else {
     return undefined;
@@ -59,7 +61,7 @@ class MessageRowPreparation implements TranscriptRowPreparation {
   readonly #row: ProjectedTranscriptRow;
   readonly #sources: TranscriptRowSources;
   readonly #onReady: () => void;
-  readonly #blocks = new MarkdownBodyBlocks(appMarkdownTrees);
+  readonly #blocks: MarkdownBodyBlocks;
   /** Records the blocks of the body's landed cut a slice at a time, leaving its turn once done. */
   readonly #cutRecording: RowParse = {
     readInTurn: (hasTime) => {
@@ -71,6 +73,7 @@ class MessageRowPreparation implements TranscriptRowPreparation {
     },
   };
   readonly #strippedText = new StrippedText();
+  #data: JsonReply | undefined;
   /** The reply's body parsed into lines, while it is drawn as command output or plain text. */
   readonly #output: AnsiOutputPreparation;
   readonly #drawnBlockWaits: DrawnBlockWaits;
@@ -105,6 +108,12 @@ class MessageRowPreparation implements TranscriptRowPreparation {
     this.#row = row;
     this.#sources = sources;
     this.#onReady = onReady;
+    this.#blocks = new MarkdownBodyBlocks(appMarkdownTrees, (text) => {
+      const content = row.content;
+      // Authored offsets apply only to the original text, before stripping any escapes.
+      if (content?.status !== "available" || content.body.length !== text.length) return undefined;
+      return content.body instanceof StreamedText ? content.body.blockStarts : content.blockStarts;
+    });
     this.#output = new AnsiOutputPreparation(
       row.id,
       sources.preparedBodies,
@@ -292,10 +301,16 @@ class MessageRowPreparation implements TranscriptRowPreparation {
    */
   #proseOf(text: PublishedText, isSettled: boolean): PublishedText | undefined {
     const contentType = readWireString(projectedPayload(this.#row)["contentType"]);
-    const kind = outputKindOf(text, contentType);
+    const kind =
+      classifyTranscriptRow(this.#row)?.kind === "thinking"
+        ? "prose"
+        : outputKindOf(text, contentType);
     const drawnText = kind === "command-output" ? text : this.#strippedText.read(text, isSettled);
     this.#outputText = kind === "prose" ? undefined : drawnText;
-    return kind === "prose" ? drawnText : undefined;
+    if (kind !== "prose") return undefined;
+    if (classifyTranscriptRow(this.#row)?.kind === "thinking") return drawnText;
+    this.#data ??= new JsonReply();
+    return this.#data.read(drawnText);
   }
 
   /** Hands the row's body the markdown it draws and the reader it reads it with, or drops it. */

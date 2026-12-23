@@ -21,6 +21,7 @@
 // draws formatted on the frame it opens. The feed is first shown only once no held row would join
 // the rows drawn, so a session opens with each row it shows formatted where it stays.
 
+import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { type OutputReach } from "../rows/ansi/preparation.js";
 import {
@@ -489,6 +490,19 @@ export class PreparedRowGate {
     const held = this.#preparations.get(row.id);
     if (held?.row === row) {
       return this.#settledRowOf(held, wasListed);
+    }
+    if (
+      row.content?.status === "available" &&
+      row.content.body instanceof StreamedText &&
+      held?.row.content?.status === "available" &&
+      held.row.content.body === row.content.body
+    ) {
+      // The store replaced the row's metadata, but its growing text and parser still belong
+      // together. Preserve settled blocks and any selection while the next fragment lands.
+      const updated = { ...held, row };
+      this.#preparations.set(row.id, updated);
+      updated.preparation.refresh();
+      return this.#settledRowOf(updated, wasListed);
     }
     // The row changed, so what it waits on may have too; the version drawn now stays drawn.
     const drawn = held?.drawn ?? (wasListed ? held : undefined);

@@ -35,7 +35,7 @@ export function mayHoldLiteralText(text: string): boolean {
   return MAY_HOLD_RESTORABLE.test(text);
 }
 
-const MAY_HOLD_RESTORABLE = /~|www|:\/\//iu;
+const MAY_HOLD_RESTORABLE = /~|www|:\/\/|@|\d[.)]|\[!/iu;
 
 /**
  * The characters that may come before a `www.` autolink, as GFM's reference tokenizer allows:
@@ -80,6 +80,35 @@ function restoreDollars(node: Nodes, standIn: string): void {
 }
 
 function restoreChildren(parent: Parents, parsedText: string): void {
+  if (parent.type === "list" && parent.ordered) {
+    let next = parent.start ?? 1;
+    for (const item of parent.children) {
+      const start = item.position?.start.offset;
+      if (start === undefined) continue;
+      const marker = /^([0-9]+)[.)]/u.exec(parsedText.slice(start, start + 10));
+      if (marker === null) continue;
+      const value = Number(marker[1]);
+      if (value !== next) item.data = { ...item.data, hProperties: { value } };
+      next = value + 1;
+    }
+  }
+  if (parent.type === "blockquote") {
+    const paragraph = parent.children[0];
+    const first = paragraph?.type === "paragraph" ? paragraph.children[0] : undefined;
+    if (paragraph?.type === "paragraph" && first?.type === "text") {
+      const marker = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n|$)/iu.exec(
+        first.value,
+      );
+      if (marker !== null) {
+        const word = marker[1]!;
+        const title = word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+        first.value = first.value.slice(marker[0].length);
+        if (!first.value) paragraph.children.shift();
+        if (paragraph.children.length > 0) paragraph.children.unshift({ type: "break" });
+        paragraph.children.unshift({ type: "strong", children: [{ type: "text", value: title }] });
+      }
+    }
+  }
   const original = parent.children;
   // Made only once a child changes, so a tree with nothing to restore is walked, never copied.
   let children: RootContent[] | undefined;
@@ -170,6 +199,7 @@ function isDisallowedLiteralAutolink(
     link.children.length === 1 && link.children[0]?.type === "text"
       ? link.children[0].value
       : undefined;
+  if (label === literal && link.url === `mailto:${literal}`) return true;
   if (label !== literal || ACTIVE_INLINE_CHARACTER.test(literal)) {
     return false;
   }

@@ -280,8 +280,10 @@ describe("a body whose blocks run across blank lines", () => {
 
     expect(savedParagraphs.map((paragraph) => paragraph.textContent)).toStrictEqual([
       "Intro.",
-      "Cites1.",
+      "Cites[1].",
       "After.",
+      "First paragraph.",
+      "Second paragraph of the note.",
     ]);
     expect(container.querySelector("pre")).toBeNull();
     // The blocks settled live keep their elements once the stored body takes over.

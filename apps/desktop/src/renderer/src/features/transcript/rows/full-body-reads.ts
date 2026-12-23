@@ -20,6 +20,7 @@ import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import type { DaemonReply, DaemonReplyRefusalCode } from "#renderer/services/daemon/reply.js";
 import type { TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { joinBlockStarts } from "#renderer/store/session/entities/projected-content.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { FullOutputReading } from "./bodies/FullOutputControl.js";
 
@@ -179,21 +180,14 @@ function joinedBodyOf(first: BodyPart, parts: readonly BodyPart[]): BodyPart {
   const startParts = parts.flatMap((part) =>
     part.blockStarts === undefined ? [] : [part.blockStarts],
   );
-  const blockStarts = new Uint8Array(
-    startParts.reduce((total, starts) => total + starts.length, 0),
-  );
-  let written = 0;
-  for (const starts of startParts) {
-    blockStarts.set(starts, written);
-    written += starts.length;
-  }
+  const blockStarts = joinBlockStarts(startParts);
   return {
     status: "available",
     body: parts.map((part) => part.body).join(""),
     offset: 0,
     nextOffset: null,
     ...(first.contentLength === undefined ? {} : { contentLength: first.contentLength }),
-    ...(blockStarts.length === 0 ? {} : { blockStarts }),
+    ...(blockStarts === undefined ? {} : { blockStarts }),
     ...(first.blockCutFailure === undefined ? {} : { blockCutFailure: first.blockCutFailure }),
   };
 }

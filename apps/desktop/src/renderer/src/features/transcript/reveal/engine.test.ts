@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import { ManualClock } from "#renderer/lib/clock.js";
-import { REVEAL_CATCH_UP_MULTIPLIER, REVEAL_FRAME_CHARACTER_BUDGET } from "./caps.js";
+import { REVEAL_CATCH_UP_MULTIPLIER, revealCharacterLimit } from "./caps.js";
 import { AnimationFrameScheduler } from "../animation-frame-scheduler.js";
 import { revealProse as prose } from "./prose.test-support.js";
 import { RevealEngine } from "./engine.js";
@@ -48,10 +48,10 @@ describe("the reveal engine — the frame budget", () => {
     engine.ingest({
       laneId: "lane-1",
       mode: "direct",
-      text: prose(REVEAL_FRAME_CHARACTER_BUDGET * 4),
+      text: prose(revealCharacterLimit() * 4),
     });
     clock.runFrame();
-    expect(frames[0]?.charactersRevealed).toBeLessThanOrEqual(REVEAL_FRAME_CHARACTER_BUDGET);
+    expect(frames[0]?.charactersRevealed).toBeLessThanOrEqual(revealCharacterLimit());
     expect(frames[0]?.charactersRevealed).toBeGreaterThan(0);
   });
 });
@@ -62,7 +62,7 @@ describe("the reveal engine — four lanes", () => {
     const engine = engineOn(clock);
     const laneIds = ["lane-1", "lane-2", "lane-3", "lane-4"];
     for (const laneId of laneIds) {
-      engine.ingest({ laneId, mode: "direct", text: prose(REVEAL_FRAME_CHARACTER_BUDGET * 2) });
+      engine.ingest({ laneId, mode: "direct", text: prose(revealCharacterLimit() * 2) });
     }
     clock.runFrame();
     const lengths = laneIds.map((laneId) => publishedTextIn(engine, laneId).length);
@@ -78,7 +78,7 @@ describe("the reveal engine — four lanes", () => {
     engine.ingest({ laneId: "behind", mode: "direct", text: prose(100_000) });
     clock.runFrame();
 
-    const fairShare = Math.floor(REVEAL_FRAME_CHARACTER_BUDGET / 2);
+    const fairShare = Math.floor(revealCharacterLimit() / 2);
     const behind = publishedTextIn(engine, "behind").length;
     expect(behind).toBeGreaterThan(fairShare);
     expect(behind).toBeLessThanOrEqual(fairShare * REVEAL_CATCH_UP_MULTIPLIER);
@@ -127,7 +127,7 @@ describe("the reveal engine — the visible text never regresses", () => {
     const leadUnit = grinningFace.slice(0, 1);
     // One leading letter, so the frame's even code-unit budget lands inside a pair
     // rather than tidily between two of them.
-    const emojiLane = `a${grinningFace.repeat(REVEAL_FRAME_CHARACTER_BUDGET)}`;
+    const emojiLane = `a${grinningFace.repeat(revealCharacterLimit())}`;
     engine.ingest({ laneId: "lane-1", mode: "direct", text: emojiLane });
     while (!(engine.laneState("lane-1")?.isSettled ?? true)) {
       clock.runFrame();
@@ -194,7 +194,7 @@ describe("the reveal engine — the visible text never regresses", () => {
     const clock = new ManualClock();
     const engine = engineOn(clock);
     const sharedCharacterCount = 40;
-    const original = prose(REVEAL_FRAME_CHARACTER_BUDGET * 3);
+    const original = prose(revealCharacterLimit() * 3);
     engine.ingest({ laneId: "lane-1", mode: "direct", text: original });
     clock.runFrame();
     expect(publishedTextIn(engine, "lane-1").length).toBeGreaterThan(sharedCharacterCount);
@@ -210,9 +210,7 @@ describe("the reveal engine — the visible text never regresses", () => {
     clock.runFrame();
     const afterOneFrame = publishedTextIn(engine, "lane-1");
     expect(afterOneFrame.length).toBeGreaterThan(sharedCharacterCount);
-    expect(afterOneFrame.length).toBeLessThanOrEqual(
-      sharedCharacterCount + REVEAL_FRAME_CHARACTER_BUDGET,
-    );
+    expect(afterOneFrame.length).toBeLessThanOrEqual(sharedCharacterCount + revealCharacterLimit());
     expect(rewritten.startsWith(afterOneFrame)).toBe(true);
   });
 
@@ -221,11 +219,11 @@ describe("the reveal engine — the visible text never regresses", () => {
     const engine = engineOn(clock);
     // The emphasis run lands exactly under this frame's ceiling, so publishing it
     // would put `**` on screen as either half-open emphasis or markers that vanish.
-    const withOpenEmphasis = `${prose(477)} **${prose(100)}`;
+    const withOpenEmphasis = `${prose(revealCharacterLimit() - 3)} **${prose(100)}`;
     engine.ingest({ laneId: "lane-1", mode: "direct", text: withOpenEmphasis });
     clock.runFrame();
     const published = publishedTextIn(engine, "lane-1");
-    expect(published).toHaveLength(478);
+    expect(published).toHaveLength(revealCharacterLimit() - 2);
     expect(published.endsWith("*")).toBe(false);
   });
 });

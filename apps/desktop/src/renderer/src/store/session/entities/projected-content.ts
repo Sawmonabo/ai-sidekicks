@@ -18,3 +18,15 @@ export function projectedContentOf(content: TranscriptRowContent): ProjectedRowC
     ? { ...content, body: PackedText.of(content.body) }
     : content;
 }
+
+/** Join successive sets of absolute UTF-16 block starts without changing their offsets. */
+export function joinBlockStarts(parts: readonly Uint8Array[]): Uint8Array | undefined {
+  if (parts.length <= 1) return parts[0];
+  const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let written = 0;
+  for (const part of parts) {
+    joined.set(part, written);
+    written += part.length;
+  }
+  return joined;
+}

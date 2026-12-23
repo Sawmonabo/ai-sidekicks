@@ -13,6 +13,8 @@ export interface RowToggle {
   readonly toggleCallFold: (rowId: string) => void;
   /** Draw a call's output whole, holding its row where it stands. */
   readonly openOutput: (rowId: string) => void;
+  /** Show the whole reasoning or return to its newest lines. */
+  readonly toggleOutput: (rowId: string) => void;
   /**
    * Hold a row where it stands while a press grows or shrinks it, so the rows below absorb the
    * change. Called before the change the press makes.

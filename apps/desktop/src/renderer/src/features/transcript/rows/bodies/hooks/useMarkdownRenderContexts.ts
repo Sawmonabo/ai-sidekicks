@@ -3,6 +3,7 @@ import { useMemo } from "react";
 import { type MarkdownRenderContext } from "#renderer/components/Markdown/MarkdownNodes.js";
 import { type MarkdownTableOffer } from "#renderer/components/Markdown/table-offer.js";
 import { useCodeSpanReader } from "#renderer/services/highlight/hooks/useCodeSpanReader.js";
+import { ProsePicture } from "../ProsePicture.js";
 import { renderBlockCopy } from "../BlockCopy.js";
 
 /** The two contexts a body's blocks are drawn in. */
@@ -23,11 +24,16 @@ export function useMarkdownRenderContexts(
   isComplete: boolean,
   offersBlockCopy: boolean,
   renderTable: ((offer: MarkdownTableOffer) => React.ReactNode) | undefined,
+  isReasoning = false,
+  isUserMessage = false,
 ): MarkdownRenderContexts {
   const codeSpanReader = useCodeSpanReader();
   const renderCopy = offersBlockCopy ? renderBlockCopy : undefined;
   const settled = useMemo<MarkdownRenderContext>(
     () => ({
+      isReasoning,
+      isLinkLabel: isUserMessage,
+      picture: ProsePicture,
       isSettled: true,
       definedFootnoteIdentifiers,
       linkAddresses,
@@ -35,10 +41,21 @@ export function useMarkdownRenderContexts(
       renderCopy,
       renderTable,
     }),
-    [definedFootnoteIdentifiers, linkAddresses, codeSpanReader, renderCopy, renderTable],
+    [
+      isReasoning,
+      isUserMessage,
+      definedFootnoteIdentifiers,
+      linkAddresses,
+      codeSpanReader,
+      renderCopy,
+      renderTable,
+    ],
   );
   const volatile = useMemo<MarkdownRenderContext>(
     () => ({
+      isReasoning,
+      isLinkLabel: isUserMessage,
+      picture: ProsePicture,
       isSettled: isComplete,
       definedFootnoteIdentifiers,
       linkAddresses,
@@ -48,6 +65,8 @@ export function useMarkdownRenderContexts(
     }),
     [
       isComplete,
+      isReasoning,
+      isUserMessage,
       definedFootnoteIdentifiers,
       linkAddresses,
       codeSpanReader,

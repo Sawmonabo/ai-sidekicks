@@ -15,6 +15,7 @@ export interface PreparedMarkdownProps {
   readonly footnotes: FootnoteRegistry;
   /** Whether each block offers its own copy control: a reply's do, a person's message's do not. */
   readonly offersBlockCopy: boolean;
+  readonly isReasoning?: boolean;
 }
 
 /**
@@ -43,6 +44,8 @@ export function PreparedMarkdown(props: PreparedMarkdownProps): React.JSX.Elemen
       isComplete={markdownBody.isComplete}
       bodyBlocks={markdownBody.blocks}
       offersBlockCopy={props.offersBlockCopy}
+      isReasoning={props.isReasoning === true}
+      isUserMessage={!props.offersBlockCopy && !props.isReasoning}
     />
   );
 }

@@ -10,9 +10,8 @@ import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
 //     reads its row, whether or not its control was pressed; never the control's words.
 //   - Where the log holds no body for a row, the copy carries the words the row draws in its place
 //     when it comes back, so a row is never dropped from a copy without saying so: an unread body
-//     its badge, a turn recorded without content its sentence. A reasoning row's read is kept
-//     nowhere but its drawing, and a row drawn again shows only its streaming tail, so it copies
-//     that tail, or nothing.
+//     its badge, a turn recorded without content its sentence. A reasoning row copies all the
+//     reasoning recorded, even when its newest three lines alone are drawn.
 
 import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
 import { formatClockTime, formatWireString } from "#renderer/lib/wire/figures.js";
@@ -25,7 +24,6 @@ import { UNREAD_BODY_TITLE } from "../rows/bodies/MachineBody.js";
 import { UNAVAILABLE_BODY_TITLE } from "../rows/bodies/UnavailableBody.js";
 import { describeRowKind, classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
-import { reasoningTailOf } from "../rows/thinking/reasoning-reading.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
@@ -188,9 +186,9 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
           };
     }
     case "thinking": {
-      const liveText = sources.reveal.publishedTextFor(row.id);
-      const tail = liveText === undefined ? [] : reasoningTailOf(liveText);
-      return tail.length === 0 ? undefined : plainPart(tail);
+      const text =
+        storedBodyOf(loggedContentOf(row, sources)) ?? sources.reveal.publishedTextFor(row.id);
+      return text === undefined ? undefined : { flavor: "text", ...joinIntoPieces(text.chunks()) };
     }
     default:
       // A row of no kind draws no text; a tool row is read by `readToolRowText`.
@@ -253,6 +251,8 @@ type RowBody =
 /** Where `row`'s body is read from, or `undefined` for a folded call or a row with no body. */
 function rowBodyOf(row: ProjectedTranscriptRow, sources: RowBodySources): RowBody | undefined {
   switch (classifyTranscriptRow(row)?.kind) {
+    case "thinking":
+      return { from: "log" };
     case "agent-message": {
       const drawn = replyRowTextOf(row.id, sources.reveal);
       return drawn === undefined

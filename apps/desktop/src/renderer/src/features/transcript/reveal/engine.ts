@@ -10,11 +10,12 @@ import { recordRevealDrain } from "#renderer/lib/performance-meters/registry.js"
 import { AnimationFrameScheduler } from "../animation-frame-scheduler.js";
 import {
   REVEAL_CATCH_UP_MULTIPLIER,
-  REVEAL_FRAME_CHARACTER_BUDGET,
+  revealCharacterLimit,
   REVEAL_GATE_TAIL_CHARACTERS,
   REVEAL_LITERAL_BACKTRACK_CAP,
 } from "./caps.js";
 import { safeRevealCeiling } from "./gate.js";
+import type { LiveReply } from "./pace.js";
 import { RevealLane } from "./lane.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
 import type {
@@ -46,7 +47,7 @@ export interface RevealEngineOptions {
 export class RevealEngine {
   readonly #frameScheduler: AnimationFrameScheduler;
   readonly #frameTaskKey: string;
-  readonly #frameCharacterBudget: number;
+  readonly #frameCharacterBudget: number | undefined;
   readonly #frameEmitter = new Emitter<RevealFrame>("reveal frame");
   readonly #diagnosticEmitter = new Emitter<RevealDiagnostic>("reveal diagnostic");
   /** Insertion order is the queue order the catch-up remainder is offered in. */
@@ -68,7 +69,7 @@ export class RevealEngine {
   public constructor(options: RevealEngineOptions) {
     this.#frameScheduler = options.frameScheduler;
     this.#frameTaskKey = options.frameScheduler.claimTaskKey("transcript-reveal-drain");
-    this.#frameCharacterBudget = options.frameCharacterBudget ?? REVEAL_FRAME_CHARACTER_BUDGET;
+    this.#frameCharacterBudget = options.frameCharacterBudget;
   }
 
   /**
@@ -93,6 +94,44 @@ export class RevealEngine {
       this.#dropSettledLanes();
     }
     this.#armFrame();
+  }
+
+  /** Follow a store-owned source. Only words arriving while this feed is open are animated. */
+  public follow(
+    laneId: string,
+    reply: LiveReply,
+    alreadyDrawn: number,
+    isImmediate: boolean,
+  ): void {
+    if (this.#disposed) return;
+    const held = this.#lanesById.get(laneId);
+    if (held !== undefined && held.pace?.reply.body !== reply.body) this.retireLane(laneId);
+    const lane = this.#laneFor(laneId, reply, alreadyDrawn);
+    const charactersRevealed = lane.arrive(isImmediate);
+    if (lane.hasWork()) {
+      this.#markWorking(lane);
+      this.#armFrame();
+    } else if (reply.body.isComplete) {
+      this.retireLane(laneId);
+    } else {
+      this.#dropSettledLanes();
+    }
+    if (charactersRevealed > 0 || reply.body.isComplete) {
+      this.#frameEmitter.emit({ charactersRevealed });
+    }
+  }
+
+  /** Hidden windows catch up without playing the time away when they become visible again. */
+  public finishPending(): void {
+    let charactersRevealed = 0;
+    for (const lane of this.#lanesById.values()) {
+      if (lane.pace === undefined) continue;
+      charactersRevealed += lane.arrive(true);
+      if (lane.pace.reply.body.isComplete) this.retireLane(lane.laneId);
+    }
+    this.#dropSettledLanes();
+    if (this.#workingLanes.length === 0) this.#cancelFrame();
+    this.#frameEmitter.emit({ charactersRevealed });
   }
 
   /**
@@ -182,12 +221,12 @@ export class RevealEngine {
     this.#disposed = true;
   }
 
-  #laneFor(laneId: string): RevealLane {
+  #laneFor(laneId: string, reply?: LiveReply, alreadyDrawn = 0): RevealLane {
     const existing = this.#lanesById.get(laneId);
     if (existing !== undefined) {
       return existing;
     }
-    const lane = new RevealLane(laneId);
+    const lane = new RevealLane(laneId, reply, alreadyDrawn);
     this.#lanesById.set(laneId, lane);
     this.#laneRevision += 1;
     this.#queuePositionByLane.set(lane, this.#nextQueuePosition);
@@ -246,9 +285,13 @@ export class RevealEngine {
     // A copy: the passes below read the frame's lanes while the list is pruned after them.
     const workingLanes = this.#workingLanes.filter((lane) => lane.hasWork());
     if (workingLanes.length === 0) {
+      // A complete source can retire between submission and the drain.
+      this.#frameEmitter.emit({ charactersRevealed: 0 });
       return;
     }
-    const fairShare = Math.max(1, Math.floor(this.#frameCharacterBudget / workingLanes.length));
+    const pace = workingLanes.find((lane) => lane.pace !== undefined)?.pace;
+    const budget = this.#frameCharacterBudget ?? revealCharacterLimit(pace?.frameIntervalMs);
+    const fairShare = Math.max(1, Math.floor(budget / workingLanes.length));
     const catchUpCeiling = fairShare * REVEAL_CATCH_UP_MULTIPLIER;
     const failures: string[] = [];
     let spent = 0;
@@ -261,7 +304,7 @@ export class RevealEngine {
     // The remainder, offered in queue order to lanes that are behind, bounded by the catch-up
     // ceiling so a lane's rate rises and its position never jumps.
     for (const lane of workingLanes) {
-      const remaining = this.#frameCharacterBudget - spent;
+      const remaining = budget - spent;
       if (remaining <= 0) {
         break;
       }
@@ -287,6 +330,9 @@ export class RevealEngine {
       });
     }
     this.#dropSettledLanes();
+    for (const lane of workingLanes) {
+      if (!lane.hasWork() && lane.pace?.reply.body.isComplete) this.retireLane(lane.laneId);
+    }
     // Armed before the frame is published, so a subscriber reads whether another drain follows.
     this.#armFrame();
     this.#frameEmitter.emit({ charactersRevealed: spent });

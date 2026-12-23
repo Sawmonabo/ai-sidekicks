@@ -5,8 +5,11 @@
 // engine reports (a quarantined lane, a retracted source) goes to the window's diagnostic capture.
 // The record of what each reply row drew is the feed's, so it outlives a re-minted engine.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 
+import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import {
   diagnosticStampAt,
@@ -62,6 +65,12 @@ export interface UseRevealOptions {
    * nothing arms.
    */
   readonly frameScheduler: AnimationFrameScheduler;
+  /** The window's feed, absent for a caller supplying its own deltas. */
+  readonly stream?: {
+    readonly sessionStore: SessionStore;
+    readonly ownerWindow: Window;
+    readonly readWidthPx: () => number | undefined;
+  };
   /** The clock a diagnostic is stamped with. */
   readonly clock: Clock;
 }
@@ -113,6 +122,53 @@ export function useReveal(options: UseRevealOptions): RevealBinding {
       }),
     [engine, clock],
   );
+
+  const { stream } = options;
+  useLayoutEffect(() => {
+    if (stream === undefined || engine.isDisposed) return;
+    const { ownerWindow, sessionStore, readWidthPx } = stream;
+    const { document } = ownerWindow;
+    const finishWhenHidden = (): void => {
+      if (document.hidden) engine.finishPending();
+    };
+    document.addEventListener("visibilitychange", finishWhenHidden);
+    const stop = sessionStore.readable.subscribe((state, before) => {
+      if (state.transcript === before.transcript || !before.initialized) return;
+      const instant = document.hidden || prefersReducedMotion(ownerWindow);
+      for (let index = state.transcript.length - 1; index >= 0; index -= 1) {
+        const row = state.transcript[index]!;
+        if (row === before.transcript[index]) continue;
+        const body = row.content?.status === "available" ? row.content.body : undefined;
+        if (!(body instanceof StreamedText)) {
+          if (engine.holdsLane(row.id)) engine.retireLane(row.id);
+          continue;
+        }
+        const previous =
+          before.transcript[index]?.id === row.id
+            ? before.transcript[index]
+            : before.transcript.findLast((held) => held.id === row.id);
+        if (previous === row) continue;
+        if (
+          body.isComplete &&
+          previous?.joinedThrough === row.joinedThrough &&
+          !engine.holdsLane(row.id)
+        ) {
+          continue;
+        }
+        const alreadyDrawn =
+          previous?.content?.status === "available" && previous.content.body === body
+            ? body.length
+            : body.initialLength;
+        engine.follow(row.id, { body, clock, readWidthPx }, alreadyDrawn, instant);
+      }
+      setIsDraining(engine.isDraining);
+      setLaneRevision(engine.laneRevision);
+    });
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", finishWhenHidden);
+    };
+  }, [engine, stream, clock]);
 
   const channel = useMemo<RowRevealContextValue>(
     () => ({

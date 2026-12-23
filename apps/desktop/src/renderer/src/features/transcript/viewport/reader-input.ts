@@ -121,6 +121,10 @@ export class ViewportReaderInput {
     }
   };
 
+  readonly #onWindowBlur = (): void => {
+    this.#options.notePointerDown(false);
+  };
+
   public constructor(options: ViewportReaderInputOptions) {
     this.#options = options;
   }
@@ -141,6 +145,7 @@ export class ViewportReaderInput {
     for (const type of POINTER_RELEASE_EVENTS) {
       scrollContainer.ownerDocument.addEventListener(type, this.#onDocumentPointerRelease);
     }
+    scrollContainer.ownerDocument.defaultView?.addEventListener("blur", this.#onWindowBlur);
     this.#scrollContainer = scrollContainer;
   }
 
@@ -158,6 +163,10 @@ export class ViewportReaderInput {
         this.#onDocumentPointerRelease,
       );
     }
+    this.#scrollContainer?.ownerDocument.defaultView?.removeEventListener(
+      "blur",
+      this.#onWindowBlur,
+    );
     this.#options.notePointerDown(false);
     this.#scrollContainer = undefined;
   }

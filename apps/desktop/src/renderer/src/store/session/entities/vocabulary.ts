@@ -11,6 +11,7 @@ import type {
   WorkflowResultsPostedPayload,
   WorkflowRunStartedPayload,
 } from "@ai-sidekicks/contracts/workflow/run/events";
+import type { SessionStreamChange } from "@ai-sidekicks/contracts/session/methods";
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
@@ -75,7 +76,9 @@ export type EntityMutation = EntityUpsert | EntityRemoval;
  * bridge payloads are `unknown` until the bridge adapter narrows them into this shape at the
  * boundary, so exactly one module knows the wire.
  */
-export interface ProjectedSessionEvent {
+export interface ProjectedSessionEvent extends Readonly<
+  Pick<SessionStreamChange, "piece" | "endedRows" | "childRunSummary" | "skippedBefore">
+> {
   /**
    * The canonical event's own opaque identifier, wire-verbatim (`EventEnvelope.id`). It is kept
    * because the hydrated-event read is keyed `{sessionId, eventId}`, and a composed
@@ -118,16 +121,15 @@ export interface ProjectedSessionEvent {
    * spells it; absent when the event names no file a person can open.
    */
   readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
-  /**
-   * The event's body as a `transcript.read` row brought it, its text packed, a large one as its
-   * size; absent on an event the stream delivered, which carries no body.
-   */
+  /** The whole row body, packed as it grows. The stream places fragments before storing it. */
   readonly content?: ProjectedRowContent;
+  /** The newest fragment this row holds. Its own sequence and cursor always name its first. */
+  readonly joinedThrough?: number;
 }
 
 /**
  * A row's body as the console holds it: the wire's arms, the `available` one's text packed and
- * sealed as it is admitted, so no string of it is kept beside the holder.
+ * sealed when complete, so no string of it is kept beside the holder.
  */
 export type ProjectedRowContent =
   | (Omit<AvailableRowContent, "body"> & { readonly body: StoredText })
@@ -138,9 +140,7 @@ export type ProjectedFullBody = Exclude<ProjectedRowContent, { readonly status: 
 
 /**
  * A transcript row as the console consumes it: the contract's row, discriminated on `kind`, with
- * its body optional and held as {@link ProjectedRowContent}. A row projected from a stream change
- * carries no body, so a stand-in would claim one it never lacked. The contract's own row is read
- * only at the wire.
+ * its body optional and held as {@link ProjectedRowContent}.
  */
 export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
   ? Row extends TranscriptReadRow

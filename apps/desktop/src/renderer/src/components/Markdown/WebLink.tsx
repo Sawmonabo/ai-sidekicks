@@ -41,7 +41,7 @@ export function WebLink(props: {
   if (!address || webAddressFault(address) !== null) {
     const blocked = address && address.protocol !== "mailto:";
     return (
-      <span className="meridian-web-link--inert">
+      <span className="meridian-web-link--inert" title={props.address}>
         {props.children}
         {blocked ? " (blocked)" : null}
       </span>
@@ -53,6 +53,7 @@ export function WebLink(props: {
         type="button"
         className="meridian-web-link"
         title={address.origin}
+        data-address={props.address}
         onClick={(event) => {
           event.stopPropagation();
           const modifier =

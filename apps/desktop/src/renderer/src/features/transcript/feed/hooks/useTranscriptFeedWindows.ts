@@ -282,11 +282,20 @@ export function useTranscriptFeedWindows(
   // eased glides run in its first phase and the reveal drain in its second, while a write the
   // reader's own scroll answers is placed at once.
   const frameScheduler = useAnimationFrameScheduler(inputs.clock);
-  const reveal = useReveal({ frameScheduler, clock: inputs.clock });
   // A held row's long tables are laid out at the width the viewport's rows are, which it reads
   // once it is minted below.
   const readRowWidthPxRef = useRef<() => number | undefined>(readNoRowWidth);
-  const ownerDocument = useOwnerWindow().document;
+  const ownerWindow = useOwnerWindow();
+  const ownerDocument = ownerWindow.document;
+  const stream = useMemo(
+    () => ({
+      sessionStore: inputs.sessionStore,
+      ownerWindow,
+      readWidthPx: () => readRowWidthPxRef.current(),
+    }),
+    [inputs.sessionStore, ownerWindow],
+  );
+  const reveal = useReveal({ frameScheduler, clock: inputs.clock, stream });
   const [offListTables] = useState(
     () => new OffListTables(ownerDocument, () => readRowWidthPxRef.current()),
   );
@@ -383,6 +392,7 @@ export function useTranscriptFeedWindows(
     () => ({
       clock,
       rows: viewportRows,
+      messageStore: inputs.sessionStore,
       childValues,
       isChangingRow,
       landingRowKey,
@@ -404,6 +414,7 @@ export function useTranscriptFeedWindows(
     [
       clock,
       viewportRows,
+      inputs.sessionStore,
       childValues,
       isChangingRow,
       landingRowKey,
@@ -585,20 +596,27 @@ export function useTranscriptFeedWindows(
   );
 
   // A lane whose row has left this window is dropped, keeping a reply row's text for its foot; a
-  // run that settles keeps its lanes while its rows stay drawn. Asked of the engine's own lanes
+  // row waiting on a first parse still needs its lane. Asked of the engine's own lanes
   // (at most one per streaming row) rather than walking the whole log on every event. What a row
   // drew is forgotten once the log's window lets the row go; a row only folded away is still held.
   const { retireLanes: retireRevealLanes, forgetDrawnTextOutside } = reveal;
   useEffect(() => {
     retireRevealLanes(
-      (laneId) => !transcriptWindow.rowsByKey.has(laneId),
+      (laneId) => {
+        const row = unfurledWindow.rowsByKey.get(laneId);
+        return (
+          row === undefined ||
+          row.content?.status === "large" ||
+          row.content?.status === "unavailable"
+        );
+      },
       (laneId) => {
         const row = unfurledWindow.rowsByKey.get(laneId);
         return row !== undefined && classifyTranscriptRow(row)?.kind === "agent-message";
       },
     );
     forgetDrawnTextOutside((rowId) => unfurledWindow.rowsByKey.has(rowId));
-  }, [retireRevealLanes, forgetDrawnTextOutside, transcriptWindow, unfurledWindow]);
+  }, [retireRevealLanes, forgetDrawnTextOutside, unfurledWindow]);
 
   return {
     firstReadSettled,

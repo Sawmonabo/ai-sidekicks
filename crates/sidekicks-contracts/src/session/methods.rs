@@ -70,9 +70,7 @@ pub enum SessionState {
     PurgeRequested,
 }
 
-/// What a session is bound to, kept as a stored fact rather than a mode flag: a `chat` works in a
-/// managed workspace the daemon owns, a `project` in a repository the person attached. Converting
-/// a chat changes it in place, so it is read from the session, never fixed at creation.
+/// A managed chat or a project in an attached repository, read anew after conversion.
 #[derive(
     Clone,
     Copy,
@@ -343,10 +341,7 @@ pub struct SessionEventSubscribeRequest {
     pub after_cursor: Option<EventCursor>,
 }
 
-/// One change on a session's stream: an event of the session's log, the cursor it sits at and,
-/// exactly when the event belongs to a run, the daemon's run stamp for it. A piece of a reply or of
-/// reasoning also carries its text and its place in its row; a child run's event carries the
-/// child's summary; and a change that ends rows carries the rest of their block starts.
+/// A log event and the transcript updates it delivers at its cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -365,8 +360,24 @@ pub struct SessionStreamChange {
     #[schemars(with = "TranscriptRunStamp")]
     #[garde(dive)]
     pub run_stamp: Option<TranscriptRunStamp>,
-    /// On a piece of a reply or of reasoning: its text and where it sits in its row. A tool
-    /// completion is never one: it goes out once, whole, and the parts storing its patches never.
+    /// Task-list events intentionally omitted immediately before this change.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub skipped_before: Option<SafeInt<1>>,
+    /// A whole body, including a tool completion, absent on fragments.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TranscriptRowContent")]
+    #[garde(dive)]
+    pub content: Option<TranscriptRowContent>,
+    /// A reply or reasoning fragment and where to place it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -394,10 +405,7 @@ pub struct SessionStreamChange {
     pub ended_rows: Option<BoundedVec<SessionStreamEndedRow, 1, { usize::MAX }>>,
 }
 
-/// One piece of a reply or of reasoning on the stream: the row it joins, where its text starts in
-/// that row's whole body, its text, and the block starts the row froze with it. A reader places a
-/// piece it already read in a row by its offset, so a piece the stream and a read both carry is
-/// never drawn twice.
+/// One fragment placed by byte offset, so a page overlapping a stream never doubles text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -409,8 +417,7 @@ pub struct SessionStreamPiece {
     /// The piece's text, or its size alone when it is too large to travel inline.
     #[garde(dive)]
     pub content: TranscriptRowContent,
-    /// The row's block starts this piece froze, as UTF-16 offsets into the row's whole drawn
-    /// body; a frozen start never moves.
+    /// Newly frozen block starts as UTF-16 offsets into the whole row.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -434,8 +441,7 @@ pub struct SessionStreamPiece {
 pub struct SessionStreamEndedRow {
     /// The row: the id of its first event.
     pub row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
-    /// The rest of its block starts, as UTF-16 offsets into its whole drawn body; absent when
-    /// none.
+    /// Remaining starts as UTF-16 offsets into the whole row.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -454,8 +460,7 @@ pub struct SessionStreamEndedRow {
 }
 
 stream_frame! {
-    /// The value of each `session.event.subscribe` notify: the changes since the previous frame,
-    /// or the mark that the stream was moved to the log's head.
+    /// Changes since the last frame or the log head the stream moved to.
     pub enum SessionStreamFrame(SessionStreamChange, EventCursor);
 }
 
@@ -499,9 +504,7 @@ pub struct SessionRenameResponse {
 const SESSION_SEARCH_CURSOR_MAX_LEN: usize = 256;
 
 branded_text! {
-    /// Where the next `session.search` page starts. The daemon writes it and owns its format; a
-    /// client passes it back unchanged with the same query. A cursor of a search the daemon has
-    /// let go is refused, and the client searches again.
+    /// A daemon-issued position. Search again if the daemon refuses an expired cursor.
     pub struct SessionSearchCursor(1..=SESSION_SEARCH_CURSOR_MAX_LEN);
 }
 
@@ -511,9 +514,7 @@ type NonEmptyList<T> = BoundedVec<T, 1, { usize::MAX }>;
 /// How many hits one `session.search` page may carry: 1 to [`SESSION_SEARCH_PAGE_LIMIT_MAX`].
 pub type SessionSearchLimit = BoundedInt<1, { count_bound(SESSION_SEARCH_PAGE_LIMIT_MAX) }>;
 
-/// The `session.search` input: the text typed in the search box and, past the first page, the
-/// previous page's `nextCursor`. The daemon matches it against every session's title, message
-/// text, tool calls, group name and tags, archived sessions included.
+/// Search session titles, messages, tool calls, groups and tags, including archived sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

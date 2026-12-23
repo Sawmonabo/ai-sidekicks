@@ -4,6 +4,8 @@
 
 import type { RevealDelta, RevealDiagnostic, RevealLaneState } from "./model.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
+import { revealCharacterLimit } from "./caps.js";
+import { WordPace, type LiveReply } from "./pace.js";
 import { RevealTextRope } from "./text-rope.js";
 
 /** Where a lane's diagnostics go. The engine's emitter, in practice. */
@@ -12,6 +14,7 @@ export type RevealDiagnosticSink = (diagnostic: RevealDiagnostic) => void;
 /** One reveal lane. A rebase resets it in place: same lane, the reader's agreed prefix. */
 export class RevealLane {
   readonly #rope: RevealTextRope;
+  public readonly pace: WordPace | undefined;
 
   /** Whether this frame gave the lane a share above its fair one. */
   public isCatchingUp = false;
@@ -19,8 +22,21 @@ export class RevealLane {
   /** Set when a transition threw. A quarantined lane is never advanced. */
   #isQuarantined = false;
 
-  public constructor(laneId: string) {
-    this.#rope = new RevealTextRope(laneId);
+  public constructor(laneId: string, reply?: LiveReply, alreadyDrawn = 0) {
+    this.#rope = new RevealTextRope(laneId, reply?.body);
+    if (reply !== undefined) {
+      this.#rope.advance(alreadyDrawn);
+      this.pace = new WordPace(reply, alreadyDrawn);
+    }
+  }
+
+  /** Publish the first word straight away, or all arrivals with reduced motion. */
+  public arrive(isImmediate: boolean): number {
+    this.pace?.arrive(this.#rope);
+    if (isImmediate) return this.#rope.advance(this.#rope.pendingCharacterCount);
+    return this.#rope.revision === 0 && this.hasWork()
+      ? (this.pace?.advance(this.#rope, revealCharacterLimit()) ?? 0)
+      : 0;
   }
 
   public get laneId(): string {
@@ -112,6 +128,7 @@ export class RevealLane {
     tailCharacters: number,
     backtrackCap: number,
   ): number {
+    if (this.pace !== undefined) return this.pace.advance(this.#rope, share);
     const tail = this.#rope.revealedTail(tailCharacters);
     const window = tail + this.#rope.lookahead(share + backtrackCap);
     const candidateInWindow = Math.min(tail.length + share, window.length);

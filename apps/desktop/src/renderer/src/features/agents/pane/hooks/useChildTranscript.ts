@@ -2,6 +2,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { decodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
+import {
+  appendTranscriptChange,
+  childTranscriptRow,
+} from "#renderer/store/session/apply/streamed-rows.js";
 import { isRepairEdge } from "#renderer/store/reads/triggers.js";
 import {
   payloadOf,
@@ -76,13 +80,28 @@ export function useChildTranscript(
     const readThrough =
       page.joinedThrough === undefined ? -1 : decodeEventCursor(page.joinedThrough);
     let events = page.entries;
-    // The stream can overtake a page reply, even when a detached lead kept none of its rows.
+    // A fragment can advance a row that began inside the page. Compare its own watermark
+    // with the page, not just the creation event's sequence.
     const append = (arrivals: readonly ProjectedSessionEvent[]): boolean => {
       if (page.hasUnreadEntries) return false;
+      let next: ProjectedSessionEvent[] | undefined;
       const through = Math.max(readThrough, events.at(-1)?.sequence ?? -1);
-      const newer = arrivals.filter((event) => event.sequence > through && belongs(event));
-      if (newer.length === 0) return false;
-      events = [...events, ...newer].slice(-TRANSCRIPT_READ_LIMIT_MAX);
+      for (const event of arrivals) {
+        if ((event.joinedThrough ?? event.sequence) <= through || !belongs(event)) continue;
+        if (event.joinedThrough !== undefined) {
+          const index = (next ?? events).findLastIndex((row) => row.id === event.id);
+          const held = (next ?? events)[index];
+          if ((held?.joinedThrough ?? -1) >= event.joinedThrough) continue;
+          next ??= [...events];
+          if (held !== undefined) next[index] = childTranscriptRow(event, childRunId);
+          else if (event.sequence > through) next.push(childTranscriptRow(event, childRunId));
+        } else {
+          next ??= [...events];
+          appendTranscriptChange(next, event, childRunId);
+        }
+      }
+      if (next === undefined) return false;
+      events = next.slice(-TRANSCRIPT_READ_LIMIT_MAX);
       return true;
     };
     append(store.snapshot().transcript);

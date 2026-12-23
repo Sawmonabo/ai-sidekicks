@@ -7,9 +7,14 @@
 import { useCallback, useState } from "react";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
+import type {
+  ReasoningEntry,
+  TranscriptReasoningReadResponse,
+} from "@ai-sidekicks/contracts/transcript/operations";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { type ReasoningReading } from "../reasoning-reading.js";
 
@@ -29,7 +34,7 @@ export interface ReasoningRead {
  * drops the outstanding reply, including `callDaemon`'s `read-abandoned` refusal, which is not
  * a failure to offer a retry for.
  */
-export function useReasoningRead(runId: RunId | undefined): ReasoningRead {
+export function useReasoningRead(runId: RunId | undefined, rowId?: string): ReasoningRead {
   const bridge = usePlatformBridge();
   const [reading, setReading] = useState<ReasoningReading>({ status: "not-asked" });
   const readScope = useReadScope(bridge, runId);
@@ -42,21 +47,46 @@ export function useReasoningRead(runId: RunId | undefined): ReasoningRead {
     // Opened after the guard: a dropped press must not end the read already in flight.
     const round = readScope.openRound();
     setReading({ status: "reading" });
-    void callDaemon(bridge, "transcript.reasoning.read", { runId }, { signal: round.signal }).then(
-      (reply) => {
-        round.settle(() => {
-          if (reply.status === "refused") {
+    const read = async (): Promise<void> => {
+      const entries: ReasoningEntry[] = [];
+      let afterCursor: EventCursor | undefined;
+      for (;;) {
+        const reply: DaemonReply<TranscriptReasoningReadResponse> = await callDaemon(
+          bridge,
+          "transcript.reasoning.read",
+          { runId, ...(afterCursor === undefined ? {} : { afterCursor }) },
+          { signal: round.signal },
+        );
+        if (round.signal.aborted) return;
+        if (reply.status === "refused") {
+          round.settle(() => {
             recordRejectedRequest(REASONING_READ_SOURCE, "reasoning-not-read", reply.refusal);
-          }
-          setReading(
-            reply.status === "served"
-              ? { status: "read", response: reply.value }
-              : { status: "refused", refusal: reply.refusal },
+            setReading({ status: "refused", refusal: reply.refusal });
+          });
+          return;
+        }
+        const response = reply.value;
+        if (response.availability === "unavailable") {
+          round.settle(() => setReading({ status: "read", response }));
+          return;
+        }
+        for (const entry of response.reasoningEntries) {
+          if (rowId === undefined || entry.rowId === rowId) entries.push(entry);
+        }
+        if (!response.hasMore) {
+          round.settle(() =>
+            setReading({
+              status: "read",
+              response: { availability: "available", reasoningEntries: entries, hasMore: false },
+            }),
           );
-        });
-      },
-    );
-  }, [bridge, readScope, reading.status, runId]);
+          return;
+        }
+        afterCursor = response.nextCursor;
+      }
+    };
+    void read();
+  }, [bridge, readScope, reading.status, runId, rowId]);
 
   return { reading, expand };
 }

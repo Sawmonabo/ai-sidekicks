@@ -2,11 +2,10 @@
  * `viewport/components/` and the head control in `history/`.
  */
 
-/* One track: the tail affordance is out of flow, so the scroll container is the only child in
-   flow and takes the viewport's whole height, which the virtualizer ranges against. */
+/* The tail strip gets its own track just above the composer, never over the last line of text. */
 .meridian-transcript-viewport {
   display: grid;
-  grid-template-rows: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
@@ -66,19 +65,12 @@
   }
 }
 
-/*
- * The tail strip: the "N new" pill. Floats over the feed because a control
- * in the flow would change the content height and move the reading position it protects.
- */
 .meridian-transcript-viewport__tail {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: var(--meridian-space-2);
-  position: absolute;
-  inset-inline: 0;
-  bottom: var(--meridian-space-3);
-  pointer-events: none;
+  padding-block: var(--meridian-space-1);
 }
 
 /* The history line's place: in the flow above the first row, and no height once it is empty. */
@@ -119,4 +111,11 @@
 
 .meridian-transcript-viewport__pill:hover {
   background: var(--meridian-surface);
+}
+
+.meridian-transcript-viewport__day {
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+  text-align: center;
+  padding-block: var(--meridian-space-2);
 }

@@ -24,3 +24,9 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.meridian-machine-body__problem {
+  margin: 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { UNREPRESENTABLE_VALUE_TEXT } from "#renderer/lib/wire/errors.js";
 import { ManualClock } from "#renderer/lib/clock.js";
-import { REVEAL_FRAME_CHARACTER_BUDGET } from "./caps.js";
+import { revealCharacterLimit } from "./caps.js";
 import { AnimationFrameScheduler } from "../animation-frame-scheduler.js";
 import { revealProse as prose } from "./prose.test-support.js";
 import { RevealEngine } from "./engine.js";
@@ -52,7 +52,7 @@ describe("the reveal engine — a lane whose advance throws an unrenderable valu
     engine.ingest({
       laneId: "lane-2",
       mode: "direct",
-      text: prose(REVEAL_FRAME_CHARACTER_BUDGET * 3),
+      text: prose(revealCharacterLimit() * 3),
     });
 
     // A bare `String(...)` throws on the value above, out of the frame loop and past the re-arm
@@ -89,7 +89,7 @@ describe("the reveal engine — what a quarantined lane costs", () => {
     engine.ingest({
       laneId: "lane-1",
       mode: "direct",
-      text: prose(REVEAL_FRAME_CHARACTER_BUDGET * 3),
+      text: prose(revealCharacterLimit() * 3),
     });
     clock.runFrame();
     return engine;
@@ -116,7 +116,7 @@ describe("the reveal engine — what a quarantined lane costs", () => {
       engine.ingest({
         laneId: "lane-1",
         mode: "direct",
-        text: prose(REVEAL_FRAME_CHARACTER_BUDGET),
+        text: prose(revealCharacterLimit()),
       });
     }
 
@@ -133,7 +133,7 @@ describe("the reveal engine — what a quarantined lane costs", () => {
     engine.ingest({
       laneId: "lane-1",
       mode: "authoritative",
-      text: prose(REVEAL_FRAME_CHARACTER_BUDGET * 2),
+      text: prose(revealCharacterLimit() * 2),
     });
 
     expect(clock.pendingCount).toBe(1);

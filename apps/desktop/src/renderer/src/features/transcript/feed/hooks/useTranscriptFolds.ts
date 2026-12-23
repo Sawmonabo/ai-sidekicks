@@ -31,6 +31,8 @@ export interface TranscriptFolds {
   readonly openedOutputRowIds: ReadonlySet<string>;
   /** Draw one call's output whole. */
   readonly openOutput: (rowId: string) => void;
+  /** Show the whole reasoning or return to its newest lines. */
+  readonly toggleOutput: (rowId: string) => void;
   /** The system messages whose summary was opened, by row id; every other one is closed. */
   readonly openedSummaryRowIds: ReadonlySet<string>;
   /** Open a system message's summary, or close an open one. */
@@ -149,6 +151,13 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
     },
     [foldState, publishOpenedOutputRowIds],
   );
+  const toggleOutput = useCallback(
+    (rowId: string) => {
+      foldState.toggleOutput(rowId);
+      publishOpenedOutputRowIds(new Set(foldState.openedOutputRowIds));
+    },
+    [foldState, publishOpenedOutputRowIds],
+  );
   const publishOpenedSummaryRowIds = openedSummaryRowIdsState.publish;
   const toggleSummary = useCallback(
     (rowId: string) => {
@@ -198,6 +207,7 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
       toggleCall,
       openedOutputRowIds,
       openOutput,
+      toggleOutput,
       openedSummaryRowIds,
       toggleSummary,
       runCallWindows,
@@ -216,6 +226,7 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
       toggleCall,
       openedOutputRowIds,
       openOutput,
+      toggleOutput,
       openedSummaryRowIds,
       toggleSummary,
       runCallWindows,

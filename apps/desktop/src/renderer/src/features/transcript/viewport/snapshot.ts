@@ -58,29 +58,7 @@ export interface ViewportConditions {
   readonly isChangingRow: (rowKey: string) => boolean;
 }
 
-/**
- * How many rows arrived after the row that used to be last.
- *
- * Zero when there was no previous set or its last row is gone: nothing is owed to a reader who
- * was not there, and a vanished key has no origin to count from.
- */
-export function countAppendedAfter(
-  rows: readonly ViewportRow[],
-  previousTailKey: string | undefined,
-): number {
-  if (previousTailKey === undefined) {
-    return 0;
-  }
-  const previousTailIndex = rows.findIndex((row) => row.key === previousTailKey);
-  return previousTailIndex < 0 ? 0 : rows.length - previousTailIndex - 1;
-}
-
-/**
- * How many rows arrived before the row that used to be first; the mirror of
- * {@link countAppendedAfter}. Appended rows arrive under a reader and feed the tail pill;
- * inserted rows arrive above one, and the frame undoes the shift they cause. Zero for the same
- * reasons: no previous window, or a head key the incoming set no longer carries.
- */
+/** The rows a page inserted above the former head, whose shift the frame undoes. */
 export function countInsertedBefore(
   rows: readonly ViewportRow[],
   previousHeadKey: string | undefined,

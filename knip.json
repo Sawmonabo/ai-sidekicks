@@ -131,9 +131,7 @@
       "ignoreFiles": [
         // Scripted diff patches kept as the fixtures' test data, read by no module until Review's
         // diff read of a session's changes lands.
-        "fixtures/data/repos-diff-patches.ts",
-        // A footnote's definition at the foot of its reply.
-        "src/renderer/src/features/transcript/rows/markdown/footnotes/DefinitionBody.tsx"
+        "fixtures/data/repos-diff-patches.ts"
       ]
     },
 

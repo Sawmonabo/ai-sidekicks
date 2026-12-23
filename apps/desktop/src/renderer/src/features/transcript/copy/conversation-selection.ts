@@ -190,8 +190,24 @@ function selectedContentOf(
   for (const largeBody of content.querySelectorAll(`[${LARGE_BODY_ATTRIBUTE}]`)) {
     largeBody.replaceWith(largeBodyNode(largeBody.ownerDocument, readBodyText));
   }
-  // A button's label is no one's text, and an inert frame is drawn hidden only to measure rows.
-  for (const unread of content.querySelectorAll("button, [inert]")) {
+  // A numbered footnote button copies as its authored label, like the same table off screen.
+  for (const marker of content.querySelectorAll("sup[data-identifier][data-label]")) {
+    marker.textContent = marker.getAttribute("data-label");
+  }
+  // A pressable file path or address is still part of the author's sentence.
+  for (const link of content.querySelectorAll("button.meridian-web-link")) {
+    const address = link.getAttribute("data-address");
+    if (address === null) {
+      link.replaceWith(...link.childNodes);
+    } else {
+      const anchor = link.ownerDocument.createElement("a");
+      anchor.setAttribute("href", address);
+      anchor.append(...link.childNodes);
+      link.replaceWith(anchor);
+    }
+  }
+  // A control's label and a hidden frame drawn only to measure rows are outside the text.
+  for (const unread of content.querySelectorAll("button, [inert], [data-copy-excluded]")) {
     unread.remove();
   }
   for (const formula of content.querySelectorAll(FORMULA_SELECTOR)) {

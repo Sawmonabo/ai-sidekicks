@@ -19,6 +19,7 @@ import {
   payloadOf,
   type ProjectedSessionEvent,
 } from "#renderer/store/session/entities/vocabulary.js";
+import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 import { withBytesPlaced } from "../../wire/attachments.js";
 
 /** What one frame tells the app. */
@@ -70,7 +71,15 @@ export function readSessionStreamFrame(
       unreadableEventCount += 1;
       continue;
     }
-    events.push(withEventFileRefs(event, fileRefs));
+    const { piece, endedRows, childRunSummary, content, skippedBefore } = change;
+    events.push({
+      ...withEventFileRefs(event, fileRefs),
+      ...(piece === undefined ? {} : { piece }),
+      ...(endedRows === undefined ? {} : { endedRows }),
+      ...(childRunSummary === undefined ? {} : { childRunSummary }),
+      ...(content === undefined ? {} : { content: projectedContentOf(content) }),
+      ...(skippedBefore === undefined ? {} : { skippedBefore }),
+    });
   }
   return { events, unreadableEventCount, isBehind: false, resumeCursor };
 }

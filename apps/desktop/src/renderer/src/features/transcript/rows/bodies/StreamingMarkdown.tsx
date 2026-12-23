@@ -13,6 +13,7 @@ import { useContext } from "react";
 
 import { type MarkdownTableOffer } from "#renderer/components/Markdown/table-offer.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
+import { Footnotes } from "../markdown/footnotes/Footnotes.js";
 import { type FootnoteRegistry } from "../markdown/footnotes/registry.js";
 import { type MarkdownBodyBlocks } from "../markdown/body-blocks/reader.js";
 import { type MarkdownBodyBlocksSnapshot } from "../markdown/body-blocks/snapshot.js";
@@ -60,6 +61,8 @@ export interface StreamingMarkdownProps {
    * not.
    */
   readonly offersBlockCopy: boolean;
+  readonly isReasoning?: boolean;
+  readonly isUserMessage?: boolean;
   /** The body's blocks as its row's preparation reads them, read here with the same text. */
   readonly bodyBlocks: MarkdownBodyBlocks;
 }
@@ -86,23 +89,21 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
     props.isComplete,
     props.offersBlockCopy,
     viewport === undefined ? undefined : renderWindowedTable,
+    props.isReasoning === true,
+    props.isUserMessage === true,
   );
   useFirstDrawReport(blocks.settledCount > 0 || (blocks.tailNodes?.length ?? 0) > 0);
 
-  if (isWindowed) {
-    return (
-      <WindowedMarkdown
-        // A replaced history remounts the window with its measurements.
-        key={blocks.generation}
-        blocks={blocks}
-        bodyTextLength={props.publishedText.length}
-        contexts={contexts}
-        viewport={viewport}
-        rowKey={props.sourceId}
-      />
-    );
-  }
-  return (
+  const body = isWindowed ? (
+    <WindowedMarkdown
+      key={blocks.generation}
+      blocks={blocks}
+      bodyTextLength={props.publishedText.length}
+      contexts={contexts}
+      viewport={viewport}
+      rowKey={props.sourceId}
+    />
+  ) : (
     <WholeMarkdown
       blocks={blocks}
       bodyTextLength={props.publishedText.length}
@@ -110,6 +111,14 @@ export function StreamingMarkdown(props: StreamingMarkdownProps): React.JSX.Elem
       viewport={viewport}
       rowKey={props.sourceId}
     />
+  );
+  // Always keep the same parent while the first definition arrives, preserving selections.
+  return props.isReasoning ? (
+    body
+  ) : (
+    <Footnotes sourceId={props.sourceId} registry={props.footnotes} context={contexts.settled}>
+      {body}
+    </Footnotes>
   );
 }
 

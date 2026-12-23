@@ -41,6 +41,7 @@ export interface MachineBodyProps {
   /** The row this body belongs to: the footnote registry's first key half. */
   readonly sourceId: string;
   readonly footnotes: FootnoteRegistry;
+  readonly isReasoning?: boolean;
   /** What a screen reader calls a command-output block. */
   readonly label: string;
   /**
@@ -86,10 +87,19 @@ export function MachineBody(props: MachineBodyProps): React.JSX.Element {
     return <Nothing kind="not-checked" placement="inline" title={UNREAD_BODY_TITLE} />;
   }
 
-  if (props.liveText !== undefined || props.content?.status !== "available") {
-    return renderBodyText(props, kind, liveByteLength);
-  }
-  return <div className="meridian-machine-body">{renderBodyText(props, kind, undefined)}</div>;
+  const failure = props.content?.status === "available" ? props.content.blockCutFailure : undefined;
+  return (
+    <div className="meridian-machine-body">
+      {renderBodyText(props, kind, liveByteLength)}
+      {failure === undefined ? null : (
+        <p className="meridian-machine-body__problem" role="status">
+          {failure === "overPage"
+            ? "The background service couldn't format this much text at once."
+            : "The background service couldn't finish formatting this message."}
+        </p>
+      )}
+    </div>
+  );
 }
 
 /** What a large body's control reads and asks through. */
@@ -145,9 +155,13 @@ function renderBodyText(
   liveByteLength: number | undefined,
 ): React.JSX.Element {
   if (kind === "prose") {
-    // Only an agent's reply is drawn as prose here; a tool's output never is.
     return (
-      <PreparedMarkdown sourceId={props.sourceId} footnotes={props.footnotes} offersBlockCopy />
+      <PreparedMarkdown
+        sourceId={props.sourceId}
+        footnotes={props.footnotes}
+        offersBlockCopy={!props.isReasoning}
+        isReasoning={props.isReasoning === true}
+      />
     );
   }
   // The row's preparation parsed the text into lines, past what it already parsed. Plain text is

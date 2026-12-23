@@ -53,6 +53,7 @@ import { BlockWorkerTrees, isParsedByWorker, type ParseMode } from "./worker-tre
  */
 export class MarkdownBodyBlocks {
   readonly #trees: MarkdownTrees;
+  readonly #readBlockStarts: ((text: PublishedText) => Uint8Array | undefined) | undefined;
   /** Reads the tail alone, for the definitions it holds. */
   readonly #tailDefinitionParser: VolatileTailParser;
   readonly #changes = new Emitter<void>("markdown body blocks");
@@ -103,7 +104,11 @@ export class MarkdownBodyBlocks {
     };
   };
 
-  public constructor(trees: MarkdownTrees) {
+  public constructor(
+    trees: MarkdownTrees,
+    readBlockStarts?: (text: PublishedText) => Uint8Array | undefined,
+  ) {
+    this.#readBlockStarts = readBlockStarts;
     this.#trees = trees;
     this.#tailDefinitionParser = new VolatileTailParser(trees);
     this.#hearTailParser(this.#tailDefinitionParser);
@@ -551,6 +556,26 @@ export class MarkdownBodyBlocks {
    */
   #requestCut(generation: BlockGeneration, text: PublishedText, isComplete: boolean): void {
     const from = generation.cutEnd;
+    const starts = isComplete ? this.#readBlockStarts?.(text) : undefined;
+    if (starts !== undefined) {
+      // The wire names starts in the whole body. A block ends where its successor begins.
+      const offsets = new DataView(starts.buffer, starts.byteOffset, starts.byteLength);
+      const ends = new Uint32Array(starts.byteLength / 4 + 1);
+      let count = 0;
+      let previous = from;
+      for (let index = 0; index < offsets.byteLength; index += 4) {
+        const start = offsets.getUint32(index, true);
+        if (start > previous && start < text.length) {
+          ends[count++] = start;
+          previous = start;
+        }
+      }
+      if (text.length > from) ends[count++] = text.length;
+      generation.takeCut(0, ends.subarray(0, count), text.length);
+      generation.recordCut(startSlice());
+      this.#changed();
+      return;
+    }
     const source = text.slice(from);
     // A number, so the listener keeps no hold on the text it sent.
     const wholeLength = isComplete ? text.length : undefined;

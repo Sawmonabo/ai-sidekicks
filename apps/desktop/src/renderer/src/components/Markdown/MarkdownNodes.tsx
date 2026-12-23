@@ -40,6 +40,10 @@ export interface MarkdownRenderContext {
    * which are wrong when fed a prefix.
    */
   readonly isSettled: boolean;
+  /** A thought keeps its inline typography without making addresses interactive. */
+  readonly isReasoning?: boolean;
+  /** Resolves only pictures stored by the session. */
+  readonly picture?: React.ComponentType<{ readonly address: string; readonly alt: string }>;
   /** Prevents an address in a link's own label from becoming another link. */
   readonly isLinkLabel?: boolean;
   /** Link destinations from the message, including definitions in other blocks. */
@@ -93,7 +97,9 @@ function renderNode(
 ): React.ReactNode {
   switch (node.type) {
     case "text":
-      return context.isLinkLabel ? node.value : renderPrintedLinks(node.value, false);
+      return context.isLinkLabel || context.isReasoning
+        ? node.value
+        : renderPrintedLinks(node.value, false);
     case "html":
       // Model HTML renders as literal text.
       return node.value;
@@ -113,9 +119,7 @@ function renderNode(
     case "thematicBreak":
       return <hr className="meridian-markdown__rule" />;
     case "paragraph":
-      return (
-        <p className="meridian-markdown__paragraph">{renderChildren(node.children, context)}</p>
-      );
+      return renderParagraph(node.children, context);
     case "heading":
       // A message's `#` is not a page title, so every level is one element carrying its depth;
       // `MarkdownNodes.css` gives the levels their weights.
@@ -156,38 +160,45 @@ function renderNode(
         <li
           className="meridian-markdown__list-item"
           data-spread={node.spread === true || undefined}
+          value={
+            typeof node.data?.hProperties?.["value"] === "number"
+              ? node.data.hProperties["value"]
+              : undefined
+          }
         >
           {node.checked === null || node.checked === undefined ? null : (
-            // Disabled and read-only: the box records what an author wrote and is not a control.
-            <input
-              type="checkbox"
-              className="meridian-markdown__task"
-              checked={node.checked}
-              disabled
-              readOnly
-              aria-label={node.checked ? "Done" : "Not done"}
-            />
+            <span className="meridian-markdown__task">{node.checked ? "[x]" : "[ ]"}</span>
           )}
           {renderChildren(node.children, context)}
         </li>
       );
     case "code":
+      if (context.isReasoning) return <code className="meridian-markdown__code">{node.value}</code>;
       return renderFence(node.value, node.lang ?? null, context);
     case "link":
     case "linkReference": {
       const address = node.type === "link" ? node.url : context.linkAddresses?.get(node.identifier);
       const label = renderChildren(node.children, { ...context, isLinkLabel: true });
-      return address === undefined ? (
+      return address === undefined || context.isReasoning || context.isLinkLabel ? (
         <span className="meridian-markdown__link--inert">{label}</span>
       ) : (
         <WebLink address={address}>{label}</WebLink>
       );
     }
     case "image":
-    case "imageReference":
-      // An image is a fetch of a URL a message chose, the same trust question as a link. The
-      // alt text is the author's words and is kept.
-      return <span className="meridian-markdown__image-alt">{node.alt ?? ""}</span>;
+    case "imageReference": {
+      const address =
+        node.type === "image" ? node.url : context.linkAddresses?.get(node.identifier);
+      const Picture = context.picture;
+      return Picture !== undefined &&
+        address !== undefined &&
+        !context.isReasoning &&
+        !context.isLinkLabel ? (
+        <Picture address={address} alt={node.alt ?? ""} />
+      ) : (
+        <span className="meridian-markdown__image-alt">{node.alt ?? ""}</span>
+      );
+    }
     case "table":
       return context.renderTable === undefined ? (
         <WholeTable table={node} context={context} />
@@ -200,6 +211,8 @@ function renderNode(
     case "footnoteReference":
       return (
         <FootnoteReference
+          identifier={node.identifier}
+          isInert={context.isLinkLabel === true || context.isReasoning === true}
           label={node.label ?? node.identifier}
           isDefined={context.definedFootnoteIdentifiers.has(node.identifier)}
         />
@@ -208,6 +221,41 @@ function renderNode(
       // An unknown type is likelier a container than a leaf; dropping it would delete words.
       return renderChildren(childrenOf(node), context);
   }
+}
+
+/** A term and its colon-led definitions share a paragraph in the parser's tree. */
+function renderParagraph(
+  children: readonly PhrasingContent[],
+  context: MarkdownRenderContext,
+): React.JSX.Element {
+  const marker = /\r?\n:[ \t]+/u;
+  if (!children.some((child) => child.type === "text" && marker.test(child.value))) {
+    return <p className="meridian-markdown__paragraph">{renderChildren(children, context)}</p>;
+  }
+  const term: PhrasingContent[] = [];
+  const meanings: PhrasingContent[][] = [];
+  let line = term;
+  for (const child of children) {
+    if (child.type !== "text") {
+      line.push(child);
+      continue;
+    }
+    for (const [index, value] of child.value.split(marker).entries()) {
+      if (index > 0) {
+        line = [];
+        meanings.push(line);
+      }
+      if (value !== "") line.push({ type: "text", value });
+    }
+  }
+  return (
+    <dl className="meridian-markdown__definitions">
+      <dt>{renderChildren(term, context)}</dt>
+      {meanings.map((meaning, index) => (
+        <dd key={index}>{renderChildren(meaning, context)}</dd>
+      ))}
+    </dl>
+  );
 }
 
 function renderChildren(

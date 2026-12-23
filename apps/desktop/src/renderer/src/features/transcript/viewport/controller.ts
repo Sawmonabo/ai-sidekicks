@@ -33,7 +33,6 @@ import { rowKeyOf } from "./selection/record.js";
 import { ViewportSelectionTracker } from "./selection/tracker.js";
 import {
   shouldCompensateForInsertion,
-  countAppendedAfter,
   countInsertedBefore,
   haveDifferentEnds,
   haveRowsJoined,
@@ -142,8 +141,8 @@ export class ViewportController {
   #rowKeys: readonly string[] = [];
   /** Each row key's index in `#rowKeys`, built on the first lookup after the keys change. */
   #rowIndexByKey: ReadonlyMap<string, number> | undefined;
-  /** The last row of the log the last pass was handed, which appended rows are counted after. */
-  #logTailKey: string | undefined;
+  /** A selection drag temporarily holds every follow write without losing the reading mode. */
+  #releasePointerHold: Unsubscribe | undefined;
   /** Whether a pass is running, so a sample its own write publishes cannot start another. */
   #isPassRunning = false;
   /** The held set the drawn rows were last extended by, so a change redraws them once. */
@@ -305,6 +304,10 @@ export class ViewportController {
         this.anchor.notePointerDown(isDown);
         if (isDown) {
           this.#drawnBand.notePress();
+          this.#releasePointerHold ??= this.holdFollow();
+        } else {
+          this.#releasePointerHold?.();
+          this.#releasePointerHold = undefined;
         }
       },
       selectWholeConversation: () => {
@@ -686,10 +689,6 @@ export class ViewportController {
       const previousRowKeys = this.#rowKeys;
       const previousVirtualKeys = this.#virtualKeys;
       const scrollTopPx = this.scroll.geometry?.scrollTop ?? 0;
-      // Counted on the log, not the window: a row appended past a tail the window let go is still
-      // news for the reader's pill.
-      const appendedCount = countAppendedAfter(conditions.rows, this.#logTailKey);
-      this.#logTailKey = conditions.rows[conditions.rows.length - 1]?.key;
       const { prunedHeightPx, isFollowing } = this.#pruneCycle.run(conditions, pass.admitSide);
       const retained = this.rowWindow.rows();
       const hasRowSetChanged = retained !== this.#rows;
@@ -699,9 +698,6 @@ export class ViewportController {
         this.#rowIndexByKey = undefined;
         this.#virtualKeys = this.measurements.projectKeys(this.#rowKeys).virtualKeys;
         this.virtualizerOptions.rekeyRows();
-      }
-      if (appendedCount > 0) {
-        this.anchor.noteAppendedRows(appendedCount);
       }
       if (
         this.anchor.state.mode === "following" &&

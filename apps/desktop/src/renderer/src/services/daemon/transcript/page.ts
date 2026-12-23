@@ -73,6 +73,7 @@ export function readTranscriptReadRowAsEvent(row: TranscriptReadRow): ProjectedS
     payload: { ...row.payload },
     ...(runStamp === undefined ? {} : { runStamp }),
     content: projectedContentOf(row.content),
+    ...(row.childRunSummary === undefined ? {} : { childRunSummary: row.childRunSummary }),
   };
 }
 

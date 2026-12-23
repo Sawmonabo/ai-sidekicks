@@ -25,8 +25,7 @@ import { type WindowSide } from "#renderer/lib/scroll/window-side.js";
 /**
  * The three reading states. Closed.
  *
- * `reading-with-new-rows` is a state, not a nonzero counter, because the tail pill's presence is
- * what the viewport branches on.
+ * Both reading modes offer the same way to return to the tail.
  */
 export const READING_MODES = ["following", "reading", "reading-with-new-rows"] as const;
 
@@ -49,7 +48,7 @@ export interface ReadingAnchorPoint {
 /** Everything the viewport renders from, in one value. */
 export interface ReadingAnchorState {
   readonly mode: ReadingMode;
-  /** Rows appended since the reader left the tail. Zero while following. */
+  /** Messages appended since the reader left the tail, capped at the overflow value. */
   readonly newRowCount: number;
   readonly anchorPoint: ReadingAnchorPoint | undefined;
 }
@@ -118,7 +117,11 @@ export class ReadingAnchor {
     this.#lastGeometry = geometry;
     const readerMovedTowardHead =
       this.#isReaderScroll(geometry, previous) && hasOffsetMovedTowardHead(previous, geometry);
-    if (geometry.isAtTail && !readerMovedTowardHead) {
+    if (
+      geometry.isAtTail &&
+      !readerMovedTowardHead &&
+      (this.#mode === "following" || geometry.cause === "scroll")
+    ) {
       this.#transition("following", 0);
       return;
     }
@@ -199,7 +202,7 @@ export class ReadingAnchor {
     if (rowCount <= 0 || this.#mode === "following") {
       return;
     }
-    this.#transition("reading-with-new-rows", this.#newRowCount + rowCount);
+    this.#transition("reading-with-new-rows", Math.min(100, this.#newRowCount + rowCount));
   }
 
   /**

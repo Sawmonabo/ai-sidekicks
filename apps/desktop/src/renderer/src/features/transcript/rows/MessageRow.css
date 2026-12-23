@@ -1,9 +1,10 @@
-/* The message row and the parts it draws (`RecordedBodyLine`, inline cards). */
+/* A message, the cards it carries, and its own footer. */
 
 .meridian-message-card {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
+  --meridian-markdown-measure: none;
   min-width: 0;
 }
 
@@ -12,14 +13,19 @@
   display: contents;
 }
 
-.meridian-message-card__kind-label {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--meridian-space-1);
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-  text-transform: uppercase;
-  letter-spacing: var(--meridian-tracking-caps);
+.meridian-message-card--user-message {
+  box-sizing: border-box;
+  margin-inline-start: auto;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+  border-radius: var(--meridian-radius-lg);
+  border-end-end-radius: var(--meridian-radius-sm);
+  background: color-mix(in oklch, var(--meridian-accent) 12%, transparent);
+}
+
+.meridian-message-card__show-all {
+  align-self: flex-start;
 }
 
 /* A message the agent has not taken yet: an outline around the same card, its text faint. The
@@ -72,12 +78,6 @@
   flex-direction: column;
   gap: var(--meridian-space-1);
   align-items: flex-start;
-}
-
-.meridian-message-card__receipt {
-  margin: 0;
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
 }
 
 .meridian-message-card__body > * {

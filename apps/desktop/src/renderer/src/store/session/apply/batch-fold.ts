@@ -45,10 +45,10 @@ import {
 import {
   HEAD_RESUME_POINT,
   heldRowCursor,
-  liveTailAfter,
   type RepairResumePoint,
   type SessionStoreState,
 } from "../state.js";
+import { appendTranscriptChange } from "./streamed-rows.js";
 import type { ApplyOutcome } from "./outcome.js";
 
 /** Everything one fold advances beside the state it answers with. */
@@ -95,16 +95,19 @@ export function foldAppliedBatch(
   let repairResumePoint = current.repairResumePoint;
   // Copied on the first change, so a batch that changes no row keeps the transcript's identity.
   let held: ProjectedSessionEvent[] | undefined;
-  let hasAppended = false;
   const admittedEvents: ProjectedSessionEvent[] = [];
   const isTailLive = current.transcriptTail.following === "live";
-  // The newest row the window holds as the fold stands, which a row must lie past to join it.
-  const newestHeldSequence = (): number | undefined =>
-    (held ?? current.transcript).at(-1)?.sequence;
+  // A continuation can advance the tail while its row stays at its first event's cursor.
+  let transcriptTail = current.transcriptTail;
+  let newestHeld =
+    isTailLive && transcriptTail.cursor !== undefined && transcriptTail.cursor === streamAfterCursor
+      ? current.cursor
+      : current.transcript.at(-1)?.sequence;
   const appendToTranscript = (event: ProjectedSessionEvent): void => {
     held ??= [...current.transcript];
-    held.push(event);
-    hasAppended = true;
+    appendTranscriptChange(held, event);
+    newestHeld = event.sequence;
+    transcriptTail = { cursor: heldRowCursor(event), hasMore: false, following: "live" };
   };
   // Where a repair resumes once a row fault lands on the row in hand: the run as it stood at
   // `cursorBefore`, read off the fold so far, which holds every row before this one.
@@ -135,11 +138,10 @@ export function foldAppliedBatch(
     // Read before the reconciler admits the row: the window has caught up with the stream when it
     // holds the row the stream stood at.
     const cursorBefore = dependencies.reconciler.cursor;
-    const admission = dependencies.reconciler.reconcile(event.sequence);
+    const admission = dependencies.reconciler.reconcile(event.sequence, event.skippedBefore);
     if (admission.outcome === "duplicate") {
       duplicates += 1;
       // A row the stream sends again after the tail rejoined it: already folded, not yet held.
-      const newestHeld = newestHeldSequence();
       if (isTailLive && newestHeld !== undefined && event.sequence > newestHeld) {
         appendToTranscript(event);
       }
@@ -169,7 +171,6 @@ export function foldAppliedBatch(
     // The register advances on the admitted row, not the transcript it joins: what is outstanding
     // outlives the window, and a release or the next read can drop this row.
     dependencies.waitingOnPersonRegister.admit([event]);
-    const newestHeld = newestHeldSequence();
     if (
       isTailLive &&
       (newestHeld === undefined || (newestHeld >= cursorBefore && event.sequence > newestHeld))
@@ -216,7 +217,7 @@ export function foldAppliedBatch(
       ...current,
       partitions,
       transcript,
-      transcriptTail: hasAppended ? liveTailAfter(transcript) : current.transcriptTail,
+      transcriptTail,
       lastAdmittedEvents: admittedEvents,
       // Like the register, from the admitted rows, not the transcript they may not join.
       standingEvents: mergeStandingEvents(current.standingEvents, admittedEvents, "stream"),

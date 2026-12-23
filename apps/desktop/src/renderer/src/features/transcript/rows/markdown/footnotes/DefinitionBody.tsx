@@ -18,8 +18,6 @@ export interface DefinitionBodyProps {
  * The recorded definition, or the sentence for one that is gone.
  *
  * The registry answers `undefined` for a definition that has not arrived or was evicted.
- *
- * @consumedBy the definition drawn at the foot of a reply
  */
 export function DefinitionBody(props: DefinitionBodyProps): React.JSX.Element {
   if (props.bodyNodes === undefined) {

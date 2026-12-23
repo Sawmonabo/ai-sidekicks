@@ -121,10 +121,14 @@ pub struct StreamedPiece {
 }
 
 impl StreamedPiece {
-    /// The body the change carries for `payload`'s piece: its text, or its size alone when too
-    /// large to travel; `None` on an event that is not a piece.
+    /// Whether this event needs a place in a growing row.
+    pub fn is_piece(&self) -> bool {
+        self.is_piece
+    }
+
+    /// The body or its size when too large to send inline, including whole tool results.
     pub fn content_of(&self, payload: &Map<String, Value>) -> Option<TranscriptRowContent> {
-        self.is_piece.then(|| {
+        (self.is_piece || self.body.is_some()).then(|| {
             transcript_row_content_of(
                 Some(payload),
                 self.body.as_ref().map(|(byte_length, text)| StoredRowBody {
@@ -467,8 +471,8 @@ impl TranscriptStreamState {
     }
 
     /// Lets go of what `event`, filed under `run_id`, ends: the run's open rows at a turn's end or
-    /// its rollback, and the run itself at its end. Answers each ended row cut into blocks with the
-    /// starts its whole text left unsent, or why its last cut failed.
+    /// its rollback, and the run itself at its end. Every open row ends here, including reasoning
+    /// and rows with no markdown cut.
     pub fn forget_ended(
         &mut self,
         event: &EventEnvelope,
@@ -489,14 +493,13 @@ impl TranscriptStreamState {
                     .open_rows
                     .remove(&anchor_sequence)
                     .expect("the row was just found open");
-                if let Some(cut) = open_row.cut {
-                    let (block_starts, block_cut_failure) = finished(&cut);
-                    ended_rows.push(SessionStreamEndedRow {
-                        row_id: open_row.row_id,
-                        block_starts,
-                        block_cut_failure,
-                    });
-                }
+                let (block_starts, block_cut_failure) =
+                    open_row.cut.as_ref().map(finished).unwrap_or_default();
+                ended_rows.push(SessionStreamEndedRow {
+                    row_id: open_row.row_id,
+                    block_starts,
+                    block_cut_failure,
+                });
             }
         }
         if is_run_end {

@@ -65,6 +65,11 @@ export class TranscriptFoldState {
     return true;
   }
 
+  /** Switch between the newest lines and the whole reading of a reasoning row. */
+  public toggleOutput(rowId: string): void {
+    if (!this.#openedOutputRowIds.delete(rowId)) this.#openedOutputRowIds.add(rowId);
+  }
+
   /** Open a system message's summary, or close an open one: what a press on its row does. */
   public toggleSummary(rowId: string): void {
     if (!this.#openedSummaryRowIds.delete(rowId)) {

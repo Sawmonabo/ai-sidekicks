@@ -31,6 +31,7 @@ use sidekicks_contracts::session::methods::{
 };
 use sidekicks_contracts::transcript::content::TranscriptRowContent;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
@@ -85,6 +86,8 @@ struct SessionEventRecord {
     /// The stored facts, texts included, of the events a size cut left for the next read, so a
     /// piece's text is loaded once however many frames its page takes.
     left_pieces: Arc<Mutex<HashMap<i64, StreamedPiece>>>,
+    /// Task-list calls since the last delivered change, even across a page boundary.
+    skipped: Arc<Mutex<u64>>,
     /// The parse the rows' cuts run, kept to start them afresh.
     parse: BlockParse,
     /// Where the last read ended, which the folds above follow; a read from anywhere else is a
@@ -152,6 +155,7 @@ impl SessionEventRecord {
             task_list_driver: Arc::new(Mutex::new(None)),
             attribution: Arc::new(Mutex::new(SessionTurnAttribution::new(session_id))),
             rows: Arc::new(Mutex::new(TranscriptStreamState::new(parse))),
+            skipped: Arc::new(Mutex::new(0)),
             left_pieces: Arc::new(Mutex::new(HashMap::new())),
             parse,
             followed_through: Mutex::new(None),
@@ -169,6 +173,7 @@ impl SessionEventRecord {
             *lock(&self.attribution) = SessionTurnAttribution::new(self.session_id);
             *lock(&self.rows) = TranscriptStreamState::new(self.parse);
             lock(&self.left_pieces).clear();
+            *lock(&self.skipped) = 0;
         }
     }
 }
@@ -195,6 +200,7 @@ impl ChangeRecord for SessionEventRecord {
         let task_list_driver = Arc::clone(&self.task_list_driver);
         let attribution = Arc::clone(&self.attribution);
         let rows = Arc::clone(&self.rows);
+        let skipped = Arc::clone(&self.skipped);
         let left_pieces = Arc::clone(&self.left_pieces);
         self.follow_from(&cursor);
         async move {
@@ -294,6 +300,7 @@ impl ChangeRecord for SessionEventRecord {
                             }
                         }
                         drop(left_pieces);
+                        let mut skipped = lock(&skipped);
                         let mut changes = Vec::with_capacity(kept);
                         for (event, content) in page.events.into_iter().zip(contents).take(kept) {
                             // Every event read is folded once, a left-out one too, as the
@@ -306,14 +313,18 @@ impl ChangeRecord for SessionEventRecord {
                                 is_task_list_call(driver, &event, body)
                             });
                             if is_left_out {
+                                *skipped += 1;
                                 continue;
                             }
+                            let skipped_before = SafeInt::new(std::mem::take(&mut *skipped));
                             let cursor = encode_event_cursor(i64::from(event.sequence))
                                 .map_err(EventLogReadError::from)?;
                             let Some(attributed) = attributed else {
                                 changes.push(SessionStreamChange {
                                     cursor,
                                     event,
+                                    skipped_before,
+                                    content,
                                     run_stamp: None,
                                     piece: None,
                                     child_run_summary: None,
@@ -323,11 +334,14 @@ impl ChangeRecord for SessionEventRecord {
                             };
                             let run_id = attributed.stamp.run_id;
                             let stored = stored.get(&i64::from(event.sequence));
-                            let piece = match (content, stored) {
-                                (Some(content), Some(stored)) => Some(rows.place_piece(
-                                    connection, read_bound, &event, run_id, stored, content,
-                                )?),
-                                _ => None,
+                            let (piece, content) = match (content, stored) {
+                                (Some(content), Some(stored)) if stored.is_piece() => (
+                                    Some(rows.place_piece(
+                                        connection, read_bound, &event, run_id, stored, content,
+                                    )?),
+                                    None,
+                                ),
+                                (whole, _) => (None, whole),
                             };
                             let child_run_summary = rows.child_run_summary(
                                 connection,
@@ -340,6 +354,8 @@ impl ChangeRecord for SessionEventRecord {
                             changes.push(SessionStreamChange {
                                 cursor,
                                 event,
+                                skipped_before,
+                                content,
                                 run_stamp: Some(attributed.stamp),
                                 piece,
                                 child_run_summary,

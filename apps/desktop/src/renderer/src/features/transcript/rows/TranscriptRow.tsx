@@ -2,14 +2,14 @@
 // call's fold press and its output's `Show all` go to the feed's folds, because the virtualizer
 // unmounts rows scrolled out of range, and every press that changes the row's height asks the feed
 // to hold the row where it stands. A row read from history carries its body, which the
-// cards draw; a streamed row and a large body carry none, and the cards draw the state
-// `MessageContent` and `ToolOutput` give an unread body. A type the kind table does not name has no
+// cards draw. The same bodies grow in place on the stream. A type the kind table does not name has no
 // card, and `drawsTranscriptRowBody` says so before the feed lists it.
 
 import { useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react";
 
 import { useRowReveal } from "../reveal/hooks/useRowReveal.js";
 import { useRowToggle } from "./hooks/useRowToggle.js";
+import { MachineBody } from "./bodies/MachineBody.js";
 import { type OutputOpening } from "./bodies/OutputHeightCut.js";
 import { type TranscriptRowProps } from "./renderer.js";
 import { DeliveredMessage } from "./DeliveredMessage.js";
@@ -17,6 +17,7 @@ import { projectedPayload } from "#renderer/store/session/events/wire-payload.js
 import { FootnoteRegistry } from "./markdown/footnotes/registry.js";
 import { MessageRow, type MessageRowProps } from "./MessageRow.js";
 import { classifyTranscriptRow } from "./kind.js";
+import { ThinkingRow } from "./thinking/ThinkingRow.js";
 import { ThinkingRowWithRead } from "./thinking/ThinkingRowWithRead.js";
 import { reasoningRunIdOf } from "./thinking/reasoning-reading.js";
 import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
@@ -41,7 +42,7 @@ import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vo
  */
 export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
   const [footnotes] = useState(() => new FootnoteRegistry());
-  const { toggleCallFold, openOutput, holdRowInPlace } = useRowToggle();
+  const { toggleCallFold, openOutput, toggleOutput, holdRowInPlace } = useRowToggle();
   const rowId = props.row.id;
   // The fold goes to the feed, not to local state, which would die when the virtualizer unmounts
   // the row.
@@ -151,6 +152,7 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
         ...(liveText === undefined ? {} : { liveText }),
         holdRowInPlace: holdRow,
         replyRowIds: props.replyRowIds,
+        outputOpening,
         editControl: undefined,
         waiting:
           waitingRow === undefined || waitingRows === undefined
@@ -181,16 +183,28 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
                 cardRef: waitingRows.drag.itemRef(rowId),
               },
         thinkingRow:
-          rowKind.kind === "thinking" ? (
-            <ThinkingRowWithRead
-              runId={attributedRunId}
-              liveText={liveText}
-              storedText={
-                props.row.content?.status === "available" ? props.row.content.body : undefined
-              }
-              holdRowInPlace={holdRow}
-            />
-          ) : undefined,
+          rowKind.kind !== "thinking" ? undefined : (
+            <ThinkingRow isOpened={isOutputOpened} onToggle={() => toggleOutput(rowId)}>
+              {props.row.content === undefined && liveText === undefined ? (
+                <ThinkingRowWithRead
+                  runId={attributedRunId}
+                  rowId={rowId}
+                  holdRowInPlace={holdRow}
+                />
+              ) : (
+                <MachineBody
+                  content={props.row.content}
+                  liveText={liveText}
+                  sourceId={rowId}
+                  readOutputKind={() => "prose"}
+                  label={rowKind.label}
+                  footnotes={footnotes}
+                  holdRowInPlace={holdRow}
+                  isReasoning
+                />
+              )}
+            </ThinkingRow>
+          ),
       };
       if (plan?.seedArtifactId && sessionStore) {
         return (
@@ -218,7 +232,15 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
  * same classification the row's own switch spends, so the two cannot disagree.
  */
 export function drawsTranscriptRowBody(row: ProjectedTranscriptRow): boolean {
-  return classifyTranscriptRow(row) !== undefined;
+  const kind = classifyTranscriptRow(row)?.kind;
+  if (kind === "thinking") {
+    const { content } = row;
+    return (
+      content?.status !== "unavailable" &&
+      (content?.status !== "available" || content.body.length > 0)
+    );
+  }
+  return kind !== undefined;
 }
 
 /** Outside a feed no row waits, so there is nothing to watch. */

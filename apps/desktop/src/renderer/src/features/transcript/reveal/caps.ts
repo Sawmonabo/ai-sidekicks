@@ -1,13 +1,14 @@
 // The reveal engine's figures: its per-frame budget, the gate's walk and the catch-up share.
 
-/**
- * Characters the reveal engine publishes per frame, across every lane.
- *
- * Sized to the frame budget, not reading speed: about 28,000 characters a second at 60 Hz,
- * which outruns every provider's output and leaves the frame time for layout. The per-lane
- * share is this divided across the lanes with work.
- */
-export const REVEAL_FRAME_CHARACTER_BUDGET = 480;
+/** The upper word rate, used for both a wire sample and a frame's work ceiling. */
+export const MAX_REVEAL_WORDS_PER_SECOND = 2_000;
+
+/** Allow eight code units per word at the peak rate, scaled to the current refresh interval. */
+export function revealCharacterLimit(intervalMs = 16): number {
+  return Math.ceil(
+    (Math.min(32, Math.max(8, intervalMs)) * MAX_REVEAL_WORDS_PER_SECOND * 8) / 1_000,
+  );
+}
 
 /**
  * How far the reveal gate walks back from a candidate ceiling looking for a literal-safe

@@ -38,7 +38,7 @@ export class ChildRunSummaries {
    * wrote and no child-run detail fetch happens here.
    */
   public admit(event: ProjectedSessionEvent): string | undefined {
-    const runId = transcriptRunIdOf(event.payload);
+    const runId = event.childRunSummary?.runId ?? transcriptRunIdOf(event.payload);
     if (runId === undefined) {
       return undefined;
     }
@@ -50,17 +50,24 @@ export class ChildRunSummaries {
       // Not a child run, or an event that arrived before its creation event: nothing to summarize.
       return undefined;
     }
+    if (runId === reading.parentRunId) return undefined;
+    // A page can begin partway through a run and several fragments can make one visible row.
+    // Preserve the daemon's count and any incompleteness it observed beyond the held window.
+    if (event.childRunSummary !== undefined) {
+      const previous = this.#summaryByEventId.get(reading.creationEventId);
+      if (previous !== undefined && previous.eventCount > event.childRunSummary.eventCount) {
+        return undefined;
+      }
+      reading.hasSummary = true;
+      this.#summaryByEventId.set(reading.creationEventId, event.childRunSummary);
+      return reading.creationEventId;
+    }
+    if (reading.hasSummary) return undefined;
     reading.eventCount += 1;
     const announcedState = runStateForTransitionKind(event.kind);
     if (announcedState !== undefined) {
       reading.state = announcedState;
       reading.failureCause = payloadOf(event, "agent.run.failed")?.failureCause ?? null;
-    }
-    // A run that names itself as its parent makes the lineage graph cyclic and every walk of it
-    // non-terminating, so it is never summarized. This is the check a schema would do; nothing on
-    // this path was parsed.
-    if (runId === reading.parentRunId) {
-      return undefined;
     }
     this.#summaryByEventId.set(reading.creationEventId, {
       runId: runId as RunId,
@@ -87,6 +94,7 @@ interface ChildRunReading {
   state: RunState;
   failureCause: RunFailureCause | null;
   eventCount: number;
+  hasSummary: boolean;
 }
 
 /**
@@ -110,5 +118,6 @@ function admitChildRun(
     state: RUN_INITIAL_STATE,
     failureCause: null,
     eventCount: 0,
+    hasSummary: false,
   });
 }

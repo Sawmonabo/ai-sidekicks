@@ -5,6 +5,8 @@
 // virtualizer options. The two that change with the reading state, the end anchor and the landing
 // on appended rows, are set here from the snapshot, so a follower's position is the library's own.
 
+import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { VirtualItem } from "@tanstack/virtual-core";
 import {
   useCallback,
@@ -148,6 +150,8 @@ export interface TranscriptViewportBinding {
  * mints a new controller.
  */
 export interface UseTranscriptViewportOptions extends ViewportConditions {
+  /** The live log whose new messages the tail control counts, even off its loaded window. */
+  readonly messageStore?: SessionStore;
   /** A child holds its place when the pane turns to a sibling. */
   readonly childValues?: HeldValues | undefined;
   /** The clock every timer in this frame is minted through; fixed for the mount. */
@@ -267,6 +271,31 @@ export function useTranscriptViewport(
   ]);
   useObserveDisplaySettings(controller);
   useHoldFollowWhilePaneEdgeDragged(controller);
+  const { messageStore, childValues } = options;
+  useLayoutEffect(
+    () =>
+      messageStore?.readable.subscribe((state, before) => {
+        if (!before.initialized || controller.anchor.state.mode === "following") return;
+        // The lead sees each envelope once. A child receives its own folded window instead.
+        const isChild = childValues !== undefined;
+        const arrivals = isChild ? state.transcript : state.lastAdmittedEvents;
+        if (arrivals === (isChild ? before.transcript : before.lastAdmittedEvents)) return;
+        const after = isChild ? (before.transcript.at(-1)?.sequence ?? -1) : before.cursor;
+        let messages = 0;
+        for (const event of arrivals) {
+          if (event.sequence <= after || (!isChild && event.childRunSummary !== undefined))
+            continue;
+          if (
+            event.kind === USER_MESSAGE_EVENT_TYPE ||
+            (event.kind === "agent.message.sent" && (event.piece?.rowId ?? event.id) === event.id)
+          ) {
+            messages += 1;
+          }
+        }
+        controller.anchor.noteAppendedRows(messages);
+      }),
+    [messageStore, childValues, controller],
+  );
 
   // The window's pass runs in the render that brings its rows, before the snapshot is read, so a
   // new log draws in one commit; a link's landing goes first, so the pass reads from its row.

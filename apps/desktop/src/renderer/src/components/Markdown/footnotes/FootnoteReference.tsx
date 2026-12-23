@@ -1,24 +1,47 @@
-// A footnote marker: a plain `<sup>` that takes no press. It reads as not yet defined while its
-// definition has not arrived, as when the block carrying `[^1]` settles before the one
-// carrying `[^1]: ...`.
+import { createContext, useContext } from "react";
+
+/** The ordered notes of one message and the reader's way to reach one. */
+export const FootnoteNavigation = createContext<
+  | {
+      readonly numbers: ReadonlyMap<string, number>;
+      readonly reveal: (number: number) => void;
+    }
+  | undefined
+>(undefined);
 
 /** What one footnote marker shows and whether its definition has arrived. */
 export interface FootnoteReferenceProps {
-  /** What the marker shows: the author's label where there is one, else the identifier. */
+  readonly identifier: string;
   readonly label: string;
-  /** Whether this message declared a definition under that identifier. */
   readonly isDefined: boolean;
+  readonly isInert: boolean;
 }
 
-/** One footnote marker, labeled and flagged with whether its definition has arrived. */
+/** A bracketed reference, pressable only where this same body draws its definition. */
 export function FootnoteReference(props: FootnoteReferenceProps): React.JSX.Element {
+  const navigation = useContext(FootnoteNavigation);
+  const number = navigation?.numbers.get(props.identifier);
+  const marker = number ?? props.label;
   return (
     <sup
       className="meridian-markdown__footnote"
       data-defined={props.isDefined ? "true" : "false"}
-      aria-label={`Footnote ${props.label}`}
+      data-identifier={props.identifier}
+      data-label={props.label}
+      aria-label={`Footnote ${String(marker)}`}
     >
-      {props.label}
+      {navigation === undefined || number === undefined || props.isInert ? (
+        props.label
+      ) : (
+        <button
+          type="button"
+          className="meridian-markdown__reference"
+          aria-label={`Go to footnote ${String(number)}`}
+          onClick={() => navigation.reveal(number)}
+        >
+          [{number}]
+        </button>
+      )}
     </sup>
   );
 }
