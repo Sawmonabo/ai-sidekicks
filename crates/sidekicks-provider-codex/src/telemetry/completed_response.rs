@@ -14,7 +14,7 @@ use sidekicks_provider::usage_delta_accountant::{
 };
 
 use crate::DESCRIPTOR;
-use crate::pricing::compose_codex_request_facts;
+use crate::pricing::{compose_billing_turn, compose_codex_request_facts};
 use crate::telemetry::sighting::compose_codex_sighting;
 
 /// The name every server-sent event Codex logs carries, its completed responses among them.
@@ -46,6 +46,8 @@ const TOTAL_KEY: &str = "tool_token_count";
 pub(crate) struct CodexCompletedResponse {
     /// The request's own thread id.
     pub(crate) conversation_id: String,
+    /// The request's own turn, when its source identifies one.
+    pub(crate) turn_id: Option<String>,
     /// The model the request was sent at.
     pub(crate) model_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
     /// The tier word the request was sent at, `None` where the record names none.
@@ -64,7 +66,7 @@ impl CodexCompletedResponse {
     /// The response metered as one request with no key, from a zero base, its input normalized as
     /// a session's usage rows are.
     pub(crate) fn meter(&self) -> MeteredUsageDelta {
-        meter_from_zero(
+        let mut delta = meter_from_zero(
             DESCRIPTOR.provider_id(),
             self.conversation_id.clone(),
             self.counts,
@@ -72,7 +74,9 @@ impl CodexCompletedResponse {
                 self.model_id.as_str(),
                 self.service_tier.as_ref().map(BoundedText::as_str),
             ),
-        )
+        );
+        delta.billing_turn = compose_billing_turn(&self.conversation_id, self.turn_id.as_deref());
+        delta
     }
 
     /// The response's sighting as its export stated it, keyed by its thread and counts.
@@ -186,6 +190,9 @@ fn read_completed_response(
     }
     Ok(Some(CodexCompletedResponse {
         conversation_id: conversation_id.to_owned(),
+        turn_id: read_text(&record.attributes, "turn.id")?
+            .filter(|turn| !turn.is_empty())
+            .map(str::to_owned),
         model_id,
         service_tier,
         counts,

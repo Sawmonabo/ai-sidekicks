@@ -117,7 +117,19 @@ struct CarriedAccount {
 // the wall clock Codex stamps its records with, and the account carried before it.
 #[derive(Default)]
 struct AccountSwitches {
-    switches: Mutex<VecDeque<(u64, Option<ProviderAccountId>)>>,
+    switches: Mutex<VecDeque<(u64, Option<PreviousLogin>)>>,
+}
+
+// Late usage needs the sign-in kind without retaining credentials.
+struct PreviousLogin {
+    account: ProviderAccountId,
+    uses_plan: bool,
+}
+
+impl CarriedAccount {
+    fn uses_plan(&self) -> bool {
+        matches!(self.sign_in, CarriedSignIn::Tokens { .. })
+    }
 }
 
 // The sign-in a carried account was handed.
@@ -195,7 +207,7 @@ impl CodexSwitchingAccount {
         let removed =
             lock(&self.carried).take_if(|carried| &carried.provider_account_id == account);
         if let Some(removed) = removed {
-            self.switches.note(Some(removed.provider_account_id), None);
+            self.switches.note(Some(&removed), None);
             self.windows.close();
         }
     }
@@ -204,6 +216,22 @@ impl CodexSwitchingAccount {
     /// switch since then left, else the one it carries now.
     pub(crate) fn carried_account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         self.switches.carried_at(at_ms, self.carried_account())
+    }
+
+    /// Whether the service was handed a plan login for this account, including a recent switch.
+    pub(crate) fn uses_plan(&self, account: &ProviderAccountId) -> Option<bool> {
+        if let Some(carried) = lock(&self.carried)
+            .as_ref()
+            .filter(|carried| &carried.provider_account_id == account)
+        {
+            return Some(carried.uses_plan());
+        }
+        lock(&self.switches.switches)
+            .iter()
+            .rev()
+            .filter_map(|(_, login)| login.as_ref())
+            .find(|login| &login.account == account)
+            .map(|login| login.uses_plan)
     }
 
     /// Hands a starting or rejoined switching `service`, over `connection`, the sign-in of the
@@ -459,10 +487,8 @@ impl CodexSwitchingAccount {
 
     // Carries no account, the service's being unknown or signed out.
     fn carry_none(&self) {
-        let before = lock(&self.carried)
-            .take()
-            .map(|carried| carried.provider_account_id);
-        self.switches.note(before, None);
+        let before = lock(&self.carried).take();
+        self.switches.note(before.as_ref(), None);
     }
 
     // The account carried and the access token last handed it, the one Codex refuses; `None` for
@@ -587,15 +613,19 @@ impl CodexSwitchingAccount {
 
 impl AccountSwitches {
     // Notes a change from `before` to `after` now; a hand onto the same account changes nothing.
-    fn note(&self, before: Option<ProviderAccountId>, after: Option<&ProviderAccountId>) {
-        if before.as_ref() == after {
+    fn note(&self, before: Option<&CarriedAccount>, after: Option<&ProviderAccountId>) {
+        if before.map(|carried| &carried.provider_account_id) == after {
             return;
         }
         let mut switches = lock(&self.switches);
         if switches.len() >= ACCOUNT_SWITCHES_KEPT {
             switches.pop_front();
         }
-        switches.push_back((read_unix_time_ms(), before));
+        let previous = before.map(|carried| PreviousLogin {
+            account: carried.provider_account_id.clone(),
+            uses_plan: carried.uses_plan(),
+        });
+        switches.push_back((read_unix_time_ms(), previous));
     }
 
     // The account carried at `at_ms`: the one carried before the first change noted after it,
@@ -608,7 +638,9 @@ impl AccountSwitches {
         lock(&self.switches)
             .iter()
             .find(|(switched_at_ms, _before)| *switched_at_ms > at_ms)
-            .map_or(current, |(_switched_at_ms, before)| before.clone())
+            .map_or(current, |(_switched_at_ms, before)| {
+                before.as_ref().map(|login| login.account.clone())
+            })
     }
 }
 
@@ -626,6 +658,7 @@ fn carry(
     let previous = before
         .as_ref()
         .map(|before| before.provider_account_id.clone());
+    switches.note(before.as_ref(), Some(&provider_account_id));
     if let Some(before) = before
         && before.provider_account_id == provider_account_id
         && let CarriedSignIn::Tokens {
@@ -636,7 +669,6 @@ fn carry(
     {
         *dead_token = Some(dead);
     }
-    switches.note(previous.clone(), Some(&provider_account_id));
     *carried = Some(CarriedAccount {
         provider_account_id,
         sign_in,

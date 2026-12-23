@@ -1,16 +1,20 @@
 //! The account that owns a charge, including charges reported after a service stops.
 
+use std::sync::Arc;
+
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+
 use super::CodexService;
 use crate::service::home::CodexHomeKind;
 use crate::service::switching::CodexSwitchingAccount;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use std::sync::Arc;
 
 /// The accounts one service runs on through its life.
 #[derive(Clone)]
 pub(crate) enum CodexAccountTimeline {
     /// A home of one account, `None` on a home of none.
     Fixed(Option<ProviderAccountId>),
+    /// A service launched on the named account's API key.
+    ApiKey(ProviderAccountId),
     /// The switching service's carried account and its changes.
     Switching(Arc<CodexSwitchingAccount>),
 }
@@ -20,7 +24,17 @@ impl CodexAccountTimeline {
     pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         match self {
             Self::Fixed(provider_account_id) => provider_account_id.clone(),
+            Self::ApiKey(account) => Some(account.clone()),
             Self::Switching(switching) => switching.carried_account_at(at_ms),
+        }
+    }
+
+    /// A launch with an explicit login can identify its pricing even if the account read fails.
+    pub(crate) fn uses_plan(&self, account: &ProviderAccountId) -> Option<bool> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::ApiKey(launched) => (account == launched).then_some(false),
+            Self::Switching(switching) => switching.uses_plan(account),
         }
     }
 }
@@ -46,8 +60,8 @@ impl CodexService {
             CodexHomeKind::Switching => {
                 CodexAccountTimeline::Switching(Arc::clone(&self.dependencies.switching))
             }
+            CodexHomeKind::ApiKeyAccount(account) => CodexAccountTimeline::ApiKey(account.clone()),
             CodexHomeKind::Account(_)
-            | CodexHomeKind::ApiKeyAccount(_)
             | CodexHomeKind::PersonalFolder
             | CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn

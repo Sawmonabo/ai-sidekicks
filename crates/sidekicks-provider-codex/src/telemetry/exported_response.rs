@@ -7,12 +7,13 @@ use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
-use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
+use sidekicks_provider::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts};
 
 use crate::telemetry::completed_response::CodexCompletedResponse;
 use crate::telemetry::rollouts::file::{CodexRolloutCharge, CodexRolloutRequest, CodexRolloutTier};
 use crate::telemetry::sessionless_spend::CodexSightedResponse;
 use crate::telemetry::sighting::{compose_codex_search_sighting, compose_codex_sighting};
+use crate::web_search::CodexWebSearch;
 
 /// One completed response the export or a rollout file stated, or a search a rollout file stated
 /// riding on a response of no counts, with the account it ran on, and where the drain placed it
@@ -31,8 +32,6 @@ pub(crate) struct CodexExportedResponse {
 /// stored rows at its line's time as it is priced.
 #[derive(Clone)]
 pub(crate) struct CodexRolloutFacts {
-    /// The billing turn on the file's own thread.
-    pub(crate) turn_id: String,
     /// What the line charges.
     pub(crate) line: CodexRolloutLine,
     /// Whether a spawned helper sent it, at its root thread's tier.
@@ -75,6 +74,8 @@ pub(crate) enum CodexOffStreamPlacement {
     OnTurn {
         /// The turn it is filed on.
         turn_id: String,
+        /// Codex confirmed that no rollout can supply this unstreamed thread's own turn.
+        is_fileless: bool,
     },
     /// On its own thread, which the session streamed on the response's launch before releasing
     /// it and another launch streams now, so no stream of this session states it.
@@ -82,6 +83,38 @@ pub(crate) enum CodexOffStreamPlacement {
 }
 
 impl CodexExportedResponse {
+    fn can_identify_turn(&self) -> bool {
+        self.response.turn_id.is_some()
+            || !matches!(
+                self.placed,
+                Some(CodexOffStreamPlacement::OnTurn {
+                    is_fileless: true,
+                    ..
+                })
+            )
+    }
+
+    /// Files a reading on the session's turn while keeping the response's own billing identity.
+    pub(crate) fn meter(&self, filing_turn: Option<String>) -> MeteredUsageDelta {
+        let mut delta = self.response.meter();
+        if !self.can_identify_turn() {
+            delta.billing_turn = None;
+        }
+        match self.rollout.as_ref().map(|rollout| &rollout.line) {
+            Some(CodexRolloutLine::Search { search_id }) => {
+                let search = CodexWebSearch::new(&self.response.conversation_id, search_id);
+                delta = search.meter(UsageSightingSource::File, delta.request);
+            }
+            Some(CodexRolloutLine::Response { request_key }) => {
+                delta.request.request_key = Some(request_key.clone());
+                delta.sighting = self.sighting();
+            }
+            None => delta.sighting = self.sighting(),
+        }
+        delta.attributed_turn_id = filing_turn;
+        delta
+    }
+
     /// The charge `request` of `thread_id`'s rollout file states, placed at `placed`, under
     /// `provider_account_id`, the account its line's time ran on; a search rides on a response of
     /// no counts. `None`, logged, where its model or key does not fit the wire.
@@ -119,6 +152,7 @@ impl CodexExportedResponse {
         Some(Self {
             response: CodexCompletedResponse {
                 conversation_id: thread_id.to_owned(),
+                turn_id: Some(request.turn_id),
                 model_id,
                 service_tier,
                 counts,
@@ -127,7 +161,6 @@ impl CodexExportedResponse {
             },
             placed,
             rollout: Some(CodexRolloutFacts {
-                turn_id: request.turn_id,
                 line,
                 is_root_tier,
                 filing_run: None,
@@ -137,7 +170,7 @@ impl CodexExportedResponse {
 
     /// The response's sighting: its export's, its rollout line's, keyed by Codex's id of the
     /// response, or for a search its search's, keyed by the search's id.
-    pub(crate) fn sighting(&self) -> Option<UsageSighting> {
+    fn sighting(&self) -> Option<UsageSighting> {
         let response = &self.response;
         match self.rollout.as_ref().map(|rollout| &rollout.line) {
             None => response.export_sighting(),
@@ -156,6 +189,7 @@ impl CodexExportedResponse {
     /// The response as no session takes it, with its sighting and, for a search, its one search.
     pub(crate) fn into_sighted(self) -> CodexSightedResponse {
         let sighting = self.sighting();
+        let can_identify_turn = self.can_identify_turn();
         let web_searches = match self.rollout.map(|rollout| rollout.line) {
             Some(CodexRolloutLine::Search { .. }) => Some(1),
             None | Some(CodexRolloutLine::Response { .. }) => None,
@@ -164,6 +198,7 @@ impl CodexExportedResponse {
             response: self.response,
             sighting,
             web_searches,
+            can_identify_turn,
         }
     }
 

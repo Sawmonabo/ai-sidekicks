@@ -82,7 +82,7 @@ pub(crate) struct CodexExportTag {
 /// each completed response the exports state to the register's one drain.
 pub(crate) struct CodexExports {
     /// The cost reports and their late settlement, shared by every launch.
-    pub(crate) turn_costs: std::sync::OnceLock<super::turn_costs::TurnCosts>,
+    pub(crate) turn_costs: Arc<std::sync::OnceLock<super::turn_costs::TurnCosts>>,
     scheduler: Arc<Scheduler>,
     // Held only to read or change the map, never across an await or a call outside the register.
     launches: Mutex<CodexLaunchExports>,
@@ -214,9 +214,15 @@ impl CodexExports {
     ) -> Self {
         let (hand_off, items) = mpsc::channel(CODEX_EXPORT_HAND_OFF_DEPTH);
         let stop = CancellationToken::new();
+        let turn_costs = Arc::new(std::sync::OnceLock::new());
         Self {
-            turn_costs: std::sync::OnceLock::new(),
-            sessionless: Arc::new(CodexSessionlessSpend::new(request_held, pricing, tasks)),
+            sessionless: Arc::new(CodexSessionlessSpend::new(
+                request_held,
+                pricing,
+                tasks,
+                Arc::clone(&turn_costs),
+            )),
+            turn_costs,
             scheduler,
             launches: Mutex::new(CodexLaunchExports {
                 next_number: 0,

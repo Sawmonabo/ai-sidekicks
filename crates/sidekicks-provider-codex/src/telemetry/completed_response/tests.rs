@@ -55,7 +55,7 @@ fn a_mixed_export_yields_its_one_completed_response_and_logs_it_without_identity
                 [
                     vec![
                         text("event.name", "codex.turn_cost"),
-                        attribute("usage.estimated_usd", Value::DoubleValue(0.25)),
+                        text("usage.estimated_usd", "0.25"),
                     ],
                     shared_attributes(THREAD),
                 ]
@@ -71,6 +71,7 @@ fn a_mixed_export_yields_its_one_completed_response_and_logs_it_without_identity
         responses,
         [CodexCompletedResponse {
             conversation_id: THREAD.to_owned(),
+            turn_id: None,
             model_id: FreeFormText::new("gpt-5.6-luna".to_owned()).expect("the model fits"),
             service_tier: BoundedText::new("priority".to_owned()),
             counts: COUNTS,

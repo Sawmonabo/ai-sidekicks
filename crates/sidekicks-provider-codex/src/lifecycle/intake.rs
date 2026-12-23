@@ -30,7 +30,7 @@ use crate::pricing::CodexRecorderPricing;
 use crate::run::self_started_turns::open_codex_self_started_turn;
 use crate::run::turn_end_waiters::{CodexRecordExit, CodexTurnEndWaiters};
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
-use crate::service::supervisor::{CodexService, CodexServiceId};
+use crate::service::supervisor::{CodexAccountTimeline, CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionTask, run_codex_session_call};
 use crate::session::context_reading::{CodexContextStart, CodexSessionContextReadings};
 use crate::session::controls::observe_codex_reasoning_effort;
@@ -110,6 +110,7 @@ enum UsageRecorderItem {
 struct CodexUnfiledPlace {
     service: Weak<CodexService>,
     service_id: CodexServiceId,
+    accounts: CodexAccountTimeline,
     folder: PathBuf,
 }
 
@@ -119,6 +120,7 @@ impl CodexUnfiledPlace {
         Self {
             service: Arc::downgrade(&record.service),
             service_id: record.service.id(),
+            accounts: record.service.account_timeline(),
             folder: record.thread_settings.working_directory.clone(),
         }
     }
@@ -327,7 +329,7 @@ impl CodexSessionIntake {
                                 &report,
                             )
                             .await;
-                        sessionless.charge(sighted, region.as_ref());
+                        sessionless.charge(sighted, region.as_ref(), &place.accounts);
                     }
                     UsageRecorderItem::AccountMove(binding_move) => {
                         binding_move.land(&*bindings, &account_moves).await;

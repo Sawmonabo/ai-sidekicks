@@ -304,6 +304,7 @@ fn compose_unbound_charges(
         };
         let response = CodexCompletedResponse {
             conversation_id: delta.thread_id,
+            turn_id: delta.attributed_turn_id,
             model_id,
             service_tier: delta.request.speed,
             counts: delta.axis_deltas,
@@ -314,6 +315,7 @@ fn compose_unbound_charges(
             response,
             sighting: delta.sighting,
             web_searches: delta.request.web_search_requests,
+            can_identify_turn: true,
         });
     }
     sighted

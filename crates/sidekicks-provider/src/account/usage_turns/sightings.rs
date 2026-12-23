@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use sidekicks_contracts::event::envelope::EventCategory;
-use sidekicks_contracts::event::usage::UsageSighting;
+use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageSighting};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -59,9 +59,9 @@ WHERE NOT {SIGHTING_PASSED_OVER_CONDITION}"
 static OPEN_SESSIONLESS_SIGHTING_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO usage_sightings
-  (record_id, match_key, source, sighting_key, account_id, token_count)
+  (record_id, match_key, source, sighting_key, account_id, token_count, usage_row_id)
 SELECT COALESCE((SELECT MAX(record_id) FROM usage_sightings), 0) + 1, @match_key, @source,
-  @sighting_key, @account_id, @token_count
+  @sighting_key, @account_id, @token_count, @usage_row_id
 WHERE NOT {SIGHTING_PASSED_OVER_CONDITION}
   AND EXISTS (SELECT 1 FROM provider_accounts
               WHERE account_id = @account_id AND removal_intent = 0)"
@@ -75,7 +75,8 @@ WHERE NOT {SIGHTING_PASSED_OVER_CONDITION}
 // on no run, or a row no session owns, and no sighting of the record counts toward one yet; it
 // returns the run it counts toward and its record.
 const MARK_SIGHTING_SQL: &str = "INSERT INTO usage_sightings
-  (record_id, match_key, source, sighting_key, session_id, account_id, run_id)
+  (record_id, match_key, source, sighting_key, session_id, account_id, run_id,
+   billing_thread_id, billing_turn_id)
 SELECT record_id, @match_key, @source, @sighting_key,
   COALESCE((SELECT opener.session_id FROM usage_sightings AS opener
             WHERE opener.record_id = usage_sightings.record_id
@@ -83,12 +84,12 @@ SELECT record_id, @match_key, @source, @sighting_key,
   account_id,
   CASE WHEN COUNT(run_id) = 0 AND (
     EXISTS (SELECT 1 FROM usage_sightings AS opener
-            JOIN session_events AS event ON event.id = opener.event_id
+            JOIN session_events AS event ON event.id = opener.usage_row_id
             WHERE opener.record_id = usage_sightings.record_id AND event.run_id IS NULL)
     OR EXISTS (SELECT 1 FROM usage_sightings AS opener
                WHERE opener.record_id = usage_sightings.record_id
                  AND opener.token_count IS NOT NULL))
-  THEN @run_id END
+  THEN @run_id END, @billing_thread, @billing_turn
 FROM usage_sightings
 WHERE match_key = @match_key
   AND NOT EXISTS (SELECT 1 FROM usage_sightings WHERE sighting_key = @sighting_key)
@@ -98,10 +99,13 @@ RETURNING run_id, record_id";
 
 // The link of a record its row's write just opened to that row's event: the newest sighting of its
 // key from its source, which no later write can have added, while it names no event.
-const LINK_SIGHTING_RECORD_SQL: &str = "UPDATE usage_sightings SET event_id = @event_id
+const LINK_SIGHTING_RECORD_SQL: &str = "UPDATE usage_sightings
+SET usage_row_id = @event_id,
+    billing_account_plan = (SELECT billing_account_plan FROM provider_account_usage_turns
+                             WHERE turn_id = @event_id)
 WHERE sighting_id = (SELECT MAX(sighting_id) FROM usage_sightings
                      WHERE match_key = @match_key AND source = @source)
-  AND event_id IS NULL";
+  AND usage_row_id IS NULL";
 
 // An account's records, each whole, but for one with a sighting that counts toward a run that has
 // not ended for good: that run's count, read again after a restart, reads the record's row. A run
@@ -183,15 +187,18 @@ pub fn sessionless_sighting_statements(
     sighting: &UsageSighting,
     provider_account_id: &ProviderAccountId,
     spend: &WindowTurnSpend,
+    usage_row_id: &str,
+    billing_turn: Option<&UsageBillingTurn>,
 ) -> [WriteStatement; 3] {
     let token_count =
         spend.input_tokens.map_or(0, i64::from) + spend.output_tokens.map_or(0, i64::from);
     let mut bindings = sighting_bindings(sighting);
     bindings.extend([
         text_binding("@account_id", provider_account_id.as_str()),
+        text_binding("@usage_row_id", usage_row_id),
         (Cow::Borrowed("@token_count"), Value::Integer(token_count)),
     ]);
-    let [mark, recorded] = mark_sighting_statements(sighting, None, None);
+    let [mark, recorded] = mark_sighting_statements(sighting, None, None, billing_turn);
     [
         WriteStatement {
             sql: Cow::Borrowed(OPEN_SESSIONLESS_SIGHTING_RECORD_SQL.as_str()),
@@ -230,8 +237,10 @@ pub fn mark_sighting_statements(
     sighting: &UsageSighting,
     session_id: Option<SessionId>,
     run_id: Option<RunId>,
+    billing_turn: Option<&UsageBillingTurn>,
 ) -> [WriteStatement; 2] {
     let mut bindings = sighting_bindings(sighting);
+    bindings.extend(super::billing_bindings(billing_turn));
     bindings.extend([
         (
             Cow::Borrowed("@session_id"),

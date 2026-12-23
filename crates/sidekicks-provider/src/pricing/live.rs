@@ -393,6 +393,7 @@ mod tests {
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
     use sidekicks_contracts::event::usage::{UsageContainment, UsageCostSource};
+    use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
     use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::session::cost::UsdMicros;
@@ -552,6 +553,14 @@ mod tests {
     }
 
     impl RequestHeldListener for Handed {
+        fn record_sessionless_cost(
+            &self,
+            _row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+            _cost: UsdMicros,
+        ) -> BoxedAnswer<'_, ()> {
+            unreachable!("live pricing prices only a session's rows")
+        }
+
         fn request_held(&self, held: HeldRequest) -> BoxedAnswer<'_, ()> {
             lock(&self.held).push(held);
             async { Ok(()) }.boxed()

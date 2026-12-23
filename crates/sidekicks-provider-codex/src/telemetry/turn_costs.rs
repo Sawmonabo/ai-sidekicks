@@ -2,12 +2,14 @@
 //! time the report arrives. Resolve the charge against the original rows in the store.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
 use serde_json::Map;
 use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource};
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_provider::driver::DriverServices;
@@ -42,8 +44,15 @@ const CHECK_ROUNDS: usize = 3;
 /// A bounded intake for the original token readings and the provider's delayed dollar reports.
 pub(crate) struct TurnCosts(mpsc::Sender<Message>);
 
+// Only a provider-confirmed identity may receive a whole-turn price.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BillingKey {
+    thread_id: BoundedText<1, EVENT_FIELD_MAX_LEN>,
+    turn_id: BoundedText<1, EVENT_FIELD_MAX_LEN>,
+}
+
 struct Message {
-    turn: UsageBillingTurn,
+    turn: BillingKey,
     estimate: Option<UsdMicros>,
 }
 
@@ -52,8 +61,8 @@ struct Worker {
     registry: Weak<CodexServiceRegistry>,
     usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
-    early: HashMap<UsageBillingTurn, (Instant, UsdMicros)>,
-    candidates: HashMap<UsageBillingTurn, Candidate>,
+    early: HashMap<BillingKey, (Instant, UsdMicros)>,
+    candidates: HashMap<BillingKey, Candidate>,
 }
 
 struct Candidate {
@@ -86,7 +95,14 @@ impl TurnCosts {
     }
 
     /// A reading is durable now. An export for the same turn may have arrived first.
-    pub(crate) fn recorded(&self, turn: UsageBillingTurn) {
+    pub(crate) fn recorded(&self, turn: &UsageBillingTurn) {
+        let Some(turn_id) = &turn.turn_id else {
+            return;
+        };
+        let turn = BillingKey {
+            thread_id: turn.thread_id.clone(),
+            turn_id: turn_id.clone(),
+        };
         if self
             .0
             .try_send(Message {
@@ -115,7 +131,7 @@ impl TurnCosts {
                             reason: "the turn's identity is missing",
                         })
                 };
-                let turn = UsageBillingTurn {
+                let turn = BillingKey {
                     thread_id: word(CONVERSATION_KEY)?,
                     turn_id: word("turn.id")?,
                 };
@@ -165,12 +181,15 @@ impl Worker {
                     }
                     remaining = CHECK_ROUNDS;
                     if let Err(error) = self.report(message).await {
-                        tracing::warn!(%error, "the provider's turn price could not be committed");
+                        tracing::warn!(
+                            error = &*error as &(dyn Error + 'static),
+                            "the provider's turn price could not be committed"
+                        );
                     }
                 }
                 () = sleep_until(next), if remaining > 0 => {
                     self.early.retain(|_, (at, _)| at.elapsed() < 2 * SETTLE);
-                    self.candidates.retain(|_, entry| entry.observed.elapsed() < 4 * SETTLE);
+                    let mut support = thread::UsageSupport::default();
                     match self.pending(after.clone()).await {
                         Ok(turns) => {
                             // A full last page needs an empty read to finish this round. It
@@ -184,17 +203,25 @@ impl Worker {
                                 remaining -= 1;
                             }
                             for turn in turns {
-                                if let Err(error) = self.check(&turn).await {
-                                    tracing::warn!(%error, "the provider's delayed turn charge remains pending");
+                                if let Err(error) = self.check(&turn, &mut support).await {
+                                    tracing::warn!(
+                                        error = &*error as &(dyn Error + 'static),
+                                        "the provider's delayed turn charge remains pending"
+                                    );
                                 }
                             }
                         }
                         Err(error) => {
+                            after = None;
                             remaining -= 1;
-                            tracing::warn!(%error, "could not read pending turn charges");
+                            tracing::warn!(
+                                error = &*error as &(dyn Error + 'static),
+                                "could not read pending turn charges"
+                            );
                         }
                     }
-                    next = Instant::now() + SETTLE;
+                    // Space complete sweeps, yielding between bounded pages for live exports.
+                    next = if after.is_some() { Instant::now() } else { Instant::now() + SETTLE };
                     if remaining == 0 {
                         after = None;
                         self.candidates.clear();
@@ -217,7 +244,7 @@ impl Worker {
     // store operation, and never subtract a cumulative total when an exact report is available.
     async fn outstanding(
         &mut self,
-        key: &UsageBillingTurn,
+        key: &BillingKey,
         report: Option<UsdMicros>,
     ) -> Result<Option<Charge>, BoxedError> {
         let estimate = report.or_else(|| {
@@ -241,7 +268,9 @@ impl Worker {
             self.candidates.remove(key);
             return Ok(None);
         };
-        if !charge.settled {
+        if !charge.settled && charge.list_priced {
+            self.use_list(key).await?;
+        } else if !charge.settled {
             if let Some(cost) = estimate
                 && !charge.native
             {
@@ -259,10 +288,17 @@ impl Worker {
     async fn commit(&self, charge: Charge, cost: UsdMicros) -> Result<(), BoxedError> {
         // One event anchors the whole turn to the account and run that paid for it. Other
         // readings keep their tokens and carry no invented request-level share.
+        let Some(session_id) = charge.session else {
+            return self
+                .held
+                .require_port()?
+                .record_sessionless_cost(charge.row.event_id, cost)
+                .await;
+        };
         self.usage
             .require_port()?
             .record_cost(PricedRequest {
-                session_id: charge.session,
+                session_id,
                 model_id: charge.model,
                 cost_source: UsageCostSource::ProviderReported,
                 rows: vec![PricedUsageRow {

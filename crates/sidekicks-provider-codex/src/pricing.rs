@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Weak};
 
-use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource};
+use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource, UsageSightingSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
@@ -85,6 +85,15 @@ pub(crate) struct CodexRecorderPricing {
     region: Option<(CodexServiceId, Option<RegionWord>)>,
 }
 
+/// The provider's own conversation and turn. A matching stream or file can name an export's
+/// turn later, even when its session was filing on a different thread.
+pub(crate) fn compose_billing_turn(thread: &str, turn: Option<&str>) -> Option<UsageBillingTurn> {
+    Some(UsageBillingTurn {
+        thread_id: BoundedText::new(thread.to_owned())?,
+        turn_id: turn.and_then(|turn| BoundedText::new(turn.to_owned())),
+    })
+}
+
 /// The facts a Codex request carries: its `model` and the `tier` it was sent at; shared by a
 /// copy's readings and the export's responses, none of them a root thread's, so none states the
 /// thread tier a helper's request is priced at.
@@ -133,6 +142,7 @@ impl CodexRecorderPricing {
             .get()
             .filter(|_| service.dependencies().telemetry_target.port().is_some());
         let mut plans = BatchPlans::default();
+        let accounts = service.account_timeline();
         let mut kept = Vec::with_capacity(batch.len());
         for mut metered in batch {
             let account = metered
@@ -140,20 +150,32 @@ impl CodexRecorderPricing {
                 .as_ref()
                 .unwrap_or(binding_account);
             let delta = &mut metered.delta;
-            if delta.request.web_search_requests.is_some() {
-                if plans.includes(&self.live, account, report).await {
-                    continue;
-                }
-            } else if turns.is_some()
-                && delta.request.model_id.is_some()
-                && let Some(turn) = &delta.attributed_turn_id
-                && let (Some(thread_id), Some(turn_id)) = (
-                    BoundedText::new(delta.thread_id.clone()),
-                    BoundedText::new(turn.clone()),
-                )
-                && plans.includes(&self.live, account, report).await
+            let search = delta.request.web_search_requests.is_some();
+            // Only stream readings name their own turn in the filing field. A reviewer
+            // can be filed on a parent turn, even when it has no billing turn of its own.
+            if !search
+                && delta
+                    .sighting
+                    .as_ref()
+                    .is_some_and(|sighting| sighting.source == UsageSightingSource::Stream)
             {
-                delta.billing_turn = Some(UsageBillingTurn { thread_id, turn_id });
+                delta.billing_turn =
+                    compose_billing_turn(&delta.thread_id, delta.attributed_turn_id.as_deref());
+            }
+            // An ephemeral exec has no sighting and ends before settlement.
+            let can_settle = turns.is_some()
+                && delta.request.model_id.is_some()
+                && delta.sighting.is_some()
+                && delta.billing_turn.is_some();
+            let uses_plan = (search || can_settle)
+                && plans
+                    .includes(&self.live, account, accounts.uses_plan(account), report)
+                    .await;
+            if search && uses_plan {
+                continue;
+            }
+            if !uses_plan {
+                delta.billing_turn = None;
             }
             kept.push(metered);
         }
@@ -181,15 +203,19 @@ impl CodexRecorderPricing {
         }
         let recorded = sink.record_metered_together(kept).await;
         for ((session_id, priced), recorded) in priced.into_iter().zip(recorded) {
+            // A later sighting can complete the first row's identity without appending a row.
+            if recorded.is_ok()
+                && let Some((_, delta)) = &priced
+                && let (Some(turn), Some(turns)) = (&delta.billing_turn, turns)
+            {
+                turns.recorded(turn);
+                continue;
+            }
             match recorded {
                 Ok(Some(recorded)) => {
                     let Some((model_id, delta)) = priced else {
                         continue;
                     };
-                    if let (Some(turn), Some(turns)) = (&delta.billing_turn, turns) {
-                        turns.recorded(turn.clone());
-                        continue;
-                    }
                     let row = LiveUsageRow::new(&recorded, session_id, &delta);
                     match rows_by_model
                         .iter_mut()
@@ -265,10 +291,12 @@ impl BatchPlans {
         &mut self,
         live: &LivePricing,
         account: &ProviderAccountId,
+        launch_plan: Option<bool>,
         report: &impl Fn(BoxedError),
     ) -> bool {
-        if let Some(plan) = self.0.get(account) {
-            return *plan;
+        // Retried charges can share an account but come from different launches.
+        if let Some(plan) = launch_plan.or_else(|| self.0.get(account).copied()) {
+            return plan;
         }
         let plan = match live.read_sign_in_kind(account).await {
             Ok(mode) => is_plan_sign_in(mode) == Some(true),

@@ -177,6 +177,7 @@ fn rollout_response(is_root_tier: bool) -> CodexExportedResponse {
     CodexExportedResponse {
         response: CodexCompletedResponse {
             conversation_id: "child-thread".to_owned(),
+            turn_id: Some("child-turn".to_owned()),
             model_id: FreeFormText::new("gpt-6.1-sol".to_owned()).expect("a model id"),
             service_tier: BoundedText::new("flex".to_owned()),
             counts: UsageAxisCounts {
@@ -189,7 +190,6 @@ fn rollout_response(is_root_tier: bool) -> CodexExportedResponse {
         },
         placed: None,
         rollout: Some(CodexRolloutFacts {
-            turn_id: "child-turn".to_owned(),
             line: CodexRolloutLine::Response {
                 request_key: BoundedText::new("response-1".to_owned()).expect("a key"),
             },

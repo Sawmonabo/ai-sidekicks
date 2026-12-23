@@ -33,7 +33,7 @@ use crate::account::registry::StoredValueRefused;
 const SELECT_UNPRICED_KEYS_SQL: &str = "
   SELECT DISTINCT provider, account_id, model_id, speed, processing_region
     FROM provider_account_usage_turns
-   WHERE cost_usd_micros IS NULL AND (billing_turn_id IS NULL OR is_held=1)";
+   WHERE cost_usd_micros IS NULL AND (billing_thread_id IS NULL OR is_held=1)";
 
 // One key's rows with no figure that are held or that another daemon start wrote, a rebuilt row's
 // NULL start among them, in request order; `IS` matches a NULL selector as a value.
@@ -44,7 +44,7 @@ const UNPRICED_ROWS_SQL: &str = "
     FROM provider_account_usage_turns
    WHERE cost_usd_micros IS NULL AND provider = @provider AND account_id = @account_id
      AND model_id IS @model_id AND speed IS @speed AND processing_region IS @processing_region
-     AND (is_held = 1 OR (billing_turn_id IS NULL AND daemon_started_at IS NOT @daemon_started_at))";
+     AND (is_held = 1 OR (billing_thread_id IS NULL AND daemon_started_at IS NOT @daemon_started_at))";
 
 // A handed-over request's rows still unpriced; a row a removal took is simply not there.
 const MARK_HELD_SQL: &str = "
@@ -99,6 +99,23 @@ pub struct UnpricedUsageKey {
     pub speed: Option<RequestFact>,
     /// The processing region, `None` for no region multiplier.
     pub processing_region: Option<RequestFact>,
+}
+
+impl UnpricedUsageKey {
+    /// Reads the provider, account, model, speed and processing region from the first five columns.
+    pub fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            provider: text_column(row, 0, |text| {
+                ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
+            })?,
+            account_id: text_column(row, 1, |text| {
+                ProviderAccountId::new(text).ok_or(StoredValueRefused("account id"))
+            })?,
+            model_id: optional_text_column(row, 2, FreeFormText::new)?,
+            speed: optional_text_column(row, 3, request_fact)?,
+            processing_region: optional_text_column(row, 4, request_fact)?,
+        })
+    }
 }
 
 /// One held row as a repricing quotes and records it: the token event it projects, where it was
@@ -159,19 +176,7 @@ pub(crate) fn read_unpriced_keys(
 ) -> rusqlite::Result<Vec<UnpricedUsageKey>> {
     connection
         .prepare_cached(SELECT_UNPRICED_KEYS_SQL)?
-        .query_map([], |row| {
-            Ok(UnpricedUsageKey {
-                provider: text_column(row, 0, |text| {
-                    ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
-                })?,
-                account_id: text_column(row, 1, |text| {
-                    ProviderAccountId::new(text).ok_or(StoredValueRefused("account id"))
-                })?,
-                model_id: optional_text_column(row, 2, FreeFormText::new)?,
-                speed: optional_text_column(row, 3, request_fact)?,
-                processing_region: optional_text_column(row, 4, request_fact)?,
-            })
-        })?
+        .query_map([], UnpricedUsageKey::read)?
         .collect()
 }
 

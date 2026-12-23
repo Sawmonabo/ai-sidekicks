@@ -2,13 +2,14 @@
 //! positive difference: a new token group can arrive while the old total is still visible.
 
 use serde::Deserialize;
-use sidekicks_contracts::event::usage::UsageBillingTurn;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::cost::UsdMicros;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::pricing::BoxedError;
 use tokio::time::Instant;
 
-use super::{CODEX_EXPORT_HAND_OFF_DEPTH, Candidate, SETTLE, Worker};
+use super::{BillingKey, CODEX_EXPORT_HAND_OFF_DEPTH, Candidate, SETTLE, Worker};
 use crate::app_server_protocol::{ACCOUNT_USAGE_READ_METHOD, GetAccountTokenUsageParams};
 use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::session::errors::CodexError;
@@ -35,24 +36,40 @@ struct Group {
     total_tokens: Option<u64>,
 }
 
+// Reuse a method-availability answer only within one page and the same account and session.
+pub(super) type UsageSupport =
+    std::collections::HashMap<(ProviderAccountId, Option<SessionId>), bool>;
+
 impl Worker {
-    pub(super) async fn check(&mut self, key: &UsageBillingTurn) -> Result<(), BoxedError> {
+    pub(super) async fn check(
+        &mut self,
+        key: &BillingKey,
+        support: &mut UsageSupport,
+    ) -> Result<(), BoxedError> {
         let Some(charge) = self.outstanding(key, None).await? else {
             return Ok(());
         };
         let previous = self.candidates.remove(key);
-        let Some(coverage) = self
+        let coverage = self
             .coverage(key)
             .await?
-            .filter(|coverage| coverage.tokens > 0)
-        else {
-            return Ok(());
-        };
+            .filter(|coverage| coverage.tokens > 0);
+        let account = &charge.row.provider_account_id;
+        let scope = (account.clone(), charge.session);
+        // An ambiguous cumulative total still permits ordinary pricing if the service
+        // explicitly says the operation is unsupported.
+        match support.get(&scope) {
+            Some(false) => return self.use_list(key).await,
+            Some(true) if coverage.is_none() => return Ok(()),
+            _ => {}
+        }
         let Some(registry) = self.registry.upgrade() else {
             return Ok(());
         };
-        let account = &charge.row.provider_account_id;
-        let guest = registry.session_guest(charge.session, account).await?;
+        let guest = match charge.session {
+            Some(session) => registry.session_guest(session, account).await?,
+            None => registry.preferred_guest(Some(account)).await?,
+        };
         let reply = registry
             .read_on_account_home(account, guest.as_ref(), |service| async move {
                 let connection = service.connection()?;
@@ -71,13 +88,22 @@ impl Worker {
             })
             .await;
         let usage = match reply {
-            Ok(reply) => reply.thread_usage,
+            Ok(reply) => {
+                support.insert(scope, true);
+                reply.thread_usage
+            }
             Err(CodexError::ProviderRequest {
                 code: -32601,
                 method,
                 ..
-            }) if method == ACCOUNT_USAGE_READ_METHOD => return self.use_list(key).await,
+            }) if method == ACCOUNT_USAGE_READ_METHOD => {
+                support.insert(scope, false);
+                return self.use_list(key).await;
+            }
             Err(error) => return Err(error.into()),
+        };
+        let Some(coverage) = coverage else {
+            return Ok(());
         };
         let Some(usage) = usage.filter(|usage| usage.thread_id == key.thread_id.as_str()) else {
             return Ok(());

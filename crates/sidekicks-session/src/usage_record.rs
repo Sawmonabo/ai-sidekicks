@@ -340,12 +340,7 @@ impl UsageRecord {
                 },
             };
             let written = self
-                .write_sighted_row(
-                    payload.sighting.as_ref(),
-                    is_passed_over,
-                    (payload.session_id, target.run_id),
-                    delivery,
-                )
+                .write_sighted_row(&payload, is_passed_over, delivery)
                 .await?;
             match written {
                 SightingWrite::Appended(outcome) => {
@@ -385,11 +380,11 @@ impl UsageRecord {
     // store changed since it was read.
     async fn write_sighted_row<'key>(
         &self,
-        sighting: Option<&UsageSighting>,
+        payload: &UsageTokenCountRecordedPayload,
         is_passed_over: bool,
-        (session_id, run_id): (SessionId, Option<RunId>),
         delivery: impl FnOnce() -> InboundDelivery<'key>,
     ) -> Result<SightingWrite, UsageRecordError> {
+        let sighting = payload.sighting.as_ref();
         if let Some(sighting) = sighting
             && is_passed_over
         {
@@ -397,8 +392,9 @@ impl UsageRecord {
                 .writer
                 .write(Vec::from(mark_sighting_statements(
                     sighting,
-                    Some(session_id),
-                    run_id,
+                    Some(payload.session_id),
+                    payload.run_id,
+                    payload.billing_turn.as_ref(),
                 )))
                 .await?;
             return Ok(if is_sighting_passed_over(&marked) {

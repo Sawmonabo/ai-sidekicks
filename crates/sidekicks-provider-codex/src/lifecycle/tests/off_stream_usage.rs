@@ -126,12 +126,42 @@ async fn a_charge_a_session_makes_as_the_daemon_stops_is_written_before_the_stop
     assert_eq!(sessionless(&session), [(Some(300), Some(20))]);
 }
 
+#[test]
+fn a_review_filed_on_a_session_turn_never_bills_the_parent_turn() {
+    let mut review = off_stream_response(0);
+    review.response.conversation_id = WORKER_THREAD.to_owned();
+    let filing_turn = Some(TEST_TURN.to_owned());
+    let fileless = review.meter(filing_turn.clone());
+    assert_eq!(fileless.attributed_turn_id, filing_turn);
+    assert!(fileless.billing_turn.is_none());
+
+    review.placed = Some(CodexOffStreamPlacement::OnTurn {
+        turn_id: TEST_TURN.to_owned(),
+        is_fileless: false,
+    });
+    let pending = review
+        .meter(filing_turn.clone())
+        .billing_turn
+        .expect("a file may identify it");
+    assert_eq!(pending.thread_id.as_str(), WORKER_THREAD);
+    assert!(pending.turn_id.is_none());
+
+    review.response.turn_id = Some("review-turn".to_owned());
+    let own = review
+        .meter(filing_turn)
+        .billing_turn
+        .expect("the reviewer named a turn");
+    assert_eq!(own.thread_id, pending.thread_id);
+    assert_eq!(own.turn_id.expect("a turn").as_str(), "review-turn");
+}
+
 // A response on the session's turn that no stream states, of 300 input and 20 output tokens at
 // `at_ms`, on the test's account.
 fn off_stream_response(at_ms: u64) -> CodexExportedResponse {
     CodexExportedResponse {
         response: CodexCompletedResponse {
             conversation_id: TEST_THREAD.to_owned(),
+            turn_id: None,
             model_id: FreeFormText::new("gpt-5".to_owned()).expect("the model fits"),
             service_tier: None,
             counts: counts(300, 20),
@@ -140,6 +170,7 @@ fn off_stream_response(at_ms: u64) -> CodexExportedResponse {
         },
         placed: Some(CodexOffStreamPlacement::OnTurn {
             turn_id: TEST_TURN.to_owned(),
+            is_fileless: true,
         }),
         rollout: None,
     }

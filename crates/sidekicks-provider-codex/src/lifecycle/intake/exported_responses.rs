@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::event::usage::UsageSightingSource;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
@@ -18,10 +17,7 @@ use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner, Usag
 
 use crate::lifecycle::intake::CodexSessionIntake;
 use crate::lifecycle::intake::routed_frames::attribute_codex_usage;
-use crate::telemetry::exported_response::{
-    CodexExportedResponse, CodexOffStreamPlacement, CodexRolloutLine,
-};
-use crate::web_search::CodexWebSearch;
+use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
 
 impl CodexSessionIntake {
     /// Prices `hand_over`, the completed responses the drain or the rollout fallback pushed onto
@@ -65,9 +61,10 @@ impl CodexSessionIntake {
     fn meter_exported_response(&self, exported: &CodexExportedResponse) -> Option<MeteredUsage> {
         let response = &exported.response;
         let record = self.record.as_ref()?;
+        // A placement chooses the filing run only. A helper keeps its own billing turn.
         let turn_id = match &exported.placed {
             _ if exported.rollout.is_some() => None,
-            Some(CodexOffStreamPlacement::OnTurn { turn_id }) => Some(turn_id.clone()),
+            Some(CodexOffStreamPlacement::OnTurn { turn_id, .. }) => Some(turn_id.clone()),
             Some(CodexOffStreamPlacement::BelowThread { session_thread, .. }) => self
                 .thread_turns
                 .live_turn(session_thread)
@@ -78,19 +75,7 @@ impl CodexSessionIntake {
                 .live_turn(&response.conversation_id)
                 .map(str::to_owned),
         };
-        let mut delta = response.meter();
-        match exported.rollout.as_ref().map(|rollout| &rollout.line) {
-            Some(CodexRolloutLine::Search { search_id }) => {
-                let search = CodexWebSearch::new(&response.conversation_id, search_id);
-                delta = search.meter(UsageSightingSource::File, delta.request);
-            }
-            Some(CodexRolloutLine::Response { request_key }) => {
-                delta.request.request_key = Some(request_key.clone());
-                delta.sighting = exported.sighting();
-            }
-            None => delta.sighting = exported.sighting(),
-        }
-        delta.attributed_turn_id = turn_id;
+        let delta = exported.meter(turn_id);
         let filing_run = exported
             .rollout
             .as_ref()
@@ -113,12 +98,7 @@ impl CodexSessionIntake {
             usage.owner = MeteredUsageOwner::Session;
         }
         // One with no binding is logged by the charge that takes it.
-        if let Some(usage) = &mut usage {
-            // The filing run comes from the record's time. A file still has its own billing
-            // turn even after that run or the thread on which it ran has ended.
-            if let Some(rollout) = &exported.rollout {
-                usage.delta.attributed_turn_id = Some(rollout.turn_id.clone());
-            }
+        if usage.is_some() {
             response.log_read_for_price();
         }
         usage

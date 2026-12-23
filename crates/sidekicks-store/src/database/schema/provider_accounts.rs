@@ -252,6 +252,7 @@ CREATE TABLE provider_account_usage_turns (
   -- A provider's turn price covers its readings together, including after the run ends.
   billing_thread_id     TEXT,
   billing_turn_id       TEXT,
+  billing_account_plan  TEXT,     -- the plan as observed when the reading was written
   total_tokens          INTEGER,
   -- What a later repricing reads of the turn's request, each NULL where the provider named none.
   request_key       TEXT,     -- the provider's id of the request, shared by its rows
@@ -261,7 +262,7 @@ CREATE TABLE provider_account_usage_turns (
   web_search_requests         INTEGER,  -- the web searches the request ran
   thread_speed      TEXT,     -- the thread's declared tier, which prices the helpers it spawned
   subagent_id       TEXT,     -- the helper the provider attributes the turn to
-  -- Set once the turn's driver left its request unpriced, and on a turn no session owns.
+  -- Set when a request enters list repricing, including a sessionless request.
   is_held           INTEGER NOT NULL DEFAULT 0 CHECK(is_held IN (0, 1)),
   -- The start of the daemon whose live append wrote the row, in the stored form; NULL on a row a
   -- rebuild or the observer wrote.
@@ -280,7 +281,7 @@ CREATE TABLE provider_account_usage_turns (
 -- by its key, a session's rows by time, and the held requests' rows no figure names yet.
 CREATE INDEX idx_provider_account_usage_billing_turn
   ON provider_account_usage_turns(provider, billing_thread_id, billing_turn_id)
-  WHERE billing_turn_id IS NOT NULL;
+  WHERE billing_thread_id IS NOT NULL;
 CREATE INDEX idx_provider_account_usage_turns_account_day
   ON provider_account_usage_turns(account_id, occurred_at);
 CREATE INDEX idx_provider_account_usage_turns_account_model
@@ -317,8 +318,12 @@ CREATE TABLE usage_sightings (
   -- opened, the session that marked it, so the mark leaves with that session's purge.
   session_id   TEXT,
   account_id   TEXT NOT NULL,     -- the account it was charged to
-  -- On a record's first sighting, the event of the row it priced, whose tokens the record counts.
-  event_id     TEXT,
+  -- The first sighting links to its usage row, a session event id or a sessionless row id.
+  usage_row_id TEXT,
+  -- A later sighting can identify an export's turn. The first keeps the original plan.
+  billing_thread_id TEXT,
+  billing_turn_id TEXT,
+  billing_account_plan TEXT,
   -- On a record's first sighting outside any session, the tokens of the row no session owns
   -- that it charged, which a later sighting on a run counts.
   token_count  INTEGER CHECK(token_count IS NULL OR token_count >= 0),
@@ -332,10 +337,23 @@ CREATE TABLE usage_sightings (
 -- and the sightings a run counts, each found without a scan; an account's removal, which is rare,
 -- reads the whole table.
 CREATE INDEX idx_usage_sightings_match ON usage_sightings(match_key, record_id);
+CREATE UNIQUE INDEX idx_usage_sightings_row ON usage_sightings(usage_row_id)
+  WHERE usage_row_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_usage_sightings_key ON usage_sightings(sighting_key)
   WHERE sighting_key IS NOT NULL;
 CREATE INDEX idx_usage_sightings_session ON usage_sightings(session_id);
 CREATE INDEX idx_usage_sightings_run ON usage_sightings(run_id) WHERE run_id IS NOT NULL;
+
+-- The first source may have reported only the conversation. Complete that same row in
+-- the mark's write. A rebuild reads the same identity back from the record.
+CREATE TRIGGER trg_usage_sighting_turn AFTER INSERT ON usage_sightings
+WHEN NEW.billing_turn_id IS NOT NULL
+BEGIN
+  UPDATE provider_account_usage_turns SET billing_turn_id = NEW.billing_turn_id
+   WHERE turn_id = (SELECT usage_row_id FROM usage_sightings WHERE record_id = NEW.record_id
+                     AND usage_row_id IS NOT NULL)
+     AND billing_thread_id = NEW.billing_thread_id AND billing_turn_id IS NULL;
+END;
 "
     )
 }

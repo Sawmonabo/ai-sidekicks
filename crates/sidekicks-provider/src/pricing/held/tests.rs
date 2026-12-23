@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use rusqlite::params;
 use serde_json::json;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::event::usage::UsageCostSource;
+use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::id::ProviderId;
@@ -19,7 +19,7 @@ use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::instant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::armed_instant::InstantJob as _;
 use sidekicks_std::scheduler::test_wall_clock::{TEST_CLOCK_START, TestWallClock};
@@ -197,9 +197,11 @@ impl Bench {
         envelope
     }
 
-    // Writes a window-start turn of `model` on `account-a` under this start, held, and answers its
-    // row's id.
-    fn sessionless_row(&self, model: &str) -> FreeFormText<EVENT_FIELD_MAX_LEN> {
+    fn sessionless_row(
+        &self,
+        model: &str,
+        turn: Option<&UsageBillingTurn>,
+    ) -> FreeFormText<EVENT_FIELD_MAX_LEN> {
         let turn_id = mint_sessionless_turn_id();
         let spend = WindowTurnSpend {
             model_id: Some(FreeFormText::new(model.to_owned()).expect("a model id")),
@@ -220,6 +222,8 @@ impl Bench {
                 &spend,
                 None,
                 None,
+                None,
+                turn,
                 None,
             )],
         );
@@ -426,7 +430,7 @@ async fn held_requests_are_priced_once_by_the_copy_or_the_kind_they_wait_on() {
             &json!({"requestKey": "msg-1"}),
         ),
     ];
-    bench.sessionless_row("late");
+    bench.sessionless_row("late", None);
     let kind_held = bench.token_row("account-b", "m1", EARLIER_START, &json!({}));
     let repricing = bench.repricing();
     let stop = CancellationToken::new();
@@ -515,7 +519,12 @@ async fn a_request_still_being_metered_is_priced_only_once_handed_over() {
     assert_eq!(bench.recorded().concat().len(), 4);
     assert_eq!(bench.recorded()[3], [turn_id(&metering)]);
 
-    let window_start = bench.sessionless_row("m1");
+    let turn = UsageBillingTurn {
+        thread_id: BoundedText::new("thread".to_owned()).expect("a thread"),
+        turn_id: None,
+    };
+    let pending = bench.sessionless_row("m1", Some(&turn));
+    let window_start = bench.sessionless_row("m1", None);
     repricing
         .request_held(HeldRequest {
             key: UnpricedUsageKey {
@@ -529,6 +538,17 @@ async fn a_request_still_being_metered_is_priced_only_once_handed_over() {
         .expect("the hand-off queues its key");
     repricing.run_queued(false).await;
     assert_eq!(bench.figures()[window_start.as_str()], Some(7));
+    assert_eq!(bench.figures()[pending.as_str()], None);
+    for amount in [1_501, 2_502] {
+        repricing
+            .record_sessionless_cost(
+                pending.clone(),
+                UsdMicros(SafeInt::new(amount).expect("a small charge")),
+            )
+            .await
+            .expect("the first report sets the price");
+    }
+    assert_eq!(bench.figures()[pending.as_str()], Some(1_501));
     stop.cancel();
 }
 

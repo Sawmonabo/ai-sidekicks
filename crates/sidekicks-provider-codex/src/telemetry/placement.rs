@@ -103,8 +103,8 @@ struct CodexKeptResponse {
     is_unlisted: bool,
 }
 
-// What Codex's lookup of a thread nothing joins answered, or that it failed.
-enum CodexUnjoinedThread {
+// What Codex's lookup of an unlisted thread answered, or that it failed.
+enum CodexUnlistedThread {
     Fileless,
     Filed,
     LookupFailed,
@@ -396,7 +396,8 @@ pub(crate) async fn place_bucket(
             return join_unlisted(service, launch, &thread_id, bucket, last).await;
         }
         Some(CodexCachedPlacement::Sessionless) => {
-            charge_sessionless(launch, bucket);
+            let responses = bucket.into_iter().map(|kept| kept.response).collect();
+            lock(launch).charge.charge_fileless(responses);
             return None;
         }
         None => {}
@@ -580,24 +581,31 @@ async fn join_unlisted(
             None => joined.push((target, vec![kept])),
         }
     }
-    let settled = if unjoined.is_empty() {
-        None
+    // A joined reviewer can be ephemeral too. Only a file or an explicit turn id
+    // can link its price to its own turn, independently of the filing turn.
+    let needs_file = !unjoined.is_empty()
+        || joined
+            .iter()
+            .any(|(_, group)| group.iter().any(|kept| kept.response.turn_id.is_none()));
+    let file = if needs_file {
+        Some(lookup_unlisted_thread(service, launch, thread_id).await)
     } else {
-        Some(settle_unjoined(service, launch, thread_id).await)
+        None
     };
+    let is_fileless = matches!(file, Some(CodexUnlistedThread::Fileless));
     // Every wait on Codex is over: from here the bucket is placed, held, kept or charged at once.
-    match settled {
+    match file {
         None => {}
-        Some(CodexUnjoinedThread::Fileless) => {
+        Some(CodexUnlistedThread::Fileless) => {
             let mut placement = lock(launch);
             if joined.is_empty() {
                 placement.cache(thread_id, CodexCachedPlacement::Sessionless);
             }
             let responses = unjoined.into_iter().map(|kept| kept.response).collect();
-            placement.charge.charge(responses);
+            placement.charge.charge_fileless(responses);
         }
-        Some(CodexUnjoinedThread::Filed) => lock(launch).hold(unjoined),
-        Some(CodexUnjoinedThread::LookupFailed) => {
+        Some(CodexUnlistedThread::Filed) => lock(launch).hold(unjoined),
+        Some(CodexUnlistedThread::LookupFailed) => {
             let mut placement = lock(launch);
             placement.mark_failed_walk(thread_id, Instant::now());
             placement.keep(unjoined);
@@ -607,6 +615,7 @@ async fn join_unlisted(
     for ((session_id, turn_id), group) in joined {
         let placed = CodexOffStreamPlacement::OnTurn {
             turn_id: turn_id.clone(),
+            is_fileless,
         };
         let Some(off_stream) = push_bucket(service, launch, session_id, group, Some(&placed))
         else {
@@ -626,16 +635,15 @@ async fn join_unlisted(
             newest = Some(off_stream);
         }
     }
-    newest
+    newest.filter(|_| !is_fileless)
 }
 
-// Settles a thread nothing joins by where Codex keeps its file, remembered for the launch so its
-// later responses are looked up no more. A failed lookup is remembered by nothing.
-async fn settle_unjoined(
+// Remember whether Codex keeps a file, retrying a failed lookup on the next export.
+async fn lookup_unlisted_thread(
     service: &CodexService,
     launch: &Mutex<CodexLaunchPlacement>,
     thread_id: &str,
-) -> CodexUnjoinedThread {
+) -> CodexUnlistedThread {
     let remembered = lock(launch).is_filed(thread_id);
     let is_filed = if let Some(is_filed) = remembered {
         is_filed
@@ -654,16 +662,16 @@ async fn settle_unjoined(
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
                     conversation_id = thread_id,
-                    "a codex thread nothing joins could not be looked up; its responses are kept"
+                    "an unlisted codex thread's rollout could not be looked up"
                 );
-                return CodexUnjoinedThread::LookupFailed;
+                return CodexUnlistedThread::LookupFailed;
             }
         }
     };
     if is_filed {
-        CodexUnjoinedThread::Filed
+        CodexUnlistedThread::Filed
     } else {
-        CodexUnjoinedThread::Fileless
+        CodexUnlistedThread::Fileless
     }
 }
 

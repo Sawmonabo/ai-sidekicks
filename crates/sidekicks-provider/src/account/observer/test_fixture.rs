@@ -11,11 +11,13 @@ use std::time::{Duration, SystemTime};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use secrecy::{ExposeSecret as _, SecretString};
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
     ProviderAccountNotification, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -518,6 +520,14 @@ impl RecordedHeldRequests {
 }
 
 impl RequestHeldListener for RecordedHeldRequests {
+    fn record_sessionless_cost(
+        &self,
+        _row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+        _cost: UsdMicros,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        unreachable!("the observer writes its own rows no session owns")
+    }
+
     fn request_held(
         &self,
         held: HeldRequest,

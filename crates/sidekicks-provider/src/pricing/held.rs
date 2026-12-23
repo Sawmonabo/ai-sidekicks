@@ -541,6 +541,24 @@ impl HeldRequestRepricing {
 }
 
 impl RequestHeldListener for HeldRequestRepricing {
+    fn record_sessionless_cost(
+        &self,
+        row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+        cost: UsdMicros,
+    ) -> BoxFuture<'_, Result<(), BoxedError>> {
+        async move {
+            self.writer
+                .write(vec![sessionless_usage_cost_statement(
+                    row_id.as_str(),
+                    cost,
+                    UsageCostSource::ProviderReported,
+                )])
+                .await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     // The mark and the queuing run as one task of their own, so a caller that stops waiting
     // never leaves rows marked and their key unqueued.
     fn request_held(&self, held: HeldRequest) -> BoxFuture<'_, Result<(), BoxedError>> {
@@ -575,8 +593,9 @@ impl RequestHeldListener for HeldRequestRepricing {
             let rows: Vec<_> = requests
                 .iter()
                 .flat_map(|request| {
+                    let row_id = mint_sessionless_turn_id();
                     let row = sessionless_usage_turn_statement(
-                        &mint_sessionless_turn_id(),
+                        &row_id,
                         &request.provider_account_id,
                         &request.occurred_at,
                         &daemon_started_at,
@@ -584,12 +603,16 @@ impl RequestHeldListener for HeldRequestRepricing {
                         request.web_search_requests,
                         request.processing_region.as_ref(),
                         request.sighting.as_ref(),
+                        request.billing_turn.as_ref(),
+                        request.total_tokens,
                     );
                     let record = request.sighting.as_ref().map(|sighting| {
                         sessionless_sighting_statements(
                             sighting,
                             &request.provider_account_id,
                             &request.spend,
+                            row_id.as_str(),
+                            request.billing_turn.as_ref(),
                         )
                     });
                     std::iter::once(row).chain(record.into_iter().flatten())
@@ -618,7 +641,7 @@ impl RequestHeldListener for HeldRequestRepricing {
             }
             let mut held_keys = lock(&held_keys);
             for (request, outcome) in requests.into_iter().zip(&outcomes) {
-                if *outcome == SessionlessOutcome::Written {
+                if *outcome == SessionlessOutcome::Written && request.billing_turn.is_none() {
                     held_keys.queued_keys.insert(UnpricedUsageKey {
                         provider: request.provider,
                         account_id: request.provider_account_id,

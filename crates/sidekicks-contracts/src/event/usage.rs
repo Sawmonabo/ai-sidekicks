@@ -46,14 +46,20 @@ pub enum UsageContainment {
     UnconfirmedUnsubtracted,
 }
 
-/// A provider that reports a whole turn's cost names the conversation and turn together.
+/// A provider's whole-turn charge belongs to this conversation and turn.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageBillingTurn {
     /// The conversation this turn belongs to.
     pub thread_id: BoundedText<1, EVENT_FIELD_MAX_LEN>,
-    /// The turn whose charge covers the readings.
-    pub turn_id: BoundedText<1, EVENT_FIELD_MAX_LEN>,
+    /// The turn whose charge covers the readings. A later sighting can supply a missing id.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "BoundedText<1, EVENT_FIELD_MAX_LEN>")]
+    pub turn_id: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
 }
 
 /// The `usage.tokenCount.recorded` payload: one turn's own token figures, never a running total, so

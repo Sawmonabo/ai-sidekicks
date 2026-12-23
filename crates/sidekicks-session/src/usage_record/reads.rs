@@ -102,10 +102,10 @@ static SELECT_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
        AND run_id = @run_id)
   + (SELECT {TOKEN_COUNT_SUM_SQL}
        FROM session_events
-       WHERE id IN (SELECT opener.event_id
+       WHERE id IN (SELECT opener.usage_row_id
                       FROM usage_sightings AS counted
                       JOIN usage_sightings AS opener ON opener.record_id = counted.record_id
-                     WHERE counted.run_id = @run_id AND opener.event_id IS NOT NULL))
+                     WHERE counted.run_id = @run_id AND opener.session_id IS NOT NULL))
   + (SELECT COALESCE(SUM(opener.token_count), 0)
        FROM usage_sightings AS counted
        JOIN usage_sightings AS opener ON opener.record_id = counted.record_id
@@ -121,8 +121,8 @@ static SELECT_RECORD_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT
   (SELECT {TOKEN_COUNT_SUM_SQL}
      FROM session_events
-     WHERE id IN (SELECT event_id FROM usage_sightings
-                   WHERE record_id = @record_id AND event_id IS NOT NULL))
+     WHERE id IN (SELECT usage_row_id FROM usage_sightings
+                   WHERE record_id = @record_id AND session_id IS NOT NULL))
   + (SELECT COALESCE(SUM(token_count), 0) FROM usage_sightings
       WHERE record_id = @record_id AND token_count IS NOT NULL)"
     )

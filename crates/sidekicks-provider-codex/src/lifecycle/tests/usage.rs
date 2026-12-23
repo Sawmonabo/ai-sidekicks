@@ -10,8 +10,10 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use serde_json::{Value, json};
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::usage_turns::sightings::{
@@ -304,7 +306,12 @@ impl GatedUsage {
             if is_passed_over {
                 let marked = record
                     .writer
-                    .write(Vec::from(mark_sighting_statements(sighting, None, None)))
+                    .write(Vec::from(mark_sighting_statements(
+                        sighting,
+                        None,
+                        None,
+                        metered.delta.billing_turn.as_ref(),
+                    )))
                     .await
                     .expect("the sighting's mark writes");
                 if is_sighting_passed_over(&marked) {
@@ -444,6 +451,14 @@ impl UsageSink for GatedUsage {
 }
 
 impl RequestHeldListener for GatedUsage {
+    fn record_sessionless_cost(
+        &self,
+        _row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+        _cost: UsdMicros,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        unreachable!("the fixture does not start a turn price worker")
+    }
+
     fn request_held(
         &self,
         held: HeldRequest,
@@ -465,6 +480,9 @@ impl RequestHeldListener for GatedUsage {
                         sighting,
                         &request.provider_account_id,
                         &request.spend,
+                        sidekicks_provider::account::usage_turns::mint_sessionless_turn_id()
+                            .as_str(),
+                        request.billing_turn.as_ref(),
                     );
                     let written = record
                         .writer
