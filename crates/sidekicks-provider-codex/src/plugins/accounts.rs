@@ -39,7 +39,8 @@ fn managed(service: &CodexService) -> bool {
         )
 }
 
-fn private_marketplace(name: &str) -> bool {
+/// Marketplaces whose plugins stay with the account that selected them.
+pub(super) fn private_marketplace(name: &str) -> bool {
     name.starts_with(MARKETPLACE_PREFIX)
         || name.starts_with("workspace-shared-with-me")
         || matches!(

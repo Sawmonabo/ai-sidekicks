@@ -250,6 +250,7 @@ fn read_entry(entry: Entry, markets: &[Marketplace], registry: &Value) -> Result
             .or_else(|| manifest["description"].as_str().map(str::to_owned))
             .unwrap_or_default(),
         installed,
+        account_scoped: false,
         load_error,
         has_options: entry.has_user_config || !options.is_empty(),
     };

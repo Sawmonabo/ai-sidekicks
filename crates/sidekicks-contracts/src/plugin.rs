@@ -45,6 +45,8 @@ macro_rules! plugin_summary {
             pub marketplace: PluginToken,
             /// Whether the provider reports it installed.
             pub installed: bool,
+            /// Whether installing or removing this plugin affects only the signed-in account.
+            pub account_scoped: bool,
             /// Whether the installed plugin offers editable options.
             pub has_options: bool,
             /// The provider's reason for being unable to load it.

@@ -202,6 +202,7 @@ pub fn catalog_entry(
         description: summary.description,
         display_name: summary.display_name,
         installed: summary.installed,
+        account_scoped: summary.account_scoped,
         has_options: summary.has_options,
         load_error: summary.load_error,
         section,

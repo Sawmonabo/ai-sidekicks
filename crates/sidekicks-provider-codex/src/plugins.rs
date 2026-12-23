@@ -139,6 +139,7 @@ impl Selection {
                 .unwrap_or_default()
                 .to_owned(),
             installed: self.plugin.installed,
+            account_scoped: accounts::private_marketplace(&self.marketplace),
             has_options: false,
             load_error: None,
         })

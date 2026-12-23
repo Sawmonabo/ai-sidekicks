@@ -360,6 +360,7 @@ interface PluginSummary {
   description: string;
   marketplace: string;
   installed: boolean;
+  accountScoped: boolean; // true when a change applies only to the terminal's signed-in account
   hasOptions: boolean;
   loadError?: string;
 }
