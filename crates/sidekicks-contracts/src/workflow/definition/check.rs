@@ -18,11 +18,11 @@ use crate::workflow::definition::document::{
     WorkflowExpressionBindings, WorkflowNode, WorkflowNodeId, WorkflowNodeKindId,
     WorkflowNodeOnError, WorkflowTriggerNode,
 };
-use crate::workflow::definition::expression_template::bindings::{
-    CODE_KIND, NodeReferences, is_literal_param,
-};
+use crate::workflow::definition::expression_template::bindings::NodeReferences;
 use crate::workflow::definition::expression_template::param_strings::walk_param_strings;
-use crate::workflow::definition::expression_template::{TemplatePart, TemplateText, read_template};
+use crate::workflow::definition::expression_template::{
+    TemplatePart, TemplateText, is_literal_param, read_template,
+};
 use crate::workflow::definition::layout::{WorkflowDrawing, node_box_size};
 use crate::workflow::definition::params::{
     WorkflowConditionCheckInput, WorkflowNodeParamsCheckInput, check_workflow_node_params,
@@ -54,7 +54,7 @@ pub fn workflow_expression_bindings_json(input: &str) -> Result<String, JsError>
         .map(|(kind, params, previous)| {
             let mut references = NodeReferences::default();
             let Ok(()) = walk_param_strings(&params, |path, text| {
-                if kind.0.as_str() == CODE_KIND && is_literal_param(&path.param) {
+                if is_literal_param(kind.0.as_str(), &path.param) {
                     return Ok(());
                 }
                 if let Ok(TemplateText::Expression(template)) = read_template(text) {
@@ -133,7 +133,7 @@ pub fn check_workflow_graph_json(input: &str) -> Result<String, JsError> {
 /// Runs the connection check over `{trigger?, nodes, edges, edge, nodeHandles}` and answers the
 /// findings the connection adds to the document as a JSON array, empty when it is accepted; throws
 /// when the input does not read. `edge` carries the id the page will store it under; on a
-/// reconnect, `edges` are the document's edges without the edge being moved.
+/// reconnect, `edges` include the edge that the new connection replaces.
 #[wasm_bindgen]
 pub fn check_workflow_connection_json(input: &str) -> Result<String, JsError> {
     let input: WorkflowConnectionCheckInput = serde_json::from_str(input)?;
@@ -149,13 +149,14 @@ pub fn check_workflow_connection_json(input: &str) -> Result<String, JsError> {
     Ok(serde_json::to_string(&findings)?)
 }
 
-/// Runs the parameter check over `{params, specs}` and answers the refused values as a JSON array
+/// Runs the parameter check over `{kind, params, specs}` and answers the refused values as a JSON array
 /// of `{path, message, rule?}`, empty when every value is accepted; throws when the input does not
 /// read.
 #[wasm_bindgen]
 pub fn check_workflow_node_params_json(input: &str) -> Result<String, JsError> {
     let input: WorkflowNodeParamsCheckInput = serde_json::from_str(input)?;
-    let issues = check_workflow_node_params(&input.params, &input.specs, None);
+    let issues =
+        check_workflow_node_params(input.kind.0.as_str(), &input.params, &input.specs, None);
     Ok(serde_json::to_string(&issues)?)
 }
 

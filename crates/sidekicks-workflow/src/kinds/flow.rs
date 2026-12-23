@@ -130,17 +130,25 @@ impl Flow {
         } else {
             "none"
         };
+        let mut spec = json!({
+            "kind": id, "version": 1, "category": "flow", "displayName": display_name,
+            "icon": icon, "description": description, "params": params,
+            "inputs": inputs, "outputs": outputs,
+            "inputsDeriveFromParams": self == Self::Merge,
+            "outputsDeriveFromParams": self == Self::Switch,
+            "capabilities": {
+                "cancelable": true, "resumable": true,
+                "sideEffects": side_effects, "repository": false
+            }
+        });
+        if matches!(self, Self::If | Self::Switch | Self::SetVars) {
+            spec["perItem"] = json!({});
+        }
         NodeKind {
-            spec: serde_json::from_value(json!({
-                "kind":id, "version":1, "category":"flow", "displayName":display_name,
-                "icon":icon, "description":description, "params":params, "inputs":inputs, "outputs":outputs,
-                "inputsDeriveFromParams":self == Self::Merge, "outputsDeriveFromParams":self == Self::Switch,
-                "perItem":matches!(self, Self::If | Self::Switch | Self::SetVars),
-                "capabilities":{"cancelable":true,"resumable":true,"sideEffects":side_effects,"repository":false}
-            })).expect("each flow kind declares its parameters and handles"),
-            loop_output:(self == Self::LoopItems).then_some(1),
+            spec: serde_json::from_value(spec).expect("each flow kind declares its parameters"),
+            loop_output: (self == Self::LoopItems).then_some(1),
             shell_line_param: None,
-            executor:Box::new(self),
+            executor: Box::new(self),
         }
     }
 }

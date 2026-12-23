@@ -8,7 +8,7 @@ use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 
 use super::{StepDispatch, error_members, fill_step_failure, scrub_outputs};
 use crate::engine::tick::node_settings::{
-    join_per_item_outputs, main_input_lengths, main_inputs, per_item_calls, shape_outputs,
+    append_item_outputs, main_input_lengths, main_inputs, shape_outputs,
 };
 use crate::engine::tick::step_failure::{passed_on_outputs, step_retry};
 use crate::engine::tick::{StepReportKind, StepSettlement};
@@ -128,7 +128,7 @@ pub(super) async fn execute(
     context: &StepContext,
     inputs: Vec<Vec<WorkflowItem>>,
 ) -> Result<StepOutcome, StepFailure> {
-    if kind.spec.per_item != Some(true) {
+    if !kind.spec.runs_per_item(&node.params) {
         return kind.executor.execute(context, inputs).await;
     }
     let can_go_on = matches!(
@@ -137,17 +137,18 @@ pub(super) async fn execute(
     );
     let is_last_try = context.step.attempt.get() >= step_retry(node).max_tries;
     let main_input = main_inputs(&kind.spec, inputs).next().unwrap_or_default();
-    let mut calls = Vec::new();
-    for (call_index, call_inputs) in per_item_calls(main_input).into_iter().enumerate() {
+    let mut joined = Vec::new();
+    for (call_index, item) in main_input.into_iter().enumerate() {
         if context.cancel.is_cancelled() {
             break;
         }
         context.begin_item_call(call_index);
+        let call_inputs = vec![vec![item]];
         // Kept only where a failing call may go on, since only then are its items passed on.
-        let kept_inputs = can_go_on.then(|| call_inputs.clone());
+        let kept_inputs = (can_go_on && is_last_try).then(|| call_inputs.clone());
         let failure = match kind.executor.execute(context, call_inputs).await {
             Ok(StepOutcome::Outputs(outputs)) => {
-                calls.push(outputs);
+                append_item_outputs(&mut joined, outputs, call_index);
                 continue;
             }
             Ok(
@@ -162,24 +163,19 @@ pub(super) async fn execute(
             )))),
             Err(failure) => failure,
         };
-        let goes_on = match failure {
-            StepFailure::Failed(_) | StepFailure::Process { .. } => is_last_try,
-            StepFailure::Declined { .. } | StepFailure::EndsRun(_) => false,
-        };
-        match kept_inputs.filter(|_| goes_on) {
-            Some(call_inputs) => {
-                calls.push(passed_on_call_outputs(
-                    node,
-                    kind,
-                    failure,
-                    &call_inputs,
-                    call_index,
-                ));
-            }
-            None => return Err(fill_failed_call(failure, call_index)),
+        if let Some(call_inputs) = kept_inputs
+            && matches!(
+                failure,
+                StepFailure::Failed(_) | StepFailure::Process { .. }
+            )
+        {
+            let outputs = passed_on_call_outputs(node, kind, failure, &call_inputs, call_index);
+            append_item_outputs(&mut joined, outputs, call_index);
+        } else {
+            return Err(fill_failed_call(failure, call_index));
         }
     }
-    Ok(StepOutcome::Outputs(join_per_item_outputs(calls)))
+    Ok(StepOutcome::Outputs(joined))
 }
 
 /// The outputs `node`'s `onError` passes on for the per-item call `call_index` that failed with

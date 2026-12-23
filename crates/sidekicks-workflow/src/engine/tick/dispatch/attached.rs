@@ -14,7 +14,7 @@ use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, Workf
 use tokio_util::sync::CancellationToken;
 
 use super::run::execute;
-use super::{StepDispatch, admission_work, error_members};
+use super::{StepDispatch, error_members, prepare_program_admission};
 use crate::engine::ports::attached::{
     AgentStepScope, AgentStepTools, AttachedTool, AttachedToolResult,
 };
@@ -183,7 +183,7 @@ impl AttachedNodes {
             .position(|slot| !slot.is_tool())
             .ok_or("The node has no input.")?;
         inputs[slot].push(item);
-        let ready = ReadyStep {
+        let mut ready = ReadyStep {
             step,
             inputs,
             run_index: self.run_index,
@@ -231,7 +231,8 @@ impl AttachedNodes {
             return Ok(AttachedToolResult::Peer { request, tools });
         }
         if let StepAdmissionNeed::Gate(shape) = admission {
-            let work = admission_work(shape, context.node_key.clone(), &ready.inputs)?;
+            let work =
+                prepare_program_admission(shape, context.node_key.clone(), &mut ready.inputs)?;
             let ticket: Arc<dyn StepAdmissionTicket> =
                 Arc::from(self.dispatch.ports.admission.enqueue(work));
             let mut admitted = ticket.admitted();

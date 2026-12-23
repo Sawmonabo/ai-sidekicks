@@ -80,33 +80,21 @@ pub(crate) fn execute_once_inputs(
     inputs
 }
 
-/// The calls a per-item kind makes over its one main input: one call per item, in item order,
-/// each call's inputs a single list holding that item.
-pub(crate) fn per_item_calls(main_input: Vec<WorkflowItem>) -> Vec<Vec<Vec<WorkflowItem>>> {
-    main_input
-        .into_iter()
-        .map(|item| vec![vec![item]])
-        .collect()
-}
-
-/// A per-item kind's outputs: its calls' outputs joined handle by handle in call order, each
-/// item's lineage pointing at the input item its call saw, since each call saw only that one.
-/// No calls join to no outputs.
-pub(crate) fn join_per_item_outputs(calls: Vec<Vec<Vec<WorkflowItem>>>) -> Vec<Vec<WorkflowItem>> {
-    let mut joined: Vec<Vec<WorkflowItem>> = Vec::new();
-    for (call_index, call_outputs) in calls.into_iter().enumerate() {
-        let call_item = SafeInt::from_usize(call_index);
-        if joined.len() < call_outputs.len() {
-            joined.resize_with(call_outputs.len(), Vec::new);
-        }
-        for (joined_output, call_output) in joined.iter_mut().zip(call_outputs) {
-            joined_output.extend(call_output.into_iter().map(|mut item| {
-                item.paired_item = Some(lineage_at(item.paired_item.take(), call_item));
-                item
-            }));
-        }
+/// Appends one call's outputs by handle, pairing each result with the input item the call saw.
+pub(crate) fn append_item_outputs(
+    joined: &mut Vec<Vec<WorkflowItem>>,
+    call_outputs: Vec<Vec<WorkflowItem>>,
+    call_index: usize,
+) {
+    if joined.len() < call_outputs.len() {
+        joined.resize_with(call_outputs.len(), Vec::new);
     }
-    joined
+    for (joined_output, call_output) in joined.iter_mut().zip(call_outputs) {
+        joined_output.extend(call_output.into_iter().map(|mut item| {
+            item.paired_item = Some(lineage_at(call_index));
+            item
+        }));
+    }
 }
 
 /// Fills the lineage of every output item whose `pairedItem` is unset, where it can only be one
@@ -127,10 +115,7 @@ fn fill_paired_items(main_input_lengths: &[usize], outputs: &mut [Vec<WorkflowIt
         for (position, item) in output.iter_mut().enumerate() {
             if item.paired_item.is_none() {
                 let source = if is_single_item { 0 } else { position };
-                item.paired_item = Some(WorkflowPairedItems::One(WorkflowPairedItem {
-                    item: SafeInt::from_usize(source),
-                    input: None,
-                }));
+                item.paired_item = Some(lineage_at(source));
             }
         }
     }
@@ -190,26 +175,10 @@ fn pinned_item(pinned: WorkflowPinnedItem) -> WorkflowItem {
     }
 }
 
-/// `lineage` with every entry pointing at input item `call_item`, its input kept; an unset one
-/// becomes that item alone.
-fn lineage_at(lineage: Option<WorkflowPairedItems>, call_item: SafeInt<0>) -> WorkflowPairedItems {
-    match lineage {
-        None => WorkflowPairedItems::One(WorkflowPairedItem {
-            item: call_item,
-            input: None,
-        }),
-        Some(WorkflowPairedItems::One(entry)) => WorkflowPairedItems::One(WorkflowPairedItem {
-            item: call_item,
-            ..entry
-        }),
-        Some(WorkflowPairedItems::Many(entries)) => WorkflowPairedItems::Many(
-            entries
-                .into_iter()
-                .map(|entry| WorkflowPairedItem {
-                    item: call_item,
-                    ..entry
-                })
-                .collect(),
-        ),
-    }
+/// An output's link to item `index` of a step's single main input.
+pub(crate) fn lineage_at(index: usize) -> WorkflowPairedItems {
+    WorkflowPairedItems::One(WorkflowPairedItem {
+        item: SafeInt::from_usize(index),
+        input: None,
+    })
 }

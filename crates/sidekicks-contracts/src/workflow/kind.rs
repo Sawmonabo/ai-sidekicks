@@ -22,6 +22,7 @@ use crate::wire::record::{JsonRecord, Record};
 use crate::wire::text::NonEmptyText;
 use crate::wire::{AnyValue, named_scalar};
 use crate::workflow::definition::document::WorkflowNodeKindId;
+use crate::workflow::definition::expression_template::CODE_KIND;
 use crate::workflow::definition::params::is_condition_met;
 
 /// The key of a workflow's Notify step's kind.
@@ -60,7 +61,7 @@ pub const WORKFLOW_NODE_KIND_NAMES: &[(&str, &str)] = &[
     ("developer.mcpTool", "MCP tool"),
     ("developer.callbackTool", "App tool"),
     ("developer.repoDiff", "Read a repo diff"),
-    ("developer.code", "Code"),
+    (CODE_KIND, "Code"),
     ("flow.if", "If"),
     ("flow.switch", "Switch"),
     ("flow.loopItems", "Loop over items"),
@@ -474,14 +475,15 @@ pub struct WorkflowNodeKindSpec {
     pub outputs_derive_from_params: bool,
     /// The parameters.
     pub params: Vec<WorkflowParamSpec>,
-    /// Whether the kind runs once per item rather than once over all of them.
+    /// When the kind runs once per item. Omit for a single call, use an empty record for
+    /// every item, or specify a condition as for a parameter's `showWhen`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "bool")]
-    pub per_item: Option<bool>,
+    #[schemars(with = "Record<String, Vec<AnyValue>>")]
+    pub per_item: Option<Record<String, Vec<AnyValue>>>,
     /// What a run of the kind can do.
     #[serde(
         default,
@@ -493,6 +495,13 @@ pub struct WorkflowNodeKindSpec {
 }
 
 impl WorkflowNodeKindSpec {
+    /// Whether this node runs separately for each item of its one main input.
+    pub fn runs_per_item(&self, params: &JsonRecord) -> bool {
+        self.per_item
+            .as_ref()
+            .is_some_and(|condition| self.meets_condition(condition, params))
+    }
+
     /// Whether a run of the kind needs a project's repository; false for a kind with no
     /// capabilities.
     pub fn needs_repository(&self) -> bool {
@@ -507,13 +516,19 @@ impl WorkflowNodeKindSpec {
         self.capabilities
             .as_ref()
             .and_then(|capabilities| capabilities.sandbox.as_ref())
-            .is_some_and(|sandbox| {
-                is_condition_met(
-                    sandbox,
-                    |param_id| params.as_map().get(param_id).map(|value| &value.0),
-                    &self.params,
-                )
-            })
+            .is_some_and(|condition| self.meets_condition(condition, params))
+    }
+
+    fn meets_condition(
+        &self,
+        condition: &Record<String, Vec<AnyValue>>,
+        params: &JsonRecord,
+    ) -> bool {
+        is_condition_met(
+            condition,
+            |param_id| params.as_map().get(param_id).map(|value| &value.0),
+            &self.params,
+        )
     }
 
     /// The id of the kind's first top-level `project` leaf, which on a trigger kind is its

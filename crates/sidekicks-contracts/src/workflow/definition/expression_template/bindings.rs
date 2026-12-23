@@ -55,16 +55,6 @@ fn reads_a_label(name: &str) -> bool {
     is_item_reader_name(name) || name == PARAMS_BINDING
 }
 
-/// The kind whose program is literal source, including strings that look like expressions.
-pub const CODE_KIND: &str = "developer.code";
-/// The program's parameter.
-pub const CODE_PARAM: &str = "code";
-
-/// Whether a Code parameter controls the interpreter, its source or its admission budget.
-pub fn is_literal_param(name: &str) -> bool {
-    matches!(name, CODE_PARAM | "tier" | "language" | "memoryMiB")
-}
-
 /// Visit only literal label arguments, leaving computed labels to the evaluator. The key
 /// identifies one expression part and label without duplicating the source in the document.
 pub fn visit_node_references<T>(

@@ -58,7 +58,7 @@ pub(super) fn item_spec(
         "description": description, "icon": icon,
         "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
         "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-        "outputsDeriveFromParams": false, "perItem": true,
+        "outputsDeriveFromParams": false, "perItem": {},
         "capabilities": {
             "cancelable": true, "resumable": false, "sideEffects": effects,
             "repository": false

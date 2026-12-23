@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::workflow::definition::expression_template::bindings::CODE_KIND;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use tokio_util::sync::CancellationToken;
 
@@ -82,11 +81,14 @@ impl StepDispatch {
                 return Err(StepFailure::Failed(Box::new(refusal.into())));
             }
         };
-        let is_code = kind.spec.kind.0.as_str() == CODE_KIND;
-        let (params, templates) = StepParams::read(&node.params, kind.shell_line_param, is_code)
-            .map_err(|refusal| {
-                StepFailure::Failed(Box::new(uncoded_step_error(refusal.to_string())))
-            })?;
+        let (params, templates) = StepParams::read(
+            &node.params,
+            kind.shell_line_param,
+            kind.spec.kind.0.as_str(),
+        )
+        .map_err(|refusal| {
+            StepFailure::Failed(Box::new(uncoded_step_error(refusal.to_string())))
+        })?;
         let expressions = if templates.is_empty() {
             None
         } else {

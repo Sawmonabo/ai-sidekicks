@@ -123,6 +123,8 @@ workflow_definition_findings! {
     EdgeDuplicate,
     /// A required parameter left empty or an app tool outside the machine's callback catalog.
     ParamMissing,
+    /// A literal parameter outside its declared choices or allowed range.
+    ParamInvalid,
     /// An expression naming a node the document does not hold.
     ExpressionUnknownNode,
     /// An expression using a regular expression feature the engine does not run.
@@ -234,7 +236,7 @@ pub struct WorkflowConnectionCheckInput {
     pub trigger: Option<WorkflowTriggerNode>,
     /// The other nodes.
     pub nodes: Vec<WorkflowNode>,
-    /// The document's edges; on a reconnect, without the edge being moved.
+    /// The document's edges. A reconnect replaces the edge with the same id.
     pub edges: Vec<WorkflowEdge>,
     /// The connection being drawn, with the id the page will store it under.
     pub edge: WorkflowEdge,

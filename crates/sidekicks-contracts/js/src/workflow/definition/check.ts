@@ -168,6 +168,11 @@ export function checkWorkflowConnection(
   ) as WorkflowDefinitionFinding[];
 }
 
+/** Whether this field keeps literal text even when it looks like an expression. */
+export function isWorkflowLiteralParam(kind: string, id: string): boolean {
+  return callModule(() => workflowCheckModule.is_literal_param(kind, id));
+}
+
 /**
  * Each parameter value a node's kind refuses, empty when every value is accepted. Throws as
  * `checkWorkflowGraph` does.

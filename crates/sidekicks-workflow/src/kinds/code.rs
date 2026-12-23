@@ -5,12 +5,16 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use garde::Validate as _;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
-use sidekicks_contracts::workflow::definition::expression_template::bindings::{
-    CODE_KIND, CODE_PARAM,
+use sidekicks_contracts::workflow::definition::expression_template::{
+    CODE_KIND, CODE_MODE_PARAM, CODE_PARAM,
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::definition::params::{
+    DEFAULT_CODE_MEMORY_MIB, code_budget_bytes,
+};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use super::step_context::{StepContext, read_step_timeout};
@@ -24,8 +28,12 @@ use crate::packages::CodePackages;
 pub(crate) mod full;
 pub(crate) mod quick;
 
-const DEFAULT_MEMORY_MIB: u64 = 256;
-const MEBIBYTE: u64 = 1024 * 1024;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RunMode {
+    AllItems,
+    PerItem,
+}
 
 /// One full-tier source file and the interpreter it uses.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +63,7 @@ pub(crate) fn kind(packages: Arc<CodePackages>, pool: Arc<DatabaseReadPool>) -> 
             { "type": "tool", "id": "outputs/tool/0", "label": "Tool" }
         ],
         "outputsDeriveFromParams": false,
+        "perItem": { (CODE_MODE_PARAM): [RunMode::PerItem] },
         "capabilities": {
             "cancelable": true, "resumable": false, "sideEffects": "local", "repository": false,
             "sandbox": { "tier": ["full"] }
@@ -65,6 +74,11 @@ pub(crate) fn kind(packages: Arc<CodePackages>, pool: Arc<DatabaseReadPool>) -> 
                 { "value": "quick", "label": "Quick" },
                 { "value": "full", "label": "Full" }
               ] },
+            { "id": CODE_MODE_PARAM, "label": "Runs", "type": "select",
+              "default": RunMode::AllItems, "options": [
+                { "value": RunMode::AllItems, "label": "Once for all items" },
+                { "value": RunMode::PerItem, "label": "Once per item" }
+              ] },
             { "id": "language", "label": "Language", "type": "select",
               "default": "javascript", "showWhen": { "tier": ["full"] },
               "options": [
@@ -73,15 +87,16 @@ pub(crate) fn kind(packages: Arc<CodePackages>, pool: Arc<DatabaseReadPool>) -> 
                 { "value": "python", "label": "Python" }
               ] },
             { "id": CODE_PARAM, "label": "Code", "type": "text", "required": true,
-              "help": concat!("Quick returns items in JavaScript. Full reads and writes a JSON ",
-                  "array of items on standard input and output.") },
+              "help": concat!("Quick reads the items array in JavaScript and returns an array. ",
+                  "Full reads and writes JSON arrays on standard input and output. ",
+                  "Once per item gives each call a single-item array.") },
             { "id": "memoryMiB", "label": "Memory (MiB)", "type": "number",
-              "default": DEFAULT_MEMORY_MIB, "showWhen": { "tier": ["quick"] } },
+              "default": DEFAULT_CODE_MEMORY_MIB, "showWhen": { "tier": ["quick"] } },
             { "id": "credential", "label": "Credential", "type": "secret", "sensitive": true,
               "help": "Available to the program as SIDEKICKS_CREDENTIAL.",
               "showWhen": { "tier": ["full"] } },
-            { "id": "timeoutMs", "label": "Timeout", "type": "number",
-              "help": "Milliseconds. Leave empty for no timeout." }
+            { "id": "timeoutMs", "label": "Timeout (ms)", "type": "number",
+              "help": "Empty means no limit." }
         ]
     });
     NodeKind {
@@ -112,7 +127,7 @@ impl NodeExecutor for Code {
                 .unwrap_or("quick")
             {
                 "quick" => {
-                    let budget = budget_bytes(params.get("memoryMiB"))
+                    let budget = code_budget_bytes(params.get("memoryMiB"))
                         .ok_or_else(|| failed("Memory must be a positive whole number of MiB."))?;
                     quick::run(context, source.to_owned(), items, budget, timeout).await?
                 }
@@ -133,7 +148,7 @@ impl NodeExecutor for Code {
                 runtime: program.runtime,
             }
         } else {
-            let budget_bytes = budget_bytes(node_param(node, "memoryMiB")).unwrap_or_default();
+            let budget_bytes = code_budget_bytes(node_param(node, "memoryMiB")).unwrap_or_default();
             StepAdmissionShape::QuickCode {
                 budget_bytes,
                 output_max_bytes: budget_bytes,
@@ -176,13 +191,6 @@ impl<'a> Program<'a> {
 
 fn node_param<'a>(node: &'a WorkflowNode, key: &str) -> Option<&'a Value> {
     node.params.as_map().get(key).map(|value| &value.0)
-}
-
-fn budget_bytes(value: Option<&Value>) -> Option<u64> {
-    value
-        .map_or(Some(DEFAULT_MEMORY_MIB), Value::as_u64)?
-        .checked_mul(MEBIBYTE)
-        .filter(|bytes| *bytes > 0)
 }
 
 fn checked_output(

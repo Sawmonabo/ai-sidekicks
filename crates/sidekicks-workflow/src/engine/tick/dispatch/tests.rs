@@ -119,13 +119,12 @@ async fn a_canceled_step_settles_once_its_executor_returns(#[case] is_receiver_d
     assert_eq!(next_report(&mut received, &step).await, None);
 }
 
-/// A step's output items reach the tick with the run's secret masked wherever they carry it: in
-/// their data at any depth, in a member name and in an item's failure. Mutation: settle the
-/// executor's outputs unscrubbed.
+/// Each call's output reaches the tick paired with its input and masked, including member names,
+/// nested data and errors.
 #[tokio::test]
 async fn a_steps_outputs_reach_the_tick_masked() {
     let probe = Arc::new(ExecutorProbe::default());
-    let node = test_node(&json!({}));
+    let node = test_node(&json!({ "params": { "mode": "perItem" } }));
     let mut scope = test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]);
     scope.redaction = Arc::new(RunRedaction::new(&[SecretString::from(SECRET)]));
 
@@ -136,11 +135,11 @@ async fn a_steps_outputs_reach_the_tick_masked() {
             Script::OutputSecret,
             StepAdmissionNeed::Unweighed,
             &probe,
-            false,
+            true,
         )],
     );
     let scope = Arc::new(scope);
-    let ready = test_ready_step(&scope, &node, vec![vec![json!({})]]);
+    let ready = test_ready_step(&scope, &node, vec![vec![json!({}), json!({})]]);
     let step = ready.step.clone();
     let _dispatched = dispatch.dispatch(&scope, &test_run_snapshot(&node), vec![ready]);
     drop(dispatch);
@@ -149,7 +148,9 @@ async fn a_steps_outputs_reach_the_tick_masked() {
         settlement = Some(report);
     }
     let settlement = settlement.expect("the step settled");
-    assert!(settlement.get("completed").is_some(), "{settlement}");
+    let items = &settlement["completed"]["outputs"][0];
+    assert_eq!(items[0]["pairedItem"]["item"], 0);
+    assert_eq!(items[1]["pairedItem"]["item"], 1);
     assert_masked(&settlement);
 }
 
@@ -222,13 +223,13 @@ pub(super) fn assert_masked(settlement: &Value) {
 }
 
 /// The kind `test.step` at version 1, one main input and output and a sensitive `token` param,
-/// run once per item when `is_per_item`, its executor following `script` and its steps needing
+/// supporting a Runs selector when `has_item_mode`, its executor following `script` and needing
 /// `need` from the memory gate.
 pub(super) fn scripted_kind(
     script: Script,
     need: StepAdmissionNeed,
     probe: &Arc<ExecutorProbe>,
-    is_per_item: bool,
+    has_item_mode: bool,
 ) -> NodeKind {
     let mut spec = json!({
         "kind": "test.step", "version": 1, "category": "developer",
@@ -238,8 +239,8 @@ pub(super) fn scripted_kind(
         "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
         "params": [{ "id": "token", "label": "Token", "type": "string", "sensitive": true }],
     });
-    if is_per_item {
-        spec["perItem"] = json!(true);
+    if has_item_mode {
+        spec["perItem"] = json!({ "mode": ["perItem"] });
     }
     test_kind(
         spec,

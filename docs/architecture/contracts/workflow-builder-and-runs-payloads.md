@@ -496,8 +496,9 @@ interface WorkflowNodeKindSpec {
   inputsDeriveFromParams: boolean;
   outputsDeriveFromParams: boolean;
   params: WorkflowParamSpec[];
-  // True where the kind runs once per item rather than once over all of them.
-  perItem?: boolean;
+  // Omit for one call on the entire input. An empty object runs once per item.
+  // A condition uses showWhen rules, including defaults for omitted parameters.
+  perItem?: Record<string, unknown[]>;
   capabilities?: {
     cancelable: boolean;
     resumable: boolean;

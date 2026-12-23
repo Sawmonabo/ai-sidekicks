@@ -61,6 +61,7 @@ it("refuses an unreached node through the built module", () => {
 
 it("starts a new instance after a trap, so the next call answers", () => {
   const input = {
+    kind: "agent.run",
     params: { prompt: "secret://shared/mail" },
     specs: [{ id: "prompt", label: "Prompt", type: "text" as const }],
   };

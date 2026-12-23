@@ -335,7 +335,7 @@ impl NodeKindTable {
         for kind in kinds {
             let is_one_main_input =
                 kind.spec.inputs.as_slice().len() == 1 && main_input_count(&kind.spec) == 1;
-            if kind.spec.per_item == Some(true) && !is_one_main_input {
+            if kind.spec.per_item.is_some() && !is_one_main_input {
                 return Err(NodeKindTableError::PerItemInputs {
                     kind: kind.spec.kind,
                     version: kind.spec.version,

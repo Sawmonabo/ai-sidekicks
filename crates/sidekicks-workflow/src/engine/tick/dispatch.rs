@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::admission::{GateEntryOrder, GateWaitEnd, SiblingEntry, send, wait_at_gate};
 use super::node_settings::{
-    execute_once_inputs, main_input_lengths, pinned_outputs, shape_outputs,
+    execute_once_inputs, lineage_at, main_input_lengths, pinned_outputs, shape_outputs,
 };
 use super::{ReadyStep, RunScope, RunSnapshot, StepReport, StepReportKind, StepSettlement};
 use crate::engine::event_record::{EngineFault, EngineRecorder, RunEngineRecord};
@@ -77,11 +77,16 @@ pub(crate) struct DispatchedStep {
     pub(crate) reports: Vec<StepReport>,
 }
 
-fn admission_work(
+fn prepare_program_admission(
     shape: StepAdmissionShape,
     node_key: WorkflowNodeKey,
-    inputs: &[Vec<WorkflowItem>],
+    inputs: &mut [Vec<WorkflowItem>],
 ) -> serde_json::Result<StepAdmissionWork> {
+    // A program may filter or reorder its input. Replace the previous step's links with
+    // positions in this input before measuring the JSON the program will receive.
+    for (index, item) in inputs.iter_mut().flatten().enumerate() {
+        item.paired_item = Some(lineage_at(index));
+    }
     Ok(match shape {
         StepAdmissionShape::Script { runtime } => StepAdmissionWork::Script { runtime, node_key },
         StepAdmissionShape::QuickCode {
@@ -314,7 +319,7 @@ impl StepDispatch {
         self,
         scope: Arc<RunScope>,
         snapshot: RunSnapshot,
-        ready: ReadyStep,
+        mut ready: ReadyStep,
         entry: SiblingEntry,
         cancel: CancellationToken,
         shape: StepAdmissionShape,
@@ -338,7 +343,7 @@ impl StepDispatch {
             }
         };
         let node_key = WorkflowNodeKey::new(scope.workflow_id, &node.id);
-        let work = match admission_work(shape, node_key, &ready.inputs) {
+        let work = match prepare_program_admission(shape, node_key, &mut ready.inputs) {
             Ok(work) => work,
             Err(error) => {
                 drop(entry);

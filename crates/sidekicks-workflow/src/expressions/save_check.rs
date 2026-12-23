@@ -13,12 +13,12 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowNodeId, pick_workflow_document_hashed_body,
 };
 use sidekicks_contracts::workflow::definition::expression_template::bindings::{
-    CODE_KIND, NodeReferences, is_item_reader_name, is_literal_param,
+    NodeReferences, is_item_reader_name,
 };
 use sidekicks_contracts::workflow::definition::expression_template::param_strings::walk_param_strings;
 use sidekicks_contracts::workflow::definition::expression_template::syntax_tree::find_in_syntax_tree;
 use sidekicks_contracts::workflow::definition::expression_template::{
-    TemplateError, TemplatePart, TemplateText, read_template,
+    TemplateError, TemplatePart, TemplateText, is_literal_param, read_template,
 };
 use sidekicks_contracts::workflow::definition::refusals::WorkflowDefinitionFinding;
 use sidekicks_policy::shell_commands::fills::{CommandLineFills, RefusedFill};
@@ -128,7 +128,7 @@ impl NodeExpressions {
         labels: &HashMap<&str, &WorkflowNodeId>,
     ) {
         let Ok(()) = walk_param_strings(&node.params, |path, text| {
-            if node.kind.0.as_str() == CODE_KIND && is_literal_param(&path.param) {
+            if is_literal_param(node.kind.0.as_str(), &path.param) {
                 return Ok(());
             }
             match read_template(text) {

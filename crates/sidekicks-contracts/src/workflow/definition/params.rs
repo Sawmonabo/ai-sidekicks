@@ -19,9 +19,9 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::AnyValue;
 use crate::wire::record::Record;
 use crate::wire::text::is_ecmascript_whitespace;
-use crate::workflow::definition::document::WorkflowToolBinding;
+use crate::workflow::definition::document::{WorkflowNodeKindId, WorkflowToolBinding};
 use crate::workflow::definition::expression_template::{
-    TemplateError, TemplatePart, TemplateText, read_template,
+    TemplateError, TemplatePart, TemplateText, is_literal_param, read_template,
 };
 use crate::workflow::definition::refusals::WorkflowDefinitionRule;
 use crate::workflow::kind::{
@@ -31,6 +31,17 @@ use crate::workflow::secret::WorkflowSecretReference;
 
 /// What every secret reference starts with.
 const SECRET_SCHEME: &str = "secret://";
+
+/// The initial memory limit the Quick interpreter requests, in MiB.
+pub const DEFAULT_CODE_MEMORY_MIB: u64 = 256;
+
+/// The bytes to reserve for a Quick program, or None for a zero, invalid or overflowing limit.
+pub fn code_budget_bytes(value: Option<&Value>) -> Option<u64> {
+    value
+        .map_or(Some(DEFAULT_CODE_MEMORY_MIB), Value::as_u64)?
+        .checked_mul(1024 * 1024)
+        .filter(|bytes| *bytes > 0)
+}
 
 /// One parameter value the check refused. `path` is the value's place, its parameter's id first
 /// (`["headers", 0, "token"]` inside a repeating collection, `["tool", "approvalMode"]` for a
@@ -43,7 +54,7 @@ pub struct WorkflowParamIssue {
     pub path: Vec<IssuePathSegment>,
     /// The fault.
     pub message: String,
-    /// The finding the save raises for the value: `paramMissing`, `unknownKey`,
+    /// The finding the save raises for the value: `paramInvalid`, `paramMissing`, `unknownKey`,
     /// `secretOutsideSensitiveField` or `secretInExpression`; absent for a reference, a tool
     /// binding or a collection that does not read as one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +67,8 @@ pub struct WorkflowParamIssue {
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkflowNodeParamsCheckInput {
+    /// The node kind that determines which parameters are literal.
+    pub kind: WorkflowNodeKindId,
     /// The node's parameters by id.
     #[serde(deserialize_with = "crate::wire::record::prototype_free")]
     #[schemars(extend("propertyNames" = crate::wire::record::prototype_free_names()))]
@@ -88,12 +101,13 @@ pub struct WorkflowConditionCheckInput {
 /// the kind does not list. The daemon supplies `offers_callback` to check app tool names against
 /// the machine's catalog.
 pub fn check_workflow_node_params(
+    kind: &str,
     params: &Map<String, Value>,
     specs: &[WorkflowParamSpec],
     offers_callback: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<WorkflowParamIssue> {
     let mut issues = Vec::new();
-    check_field_list(params, specs, &[], offers_callback, &mut issues);
+    check_field_list(params, specs, &[], Some(kind), offers_callback, &mut issues);
     issues
 }
 
@@ -110,6 +124,7 @@ fn check_field_list(
     values: &Map<String, Value>,
     specs: &[WorkflowParamSpec],
     path_prefix: &[IssuePathSegment],
+    kind: Option<&str>,
     offers_callback: Option<&dyn Fn(&str) -> bool>,
     issues: &mut Vec<WorkflowParamIssue>,
 ) {
@@ -132,7 +147,11 @@ fn check_field_list(
                     }
                 }
                 if let Some(value) = value {
-                    check_leaf(leaf, value, &place, offers_callback, issues);
+                    if kind.is_some_and(|kind| is_literal_param(kind, leaf.id.0.as_str())) {
+                        check_literal(leaf, value, &place, issues);
+                    } else {
+                        check_leaf(leaf, value, &place, offers_callback, issues);
+                    }
                 }
             }
             WorkflowParamSpec::Collection(collection) => {
@@ -205,6 +224,47 @@ fn is_left_empty(value: Option<&Value>) -> bool {
         Some(Value::Array(entries)) => entries.is_empty(),
         Some(Value::Bool(_) | Value::Number(_) | Value::Object(_)) => false,
     }
+}
+
+// Program text retains even a leading equals sign. Admission settings must be known before
+// any item is available to an expression.
+fn check_literal(
+    spec: &WorkflowLeafParamSpec,
+    value: &Value,
+    place: &[IssuePathSegment],
+    issues: &mut Vec<WorkflowParamIssue>,
+) {
+    let message = match spec.param_type {
+        WorkflowParamType::Select => {
+            if spec
+                .options
+                .iter()
+                .flatten()
+                .any(|choice| choice.value.0 == *value)
+            {
+                return;
+            }
+            "Choose a value from the list."
+        }
+        WorkflowParamType::Number => {
+            if code_budget_bytes(Some(value)).is_some() {
+                return;
+            }
+            "Enter a positive whole number of MiB within the memory limit."
+        }
+        _ => {
+            if let Some(text) = value.as_str() {
+                check_secret_literal(text, false, place, issues);
+                return;
+            }
+            "Enter the program as text."
+        }
+    };
+    issues.push(WorkflowParamIssue {
+        path: place.to_vec(),
+        message: message.to_owned(),
+        rule: Some(WorkflowDefinitionRule::ParamInvalid),
+    });
 }
 
 fn check_leaf(
@@ -449,6 +509,7 @@ fn check_collection(
                             fields,
                             &spec.fields,
                             &entry_place,
+                            None,
                             offers_callback,
                             issues,
                         );
@@ -467,10 +528,17 @@ fn check_collection(
     } else {
         match value {
             Some(Value::Object(fields)) => {
-                check_field_list(fields, &spec.fields, place, offers_callback, issues);
+                check_field_list(fields, &spec.fields, place, None, offers_callback, issues);
             }
             None | Some(Value::Null) => {
-                check_field_list(&Map::new(), &spec.fields, place, offers_callback, issues);
+                check_field_list(
+                    &Map::new(),
+                    &spec.fields,
+                    place,
+                    None,
+                    offers_callback,
+                    issues,
+                );
             }
             Some(_) => issues.push(not_a_record_issue(place.to_vec())),
         }
@@ -563,7 +631,7 @@ mod tests {
         #[case] expected: &[(Value, &str)],
     ) {
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs(), None);
+        let issues = check_workflow_node_params("test.run", params, &specs(), None);
         assert_eq!(issues.len(), expected.len(), "{issues:?}");
         for (issue, (path, message)) in issues.iter().zip(expected) {
             assert_eq!(path_of(issue), *path, "{issue:?}");
@@ -590,7 +658,7 @@ mod tests {
     ) {
         let params = params.as_object().expect("the params are an object");
         assert_eq!(
-            check_workflow_node_params(params, &specs(), None),
+            check_workflow_node_params("test.run", params, &specs(), None),
             vec![WorkflowParamIssue {
                 path: serde_json::from_value(path).expect("the path reads"),
                 message: "No expression resolves a secret.".to_owned(),
@@ -609,7 +677,7 @@ mod tests {
         specs: &[WorkflowParamSpec],
     ) -> Vec<(Value, WorkflowDefinitionRule)> {
         let params = params.as_object().expect("the params are an object");
-        check_workflow_node_params(params, specs, None)
+        check_workflow_node_params("test.run", params, specs, None)
             .iter()
             .filter_map(|issue| issue.rule.map(|rule| (path_of(issue), rule)))
             .collect()
@@ -693,7 +761,7 @@ mod tests {
         ]))
         .expect("the specs read");
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs, None);
+        let issues = check_workflow_node_params("test.run", params, &specs, None);
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(path_of(&issues[0]), path, "{issues:?}");
         assert_eq!(issues[0].rule, None, "{issues:?}");
@@ -705,7 +773,7 @@ mod tests {
     fn a_number_in_a_secret_param_is_refused_without_its_digits() {
         let params = json!({ "headers": [{ "token": 48_213_377 }] });
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs(), None);
+        let issues = check_workflow_node_params("test.run", params, &specs(), None);
         assert_eq!(issues.len(), 1, "{issues:?}");
         let issue = &issues[0];
         assert_eq!(path_of(issue), json!(["headers", 0, "token"]));
@@ -746,7 +814,7 @@ mod tests {
         ]))
         .expect("the specs read");
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs, None);
+        let issues = check_workflow_node_params("test.run", params, &specs, None);
         assert_eq!(issues.len(), 1, "{issues:?}");
         let issue = &issues[0];
         assert_eq!(path_of(issue), path, "{issue:?}");

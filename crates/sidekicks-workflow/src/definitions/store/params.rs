@@ -42,7 +42,9 @@ pub(super) fn check_node_params(
         .collect();
     let mut rules: Vec<WorkflowDefinitionRule> = Vec::new();
     let mut bindings: Vec<(Vec<IssuePathSegment>, &Value)> = Vec::new();
-    for issue in check_workflow_node_params(&params, specs, Some(offers_callback)) {
+    for issue in
+        check_workflow_node_params(node.kind.0.as_str(), &params, specs, Some(offers_callback))
+    {
         match issue.rule {
             Some(rule) => {
                 if !rules.contains(&rule) {

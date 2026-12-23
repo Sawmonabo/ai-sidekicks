@@ -12,6 +12,23 @@ pub mod param_strings;
 #[cfg(feature = "workflow-expressions")]
 pub mod syntax_tree;
 
+/// The kind whose program is literal source, including strings that look like expressions.
+pub const CODE_KIND: &str = "developer.code";
+/// The program's parameter.
+pub const CODE_PARAM: &str = "code";
+/// The choice between passing all items and one item at a time.
+pub const CODE_MODE_PARAM: &str = "mode";
+
+/// Whether the field must keep its literal value from editing through admission and launch.
+#[cfg_attr(feature = "workflow-check-wasm", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn is_literal_param(kind: &str, name: &str) -> bool {
+    kind == CODE_KIND
+        && matches!(
+            name,
+            CODE_PARAM | CODE_MODE_PARAM | "tier" | "language" | "memoryMiB"
+        )
+}
+
 /// What opens a part.
 const PART_OPEN: &str = "{{";
 

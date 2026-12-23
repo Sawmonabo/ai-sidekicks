@@ -19,12 +19,11 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowVersionId;
-use sidekicks_contracts::workflow::definition::expression_template::bindings::is_literal_param;
 use sidekicks_contracts::workflow::definition::expression_template::param_strings::{
     ParamPath, ParamPathSegment, walk_param_strings,
 };
 use sidekicks_contracts::workflow::definition::expression_template::{
-    TemplateError, TemplatePart, TemplateText, read_template,
+    TemplateError, TemplatePart, TemplateText, is_literal_param, read_template,
 };
 use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepTimedOutCause, WorkflowStepTimedOutDetails,
@@ -127,7 +126,7 @@ impl StepParams {
     pub(crate) fn read(
         params: &JsonRecord,
         shell_line: Option<&str>,
-        is_code: bool,
+        kind: &str,
     ) -> Result<(Self, Vec<ParamTemplate>), StepParamsError> {
         let mut base: Map<String, Value> = params
             .as_map()
@@ -138,7 +137,7 @@ impl StepParams {
         let mut templates = Vec::new();
         let mut fills = Vec::new();
         walk_param_strings(params, |path, text| {
-            if is_code && is_literal_param(&path.param) {
+            if is_literal_param(kind, &path.param) {
                 return Ok(());
             }
             let template = read_template(text);
@@ -799,7 +798,7 @@ pub(crate) fn test_step_context(
     };
 
     let (params, _templates) =
-        StepParams::read(params, None, false).expect("the test's params read");
+        StepParams::read(params, None, "test.run").expect("the test's params read");
     let ports = crate::engine::ports::refusing_engine_ports();
     StepContext::new(StepContextParts {
         page: Arc::new(crate::engine::ports::RefusingPorts),
