@@ -7,21 +7,18 @@ use std::sync::Arc;
 use futures::{FutureExt as _, future::BoxFuture};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
     McpNativeSignIn, NoPersonServerEntry, ProviderSignInTakeoverRequest,
 };
 use sidekicks_provider::driver::mcp_server::address::names_server_at;
-use sidekicks_provider::driver::mcp_server::read::binding_distribution;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 
 use super::{CodexServerEntryReader, run_login};
 use crate::config_read::read_codex_config;
 use crate::lifecycle::CodexDriver;
 use crate::lifecycle::naming::compose_quiet_thread_config;
-use crate::mcp::codex_binding_folder;
 use crate::mcp::config::attribution::PLUGINS_KEY;
 use crate::mcp::config::plugins::server_entries;
 use crate::mcp::config::server_entry::{CodexServerTransport, URL_MEMBER};
@@ -37,12 +34,9 @@ impl McpNativeSignIn for CodexDriver {
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
             let account = request.provider_account_id.clone();
-            let place = binding_distribution(&request.binding)
-                .cloned()
-                .map(Place::Wsl);
             let guest = self
                 .registry
-                .account_guest(place.as_ref(), Some(&account))
+                .mcp_guest(&request.binding, Some(&account))
                 .await?;
             self.registry
                 .read_on_account_home(&account, guest.as_ref(), |service| async move {
@@ -69,10 +63,9 @@ impl McpNativeSignIn for CodexDriver {
         binding: McpServerBindingRef,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            let place = binding_distribution(&binding).cloned().map(Place::Wsl);
             let guest = self
                 .registry
-                .account_guest(place.as_ref(), Some(&provider_account_id))
+                .mcp_guest(&binding, Some(&provider_account_id))
                 .await?;
             let service = self
                 .registry
@@ -82,9 +75,10 @@ impl McpNativeSignIn for CodexDriver {
                     guest,
                 )
                 .await?;
-            let folder = codex_binding_folder(&binding, &self.project_rules.home_folder);
+            let folder = self.mcp_folder(&binding, service.dependencies().guest.as_ref());
             let mut reader =
-                CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder);
+                CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
+                    .for_session(service.dependencies().guest.clone());
             let address = reader
                 .read(&binding, Some(&folder))
                 .await?
@@ -119,7 +113,7 @@ impl CodexDriver {
     ) -> Result<(PathBuf, Map<String, Value>), DriverError> {
         let binding = &request.binding;
         let name = binding.server_name().as_str();
-        let folder = codex_binding_folder(binding, &self.project_rules.home_folder);
+        let folder = self.mcp_folder(binding, service.dependencies().guest.as_ref());
         let connection = service.connection()?;
         let mut config = compose_quiet_thread_config(&connection, &folder).await?;
         if config
@@ -171,7 +165,8 @@ impl CodexDriver {
                 [MCP_SERVERS_KEY][name][ENTRY_SWITCH_MEMBER] = Value::Bool(true);
         } else {
             let mut reader =
-                CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder);
+                CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
+                    .for_session(service.dependencies().guest.clone());
             let mut entry = reader
                 .read(binding, request.root_folder.as_deref())
                 .await?

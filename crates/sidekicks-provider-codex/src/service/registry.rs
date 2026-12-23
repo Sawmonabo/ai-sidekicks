@@ -37,7 +37,7 @@ use crate::mcp::inspection::CodexMcpObservations;
 use crate::service::home::{
     CodexConversationHome, CodexHomeKind, CodexServiceHome, CodexServiceKind,
 };
-use crate::service::record::{recorded_home_keys, service_record_folder};
+use crate::service::record::recorded_home_keys;
 use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
 use crate::service::registry::transient::SharedTransients;
 use crate::service::socket_link::{is_listening, point_socket_link_at_service};
@@ -54,6 +54,7 @@ use crate::session::errors::CodexError;
 
 pub(crate) mod account_home_read;
 mod distribution;
+mod scratch;
 pub(crate) use distribution::personal_folder;
 mod kept_joins;
 pub(crate) mod personal_folder;
@@ -257,75 +258,6 @@ impl CodexServiceRegistry {
                 Arc::clone(slot.insert(service))
             }
         }
-    }
-
-    /// Makes an empty scratch home on the preferred installation's disk. The caller stops
-    /// this service and removes the home even on failure. Fails if the home cannot be prepared.
-    pub(crate) async fn capability_read_service(&self) -> Result<Arc<CodexService>, DriverError> {
-        let guest = self.preferred_guest(None).await?;
-        let data = guest.as_ref().map_or_else(
-            || self.dependencies.data_folder.clone(),
-            |guest| guest.host_path(&guest.data),
-        );
-        let codex_home = capability_read_home(&data);
-        remove_capability_read_home(&codex_home).await?;
-        tokio::fs::create_dir_all(&codex_home)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        Ok(self.service_on_own_folder(codex_home, CodexHomeKind::CapabilityRead, guest))
-    }
-
-    /// A service of its own for one MCP server's sign-in, on `codex_home`, a folder of the
-    /// daemon's own the caller made and filled, signed in to no account and never one the
-    /// registry holds; made but not started. The caller stops it and removes the folder whatever
-    /// the sign-in's outcome.
-    pub(crate) fn mcp_sign_in_service(&self, codex_home: PathBuf) -> Arc<CodexService> {
-        self.service_on_own_folder(codex_home, CodexHomeKind::McpSignIn, None)
-    }
-
-    /// The folder under the data folder of the lasting services' records.
-    pub(crate) fn service_record_folder(&self) -> PathBuf {
-        service_record_folder(&self.dependencies.data_folder)
-    }
-
-    /// The folder under the data folder each MCP sign-in's own folder is made in.
-    pub(crate) fn mcp_sign_in_folder(&self) -> PathBuf {
-        self.dependencies.data_folder.join(CODEX_MCP_SIGN_IN_FOLDER)
-    }
-
-    // A service of the daemon's own kind on `codex_home`, one of the daemon's own folders of
-    // `kind`, listening on that folder's own socket with the switches of that kind.
-    fn service_on_own_folder(
-        &self,
-        codex_home: PathBuf,
-        kind: CodexHomeKind,
-        guest: Option<Arc<GuestHome>>,
-    ) -> Arc<CodexService> {
-        let (home_socket, dependencies) = if let Some(guest) = guest {
-            let local = PathBuf::from(sidekicks_platforms::wsl::process_path(&codex_home));
-            let socket =
-                sidekicks_platforms::PathRules::NATIVE.posix_form(&home_socket_path(&local));
-            (
-                PathBuf::from(socket),
-                self.distribution_dependencies(guest, local, None),
-            )
-        } else {
-            (
-                home_socket_path(&codex_home),
-                Arc::clone(&self.dependencies),
-            )
-        };
-        let config_overrides = home_config_overrides(&kind);
-        CodexService::new(
-            CodexServiceHome { codex_home, kind },
-            CodexServiceSocket {
-                path: home_socket.clone(),
-                home_socket,
-            },
-            CodexServiceKind::Account,
-            dependencies,
-            config_overrides,
-        )
     }
 
     /// Retires every service using this account, including replacements and switching services

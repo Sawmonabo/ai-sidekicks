@@ -385,6 +385,7 @@ mod tests {
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::mcp::server::McpServerBindingRef;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
+    use sidekicks_provider::driver::agent_tools::SHELL_ANSWER_CHARACTERS;
     use sidekicks_provider::driver::mcp_server::write::McpServerEntry;
     use sidekicks_provider::driver::session_control::SessionToolServer;
     use sidekicks_provider::port::tool_server_route::{
@@ -699,6 +700,10 @@ mod tests {
             "tool_timeout_sec": 300,
             "tool_input_schema_max_bytes": 5_000,
             "omit_tools_from": ["deferred"],
+            "tools": {
+                "shell_run": { "output_token_limit": SHELL_ANSWER_CHARACTERS },
+                "shell_wait": { "output_token_limit": SHELL_ANSWER_CHARACTERS },
+            },
         })
     }
 

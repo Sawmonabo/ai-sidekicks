@@ -1,7 +1,7 @@
 //! The apps Codex reports for one browser account. Only installed ids participate in
 //! session switches. All calls continue through the provider's own app service.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,7 +44,7 @@ struct InstalledApps {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InstalledApp {
-    id: String,
+    id: McpServerName,
     runtime_name: Option<String>,
     enabled: bool,
 }
@@ -71,12 +71,16 @@ pub(super) async fn read_accounts(
             continue;
         }
         let result = async {
-            let home = registry.resolve_home(account, None).await?;
+            let guest = registry
+                .preferred_guest(Some(account))
+                .await
+                .map_err(CodexError::Driver)?;
+            let home = registry.resolve_home(account, guest.as_ref()).await?;
             if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
                 return Ok(None);
             }
             let response = registry
-                .read_on_account_home(account, None, |service| async move {
+                .read_on_account_home(account, guest.as_ref(), |service| async move {
                     let connection = service.connection()?;
                     let config = read_codex_config::<Value>(&connection, None, true).await?;
                     registry
@@ -174,20 +178,18 @@ async fn account_apps(
     )
     .await?;
     for app in installed.apps {
-        let server_name = McpServerName::new(app.id.clone())
-            .map_err(|_| unreadable_reply(APP_INSTALLED_METHOD))?;
         let binding = McpServerBindingRef::Connector {
             provider: crate::DESCRIPTOR.provider_id(),
             scope_ref: account.clone(),
-            server_name,
+            server_name: app.id.clone(),
         };
-        let metadata = catalog.remove(&app.id);
+        let metadata = catalog.remove(app.id.as_str());
         let display_name = metadata
             .as_ref()
             .map(|row| row.name.clone())
             .or(app.runtime_name);
         let description = metadata.and_then(|row| row.description);
-        let settings = &config[APPS_KEY][&app.id];
+        let settings = &config[APPS_KEY][app.id.as_str()];
         result.declarations.push(McpServerDeclaration {
             display_name,
             description,
@@ -215,7 +217,7 @@ async fn account_apps(
                 McpServerReading::SwitchedOff
             },
             failure_text: None,
-            tools: tools.remove(&app.id).unwrap_or_default(),
+            tools: tools.remove(app.id.as_str()).unwrap_or_default(),
         });
     }
     Ok(result)
@@ -245,7 +247,7 @@ fn tool_defaults(settings: &Value) -> McpServerToolDefaults {
     let mut defaults = McpServerToolDefaults {
         approval_mode: serde_json::from_value(settings[DEFAULT_TOOLS_APPROVAL_MODE_MEMBER].clone())
             .unwrap_or(CODEX_TOOL_APPROVAL_MODE),
-        tool_approval_modes: Default::default(),
+        tool_approval_modes: BTreeMap::new(),
         enabled_tools: (settings["default_tools_enabled"] == false).then(Vec::new),
         disabled_tools: Vec::new(),
     };
@@ -283,13 +285,16 @@ impl CodexLoadedServers {
         let admitted: HashSet<_> = settings
             .tool_servers
             .iter()
-            .filter_map(|server| match &server.binding {
-                McpServerBindingRef::Connector {
+            .filter_map(|server| {
+                let McpServerBindingRef::Connector {
                     scope_ref,
                     server_name,
                     ..
-                } if scope_ref == account && server.is_enabled => Some(server_name),
-                _ => None,
+                } = &server.binding
+                else {
+                    return None;
+                };
+                (scope_ref == account && server.is_enabled).then_some(server_name)
             })
             .collect();
         if admitted.is_empty() {
@@ -298,19 +303,17 @@ impl CodexLoadedServers {
         // Codex enables installed apps by default. Turn off every other app on the actual
         // account, including any installed since the inventory was last read.
         for app in installed_apps(connection, false).await?.apps {
-            let server_name = McpServerName::new(app.id.clone())
-                .map_err(|_| unreadable_reply(APP_INSTALLED_METHOD))?;
             let entry = self
                 .connector_approvals
-                .entry(app.id)
+                .entry(app.id.as_str().to_owned())
                 .or_insert_with(|| json!({}));
-            let allowed = app.enabled && admitted.contains(&server_name);
+            let allowed = app.enabled && admitted.contains(&app.id);
             entry[ENTRY_SWITCH_MEMBER] = Value::Bool(allowed);
             if !allowed {
                 continue;
             }
             self.admits_apps = Some(true);
-            for change in overrides.get(&server_name).into_iter().flatten() {
+            for change in overrides.get(&app.id).into_iter().flatten() {
                 let tool = change.tool_name.as_str();
                 if let Some(enabled) = change.enabled {
                     entry[TOOLS_MEMBER][tool][ENTRY_SWITCH_MEMBER] = Value::Bool(enabled);

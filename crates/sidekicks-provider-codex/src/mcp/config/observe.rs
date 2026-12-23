@@ -26,14 +26,8 @@ use crate::transport::connection::CodexAppServerConnection;
 /// binding, whose layer Codex lists only there, and `elsewhere` for any other, whose layer is the
 /// same at any folder.
 pub(crate) fn codex_binding_folder(binding: &McpServerBindingRef, elsewhere: &Path) -> PathBuf {
-    match binding {
-        McpServerBindingRef::Project { scope_ref, .. }
-        | McpServerBindingRef::Local { scope_ref, .. } => PathBuf::from(scope_ref.as_str()),
-        McpServerBindingRef::User { .. }
-        | McpServerBindingRef::Plugin { .. }
-        | McpServerBindingRef::Connector { .. }
-        | McpServerBindingRef::Managed { .. } => elsewhere.to_path_buf(),
-    }
+    sidekicks_provider::driver::mcp_server::read::binding_project(binding)
+        .map_or_else(|| elsewhere.to_path_buf(), |(root, _)| PathBuf::from(root))
 }
 
 /// Codex's config layers as `connection`'s service reads them at `cwd`, highest precedence first,

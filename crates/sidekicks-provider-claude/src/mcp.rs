@@ -57,7 +57,7 @@ pub(crate) async fn read_claude_mcp_servers(
     managed_settings_folder: Option<&Path>,
     mut request: McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, DriverError> {
-    let groups = request.take_distributions();
+    let groups = request.take_distributions(None);
     let accounts = request.provider_account_ids.clone();
     let mut reading = read_at_home(driver, managed_settings_folder, request, None).await?;
     for (place, mut request) in groups {

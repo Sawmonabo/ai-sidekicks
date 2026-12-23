@@ -82,7 +82,7 @@ pub struct McpSessionConfig {
 }
 
 /// What a driver read about its provider's MCP servers.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderMcpServersReading {
     /// Each server the provider's config, its project roots' files and its plugins declare.
     pub declarations: Vec<McpServerDeclaration>,
@@ -284,15 +284,19 @@ impl McpServerDeclaration {
 }
 
 impl McpServersReadRequest {
-    /// Splits a refresh into native and distribution reads. Addresses, accounts and connectors
-    /// always stay with the daemon. A project and its private bindings stay together.
-    pub fn take_distributions(&mut self) -> Vec<(WslPlace, Self)> {
+    /// Keeps account and root-free probes with the preferred installation. Each other
+    /// distribution reads its projects and private bindings together.
+    pub fn take_distributions(&mut self, preferred: Option<&WslPlace>) -> Vec<(WslPlace, Self)> {
         let mut groups: Vec<(WslPlace, Self)> = Vec::new();
         for root in std::mem::take(&mut self.attached_roots) {
             let Some(place) = &root.place else {
                 self.attached_roots.push(root);
                 continue;
             };
+            if Some(place) == preferred {
+                self.attached_roots.push(root);
+                continue;
+            }
             if let Some((_, group)) = groups.iter_mut().find(|(current, _)| current == place) {
                 group.attached_roots.push(root);
                 continue;
@@ -311,23 +315,36 @@ impl McpServersReadRequest {
             groups.push((place, group));
         }
         self.emulated_local_bindings
-            .retain(|binding| binding_distribution(binding).is_none());
+            .retain(|binding| binding_distribution(binding) == preferred);
         if let McpProbeScope::Bindings(bindings) = &mut self.probe {
-            bindings.retain(|binding| binding_distribution(binding).is_none());
+            bindings.retain(|binding| {
+                binding_project(binding).is_none_or(|(_, place)| place == preferred)
+            });
         }
         groups
     }
 }
 
-/// The distribution that owns a project or local binding. Account and plugin bindings have
-/// no project on the wire and take their launch place from the session.
-pub fn binding_distribution(binding: &McpServerBindingRef) -> Option<&WslPlace> {
+/// A project or private binding's root and optional distribution. Bindings without a
+/// project follow the provider's home, which can itself be in a distribution.
+pub fn binding_project(binding: &McpServerBindingRef) -> Option<(&str, Option<&WslPlace>)> {
     match binding {
-        McpServerBindingRef::Project { place, .. } | McpServerBindingRef::Local { place, .. } => {
-            place.as_ref()
+        McpServerBindingRef::Project {
+            scope_ref, place, ..
         }
-        _ => None,
+        | McpServerBindingRef::Local {
+            scope_ref, place, ..
+        } => Some((scope_ref.as_str(), place.as_ref())),
+        McpServerBindingRef::User { .. }
+        | McpServerBindingRef::Plugin { .. }
+        | McpServerBindingRef::Connector { .. }
+        | McpServerBindingRef::Managed { .. } => None,
     }
+}
+
+/// The distribution owning a project or private binding, if any.
+pub fn binding_distribution(binding: &McpServerBindingRef) -> Option<&WslPlace> {
+    binding_project(binding).and_then(|(_, place)| place)
 }
 
 impl ProviderMcpServersReading {

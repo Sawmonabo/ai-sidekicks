@@ -23,7 +23,7 @@ use crate::config_read::{
 };
 use crate::lifecycle::CodexDriver;
 use crate::mcp::config::compose::before_members;
-use crate::mcp::config::observe::{codex_binding_folder, observe_codex_mcp_server};
+use crate::mcp::config::observe::observe_codex_mcp_server;
 use crate::mcp::config::project_file::{
     CodexProjectFile, CodexProjectFileEdit, CodexProjectFileError, CodexProjectServerEdit,
 };
@@ -69,19 +69,18 @@ impl CodexDriver {
                 .await
                 .map_err(CodexError::Driver);
         }
-        let cwd = codex_binding_folder(binding, &self.project_rules.home_folder);
-        let cwd = cwd.as_path();
-        let guest =
-            match sidekicks_provider::driver::mcp_server::read::binding_distribution(binding) {
-                Some(place) => Some(self.registry.personal_guest(place).await?),
-                None => None,
-            };
+        let guest = self
+            .registry
+            .mcp_guest(binding, None)
+            .await
+            .map_err(CodexError::Driver)?;
+        let cwd = self.mcp_folder(binding, guest.as_ref());
         self.registry
             .read_on_personal_folder(
                 guest.as_ref(),
                 PersonalFolderRead::Config,
                 |service| async move {
-                    observe_codex_mcp_server(&*service.connection()?, binding, cwd).await
+                    observe_codex_mcp_server(&*service.connection()?, binding, &cwd).await
                 },
             )
             .await
@@ -106,33 +105,23 @@ impl CodexDriver {
                 Err(error) => McpServerWriteOutcome::refused_in_words(&error.to_string()),
             };
         }
-        let cwd = codex_binding_folder(&binding, &self.project_rules.home_folder);
-        let cwd = cwd.as_path();
-        let execute = |service: std::sync::Arc<crate::service::supervisor::CodexService>| async move {
-            Ok::<_, CodexError>(
-                write_codex_mcp_server(&*service.connection()?, write, before, cwd).await,
-            )
+        let guest = match self.registry.mcp_guest(&binding, None).await {
+            Ok(guest) => guest,
+            Err(error) => return McpServerWriteOutcome::refused_in_words(&error.to_string()),
         };
-        let executed =
-            match sidekicks_provider::driver::mcp_server::read::binding_distribution(&binding) {
-                Some(place) => match self.registry.personal_guest(place).await {
-                    Ok(guest) => {
-                        self.registry
-                            .read_on_personal_folder(
-                                Some(&guest),
-                                PersonalFolderRead::Write,
-                                execute,
-                            )
-                            .await
-                    }
-                    Err(error) => Err(error),
+        let cwd = self.mcp_folder(&binding, guest.as_ref());
+        let executed = self
+            .registry
+            .read_on_personal_folder(
+                guest.as_ref(),
+                PersonalFolderRead::Write,
+                |service| async move {
+                    Ok::<_, CodexError>(
+                        write_codex_mcp_server(&*service.connection()?, write, before, &cwd).await,
+                    )
                 },
-                None => {
-                    self.registry
-                        .read_on_personal_folder(None, PersonalFolderRead::Write, execute)
-                        .await
-                }
-            };
+            )
+            .await;
         executed.unwrap_or_else(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))
     }
 }

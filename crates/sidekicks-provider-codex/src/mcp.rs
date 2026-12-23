@@ -5,26 +5,30 @@
 //! of servers each start, resume and fork sends, against what that call's own read loads; the
 //! resources one of a session's servers offers; and a session's own switch of its servers.
 
-use crate::mcp::config::server_entry::{read_codex_server_entry, read_codex_server_transport};
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::mcp::server::requests::McpConfigFile;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpServersReadRequest, ProviderMcpServersReading,
+    McpFailedRoot, McpServerDeclaration, McpServersReadRequest, ProviderMcpServersReading,
+    binding_project,
 };
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
+use sidekicks_provider::wsl::GuestHome;
 
+use crate::mcp::config::server_entry::{read_codex_server_entry, read_codex_server_transport};
 use crate::mcp::config::{CodexMcpRoot, read_codex_mcp_config};
 use crate::mcp::machine_probe::{
     codex_probe_targets, plan_codex_mcp_probe, probe_codex_mcp_servers,
 };
 use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::session::errors::CodexError;
-use sidekicks_provider::driver::mcp_server::read::McpFailedRoot;
-use sidekicks_provider::wsl::GuestHome;
-use std::sync::Arc;
 
 mod apps;
 pub(super) mod config;
@@ -46,39 +50,123 @@ pub(super) use config::observe::{
     codex_binding_folder, observe_in_codex_layers, read_codex_config_layers,
 };
 
-/// What Codex's MCP servers are on this computer for `request`: the declarations, roots and allow
-/// list the config read finds on `registry`'s service on the person's own Codex folder, `home`
-/// being the person's home folder, with exclusions from Codex’s own listing, and what
-/// the machine probe read of each binding the request's probe scope names, its private project
-/// bindings among them, which runs only when it names one. The config read runs on any service
-/// that serves the folder, and the probe takes a service of its own only once it has a place to
-/// read a binding at and the config read's service cannot hold its conversation. Each browser
-/// account also contributes the installed apps Codex reports for that account. Fails
-/// as the requirements or the config read fail, or as a service cannot be started or a probe
-/// request fails.
+impl CodexServiceRegistry {
+    /// Project bindings stay on their own disk. A server without a project follows the
+    /// provider's preferred installation. Fails if the selected home cannot be reached.
+    pub(super) async fn mcp_guest(
+        &self,
+        binding: &McpServerBindingRef,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        match binding_project(binding) {
+            Some((_, place)) => {
+                self.account_guest(place.cloned().map(Place::Wsl).as_ref(), account)
+                    .await
+            }
+            None => self.preferred_guest(account).await,
+        }
+    }
+}
+
+impl crate::lifecycle::CodexDriver {
+    /// The binding's project folder, otherwise the selected installation's home.
+    fn mcp_folder(&self, binding: &McpServerBindingRef, guest: Option<&Arc<GuestHome>>) -> PathBuf {
+        let home = guest.map_or(&self.project_rules.home_folder, |guest| &guest.user_home);
+        codex_binding_folder(binding, home)
+    }
+}
+
+/// Reads the preferred installation's servers and each attached project's own configuration.
+/// A failure of the only available installation fails the read, otherwise partial results
+/// carry the unread files and roots.
 pub(crate) async fn read_codex_mcp_servers(
     registry: &CodexServiceRegistry,
     home: &Path,
     request: &McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, CodexError> {
-    let mut native = request.clone();
-    let groups = native.take_distributions();
-    let mut reading = read_at_home(registry, home, &native, None).await?;
-    for (place, mut request) in groups {
-        request
+    let preferred = registry.preferred_guest(None).await;
+    let place = preferred
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|guest| &guest.place);
+    let mut primary = request.clone();
+    let groups = primary.take_distributions(place);
+    let mut unavailable = Vec::new();
+    // A Windows project path cannot be read by a Linux executable.
+    if place.is_some() {
+        primary.attached_roots.retain(|root| {
+            if root.place.is_none() {
+                unavailable.push(McpFailedRoot {
+                    root: root.clone(),
+                    cause: None,
+                });
+                return false;
+            }
+            true
+        });
+    }
+    let result = match preferred {
+        Ok(guest) => {
+            let folder = guest
+                .as_ref()
+                .map_or(home, |guest| guest.user_home.as_path());
+            read_at_home(registry, folder, &primary, guest.as_ref()).await
+        }
+        Err(error) => Err(CodexError::Driver(error)),
+    };
+    let mut reading = match result {
+        Ok(rows) => rows,
+        Err(error) if groups.is_empty() => return Err(error),
+        Err(error) => {
+            tracing::warn!(
+                error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                "Codex could not read its preferred MCP configuration"
+            );
+            unavailable.extend(
+                primary
+                    .attached_roots
+                    .into_iter()
+                    .map(|root| McpFailedRoot { root, cause: None }),
+            );
+            ProviderMcpServersReading {
+                refused_config_files: vec![McpConfigFile::PersonConfig, McpConfigFile::PluginList],
+                ..Default::default()
+            }
+        }
+    };
+    reading.failed_roots.extend(unavailable);
+    apps::read_accounts(registry, request, &mut reading).await;
+    for (place, mut group) in groups {
+        group
             .provider_account_ids
-            .clone_from(&native.provider_account_ids);
+            .clone_from(&request.provider_account_ids);
         let result = async {
             let guest = registry.personal_guest(&place).await?;
-            read_at_home(registry, &guest.user_home, &request, Some(&guest)).await
+            read_at_home(registry, &guest.user_home, &group, Some(&guest)).await
         }
         .await;
         match result {
-            Ok(rows) => reading.include_distribution(rows),
+            Ok(mut rows) => {
+                // A user binding has no location on the wire. Only its owning home can expose
+                // it for edits. Session configurations keep each project's full server set.
+                rows.declarations.retain(|row| {
+                    !matches!(row.binding, McpServerBindingRef::User { .. })
+                        || reading
+                            .declarations
+                            .iter()
+                            .any(|kept| kept.binding == row.binding)
+                });
+                reading.include_distribution(rows);
+            }
             Err(error) => {
-                tracing::warn!(distribution = place.distro.as_str(), error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS), "Codex could not read MCP settings in the distribution");
+                tracing::warn!(
+                    distribution = place.distro.as_str(),
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Codex could not read MCP settings in the distribution"
+                );
                 reading.failed_roots.extend(
-                    request
+                    group
                         .attached_roots
                         .into_iter()
                         .map(|root| McpFailedRoot { root, cause: None }),
@@ -86,7 +174,6 @@ pub(crate) async fn read_codex_mcp_servers(
             }
         }
     }
-    apps::read_accounts(registry, request, &mut reading).await;
     Ok(reading)
 }
 
@@ -169,7 +256,7 @@ async fn read_at_home(
                 });
                 private.push((binding.clone(), entry));
             }
-            policy::read_reports(registry, &service, &mut reading, request).await?;
+            Box::pin(policy::read_reports(registry, &service, &mut reading, request)).await?;
             let mut probe_targets = codex_probe_targets(&reading.declarations, request);
             if guest.is_some() {
                 probe_targets.retain(|target| {

@@ -841,7 +841,9 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn private_file_folders(&self) -> Vec<PathBuf> {
-        vec![self.registry.service_record_folder()]
+        vec![crate::service::record::service_record_folder(
+            self.registry.data_folder(),
+        )]
     }
 
     fn request_pricer(&self) -> Option<Arc<dyn RequestPricer>> {
