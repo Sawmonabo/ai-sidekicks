@@ -265,6 +265,7 @@ interface LeadControlsProps {
     readonly choose: (setting: ProviderOptionSetting) => void;
   };
   readonly isDraft: boolean;
+  readonly modelMenu?: { readonly open: boolean; readonly onOpenChange: (open: boolean) => void };
   readonly isLevelWaiting?: boolean | undefined;
   readonly provider: ProviderId | undefined;
   readonly model: ProviderModel | undefined;
@@ -368,13 +369,20 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
         : modelKeyOf(provider, modelId, props.largerWindow !== undefined),
       model?.largerWindow ? modelLabel(model) : model?.name,
     ) ?? modelId;
-  const word =
-    model === undefined && label !== undefined && current?.models !== undefined
+  const needsLogin =
+    props.isDraft &&
+    groups !== undefined &&
+    groups.length > 0 &&
+    groups.every(({ accountAction }) => accountAction !== undefined);
+  const word = needsLogin
+    ? "Sign in to send"
+    : model === undefined && label !== undefined && current?.models !== undefined
       ? `${label} · no longer offered`
       : (label ?? "Choose model");
   return (
     <ChoiceMenu
       name="Model"
+      menu={props.modelMenu}
       icon="star"
       word={word}
       disabled={props.disabled || (props.hasFailed && groups === undefined)}
@@ -455,6 +463,7 @@ function ModelReadFailure(props: {
 
 function ChoiceMenu(props: {
   readonly name: string;
+  readonly menu?: LeadControlsProps["modelMenu"];
   readonly icon: GlyphName;
   readonly word: string;
   readonly value: string | ProviderModel | undefined;
@@ -463,7 +472,7 @@ function ChoiceMenu(props: {
   readonly after?: ReactNode;
 }): React.JSX.Element {
   return (
-    <Menu.Root>
+    <Menu.Root {...props.menu}>
       <ComposerChip name={props.name} value={props.word} icon={props.icon} hasMenu>
         {(content) => (
           <Menu.Trigger

@@ -486,7 +486,7 @@ function FirstMessage(
                 draft.text.trim().length === 0 && (staging?.snapshot.pending.length ?? 0) === 0
               }
               isSending={sending}
-              isDisabled={props.start === undefined}
+              isDisabled={props.start === undefined && props.chooseModel === undefined}
               onPress={() => {
                 void send();
               }}

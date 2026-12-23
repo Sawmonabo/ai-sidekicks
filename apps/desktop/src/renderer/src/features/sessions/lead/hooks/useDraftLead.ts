@@ -1,5 +1,5 @@
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
-import { createElement, useSyncExternalStore, type ReactNode } from "react";
+import { createElement, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
 import type {
@@ -48,6 +48,7 @@ import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 export function useDraftLead(input: DraftLeadInput): DraftLead {
   const { bridge, frameStore, project, held, disabled } = input;
   const clock = useClock();
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const sections = useProviderSections();
   const preferences = useMachineSettings(bridge);
   const settings = preferences.snapshot.reading?.settings;
@@ -128,6 +129,10 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   }
   return {
     lead,
+    chooseModel:
+      !disabled && catalog !== undefined && settings !== undefined && request === undefined
+        ? () => setModelMenuOpen(true)
+        : undefined,
     explicitControls: {
       ...(chosen.permissionLevel === undefined || permissionLevel === undefined
         ? {}
@@ -147,6 +152,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
             ? null
             : createElement("div", { role: "status" }, resolved.providerWarning),
     chips: createElement(LeadControls, {
+      modelMenu: { open: modelMenuOpen, onOpenChange: setModelMenuOpen },
       provider,
       model: controls.model,
       modelId,
@@ -194,6 +200,7 @@ interface DraftLeadInput {
 }
 
 interface DraftLead {
+  readonly chooseModel: (() => void) | undefined;
   readonly lead: SessionLead | undefined;
   readonly explicitControls: {
     readonly permissionLevel?: PermissionLevel;

@@ -57,6 +57,8 @@ export interface DraftComposerProps
   readonly providerName: ProviderId | undefined;
   /** An explicit clone may start while its first message is still being written. */
   readonly isStartingSession?: boolean;
+  /** A draft without a provider can open the model and sign-in choices on send. */
+  readonly chooseModel?: (() => void) | undefined;
   readonly controls: React.ReactNode;
   readonly compaction: SessionCompactionBound | undefined;
   /** Promote the message into the store before navigating. Only a served start permits delivery. */

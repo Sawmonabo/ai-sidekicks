@@ -43,6 +43,7 @@ function UnsentConversation({ context, draft }: ConversationProps): React.JSX.El
       draft={draft}
       providerName={choice.lead?.providerName}
       controls={choice.chips}
+      chooseModel={choice.chooseModel}
       compaction={choice.compaction}
       start={start}
       isStartingSession={flight.isOutstanding}
@@ -100,7 +101,7 @@ function DraftConversation({
 }: ConversationProps &
   Pick<
     DraftComposerProps,
-    "providerName" | "controls" | "compaction" | "start" | "isStartingSession"
+    "providerName" | "controls" | "compaction" | "start" | "isStartingSession" | "chooseModel"
   > & {
     readonly workingLine: React.ReactNode;
   }): React.JSX.Element {

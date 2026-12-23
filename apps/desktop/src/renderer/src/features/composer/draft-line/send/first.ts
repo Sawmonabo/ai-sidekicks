@@ -84,7 +84,6 @@ export async function sendFirstMessage(
     return;
   }
   if (
-    start === undefined ||
     messages.snapshot().some((entry) => entry.kind === "sent") ||
     firstComposition(props) !== composition
   ) {
@@ -93,6 +92,10 @@ export async function sendFirstMessage(
   const content = line?.text ?? "";
   const extras = heldDraft.extrasFor(content);
   if (carriesNothing(content, extras) && staging.snapshot().pending.length === 0) {
+    return;
+  }
+  if (start === undefined) {
+    props.chooseModel?.();
     return;
   }
   const router = new ComposerSendRouter({ calls: sendCallsOver(bridge) });
