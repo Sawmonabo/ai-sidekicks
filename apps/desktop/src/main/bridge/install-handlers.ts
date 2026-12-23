@@ -5,6 +5,7 @@
 // policy failed to stop could put another origin in a window.
 
 import path from "node:path";
+import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in";
 import { validateBackupId } from "@ai-sidekicks/contracts/daemon/backup";
 import type { MachineFolderNativePathResponse } from "@ai-sidekicks/contracts/repo/folders";
 
@@ -18,7 +19,7 @@ import {
   type InvokedBridgeChannel,
 } from "#shared/bridge-channels.js";
 import type { DaemonSubscriptionOpening } from "#shared/daemon/forwarding.js";
-import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
+import { ACCOUNT_SIGN_IN_STREAM, MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
 import type {
@@ -107,6 +108,36 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     windowContext,
     operatingSystem,
   } = services;
+  // Read one immediate frame. Only the service supplies the sign-in URL and the allowed origin.
+  async function openAccountSignIn(attemptId: string): Promise<void> {
+    const client = daemonLink.client;
+    if (client === undefined) throw new Error(NOT_ANSWERING_MESSAGE);
+    const latest = Promise.withResolvers<AccountSignInState>();
+    const unavailable = (): void => latest.reject(new Error(NOT_ANSWERING_MESSAGE));
+    const close = client.subscribe(ACCOUNT_SIGN_IN_STREAM, {}, latest.resolve, unavailable);
+    const deadline = setTimeout(unavailable, 5_000);
+    try {
+      const state = await latest.promise;
+      if (
+        state.state !== "signingIn" ||
+        state.step !== "inBrowser" ||
+        state.attemptId !== attemptId
+      ) {
+        throw new Error("This sign-in is no longer waiting for the browser.");
+      }
+      const address = URL.parse(state.authorizationUrl);
+      if (address?.protocol !== "https:" || address.origin !== state.relayOrigin) {
+        throw new Error("Refused to open a sign-in page outside the relay.");
+      }
+      // A browser failure can repeat the authorization URL in main's bridge log.
+      return openExternalUrl(state.authorizationUrl).catch(() => {
+        throw new Error("The browser could not open the sign-in page.");
+      });
+    } finally {
+      clearTimeout(deadline);
+      close();
+    }
+  }
   async function nativeFile(
     event: IpcMainInvokeEvent,
     ref: unknown,
@@ -266,6 +297,13 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.savePastedImage]: (event, bytes, previous) =>
       pastedImages.save(event.sender, bytes, previous),
     [BRIDGE_CHANNELS.openExternal]: (_event, url) => {
+      if (
+        isPlainObject(url) &&
+        Object.keys(url).length === 1 &&
+        typeof url["accountSignInAttemptId"] === "string"
+      ) {
+        return openAccountSignIn(url["accountSignInAttemptId"]);
+      }
       if (typeof url !== "string") {
         throw new TypeError("An outside address is a string.");
       }

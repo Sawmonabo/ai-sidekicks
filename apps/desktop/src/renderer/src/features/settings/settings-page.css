@@ -109,6 +109,19 @@
   gap: var(--meridian-space-2);
 }
 
+/* Write-only credentials and codes stay within the card on narrow pages. */
+.meridian-accounts__resupply,
+.meridian-accounts__resupply input {
+  max-width: 100%;
+}
+
+.meridian-accounts__resupply {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--meridian-space-2);
+}
+
 /* A page action wears the shared action button class from `styles/action-buttons.css`;
    these rules add its size, face and hover. */
 .meridian-settings-page__action {

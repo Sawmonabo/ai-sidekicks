@@ -12,6 +12,7 @@
 
 import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import {
+  ACCOUNT_SIGN_IN_STREAM,
   AGENT_DEFINITION_STREAM,
   AGENT_LIST_STREAM,
   ATTENTION_STREAM,
@@ -153,6 +154,7 @@ export type SessionEventStream =
 
 /** A stream that delivers the machine's notices. */
 export type MachineNoticeStreamName =
+  | typeof ACCOUNT_SIGN_IN_STREAM
   | typeof BACKUP_NOTICE_STREAM
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
@@ -184,6 +186,9 @@ export type SessionEventStreamName = Exclude<DaemonStream, typeof MACHINE_SETTIN
  */
 export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, SessionEventStream>> =
   Object.freeze({
+    [ACCOUNT_SIGN_IN_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
     [RETENTION_STREAM]: Object.freeze({ scope: "machine-notices" } satisfies SessionEventStream),
     [DATA_EXPORT_STREAM]: Object.freeze({ scope: "machine-notices" } satisfies SessionEventStream),
     [SESSION_EVENT_STREAM]: Object.freeze({

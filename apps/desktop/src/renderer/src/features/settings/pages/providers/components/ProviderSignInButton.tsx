@@ -1,8 +1,8 @@
+import { ACCOUNT_SIGN_IN_UNFINISHED } from "@ai-sidekicks/contracts/account/sign-in";
 import type { ReactNode } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { SIGN_IN_UNFINISHED_SENTENCE } from "./ProviderSignInCard.js";
 
 /** The same control starts a new account or renews one the provider signed in before. */
 export function ProviderSignInButton(props: {
@@ -23,7 +23,7 @@ export function ProviderSignInButton(props: {
         {props.isSigningIn ? "Signing in…" : "Sign in"}
       </button>
       {props.isReplaced ? (
-        <InlineRefusal code="sign-in-unfinished" detail={SIGN_IN_UNFINISHED_SENTENCE} />
+        <InlineRefusal code="sign-in-unfinished" detail={ACCOUNT_SIGN_IN_UNFINISHED} />
       ) : refusal === undefined ? null : (
         <InlineRefusal
           code={refusal.code}

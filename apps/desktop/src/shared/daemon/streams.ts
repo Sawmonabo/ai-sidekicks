@@ -13,6 +13,10 @@ import type { DaemonStreamMethod } from "./method-bindings.js";
 /** `Name`, which must be a subscription of the generated tables or the declaration fails. */
 type Subscription<Name extends DaemonStreamMethod> = Name;
 
+/** This computer's hosted sign-in, including attempts started on the command line. */
+export const ACCOUNT_SIGN_IN_STREAM: Subscription<"account.signIn.subscribe"> =
+  "account.signIn.subscribe";
+
 /** The two retention periods, on opening and after a change. */
 export const RETENTION_STREAM: Subscription<"daemon.retention.subscribe"> =
   "daemon.retention.subscribe";
@@ -181,6 +185,7 @@ export const MACHINE_SETTINGS_STREAM: Extract<
 
 /** One daemon subscription the app opens, each a subscription of the generated method tables. */
 export type DaemonStream =
+  | typeof ACCOUNT_SIGN_IN_STREAM
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
   | typeof PREVIEW_PAGE_STREAM

@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 
-import type { WORKTREE_COPY_STREAM, WORKTREE_SETUP_STREAM } from "#shared/daemon/streams.js";
+import type {
+  ACCOUNT_SIGN_IN_STREAM,
+  WORKTREE_COPY_STREAM,
+  WORKTREE_SETUP_STREAM,
+} from "#shared/daemon/streams.js";
 import type { DaemonWirePayload, DaemonWireRequest } from "#shared/preload-api.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
@@ -9,9 +13,12 @@ import { useClock } from "../../platform/hooks/useClock.js";
 import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
 import type { DaemonReply } from "../reply.js";
 
-/** Follow one whole-card or whole-list stream, releasing it when its stable request goes away. */
-export function useWorktreeStream<
-  Stream extends typeof WORKTREE_COPY_STREAM | typeof WORKTREE_SETUP_STREAM,
+/** Follow a stream whose newest frame replaces the whole reading, for one stable request. */
+export function useLatestFrame<
+  Stream extends
+    | typeof ACCOUNT_SIGN_IN_STREAM
+    | typeof WORKTREE_COPY_STREAM
+    | typeof WORKTREE_SETUP_STREAM,
 >(
   bridge: PlatformBridge,
   stream: Stream,

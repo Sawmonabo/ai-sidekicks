@@ -20,6 +20,7 @@
 // The request and reply types of the bridge calls not built yet are declared here as well, and
 // each call joins `PreloadApi` with its main handler.
 
+import type { AccountSignInAttemptId } from "@ai-sidekicks/contracts/account/sign-in";
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type {
   BackupId,
@@ -69,6 +70,9 @@ export type Unsubscribe = () => void;
  * alone, from a `sidekicks://` link, `sidekicks open` or a notification click.
  */
 export type NavigationRequest = AppLinkTarget;
+
+/** A web link or a hosted sign-in whose address main reads from the service. */
+export type ExternalTarget = string | { readonly accountSignInAttemptId: AccountSignInAttemptId };
 
 /** Acts directed to the shared console by a menu, a pane close or an app quit. */
 export type WindowAction = "new" | "close" | "flush" | { readonly returnPane: string };
@@ -591,8 +595,8 @@ export interface PreloadApi {
      * bytes are refused.
      */
     savePastedImage(bytes: ArrayBuffer, previous?: FilePathRef): Promise<FilePathRef>;
-    /** Open a web address in the system browser; refused unless it is `http:` or `https:`. */
-    openExternal(url: string): Promise<void>;
+    /** Open a web address or the current account sign-in page in the system browser. */
+    openExternal(url: ExternalTarget): Promise<void>;
     /**
      * Open a file or folder, at a line from 1 where one is given, in the editor the machine's
      * settings name, or in the system default when none is named or the named one is gone.

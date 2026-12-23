@@ -1,30 +1,21 @@
+import { ACCOUNT_SIGN_IN_UNFINISHED } from "@ai-sidekicks/contracts/account/sign-in";
 import type { ProviderAccountSignInResponse } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import type { ReactNode } from "react";
 
 import { SignInAddress } from "#renderer/features/settings/components/SignInAddress.js";
+import { SignInCodeForm } from "#renderer/features/settings/components/SignInCodeForm.js";
 import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatDuration, formatWireString } from "#renderer/lib/wire/figures.js";
-import { useOpenSignInPage } from "../hooks/useOpenSignInPage.js";
+import { useOpenSignInPage } from "#renderer/features/settings/hooks/useOpenSignInPage.js";
 import { useSignInTimeLeft } from "../hooks/useSignInTimeLeft.js";
 import type { ProviderSignInCodeRequest } from "#renderer/services/provider-accounts/deliveries.js";
-import { SignInCodeForm } from "./SignInCodeForm.js";
 import type { ProviderSignInCodeCall, ProviderSignInFlowState } from "../sign-in/flow.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 
-/**
- * What a person needs to finish the provider's own sign-in: the code, the line under it saying how
- * long it has left, or once it has expired `Sign in again`, which starts the same account's
- * sign-in afresh, `Open the sign-in page` with the address beside it in a read-only field, and
- * `Cancel`; or, where it did not finish,
- * that line with the provider's own reason, the row's `Sign in` still there to start again.
- *
- * It is no verdict about the account: whether the account ended up signed in is the registry's to
- * say. The address opens in the system browser where the provider opened none itself, and is
- * drawn always, so a browser that did not open is not a dead end.
- */
+/** Guides a provider sign-in. The account registry reports whether it succeeded. */
 export function ProviderSignInCard(props: {
   readonly flow: ProviderSignInFlowState;
   readonly prompt: ProviderSignInCodeRequest | undefined;
@@ -44,12 +35,12 @@ export function ProviderSignInCard(props: {
         className="meridian-settings-page__state meridian-settings-page__state--failed"
         words={
           flow.failureReason === undefined
-            ? SIGN_IN_UNFINISHED_SENTENCE
-            : `${SIGN_IN_UNFINISHED_SENTENCE} ${formatWireString(flow.failureReason)}`
+            ? ACCOUNT_SIGN_IN_UNFINISHED
+            : `${ACCOUNT_SIGN_IN_UNFINISHED} ${formatWireString(flow.failureReason)}`
         }
         politeness="assertive"
       >
-        <p>{SIGN_IN_UNFINISHED_SENTENCE}</p>
+        <p>{ACCOUNT_SIGN_IN_UNFINISHED}</p>
         {flow.failureReason === undefined ? null : (
           <p className="meridian-settings-page__aside">
             <WireFigure value={flow.failureReason} />
@@ -82,7 +73,11 @@ function SignInInProgress(props: {
 }): ReactNode {
   const { attempt, isCanceling, onCancel, onSignInAgain } = props;
   const timeLeftMilliseconds = useSignInTimeLeft(attempt.expiresAt);
-  const { refusal, openSignInPage } = useOpenSignInPage(attempt);
+  const { refusal, openSignInPage, isOpening } = useOpenSignInPage({
+    attemptId: attempt.attemptId,
+    address: attempt.verificationUri,
+    openAutomatically: !attempt.isBrowserOpenedByProvider,
+  });
   return (
     <div className="meridian-accounts__signin">
       {attempt.userCode === undefined ? null : (
@@ -97,6 +92,7 @@ function SignInInProgress(props: {
         <button
           type="button"
           className="meridian-settings-page__action meridian-action-button"
+          disabled={isOpening}
           onClick={openSignInPage}
         >
           Open the sign-in page
@@ -110,7 +106,12 @@ function SignInInProgress(props: {
         </p>
       )}
       {!isCanceling && props.prompt?.attemptId === attempt.attemptId && (
-        <SignInCodeForm prompt={props.prompt} submit={props.submit} />
+        <SignInCodeForm
+          scope={props.prompt}
+          attemptId={attempt.attemptId}
+          submit={props.submit}
+          mismatch="Couldn't finish sign-in · Code belongs to another sign-in"
+        />
       )}
       <button
         type="button"
@@ -147,9 +148,6 @@ function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain: () => void)
     </AnnouncedLine>
   );
 }
-
-/** What a sign-in that ended without signing in says, above the provider's own reason. */
-export const SIGN_IN_UNFINISHED_SENTENCE = "Sign-in did not finish";
 
 /** What the line under the code says once the code has run out. */
 const CODE_EXPIRED_SENTENCE = "Code expired";

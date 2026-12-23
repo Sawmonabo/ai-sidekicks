@@ -1,6 +1,4 @@
-// Where a settings page gets a body a composition supplies. The page draws the frame and mounts
-// what was registered for it, so the page imports no body and a composition that has
-// none leaves the frame empty.
+// A settings page mounts contributed content without importing another feature.
 
 import type { ReactNode } from "react";
 

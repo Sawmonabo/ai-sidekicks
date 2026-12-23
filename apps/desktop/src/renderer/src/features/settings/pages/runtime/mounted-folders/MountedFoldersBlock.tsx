@@ -9,7 +9,7 @@ import { settingsControlAnchor } from "#renderer/features/settings/control/ancho
 import { useSettingsProjects } from "#renderer/features/settings/hooks/useSettingsProjects.js";
 import type { SettingsPageContext } from "#renderer/features/settings/types.js";
 import { useRemovedWorktrees } from "#renderer/services/daemon/hooks/useRemovedWorktrees.js";
-import { useWorktreeStream } from "#renderer/services/daemon/hooks/useWorktreeStream.js";
+import { useLatestFrame } from "#renderer/services/daemon/hooks/useLatestFrame.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { RUNTIME_CONTROLS } from "../controls.js";
@@ -34,7 +34,7 @@ export function MountedFoldersBlock({
     () => readFolderInventory(context, clock),
   );
   const removed = useRemovedWorktrees(bridge);
-  const progress = useWorktreeStream(bridge, WORKTREE_COPY_STREAM, ALL_PROJECTS);
+  const progress = useLatestFrame(bridge, WORKTREE_COPY_STREAM, ALL_PROJECTS);
   const copies = progress.reply?.status === "served" ? progress.reply.value.copies : [];
   const [receipt, setReceipt] = useState<string>();
   const entries = projects.state.status === "served" ? projects.state.projects : [];

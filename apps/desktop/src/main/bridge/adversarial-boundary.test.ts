@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 
+import type { AccountSignInAttemptId } from "@ai-sidekicks/contracts/account/sign-in";
 import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
@@ -20,7 +21,7 @@ import {
   REQUEST_UNSENDABLE_MESSAGE,
   type DaemonSubscriptionRequest,
 } from "#shared/daemon/forwarding.js";
-import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
+import { ACCOUNT_SIGN_IN_STREAM, MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
 import type { ClipboardSnapshot, PreloadApi } from "#shared/preload-api.js";
 import { createElectronMock } from "#test/helpers/electron/mock/module.js";
 import {
@@ -144,7 +145,7 @@ async function openBoundary(): Promise<BoundarySubject> {
     await rm(userData, { recursive: true, force: true });
   });
   const daemon = scriptedDaemon((request) =>
-    request.method === "machine.settings.subscribe"
+    request.method === MACHINE_SETTINGS_STREAM || request.method === ACCOUNT_SIGN_IN_STREAM
       ? { result: { subscriptionId: "feed" } }
       : { result: { settings: MACHINE_SETTINGS_DEFAULTS } },
   );
@@ -314,7 +315,14 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
     },
     {
       member: "native.openExternal",
-      refused: ["file:///etc/passwd", "javascript:alert(1)", "sidekicks-renderer://app/", 7, null],
+      refused: [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "sidekicks-renderer://app/",
+        { accountSignInAttemptId: randomUUID(), relayOrigin: "https://other.test" },
+        7,
+        null,
+      ],
       refusal: /Refused to open an outside address|An outside address is a string/,
       accepted: "https://example.com/",
       send: (payload) => invoke(BRIDGE_CHANNELS.openExternal, payload),
@@ -571,6 +579,33 @@ describe("intake parity", () => {
         expect(await intake.acted(), intake.member).not.toStrictEqual(before);
       });
     }
+
+    // Main must get both the live attempt and the allowed relay from the daemon.
+    const attemptId = randomUUID() as AccountSignInAttemptId;
+    const relayOrigin = "https://relay.test";
+    const open = async (current: string, authorizationUrl: string) => {
+      const answer = refusalOf(
+        subject.bridge.native.openExternal({ accountSignInAttemptId: attemptId }),
+      );
+      await setImmediate();
+      daemon.notify(ACCOUNT_SIGN_IN_STREAM, {
+        state: "signingIn",
+        step: "inBrowser",
+        way: "browser",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        attemptId: current,
+        relayOrigin,
+        authorizationUrl,
+      });
+      return answer;
+    };
+    const before = electronMock.externalOpens.length;
+    const page = `${relayOrigin}/sign-in`;
+    expect(await open(randomUUID(), page)).toMatch(/no longer waiting/);
+    expect(await open(attemptId, "https://other.test/sign-in")).toMatch(/outside the relay/);
+    expect(electronMock.externalOpens).toHaveLength(before);
+    expect(await open(attemptId, page)).toBeUndefined();
+    expect(electronMock.externalOpens.slice(before)).toEqual([page]);
   });
 
   it("opens only the topics main serves, sending nothing for a daemon method named as one", async () => {

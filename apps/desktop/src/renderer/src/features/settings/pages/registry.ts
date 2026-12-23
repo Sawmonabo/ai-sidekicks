@@ -15,12 +15,12 @@ import { AppearancePage } from "./appearance/AppearancePage.js";
 import { APPEARANCE_CONTROLS } from "./appearance/controls.js";
 import { NOTIFICATION_CONTROLS } from "./notifications/controls.js";
 import { BROWSER_CONTROLS } from "./browser/controls.js";
+import { DEVICES_CONTROLS } from "./devices/controls.js";
 import { generalControlListOn } from "./general/controls.js";
 import { GeneralPage } from "./general/GeneralPage.js";
 import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
 import { KeyboardPage } from "./keyboard/KeyboardPage.js";
 import { PROJECT_CONTROLS } from "./projects/controls.js";
-import { RegisteredBodyPage } from "./RegisteredBodyPage.js";
 import {
   COMMAND_APPROVALS,
   GIT_APPROVAL_CONTROLS,
@@ -337,9 +337,18 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
     },
     {
       pageId: "devices",
-      keywords: ["remote control", "phone", "link a device", "passkeys", "shared ports"],
+      keywords: [
+        "hosted account",
+        "login",
+        "remote control",
+        "phone",
+        "link a device",
+        "passkeys",
+        "shared ports",
+      ],
       note: "Computers and devices linked to reach sessions remotely.",
-      render: () => createElement(RegisteredBodyPage, { pageId: "devices" }),
+      controls: Object.values(DEVICES_CONTROLS),
+      body: () => import("./devices/Body.js"),
     },
   ];
 }

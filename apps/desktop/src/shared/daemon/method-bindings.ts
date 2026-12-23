@@ -12,6 +12,11 @@
 // a window's pane types through the client's one queue for that shell.
 
 import {
+  ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS,
+  type AccountSignInMethodDescriptors,
+  type AccountSignInMethodTypes,
+} from "@ai-sidekicks/contracts/account/sign-in";
+import {
   AGENT_METHOD_DESCRIPTORS,
   type AgentMethodDescriptors,
   type AgentMethodTypes,
@@ -293,10 +298,14 @@ type PageMethods = Extract<
 const { "attention.banner.settle": _settleBanner, ...WINDOW_ATTENTION_METHOD_DESCRIPTORS } =
   ATTENTION_METHOD_DESCRIPTORS;
 
+// Devices can only start, follow, finish and cancel this computer's sign-in.
+type WindowSignInMethods = Extract<keyof AccountSignInMethodTypes, `account.signIn${string}`>;
+
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = DaemonBackupMethodDescriptors &
   BrowserMethodDescriptors &
   Pick<PreviewMethodDescriptors, PageMethods> &
+  Pick<AccountSignInMethodDescriptors, WindowSignInMethods> &
   AgentMethodDescriptors &
   Pick<
     ApprovalMethodDescriptors,
@@ -356,6 +365,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
 export type WindowMethodTypes = DaemonBackupMethodTypes &
   BrowserMethodTypes &
   Pick<PreviewMethodTypes, PageMethods> &
+  Pick<AccountSignInMethodTypes, WindowSignInMethods> &
   AgentMethodTypes &
   Pick<
     ApprovalMethodTypes,
@@ -477,6 +487,11 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
           method === "preview.devServer.subscribe",
       ),
     ),
+    "account.signIn": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn"],
+    "account.signIn.subscribe": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn.subscribe"],
+    "account.signInCode.submit": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signInCode.submit"],
+    "account.signInAttempt.cancel":
+      ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signInAttempt.cancel"],
     ...AGENT_METHOD_DESCRIPTORS,
     "approval.list": APPROVAL_METHOD_DESCRIPTORS["approval.list"],
     "approval.resolve": APPROVAL_METHOD_DESCRIPTORS["approval.resolve"],

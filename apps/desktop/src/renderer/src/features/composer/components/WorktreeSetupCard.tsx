@@ -14,7 +14,7 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { TRANSIENT_STATUS_DURATION_MS } from "#renderer/lib/transient-status.js";
 import { formatUnitDuration, formatWireString } from "#renderer/lib/wire/figures.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
-import { useWorktreeStream } from "#renderer/services/daemon/hooks/useWorktreeStream.js";
+import { useLatestFrame } from "#renderer/services/daemon/hooks/useLatestFrame.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -51,7 +51,7 @@ function finished(status: WorktreeSetupStatus): boolean {
 function SetupSteps(props: SetupProps & { readonly worktreeId: WorktreeId }): ReactNode {
   const { worktreeId, bridge, sessionStore, frameStore } = props;
   const request = useMemo(() => ({ worktreeId }), [worktreeId]);
-  const { reply, retry } = useWorktreeStream(bridge, WORKTREE_SETUP_STREAM, request, finished);
+  const { reply, retry } = useLatestFrame(bridge, WORKTREE_SETUP_STREAM, request, finished);
   const directory = useSessionDirectory(sessionDirectoryFeedFor(bridge));
   const session = listedSessionOf(directory, sessionStore.sessionId);
   const projectId = session?.shape === "project" ? session.projectId : undefined;
