@@ -27,7 +27,8 @@ use sidekicks_contracts::terminal::TerminalOpenRequest;
 use sidekicks_contracts::terminal::control::TerminalFlowControlUpdateRequest;
 use sidekicks_contracts::terminal::{
     TerminalAppearanceReportRequest, TerminalColors, TerminalId, TerminalListEntry,
-    TerminalListUpdate, TerminalReorderRequest, TerminalResizeRequest,
+    TerminalListUpdate, TerminalReorderRequest, TerminalResizeRequest, TerminalShellStatus,
+    TerminalStartFailure,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -37,6 +38,7 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::command::running_set::RunningCommandSets;
+use sidekicks_provider::driver::child_records::nonce_search::is_carried;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::port::command_capture::CommandCapture;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
@@ -56,7 +58,6 @@ use crate::input_lookup::ShellInputLookup;
 use crate::integration::injection::{ShellMarkNonce, ShellStartupFolders};
 use crate::list::ShellListFollowers;
 use crate::orphan::guard::OrphanGuard;
-use crate::orphan::nonce_search::is_carried;
 use crate::output::screen::{ShellScreenAppearance, cut_title};
 use crate::output::stream::ShellOutputEnd;
 use crate::record::{ShellOpenKey, ShellRecord, ShellRecordDeps};
@@ -168,6 +169,18 @@ struct TableShared {
 /// Every session's shells in this daemon.
 pub struct ShellTable {
     shared: Arc<TableShared>,
+}
+
+/// The result of selecting or opening a shell for an agent command.
+pub enum CommandPreparation {
+    /// A live shell belonging to this run's authority.
+    Ready(Arc<ShellCommand>),
+    /// At least one shell is open or opening, so the caller must choose.
+    SelectionRequired,
+    /// The shell failed before it could accept a command.
+    DidNotStart(TerminalStartFailure),
+    /// A newly opened shell exited before it could take the command.
+    Exited,
 }
 
 impl ShellTable {
@@ -295,8 +308,8 @@ impl ShellTable {
             .collect()
     }
 
-    /// Finds the named shell or opens the session's first shell. Returns no command if an
-    /// unspecified shell would be ambiguous. A fresh shell gets time to draw its first prompt.
+    /// Finds the named shell or opens the session's first shell, preserving startup failures.
+    /// A fresh shell gets time to draw its first prompt.
     pub async fn prepare_command(
         &self,
         start: CommandStart,
@@ -304,7 +317,7 @@ impl ShellTable {
         running: &Arc<RunningCommandSets>,
         access: SharedShellAccess,
         driver: Arc<dyn ProviderDriver>,
-    ) -> Result<Option<Arc<ShellCommand>>, HandlerError> {
+    ) -> Result<CommandPreparation, HandlerError> {
         access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         let session = start.session_id;
         let owner = access
@@ -325,13 +338,13 @@ impl ShellTable {
                     access: access.clone(),
                 });
                 let Some(opened) = self.open_if(request, true, sandbox).await? else {
-                    return Ok(None);
+                    return Ok(CommandPreparation::SelectionRequired);
                 };
                 opened.terminal_id
             }
         };
         let shell = self.shared.requested_shell(&session, &terminal).await?;
-        if shell.key.sandbox != owner || shell.handle().is_none() {
+        if shell.key.sandbox != owner {
             return Err(terminal_not_found(&terminal).into());
         }
         if is_new {
@@ -345,7 +358,18 @@ impl ShellTable {
             }
         }
         access.admit(|| ()).ok_or(HandlerError::Canceled)?;
-        Ok(Some(ShellCommand::new(start, &shell, running, access)))
+        if shell.handle().is_none() {
+            if let TerminalShellStatus::DidNotStart { cause } = shell.status() {
+                return Ok(CommandPreparation::DidNotStart(cause));
+            }
+            if is_new {
+                return Ok(CommandPreparation::Exited);
+            }
+            return Err(terminal_not_found(&terminal).into());
+        }
+        Ok(CommandPreparation::Ready(ShellCommand::new(
+            start, &shell, running, access,
+        )))
     }
 
     /// Runs an agent's command in one of the session's shells: takes the shell for the run, opens

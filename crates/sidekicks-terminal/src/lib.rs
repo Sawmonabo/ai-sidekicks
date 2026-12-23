@@ -106,7 +106,7 @@ pub struct DrainResult {
     pub forced: usize,
 }
 
-/// The live terminals, by handle; a terminal leaves only once its close succeeds.
+/// The live terminals, by handle. A terminal leaves once closed or disconnected.
 type LiveTerminals = Arc<Mutex<HashMap<TerminalHandle, Arc<TerminalEntry>>>>;
 
 /// The daemon's live terminals: each shell's PTY, its read loop and its stops.
@@ -365,7 +365,7 @@ impl Terminals {
     /// Closes the terminal and answers once its program has exited, ending it by a hangup, a stop
     /// and a kill in turn; nothing about it is reported once the close begins. The close runs on
     /// in its own task when the caller stops waiting, and the terminal stays tracked until it
-    /// succeeds. An unknown handle needs nothing; fails when the program outlives its kill.
+    /// succeeds or its transport disconnects. Fails when a kill or helper cleanup fails.
     pub async fn close(&self, handle: TerminalHandle) -> Result<(), TerminalError> {
         let Some(entry) = lock_live(&self.live).get(&handle).cloned() else {
             return Ok(());
@@ -373,11 +373,15 @@ impl Terminals {
         entry.control.begin_close();
         let live = Arc::clone(&self.live);
         let closing = tokio::spawn(async move {
-            if let Some(remote) = &entry.control.remote {
-                remote.close(&entry.control).await?;
+            let result = if let Some(remote) = &entry.control.remote {
+                remote.close(&entry.control).await
             } else {
-                kill::end_through_endings(&*entry, &entry.escalation, terminal_ending_route)
-                    .await?;
+                kill::end_through_endings(&*entry, &entry.escalation, terminal_ending_route).await
+            };
+            // A disconnected helper cannot be closed again. Release its local resources
+            // even when its final report or the launcher's cleanup failed.
+            if result.is_err() && !entry.control.has_child_exited() {
+                return result;
             }
             let mut live = lock_live(&live);
             if live
@@ -386,7 +390,7 @@ impl Terminals {
             {
                 live.remove(&handle);
             }
-            Ok::<(), KillError>(())
+            result
         });
         match closing.await {
             Ok(ended) => Ok(ended?),

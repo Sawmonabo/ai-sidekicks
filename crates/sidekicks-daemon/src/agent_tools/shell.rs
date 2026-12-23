@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_agent::tools::shell::{ShellRunArguments, ShellWaitArguments};
 use sidekicks_contracts::command::CommandId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::terminal::TerminalStartFailure;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::command::running_set::RunningCommandSets;
@@ -23,7 +25,7 @@ use sidekicks_session::run::read::{RunProvider, RunStateReader, read_run_provide
 use sidekicks_session::run::stored_state_change::read_stored_run_state_change;
 use sidekicks_shell::command::ShellCommand;
 use sidekicks_shell::sandbox::SandboxOwner;
-use sidekicks_shell::table::ShellTable;
+use sidekicks_shell::table::{CommandPreparation, ShellTable};
 use sidekicks_shell::write::run_command::{ShellRunCommand, ShellRunStart};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -95,7 +97,11 @@ impl ShellTools {
         let sandbox = self.sandbox_owner(pool, session, run).await?;
         let shells = self.shells.command_list(session, sandbox).await;
         if shells.is_empty() {
-            return Ok("This session has no shells open. shell_run opens one when you leave out terminal_id.".to_owned());
+            return Ok(
+                "This session has no shells open. shell_run opens one when you leave out \
+                       terminal_id."
+                    .to_owned(),
+            );
         }
         let machine = read_local_machine(pool)
             .await
@@ -176,44 +182,62 @@ impl ShellTools {
             holds_output_while_waiting: false,
             accepts_input: true,
         };
-        let terminal = arguments.terminal_id;
         let prepared = self
             .shells
             .prepare_command(
                 start,
-                terminal.clone(),
+                arguments.terminal_id,
                 &self.running,
                 access,
                 providers
                     .lookup(&provider.provider)
                     .map_err(AgentToolError::failed)?,
             )
-            .await;
+            .await
+            .map_err(command_error)?;
         let command = match prepared {
-            Ok(Some(command)) => command,
-            Ok(None) => return Err(AgentToolError::Refused(
-                "Not run: this session has shells open, so name one. Call shell_list to see them."
-                    .to_owned(),
-            )),
-            Err(HandlerError::Refused(_)) => {
-                let reason = terminal.map_or_else(
-                    || {
-                        if sandboxed {
-                            "Not run: could not open a shell in the provider sandbox.".to_owned()
-                        } else {
-                            "Not run: this session cannot open a shell.".to_owned()
-                        }
-                    },
-                    |terminal| {
-                        format!(
-                            "No shell \"{}\" in this session. Call shell_list to see them.",
-                            terminal.as_str()
-                        )
-                    },
-                );
-                return Err(AgentToolError::Refused(reason));
+            CommandPreparation::Ready(command) => command,
+            CommandPreparation::SelectionRequired => {
+                return Err(AgentToolError::Refused(
+                    "Not run: this session has shells open, so name one. Call shell_list to see \
+                     them."
+                        .to_owned(),
+                ));
             }
-            Err(error) => return Err(command_error(error)),
+            CommandPreparation::DidNotStart(cause) => {
+                let shell = if sandboxed {
+                    "sandboxed shell"
+                } else {
+                    "shell"
+                };
+                let reason = match cause {
+                    TerminalStartFailure::SystemLimitReached {} => {
+                        "The system cannot allocate another terminal or process."
+                    }
+                    TerminalStartFailure::WorkingFolderGone {} => {
+                        "The session's working folder is missing or no longer a directory."
+                    }
+                    TerminalStartFailure::ServiceStopping {} => {
+                        "The background service is stopping."
+                    }
+                    TerminalStartFailure::DiskFull {} => "There is no room for the startup files.",
+                    TerminalStartFailure::WorkingFolderAccessDenied {} => {
+                        "Access to the session's working folder was denied."
+                    }
+                    TerminalStartFailure::ProgramNotFound { .. } => {
+                        "The shell program was not found."
+                    }
+                    TerminalStartFailure::Other {} => "The background service logged the failure.",
+                };
+                return Err(AgentToolError::Refused(format!(
+                    "Not run: the {shell} could not start. {reason}"
+                )));
+            }
+            CommandPreparation::Exited => {
+                return Err(AgentToolError::Refused(
+                    "Not run: the shell exited before it could accept the command.".to_owned(),
+                ));
+            }
         };
         let key = (session, id);
         match lock(&self.answers).entry(key.clone()) {
@@ -240,17 +264,21 @@ impl ShellTools {
         {
             ShellRunStart::ReportsNoMarks => {
                 return Err(AgentToolError::Refused(format!(
-                    "Not run: shell {terminal} reports no command marks, so a command in it cannot be followed. Pick a shell that reports marks from shell_list."
+                    "Not run: shell {terminal} reports no command marks, so a command in it cannot \
+                     be followed. Pick a shell that reports marks from shell_list."
                 )));
             }
             ShellRunStart::Busy => {
                 return Err(AgentToolError::Refused(format!(
-                    "Not run: shell {terminal} is busy with a command that has not ended. Wait on it with shell_wait, or pick another shell."
+                    "Not run: shell {terminal} is busy with a command that has not ended. Wait on \
+                     it with shell_wait, or pick another shell."
                 )));
             }
             ShellRunStart::NotIdle => {
                 return Err(AgentToolError::Refused(format!(
-                    "Not run: someone typed into shell {terminal} since its last prompt, and your command would join their half-typed line. Pick another shell, or ask the person."
+                    "Not run: someone typed into shell {terminal} since its last prompt, and your \
+                     command would join their half-typed line. Pick another shell, or ask the \
+                     person."
                 )));
             }
             ShellRunStart::Started(started) => started,
@@ -379,6 +407,12 @@ fn duplicate() -> AgentToolError {
 fn command_error(error: HandlerError) -> AgentToolError {
     match error {
         HandlerError::Canceled => access_refused(),
+        HandlerError::Refused(refusal) if refusal.code == RefusalCode::TerminalNotFound => {
+            AgentToolError::Refused(format!(
+                "Not run: {}. Call shell_list to see the available shells.",
+                refusal.message
+            ))
+        }
         HandlerError::Refused(refusal) => AgentToolError::Refused(refusal.message),
         error => AgentToolError::failed(error),
     }

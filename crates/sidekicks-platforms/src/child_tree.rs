@@ -237,6 +237,20 @@ impl ChildTree {
         Ok(())
     }
 
+    /// Ends a tree whose terminal can lead a separate session. On Windows the job includes
+    /// every session. Always reap the launcher even if ending a descendant failed.
+    pub async fn end_terminal_tree(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        let descendants = match self.process().id() {
+            Some(id) => crate::process_tree::end_descendants(id).await,
+            None => Ok(()),
+        };
+        self.end_tree().await?;
+        #[cfg(unix)]
+        descendants?;
+        Ok(())
+    }
+
     fn process(&mut self) -> &mut dyn ChildWrapper {
         self.process
             .as_deref_mut()
@@ -246,8 +260,8 @@ impl ChildTree {
 
 /// Asks `child`, which leads a tree of its own as [`start_child_tree`] or
 /// [`wrap_leading_child_command`](crate::wrap_leading_child_command) starts it, to stop with its
-/// whole tree: on macOS and Linux `SIGTERM` to its group, sent on a blocking thread, so each process
-/// may clean up; on Windows, where no process can be asked
+/// whole tree. On macOS and Linux a blocking thread sends `SIGTERM` to its group so each process
+/// may clean up. On Windows, where no process can be asked
 /// ([`CAN_SIGNAL_A_STOP`](crate::CAN_SIGNAL_A_STOP) is false), the job's end at once. A tree
 /// already gone, or a child already reaped, is no failure. Fails with the system's error.
 #[cfg_attr(

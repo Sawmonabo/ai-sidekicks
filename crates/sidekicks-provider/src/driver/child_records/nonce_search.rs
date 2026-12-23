@@ -8,46 +8,65 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 
-use sidekicks_platforms::{list_user_process_ids, read_process_start};
-use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
+use sidekicks_platforms::{
+    PinnedProcess, list_user_process_ids, pin_running_process, read_process_start,
+};
 
-/// Whether an ended shell still has a descendant to consider on a folder close.
-pub(crate) async fn is_carried(nonce: String) -> Result<bool, tokio::task::JoinError> {
+use super::SPAWN_NONCE_ENVIRONMENT_NAME;
+
+/// Whether an ended child has a surviving descendant. A failed listing is not proof of exit.
+pub async fn is_carried(nonce: String) -> io::Result<bool> {
+    Ok(!carriers(nonce).await?.is_empty())
+}
+
+/// Lists candidates for a single launch. Pin and recheck each before sending a signal.
+pub(super) async fn carriers(nonce: String) -> io::Result<Vec<u32>> {
     tokio::task::spawn_blocking(move || {
-        !find_processes_carrying_nonces(&HashSet::from([nonce.as_str()])).is_empty()
+        Ok(search(&HashSet::from([nonce.as_str()]))?
+            .into_keys()
+            .collect())
     })
-    .await
+    .await?
 }
 
 /// Reads the environment of each process this user runs, once, and answers which of `nonces`
 /// each carries, by process id; empty where the system shows no other process's environment.
 /// Blocks on the reads; a process or a listing that cannot be read is logged and skipped.
-pub(crate) fn find_processes_carrying_nonces(nonces: &HashSet<&str>) -> HashMap<u32, String> {
+pub fn find_processes_carrying_nonces(nonces: &HashSet<&str>) -> HashMap<u32, String> {
+    search(nonces).unwrap_or_else(|error| {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "This user's processes could not be listed for the nonce search."
+        );
+        HashMap::new()
+    })
+}
+
+fn search(nonces: &HashSet<&str>) -> io::Result<HashMap<u32, String>> {
     if nonces.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     match list_user_process_ids() {
-        Ok(process_ids) => find_carriers_among(process_ids, nonces, read_carried_nonce),
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => HashMap::new(),
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "This user's processes could not be listed, so no child of the daemon was found \
-                 by its nonce."
-            );
-            HashMap::new()
-        }
+        Ok(process_ids) => Ok(find_carriers_among(process_ids, nonces, read_carried_nonce)),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(HashMap::new()),
+        Err(error) => Err(error),
     }
 }
 
 /// The environment entry that carries `nonce`, `NAME=nonce`.
-pub(crate) fn carried_nonce_entry(nonce: &str) -> String {
+pub fn carried_nonce_entry(nonce: &str) -> String {
     format!("{SPAWN_NONCE_ENVIRONMENT_NAME}={nonce}")
 }
 
-/// The nonce process `process_id`'s environment carries, `None` when it carries none or the
-/// system shows none. Blocks on the read; fails with the system's error.
-pub(crate) fn read_carried_nonce(process_id: u32) -> io::Result<Option<String>> {
+/// Rechecks the nonce after pinning so a reused process id never authorizes a kill.
+pub fn pin_carrier(process_id: u32, nonce: &str) -> io::Result<Option<PinnedProcess>> {
+    let Some(process) = pin_running_process(process_id)? else {
+        return Ok(None);
+    };
+    Ok((read_carried_nonce(process_id)?.as_deref() == Some(nonce)).then_some(process))
+}
+
+fn read_carried_nonce(process_id: u32) -> io::Result<Option<String>> {
     let prefix = carried_nonce_entry("");
     Ok(read_process_start(process_id)?.and_then(|start| {
         start

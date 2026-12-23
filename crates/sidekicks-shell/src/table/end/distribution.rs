@@ -6,11 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use sidekicks_contracts::terminal::TerminalId;
+use sidekicks_provider::driver::child_records::nonce_search::is_carried;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{TerminalHandle, Terminals};
 
 use super::folder::end_processes_inside;
-use crate::orphan::nonce_search::is_carried;
 
 static SHELLS: LazyLock<Mutex<HashMap<TerminalId, Shell>>> = LazyLock::new(Mutex::default);
 

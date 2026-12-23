@@ -28,7 +28,7 @@ use crate::list::ShellListFollowers;
 use crate::output::stream::ShellOutputEnd;
 use crate::record::{ShellOpenKey, ShellRecord};
 use crate::refusals::chat_unsupported;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Sandbox, SandboxStartError};
 use crate::start::{
     INITIAL_SHELL_SIZE, ShellInspection, ShellStartInput, inspect_shell, plan_shell_start,
     read_program,
@@ -272,7 +272,7 @@ impl TableShared {
             let key =
                 folder_key_with_spawner(self.deps.terminals.spawner(), place.as_ref(), folder)
                     .await
-                    .map_err(internal)?;
+                    .map_err(|error| internal(ShellLaunchFailure::folder(&error)))?;
             let (nonce, stream) = sandbox
                 .open(&self.deps, &settings, place, folder, program)
                 .await
@@ -459,7 +459,9 @@ fn internal(error: impl Error + Send + Sync + 'static) -> HandlerError {
 }
 
 fn record_failure(record: &ShellRecord, error: &(dyn Error + 'static)) {
-    let cause = if matches!(
+    let cause = if let Some(SandboxStartError::Launch(cause)) = error.downcast_ref() {
+        cause.clone()
+    } else if matches!(
         error.downcast_ref::<TerminalError>(),
         Some(TerminalError::Draining)
     ) {

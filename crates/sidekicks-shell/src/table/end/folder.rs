@@ -21,8 +21,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DOES_SHELL_MODE_KEEP_ITS_FOLDER, ShellLaunchFailure, end_processes, process_table, tree_under,
+    DOES_SHELL_MODE_KEEP_ITS_FOLDER, ShellLaunchFailure, end_processes, pin_running_process,
+    process_table, tree_under,
 };
+use sidekicks_provider::driver::child_records::nonce_search::find_processes_carrying_nonces;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_workspace::folder::canonical_path::{canonical_folder_path, folder_key_with_spawner};
 use sidekicks_workspace::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
@@ -31,7 +33,6 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
 use tokio::sync::watch;
 use tokio::task::JoinError;
 
-use crate::orphan::nonce_search::find_processes_carrying_nonces;
 use crate::record::ShellRecord;
 use crate::table::{FolderHold, ShellTable, TableShared};
 
@@ -98,7 +99,7 @@ impl ShellTable {
     ) -> Result<FolderShellsClosed, FolderShellsCloseError> {
         let distribution = sidekicks_platforms::distribution_of(folder);
         let folder_key = if distribution.is_some() {
-            // A distribution's removal already supplies the canonical key. Never resolve it on Windows.
+            // A distribution supplies its own canonical key. Never resolve it on Windows.
             folder.to_owned()
         } else {
             canonical_folder_path(folder)
@@ -375,7 +376,7 @@ pub(super) async fn end_processes_inside(
             }
         }
     }
-    end_processes(ending_ids)
+    end_processes(ending_ids, pin_running_process)
         .await
         .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
     Ok(FolderKillOutcome {

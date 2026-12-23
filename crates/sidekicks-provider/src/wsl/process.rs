@@ -15,8 +15,8 @@ use sidekicks_platforms::{
     ChildEnd, ChildExit, ChildTree, Spawner, create_missing_private_folders, read_child_exit,
     secret_pipe, wrap_leading_child_command,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -151,7 +151,7 @@ pub async fn serve_sandboxed_stdio(
         let mut bytes = vec![0; CHUNK];
         loop {
             tokio::select! {
-                result = &mut child.exit => return result.map_err(io::Error::other)?,
+                result = &mut child.exit => return result,
                 end = read_input(&mut receiver, &mut stdin, &mut bytes) => child.ends.ask(end?),
             }
         }
@@ -334,7 +334,7 @@ async fn own_child(
 
 async fn read_input(
     receiver: &mut WslReceiver,
-    stdin: &mut Option<ChildStdin>,
+    stdin: &mut Option<impl AsyncWrite + Unpin>,
     bytes: &mut [u8],
 ) -> io::Result<ChildEnd> {
     loop {
@@ -358,8 +358,8 @@ async fn read_input(
 
 async fn write_output(
     sender: &mut WslSender,
-    mut output: ChildStdout,
-    mut error: ChildStderr,
+    mut output: impl AsyncRead + Unpin,
+    mut error: impl AsyncRead + Unpin,
 ) -> io::Result<()> {
     let mut out = vec![0; CHUNK];
     let mut err = vec![0; CHUNK];

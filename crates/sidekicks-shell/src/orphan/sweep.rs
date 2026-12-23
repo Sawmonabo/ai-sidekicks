@@ -12,14 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 
-use sidekicks_platforms::{
-    PinnedProcess, UnendedProcess, end_leftover_shell_containments, pin_running_process,
+use sidekicks_platforms::{PinnedProcess, UnendedProcess, end_leftover_shell_containments};
+use sidekicks_provider::driver::child_records::nonce_search::{
+    carried_nonce_entry, find_processes_carrying_nonces, pin_carrier,
 };
 use tokio::task::JoinError;
 
-use crate::orphan::nonce_search::{
-    carried_nonce_entry, find_processes_carrying_nonces, read_carried_nonce,
-};
 use crate::orphan::registry::OrphanRegistryLeftover;
 
 /// What the sweep did, counted in registry entries, and what it could not end.
@@ -111,7 +109,8 @@ fn sweep(leftover: OrphanRegistryLeftover, boot_id: &str) -> OrphanSweepResult {
             if *nonce != entry.nonce {
                 continue;
             }
-            let ended = kill_carrier(*process_id, &entry.nonce);
+            let ended = pin_carrier(*process_id, &entry.nonce)
+                .and_then(|process| process.as_ref().map_or(Ok(false), kill));
             is_killed |= ended.unwrap_or_else(|error| skip(&mut skipped, *process_id, error));
         }
         killed += usize::from(is_killed);
@@ -122,18 +121,6 @@ fn sweep(leftover: OrphanRegistryLeftover, boot_id: &str) -> OrphanSweepResult {
         unreadable_cause: leftover.unreadable_cause,
         skipped,
     }
-}
-
-// Kills process `process_id` when, once pinned, its environment still carries `nonce`, so the
-// nonce read is the pinned process's own; `true` once it is killed.
-fn kill_carrier(process_id: u32, nonce: &str) -> io::Result<bool> {
-    let Some(carrier) = pin_running_process(process_id)? else {
-        return Ok(false);
-    };
-    if read_carried_nonce(process_id)?.as_deref() == Some(nonce) {
-        return kill(&carrier);
-    }
-    Ok(false)
 }
 
 // Kills the process with its group and what it started at once; `true` once it is killed.

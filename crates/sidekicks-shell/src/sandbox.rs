@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::terminal::TerminalStartFailure;
 use sidekicks_platforms::wsl::{read_frame, write_frame};
-use sidekicks_platforms::{ChildEnd, PathRules, Spawner};
+use sidekicks_platforms::{ChildEnd, PathRules, ShellLaunchFailure, Spawner};
 use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
 use sidekicks_provider::driver::command_sandbox::stdio::SandboxPipes;
 use sidekicks_provider::driver::command_sandbox::{
@@ -25,8 +26,8 @@ use sidekicks_provider::spawn_environment::{
 };
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::wsl::PtyStream;
-use sidekicks_terminal::{ShellConsole, Terminals};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use sidekicks_terminal::{ShellConsole, SpawnedTerminal, Terminals};
+use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::{Builder, Handle};
 
 use crate::integration::injection::{
@@ -56,6 +57,26 @@ struct Startup {
     version: String,
 }
 
+/// A safe startup cause without any launcher output, malformed frames or environment values.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SandboxStartError {
+    /// The helper reported a typed cause, or launch failed at a known system limit.
+    #[error("the protected terminal could not start")]
+    Launch(TerminalStartFailure),
+    /// A transport failure may carry private diagnostics. Keep only its class.
+    #[error("the protected terminal handshake failed ({0:?})")]
+    Transport(io::ErrorKind),
+}
+
+impl From<io::Error> for SandboxStartError {
+    fn from(error: io::Error) -> Self {
+        match ShellLaunchFailure::from_error(&error).cause {
+            TerminalStartFailure::Other {} => Self::Transport(error.kind()),
+            cause => Self::Launch(cause),
+        }
+    }
+}
+
 impl Sandbox {
     /// Starts a protected helper and waits for its PTY. Keep launcher diagnostics and any
     /// malformed input out of the terminal and service logs.
@@ -66,7 +87,7 @@ impl Sandbox {
         place: Option<Place>,
         folder: &Path,
         program: &str,
-    ) -> io::Result<(String, PtyStream)> {
+    ) -> Result<(String, PtyStream), SandboxStartError> {
         let start = async {
             let SandboxPipes {
                 process_id,
@@ -74,7 +95,7 @@ impl Sandbox {
                 mut output,
                 mut error,
                 ends,
-                exit,
+                mut exit,
             } = self
                 .driver
                 .sandbox_terminal(folder.to_owned(), place, deps.orphan_guard.clone())
@@ -84,17 +105,13 @@ impl Sandbox {
                     tracing::warn!(kind = ?error.kind(), "could not drain sandbox diagnostics");
                 }
             });
-            let finish = Box::pin(async move {
-                ends.ask(ChildEnd::Kill);
-                if let Err(error) = exit.await {
-                    tracing::warn!(kind = ?error.kind(), "could not finish a terminal sandbox");
-                }
-            });
             // Do not send even the login program until the helper has taken over both pipes.
             read_frame::<()>(&mut output).await?;
             self.access
                 .admit(|| ())
-                .ok_or(io::ErrorKind::PermissionDenied)?;
+                .ok_or(SandboxStartError::Transport(
+                    io::ErrorKind::PermissionDenied,
+                ))?;
             let startup = Startup {
                 program: program.to_owned(),
                 reader_names: deps
@@ -107,24 +124,52 @@ impl Sandbox {
             };
             write_frame(&mut input, &startup).await?;
             input.flush().await?;
-            let mut nonce = vec![0; MARK_NONCE_BYTES * 2];
-            output.read_exact(&mut nonce).await?;
-            if !nonce.iter().all(u8::is_ascii_hexdigit) {
-                return Err(io::ErrorKind::InvalidData.into());
+            let reply: Result<String, TerminalStartFailure> = read_frame(&mut output).await?;
+            let nonce = reply.map_err(|cause| {
+                if let TerminalStartFailure::ProgramNotFound { program: name } = &cause
+                    && name.as_str() != program
+                {
+                    return SandboxStartError::Transport(io::ErrorKind::InvalidData);
+                }
+                SandboxStartError::Launch(cause)
+            })?;
+            if nonce.len() != MARK_NONCE_BYTES * 2
+                || !nonce.as_bytes().iter().all(u8::is_ascii_hexdigit)
+            {
+                return Err(SandboxStartError::Transport(io::ErrorKind::InvalidData));
             }
-            let nonce = String::from_utf8(nonce).map_err(io::Error::other)?;
+            let finish = Box::pin(async move {
+                // A terminal report follows PTY cleanup. Give the recorded launcher time to
+                // exit and finish its sweep before forcing a stuck helper to end.
+                let status = match tokio::time::timeout(Duration::from_secs(2), &mut exit).await {
+                    Ok(result) => result?,
+                    Err(_elapsed) => {
+                        ends.ask(ChildEnd::Kill);
+                        tokio::time::timeout(Duration::from_secs(12), exit).await??
+                    }
+                };
+                if status.exit_code != 0
+                    || status.signal_number.is_some()
+                    || status.signal_name.is_some()
+                {
+                    return Err(io::Error::other("the protected terminal helper failed"));
+                }
+                Ok(())
+            });
             let access = self.access.clone();
             let revoked = Box::pin(async move { access.revoked().await });
-            Ok::<_, io::Error>((
+            Ok::<_, SandboxStartError>((
                 nonce,
                 PtyStream::protected(output, input, revoked, finish, process_id),
             ))
         };
         tokio::select! {
             biased;
-            () = self.access.revoked() => Err(io::ErrorKind::PermissionDenied.into()),
+            () = self.access.revoked() => {
+                Err(SandboxStartError::Transport(io::ErrorKind::PermissionDenied))
+            }
             result = tokio::time::timeout(Duration::from_secs(30), start) => {
-                result?.map_err(|error| error.kind().into())
+                result.map_err(io::Error::from)?
             }
         }
     }
@@ -158,8 +203,39 @@ async fn serve() -> io::Result<()> {
     write_frame(&mut output, &()).await?;
     output.flush().await?;
     let startup: Startup = read_frame(&mut input).await?;
+    let (_home, terminals, terminal, nonce) = match start_terminal(startup).await {
+        Ok(started) => started,
+        Err(error) => {
+            let cause = ShellLaunchFailure::from_error(&error).cause;
+            write_frame(&mut output, &Err::<String, _>(cause)).await?;
+            output.flush().await?;
+            return Err(error);
+        }
+    };
+    let handle = terminal.handle;
+    let ready = async {
+        write_frame(&mut output, &Ok::<_, TerminalStartFailure>(nonce)).await?;
+        output.flush().await
+    }
+    .await;
+    if let Err(error) = ready {
+        terminals.close(handle).await.map_err(io::Error::other)?;
+        return Err(error);
+    }
+    sidekicks_terminal::wsl::serve_pipes(&terminals, terminal, input, output).await
+}
+
+async fn start_terminal(
+    startup: Startup,
+) -> io::Result<(
+    tempfile::TempDir,
+    Terminals,
+    SpawnedTerminal<NoListener>,
+    String,
+)> {
     let runtime = crate::wsl::runtime_program()?;
-    let folder = std::env::current_dir()?;
+    let folder = std::env::current_dir()
+        .map_err(|error| io::Error::other(ShellLaunchFailure::folder(&error)))?;
     let spawn_nonce = std::env::var(SPAWN_NONCE_ENVIRONMENT_NAME).map_err(io::Error::other)?;
     let scratch = std::env::var_os(TEMPORARY_FOLDER_VARIABLES[0]).ok_or(io::ErrorKind::NotFound)?;
     let (home, folders) = tokio::task::spawn_blocking(move || {
@@ -206,19 +282,11 @@ async fn serve() -> io::Result<()> {
         .await
         .map_err(io::Error::other)?;
     let handle = terminal.handle;
-    let ready = async {
-        terminals
-            .mark_agent(handle, &ShellConsole::default())
-            .await?;
-        output.write_all(marks.nonce.as_bytes()).await?;
-        output.flush().await
-    }
-    .await;
-    if let Err(error) = ready {
+    if let Err(error) = terminals.mark_agent(handle, &ShellConsole::default()).await {
         terminals.close(handle).await.map_err(io::Error::other)?;
         return Err(error);
     }
-    sidekicks_terminal::wsl::serve_pipes(&terminals, terminal, input, output).await
+    Ok((home, terminals, terminal, marks.nonce))
 }
 
 fn shell_environment(home: &Path) -> io::Result<Vec<(String, String)>> {

@@ -11,8 +11,10 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use process_wrap::tokio::ChildWrapper;
 use secrecy::{ExposeSecret as _, SecretString};
-use sidekicks_platforms::{SecretPipe, Spawner, wrap_leading_child_command};
+use sidekicks_platforms::{SecretPipe, Spawner, end_processes, wrap_leading_child_command};
 use tokio::process::Command;
+
+pub mod nonce_search;
 
 /// The environment variable that carries a recorded child's nonce, by which the sweep recognizes
 /// the child and every process it started.
@@ -133,6 +135,26 @@ pub async fn spawn_recorded_child(
 }
 
 impl ChildRecord {
+    /// Ends jobs that left the launcher's process tree. Wait for this before retiring a
+    /// protected terminal so a failed sweep still leaves its record for recovery.
+    pub(crate) async fn end_detached_jobs(&self) -> io::Result<()> {
+        // Check once more after the kills for a child forked during the first pass.
+        for _ in 0..2 {
+            let ids = nonce_search::carriers(self.nonce.clone()).await?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let nonce = self.nonce.clone();
+            end_processes(ids, move |id| nonce_search::pin_carrier(id, &nonce)).await?;
+        }
+        if nonce_search::is_carried(self.nonce.clone()).await? {
+            return Err(io::Error::other(
+                "a protected terminal left a running process",
+            ));
+        }
+        Ok(())
+    }
+
     /// Forgets the child, once its reap saw it end.
     pub async fn retire(self) {
         self.records.retire(&self.nonce).await;

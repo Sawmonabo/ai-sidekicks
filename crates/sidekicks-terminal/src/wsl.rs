@@ -25,10 +25,10 @@ pub struct PtyStream {
     pub(crate) receiver: Box<dyn AsyncRead + Unpin + Send>,
     /// Requests to the PTY owner.
     pub(crate) sender: Box<dyn AsyncWrite + Unpin + Send>,
-    /// Cancels both directions on loss of authority.
+    /// Ends input immediately on loss of authority.
     pub(crate) revoked: futures::future::BoxFuture<'static, ()>,
     /// Finishes the guarded process tree before announcing termination.
-    pub(crate) finish: futures::future::BoxFuture<'static, ()>,
+    pub(crate) finish: futures::future::BoxFuture<'static, io::Result<()>>,
     /// The protected launcher, for listener attribution in the session's own place only.
     pub(crate) launcher: Option<u32>,
 }
@@ -39,7 +39,7 @@ impl PtyStream {
         receiver: Box<dyn AsyncRead + Unpin + Send>,
         sender: Box<dyn AsyncWrite + Unpin + Send>,
         revoked: futures::future::BoxFuture<'static, ()>,
-        finish: futures::future::BoxFuture<'static, ()>,
+        finish: futures::future::BoxFuture<'static, io::Result<()>>,
         launcher: u32,
     ) -> Self {
         Self {
@@ -59,7 +59,7 @@ impl From<WslStream> for PtyStream {
             receiver: Box::new(receiver),
             sender: Box::new(sender),
             revoked: Box::pin(std::future::pending()),
-            finish: Box::pin(std::future::ready(())),
+            finish: Box::pin(std::future::ready(Ok(()))),
             launcher: None,
         }
     }
@@ -147,9 +147,19 @@ pub async fn serve_pipes(
 ) -> io::Result<()> {
     let handle = terminal.handle;
     let (answers, pending) = mpsc::channel(8);
+    let commands = async {
+        match read_commands(receiver, terminals, handle, &answers).await {
+            Ok(()) => {}
+            // Revocation closes input even partway through a write. Discard that write and
+            // queue the acknowledgment behind any output frame already being sent.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error),
+        }
+        answers.send(Report::Closed).await.map_err(io::Error::other)
+    };
     let result = tokio::select! {
-        Err(error)=read_commands(receiver,terminals,handle,answers)=>Err(error),
-        result=send_output(&mut sender,terminal.output,pending)=>result,
+        Err(error) = commands => Err(error),
+        result = send_output(&mut sender, terminal.output, pending) => result,
     };
     terminals.close(handle).await.map_err(io::Error::other)?;
     write_frame(&mut sender, &result?).await?;
@@ -187,7 +197,7 @@ async fn read_commands(
     mut receiver: impl AsyncRead + Unpin,
     terminals: &Terminals,
     handle: TerminalHandle,
-    replies: mpsc::Sender<Report>,
+    replies: &mpsc::Sender<Report>,
 ) -> io::Result<()> {
     // A full input queue must still admit interrupt keys, paste cuts and resizes.
     let mut pending = FuturesUnordered::new();
@@ -208,10 +218,6 @@ async fn read_commands(
             }
         };
         if matches!(command, Command::Close) {
-            replies
-                .send(Report::Closed)
-                .await
-                .map_err(io::Error::other)?;
             return Ok(());
         }
         // The owner may release a command after the shell has already accepted another.

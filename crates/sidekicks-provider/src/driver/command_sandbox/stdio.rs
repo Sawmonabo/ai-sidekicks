@@ -13,9 +13,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::wsl::{self, Operation};
 use sidekicks_platforms::{ChildEnd, ChildExit, ChildTree, PathRules, Spawner, read_child_exit};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::JoinError;
 
 use super::{LOGIN_VARIABLES, SandboxCommand, SandboxInput, SandboxRequest, StepCommands};
 use crate::child_ending::ChildEnds;
@@ -78,6 +77,26 @@ pub struct SandboxPipes {
     pub exit: BoxFuture<'static, io::Result<ChildExit>>,
 }
 
+impl SandboxPipes {
+    fn new(
+        process_id: u32,
+        input: impl AsyncWrite + Unpin + Send + 'static,
+        output: impl AsyncRead + Unpin + Send + 'static,
+        error: impl AsyncRead + Unpin + Send + 'static,
+        ends: Arc<ChildEnds>,
+        exit: impl Future<Output = Result<io::Result<ChildExit>, JoinError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            process_id,
+            input: Box::new(input),
+            output: Box::new(output),
+            error: Box::new(error),
+            ends,
+            exit: Box::pin(async move { exit.await.map_err(io::Error::other)? }),
+        }
+    }
+}
+
 /// Applies the entry inside the sandbox. Preserve the launcher's proxy, nonce and scratch
 /// variables while allowing a server to set its own login values, including its search path.
 pub fn apply_server_environment(
@@ -106,22 +125,6 @@ pub struct StdioSandbox {
     pub deny_paths: Vec<CredentialDenyPath>,
     /// The personal profiles the driver resolved, in inheritance order.
     pub profiles: Vec<serde_json::Value>,
-}
-
-/// The helper's pipes and process lifetime. Dropping the last stop handle ends the tree.
-pub(crate) struct SandboxedChild {
-    /// The launcher in the helper's process namespace.
-    pub(crate) process_id: u32,
-    /// The input, kept open until the client closes the connection.
-    pub(crate) input: ChildStdin,
-    /// The helper's replies.
-    pub(crate) output: ChildStdout,
-    /// The launcher and helper's diagnostics.
-    pub(crate) error: ChildStderr,
-    /// End requests for the entire tree.
-    pub(crate) ends: Arc<ChildEnds>,
-    /// The child's exit after its descendants have ended.
-    pub(crate) exit: JoinHandle<io::Result<ChildExit>>,
 }
 
 impl StdioSandbox {
@@ -166,24 +169,16 @@ impl StdioSandbox {
             let mut stream = wsl::open(spawner, place, &LaunchStdio(provider)).await?;
             stream.reply(&self).await?;
             let child = crate::wsl::receive_child(stream).await?;
-            Ok(SandboxPipes {
-                process_id: child.process_id,
-                input: Box::new(child.input),
-                output: Box::new(child.output),
-                error: Box::new(child.error),
-                ends: child.ends,
-                exit: Box::pin(async move { child.exit.await.map_err(io::Error::other)? }),
-            })
+            Ok(SandboxPipes::new(
+                child.process_id,
+                child.input,
+                child.output,
+                child.error,
+                child.ends,
+                child.exit,
+            ))
         } else {
-            let child = self.launch(driver, spawner, records).await?;
-            Ok(SandboxPipes {
-                process_id: child.process_id,
-                input: Box::new(child.input),
-                output: Box::new(child.output),
-                error: Box::new(child.error),
-                ends: child.ends,
-                exit: Box::pin(async move { child.exit.await.map_err(io::Error::other)? }),
-            })
+            self.launch(driver, spawner, records).await
         }
     }
 
@@ -194,7 +189,7 @@ impl StdioSandbox {
         driver: &dyn StepCommands,
         spawner: &Spawner,
         records: &Arc<dyn DaemonChildRecords>,
-    ) -> io::Result<SandboxedChild> {
+    ) -> io::Result<SandboxPipes> {
         let scratch = tokio::task::spawn_blocking(tempfile::tempdir).await??;
         let mode = match self.helper {
             StdioHelper::Server => STDIO_SERVER_MODE,
@@ -245,20 +240,37 @@ impl StdioSandbox {
             let exit = tokio::spawn(async move {
                 let mut tree = ChildTree::from_process(recorded.child);
                 let end = wait_for_end(&mut tree, asked).await;
-                tree.end_tree().await?;
+                if matches!(self.helper, StdioHelper::Terminal) {
+                    // The helper normally closes its PTY before exiting. A canceled or
+                    // blocked helper may still own a shell in a different session.
+                    let ended = match end {
+                        Ok(None) => tree.end_tree().await,
+                        Ok(Some(_)) | Err(_) => tree.end_terminal_tree().await,
+                    };
+                    let detached = recorded.record.end_detached_jobs().await;
+                    ended.and(detached).inspect_err(|error| {
+                        tracing::warn!(
+                            process_id,
+                            kind = ?error.kind(),
+                            "the terminal could not be cleaned up, keeping its recovery record"
+                        );
+                    })?;
+                } else {
+                    tree.end_tree().await?;
+                }
                 recorded.record.retire().await;
                 drop(lease);
                 tokio::task::spawn_blocking(move || scratch.close()).await??;
                 Ok(read_child_exit(&tree.wait().await?, end?))
             });
-            Ok::<_, io::Error>(SandboxedChild {
+            Ok::<_, io::Error>(SandboxPipes::new(
                 process_id,
                 input,
                 output,
                 error,
-                ends: Arc::new(ends),
+                Arc::new(ends),
                 exit,
-            })
+            ))
         })
         .await??;
         if let Some(prefix) = input {

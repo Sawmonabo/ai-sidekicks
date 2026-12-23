@@ -8,8 +8,10 @@ use std::sync::Once;
 use futures_util::future::join_all;
 use sysinfo::{Pid, System};
 
+use crate::PinnedProcess;
 use crate::pinned_process::KILL_WAIT_BOUND;
-use crate::{PinnedProcess, pin_running_process};
+#[cfg(unix)]
+use crate::{ParentProcess, pin_running_process, read_parent_process};
 
 // The open-files setting is process-wide and takes effect at the first refresh, so it is set once.
 static NO_OPEN_PROCESS_FILES: Once = Once::new();
@@ -47,15 +49,19 @@ pub fn tree_under(system: &System, root: Pid) -> Vec<Pid> {
 }
 
 /// Ends each of `process_ids` outright in the order given, so with parents listed before their
-/// children, as [`tree_under`] lists them, no ended parent starts another; a process already gone
-/// is skipped. Each is pinned before its kill, so no process its id passes to meanwhile is ended.
+/// children, as [`tree_under`] lists them, no ended parent starts another. The caller pins each
+/// candidate and checks its ownership on the blocking pool, returning none to skip it.
 /// Answers once each has exited, on macOS once it has begun its exit, waiting for them all together
 /// under one kill's bound. Fails with the first error a pin, a kill or a wait met, every kill still
 /// sent, and with `TimedOut` when one still runs past the bound.
-pub async fn end_processes(process_ids: Vec<u32>) -> io::Result<()> {
-    let (killed, kill_result) = tokio::task::spawn_blocking(move || kill_processes(&process_ids))
-        .await
-        .map_err(io::Error::other)?;
+pub async fn end_processes(
+    process_ids: Vec<u32>,
+    pin: impl Fn(u32) -> io::Result<Option<PinnedProcess>> + Send + 'static,
+) -> io::Result<()> {
+    let (killed, kill_result) =
+        tokio::task::spawn_blocking(move || kill_processes(&process_ids, pin))
+            .await
+            .map_err(io::Error::other)?;
     let wait_result = tokio::time::timeout(
         KILL_WAIT_BOUND,
         join_all(killed.iter().map(PinnedProcess::wait_for_end)),
@@ -73,11 +79,14 @@ pub async fn end_processes(process_ids: Vec<u32>) -> io::Result<()> {
 
 // Pins and kills each of `process_ids` in order, answering those the kill reached and the first
 // error met.
-fn kill_processes(process_ids: &[u32]) -> (Vec<PinnedProcess>, io::Result<()>) {
+fn kill_processes(
+    process_ids: &[u32],
+    pin: impl Fn(u32) -> io::Result<Option<PinnedProcess>>,
+) -> (Vec<PinnedProcess>, io::Result<()>) {
     let mut killed = Vec::new();
     let mut result = Ok(());
     for &process_id in process_ids {
-        let kill = pin_running_process(process_id).and_then(|process| match process {
+        let kill = pin(process_id).and_then(|process| match process {
             Some(process) if process.kill()? => Ok(Some(process)),
             _ => Ok(None),
         });
@@ -88,4 +97,39 @@ fn kill_processes(process_ids: &[u32]) -> (Vec<PinnedProcess>, io::Result<()>) {
         }
     }
     (killed, result)
+}
+
+/// Ends an unreaped child's descendants even across sessions. Start at the leaves so each
+/// pinned process can still prove its ancestry before receiving a signal.
+#[cfg(unix)]
+pub(crate) async fn end_descendants(root: u32) -> io::Result<()> {
+    let descendants = tokio::task::spawn_blocking(move || {
+        let mut system = process_table();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing().without_tasks(),
+        );
+        tree_under(&system, Pid::from_u32(root))
+            .into_iter()
+            .skip(1)
+            .rev()
+            .map(Pid::as_u32)
+            .collect()
+    })
+    .await?;
+    end_processes(descendants, move |id| {
+        let Some(process) = pin_running_process(id)? else {
+            return Ok(None);
+        };
+        let mut current = process.clone();
+        while let ParentProcess::Pinned(parent) = read_parent_process(&current)? {
+            if parent.id() == root {
+                return Ok(Some(process));
+            }
+            current = parent;
+        }
+        Ok(None)
+    })
+    .await
 }

@@ -13,7 +13,7 @@ use sidekicks_platforms::{PathRules, TerminalWaker};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use vte::ansi::Processor;
 
 use super::control::{PasteCutCommand, ResizeCommand, TerminalControl};
@@ -29,6 +29,9 @@ use crate::{
 };
 
 type Pending = Mutex<HashMap<u64, Waiting>>;
+
+// A close may spend two seconds each on hangup, terminate and kill before acknowledging.
+const CLOSE_BOUND: Duration = Duration::from_secs(8);
 
 enum Waiting {
     Write(Option<WriteAnswer>, Option<AnswerBytes>),
@@ -54,6 +57,8 @@ pub(crate) struct Remote {
     stop: mpsc::UnboundedSender<Stop>,
     paused: watch::Sender<bool>,
     budget: Arc<Semaphore>,
+    closing: Notify,
+    close_failure: Mutex<Option<Arc<io::Error>>>,
 }
 
 impl Remote {
@@ -93,12 +98,22 @@ impl Remote {
     /// Closing discards any unread output, including output blocked on a stopped subscriber.
     pub(crate) async fn close(&self, control: &TerminalControl) -> Result<(), KillError> {
         self.budget.close();
-        if !control.has_child_exited() && self.stop.send(Stop::Close).is_err() {
-            tracing::debug!("the distribution stream already closed");
+        if self.launcher.is_some() {
+            // A blocked sandbox write cannot delay a close until its next frame boundary.
+            self.closing.notify_one();
+            control.child_exited().await;
+        } else {
+            if !control.has_child_exited() && self.stop.send(Stop::Close).is_err() {
+                tracing::debug!("the distribution stream already closed");
+            }
+            tokio::time::timeout(CLOSE_BOUND, control.child_exited())
+                .await
+                .map_err(|error| KillError::Signal(io::Error::other(error)))?;
         }
-        tokio::time::timeout(Duration::from_secs(8), control.child_exited())
-            .await
-            .map_err(|error| KillError::Signal(io::Error::other(error)))
+        if let Some(error) = lock(&self.close_failure).as_ref() {
+            return Err(KillError::Signal(io::Error::other(Arc::clone(error))));
+        }
+        Ok(())
     }
 }
 
@@ -148,6 +163,8 @@ impl Terminals {
             stop,
             paused,
             budget: Arc::clone(&budget),
+            closing: Notify::new(),
+            close_failure: Mutex::new(None),
         };
         let waker = TerminalWaker::new().map_err(TerminalError::Spawn)?;
         let (channels, output) = channels(
@@ -178,21 +195,50 @@ impl Terminals {
                 resizes,
                 paste_cuts,
             };
-            let result = tokio::select! {
-                biased;
-                () = revoked => Ok(TerminalExit::unconfirmed()),
-                result = async {
-                    tokio::select! {
-                        result = read_reports(receiver, &pending, screen, &output, budget, filter) => result,
-                        result = write_commands(sender, &pending, inputs) => result,
+            let remote = control
+                .remote
+                .as_ref()
+                .expect("the attached terminal is remote");
+            let result = {
+                let reports = read_reports(
+                    receiver,
+                    &pending,
+                    screen,
+                    &output,
+                    Arc::clone(&budget),
+                    filter,
+                );
+                tokio::pin!(reports);
+                let result = tokio::select! {
+                    biased;
+                    () = revoked => None,
+                    () = remote.closing.notified() => None,
+                    result = async {
+                        tokio::select! {
+                            result = &mut reports => result,
+                            result = write_commands(sender, &pending, inputs) => result,
+                        }
+                    } => Some(result),
+                };
+                match result {
+                    Some(result) => result,
+                    None => {
+                        // The writer has dropped, so no more input can reach the helper.
+                        // Keep reading until its PTY closes, even with a paused subscriber.
+                        budget.close();
+                        tokio::time::timeout(CLOSE_BOUND, reports)
+                            .await
+                            .unwrap_or_else(|error| Err(error.into()))
                     }
-                } => result,
+                }
             };
-            let exit = result.unwrap_or_else(|error| {
-                tracing::warn!(kind = ?error.kind(), "the terminal disconnected");
+            drop(pending);
+            let finished = finish.await;
+            let exit = finished.and(result).unwrap_or_else(|error| {
+                tracing::warn!(kind = ?error.kind(), "the terminal did not close cleanly");
+                *lock(&remote.close_failure) = Some(Arc::new(error));
                 TerminalExit::unconfirmed()
             });
-            finish.await;
             control.mark_exited();
             control.report_exit(exit);
             drop(output);
@@ -225,28 +271,44 @@ async fn write_commands(
     loop {
         let (command, waiting, bytes) = tokio::select! {
             biased;
-            Some(stop)=inputs.stops.recv()=>match stop {
-                Stop::Job(command,job,answer)=>(Command::Job(command,job),Waiting::Job(answer),None),
-                Stop::Release(command)=>{
+            Some(stop) = inputs.stops.recv() => match stop {
+                Stop::Job(command, job, answer) => {
+                    (Command::Job(command, job), Waiting::Job(answer), None)
+                }
+                Stop::Release(command) => {
                     write_frame(&mut sender, &(id, Command::Release(command))).await?;
                     id += 1;
                     continue;
                 }
-                Stop::Signal(signal,answer)=>(Command::Signal(signal),Waiting::Signal(answer),None),
-                Stop::Close=>{
+                Stop::Signal(signal, answer) => {
+                    (Command::Signal(signal), Waiting::Signal(answer), None)
+                }
+                Stop::Close => {
                     write_frame(&mut sender, &(id, Command::Close)).await?;
                     return std::future::pending().await;
                 }
             },
-            Ok(())=inputs.pauses.changed()=>(Command::Pause(*inputs.pauses.borrow_and_update()),Waiting::Pause,None),
-            Some(resize)=inputs.resizes.recv()=>(Command::Resize{rows:resize.rows,columns:resize.columns},
-                Waiting::Resize(resize),None),
-            Some(write)=inputs.writes.recv()=>{
-                let delivery=write.into_delivery();
-                let command=Command::Write{length:delivery.bytes.len(),part:delivery.part,wait_until_written:delivery.wait_until_written};
-                (command,Waiting::Write(delivery.answer,delivery.held),Some(delivery.bytes))
+            Ok(()) = inputs.pauses.changed() => {
+                (Command::Pause(*inputs.pauses.borrow_and_update()), Waiting::Pause, None)
             }
-            Some(cut)=inputs.paste_cuts.recv()=>(Command::Cut(cut.key),Waiting::Cut(cut),None),
+            Some(resize) = inputs.resizes.recv() => (
+                Command::Resize { rows: resize.rows, columns: resize.columns },
+                Waiting::Resize(resize),
+                None,
+            ),
+            Some(write) = inputs.writes.recv() => {
+                let delivery = write.into_delivery();
+                let command = Command::Write {
+                    length: delivery.bytes.len(),
+                    part: delivery.part,
+                    wait_until_written: delivery.wait_until_written,
+                };
+                let waiting = Waiting::Write(delivery.answer, delivery.held);
+                (command, waiting, Some(delivery.bytes))
+            }
+            Some(cut) = inputs.paste_cuts.recv() => {
+                (Command::Cut(cut.key), Waiting::Cut(cut), None)
+            }
         };
         lock(pending).insert(id, waiting);
         write_frame(&mut sender, &(id, command)).await?;
