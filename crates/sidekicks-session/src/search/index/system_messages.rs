@@ -20,7 +20,7 @@ pub(super) fn message_text(
         .map(|description| description.name)
         .or_else(|| event["provider"].as_str());
     let settings = descriptor.map_or("settings", |description| description.settings_file_word);
-    let for_lead = event["agentId"].as_str() == lead;
+    let for_lead = lead.is_some() && event["agentId"].as_str() == lead;
     let text = |key: &str| event[key].as_str();
     Some(match kind {
         SessionEventType::SessionCreated => format!(
@@ -42,15 +42,60 @@ pub(super) fn message_text(
             with_detail(words::COMPACTION_LABEL, text("summary"))
         }
         SessionEventType::SessionRestoreCompleted => restore(event)?,
+        SessionEventType::AgentRunStepLimitReached
+        | SessionEventType::SessionSpendLimitReached
+        | SessionEventType::SessionExchangeEnded
+        | SessionEventType::AgentTurnInterrupted
+        | SessionEventType::AgentChildrenStopped
+        | SessionEventType::AgentRunTokenLimitReached => interruption(kind, event)?,
+        SessionEventType::SessionNoticePosted => notice(event, for_lead, provider, settings)?,
+        SessionEventType::GitSettled => git(event)?,
+        SessionEventType::SessionSideQuestionAnswered => format!(
+            "{}\n{}\n{}",
+            words::SIDE_QUESTION_LABEL,
+            text("question")?,
+            text("answer")?
+        ),
+        SessionEventType::SessionGoalUpdated
+        | SessionEventType::SessionGoalCleared
+        | SessionEventType::ApprovalReviewerFlagged
+        | SessionEventType::AgentTurnRerouted => agent_message(kind, event, for_lead)?,
+        SessionEventType::AgentRunRecoveryStepsAdded => {
+            let count = event["count"].as_u64()?;
+            let step = if count == 1 { "step" } else { "steps" };
+            format!(
+                "Added {count} {step} from {}'s record after the restart",
+                provider?
+            )
+        }
+        SessionEventType::AgentRunFailed => {
+            let exit = event.get("processExit")?;
+            with_detail(
+                &format!(
+                    "{}\n{}",
+                    words::TURN_ENDED_LABEL,
+                    process_end(provider?, exit)
+                ),
+                exit["outputTail"].as_str(),
+            )
+        }
+        SessionEventType::SessionSweptToCheckout => words::SWEPT_TO_CHECKOUT_LABEL.into(),
+        _ => return None,
+    })
+}
+
+fn interruption(kind: SessionEventType, event: &Value) -> Option<String> {
+    let text = |key: &str| event[key].as_str();
+    Some(match kind {
         SessionEventType::AgentRunStepLimitReached => {
             format!("{} · {}", words::STEP_LIMIT_LABEL, event["count"].as_u64()?)
         }
         SessionEventType::SessionSpendLimitReached => {
             let amount = event["spendLimitUsdMicros"].as_u64()?;
             let dollars = if (1..=500_000).contains(&amount) {
-                format!("0.{:04}", (amount + 50) / 100)
+                format!("0.{:04}", amount.saturating_add(50) / 100)
             } else {
-                let cents = (amount + 5_000) / 10_000;
+                let cents = amount.saturating_add(5_000) / 10_000;
                 format!("{}.{:02}", cents / 100, cents % 100)
             };
             format!("{} · ${dollars}", words::SPEND_LIMIT_LABEL)
@@ -95,16 +140,15 @@ pub(super) fn message_text(
         SessionEventType::AgentRunTokenLimitReached => format!(
             "{} · {}",
             words::TOKEN_LIMIT_LABEL,
-            event["tokenLimit"].as_u64()?
+            compact_count(event["tokenLimit"].as_u64()?)
         ),
-        SessionEventType::SessionNoticePosted => notice(event, for_lead, provider, settings)?,
-        SessionEventType::GitSettled => git(event)?,
-        SessionEventType::SessionSideQuestionAnswered => format!(
-            "{}\n{}\n{}",
-            words::SIDE_QUESTION_LABEL,
-            text("question")?,
-            text("answer")?
-        ),
+        _ => return None,
+    })
+}
+
+fn agent_message(kind: SessionEventType, event: &Value, for_lead: bool) -> Option<String> {
+    let text = |key: &str| event[key].as_str();
+    Some(match kind {
         SessionEventType::SessionGoalUpdated if for_lead => match text("status")? {
             "active" if event["replaced"] == true => words::GOAL_UPDATED_LABEL.into(),
             "active" => words::GOAL_SET_LABEL.into(),
@@ -146,26 +190,6 @@ pub(super) fn message_text(
                 detail,
             )
         }
-        SessionEventType::AgentRunRecoveryStepsAdded => {
-            let count = event["count"].as_u64()?;
-            let step = if count == 1 { "step" } else { "steps" };
-            format!(
-                "Added {count} {step} from {}'s record after the restart",
-                provider?
-            )
-        }
-        SessionEventType::AgentRunFailed => {
-            let exit = event.get("processExit")?;
-            with_detail(
-                &format!(
-                    "{}\n{}",
-                    words::TURN_ENDED_LABEL,
-                    process_end(provider?, exit)
-                ),
-                exit["outputTail"].as_str(),
-            )
-        }
-        SessionEventType::SessionSweptToCheckout => words::SWEPT_TO_CHECKOUT_LABEL.into(),
         _ => return None,
     })
 }
@@ -184,7 +208,7 @@ fn process_end(provider: &str, end: &Value) -> String {
             .unwrap_or(words::UNNAMED_PROCESS_SIGNAL);
         format!("{provider} ended unexpectedly · {reason}")
     } else if let Some(seconds) = end["silentSeconds"].as_u64() {
-        let minutes = (seconds + 30) / 60;
+        let minutes = seconds.saturating_add(30) / 60;
         let unit = if minutes == 1 { "minute" } else { "minutes" };
         format!("{provider} stopped answering · No reply for {minutes} {unit}")
     } else if let Some(line) = end["startFailure"]
@@ -200,9 +224,14 @@ fn process_end(provider: &str, end: &Value) -> String {
 fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str) -> Option<String> {
     let text = |key: &str| event[key].as_str();
     Some(match text("kind")? {
-        "toolMemoryCapReached" => format!("Stopped at the memory cap · {}", text("command")?),
-        "toolMemoryCapUnavailable" => {
-            format!("Couldn’t apply the memory cap · {}", text("command")?)
+        kind @ ("toolMemoryCapReached" | "toolMemoryCapUnavailable") => {
+            let cause = if kind == "toolMemoryCapReached" {
+                "Stopped at"
+            } else {
+                "Couldn’t apply"
+            };
+            let amount = byte_quantity(event["capBytes"].as_u64()?);
+            format!("{cause} the {amount} memory cap · {}", text("command")?)
         }
         "voiceStarted" => format!(
             "{} · {} Space to talk",
@@ -284,22 +313,65 @@ fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str)
                 )
             }
         }
-        "mainCheckoutOperationAppeared" => {
-            let operation = match text("operation")? {
-                "cherryPick" => "Cherry-pick",
-                "merge" => "Merge",
-                "rebase" => "Rebase",
-                "bisect" => "Bisect",
-                "revert" => "Revert",
-                _ => return None,
-            };
-            format!("{operation} {}", words::MAIN_CHECKOUT_OPERATION_LABEL)
-        }
+        "mainCheckoutOperationAppeared" => main_checkout_operation(text("operation")?)?,
         "worktreeRebuilt" => format!("{} {}", words::WORKTREE_REBUILT_LABEL, text("branch")?),
         "workflowCommand" => text("message")?.to_owned(),
         "capturesLeftBehind" => format!("{} {}", words::CAPTURES_LEFT_BEHIND_LABEL, text("path")?),
         _ => return None,
     })
+}
+
+// Use the same units as the transcript. The index separates words at punctuation,
+// so a decimal separator is independent of the viewing device's region.
+fn byte_quantity(bytes: u64) -> String {
+    let mut unit = "B";
+    let mut divisor = 1;
+    for label in ["KiB", "MiB", "GiB", "TiB"] {
+        if bytes / divisor < 1024 {
+            break;
+        }
+        divisor *= 1024;
+        unit = label;
+    }
+    let tenths = bytes.saturating_mul(10).saturating_add(divisor / 2) / divisor;
+    if divisor == 1 || tenths >= 1000 {
+        format!("{} {unit}", bytes.saturating_add(divisor / 2) / divisor)
+    } else {
+        format!("{}.{} {unit}", tenths / 10, tenths % 10)
+    }
+}
+
+fn compact_count(count: u64) -> String {
+    let mut unit = "";
+    let mut divisor = 1;
+    for label in ["K", "M", "B", "T"] {
+        if count.saturating_add(divisor / 2) / divisor < 1000 {
+            break;
+        }
+        divisor *= 1000;
+        unit = label;
+    }
+    let tenths = count.saturating_mul(10).saturating_add(divisor / 2) / divisor;
+    if divisor == 1 || tenths >= 100 || tenths.is_multiple_of(10) {
+        format!("{}{unit}", count.saturating_add(divisor / 2) / divisor)
+    } else {
+        format!("{}.{}{unit}", tenths / 10, tenths % 10)
+    }
+}
+
+fn main_checkout_operation(word: &str) -> Option<String> {
+    let operation = match word {
+        "cherryPick" => "Cherry-pick",
+        "merge" => "Merge",
+        "rebase" => "Rebase",
+        "bisect" => "Bisect",
+        "revert" => "Revert",
+        _ => return None,
+    };
+    Some(format!(
+        "{operation} {}",
+        words::MAIN_CHECKOUT_OPERATION_LABEL
+    ))
 }
 
 fn git(event: &Value) -> Option<String> {

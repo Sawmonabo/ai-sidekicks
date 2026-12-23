@@ -1,17 +1,8 @@
-// The reset-all control, and the defaults it restores named one by one.
-//
-// A per-row reset can show its default on the control because one row restores to one chord;
-// one button restoring N rows to N chords cannot, so the list is the promise. Every changed
-// row is listed with the shipped chord that comes back, never the effective one, which has
-// these overrides composed onto it. A command with no shipped chord restores to none, in the
-// words `describeShippedChord` gives the per-row control.
-
 import type { ReactNode } from "react";
 
-import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { describeShippedChord } from "./KeybindingRowBody.js";
+import { ChordChoices, describeShippedChords } from "./KeybindingRowBody.js";
 import type { KeybindingRow } from "../keybinding-map.js";
 
 /** Props for {@link ResetAllKeybindings}. */
@@ -40,11 +31,11 @@ export function ResetAllKeybindings(props: ResetAllKeybindingsProps): ReactNode 
           <li key={row.commandId}>
             <span>{row.title}</span>
             <span>
-              {row.shippedChord === undefined ? (
+              {row.shippedChords.length === 0 ? (
                 "back to no chord"
               ) : (
                 <>
-                  back to <ChordHint chord={row.shippedChord} />
+                  back to <ChordChoices chords={row.shippedChords} />
                 </>
               )}
             </span>
@@ -60,7 +51,7 @@ export function ResetAllKeybindings(props: ResetAllKeybindingsProps): ReactNode 
           `Reset all ${formatCount(props.changedRows.length)} changed ` +
           `${props.changedRows.length === 1 ? "shortcut" : "shortcuts"} to the ones the app ` +
           `ships: ${props.changedRows
-            .map((row) => `${row.title} to ${describeShippedChord(row.shippedChord)}`)
+            .map((row) => `${row.title} to ${describeShippedChords(row.shippedChords)}`)
             .join("; ")}`
         }
         onClick={props.onResetAll}

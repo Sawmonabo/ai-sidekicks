@@ -31,17 +31,17 @@ export interface KeybindingRow {
   readonly group: string;
   /** The one line under the title saying what the act does, or `undefined` where none is written. */
   readonly description: string | undefined;
-  /** The chord bound to this command, or `undefined` when it has none. */
-  readonly chord: string | undefined;
+  /** The shortcuts that run the command, in display order. */
+  readonly chords: readonly string[];
   /** Present when the host takes this chord before the app can. */
   readonly unavailableReason: string | undefined;
   /**
-   * The chord the app ships for this command, or `undefined` where it ships none.
+   * The shortcuts the app ships for this command.
    *
    * Carried so a reset control can name what it restores. It is the shipped table's answer,
    * never the effective one, which already has the overrides composed onto it.
    */
-  readonly shippedChord: string | undefined;
+  readonly shippedChords: readonly string[];
   /**
    * True when this row's chord is a person's rather than the app's.
    *
@@ -111,17 +111,19 @@ export function composeKeybindingRows(options: {
         left.title.localeCompare(right.title),
     )
     .map((command): KeybindingRow => {
-      const bound = options.bindings.find((binding) => binding.commandId === command.id);
+      const chordsFor = (bindings: readonly Keybinding[]) =>
+        bindings.filter((binding) => binding.commandId === command.id).map(({ chord }) => chord);
+      const chords = chordsFor(options.bindings);
       return {
         commandId: command.id,
         title: command.title,
         group: command.group,
         description: command.description,
-        chord: bound?.chord,
-        unavailableReason:
-          bound === undefined ? undefined : reservedChordReason(bound.chord, convention),
-        shippedChord: options.shippedBindings.find((binding) => binding.commandId === command.id)
-          ?.chord,
+        chords,
+        unavailableReason: chords
+          .map((chord) => reservedChordReason(chord, convention))
+          .find((reason) => reason !== undefined),
+        shippedChords: chordsFor(options.shippedBindings),
         overridden: overrides[command.id] !== undefined,
       };
     });
@@ -173,9 +175,7 @@ function rankInGroup(command: CommandDefinition): number {
 
 /** The strings one row offers the scorer; the chord is dropped where the row has none. */
 function matchCandidatesOf(row: KeybindingRow, convention: KeyboardConvention): readonly string[] {
-  return row.chord === undefined
-    ? [row.title]
-    : [row.title, formatChordForPlatform(row.chord, convention)];
+  return [row.title, ...row.chords.map((chord) => formatChordForPlatform(chord, convention))];
 }
 
 /** Keys that are only ever held, never the key OF a chord. */

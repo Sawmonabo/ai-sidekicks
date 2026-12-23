@@ -3,7 +3,7 @@
 // The page composes rows, announces and owns the acts; this draws one row and reads one
 // keystroke, and `readChordFromEvent` decides the recorder's grammar as a pure function.
 
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
@@ -28,16 +28,21 @@ export interface KeybindingRowBodyProps {
   readonly onReset: () => void;
 }
 
-/**
- * What a reset control promises, in words, for one row: the shipped chord as the platform
- * prints it.
- *
- * Exported so the reset-all control makes the same promise in the same words.
- */
-export function describeShippedChord(shippedChord: string | undefined): string {
-  return shippedChord === undefined
+/** What a reset control restores, including every alternative for one command. */
+export function describeShippedChords(chords: readonly string[]): string {
+  return chords.length === 0
     ? "no chord"
-    : formatChordForPlatform(shippedChord, HOST_KEYBOARD_CONVENTION);
+    : chords.map((chord) => formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)).join(" or ");
+}
+
+/** Show all the ways of invoking a command on the same settings row. */
+export function ChordChoices({ chords }: { readonly chords: readonly string[] }): ReactNode {
+  return chords.map((chord, index) => (
+    <Fragment key={chord}>
+      {index === 0 ? null : " or "}
+      <ChordHint chord={chord} />
+    </Fragment>
+  ));
 }
 
 /**
@@ -56,10 +61,10 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
     <>
       <div className="meridian-keymap__head">
         <span className="meridian-keymap__title">{row.title}</span>
-        {row.chord === undefined ? (
+        {row.chords.length === 0 ? (
           <Nothing kind="empty" placement="inline" title="No chord" />
         ) : (
-          <ChordHint chord={row.chord} />
+          <ChordChoices chords={row.chords} />
         )}
       </div>
       {row.description === undefined ? null : (
@@ -122,16 +127,16 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
               "meridian-keymap__reset meridian-action-button meridian-action-button--compact"
             }
             aria-label={
-              `Reset ${row.title} to ${describeShippedChord(row.shippedChord)}, ` +
+              `Reset ${row.title} to ${describeShippedChords(row.shippedChords)}, ` +
               "the chord the app ships"
             }
             onClick={props.onReset}
           >
-            {row.shippedChord === undefined ? (
+            {row.shippedChords.length === 0 ? (
               "Reset to no chord"
             ) : (
               <>
-                Reset to <ChordHint chord={row.shippedChord} />
+                Reset to <ChordChoices chords={row.shippedChords} />
               </>
             )}
           </button>

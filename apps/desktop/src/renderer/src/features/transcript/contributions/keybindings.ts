@@ -12,7 +12,7 @@ export const TRANSCRIPT_KEY_BINDINGS: readonly Keybinding[] = [
     when: WHEN_SESSION_ACTIVE,
     allowInTextInput: true,
   },
-  { chord: "Enter", commandId: "transcript.findNextInBox", when: WHEN_FIND_FOCUSED },
+  { chord: "Enter", commandId: "transcript.findNext", when: WHEN_FIND_FOCUSED },
   {
     chord: "$mod+g",
     commandId: "transcript.findNext",

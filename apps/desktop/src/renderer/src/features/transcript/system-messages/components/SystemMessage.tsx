@@ -6,6 +6,17 @@ import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 
+import { isRunSettled } from "#renderer/lib/run-state.js";
+import { parseInstant } from "#renderer/lib/instant.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
 import { LimitAction } from "./LimitAction.js";
@@ -68,7 +79,12 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         {systemMessage.parent !== undefined ? (
           <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
         ) : summary === undefined ? (
-          <span className="meridian-system-message__label">{systemMessage.label}</span>
+          <span className="meridian-system-message__label">
+            {systemMessage.label}
+            {systemMessage.interruptedRunId !== undefined && sessionStore !== undefined ? (
+              <RunningChildren sessionStore={sessionStore} message={systemMessage} />
+            ) : null}
+          </span>
         ) : (
           // The label is the button's name; the chevron carries no words of its own.
           <button
@@ -135,6 +151,46 @@ function OpenFreshSession({ sessionId }: { readonly sessionId: string }): React.
     >
       Open
     </button>
+  );
+}
+
+// Read the shared tree only for visible interruptions. Children dispatched later, or before
+// this turn started, do not belong to this row.
+function RunningChildren({
+  sessionStore,
+  message,
+}: {
+  readonly sessionStore: SessionStore;
+  readonly message: SystemMessageReading;
+}): React.JSX.Element | null {
+  const clock = useClock();
+  const bridge = usePlatformBridge();
+  const links = useSessionChildRunLinks(sessionStore, () =>
+    createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
+  );
+  const children = usePushDrivenRead(links);
+  if (children.kind !== "loaded") return null;
+  const end = parseInstant(message.timestamp).epochMilliseconds;
+  const start =
+    message.turnStartedAt === undefined
+      ? undefined
+      : parseInstant(message.turnStartedAt).epochMilliseconds;
+  const count = children.value.children.filter((child) => {
+    const parent = child.kind === "run" ? child.parentRunId : child.runId;
+    if (parent !== message.interruptedRunId || isRunSettled(child.state)) return false;
+    const sent = parseInstant(child.head.startedAt).epochMilliseconds;
+    return (
+      sent !== undefined &&
+      end !== undefined &&
+      sent <= end &&
+      (start === undefined || sent >= start)
+    );
+  }).length;
+  return count === 0 ? null : (
+    <>
+      {" "}
+      · {count} {count === 1 ? "sidekick" : "sidekicks"} still running
+    </>
   );
 }
 

@@ -74,13 +74,10 @@ describe("composing rows", () => {
       convention: MAC_KEYBOARD_CONVENTION,
     });
     const workflows = rows.find((row) => row.commandId === "frame.goToWorkflows");
-    expect(workflows?.chord).toBe("$mod+Shift+w");
-    expect(rows.find((row) => row.commandId === "bridge.checkForUpdates")?.chord).toBeUndefined();
-    // "Back to no chord" and "back to some chord" differ; only an absent `shippedChord` carries
-    // the first.
-    expect(
-      rows.find((row) => row.commandId === "bridge.checkForUpdates")?.shippedChord,
-    ).toBeUndefined();
+    expect(workflows?.chords).toEqual(["$mod+Shift+w"]);
+    const updates = rows.find((row) => row.commandId === "bridge.checkForUpdates");
+    expect(updates?.chords).toEqual([]);
+    expect(updates?.shippedChords).toEqual([]);
   });
 
   it("marks a bound chord the host takes, and leaves the others unmarked", () => {
@@ -122,8 +119,8 @@ describe("composing rows", () => {
       convention: MAC_KEYBOARD_CONVENTION,
     });
     const changed = rows.find((row) => row.commandId === "frame.goToSessions");
-    expect(changed?.chord).toBe("$mod+9");
-    expect(changed?.shippedChord).toBe("$mod+b");
+    expect(changed?.chords).toEqual(["$mod+9"]);
+    expect(changed?.shippedChords).toEqual(["$mod+b"]);
   });
 });
 

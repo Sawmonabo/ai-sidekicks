@@ -70,8 +70,28 @@ static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
            WHEN event.type = '{user_message}' THEN json_extract(event.payload, '$.message')
            WHEN event.type IN ('{agent_message}', '{reasoning}') THEN CASE WHEN event.content_payload IS NOT NULL THEN '' END
            WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
+           WHEN event.type = '{interrupted}' AND json_extract(event.payload, '$.cause') IS NULL
+             AND EXISTS (
+               SELECT 1 FROM session_events AS related
+                WHERE related.session_id = event.session_id AND related.run_id = event.run_id
+                  AND (related.type = '{exchange}' OR (related.type IN ('{pausing}', '{paused}')
+                       AND related.sequence < event.sequence))
+                  AND {related_readable}
+                  AND NOT EXISTS (
+                    SELECT 1 FROM session_events AS boundary
+                     WHERE boundary.session_id = event.session_id AND boundary.run_id = event.run_id
+                       AND boundary.type = '{started}'
+                       AND boundary.sequence BETWEEN min(event.sequence, related.sequence)
+                                                 AND max(event.sequence, related.sequence)))
+             THEN NULL
            ELSE event.payload
-         END"
+         END",
+        interrupted = SessionEventType::AgentTurnInterrupted.as_str(),
+        exchange = SessionEventType::SessionExchangeEnded.as_str(),
+        pausing = SessionEventType::AgentRunPausing.as_str(),
+        paused = SessionEventType::AgentRunPaused.as_str(),
+        started = SessionEventType::AgentTurnStarted.as_str(),
+        related_readable = outside_skipped_ranges_sql("related"),
     )
 });
 
@@ -104,7 +124,8 @@ static CONTINUATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
              ON piece.session_id = first.session_id
             AND piece.joins_sequence = coalesce(first.joins_sequence, first.sequence)
             AND piece.sequence > first.sequence
-          WHERE first.rowid = ? AND piece.content_payload IS NOT NULL AND {}
+          WHERE first.rowid = ? AND piece.content_payload IS NOT NULL
+            AND json_valid(piece.payload) AND {}
           ORDER BY piece.sequence",
         stored_body_place_sql("piece"),
         outside_skipped_ranges_sql("piece"),
@@ -476,7 +497,8 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
            {event_text} AS text, event.id AS event_id, event.sequence, {NO_TAG_SQL},
            {event_body},
            CASE WHEN event.join_key IS NOT NULL THEN (
-              SELECT coalesce(sum(CASE WHEN json_valid(piece.payload) THEN {piece_length} END), 0)
+              SELECT coalesce(sum(CASE WHEN json_valid(piece.payload)
+                          THEN coalesce({piece_length}, length(piece.content_payload)) END), 0)
                 FROM session_events AS piece
                WHERE piece.session_id = event.session_id
                  AND piece.joins_sequence = coalesce(event.joins_sequence, event.sequence)

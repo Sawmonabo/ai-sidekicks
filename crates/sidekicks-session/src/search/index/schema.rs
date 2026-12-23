@@ -2,6 +2,7 @@
 //! that change searchable text, and the log of lowered highest rowids a held search reads its rows
 //! against. The daemon's schema script runs it with the rest.
 
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_search::index::IndexRowKind;
 use sidekicks_store::database::schema::{SESSION_EVENTS_TABLE, SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
@@ -93,6 +94,10 @@ fn search_index_schema_sql() -> String {
     let kinds = sql_list_of_every::<IndexRowKind>();
     let operations = sql_list_of_every::<OutboxOperation>();
     let indexed_event_types = INDEXED_EVENT_TYPES_SQL.as_str();
+    let exchange = SessionEventType::SessionExchangeEnded.as_str();
+    let started = SessionEventType::AgentTurnStarted.as_str();
+    let interrupted = SessionEventType::AgentTurnInterrupted.as_str();
+    let turn_key = index_key_sql("turn.rowid", IndexRowKind::Event);
     let skipped_type = DAMAGED_EVENTS_SKIPPED_TYPE.as_str();
     let event = <&'static str>::from(IndexRowKind::Event);
     let title = <&'static str>::from(IndexRowKind::Title);
@@ -194,6 +199,22 @@ WHEN NEW.type IN ({indexed_event_types})
 BEGIN
   {event_insert}
   {changed_join}
+END;
+
+-- An exchange can end after the provider confirms an interruption. Its message replaces
+-- the ordinary interruption for that turn.
+CREATE TRIGGER trg_session_search_exchange_ended AFTER INSERT ON {SESSION_EVENTS_TABLE}
+WHEN NEW.type = '{exchange}' AND NEW.run_id IS NOT NULL
+BEGIN
+  INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
+  SELECT {turn_key}, '{event}', session.rowid, '{row}'
+    FROM sessions AS session
+    JOIN {SESSION_EVENTS_TABLE} AS turn ON turn.rowid = (
+      SELECT previous.rowid FROM {SESSION_EVENTS_TABLE} AS previous
+       WHERE previous.session_id = NEW.session_id AND previous.run_id = NEW.run_id
+         AND previous.type IN ('{started}', '{interrupted}')
+       ORDER BY previous.sequence DESC LIMIT 1)
+   WHERE session.id = NEW.session_id AND turn.type = '{interrupted}';
 END;
 
 CREATE TRIGGER trg_session_search_event_update

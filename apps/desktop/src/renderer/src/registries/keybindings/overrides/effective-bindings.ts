@@ -72,8 +72,10 @@ export function composeEffectiveBindings(
   const effective: Keybinding[] = [];
   const boundByDefault = new Set<string>();
   for (const binding of defaults) {
-    boundByDefault.add(binding.commandId);
     const override = overrides[binding.commandId];
+    // One replacement covers all defaults for the same command, in its primary scope.
+    if (override !== undefined && boundByDefault.has(binding.commandId)) continue;
+    boundByDefault.add(binding.commandId);
     if (override === undefined) {
       effective.push(binding);
     } else if (override !== null) {

@@ -12,10 +12,7 @@ import {
   type TranscriptActs,
   type MountedTranscript,
 } from "#renderer/registries/transcript/registry.js";
-import {
-  WHEN_FIND_FOCUSED,
-  WHEN_SESSION_ACTIVE,
-} from "#renderer/registries/commands/when-clause/vocabulary.js";
+import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { TRANSCRIPT_KEY_BINDINGS } from "./keybindings.js";
 import { TRANSCRIPT_OWNER } from "./screens.js";
 
@@ -40,7 +37,7 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.find",
       title: "Find in this session",
-      description: "Finds text in the conversation or the focused terminal.",
+      description: "Opens the find box over the transcript, or refocuses it.",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       keywords: ["search", "grep"],
@@ -49,24 +46,16 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.findNext",
       title: "Next match",
-      description: "Moves to the next match in the open find box.",
+      description: "Moves to the next match while the find box is open.",
       name: "Find next match",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       run: acts.stepFindNext,
     },
     {
-      id: "transcript.findNextInBox",
-      title: "Next match in Find",
-      description: "Moves forward while typing in the find box.",
-      group: TRANSCRIPT_COMMAND_GROUP,
-      when: WHEN_FIND_FOCUSED,
-      run: acts.stepFindNext,
-    },
-    {
       id: "transcript.findPrevious",
       title: "Previous match",
-      description: "Moves to the previous match in the open find box.",
+      description: "Moves to the previous match while the find box is open.",
       name: "Find previous match",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
@@ -75,7 +64,7 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.closeFind",
       title: "Close find",
-      description: "Closes the find box and clears its marks.",
+      description: "Closes the find box and clears the highlights, while it is open.",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       run: acts.closeFind,

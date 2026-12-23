@@ -482,6 +482,7 @@ export function groupRowsByRun(
 ): readonly RunGroup[] {
   const runGroupIndex = new RunGroupIndex(runEntities);
   const classifier = new SystemMessageClassifier();
+  classifier.readInterruptions(rows);
   for (const row of rows) {
     runGroupIndex.admit(row, classifier.classify(row, messageContext) !== undefined);
   }

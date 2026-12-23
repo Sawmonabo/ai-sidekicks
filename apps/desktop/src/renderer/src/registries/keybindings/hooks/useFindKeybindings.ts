@@ -23,7 +23,7 @@ export function useFindKeybindings(
     event.preventDefault();
     event.stopPropagation();
     switch (key.binding.commandId) {
-      case "transcript.findNextInBox":
+      case "transcript.findNext":
         step("next");
         break;
       case "transcript.findPrevious":

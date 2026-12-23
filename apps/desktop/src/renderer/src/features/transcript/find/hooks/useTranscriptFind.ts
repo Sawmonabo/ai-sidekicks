@@ -18,7 +18,7 @@ import { selectedIndex, walkToMatch, type FindWalk } from "../walk.js";
 
 const HELD_QUERY = new HeldValueKey<{ query: string }>();
 const INDEXED_ROWS = new Set<string>(TRANSCRIPT_SEARCH_EVENTS);
-const SEARCH_CHANGES = new Set([...INDEXED_ROWS, "session.message.updated"]);
+const SEARCH_CHANGES = new Set([...INDEXED_ROWS, "session.damagedEvents.skipped"]);
 const EMPTY: FindWalk = { before: 0, total: 0 };
 const NO_ROWS: readonly ProjectedTranscriptRow[] = [];
 

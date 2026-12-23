@@ -114,6 +114,7 @@ export interface SystemMessageContext {
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
+  readonly interruptedRunId?: string;
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
   readonly command?: ProviderPlaceRequest;
@@ -271,13 +272,19 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     wireType: "session.exchange.ended",
     tone: "quiet",
     read: (row) => {
-      const { peerName, undeliveredMessageCount: count } =
-        row.payload as unknown as SessionExchangeEndedPayload;
+      const {
+        runId,
+        peerName,
+        undeliveredMessageCount: count,
+      } = row.payload as unknown as SessionExchangeEndedPayload;
       const lost =
         count === 0
           ? ""
           : ` · ${formatCount(count)} ${count === 1 ? "message" : "messages"} not delivered`;
-      return { label: `${TURN_INTERRUPTED_LABEL} · exchange with ${peerName} ended${lost}` };
+      return {
+        label: `${TURN_INTERRUPTED_LABEL} · exchange with ${peerName} ended${lost}`,
+        ...(runId === undefined ? {} : { interruptedRunId: runId }),
+      };
     },
   },
   "children-stopped": {
@@ -295,10 +302,10 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     wireType: "agent.turn.interrupted",
     tone: "quiet",
     read: (row) => {
-      const { cause, origin } = row.payload as unknown as AgentTurnInterruptedPayload;
+      const { cause, origin, runId } = row.payload as unknown as AgentTurnInterruptedPayload;
       if (cause === "spendLimit") return { label: SPEND_INTERRUPTION_LABEL };
       return cause === undefined && origin === "provider"
-        ? { label: TURN_INTERRUPTED_LABEL }
+        ? { label: TURN_INTERRUPTED_LABEL, interruptedRunId: runId }
         : undefined;
     },
   },

@@ -123,7 +123,13 @@ export class TranscriptWindowDerivation {
           : appendedStretchOf(this.#transcript, transcript);
     this.#transcript = transcript;
     this.#messageContext = messageContext;
-    if (held === undefined || appended === undefined) {
+    if (
+      held === undefined ||
+      appended === undefined ||
+      appended.some(
+        ({ kind }) => kind === "agent.turn.interrupted" || kind === "session.exchange.ended",
+      )
+    ) {
       const accumulation = new WindowAccumulation(this.#rowByEvent, runEntities);
       this.#held = {
         model: accumulation.admitWholeLog(transcript, held?.model, messageContext, contextChanged),
@@ -227,7 +233,9 @@ class WindowAccumulation {
     if (previous !== undefined) {
       this.#runGroupIndex.followPrevious(previous);
     }
-    for (const projected of this.#projector.project(transcript, retain).rows) {
+    const { rows } = this.#projector.project(transcript, retain);
+    this.#classifier.readInterruptions(rows);
+    for (const projected of rows) {
       // Find and the feed reuse a row's reading by identity. A resolved agent, name or folder
       // can change the words of a held message or make a notice visible for the first time.
       const row =
