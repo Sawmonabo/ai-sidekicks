@@ -102,6 +102,15 @@ static PLAN_WAITS_RESOLVE_SQL: LazyLock<ResolveSql> = LazyLock::new(|| {
     ResolveSql::of("session_id = @session_id AND plan_id IS NOT NULL AND resolved_at IS NULL")
 });
 static STEP_RESOLVE_SQL: LazyLock<ResolveSql> = LazyLock::new(|| ResolveSql::of(OPEN_STEP_ENTRIES));
+// A chain's question can outlive its first run and coexist with that run's own step waits.
+static WORKFLOW_STEPS_RESOLVE_SQL: LazyLock<ResolveSql> =
+    LazyLock::new(|| ResolveSql::of(&format!("{OPEN_MOMENT_ENTRIES} AND node_id IS NOT NULL")));
+static CHAIN_RESOLVE_SQL: LazyLock<ResolveSql> = LazyLock::new(|| {
+    ResolveSql::of(&format!(
+        "{OPEN_MOMENT_ENTRIES} AND node_id IS NULL AND severity = '{actionable}'",
+        actionable = <&'static str>::from(AttentionSeverity::Actionable),
+    ))
+});
 
 /// The bump of the machine's and `@session_id`'s change counts, unguarded.
 pub(crate) static BUMP_ALWAYS_SQL: LazyLock<String> = LazyLock::new(|| version_bump_sql("true"));
@@ -254,7 +263,11 @@ impl EntryRow {
                 row.attempt = Some(i64::from(step.attempt));
                 row.execution_index = Some(i64::from(step.execution_index));
             }
-            AttentionRaise::End {
+            AttentionRaise::Wait {
+                wait: AttentionWait::Chain(workflow_run_id),
+                ..
+            }
+            | AttentionRaise::End {
                 end: AttentionEnd::WorkflowRun(workflow_run_id),
                 ..
             } => row.workflow_run_id = Some(workflow_run_id.to_string()),
@@ -309,8 +322,12 @@ pub(crate) fn change_statements(
                     moment_bindings(&AttentionMoment::Plan(*plan_id)),
                 ),
                 AttentionOpenEntries::WorkflowRun(workflow_run_id) => (
-                    &*MOMENT_RESOLVE_SQL,
+                    &*WORKFLOW_STEPS_RESOLVE_SQL,
                     moment_bindings(&AttentionMoment::WorkflowRun(*workflow_run_id)),
+                ),
+                AttentionOpenEntries::Chain(root) => (
+                    &*CHAIN_RESOLVE_SQL,
+                    moment_bindings(&AttentionMoment::WorkflowRun(*root)),
                 ),
                 AttentionOpenEntries::Step(step) => (&*STEP_RESOLVE_SQL, step_bindings(step)),
             };

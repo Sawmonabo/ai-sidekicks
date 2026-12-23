@@ -9,14 +9,14 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::json;
 use sidekicks_approval::service::ApprovalService;
+use sidekicks_approval::store::{ApprovalRequestReader, WorkflowGateLookup};
 use sidekicks_approval::workflow_gate::{
     ApprovalWaitAnswer, ApprovalWaitOutcome, ApprovalWaits, WorkflowGateCardAsk,
 };
-use sidekicks_contracts::approval::{ApprovalCategory, ApprovalDecision};
+use sidekicks_contracts::approval::{ApprovalCategory, ApprovalDecision, ApprovalResolveRequest};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::gate_resolution::{
     WorkflowGateApprovalCategory, WorkflowGateKind, WorkflowGateResolutionId,
 };
@@ -28,9 +28,7 @@ use sidekicks_workflow::engine::waits::answers::WaitAnswerError;
 use sidekicks_workflow::runs::gate_resolution::{ApprovalCardAnswer, WorkflowGateAnswer};
 
 use super::WorkflowAnswers;
-use rusqlite::OptionalExtension as _;
 use sidekicks_approval::permission_asks::PermissionAsks;
-use sidekicks_contracts::approval::{ApprovalRequestId, ApprovalResolveRequest, ApprovalState};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -204,30 +202,33 @@ pub(super) fn register(
         async move {
             let device = context.calling_device(WorkflowGateResolve::DESCRIPTOR.method)?;
             let run_id = request.workflow_run_id;
-            let node = request.node_id;
-            let (exists, card) = pool.read(ReadLength::Short, move |connection| {
-                let node = node.as_ref().map(WorkflowNodeId::as_str);
-                Ok::<_, PortError>(connection.prepare_cached(
-                    "SELECT (?2 IS NULL OR EXISTS (
-                        SELECT 1 FROM workflow_steps WHERE workflow_run_id = run.id AND node_id = ?2
-                    )), (
-                        SELECT id FROM approval_requests WHERE workflow_run_id = run.id
-                          AND node_id IS ?2 AND state = ?3 ORDER BY created_at LIMIT 1
-                    ) FROM workflow_runs AS run WHERE run.id = ?1",
-                )?.query_row(
-                    rusqlite::params![run_id.text().as_str(), node, <&'static str>::from(ApprovalState::Pending)],
-                    |row| Ok((row.get::<_,bool>(0)?, row.get::<_,Option<String>>(1)?)),
-                ).optional()?)
-            }).await.map_err(HandlerError::Internal)?
-                .ok_or_else(|| workflow_run_not_found(&run_id))?;
-            if !exists {
-                return Err(DomainError::new("This workflow step does not exist.", RefusalCode::WorkflowStepNotFound).into());
-            }
-            let not_waiting = || HandlerError::Refused(DomainError::new(
-                "This step is no longer waiting for approval.", RefusalCode::WorkflowStepNotWaiting,
-            ));
-            let approval_request_id = ApprovalRequestId::new(&card.ok_or_else(not_waiting)?)
-                .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            let gate = pool
+                .read(ReadLength::Short, move |connection| {
+                    ApprovalRequestReader::new(connection)
+                        .read_workflow_gate(&run_id, request.execution_index)
+                        .map_err(PortError::from)
+                })
+                .await
+                .map_err(HandlerError::Internal)?;
+            let not_waiting = || {
+                let message = if request.execution_index.is_some() {
+                    "This step is no longer waiting for approval."
+                } else {
+                    "This chain's question is no longer waiting for approval."
+                };
+                HandlerError::Refused(DomainError::new(message, RefusalCode::WorkflowStepNotWaiting))
+            };
+            let approval_request_id = match gate {
+                WorkflowGateLookup::NoRun => return Err(workflow_run_not_found(&run_id).into()),
+                WorkflowGateLookup::NoStep => {
+                    return Err(DomainError::new(
+                        "This workflow step does not exist.",
+                        RefusalCode::WorkflowStepNotFound,
+                    ).into());
+                }
+                WorkflowGateLookup::NotWaiting => return Err(not_waiting()),
+                WorkflowGateLookup::Pending(id) => id,
+            };
             let client_resolution_id = ClientUuid::new(mint_uuid_v7().to_string())
                 .expect("a minted id is a UUID");
             let answer = match request.decision {

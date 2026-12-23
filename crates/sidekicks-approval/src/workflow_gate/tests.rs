@@ -17,6 +17,7 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{
@@ -28,7 +29,7 @@ use sidekicks_workflow::test_rows::{TestStep, insert_run, insert_step, insert_wo
 
 use super::{ApprovalWaitAnswer, ApprovalWaitOutcome, ApprovalWaits, WorkflowGateCardAsk};
 use crate::service::tests::{ApprovalFixture, from_json, held_by_a_live_call, refusal};
-use crate::store::ApprovalRequestReader;
+use crate::store::{ApprovalRequestReader, WorkflowGateLookup};
 
 const VERSION_ID: &str = "00000000-0000-7000-8000-0000000000a1";
 const RUN_ID: &str = "00000000-0000-7000-8000-0000000000b1";
@@ -81,16 +82,42 @@ async fn a_wait_raises_one_card() {
         .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(1)))
         .await
         .expect("the raise answers the open card");
+    // The first card can still be pending when the node runs again.
+    let reader = fixture.database.reader();
+    reader
+        .execute(
+            "UPDATE workflow_steps SET status = 'succeeded', wait_cause = NULL,
+           wait_id = NULL, wait_started_at = NULL WHERE workflow_run_id = ?1",
+            [RUN_ID],
+        )
+        .expect("the first execution leaves the wait");
+    insert_step(
+        &reader,
+        RUN_ID,
+        &TestStep {
+            execution_index: 2,
+            status: WorkflowStepStatus::Waiting,
+            wait_cause: Some(WorkflowWaitCause::Approval),
+            wait_account_id: None,
+            resume_at: None,
+        },
+    );
     let (left, right) = tokio::join!(
         service.raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(2))),
         service.raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(2))),
     );
 
     assert_eq!(first, again);
-    assert_eq!(
-        left.expect("the card is raised"),
-        right.expect("the raise answers the open card")
-    );
+    let second = left.expect("the card is raised");
+    assert_eq!(second, right.expect("the raise answers the open card"));
+    let run = WorkflowRunId::new(RUN_ID).expect("the test's run id");
+    let gate = |execution| {
+        ApprovalRequestReader::new(&reader)
+            .read_workflow_gate(&run, Some(SafeInt::new(execution).expect("a small index")))
+            .expect("the step panel finds the gate")
+    };
+    assert_eq!(gate(1), WorkflowGateLookup::NotWaiting);
+    assert_eq!(gate(2), WorkflowGateLookup::Pending(second));
     assert_eq!(count(&fixture, "SELECT count(*) FROM approval_requests"), 2);
     assert_eq!(
         count(
@@ -237,6 +264,13 @@ async fn the_restart_settle_cancels_only_unheld_cards() {
         .raise_workflow_gate(chain_card(&fixture, ENDED_RUN_ID))
         .await
         .expect("the chain's card is raised");
+    let root = WorkflowRunId::new(ENDED_RUN_ID).expect("the chain's first run");
+    assert_eq!(
+        ApprovalRequestReader::new(&fixture.database.reader())
+            .read_workflow_gate(&root, None)
+            .expect("the chain question reads"),
+        WorkflowGateLookup::Pending(chain),
+    );
     let held = fixture
         .service
         .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(1)))

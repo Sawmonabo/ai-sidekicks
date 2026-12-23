@@ -100,14 +100,14 @@ function applyWrites(run: WorkflowRunRecord, answered: AnsweredRequests): Workfl
   let applied = run;
   for (const answer of forRun("workflow.gate.resolve")) {
     const decision = readMember(answer, "decision") === "approved" ? "approved" : "rejected";
-    const nodeId = readMember(answer, "nodeId");
+    const executionIndex = readMember(answer, "executionIndex");
     applied =
-      typeof nodeId === "string"
-        ? settleWait(applied, nodeId, decision)
+      typeof executionIndex === "number"
+        ? settleWait(applied, executionIndex, decision)
         : decideChain(applied, decision);
   }
   for (const answer of forRun("workflow.humanForm.submit")) {
-    applied = settleWait(applied, readString(answer, "nodeId"), "answered");
+    applied = settleWait(applied, readMember(answer, "executionIndex") as number, "answered");
   }
   for (const answer of answered("question.resolve")) {
     applied = answerQuestion(applied, answer);
@@ -132,11 +132,11 @@ function applyWrites(run: WorkflowRunRecord, answered: AnsweredRequests): Workfl
 
 function settleWait(
   run: WorkflowRunRecord,
-  nodeId: string,
+  executionIndex: number,
   resolution: WorkflowStepResolutionKind,
 ): WorkflowRunRecord {
   const steps = run.read.steps.map((step): WorkflowStep => {
-    if (step.nodeId !== nodeId || step.status !== "waiting") {
+    if (step.executionIndex !== executionIndex || step.status !== "waiting") {
       return step;
     }
     return {
@@ -150,7 +150,7 @@ function settleWait(
 }
 
 /**
- * The chain's question on its first run decided through a node-less `workflow.gate.resolve`:
+ * The chain's question on its first run through `workflow.gate.resolve` without an execution.
  * `approved` starts the held step's child, so the step runs on, and `rejected` cancels the run,
  * with the decision kept for the question's receipt.
  */
@@ -186,7 +186,7 @@ function answerQuestion(run: WorkflowRunRecord, answer: unknown): WorkflowRunRec
   const replyStep = run.read.steps.find(
     (step) => step.status === "waiting" && step.question?.questionId === questionId,
   );
-  return replyStep === undefined ? run : settleWait(run, replyStep.nodeId, "answered");
+  return replyStep === undefined ? run : settleWait(run, replyStep.executionIndex, "answered");
 }
 
 /**

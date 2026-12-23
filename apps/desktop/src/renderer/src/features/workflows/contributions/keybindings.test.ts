@@ -96,7 +96,11 @@ describe("the workflows screen's chords", () => {
     await pressChordOf("workflows.answerThisRun", document.body);
     expect(
       mounted.calls.filter((call) => call.method === "workflow.gate.resolve").at(-1)?.params,
-    ).toMatchObject({ workflowRunId: WORKFLOW_RUN_IDS.waitingApproval, decision: "approved" });
+    ).toStrictEqual({
+      workflowRunId: WORKFLOW_RUN_IDS.waitingApproval,
+      executionIndex: 3,
+      decision: "approved",
+    });
     await advanceScenarioUntil(mounted.engine, () => {
       expect(screen.getByText(/^Approved at/u)).toBeDefined();
     });

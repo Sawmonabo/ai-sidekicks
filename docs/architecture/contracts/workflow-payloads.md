@@ -4,6 +4,8 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 ## Plan-014 — Workflow Authoring And Execution
 
+[Workflow Builder And Runs Payload Contracts](./workflow-builder-and-runs-payloads.md) describes how to create, read, update and delete a definition.
+
 A definition has ONE form on the wire and in the store: the node-graph document in [Workflow Document Payload Contracts](./workflow-document-payloads.md). An author writes nodes and edges; the engine runs them, its agent and human node kinds delegating at run time to the daemon's own run-admission, orchestration, approval and form paths, so no second definition form exists to keep in step with it ([Spec-015 §Core SDK and persistence contracts](../../specs/015-workflow-authoring-and-execution.md#core-sdk-and-persistence-contracts)). `WorkflowGateResolveResponse` carries the id of the answer's row in `workflow_gate_resolutions`, the row `workflow.gate.resolved` names. A member is required unless it is marked optional, and every optional member says when it is absent.
 
 The visual builder ([Spec-015 §Visual Workflow Builder](../../specs/015-workflow-authoring-and-execution.md#visual-workflow-builder), ADR-024) is why `WorkflowToolBinding` exists. Neither Duplicate nor the submit half of a file import mints an operation of its own: both ride `workflow.definition.create`. Every workflow is in one library ([Workflow Graph Model §One workflow library (SA-33)](../../domain/workflow-graph-model.md#one-workflow-library-sa-33)): no request or reply carries a scope, and a name another workflow holds is refused with `workflow.definition.refused`, finding `nameTaken`.
@@ -11,98 +13,6 @@ The visual builder ([Spec-015 §Visual Workflow Builder](../../specs/015-workflo
 Order, fan-out and join are the document's own edges ([Workflow Graph Model §Graph model — nodes, ports, and edges (SA-29)](../../domain/workflow-graph-model.md#graph-model--nodes-ports-and-edges-sa-29)): a node runs when every one of its `main` inputs is settled, a fan-in waits in a per-node partial-input buffer until every slot is filled, and a document whose nodes declare no edges runs as the sequential chain its node order gives. Nothing outside the document declares that order.
 
 ```ts
-// WorkflowDefinitionCreate — workflow.definition.create
-// Where a create comes from, tagged on `kind`.
-type WorkflowCreateOrigin =
-  // A Save of the editor's new workflow; the create clears the new-workflow draft in its write.
-  | { kind: "newWorkflowDraft" }
-  // A file import; it clears no draft.
-  | { kind: "fileImport" }
-  // A Duplicate names the version it copies and clears no draft; the daemon names the copy the
-  // first free `<name> copy`, `<name> copy 2` and on after the document's name, and its first
-  // version keeps that version's package locks while the document holds that version's content.
-  // A version not in the library is refused `workflow.version.notFound`.
-  | { kind: "duplicate"; copiedVersionId: WorkflowVersionId };
-
-interface WorkflowDefinitionCreateRequest {
-  // A save from the Save panel, a Duplicate, and a file import all ride this one operation into the
-  // one library, with no role check, told apart by `origin`; the name is the document's own, except
-  // a Duplicate's, which the daemon names, and one another workflow holds is refused. A document
-  // the daemon's re-check refuses answers `workflow.definition.refused`, carrying every finding
-  // with the rule it breaks and the nodes it names. The authored body is the NODE-GRAPH DOCUMENT in
-  // workflow-document-payloads.md: exactly one trigger node, the other nodes, and the edges between
-  // them. There is no second, compiled form: the agent and human kinds are node kinds like any
-  // other, and their executors call the existing run-admission, orchestration, approval and form
-  // paths at run time.
-  document: WorkflowDocument;
-  origin: WorkflowCreateOrigin;
-}
-
-interface WorkflowCodePackageWarning {
-  nodeId: WorkflowNodeId;
-  detail: string;
-}
-
-interface WorkflowDefinitionCreateResponse {
-  definitionId: WorkflowDefinitionId;
-  versionNumber: number;
-  // So a caller can pin the version it just authored without a follow-up read.
-  contentHash: string; // BLAKE3 over RFC 8785 JCS canonicalization
-  // The opaque server-minted reference to the just-authored version — the exact value
-  // workflow.run.start accepts as `workflowVersionId`, so an author can start what it
-  // just created without a follow-up read.
-  packageWarnings: WorkflowCodePackageWarning[];
-  workflowVersionId: string;
-  createdAt: string;
-}
-
-// WorkflowDefinitionRead — workflow.definition.read
-interface WorkflowDefinitionReadRequest {
-  definitionId: WorkflowDefinitionId;
-  version?: number; // omit for latest
-}
-interface WorkflowDefinitionReadResponse {
-  id: WorkflowDefinitionId;
-  name: string;
-  versionNumber: number;
-  // The opaque server-minted reference to the returned version — the exact value
-  // workflow.run.start accepts as `workflowVersionId`.
-  packageWarnings: WorkflowCodePackageWarning[];
-  workflowVersionId: string;
-  contentHash: string;
-  document: WorkflowDocument;
-  // The workflow's own level, which every run of it uses and the builder's level pill reads.
-  permissionLevel: PermissionLevel;
-  // The browser the workflow's runs use in the background, which the builder's browser pill reads;
-  // a new workflow reads `settingsDefault`.
-  backgroundBrowser: "settingsDefault" | "sandboxed" | "notSandboxed";
-  // The provider whose sandbox and shell the workflow's command steps run in; absent until one is
-  // chosen.
-  provider?: ProviderId;
-  createdAt: string;
-  // The webhook token's dates, present only where the document's trigger is a webhook and a token
-  // exists. The token itself is never read back — only its hash is kept, and
-  // workflow.webhookToken.rotate shows a new one once — so the trigger's Address section reads
-  // `Created <date>` and `Last used <time>` from here. With no token, every call to the workflow's
-  // address is refused; `webhookTokenLastUsedAt` is absent until a call has presented the token,
-  // and never present without `webhookTokenCreatedAt`.
-  webhookTokenCreatedAt?: string;
-  webhookTokenLastUsedAt?: string;
-  // The last call to the webhook address and what became of it: it started a run, the trigger's
-  // overlap choice skipped it because a run was still going, it waits to run once the going run
-  // finishes, or it was refused for a token that does not match the kept hash
-  // (`workflow.webhookToken.mismatch`).
-  webhookLastFire?: {
-    at: string;
-    outcome: "started" | "skipped" | "waiting" | "tokenMismatch";
-  };
-  // When the workflow was deleted, absent while it is not. A deleted workflow still reads, as its
-  // versions do through workflow.version.read, so the run filter names it by its real name and the
-  // Builder opens the Workflows tab with `That workflow is not here.`;
-  // `workflow.definition.notFound` means the definition was never created.
-  deletedAt?: string;
-}
-
 // WorkflowDefinitionList — workflow.definition.list. The one enumeration of saved workflows: the
 // Workflows tab, the `/workflow` name completion, the CLI `list` subcommand and an agent's
 // `workflow_list` all read it, and every caller gets every workflow in the one library.
@@ -320,8 +230,8 @@ type WorkflowRunReadResponse = WorkflowRun & {
   // Present only on the chain's first run, once the chain's question has been asked: open, or
   // answered with the decision and the run count it was taken at, which its receipt reads (`Kept
   // going at 100 runs`). It is an approval the engine raises on the first run and answers through
-  // workflow.gate.resolve naming no node: `approved` keeps the chain going, `rejected` stops every
-  // run of it.
+  // workflow.gate.resolve without an executionIndex. Approving keeps the chain going and
+  // rejecting stops every run in it.
   chainQuestion?:
     | { state: "open" }
     | { state: "answered"; decision: ApprovalDecision; runCount: number; answeredAt: string };
@@ -431,9 +341,9 @@ type WorkflowStepOutput =
 // with `workflow.step.notWaiting`.
 interface WorkflowGateResolveRequest {
   workflowRunId: WorkflowRunId;
-  // The approval step being answered. Absent for a chain's question, which belongs to the run named
-  // above — the chain's first run — rather than to a node.
-  nodeId?: WorkflowNodeId;
+  // The unique execution in this run, including retries and loop passes. The service resolves
+  // only its pending approval card. Only the chain's question on its first run omits this.
+  executionIndex?: number;
   decision: ApprovalDecision;
   feedback?: string; // non-empty where present
 }
@@ -828,10 +738,9 @@ interface WorkflowStepSkippedPayload extends WorkflowStepEventPayload {
 interface WorkflowPhaseRetriedPayload extends WorkflowStepEventPayload {
   readied: WorkflowReadiedStep[];
 }
-// workflow.gate.resolved — the answer an approval took, in the same vocabulary
-// WorkflowGateResolveRequest uses, on the step it answered or, for a chain's question, on the
-// chain's first run. The gate's answer is a session event, and the answering device is recorded
-// by its id; the event names the answer's row in workflow_gate_resolutions by that row's id.
+// workflow.gate.resolved records the node of the execution that took the answer. For a chain's
+// question it names only the first run. The session event identifies the answering device and
+// the answer's row in workflow_gate_resolutions.
 interface WorkflowGateResolvedPayload extends WorkflowRunEventPayload {
   nodeId?: WorkflowNodeId; // the human.approval node answered; absent for a chain's question
   outcome: ApprovalDecision;
@@ -855,7 +764,7 @@ Daemon JSON-RPC; the `workflow` root, each name following the wire-name grammar,
 | `workflow.run.cancel` | `mutation` | `WorkflowRunCancelRequest` → `WorkflowRunCancelResponse` | The named producer of the `canceled` run status; emits `workflow.run.canceled` in the same unit of work as the status write (I-014-21); refuses `workflow.run.notCancelable` against a run that has ended or whose ending is already decided; a `failed` or `stopped` run parked on its step has not ended and is canceled (a cancel on an already-`canceled` run returns the saved result) |
 | `workflow.run.resume` | `mutation` | `WorkflowRunResumeRequest` → `WorkflowRunResumeResponse` | The person's resumption of a parked run, carrying the optional explicit SA-38 re-pin as a request member rather than a method of its own; emits `workflow.run.resumed` (with the re-pin member on an accepted repair); refuses `workflow.run.resumeNotParked` for a run with nothing a Resume lifts, the re-pin leg included, `workflow.run.resumeAwaitsAnswer` for a run waiting only on a person's answer or its chain's question, or, on the re-pin leg, `workflow.version.notFound` for a version that is not one of the run's workflow's, then `workflow.run.repairAttemptInFlight`, `workflow.run.repairVersionUnaccountable` or `workflow.run.repairFailedNodeMissing` (`nodeIds` lists the missing nodes of failed or stopped steps) in that order, then the start's `workflow.run.repositoryRequired`, `workflow.run.providerRequired`, `workflow.run.nodeKindUnavailable` or `workflow.run.handleUndeclared` for a target whose graph the run cannot run. An accepted re-pin rebuilds the run on the target: each node whose steps all settled, fed by the steps kept for its feeders, and which the target leaves as the version that computed them held, keeps its steps as they stand, writing no new step for them, and the steps after them read their outputs; a node the target changed or added, and every node after one, runs on the target, the trigger's steps always kept; failed and stopped steps and any steps the park canceled whose nodes still exist get new attempts, so retries, the chain's count and the cap carry over |
 | `workflow.step.output.list` | `query` | `WorkflowStepOutputListRequest` → `WorkflowStepOutputListResponse` | The agent and human steps' output summaries and artifact references, for the CLI and an SDK; one step's full input, output or log comes only from `workflow.step.read`; a retry adds entries, never changes one (SA-16) |
-| `workflow.gate.resolve` | `mutation` | `WorkflowGateResolveRequest` → `WorkflowGateResolveResponse` | Answers an approval step, or a chain's question (`approved` keeps going, `rejected` stops them all); appends one `workflow_gate_resolutions` row; emits `workflow.gate.resolved`; refuses `workflow.step.notWaiting` on a step no longer waiting |
+| `workflow.gate.resolve` | `mutation` | `WorkflowGateResolveRequest` → `WorkflowGateResolveResponse` | Answers the approval at `executionIndex` or, when omitted, the first run's chain question. Appends one `workflow_gate_resolutions` row and emits `workflow.gate.resolved`. Refuses `workflow.step.notWaiting` if that wait has ended. |
 | `workflow.humanForm.draft.update` | `mutation` | `WorkflowHumanFormDraftUpdateRequest` → `WorkflowHumanFormDraftUpdateResponse` | Writes the daemon-held draft of a form step as it is typed; each save bumps the draft's own revision, and a stale one refuses `workflow.humanForm.revisionStale` (SA-26) |
 | `workflow.humanForm.submit` | `mutation` | `WorkflowHumanFormSubmitRequest` → `WorkflowHumanFormSubmitResponse` | Optimistic-concurrency submit against the form's revision that writes the step's output and resumes the run; refuses `workflow.humanForm.revisionStale` or `workflow.step.notWaiting` |
 | `workflow.definition.update` | `mutation` | `WorkflowDefinitionUpdateRequest` → `WorkflowDefinitionUpdateResponse` | Save against the expected version (`workflow.version.stale` on conflict). A builder save of `draft` merges local pins and consumes the draft. A `retryPackages` save must match the saved body and preserves settings, pins and drafts. A new version records changed content or package locks. |

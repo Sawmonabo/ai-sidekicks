@@ -5,6 +5,98 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ```ts
 // ---- The builder, the catalog and the runs surface ----
 
+// WorkflowDefinitionCreate — workflow.definition.create
+// Where a create comes from, tagged on `kind`.
+type WorkflowCreateOrigin =
+  // A Save of the editor's new workflow; the create clears the new-workflow draft in its write.
+  | { kind: "newWorkflowDraft" }
+  // A file import; it clears no draft.
+  | { kind: "fileImport" }
+  // A Duplicate names the version it copies and clears no draft; the daemon names the copy the
+  // first free `<name> copy`, `<name> copy 2` and on after the document's name, and its first
+  // version keeps that version's package locks while the document holds that version's content.
+  // A version not in the library is refused `workflow.version.notFound`.
+  | { kind: "duplicate"; copiedVersionId: WorkflowVersionId };
+
+interface WorkflowDefinitionCreateRequest {
+  // A save from the Save panel, a Duplicate, and a file import all ride this one operation into the
+  // one library, with no role check, told apart by `origin`; the name is the document's own, except
+  // a Duplicate's, which the daemon names, and one another workflow holds is refused. A document
+  // the daemon's re-check refuses answers `workflow.definition.refused`, carrying every finding
+  // with the rule it breaks and the nodes it names. The authored body is the NODE-GRAPH DOCUMENT in
+  // workflow-document-payloads.md: exactly one trigger node, the other nodes, and the edges between
+  // them. There is no second, compiled form: the agent and human kinds are node kinds like any
+  // other, and their executors call the existing run-admission, orchestration, approval and form
+  // paths at run time.
+  document: WorkflowDocument;
+  origin: WorkflowCreateOrigin;
+}
+
+interface WorkflowCodePackageWarning {
+  nodeId: WorkflowNodeId;
+  detail: string;
+}
+
+interface WorkflowDefinitionCreateResponse {
+  definitionId: WorkflowDefinitionId;
+  versionNumber: number;
+  // So a caller can pin the version it just authored without a follow-up read.
+  contentHash: string; // BLAKE3 over RFC 8785 JCS canonicalization
+  // The opaque server-minted reference to the just-authored version — the exact value
+  // workflow.run.start accepts as `workflowVersionId`, so an author can start what it
+  // just created without a follow-up read.
+  workflowVersionId: string;
+  packageWarnings: WorkflowCodePackageWarning[];
+  createdAt: string;
+}
+
+// WorkflowDefinitionRead — workflow.definition.read
+interface WorkflowDefinitionReadRequest {
+  definitionId: WorkflowDefinitionId;
+  version?: number; // omit for latest
+}
+interface WorkflowDefinitionReadResponse {
+  id: WorkflowDefinitionId;
+  name: string;
+  versionNumber: number;
+  // The opaque server-minted reference to the returned version — the exact value
+  // workflow.run.start accepts as `workflowVersionId`.
+  workflowVersionId: string;
+  packageWarnings: WorkflowCodePackageWarning[];
+  contentHash: string;
+  document: WorkflowDocument;
+  // The workflow's own level, which every run of it uses and the builder's level pill reads.
+  permissionLevel: PermissionLevel;
+  // The browser the workflow's runs use in the background, which the builder's browser pill reads;
+  // a new workflow reads `settingsDefault`.
+  backgroundBrowser: "settingsDefault" | "sandboxed" | "notSandboxed";
+  // The provider whose sandbox and shell the workflow's command steps run in; absent until one is
+  // chosen.
+  provider?: ProviderId;
+  createdAt: string;
+  // The webhook token's dates, present only where the document's trigger is a webhook and a token
+  // exists. The token itself is never read back — only its hash is kept, and
+  // workflow.webhookToken.rotate shows a new one once — so the trigger's Address section reads
+  // `Created <date>` and `Last used <time>` from here. With no token, every call to the workflow's
+  // address is refused; `webhookTokenLastUsedAt` is absent until a call has presented the token,
+  // and never present without `webhookTokenCreatedAt`.
+  webhookTokenCreatedAt?: string;
+  webhookTokenLastUsedAt?: string;
+  // The last call to the webhook address and what became of it: it started a run, the trigger's
+  // overlap choice skipped it because a run was still going, it waits to run once the going run
+  // finishes, or it was refused for a token that does not match the kept hash
+  // (`workflow.webhookToken.mismatch`).
+  webhookLastFire?: {
+    at: string;
+    outcome: "started" | "skipped" | "waiting" | "tokenMismatch";
+  };
+  // When the workflow was deleted, absent while it is not. A deleted workflow still reads, as its
+  // versions do through workflow.version.read, so the run filter names it by its real name and the
+  // Builder opens the Workflows tab with `That workflow is not here.`;
+  // `workflow.definition.notFound` means the definition was never created.
+  deletedAt?: string;
+}
+
 // workflow.definition.update checks the expected version and refuses a stale save. A change
 // to the document body or the package locks creates a new immutable version. An unchanged
 // save returns the current version. Other clients can supply a complete replacement pin map.

@@ -46,7 +46,7 @@ This spec covers in-app attention state, the operating system's notification on 
   A session's `Finished` and `Failed` come from its lead run alone: a helper's run that finishes or fails raises no entry, while a helper waiting on the person raises its `Waiting on you`.
   - a workflow's Notify step: the notice the person wrote into the workflow (informational).
 
-  An agent naming the person is not one.
+  An agent naming the person is not one. Each open workflow question counts once. A chain's shared question belongs to its first run until the card is answered or withdrawn, even when the first run has finished. Resuming one step leaves other questions open.
 
 - A provider's new build is one entry in the bell's list and none of the four kinds: `Claude Code updated · 2.1.293 → 2.1.294` with `What's new`, which opens that provider's official release notes for the new version and, where the browser does not open, reads `Couldn't open the browser` beside it, or `Claude Code 2.1.294 available` for a provider the person keeps from updating itself ([Spec-025 §Machine provider readiness and the sign-in handoff](025-provider-accounts-and-credential-homes.md#machine-provider-readiness-and-the-sign-in-handoff)). It belongs to no session, is listed once per build under `Earlier`, is never counted, lands on that provider's section of Settings › Providers, and raises no notification on any device, no web-address message, no push and no digest line.
 

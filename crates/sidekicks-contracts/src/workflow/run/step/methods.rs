@@ -249,24 +249,23 @@ pub struct WorkflowStepOutputListResponse {
     pub steps: Vec<WorkflowStepOutputs>,
 }
 
-/// The `workflow.gate.resolve` input: the person's answer to an approval step, named by `nodeId`,
-/// or to the question a chain raises on its first run, which names no node: `approved` keeps the
-/// chain going and `rejected` stops every run of it. The answer goes through the approvals pipeline
-/// and its policy check.
+/// Answers one execution's approval or the chain question on its first run. The same approval
+/// card and policy check apply whether the person answers from the step or the session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct WorkflowGateResolveRequest {
     /// The run; for a chain's question, the chain's first run.
     pub workflow_run_id: WorkflowRunId,
-    /// The approval step answered; absent for a chain's question.
+    /// A step's unique position in this run, including retries and loop passes. Only a chain
+    /// question omits it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "WorkflowNodeId")]
-    pub node_id: Option<WorkflowNodeId>,
+    #[schemars(with = "SafeInt<0>")]
+    pub execution_index: Option<SafeInt<0>>,
     /// The answer.
     pub decision: ApprovalDecision,
     /// The person's words with it.

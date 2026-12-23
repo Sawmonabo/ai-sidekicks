@@ -104,7 +104,7 @@ import {
   startedAtMs,
   type WorkflowPlayback,
 } from "./run/writes.js";
-import { asRecord, readMember, readString } from "../requests.js";
+import { readMember, readString } from "../requests.js";
 
 /** The stream every run change is pushed on, typed by its one name so a rename fails the build. */
 const WORKFLOW_STREAM: typeof WORKFLOW_NOTICE_STREAM = "workflow.subscribe";
@@ -179,8 +179,14 @@ export const WORKFLOW_REPLIES: readonly ScenarioReply[] = [
   },
   {
     call: "workflow.humanForm.draft.update",
-    resultFor: (_request, _at, _ordinal, answered): WorkflowHumanFormDraftUpdateResponse => ({
-      revision: answered("workflow.humanForm.draft.update").length + 1,
+    resultFor: (
+      request,
+      _at,
+      _ordinal,
+      answered,
+      readStamp,
+    ): WorkflowHumanFormDraftUpdateResponse => ({
+      revision: formDrafts(request, { answered, readStamp }).length + 1,
       savedAt: NOW,
     }),
   },
@@ -481,12 +487,23 @@ function answerStepRead(request: unknown, playback: WorkflowPlayback): WorkflowS
   return { nodeId: step.nodeId, executionIndex: step.executionIndex, which, payload };
 }
 
+function formDrafts(request: unknown, playback: WorkflowPlayback): readonly unknown[] {
+  const step = requireWaitingStep(request, playback, "form");
+  return playback
+    .answered("workflow.humanForm.draft.update")
+    .filter(
+      (draft) =>
+        readMember(draft, "workflowRunId") === step.workflowRunId &&
+        readMember(draft, "executionIndex") === step.executionIndex,
+    );
+}
+
 function answerFormRead(
   request: unknown,
   playback: WorkflowPlayback,
 ): WorkflowHumanFormReadResponse {
-  requireWaitingStep(request, playback);
-  const lastDraft = playback.answered("workflow.humanForm.draft.update").at(-1);
+  const drafts = formDrafts(request, playback);
+  const lastDraft = drafts.at(-1);
   const formState = readMember(lastDraft, "formState");
   const paths = readMember(lastDraft, "paths");
   return {
@@ -526,7 +543,7 @@ function answerFormRead(
           draft: {
             formState: formState as Record<string, unknown>,
             ...(Array.isArray(paths) ? { paths: paths as WorkflowHumanFormPathAnswer[] } : {}),
-            revision: playback.answered("workflow.humanForm.draft.update").length,
+            revision: drafts.length,
             savedAt: NOW,
           },
         }
@@ -538,7 +555,7 @@ function answerFormSubmit(
   request: unknown,
   playback: WorkflowPlayback,
 ): WorkflowHumanFormSubmitResponse {
-  requireWaitingStep(request, playback);
+  requireWaitingStep(request, playback, "form");
   if (readMember(request, "expectedRevision") !== 0) {
     throw refusal(
       WORKFLOW_HUMAN_FORM_REVISION_STALE_CODE,
@@ -549,12 +566,12 @@ function answerFormSubmit(
 }
 
 function answerGate(request: unknown, playback: WorkflowPlayback): WorkflowGateResolveResponse {
-  if (readMember(request, "nodeId") === undefined) {
+  if (readMember(request, "executionIndex") === undefined) {
     if (requireRun(request, playback).read.chainQuestion?.state !== "open") {
       throw refusal(WORKFLOW_STEP_NOT_WAITING_CODE, "This chain's question is already answered.");
     }
   } else {
-    requireWaitingStep({ ...asRecord(request), executionIndex: undefined }, playback);
+    requireWaitingStep(request, playback, "approval");
   }
   return {
     gateResolutionId: gateResolutionIdOf(playback.answered("workflow.gate.resolve").length),
@@ -668,12 +685,13 @@ function requireRun(request: unknown, playback: WorkflowPlayback): WorkflowRunRe
   return run;
 }
 
-function requireStep(request: unknown, playback: WorkflowPlayback): WorkflowStep {
+function requireStep(request: unknown, playback: WorkflowPlayback, isGate = false): WorkflowStep {
   const step = requireRun(request, playback).read.steps.find(
     (candidate) =>
-      candidate.nodeId === readMember(request, "nodeId") &&
-      candidate.attempt === readMember(request, "attempt") &&
-      candidate.executionIndex === readMember(request, "executionIndex"),
+      candidate.executionIndex === readMember(request, "executionIndex") &&
+      (isGate ||
+        (candidate.nodeId === readMember(request, "nodeId") &&
+          candidate.attempt === readMember(request, "attempt"))),
   );
   if (step === undefined) {
     throw refusal(WORKFLOW_STEP_NOT_FOUND_CODE, "No step has that address in this run.");
@@ -681,14 +699,16 @@ function requireStep(request: unknown, playback: WorkflowPlayback): WorkflowStep
   return step;
 }
 
-/** The step a person answers, by node, refusing one no longer waiting as the daemon does. */
-function requireWaitingStep(request: unknown, playback: WorkflowPlayback): void {
-  const waiting = requireRun(request, playback).read.steps.some(
-    (step) => step.nodeId === readMember(request, "nodeId") && step.status === "waiting",
-  );
-  if (!waiting) {
+function requireWaitingStep(
+  request: unknown,
+  playback: WorkflowPlayback,
+  cause: "approval" | "form",
+): WorkflowStep {
+  const step = requireStep(request, playback, cause === "approval");
+  if (step.waitCause !== cause) {
     throw refusal(WORKFLOW_STEP_NOT_WAITING_CODE, "This step is no longer waiting.");
   }
+  return step;
 }
 
 function runChanged(request: unknown): readonly ScenarioNotice[] {
@@ -710,10 +730,11 @@ function runChanged(request: unknown): readonly ScenarioNotice[] {
 /** The run change a `question.resolve` pushes, for the run whose wait held that question. */
 function questionAnswered(request: unknown): readonly ScenarioNotice[] {
   const questionId = readMember(request, "questionId");
-  const holder = WORKFLOW_RUN_RECORDS.find((run) =>
-    run.read.steps.some((step) => step.question?.questionId === questionId),
-  );
-  return holder === undefined ? [] : stepAnswered({ workflowRunId: holder.read.workflowRunId });
+  for (const run of WORKFLOW_RUN_RECORDS) {
+    const holder = run.read.steps.find((step) => step.question?.questionId === questionId);
+    if (holder !== undefined) return stepAnswered(holder);
+  }
+  return [];
 }
 
 /**
@@ -722,6 +743,8 @@ function questionAnswered(request: unknown): readonly ScenarioNotice[] {
  */
 function stepAnswered(request: unknown): readonly ScenarioNotice[] {
   const runId = readMember(request, "workflowRunId");
+  const executionIndex = readMember(request, "executionIndex");
+  if (executionIndex === undefined) return runChanged(request);
   return [
     {
       stream: WORKFLOW_STREAM,
@@ -730,7 +753,9 @@ function stepAnswered(request: unknown): readonly ScenarioNotice[] {
         const run = currentRuns({ answered, readStamp }).find(
           (candidate) => candidate.read.workflowRunId === runId,
         );
-        const step = run?.read.steps.findLast((candidate) => candidate.resolution !== undefined);
+        const step = run?.read.steps.find(
+          (candidate) => candidate.executionIndex === executionIndex,
+        );
         return run === undefined || step === undefined
           ? undefined
           : { kind: "step", workflowRunId: run.read.workflowRunId, step };

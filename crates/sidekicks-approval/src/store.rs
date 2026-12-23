@@ -38,7 +38,7 @@ mod wait_requests;
 
 /// The distinct statements [`ApprovalRequestReader`] and the orphaned answers' reads prepare, for
 /// the reading connection's statement cache.
-pub const APPROVAL_REQUEST_READER_STATEMENT_CAPACITY: usize = 16;
+pub const APPROVAL_REQUEST_READER_STATEMENT_CAPACITY: usize = 17;
 
 static SESSION_OPEN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -649,6 +649,19 @@ pub(crate) fn request_statement(
         ]),
         expected_row_count: Some(1),
     }
+}
+
+/// The approval card the run page can answer, or why that gate cannot be answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkflowGateLookup {
+    /// The run does not exist.
+    NoRun,
+    /// The execution does not exist in this run.
+    NoStep,
+    /// The gate has no pending card.
+    NotWaiting,
+    /// The one card held by the execution or chain question.
+    Pending(ApprovalRequestId),
 }
 
 /// Reads asks and their answers on a read-only connection, inside a read of the daemon's read

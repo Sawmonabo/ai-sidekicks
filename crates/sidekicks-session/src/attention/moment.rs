@@ -1,6 +1,7 @@
 //! Which events raise, resolve or delete attention entries, the moment each entry speaks for and
 //! its id, and the subject the banner merge and the seen mark group entries by.
 
+use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::attention::{
     AttentionId, AttentionMomentTrigger, AttentionSeverity, AttentionTrigger, NOTIFY_MOMENT_PREFIX,
 };
@@ -103,6 +104,8 @@ pub(crate) enum AttentionWait {
     },
     /// One workflow step waiting on the person.
     Step(WorkflowStepKey),
+    /// One chain question on its first run, even if that run has ended.
+    Chain(WorkflowRunId),
 }
 
 impl AttentionWait {
@@ -112,6 +115,7 @@ impl AttentionWait {
             Self::Run(run_id) => AttentionMoment::Run(*run_id),
             Self::Plan { plan_id, .. } => AttentionMoment::Plan(*plan_id),
             Self::Step(step) => AttentionMoment::WorkflowRun(step.workflow_run_id),
+            Self::Chain(root) => AttentionMoment::WorkflowRun(*root),
         }
     }
 }
@@ -130,6 +134,8 @@ pub(crate) enum AttentionOpenEntries {
     WorkflowRun(WorkflowRunId),
     /// One workflow step's wait.
     Step(WorkflowStepKey),
+    /// The shared question on a chain's first run.
+    Chain(WorkflowRunId),
 }
 
 /// A run's end that raises an entry.
@@ -235,7 +241,7 @@ pub(crate) enum AttentionChange {
 
 /// Every event type whose change is not [`AttentionChange::Nothing`]: the live statements read no
 /// event of another type, and a rebuild folds only these.
-pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 31] = [
+pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 34] = [
     SessionEventType::AgentRunWaitingForApproval,
     SessionEventType::AgentRunWaitingForInput,
     SessionEventType::AgentRunQueued,
@@ -252,13 +258,16 @@ pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 31] = [
     SessionEventType::PlanKept,
     SessionEventType::PlanHandedOff,
     SessionEventType::PlanHoldEnded,
+    SessionEventType::ApprovalRequested,
+    SessionEventType::ApprovalApproved,
+    SessionEventType::ApprovalRejected,
+    SessionEventType::ApprovalCanceled,
     SessionEventType::WorkflowPhaseSuspended,
     SessionEventType::WorkflowPhaseResumed,
     SessionEventType::WorkflowStepCompleted,
     SessionEventType::WorkflowStepFailed,
     SessionEventType::WorkflowStepCanceled,
     SessionEventType::WorkflowStepStopped,
-    SessionEventType::WorkflowRunResumed,
     SessionEventType::WorkflowRunCanceled,
     SessionEventType::WorkflowRunCrashed,
     SessionEventType::WorkflowRunCompleted,
@@ -296,6 +305,22 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         })
     };
     let resolve_step = |step| resolve(AttentionOpenEntries::Step(step));
+    let chain_root = |holder: &ApprovalHolder| match holder {
+        ApprovalHolder::Wait {
+            workflow_run_id,
+            node_id: None,
+            ..
+        } => Some(*workflow_run_id),
+        ApprovalHolder::Run { .. }
+        | ApprovalHolder::Wait {
+            node_id: Some(_), ..
+        } => None,
+    };
+    let resolve_chain = |holder: &ApprovalHolder| {
+        chain_root(holder).map_or(AttentionChange::Nothing, |root| {
+            resolve(AttentionOpenEntries::Chain(root))
+        })
+    };
     let workflow_run_end = |workflow_run_id, trigger| AttentionChange::Resolve {
         entries: AttentionOpenEntries::WorkflowRun(workflow_run_id),
         then: Some(AttentionRaise::End {
@@ -407,9 +432,20 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         SessionEvent::PlanHandedOff(payload) => {
             resolve(AttentionOpenEntries::Plan(payload.plan_id))
         }
+        // Steps and trigger fires held behind a chain share the first run's single card.
+        SessionEvent::ApprovalRequested(payload) => chain_root(&payload.holder)
+            .map_or(AttentionChange::Nothing, |root| {
+                raise_wait(AttentionWait::Chain(root), AttentionMomentTrigger::PendingInput)
+            }),
+        SessionEvent::ApprovalApproved(payload) | SessionEvent::ApprovalRejected(payload) => {
+            resolve_chain(&payload.holder)
+        }
+        SessionEvent::ApprovalCanceled(payload) => resolve_chain(&payload.holder),
         // Only a wait a person can answer is raised.
         SessionEvent::WorkflowPhaseSuspended(suspended) => match suspended {
-            WorkflowPhaseSuspendedPayload::Account { .. } | WorkflowPhaseSuspendedPayload::Timer { .. } => AttentionChange::Nothing,
+            WorkflowPhaseSuspendedPayload::Account { .. }
+            | WorkflowPhaseSuspendedPayload::Timer { .. }
+            | WorkflowPhaseSuspendedPayload::Chain { .. } => AttentionChange::Nothing,
             WorkflowPhaseSuspendedPayload::Approval {
                 workflow_run_id,
                 node_id,
@@ -425,13 +461,6 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
                 ..
             }
             | WorkflowPhaseSuspendedPayload::Reply {
-                workflow_run_id,
-                node_id,
-                attempt,
-                execution_index,
-                ..
-            }
-            | WorkflowPhaseSuspendedPayload::Chain {
                 workflow_run_id,
                 node_id,
                 attempt,
@@ -487,9 +516,6 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
             attempt: payload.attempt,
             execution_index: payload.execution_index,
         }),
-        SessionEvent::WorkflowRunResumed(payload) => {
-            resolve(AttentionOpenEntries::WorkflowRun(payload.workflow_run_id))
-        }
         SessionEvent::WorkflowRunCanceled(payload) => {
             resolve(AttentionOpenEntries::WorkflowRun(payload.workflow_run_id))
         }
@@ -553,8 +579,6 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentRunWorkerShuttingDown(_)
         | SessionEvent::AgentRunContextWindowExceeded(_)
         | SessionEvent::SessionProviderStatusReported(_)
-        | SessionEvent::ApprovalRejected(_)
-        | SessionEvent::ApprovalCanceled(_)
         | SessionEvent::ApprovalRuleRemembered(_)
         | SessionEvent::ApprovalRuleRevoked(_)
         | SessionEvent::ApprovalReviewerFlagged(_)
@@ -606,8 +630,6 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::SessionAddedFoldersChanged(_)
         | SessionEvent::AgentProviderBindingChanged(_)
         | SessionEvent::AgentProviderBindingChangeFailed(_)
-        | SessionEvent::ApprovalRequested(_)
-        | SessionEvent::ApprovalApproved(_)
         | SessionEvent::ApprovalReviewerDenied(_)
         | SessionEvent::ApprovalDenialOverridden(_)
         | SessionEvent::AgentRunStepLimitReached(_)
@@ -638,6 +660,8 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::WorkflowVersionCreated(_)
         | SessionEvent::WorkflowGateReached(_)
         | SessionEvent::WorkflowRunWaiting(_)
+        // A run can resume with another step still waiting. Only the resumed step resolves.
+        | SessionEvent::WorkflowRunResumed(_)
         // A run parked on a stopped step is not in the bell's count.
         | SessionEvent::WorkflowRunStopped(_)
         | SessionEvent::WorkflowRunKeepChanged(_)
