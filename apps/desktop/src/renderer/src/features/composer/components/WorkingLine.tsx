@@ -59,7 +59,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const tokens =
     usage?.runId === runId && (turnId === undefined || usage?.turnId === turnId)
       ? (usage?.tokensReceived ?? 0)
-      : 0;
+      : (props.tokensReceived ?? 0);
   const count =
     formatCount(list.filter((item) => item.state === "done").length, locale) +
     " of " +
@@ -255,6 +255,7 @@ interface WorkingLineProps {
   readonly state: RunState | undefined;
   readonly turnId?: string | undefined;
   readonly startedAt: string | undefined;
+  readonly tokensReceived?: number | undefined;
   readonly stoppedAt?: string | undefined;
   readonly activity: string | undefined;
   readonly questionCount?: React.ReactNode;

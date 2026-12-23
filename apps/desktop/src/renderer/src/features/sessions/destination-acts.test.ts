@@ -130,7 +130,10 @@ describe("a draft's first send", () => {
     expect(draftStore.peekNewSession(start.draft.draftId)).toBeUndefined();
     expect(sessionStoreRegistry.openSessionIds).toStrictEqual([CREATED.sessionId]);
     expect(start.promote).toHaveBeenCalledTimes(1);
-    expect(start.promote).toHaveBeenCalledWith(sessionStoreRegistry.peek(CREATED.sessionId));
+    expect(start.promote).toHaveBeenCalledWith(
+      sessionStoreRegistry.peek(CREATED.sessionId),
+      CREATED.agentId,
+    );
     expect(start.recheckDirectory).toHaveBeenCalledTimes(2);
     expect(frameStore.getState().route).toStrictEqual({
       kind: "session",

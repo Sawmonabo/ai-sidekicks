@@ -21,7 +21,6 @@ use sidekicks_contracts::session::cost::{AgentSpend, UsdMicros};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
@@ -40,6 +39,7 @@ use super::{agent_queue_handle, can_steer_native};
 
 mod ancestry;
 pub mod head;
+pub(crate) mod interruptions;
 
 // Every run of the session with the time and the log sequence of its `agent.run.queued` row, read
 // as the run's agent is; the unary `+` drops the run id column's affinity, which would keep the
@@ -161,9 +161,9 @@ static SELECT_HELD_STOP_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The statements the tree read and [`resolve_child`] prepare on a read connection: the session's
 /// runs, its nodes, its helper starts, the newest models, the reported efforts, the token counts,
 /// the refused creates, one node, one own run and whether a helper stop names it, the heads' log
-/// reads, then the run agent reader's.
+/// reads, the interrupted turns, the frozen working line, then the run agent reader's.
 pub const AGENT_TREE_READ_STATEMENT_CAPACITY: usize =
-    10 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
+    12 + HEAD_LOG_STATEMENT_CAPACITY + RUN_AGENT_STATEMENT_CAPACITY;
 
 /// The SQL test that a stop of a helper already interrupted, an `agent.subagent.stopped` of the
 /// session `session_sql`, names the run `own_run_sql` as the helper's own; each argument is a
@@ -282,6 +282,10 @@ pub fn read_agent_tree(
 ) -> Result<AgentChildRunLinkListResponse, AgentTreeReadError> {
     let tree = SessionTree::read(reader, session_id, read_bound)?;
     let drafts = tree.link_drafts()?;
+    let interrupted_turns = tree
+        .interrupted_turns(reader, read_bound, &drafts)?
+        .into_values()
+        .collect();
 
     let own_runs: Vec<RunId> = drafts
         .iter()
@@ -425,8 +429,7 @@ pub fn read_agent_tree(
             activity: head_log.activity(draft.head_run),
             result: head_log.result(draft.head_run),
             failure_reason: end.and_then(|end| end.failure_reason.clone()),
-            ancestry: BoundedVec::new(members)
-                .expect("every ancestry reaches a run with no parent, whose agent it names"),
+            ancestry: members,
         };
         let link = match draft.subject {
             LinkSubject::Run {
@@ -488,7 +491,9 @@ pub fn read_agent_tree(
     };
     Ok(AgentChildRunLinkListResponse {
         children,
+        interrupted_lead: tree.interrupted_lead(reader, read_bound, counts.live)?,
         counts,
+        interrupted_turns,
         rejected_creates: read_rejected_creates(reader, session_id, read_bound)?,
     })
 }
@@ -521,6 +526,8 @@ pub(crate) struct SessionTree {
     pub(crate) session_id: SessionId,
     /// Every run of the session by its id.
     pub(crate) runs: HashMap<RunId, StoredRun>,
+    /// A workflow's run id parents its steps without an agent run of its own.
+    pub(crate) workflow_roots: HashSet<RunId>,
     /// Every node of the session, oldest first.
     pub(crate) nodes: Vec<AgentTreeNode>,
     /// Each node's place in `nodes` by its handle.
@@ -615,6 +622,12 @@ impl SessionTree {
         }
         Ok(Self {
             session_id: *session_id,
+            workflow_roots: runs
+                .values()
+                .filter(|run| run.reached_by == Some(ChildRunProvenance::WorkflowStep))
+                .filter_map(|run| run.parent_run_id)
+                .filter(|parent| !runs.contains_key(parent))
+                .collect(),
             runs,
             nodes,
             node_of_handle,

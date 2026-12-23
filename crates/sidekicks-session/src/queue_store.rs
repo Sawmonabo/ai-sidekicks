@@ -287,7 +287,7 @@ impl QueueItemBody {
     }
 }
 
-/// Instructions to the lead to wake a finished native helper. The person's own words stay on
+/// Instructions to the agent that owns a native helper. The person's own words stay on
 /// the helper's queue and in its transcript.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -296,6 +296,8 @@ pub struct HelperFollowup {
     pub child_handle: ChildHandle,
     /// Its last run, whose transcript takes the message.
     pub child_run_id: RunId,
+    /// Whether the helper belongs to the session lead's provider conversation.
+    pub through_lead: bool,
     /// The instruction only the provider reads.
     pub instruction: MessageText,
 }
@@ -320,7 +322,7 @@ pub struct BridgeTask {
 pub struct QueueMessageBody {
     /// The words; blank on a message of files alone.
     pub content: MessageText,
-    /// A finished native helper can only be reached through its lead.
+    /// A native helper reached through the conversation that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup: Option<Box<HelperFollowup>>,
     /// Present on a task another agent opens.
@@ -431,13 +433,14 @@ pub struct QueueItemRecord {
 }
 
 impl QueueItemRecord {
-    /// A follow-up addressed to a finished native helper goes through the lead.
+    /// Whether a lead hold or a change of lead turn affects this message.
     pub fn goes_to_lead(&self) -> bool {
         self.child_handle.is_none()
             || self
                 .body
                 .as_message()
-                .is_some_and(|message| message.followup.is_some())
+                .and_then(|message| message.followup.as_ref())
+                .is_some_and(|followup| followup.through_lead)
     }
 }
 

@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::account::record::ProviderAccountId;
+use crate::provider::declaration::ProviderOptionSettings;
 use crate::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::wire::Never;
@@ -19,6 +20,9 @@ pub type ProviderToken = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
 /// The `effort` value of the effort control's automatic level on every provider: the model runs at
 /// its own default level. The daemon reads it where a stored effort enters the driver contract.
 pub const AUTO_EFFORT: &str = "auto";
+
+/// A native agent file that leaves the model to its provider.
+pub const INHERIT_MODEL: &str = "inherit";
 
 /// The schema of a provider token or `null`, for a binding member a macro declares.
 pub(crate) type NullableProviderToken = crate::wire::NullableSchema<ProviderToken>;
@@ -85,6 +89,69 @@ provider_binding! {
         #[schemars(with = "crate::wire::NullableSchema<ProviderAccountId>")]
         pub provider_account_id: Option<ProviderAccountId>,
     }
+}
+
+/// A run can change individual settings on a saved binding. Omission keeps a saved choice
+/// and an explicit null clears it so the provider can apply its current default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentBindingOverrides {
+    /// Select this provider's binding in place of the definition's default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderToken")]
+    pub provider_name: Option<ProviderToken>,
+    /// Required for a provider the definition has no binding for.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderToken")]
+    pub model_id: Option<ProviderToken>,
+    /// The paying account, or null to follow the current account.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "crate::wire::NullableSchema<ProviderAccountId>")]
+    pub provider_account_id: Option<Option<ProviderAccountId>>,
+    /// The requested effort, or null for the provider's default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "NullableProviderToken")]
+    pub effort: Option<Option<ProviderToken>>,
+    /// The larger window in tokens, or null for the model's default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "crate::wire::NullableSchema<SafeInt<1>>")]
+    pub larger_window: Option<Option<SafeInt<1>>>,
+    /// The speed, or null for the provider's default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "NullableProviderToken")]
+    pub output_speed: Option<Option<ProviderToken>>,
+    /// The provider's session options, or null to leave them unset.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "crate::wire::NullableSchema<ProviderOptionSettings>")]
+    pub options: Option<Option<ProviderOptionSettings>>,
 }
 
 /// Refuses bindings that name one provider twice, so each provider resolves to exactly one binding.

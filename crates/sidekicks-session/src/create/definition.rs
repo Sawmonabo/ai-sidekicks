@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use serde_json::Value;
 use sidekicks_agent::definition::run_start_resolution::{
     AgentResolutionError, AgentResolutionTarget, resolve_agent,
 };
@@ -57,19 +56,11 @@ impl SessionCreation {
             None => None,
         };
         loop {
-            let overrides = request.lead.as_ref().map(|lead| {
-                let Value::Object(fields) =
-                    serde_json::to_value(lead).expect("a session lead writes as JSON")
-                else {
-                    unreachable!("a lead is an object")
-                };
-                fields
-            });
             let agent = resolve_agent(
                 &self.reads,
                 &self.providers,
                 AgentResolutionTarget::Lead(definition_id),
-                overrides,
+                request.lead.clone(),
             )
             .await
             .map_err(resolution_error)?;

@@ -264,12 +264,7 @@ impl CodexFrameDelivery {
                     self.dependencies.run_routes.forget_run(turn_run.run_id);
                 }
                 // Read before the turn's memory is forgotten below.
-                let turn_end = match turn_run.ending {
-                    CodexTurnEnding::Paused | CodexTurnEnding::Retried => {
-                        read_turn_end(record, &turn_id, members)
-                    }
-                    CodexTurnEnding::Live | CodexTurnEnding::Interrupted => None,
-                };
+                let turn_end = read_turn_end(record, &turn_id, status, turn_run.ending);
                 // A pause's turn that failed by itself leaves nothing to pause; a continue that
                 // waited on the pause is refused, so its resume leaves the messages waiting.
                 if turn_run.ending == CodexTurnEnding::Live
@@ -874,16 +869,23 @@ fn read_turn_status(members: &Map<String, Value>) -> Option<&str> {
 fn read_turn_end(
     record: &CodexSessionRecord,
     turn_id: &str,
-    members: &Map<String, Value>,
+    status: Option<CodexTurnStatus>,
+    ending: CodexTurnEnding,
 ) -> Option<ProviderTurnEnd> {
+    let cause = match ending {
+        CodexTurnEnding::Live => return None,
+        CodexTurnEnding::Paused => Some(TurnEndCause::Pause),
+        CodexTurnEnding::Retried => Some(TurnEndCause::ModelRetry),
+        CodexTurnEnding::Interrupted => None,
+    };
     let turn_number = record
         .delivery
         .started_turn_by_turn_id
         .get(turn_id)?
         .turn_number;
-    let outcome = match CodexTurnStatus::read(read_turn_status(members)?)? {
+    let outcome = match status? {
         CodexTurnStatus::Completed => TurnOutcome::Completed,
-        CodexTurnStatus::Interrupted => TurnOutcome::Interrupted(None),
+        CodexTurnStatus::Interrupted => TurnOutcome::Interrupted(cause),
         CodexTurnStatus::Failed => TurnOutcome::Failed(None),
         CodexTurnStatus::InProgress => return None,
     };

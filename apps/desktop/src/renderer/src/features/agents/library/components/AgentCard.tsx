@@ -13,7 +13,7 @@ import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { DeleteQuestion } from "../../components/DeleteQuestion.js";
-import { definitionPath } from "../view.js";
+import { definitionPath, explicitModelOf } from "../view.js";
 
 /** The editor opens from the entire card, except the actions and export checkbox. */
 export function AgentCard(props: {
@@ -109,7 +109,9 @@ export function AgentCard(props: {
           <div className="meridian-agent-inline">
             <span className="meridian-agent-chip">
               {label}
-              {binding.providerName === undefined ? null : " · " + binding.modelId}
+              {binding.providerName === undefined
+                ? null
+                : " · " + (explicitModelOf(entry, binding) ?? "Default")}
             </span>
             {binding.effort !== null && (
               <span className="meridian-agent-chip">{effortWord(binding.effort)}</span>

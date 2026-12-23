@@ -4,7 +4,11 @@
 //! a row gone since the index saw it is passed over, and so is a key whose rowid a later row may
 //! have taken since, which the rowid floor log names until the index has caught up.
 
-use rusqlite::{Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use rusqlite::{Connection, OptionalExtension, named_params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::session::event_cursor::{
@@ -25,11 +29,18 @@ use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
-use sidekicks_search::index::{SearchIndex, SearchIndexError, SearchQuery, SessionFind};
+use sidekicks_search::index::{
+    IndexRowKind, SearchIndex, SearchIndexError, SearchQuery, SessionFind, matches_query,
+};
+use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::stored_column::unsigned_integer_column;
+use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
+use crate::agent_tree::read::AgentTreeReadError;
+use crate::agent_tree::read::interruptions::read_interrupted_turns;
 use crate::search::hits::{HitLine, HitLineReader};
-use crate::search::index::rows::IndexRowReader;
+use crate::search::index::columns::index_key_of;
+use crate::search::index::rows::{IndexRowReader, SourceRowRead};
 use crate::search::query::parse_find_query;
 use crate::search::rowid_floors::RowidFloorLog;
 
@@ -47,6 +58,9 @@ pub enum TranscriptSearchError {
     /// A database read failed, or a stored value did not read as its type.
     #[error("the transcript search's database read failed")]
     Database(#[from] rusqlite::Error),
+    /// The conversation's current child counts could not be read.
+    #[error(transparent)]
+    Tree(#[from] AgentTreeReadError),
     /// The search index failed a read or is closed.
     #[error("the transcript search's index read failed")]
     Index(#[from] SearchIndexError),
@@ -128,13 +142,20 @@ fn answer(
         &search_query,
         applied_floor_position,
     )?;
+    let rows = with_current_counts(
+        reader,
+        find_descriptor,
+        request,
+        session_read_bound(|_| damaged_from_sequence, &request.session_id, None),
+        &search_query,
+        &mut row_keys,
+    )?;
     // The first place, highest key first, whose row sits before `sequence`.
     let place_before = |sequence: Option<i64>| -> rusqlite::Result<usize> {
         let Some(sequence) = sequence else {
             return Ok(0);
         };
-        let highest_key = IndexRowReader::new(reader, Some(find_descriptor))
-            .highest_key_before(&request.session_id, sequence)?;
+        let highest_key = rows.highest_key_before(&request.session_id, sequence)?;
         Ok(highest_key.map_or(row_keys.len(), |highest_key| {
             row_keys.partition_point(|&key| key > highest_key)
         }))
@@ -154,11 +175,7 @@ fn answer(
     let limit = request.limit.map_or(TRANSCRIPT_READ_LIMIT_MAX, |limit| {
         usize::try_from(limit.get()).expect("a read limit is from 1 to the read limit's bound")
     });
-    let hit_lines = HitLineReader::new(
-        IndexRowReader::new(reader, Some(find_descriptor)),
-        TRANSCRIPT_SEARCH_TEXT_MAX_LEN,
-        true,
-    );
+    let hit_lines = HitLineReader::new(rows, TRANSCRIPT_SEARCH_TEXT_MAX_LEN, true);
     // One candidate past the limit shows whether more remain.
     let lines = hit_lines
         .read_lines(&[keys], &search_query, limit + 1)?
@@ -185,6 +202,79 @@ fn answer(
         }),
         None => terminal_page(match_count, candidates),
     })
+}
+
+// Only these stored counts can gain or lose a match through the window's number locale.
+static COUNT_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT event.rowid FROM session_events AS event
+          WHERE event.session_id = @session_id AND {readable}
+            AND event.type IN ('{step}', '{added}', '{exchange}')
+            AND (event.type != '{exchange}' OR
+                 CASE WHEN json_valid(event.payload)
+                      THEN json_extract(event.payload, '$.undeliveredMessageCount') > 0 END)",
+        step = SessionEventType::AgentRunStepLimitReached.as_str(),
+        added = SessionEventType::AgentRunRecoveryStepsAdded.as_str(),
+        exchange = SessionEventType::SessionExchangeEnded.as_str(),
+        readable = readable_event_sql("event"),
+    )
+});
+
+// The index holds stable words. Recheck only the changing messages before taking page bounds,
+// and use the same reader for the matching snippets.
+fn with_current_counts<'read>(
+    reader: &'read Connection,
+    find_descriptor: &'read ProviderDescriptorLookup,
+    request: &TranscriptSearchRequest,
+    read_bound: i64,
+    query: &SearchQuery,
+    keys: &mut Vec<u64>,
+) -> Result<IndexRowReader<'read>, TranscriptSearchError> {
+    let live: HashMap<_, _> = read_interrupted_turns(reader, &request.session_id, read_bound)?
+        .into_iter()
+        .map(|(rowid, count)| (index_key_of(rowid, IndexRowKind::Event), count.live.get()))
+        .collect();
+    let mut changing: HashSet<_> = live.keys().copied().collect();
+    let locale = request
+        .number_locale
+        .as_ref()
+        .and_then(|tag| tag.as_str().parse().ok());
+    if locale.is_some() && request.query.as_str().contains(char::is_numeric) {
+        let mut statement = reader.prepare_cached(&COUNT_KEYS_SQL)?;
+        let counts = statement.query_map(
+            named_params! {
+                "@session_id": request.session_id.text().as_str(),
+                "@read_bound": read_bound,
+            },
+            |row| {
+                Ok(index_key_of(
+                    unsigned_integer_column(row, 0)?,
+                    IndexRowKind::Event,
+                ))
+            },
+        )?;
+        for key in counts {
+            changing.insert(key?);
+        }
+    }
+    let rows = IndexRowReader::new(reader, Some(find_descriptor))
+        .with_transcript_counts(LocalNumberFormat::of_locale(locale.as_ref()), live);
+    if !changing.is_empty() {
+        keys.retain(|key| !changing.contains(key));
+        let mut changing = changing.into_iter().peekable();
+        while changing.peek().is_some() {
+            let page = changing.by_ref().take(TRANSCRIPT_READ_LIMIT_MAX);
+            for (key, row) in rows.read_rows(page)? {
+                if let SourceRowRead::Whole(row) = row
+                    && matches_query(&row.text, query)
+                {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.sort_unstable_by(|left, right| right.cmp(left));
+    }
+    Ok(rows)
 }
 
 // The last page, holding `hits`.

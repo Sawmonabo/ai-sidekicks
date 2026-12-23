@@ -19,6 +19,7 @@ use sidekicks_contracts::daemon::recovery::{
 #[cfg(feature = "test-support")]
 use sidekicks_platforms::DaemonInstance;
 use sidekicks_platforms::end_as_ctrl_c;
+use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
 use crate::commands::crash::{CrashCommand, run_crash_command};
@@ -28,7 +29,6 @@ use crate::commands::daemon::{
 use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
-use crate::local::number::LocalNumberFormat;
 
 /// The program's arguments; each command joins [`Command`].
 #[derive(Debug, Parser)]

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
@@ -8,8 +8,6 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import { readSlashCommandName } from "../../slash-command-syntax.js";
@@ -18,19 +16,18 @@ import { readSlashCommandName } from "../../slash-command-syntax.js";
 export function AccountCommand(
   props: Pick<ComposerProps, "bridge" | "frameStore" | "draftStore"> & {
     readonly draftKey: string;
-    readonly provider: ProviderId | undefined;
+    readonly section: ProviderSection | undefined;
   },
 ): React.JSX.Element | null {
-  const { bridge, provider } = props;
+  const { bridge, section } = props;
+  const provider = section?.provider;
   const { text } = useComposerDraftText(props.draftStore, props.draftKey);
   const wanted = readSlashCommandName(text) === "account" ? provider : undefined;
   const clock = useClock();
-  const sections = useProviderSections();
   const [failure, setFailure] = useState<Refusal>();
   const { state } = useWindowTriggeredRead(bridge.transportReconnect, bridge, wanted, () =>
     wanted === undefined ? undefined : createProviderAccountRead(bridge, clock),
   );
-  const section = provider === undefined ? undefined : providerSectionOf(sections, provider);
   const accounts =
     state.kind === "loaded" && section !== undefined
       ? state.value.accounts.flatMap((account) =>

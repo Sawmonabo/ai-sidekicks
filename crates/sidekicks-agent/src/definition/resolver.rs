@@ -1,17 +1,13 @@
 //! Select one provider binding and check it against the account registry and the driver's catalog.
 
-use serde::Deserialize;
-use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::{
-    AgentListedProviderBinding, AgentProviderBinding, ProviderToken, SupportedListedBinding,
+    AgentBindingOverrides, AgentListedProviderBinding, AgentProviderBinding, INHERIT_MODEL,
+    ProviderToken, SupportedListedBinding,
 };
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::ProviderOptionSettings;
 use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::present;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepAgentResolutionRefusedDetails;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
@@ -26,33 +22,6 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use super::run_start_resolution::AgentResolutionError;
 use super::store::{DefinitionOrigin, StoredDefinition};
 
-/// A model left to the provider on one of its native agent files.
-pub(super) const INHERIT_MODEL: &str = "inherit";
-
-// An omitted setting inherits the selected binding. A present null clears a nullable setting.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(
-    clippy::option_option,
-    reason = "a request can inherit, clear or set a binding member"
-)]
-struct BindingOverrides {
-    #[serde(default, deserialize_with = "present")]
-    provider_name: Option<ProviderToken>,
-    #[serde(default, deserialize_with = "present")]
-    model_id: Option<ProviderToken>,
-    #[serde(default, deserialize_with = "present")]
-    provider_account_id: Option<Option<ProviderAccountId>>,
-    #[serde(default, deserialize_with = "present")]
-    effort: Option<Option<ProviderToken>>,
-    #[serde(default, deserialize_with = "present")]
-    larger_window: Option<Option<SafeInt<1>>>,
-    #[serde(default, deserialize_with = "present")]
-    output_speed: Option<Option<ProviderToken>>,
-    #[serde(default, deserialize_with = "present")]
-    options: Option<Option<ProviderOptionSettings>>,
-}
-
 /// Resolves exactly the binding the caller selected. Refuses an unknown provider, account or
 /// model and propagates read failures. The provider decides the effort it can apply.
 pub(super) async fn resolve_binding(
@@ -60,11 +29,8 @@ pub(super) async fn resolve_binding(
     providers: &ProviderRegistry,
     agent_id: AgentId,
     definition: Option<&StoredDefinition>,
-    overrides: Option<Map<String, Value>>,
+    request: AgentBindingOverrides,
 ) -> Result<(AgentProviderBinding, SessionAccountPin), AgentResolutionError> {
-    let request: BindingOverrides =
-        serde_json::from_value(Value::Object(overrides.unwrap_or_default()))
-            .map_err(AgentResolutionError::InvalidBinding)?;
     let definition_id = definition.map(|stored| stored.definition_id);
     let (provider_name, saved) = select_binding(definition, request.provider_name)?;
     let Ok(driver) = providers.lookup(&provider_name) else {

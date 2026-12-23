@@ -7,6 +7,7 @@ use sidekicks_agent::definition::pack::other_agents;
 use sidekicks_agent::tools::bridge::{
     AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
 };
+use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::orchestration::{
     AgentRunCreateRequest, DefinitionRunCreateRequest, LiveAgentRunCreateRequest,
 };
@@ -184,7 +185,7 @@ impl AgentBridge {
         self: &Arc<Self>,
         session: SessionId,
         caller: RunId,
-        arguments: AgentRunArguments,
+        mut arguments: AgentRunArguments,
         peer: Option<Peer>,
     ) -> BridgeResult<CallbackToolResult> {
         let request = if let Some(peer) = &peer {
@@ -224,6 +225,11 @@ impl AgentBridge {
             AgentRunCreateRequest::Definition(DefinitionRunCreateRequest {
                 session_id: session,
                 target_definition_id: agent.definition_id,
+                binding: Some(AgentBindingOverrides {
+                    model_id: arguments.model.take(),
+                    effort: arguments.effort.take().map(Some),
+                    ..AgentBindingOverrides::default()
+                }),
                 parent_run_id: Some(caller),
                 config: None,
                 content: arguments.message,

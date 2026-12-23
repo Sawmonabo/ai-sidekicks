@@ -1,10 +1,12 @@
 import { incompleteHandler } from "./handlers.js";
+import { explicitModelOf } from "../library/view.js";
 import type {
   AgentDefinitionListEntry,
   AgentListedProviderBinding,
   AgentDefinitionCreateRequest,
   AgentDefinitionUpdateRequest,
 } from "@ai-sidekicks/contracts/agent/definition";
+import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 /** A new definition has no default provider until the person picks one. */
@@ -74,11 +76,20 @@ export function copyDefinition(
   entry: AgentDefinitionListEntry,
   entries: readonly AgentDefinitionListEntry[],
 ): DefinitionDraft {
-  const used = new Set(entries.map((row) => row.name.toLocaleLowerCase()));
+  const used = new Set(entries.map((row) => foldName(row.name)));
   const base = `${entry.name} copy`;
   let name = base;
-  for (let suffix = 2; used.has(name.toLocaleLowerCase()); suffix++) name = `${base} ${suffix}`;
-  return { ...openDefinition(entry, undefined), name };
+  for (let suffix = 2; used.has(foldName(name)); suffix++) name = `${base} ${suffix}`;
+  const draft = openDefinition(entry, undefined);
+  return {
+    ...draft,
+    name,
+    bindings: draft.bindings.map((binding) =>
+      binding !== null && explicitModelOf(entry, binding) === undefined
+        ? { ...binding, modelId: "" }
+        : binding,
+    ),
+  };
 }
 
 /** One entry per edited field, shared by the unsaved count, leave question and save patch. */

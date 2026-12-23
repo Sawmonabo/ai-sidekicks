@@ -16,6 +16,7 @@ import { questionText } from "#renderer/store/session/events/question-reading.js
 import { sessionToolReading } from "../rows/session-tool.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { systemMessageLinesOf, type SystemMessageReading } from "../system-messages/classifier.js";
+import { FindWords } from "./words.js";
 import { rowGrowthOf } from "../window/row-positions.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
@@ -72,14 +73,13 @@ export class FindMatchList {
     openedSummaryRowIds: ReadonlySet<string>,
     selected?: FindMatch,
   ): FindResult {
-    const trimmedQuery = query.trim();
     const isSameSearch =
-      trimmedQuery === this.#result.query && openedSummaryRowIds === this.#openedSummaryRowIds;
+      query === this.#result.query && openedSummaryRowIds === this.#openedSummaryRowIds;
     if (isSameSearch && rows === this.#rows && holdsStepsFrom(this.#result, selected)) {
       return this.#result;
     }
     const grown =
-      isSameSearch && trimmedQuery.length > 0 && rows !== this.#rows
+      isSameSearch && query.trim().length > 0 && rows !== this.#rows
         ? this.#grownResult(rows, systemMessageByRowId)
         : undefined;
     this.#rows = rows;
@@ -103,7 +103,7 @@ export class FindMatchList {
       return undefined;
     }
     const held = this.#result;
-    const needle = held.query.toLowerCase();
+    const needle = new FindWords(held.query);
     for (const position of growth.replacedPositions) {
       const previousRow = this.#rows[position] as ProjectedTranscriptRow;
       const nextRow = rows[position] as ProjectedTranscriptRow;
@@ -149,8 +149,8 @@ export class FindMatchList {
  * `selected`: up to half the cap before it and the rest from it on, or the first `FIND_MATCH_CAP`
  * with nothing selected. Rows are in the order they are drawn.
  *
- * Case-insensitive literal substring, not the palette's subsequence matcher, which would match
- * nearly every row on a short query. An empty or whitespace-only query matches nothing.
+ * Words use the same folding and prefix rules as whole-session search. A trailing space ends
+ * a prefix. An empty or whitespace-only query matches nothing.
  */
 export function findInTranscript(
   rows: readonly ProjectedTranscriptRow[],
@@ -159,11 +159,10 @@ export function findInTranscript(
   openedSummaryRowIds: ReadonlySet<string>,
   selected?: FindMatch,
 ): FindResult {
-  const trimmedQuery = query.trim();
-  if (trimmedQuery.length === 0) {
+  if (query.trim().length === 0) {
     return EMPTY_FIND_RESULT;
   }
-  const needle = trimmedQuery.toLowerCase();
+  const needle = new FindWords(query);
   // The rows of the newest matches before the selection: cut back by half each time they reach the
   // cap, so a match costs the same however many come before it. Rows, so a match not held makes
   // no object.
@@ -206,7 +205,7 @@ export function findInTranscript(
 
   const heldBefore = rowsBefore.slice(-HELD_BEFORE_SELECTION).map(matchOf);
   return {
-    query: trimmedQuery,
+    query,
     matches: [...heldBefore, ...matchesFrom],
     firstHeldIndex: matchBeforeCount - heldBefore.length,
     totalMatchCount,
@@ -256,17 +255,15 @@ function matchOf(row: ProjectedTranscriptRow): FindMatch {
   return { rowId: row.id, sequence: row.sequence };
 }
 
-/** Whether the text a row draws holds `needle`, already lowercased. */
+/** Whether the text a row draws holds every phrase of the query. */
 function rowMatches(
   row: ProjectedTranscriptRow,
-  needle: string,
+  needle: FindWords,
   systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>,
   openedSummaryRowIds: ReadonlySet<string>,
 ): boolean {
-  return (
-    drawnTextOf(row, systemMessageByRowId, openedSummaryRowIds)?.toLowerCase().includes(needle) ===
-    true
-  );
+  const text = drawnTextOf(row, systemMessageByRowId, openedSummaryRowIds);
+  return text !== undefined && needle.matches(text);
 }
 
 /**

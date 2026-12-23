@@ -1,8 +1,18 @@
 import type { ChildRunHead } from "@ai-sidekicks/contracts/orchestration";
 import type { ToolCallActionKind } from "@ai-sidekicks/contracts/provider/tool-call";
 import type { RunFailureCause } from "@ai-sidekicks/contracts/run/failure-cause";
+import {
+  RUNNING_CHILD_LABEL,
+  RUNNING_CHILDREN_LABEL,
+} from "@ai-sidekicks/contracts/transcript/search";
 import { parseInstant } from "./instant.js";
 import { dateTimeFormatFor } from "./intl-formatter-cache.js";
+import { formatCount } from "./wire/figures.js";
+
+/** The live count on an interruption or the working line. */
+export function runningChildrenWords(count: number): string {
+  return `${formatCount(count)} ${count === 1 ? RUNNING_CHILD_LABEL : RUNNING_CHILDREN_LABEL}`;
+}
 
 const ACTIVE_VERBS: Readonly<Record<ToolCallActionKind, string>> = {
   command: "running",

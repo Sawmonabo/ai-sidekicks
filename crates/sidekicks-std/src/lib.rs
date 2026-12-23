@@ -19,6 +19,7 @@ pub mod keyed_lock;
 pub mod keyed_wait;
 pub mod missing_entry;
 pub mod mutex_lock;
+pub mod number;
 #[cfg(feature = "outbound-http")]
 pub mod outbound_http;
 pub mod output_tail;

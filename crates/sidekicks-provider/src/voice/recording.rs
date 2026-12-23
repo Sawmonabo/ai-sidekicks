@@ -14,10 +14,13 @@ use sidekicks_ipc::stream::feed::Feed;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::feed::PictureFeed;
+use super::state::VoiceOwner;
 use crate::account::observer::ProviderAccountObserver;
 
 /// The live owner's handles and the last picture for a reconnecting reader.
 pub struct Recording {
+    /// Only this owner can supply audio or subscribe to these words.
+    pub owner: VoiceOwner,
     picture: watch::Receiver<Words>,
     audio: Option<mpsc::Sender<Audio>>,
     next: u64,
@@ -122,6 +125,7 @@ impl RecordingOutlet {
 impl Recording {
     /// Reserves five seconds of full-sized frames during connection setup.
     pub fn open(
+        owner: VoiceOwner,
         session: SessionId,
         account: ProviderAccountId,
         observer: Arc<ProviderAccountObserver>,
@@ -138,6 +142,7 @@ impl Recording {
         });
         (
             Self {
+                owner,
                 picture,
                 audio: Some(tx),
                 next: 0,

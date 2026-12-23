@@ -20,6 +20,7 @@ import { ManualClock } from "#renderer/lib/clock.js";
 import { REFRESH_MAX_WAIT_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
+import { ServedProviderSections } from "#renderer/store/providers/ServedProviderSections.test-support.js";
 import { initializedStore } from "#test/helpers/session/store/fixtures.js";
 import type { AgentsPaneCalls } from "../reads.js";
 import { bridgeAnswering, unscriptedScenario } from "#test/helpers/fixture/bridge.js";
@@ -88,7 +89,9 @@ async function renderPane(calls: AgentsPaneCalls) {
   const rendered = render(
     <PlatformBridgeProvider bridge={bridge} clock={clock}>
       <LiveAnnouncerProvider clock={clock}>
-        <AgentsPane bridge={bridge} sessionStore={sessionStore} calls={calls} />
+        <ServedProviderSections>
+          <AgentsPane bridge={bridge} sessionStore={sessionStore} calls={calls} />
+        </ServedProviderSections>
       </LiveAnnouncerProvider>
     </PlatformBridgeProvider>,
   );
@@ -195,5 +198,6 @@ const EXPLORER_HELPER: ChildRunLink = {
 const SCRIPTED_TREE: AgentChildRunLinkListResponse = {
   children: [DOCS_RUN, WORKER_HELPER, EXPLORER_HELPER],
   counts: { live: 3, total: 3, waiting: 0 },
+  interruptedTurns: [],
   rejectedCreates: [],
 };

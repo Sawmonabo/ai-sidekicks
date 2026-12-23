@@ -4,6 +4,8 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::char::canonical_combining_class;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::event::registry::SessionEventType;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
@@ -19,7 +21,27 @@ use crate::wire::list::BoundedVec;
 use crate::wire::text::{BoundedText, FreeFormText};
 use crate::wire::{False, True};
 
+/// Whether `character` is a nonspacing mark that is a diacritic or spells nothing: an accent of
+/// Latin, Greek or Cyrillic set on its letter (combining classes 200 and up), a Hebrew point or an
+/// Arabic vowel mark (10 to 35), or an invisible joiner or variation selector. A mark that spells a
+/// sound, an Indic vowel sign or virama, a Thai or Tibetan vowel, or the kana voicing mark, stays:
+/// dropped, it would merge different words.
+pub fn is_dropped_mark(character: char) -> bool {
+    character.general_category() == GeneralCategory::NonspacingMark
+        && (matches!(canonical_combining_class(character), 10..=35 | 200..)
+            || matches!(
+                character,
+                '\u{34F}' | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{E0100}'..='\u{E01EF}'
+            ))
+}
+
 ts_constants! {
+    /// The nonspacing marks omitted by Find, by code point. JavaScript has no combining class API.
+    DROPPED_SEARCH_MARKS = ('\0'..=char::MAX)
+        .filter(|&character| is_dropped_mark(character))
+        .map(u32::from)
+        .collect::<Vec<_>>();
     /// Persisted rows searched by the session index, including folded and unloaded messages.
     pub const TRANSCRIPT_SEARCH_EVENTS: &[SessionEventType] = &[
         SessionEventType::UserMessageSent,
@@ -50,6 +72,10 @@ ts_constants! {
     ];
     /// The interruption labels used by the conversation and its search.
     pub const TURN_INTERRUPTED_LABEL: &str = "Turn interrupted";
+    /// How an interruption names one running child after the count.
+    pub const RUNNING_CHILD_LABEL: &str = "sidekick still running";
+    /// How an interruption names several running children after the count.
+    pub const RUNNING_CHILDREN_LABEL: &str = "sidekicks still running";
     /// The label for a stop that ended child runs.
     pub const CHILDREN_STOPPED_LABEL: &str = "Sidekicks stopped";
     /// The label for a stop that left resumable child runs.
@@ -165,6 +191,14 @@ pub struct TranscriptSearchRequest {
     pub session_id: SessionId,
     /// The text to find.
     pub query: FreeFormText<TRANSCRIPT_SEARCH_TEXT_MAX_LEN>,
+    /// The number locale used to render the conversation's counts, absent for plain digits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "BoundedText<1, EVENT_FIELD_MAX_LEN>")]
+    pub number_locale: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// The order of the hits, independent of the bounds.
     pub order: TranscriptSearchOrder,
     /// Search strictly after this position.

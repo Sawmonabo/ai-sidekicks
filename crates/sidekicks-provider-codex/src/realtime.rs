@@ -147,9 +147,15 @@ impl VoiceCallLeg for CodexDriver {
                 .collect::<Vec<_>>();
             let id = mint_uuid_v7().to_string();
             let params: ThreadRealtimeStartParams = serde_json::from_value(json!({
-                "threadId":view.thread_id,"outputModality":"audio","version":"v3",
-                "transport":{"type":"webrtc","sdp":request.offer.as_str()},
-                "voice":voice,"initialItems":initial,"realtimeSessionId":id,
+                "threadId": view.thread_id,
+                "outputModality": "audio",
+                "version": "v3",
+                "transport": {"type": "webrtc", "sdp": request.offer.as_str()},
+                "clientManagedHandoffs": true,
+                "includeStartupContext": false,
+                "voice": voice,
+                "initialItems": initial,
+                "realtimeSessionId": id,
             }))
             .map_err(|error| start_failed(error.to_string()))?;
             let (answer, waiter) = oneshot::channel();

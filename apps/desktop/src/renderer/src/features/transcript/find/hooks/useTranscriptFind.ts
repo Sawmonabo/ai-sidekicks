@@ -6,6 +6,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import type { ReadRound } from "#renderer/lib/reads/scope.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { CHILD_RUN_LIFECYCLE_EVENTS } from "#renderer/services/daemon/child-run-links.js";
 import { searchTranscript } from "#renderer/services/daemon/transcript/search.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { SessionRefreshTriggers } from "#renderer/store/reads/session-refresh-triggers.js";
@@ -17,8 +18,7 @@ import { FindMatchList, stepFindMatch, type FindMatch } from "../matcher.js";
 import { selectedIndex, walkToMatch, type FindWalk } from "../walk.js";
 
 const HELD_QUERY = new HeldValueKey<{ query: string }>();
-const INDEXED_ROWS = new Set<string>(TRANSCRIPT_SEARCH_EVENTS);
-const SEARCH_CHANGES = new Set([...INDEXED_ROWS, "session.damagedEvents.skipped"]);
+const SEARCH_CHANGES = [...TRANSCRIPT_SEARCH_EVENTS, ...CHILD_RUN_LIFECYCLE_EVENTS];
 const EMPTY: FindWalk = { before: 0, total: 0 };
 const NO_ROWS: readonly ProjectedTranscriptRow[] = [];
 
@@ -52,6 +52,7 @@ export function useTranscriptFind(inputs: {
   const ownerWindow = useOwnerWindow();
   const bridge = usePlatformBridge();
   const [findMatchList] = useState(() => new FindMatchList());
+  const [indexedRows] = useState(() => new Set<string>(TRANSCRIPT_SEARCH_EVENTS));
   const [isOpen, setIsOpen] = useState(false);
   const [openRequestCount, setOpenRequestCount] = useState(0);
   const saved = sessionStore.heldValues.valueOf(HELD_QUERY, () => ({ query: "" }));
@@ -86,9 +87,9 @@ export function useTranscriptFind(inputs: {
       search.trim() === ""
         ? NO_ROWS
         : indexed
-          ? rows.filter((row) => !INDEXED_ROWS.has(row.type) && systemMessageByRowId.has(row.id))
+          ? rows.filter((row) => !indexedRows.has(row.type) && systemMessageByRowId.has(row.id))
           : rows,
-    [search, indexed, rows, systemMessageByRowId],
+    [search, indexed, indexedRows, rows, systemMessageByRowId],
   );
   const local = useMemo(
     () => findMatchList.resultOf(held, search, systemMessageByRowId, openedSummaryRowIds, selected),
@@ -161,7 +162,7 @@ export function useTranscriptFind(inputs: {
     const triggers = new SessionRefreshTriggers({
       sessionStore,
       ownerWindow,
-      target: { triggeringEventKinds: SEARCH_CHANGES, requestRead: refresh },
+      target: { triggeringEventKinds: new Set(SEARCH_CHANGES), requestRead: refresh },
     });
     triggers.start();
     refresh();

@@ -27,6 +27,13 @@ use super::SessionMessageService;
 use super::paused::{MessageAppend, restored_context};
 use super::send::SessionSendError;
 
+// Capture before the interrupt. By the time a peer answers, this run can have another turn.
+#[derive(Clone, Copy)]
+struct InterruptedRun {
+    run_id: RunId,
+    turn_number: Option<SafeInt<1>>,
+}
+
 impl SessionMessageService {
     /// Stop only the still-current lead turn started by this tool's caller.
     pub(crate) async fn stop(
@@ -74,12 +81,8 @@ impl SessionMessageService {
                 .current_exchange(&request)
                 .await
                 .map_err(handler_error)?;
-            if current
-                .as_ref()
-                .is_none_or(|(_, _, current)| current.peer_session_id != peer.peer_session_id)
-            {
-                exchange = None;
-            }
+            exchange =
+                current.filter(|(_, _, current)| current.peer_session_id == peer.peer_session_id);
             Some(gates)
         } else {
             None
@@ -87,10 +90,10 @@ impl SessionMessageService {
         let response = interventions
             .apply_intervention(request, actor.clone())
             .await?;
-        if let Some((session, run_id, peer)) = exchange
+        if let Some((session, run, peer)) = exchange
             && applied(&response)
         {
-            self.interrupt_peer(session, Some(run_id), peer, actor)
+            self.interrupt_peer(session, Some(run), peer, actor)
                 .await
                 .map_err(handler_error)?;
         }
@@ -100,7 +103,7 @@ impl SessionMessageService {
     async fn current_exchange(
         &self,
         request: &AgentRunInterveneRequest,
-    ) -> Result<Option<(SessionId, RunId, ExchangePeer)>, SessionSendError> {
+    ) -> Result<Option<(SessionId, InterruptedRun, ExchangePeer)>, SessionSendError> {
         let AgentRunInterveneRequest::Interrupt(
             InterventionInterruptRequest::NextTurn {
                 target_run_id,
@@ -134,9 +137,14 @@ impl SessionMessageService {
                 {
                     return Ok(None);
                 }
-                Ok(exchanges_of(reader, run.session_id, false)?
-                    .pop()
-                    .map(|peer| (run.session_id, run_id, peer)))
+                let Some(peer) = exchanges_of(reader, run.session_id, false)?.pop() else {
+                    return Ok(None);
+                };
+                let target = InterruptedRun {
+                    run_id,
+                    turn_number: runs.read_open_turn(&run_id)?,
+                };
+                Ok(Some((run.session_id, target, peer)))
             })
             .await
     }
@@ -182,12 +190,25 @@ impl SessionMessageService {
         &self,
         session: SessionId,
         actor: InterventionActor,
-    ) -> Result<Option<RunId>, SessionSendError> {
+    ) -> Result<Option<InterruptedRun>, SessionSendError> {
         let Some(live) = self.lead_run(session).await? else {
             return Ok(None);
         };
+        let run_id = live.run_id;
+        let turn_number = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                RunStateReader::new(reader)
+                    .read_open_turn(&run_id)
+                    .map_err(SessionSendError::from)
+            })
+            .await?;
         self.interrupt_run(&live, actor).await?;
-        Ok(Some(live.run_id))
+        Ok(Some(InterruptedRun {
+            run_id,
+            turn_number,
+        }))
     }
 
     async fn interrupt_run(
@@ -228,7 +249,7 @@ impl SessionMessageService {
     async fn interrupt_peer(
         &self,
         session: SessionId,
-        run_id: Option<RunId>,
+        run: Option<InterruptedRun>,
         peer: ExchangePeer,
         actor: InterventionActor,
     ) -> Result<(), SessionSendError> {
@@ -242,8 +263,8 @@ impl SessionMessageService {
         )
         .expect("a stored queue length is a safe integer");
         let mut events = Vec::new();
-        for (here, there, name, run_id) in [
-            (session, other, peer.peer_name, run_id),
+        for (here, there, name, run) in [
+            (session, other, peer.peer_name, run),
             (
                 other,
                 session,
@@ -255,7 +276,8 @@ impl SessionMessageService {
                 peer_session_id: there,
                 peer_name: name,
                 undelivered_message_count: count,
-                run_id,
+                run_id: run.map(|target| target.run_id),
+                turn_number: run.and_then(|target| target.turn_number),
             });
             let draft = SessionEventDraft::of_session(here, &event)?;
             events.push(

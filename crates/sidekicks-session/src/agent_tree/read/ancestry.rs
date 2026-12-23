@@ -61,6 +61,9 @@ impl AncestryWalk<'_> {
         upward: &mut Vec<AgentTreeMember>,
     ) -> Result<(), AgentTreeReadError> {
         loop {
+            if self.tree.workflow_roots.contains(&run_id) {
+                return Ok(());
+            }
             let run = self.tree.run(run_id)?;
             let Some(parent_run_id) = run.parent_run_id else {
                 upward.push(AgentTreeMember::Agent {

@@ -5,7 +5,9 @@ import type {
 } from "@ai-sidekicks/contracts/session/controls/methods";
 import { useCallback, useRef, useState } from "react";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { useControlChoices } from "#renderer/hooks/useComposerControls.js";
+import { useBindComposerControls, useControlChoices } from "#renderer/hooks/useComposerControls.js";
+import { settingsRoute, voiceControlId } from "#renderer/routing/readers.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { consoleWord } from "../console/words.js";
 import { REVIEW_TARGETS } from "../console/session.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -48,31 +50,44 @@ import "./CommandList.css";
 export function CommandList(props: PickerProps & ComposerProps): React.JSX.Element {
   const target = useComposerAddress(props.sessionStore);
   return (
+    <CommandChoices
+      {...props}
+      draftKey={composerDraftKey(props.sessionStore.sessionId)}
+      target={target}
+      providerName={target.providerName}
+      projectId={undefined}
+    />
+  );
+}
+
+/** Bind the same provider actions before and after the first send. */
+export function CommandChoices(props: CommandChoicesProps): React.JSX.Element {
+  const section = useProviderSections().find((entry) => entry.provider === props.providerName);
+  useBindComposerControls({
+    voice: {
+      press: (argument) => {
+        if (argument !== "settings") return false;
+        const kind = section?.voiceKinds[0];
+        props.frameStore.navigate(settingsRoute("providers", kind && voiceControlId(kind)));
+        return true;
+      },
+    },
+  });
+  return (
     <>
-      <AccountCommand
-        {...props}
-        draftKey={composerDraftKey(props.sessionStore.sessionId)}
-        provider={target.providerName}
-      />
-      <CommandChoices
-        {...props}
-        draftKey={composerDraftKey(props.sessionStore.sessionId)}
-        target={target}
-        providerName={target.providerName}
-        projectId={undefined}
-      />
+      <AccountCommand {...props} section={section} />
+      <CommandPicker {...props} />
     </>
   );
 }
 
-/** One picker for a session and for the selected lead before the first message. */
-export function CommandChoices(
-  props: PickerProps &
-    Pick<DraftComposerProps, "projectId" | "providerName"> & {
-      readonly draftKey: string;
-      readonly target: ComposerTarget | undefined;
-    },
-): React.JSX.Element | null {
+type CommandChoicesProps = PickerProps &
+  Pick<DraftComposerProps, "projectId" | "providerName"> & {
+    readonly draftKey: string;
+    readonly target: ComposerTarget | undefined;
+  };
+
+function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
   const {
     region,
     bridge,
@@ -350,7 +365,10 @@ export function CommandChoices(
   );
 }
 
-interface PickerProps extends Pick<ComposerProps, "bridge" | "draftStore" | "route"> {
+interface PickerProps extends Pick<
+  ComposerProps,
+  "bridge" | "draftStore" | "route" | "frameStore"
+> {
   readonly region: React.RefObject<HTMLElement | null>;
   readonly commandEnumeration: ProviderCommandEnumeration;
   readonly heldDraft: ComposerHeldDraft;

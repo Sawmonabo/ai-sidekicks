@@ -97,7 +97,7 @@ export async function sendFirstMessage(
   const row = { key, content, sentAt: instantOf(clock), files: sentFiles(taken.files, copies) };
   messages.press(row);
   let delivery: Promise<void> | undefined;
-  const ready: Promise<DaemonReply<void>> = start((sessionStore) => {
+  const ready: Promise<DaemonReply<void>> = start((sessionStore, agentId) => {
     const router = new ComposerSendRouter({
       calls: sendCallsOver(bridge),
       mintIdempotencyKey: () => key,
@@ -124,7 +124,8 @@ export async function sendFirstMessage(
         bridge,
         resolved.request.sessionId,
         content,
-        () => readComposerTarget(sessionStore).agentId,
+        // The create reply names the lead before its standing events reach the store.
+        () => agentId,
         { frameStore: props.frameStore, sessionStore },
       ),
       providerName,

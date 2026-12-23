@@ -8,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::agent::definition::binding::{
-    AgentListedBindings, AgentListedProviderBinding, ProviderToken, SupportedListedBinding,
+    AgentListedBindings, AgentListedProviderBinding, INHERIT_MODEL, ProviderToken,
+    SupportedListedBinding,
 };
 use sidekicks_contracts::agent::definition::{
     AGENT_REASON_MAX_LEN, AgentAccentHue, AgentHooks, AgentMemoryScope, ProviderLoadError, ToolName,
@@ -67,7 +68,7 @@ pub(super) fn native_binding(
             provider_name: provider.clone(),
             unsupported_provider_name: None,
             model_id: model.unwrap_or_else(|| {
-                ProviderToken::new(super::resolver::INHERIT_MODEL.to_owned()).expect("inherit fits")
+                ProviderToken::new(INHERIT_MODEL.to_owned()).expect("inherit fits")
             }),
             provider_account_id: None,
             effort,

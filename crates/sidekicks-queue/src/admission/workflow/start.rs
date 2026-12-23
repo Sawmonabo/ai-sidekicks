@@ -15,6 +15,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_session::agent_tree::agent_queue_handle;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
@@ -34,7 +35,7 @@ use crate::send::continue_words;
 
 impl QueueAdmission {
     /// Resolves the step's own tool catalog before recording its run, including across providers.
-    pub(super) async fn prepare_agent(
+    pub(in crate::admission) async fn prepare_agent(
         &self,
         session_id: SessionId,
         agent: &AgentSubscribeEntry,
@@ -184,7 +185,7 @@ impl WorkflowTurn {
                 }
             }
         }
-        Arc::new(AgentStart {
+        let turn = Arc::new(AgentStart {
             admission: Arc::clone(&self.admission),
             driver: Arc::clone(&self.driver),
             session_id: self.session_id,
@@ -206,8 +207,17 @@ impl WorkflowTurn {
             working_folder: PathBuf::from(self.opening.working_folder.as_str()),
             parent: self.parent,
             workflow_run_id: Some(workflow_run_id),
-        })
-        .start(is_continue)
-        .await
+            origin: OutboundTextOrigin::SystemNarration,
+        });
+        turn.start(is_continue).await?;
+        if matches!(
+            turn.message.state,
+            sidekicks_session::queue_store::RecordedQueueItemState::Queued
+        ) {
+            self.admission
+                .record_admitted(&turn.message, self.run_id)
+                .await?;
+        }
+        Ok(())
     }
 }

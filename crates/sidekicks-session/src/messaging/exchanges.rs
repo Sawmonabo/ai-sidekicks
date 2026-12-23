@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use rusqlite::{Connection, named_params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -12,8 +13,21 @@ use sidekicks_store::database::stored_column::text_column;
 
 use crate::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 
-/// The statements the store's reads run: a session's line.
-pub const SESSION_EXCHANGE_STORE_STATEMENT_CAPACITY: usize = 1;
+/// The statements the store's reads run: a session's line and a transcript's exchange lookup.
+pub const SESSION_EXCHANGE_STORE_STATEMENT_CAPACITY: usize = 2;
+
+/// Whether an exchange message replaces the ordinary interruption of the same turn.
+/// The session, run and turn are SQL columns or parameters, and the caller sets the read bound.
+pub(crate) fn ended_exchange_sql(session: &str, run: &str, turn: &str, readable: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM session_events AS exchange
+          WHERE exchange.session_id = {session} AND exchange.run_id = {run}
+            AND exchange.type = '{ended}' AND {readable}
+            AND CASE WHEN json_valid(exchange.payload)
+                     THEN json_extract(exchange.payload, '$.turnNumber') END = {turn})",
+        ended = SessionEventType::SessionExchangeEnded.as_str(),
+    )
+}
 
 /// Deletes every exchange the session the `@sessionId` parameter names is on, at either end: the
 /// person writing in it, and the purge of it.

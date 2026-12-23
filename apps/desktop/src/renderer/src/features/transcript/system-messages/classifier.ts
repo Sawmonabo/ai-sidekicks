@@ -12,15 +12,13 @@ export interface SystemMessageReading extends SystemMessageContent {
   readonly kind: SystemMessageKind;
   readonly rowId: string;
   readonly timestamp: string;
-  readonly turnStartedAt?: string;
 }
 
 /** Resolve an event by type and a session notice by its own kind, once per transcript. */
 export class SystemMessageClassifier {
   readonly #byEvent = new Map<string, SystemMessageKind>();
   readonly #byNotice = new Map<string, SystemMessageKind>();
-  readonly #turnStartedAt = new Map<string, string>();
-  readonly #hiddenInterruptions = new Set<string>();
+  readonly #exchangeTurns = new Set<string>();
 
   public constructor() {
     for (const kind of Object.keys(SYSTEM_MESSAGE_BINDINGS) as SystemMessageKind[]) {
@@ -33,34 +31,14 @@ export class SystemMessageClassifier {
     }
   }
 
-  /** A pause has no row. An exchange has its own message in either order of arrival. */
+  /** The live stream can deliver the exchange and the provider's turn end in either order. */
   public readInterruptions(rows: readonly ProjectedTranscriptRow[]): void {
-    const muted = new Set<string>();
-    const interrupted = new Map<string, string>();
+    this.#exchangeTurns.clear();
     for (const row of rows) {
-      if (row.kind === "rollbackBoundary") continue;
-      const runId = row.payload["runId"];
-      if (typeof runId !== "string") continue;
-      switch (row.type) {
-        case "agent.turn.started":
-          muted.delete(runId);
-          interrupted.delete(runId);
-          break;
-        case "agent.run.pausing":
-        case "agent.run.paused":
-          muted.add(runId);
-          break;
-        case "session.exchange.ended": {
-          const prior = interrupted.get(runId);
-          if (prior !== undefined) this.#hiddenInterruptions.add(prior);
-          muted.add(runId);
-          break;
-        }
-        case "agent.turn.interrupted":
-          if (row.payload["cause"] !== undefined) break;
-          if (muted.has(runId)) this.#hiddenInterruptions.add(row.id);
-          interrupted.set(runId, row.id);
-          break;
+      if (row.type !== "session.exchange.ended") continue;
+      const { runId, turnNumber } = row.payload;
+      if (typeof runId === "string" && typeof turnNumber === "number") {
+        this.#exchangeTurns.add(`${runId}/${turnNumber}`);
       }
     }
   }
@@ -75,27 +53,28 @@ export class SystemMessageClassifier {
     row: ProjectedTranscriptRow,
     context: SystemMessageContext,
   ): SystemMessageReading | undefined {
-    if (row.kind !== "rollbackBoundary" && row.type === "agent.turn.started") {
-      const runId = row.payload["runId"];
-      if (typeof runId === "string") this.#turnStartedAt.set(runId, row.timestamp);
+    if (row.type === "agent.turn.interrupted" && this.#exchangeTurns.size > 0) {
+      const { runId, turnNumber, cause } = row.payload;
+      if (
+        cause === undefined &&
+        typeof runId === "string" &&
+        typeof turnNumber === "number" &&
+        this.#exchangeTurns.has(`${runId}/${turnNumber}`)
+      ) {
+        return undefined;
+      }
     }
-    if (this.#hiddenInterruptions.has(row.id)) return undefined;
     const kind = this.#kindOf(row);
     if (kind === undefined) {
       return undefined;
     }
     const content = SYSTEM_MESSAGE_BINDINGS[kind].read(row, context);
     if (content === undefined) return undefined;
-    const started =
-      content.interruptedRunId === undefined
-        ? undefined
-        : this.#turnStartedAt.get(content.interruptedRunId);
     return {
       kind,
       ...content,
       rowId: row.id,
       timestamp: row.timestamp,
-      ...(started === undefined ? {} : { turnStartedAt: started }),
     };
   }
 

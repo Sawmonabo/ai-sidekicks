@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use sidekicks_contracts::agent::definition::binding::{
-    AgentListedBindings, AgentListedProviderBinding, ProviderToken,
+    AgentListedBindings, AgentListedProviderBinding, INHERIT_MODEL, ProviderToken,
 };
 use sidekicks_contracts::agent::definition::{AgentDefinitionScope, ProviderLoadError, ToolName};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
@@ -19,8 +19,6 @@ use crate::definition::file::{
     AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure, native_binding,
 };
 use crate::definition::store::{DefinitionOrigin, DefinitionPlace};
-
-use super::super::resolver::INHERIT_MODEL;
 
 pub(super) fn without_accounts(bindings: &mut AgentListedBindings) {
     for binding in std::iter::once(&mut bindings.default).chain(&mut bindings.overrides) {
@@ -126,6 +124,15 @@ impl DefinitionRegistry {
                 .chain(&mut merged.overrides)
                 .find(|b| b.provider_name() == Some(provider))
             {
+                // Native files name the model. The record keeps its selected window.
+                if let (
+                    AgentListedProviderBinding::Supported(saved),
+                    AgentListedProviderBinding::Supported(read),
+                ) = (&*binding, &mut file.bindings.default)
+                    && saved.model_id == read.model_id
+                {
+                    read.larger_window = saved.larger_window;
+                }
                 *binding = file.bindings.default;
             } else {
                 merged.overrides.push(file.bindings.default);

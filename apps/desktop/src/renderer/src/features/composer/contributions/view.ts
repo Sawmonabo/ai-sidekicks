@@ -15,6 +15,7 @@ import { QuestionProvider, SessionPrompts } from "../question-card/SessionQuesti
 import { childControls } from "#renderer/registries/transcript/child.js";
 import { ChildControls } from "../steer/components/ChildControls.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
+import { goalCommand } from "../command-list/goal.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
 import { DraftComposer, MessageComposer } from "../Composer.js";
 import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
@@ -23,7 +24,10 @@ import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
 export function registerComposerView(): void {
   scratchControls.register({
     owner: "composer",
-    render: (props) => createElement(MessageComposer, { ...props, scratch: props }),
+    render: {
+      open: (props) => createElement(MessageComposer, { ...props, scratch: props }),
+      goalCommand,
+    },
   });
   childControls.register({
     owner: "composer",

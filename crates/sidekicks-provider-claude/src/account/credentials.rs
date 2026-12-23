@@ -66,8 +66,11 @@ pub(crate) const OAUTH_REFRESH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_REFRESH
 /// by white space.
 pub(crate) const OAUTH_SCOPES_VARIABLE: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 
+/// The inference scope a claude.ai token needs to send speech.
+pub(crate) const INFERENCE_SCOPE: &str = "user:inference";
+
 /// The scopes Claude Code gives the environment's token where the scopes variable names none.
-const ENVIRONMENT_TOKEN_SCOPES: [&str; 1] = ["user:inference"];
+const ENVIRONMENT_TOKEN_SCOPES: [&str; 1] = [INFERENCE_SCOPE];
 
 /// Claude Code's stored credentials as the sign-in reads read them: the claude.ai record and
 /// every MCP sign-in Claude Code saved. It derives no `Debug`, since it holds tokens.

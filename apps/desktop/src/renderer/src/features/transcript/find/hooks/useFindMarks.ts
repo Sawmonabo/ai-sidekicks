@@ -1,4 +1,5 @@
 import { createContext, useContext, useLayoutEffect, useRef, type Context } from "react";
+import { FindWords } from "../words.js";
 import type { TranscriptViewportBinding } from "../../viewport/hooks/useTranscriptViewport.js";
 
 interface FindMarks {
@@ -86,7 +87,7 @@ function* rangesIn(row: HTMLElement, query: string): Iterable<Range> {
     parts.push({ node, offset, end: text.length });
   }
   let part = 0;
-  for (const { start, end } of matchingWords(text, query)) {
+  for (const { start, end } of new FindWords(query).ranges(text)) {
     while (parts[part]!.end <= start) part++;
     const first = parts[part]!;
     while (parts[part]!.end < end) part++;
@@ -96,44 +97,4 @@ function* rangesIn(row: HTMLElement, query: string): Iterable<Range> {
     range.setEnd(last.node, end - last.offset);
     yield range;
   }
-}
-
-const WORD = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
-
-function fold(word: string): string {
-  return word
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .toUpperCase()
-    .toLowerCase();
-}
-
-// Search words can occur in any order. Within one word, punctuation separates neighboring
-// tokens. Only the unfinished last token is a prefix. Keep the rendered UTF-16 offsets.
-function matchingWords(text: string, query: string): { start: number; end: number }[] {
-  const tokens = Array.from(text.matchAll(WORD), (match) => ({
-    start: match.index,
-    end: match.index + match[0].length,
-    folded: fold(match[0]),
-    marked: false,
-  }));
-  const words = query.split(/\s+/u);
-  for (const [index, word] of words.entries()) {
-    const phrase = Array.from(word.matchAll(WORD), (part) => fold(part[0]));
-    if (phrase.length === 0) continue;
-    let found = false;
-    for (let first = 0; first <= tokens.length - phrase.length; first++) {
-      const matches = phrase.every((part, offset) => {
-        const token = tokens[first + offset]!.folded;
-        return index === words.length - 1 && offset === phrase.length - 1
-          ? token.startsWith(part)
-          : token === part;
-      });
-      if (!matches) continue;
-      for (let offset = 0; offset < phrase.length; offset++) tokens[first + offset]!.marked = true;
-      found = true;
-    }
-    if (!found) return [];
-  }
-  return tokens.filter((token) => token.marked);
 }

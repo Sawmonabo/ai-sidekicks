@@ -81,18 +81,18 @@ pub fn read_descendants(
 ) -> Result<Vec<Descendant>, AgentTreeReadError> {
     let tree = SessionTree::read(reader, session_id, read_bound)?;
     let mut children_of: HashMap<RunId, Vec<(RunId, &StoredRun)>> = HashMap::new();
-    let mut lead_runs = VecDeque::new();
+    let mut roots = VecDeque::from_iter(tree.workflow_roots.iter().copied());
     for (&run_id, run) in &tree.runs {
         match run.parent_run_id {
             Some(parent_run_id) => children_of
                 .entry(parent_run_id)
                 .or_default()
                 .push((run_id, run)),
-            None => lead_runs.push_back(run_id),
+            None => roots.push_back(run_id),
         }
     }
     let mut walk = match root {
-        SweepRoot::Session => lead_runs,
+        SweepRoot::Session => roots,
         SweepRoot::Run(run_id) => VecDeque::from([*run_id]),
     };
 

@@ -8,6 +8,7 @@ import { isRunSettled } from "#renderer/lib/run-state.js";
 import { formatCompactCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { childControls, childConversation } from "#renderer/registries/transcript/child.js";
+import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ChildRunDisclosure } from "../child-run-expansion.js";
@@ -37,10 +38,24 @@ export function ChildRunView(props: {
   const { head, childRunId } = child;
   const name = head.agentName;
   const siblings = rows.filter(({ link }) => parentKeyOf(link) === parentKeyOf(child));
+  const ancestors = new Map<number, ChildRunLink>();
+  let position = head.ancestry.length - 1;
+  let parent = parentKeyOf(child);
+  for (let index = rows.indexOf(row) - 1; index >= 0; index -= 1) {
+    const candidate = rows[index]!;
+    if (candidate.key !== parent) continue;
+    const key = linkMemberKeyOf(candidate.link);
+    while (position >= 0 && memberKeyOf(head.ancestry[position]!) !== key) position -= 1;
+    if (position < 0) break;
+    ancestors.set(position, candidate.link);
+    position -= 1;
+    parent = parentKeyOf(candidate.link);
+  }
   const place = siblings.indexOf(row);
   const before = siblings[place - 1];
   const after = siblings[place + 1];
   const locale = useClockLocale();
+  const provider = useProviderName(head.providerName);
   const started = parseInstant(head.startedAt).epochMilliseconds;
   const page = disclosure.expansionFor(childRunId);
   const { readPage } = disclosure;
@@ -115,6 +130,7 @@ export function ChildRunView(props: {
         )}
         <div className="meridian-child-runs__foot">
           {[
+            provider,
             head.modelId,
             head.effort,
             formatCompactCount(head.tokens, locale) + " tokens",
@@ -128,12 +144,12 @@ export function ChildRunView(props: {
         </div>
         <nav aria-label="Ancestry" className="meridian-child-runs__bar">
           {head.ancestry.map((member, index) => {
-            const key = memberKeyOf(member);
-            const ancestor = rows.find(({ link }) => linkMemberKeyOf(link) === key);
-            if (index > 0 && ancestor === undefined) return null;
+            const ancestor = ancestors.get(index);
+            if (ancestor === undefined && (index > 0 || member.kind !== "agent")) return null;
+            const key = ancestor?.childRunId ?? memberKeyOf(member);
             return (
-              <button key={key} type="button" onClick={() => onOpen(ancestor?.link)}>
-                {ancestor?.link.head.agentName ?? "Lead"}
+              <button key={key} type="button" onClick={() => onOpen(ancestor)}>
+                {ancestor?.head.agentName ?? "Lead"}
               </button>
             );
           })}

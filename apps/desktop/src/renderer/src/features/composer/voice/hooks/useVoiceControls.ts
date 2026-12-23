@@ -1,12 +1,10 @@
 import { isElement } from "@floating-ui/utils/dom";
-import { useEffect } from "react";
+import { useEffect, useId } from "react";
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
-import { settingsRoute, voiceControlId } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
@@ -25,43 +23,33 @@ export interface SpeechLine {
 
 /** Bind only the addressed line. All other sessions keep their ordinary Space and Escape. */
 export function useVoiceControls(
-  props: Pick<ComposerProps, "bridge" | "frameStore" | "draftStore"> & {
+  props: Pick<ComposerProps, "bridge" | "draftStore"> & {
     readonly sessionId: SessionId;
     readonly region: React.RefObject<HTMLElement | null>;
     readonly send: () => Promise<void>;
     readonly caret: DraftLineCaret;
   },
 ): SpeechLine | undefined {
-  const { sessionId, bridge, frameStore, region, draftStore, caret } = props;
-  const { value, state, active, kind, mode, acquire } = useVoice(bridge, sessionId);
+  const { sessionId, bridge, region, draftStore, caret } = props;
+  const { value, state, active, kind, mode, provider, accountId, ready } = useVoice(
+    bridge,
+    sessionId,
+  );
+  const providerName = provider?.provider;
+  const binding = JSON.stringify([providerName, accountId, kind]);
+  const composer = useId();
   const owner = useOwnerWindow();
   const clock = useClock();
-  const destination = useLatestRef({ sessionId, send: props.send });
+  const destination = useLatestRef({ sessionId, draftStore, binding, send: props.send });
   const key = composerDraftKey(sessionId);
-  useBindComposerControls({
-    voice: {
-      press: (argument) => {
-        if (argument === "settings") {
-          frameStore.navigate(settingsRoute("providers", kind && voiceControlId(kind)));
-        } else if (
-          argument === "" ||
-          argument === "off" ||
-          argument === "hold" ||
-          argument === "tap"
-        ) {
-          acquire().command(sessionId, argument);
-        } else return false;
-        return true;
-      },
-    },
-  });
 
   useEffect(() => {
     const container = region.current;
     if (!container || !value) return;
     const line = draftLineIn(container);
     if (!line) return;
-    if (!kind || !active) {
+    if (active && providerName) value.checkBinding(sessionId, binding);
+    if (!kind || !active || !ready) {
       const dismiss = (): void => value.dismiss(sessionId);
       line.addEventListener("input", dismiss);
       return () => line.removeEventListener("input", dismiss);
@@ -69,24 +57,31 @@ export function useVoiceControls(
     let first: SpokenInsertion | undefined;
     let touch: number | undefined;
     let held = false;
+    let escaped = false;
     const current = (): SpokenInsertion => ({
       text: draftStore.read(key)?.text ?? "",
       start: line.selectionStart,
       end: line.selectionEnd,
     });
     const begin = (picked: VoiceMode, insert: SpokenInsertion): void => {
-      if (value.snapshot().press) return;
+      if (value.snapshot().press || !line.isConnected || !owner.document.hasFocus()) return;
       value.silence(sessionId);
       draftStore.write(key, insert.text);
       value.begin({
-        owner,
+        line,
+        binding,
+        composer,
         clock,
         kind,
         sessionId,
         mode: picked,
         insert,
-        commit: (words) => {
-          const here = container.isConnected && destination.current.sessionId === sessionId;
+        commit: (words, send) => {
+          const here =
+            line.isConnected &&
+            destination.current.sessionId === sessionId &&
+            destination.current.draftStore === draftStore &&
+            destination.current.binding === binding;
           const now = draftStore.read(key)?.text ?? "";
           const changed = now !== insert.text;
           const insertion = changed ? { text: now, start: now.length, end: now.length } : insert;
@@ -102,7 +97,7 @@ export function useVoiceControls(
           const { before, text } = insertSpeech(insertion, words, "");
           draftStore.write(key, text);
           if (!here) return;
-          if (!changed && hasThreeWords(text)) void destination.current.send();
+          if (send && !changed && hasThreeWords(text)) void destination.current.send();
           else
             caret.place({
               selectionStart: before.length,
@@ -119,15 +114,16 @@ export function useVoiceControls(
     };
     const keyDown = (event: KeyboardEvent): void => {
       const reading = value.snapshot();
-      if (reading.sessionId !== sessionId || event.isComposing) return;
+      if (reading.sessionId !== sessionId || event.isComposing || !event.isTrusted) return;
       const press = reading.press;
-      if (event.key === "Escape" && press?.owner === owner) {
+      if (event.key === "Escape" && (press?.composer === composer || (escaped && event.repeat))) {
         consume(event);
         first = undefined;
-        value.cancel();
+        escaped = true;
+        if (!event.repeat) value.cancel();
         return;
       }
-      if (event.target !== line) return;
+      if (event.target !== line || (press && press.composer !== composer)) return;
       if (event.key === " " && event.repeat && held) {
         consume(event);
         return;
@@ -140,7 +136,7 @@ export function useVoiceControls(
       }
       if (press) {
         consume(event);
-        if (press.mode === "tap" && !event.repeat) value.stop();
+        if (press.mode === "tap" && !event.repeat) value.stop(true);
         return;
       }
       if (mode === "tap") {
@@ -164,19 +160,36 @@ export function useVoiceControls(
         starting.text.slice(0, starting.start) + " " + starting.text.slice(starting.end);
       if (line.value === ordinary || line.value === starting.text) begin("hold", starting);
     };
-    const release = (): void => {
+    const release = (send: boolean): void => {
       held = false;
       first = undefined;
       const press = value.snapshot().press;
-      if (press?.owner === owner && press.sessionId === sessionId && press.mode === "hold")
-        value.stop();
+      if (press?.composer === composer && press.mode === "hold") value.stop(send);
+    };
+    const blur = (): void => {
+      escaped = false;
+      held = false;
+      first = undefined;
+      touch = undefined;
+      if (value.snapshot().press?.composer === composer) value.stop();
     };
     const keyUp = (event: KeyboardEvent): void => {
-      if (event.key === " " && touch === undefined) release();
+      if (!event.isTrusted) return;
+      if (event.key === "Escape") escaped = false;
+      if ((event.code === "Space" || event.key === " ") && touch === undefined) release(true);
     };
     const touchStart = (event: PointerEvent): void => {
-      if (event.pointerType !== "touch" || !event.isPrimary || !isElement(event.target)) return;
-      const button = event.target.closest(".meridian-composer__send-icon[data-empty]");
+      if (
+        !event.isTrusted ||
+        event.pointerType !== "touch" ||
+        !event.isPrimary ||
+        !isElement(event.target) ||
+        value.snapshot().press
+      )
+        return;
+      const button = event.target.closest(
+        ".meridian-composer__send-icon--regular[data-empty]:enabled",
+      );
       if (!button) return;
       consume(event);
       touch = event.pointerId;
@@ -186,30 +199,32 @@ export function useVoiceControls(
     const touchEnd = (event: PointerEvent): void => {
       if (event.pointerId !== touch) return;
       touch = undefined;
-      release();
+      release(event.type === "pointerup");
     };
     const click = (event: MouseEvent): void => {
       if (
         isElement(event.target) &&
-        event.target.closest(".meridian-composer__send-icon") &&
+        event.target.closest(".meridian-composer__send-icon--regular") &&
         (value.snapshot().press?.kind === "dictation" || event.target.closest("[data-empty]"))
       )
         consume(event);
     };
     owner.addEventListener("keydown", keyDown, true);
     owner.addEventListener("keyup", keyUp, true);
-    owner.addEventListener("blur", release);
+    owner.addEventListener("blur", blur);
+    owner.addEventListener("pagehide", blur);
+    container.addEventListener("lostpointercapture", touchEnd, true);
     container.addEventListener("pointerdown", touchStart, true);
     container.addEventListener("pointerup", touchEnd, true);
     container.addEventListener("pointercancel", touchEnd, true);
     container.addEventListener("click", click, true);
     return () => {
-      release();
-      if (value.snapshot().press?.owner === owner && value.snapshot().sessionId === sessionId)
-        value.stop();
+      blur();
       owner.removeEventListener("keydown", keyDown, true);
       owner.removeEventListener("keyup", keyUp, true);
-      owner.removeEventListener("blur", release);
+      owner.removeEventListener("blur", blur);
+      owner.removeEventListener("pagehide", blur);
+      container.removeEventListener("lostpointercapture", touchEnd, true);
       container.removeEventListener("pointerdown", touchStart, true);
       container.removeEventListener("pointerup", touchEnd, true);
       container.removeEventListener("pointercancel", touchEnd, true);
@@ -220,6 +235,10 @@ export function useVoiceControls(
     active,
     value,
     kind,
+    composer,
+    binding,
+    providerName,
+    ready,
     owner,
     mode,
     clock,
@@ -229,9 +248,9 @@ export function useVoiceControls(
     sessionId,
     destination,
   ]);
-  if (!active || !state) return undefined;
+  if (!active || !state || !kind || !ready) return undefined;
   const { press, committed, interim } = state;
-  const locked = press?.owner === owner && press.kind === "dictation";
+  const locked = press?.composer === composer && press.kind === "dictation";
   const insertion = locked ? press.insert : undefined;
   const placeholder =
     state.listening === "tap"

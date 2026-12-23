@@ -197,6 +197,14 @@ pub struct SessionExchangeEndedPayload {
     )]
     #[schemars(with = "RunId")]
     pub run_id: Option<RunId>,
+    /// The open turn at the interruption, even when its provider confirms the end later.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub turn_number: Option<SafeInt<1>>,
 }
 
 /// The session message events and the contents each side reads.

@@ -18,7 +18,7 @@ use crate::command_context::CommandContext;
 use crate::commands::data::offline_mode::run_offline_command;
 use crate::confirmation::{ConfirmationArgs, confirm};
 use crate::exit_codes::{CommandFailure, ExitCode};
-use crate::local::time::LocalClock;
+use crate::local::LocalClock;
 
 /// The `data restore` command's argument and option.
 #[derive(Debug, Args)]

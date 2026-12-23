@@ -1,6 +1,6 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useState } from "react";
-import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import type { AgentDefinitionListEntry, AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type {
   AgentQueueItemCreateResponse,
   AgentQueueItemCreateRequest,
@@ -31,6 +31,7 @@ export function TryIt(props: {
 }): React.JSX.Element {
   const { definition, reading, context } = props;
   const { bridge, frameStore, sessionStoreRegistry } = context;
+  const controls = scratchControls.renderer();
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ detail: string; retry: Attempt }>();
@@ -39,11 +40,15 @@ export function TryIt(props: {
   const sessionStore = useActiveSessionStore(sessionStoreRegistry, scratch?.sessionId);
   const sessions = useSessionDirectory(sessionDirectoryFeedFor(bridge), scratch !== undefined);
   const scroll = useDrawOverlayScrollbar<HTMLElement>();
-  const binding = scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead;
+  // A scratch session can switch provider or account between tries.
+  const binding = scratch?.isReplay
+    ? scratch.lead
+    : (scratch?.resolvedConfiguration?.resolvedBinding ?? scratch?.lead);
   async function attempt(request: Attempt): Promise<void> {
     if (definition === undefined || busy) return;
     setBusy(true);
     setFailure(undefined);
+    let agentId: AgentId;
     let message: AgentQueueItemCreateRequest;
     if (request.step === "start") {
       const created = await callDaemon(bridge, "session.create", {
@@ -62,18 +67,34 @@ export function TryIt(props: {
       }
       setScratch(created.value);
       setItem(undefined);
+      agentId = created.value.agentId;
       message = {
         sessionId: created.value.sessionId,
         content: request.content,
         clientIdempotencyKey: crypto.randomUUID(),
       };
-    } else message = request.message;
+    } else {
+      agentId = request.agentId;
+      message = request.message;
+    }
+    const command = controls?.goalCommand(bridge, message.sessionId, agentId, message.content);
+    if (command !== undefined) {
+      const reply = await command();
+      setBusy(false);
+      if (reply.status === "refused") {
+        setFailure({
+          detail: refusedActWords("change goal", reply.refusal),
+          retry: { step: "send", agentId, message },
+        });
+      }
+      return;
+    }
     const sent = await callDaemon(bridge, "agent.queueItem.create", message);
     setBusy(false);
     if (sent.status === "refused") {
       setFailure({
         detail: refusedActWords("send message", sent.refusal),
-        retry: { step: "send", message },
+        retry: { step: "send", agentId, message },
       });
       return;
     }
@@ -151,7 +172,7 @@ export function TryIt(props: {
           {renderAction(false)}
         </>
       ) : (
-        scratchControls.renderer()?.({
+        controls?.open({
           bridge,
           sessionStore,
           frameStore,
@@ -182,4 +203,8 @@ export function TryIt(props: {
 
 type Attempt =
   | { readonly step: "start"; readonly clientIdempotencyKey: string; readonly content: string }
-  | { readonly step: "send"; readonly message: AgentQueueItemCreateRequest };
+  | {
+      readonly step: "send";
+      readonly agentId: AgentId;
+      readonly message: AgentQueueItemCreateRequest;
+    };

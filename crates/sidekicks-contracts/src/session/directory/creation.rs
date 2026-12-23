@@ -3,7 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::definition::binding::{AgentProviderBinding, provider_binding};
+use crate::agent::definition::binding::{
+    AgentBindingOverrides, AgentProviderBinding, provider_binding,
+};
 use crate::agent::definition::{AgentDefinitionId, AgentId, AgentResolvedConfiguration};
 use crate::method::KeyedRequest;
 use crate::place::Place;
@@ -165,14 +167,14 @@ pub struct SessionCreateDefinitionRequest {
     )]
     #[schemars(with = "True")]
     pub scratch: Option<True>,
-    /// Use this binding in place of the saved default.
+    /// Use these choices in place of the corresponding saved settings.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "SessionLead")]
-    pub lead: Option<SessionLead>,
+    #[schemars(with = "AgentBindingOverrides")]
+    pub lead: Option<AgentBindingOverrides>,
     /// The draft's chosen access.
     #[serde(
         default,

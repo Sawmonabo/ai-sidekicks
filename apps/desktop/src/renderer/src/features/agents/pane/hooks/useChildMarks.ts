@@ -14,7 +14,7 @@ import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.j
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 
-/** A separate child keeps its resolved hue. Native roles use only unambiguous provider identifiers. */
+/** The current library supplies display names and marks without changing a running binding. */
 export function useChildMarks(
   bridge: PlatformBridge,
   sessionId: string,
@@ -40,6 +40,7 @@ export function useChildMarks(
   return useMemo(() => {
     const byId = new Map<string, AgentDefinitionListEntry>();
     const byRole = new Map<string, AgentDefinitionListEntry | undefined>();
+    const projectRoles = new Set<string>();
     if (saved.status === "served") {
       for (const entry of saved.definitions) {
         byId.set(entry.definitionId, entry);
@@ -48,6 +49,7 @@ export function useChildMarks(
           session === undefined ||
           entry.orphaned ||
           entry.disabledInProvider ||
+          entry.loadErrors.length > 0 ||
           !isAvailableInPlace(entry, session.place) ||
           (entry.scope === "project" &&
             (session.shape !== "project" || entry.projectId !== session.projectId))
@@ -56,7 +58,12 @@ export function useChildMarks(
         for (const [provider, form] of Object.entries(entry.callForms)) {
           if (form === undefined) continue;
           const key = JSON.stringify([provider, form.identifier]);
-          byRole.set(key, byRole.has(key) ? undefined : entry);
+          if (entry.scope === "project" && !projectRoles.has(key)) {
+            projectRoles.add(key);
+            byRole.set(key, entry);
+          } else if (entry.scope === "project" || !projectRoles.has(key)) {
+            byRole.set(key, byRole.has(key) ? undefined : entry);
+          }
         }
       }
     }
@@ -66,17 +73,21 @@ export function useChildMarks(
         const binding = agent.resolvedConfiguration;
         if (binding === undefined) continue;
         const definition = byId.get(binding.resolvedFromDefinitionId);
-        byAgent.set(agent.agentId, {
-          icon: definition?.icon ?? null,
-          accentHue: binding.accentHue,
-        });
+        byAgent.set(
+          agent.agentId,
+          definition ?? { name: agent.name, icon: null, accentHue: binding.accentHue },
+        );
       }
     }
+    const byHandle = new Map<string, Mark>();
+    for (const link of links) {
+      if (link.kind !== "providerChild") continue;
+      const role = byRole.get(JSON.stringify([link.head.providerName, link.head.agentName]));
+      if (role !== undefined) byHandle.set(link.childHandle, role);
+    }
     return (link: ChildRunLink) =>
-      link.kind === "run"
-        ? byAgent.get(link.agentId)
-        : byRole.get(JSON.stringify([link.head.providerName, link.head.agentName]));
-  }, [agents, saved, session, hasNative]);
+      link.kind === "run" ? byAgent.get(link.agentId) : byHandle.get(link.childHandle);
+  }, [agents, saved, session, hasNative, links]);
 }
 
-type Mark = Pick<AgentDefinitionListEntry, "icon" | "accentHue">;
+type Mark = Pick<AgentDefinitionListEntry, "name" | "icon" | "accentHue">;

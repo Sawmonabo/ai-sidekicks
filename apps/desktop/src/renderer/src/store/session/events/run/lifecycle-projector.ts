@@ -49,8 +49,16 @@ export const projectRunLifecycleEvent: EntityProjector = (
     return [];
   }
   const fields = readRunEntityBody(event.kind, payload);
-  const body =
-    event.kind === "agent.turn.started" ? { ...fields, turnStartedAt: event.occurredAt } : fields;
+  let body = fields;
+  if (event.kind === "agent.turn.started") {
+    body = { ...fields, turnStartedAt: event.occurredAt };
+  } else if (
+    event.kind === "agent.run.interrupted" ||
+    event.kind === "agent.run.pausing" ||
+    (event.kind === "agent.run.paused" && payload?.["previousState"] !== "pausing")
+  ) {
+    body = { ...fields, stateChangedAt: event.occurredAt };
+  }
   return [
     {
       operation: "upsert",
@@ -91,6 +99,7 @@ export function projectLiveRun(run: SessionLiveRun, readThroughSequence: number)
     body: {
       runVersion: run.runVersion,
       ...(run.turnStartedAt === undefined ? {} : { turnStartedAt: run.turnStartedAt }),
+      ...(run.pausedAt === undefined ? {} : { stateChangedAt: run.pausedAt }),
       ...(run.parentRunId === undefined ? {} : { parentRunId: run.parentRunId }),
       agentId: run.agentId,
     },

@@ -5,6 +5,7 @@ import {
 } from "@ai-sidekicks/contracts/voice";
 import { VOICE_DICTATION_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
+import type { ScheduledHandle } from "#renderer/lib/clock.js";
 import { callDaemon } from "../daemon/reply.js";
 import { openObservedSubscription } from "../transport/observed-subscription.js";
 import {
@@ -23,13 +24,18 @@ import {
 
 /** One dictation socket. Only its final words can reach the saved draft. */
 export class Dictation {
+  readonly #operationId = crypto.randomUUID();
   readonly #target: RecordingTarget;
   readonly #finished: (words: string | undefined) => void;
   readonly #context = new AudioContext({ sampleRate: DICTATION_RATE });
   readonly #microphone = new Microphone(this.#context, (frame) => this.#record(frame));
   #release: Unsubscribe | undefined;
+  #reconnectDeadline: ScheduledHandle | undefined;
+  #immediateRetryAt: number | undefined;
+  #started = false;
   #ended = false;
   #stopping = false;
+  #drained = false;
   #sentStop = false;
   #ready = false;
   #writing = false;
@@ -54,6 +60,7 @@ export class Dictation {
       this.#queue.push(...previous);
       this.#recorded.push(...previous);
       this.#stopping = true;
+      this.#drained = true;
       await this.#start();
       return;
     }
@@ -67,8 +74,12 @@ export class Dictation {
     this.#target.onListening(mode);
     await this.#start();
   }
-  stop(): void {
+
+  stop(): boolean {
+    if (this.#stopping || this.#ended) return false;
+    this.#stopping = true;
     this.#microphone.stop();
+    return true;
   }
 
   cancel(): void {
@@ -77,30 +88,71 @@ export class Dictation {
 
   async #start(): Promise<void> {
     const { bridge, sessionId } = this.#target;
-    const reply = await callDaemon(bridge, "voice.dictation.start", { sessionId });
+    const reply = await callDaemon(bridge, "voice.dictation.start", {
+      sessionId,
+      operationId: this.#operationId,
+    });
     if (reply.status === "refused") {
       this.#end(startFailure(reply.refusal.code));
       return;
     }
-    this.#ready = true;
     if (this.#ended) {
       await this.#stopService(true);
       return;
     }
+    this.#started = true;
+    this.#listen();
+  }
+
+  #listen(): void {
+    const { bridge, clock } = this.#target;
+    this.#release?.();
+    this.#release = undefined;
     try {
-      this.#release = openObservedSubscription(bridge.transportReconnect, () =>
+      const release = openObservedSubscription(bridge.transportReconnect, () =>
         bridge.daemon.subscribe(
           VOICE_DICTATION_STREAM,
-          {},
+          { operationId: this.#operationId },
           (payload) => this.#receive(payload as VoiceDictationFrame),
-          () => this.#end({ reason: "notSent" }),
+          (end) => {
+            if (end.reason === "failed" || end.reason === "unsendable") this.#reconnect();
+            else this.#end({ reason: "notSent" });
+          },
+          () => {
+            if (this.#ended) return;
+            if (this.#reconnectDeadline !== undefined) clock.cancel(this.#reconnectDeadline);
+            this.#reconnectDeadline = undefined;
+            this.#ready = true;
+            void this.#write();
+          },
         ),
       );
+      if (this.#ended || this.#release) release();
+      else this.#release = release;
     } catch {
-      this.#end({ reason: "notSent" });
-      return;
+      this.#reconnect();
     }
-    void this.#write();
+  }
+
+  #reconnect(): void {
+    if (this.#ended) return;
+    this.#ready = false;
+    this.#sentStop = false;
+    this.#release?.();
+    const { bridge, clock } = this.#target;
+    this.#reconnectDeadline ??= clock.scheduleTimeout(() => this.#end({ reason: "notSent" }), 3000);
+    this.#release = bridge.transportReconnect.subscribe(() => this.#listen());
+    // The port can already have reconnected by the time the failed write reaches us.
+    if (
+      this.#immediateRetryAt !== this.#next &&
+      bridge.transportReconnect.reachability === "reachable"
+    ) {
+      this.#immediateRetryAt = this.#next;
+      const waiting = this.#release;
+      queueMicrotask(() => {
+        if (!this.#ended && this.#release === waiting) this.#listen();
+      });
+    }
   }
 
   #receive(frame: VoiceDictationFrame): void {
@@ -111,7 +163,7 @@ export class Dictation {
       this.#words = words;
       this.#target.onWords(frame.committed, frame.inProgress);
     } else {
-      this.#ready = false;
+      this.#started = false;
       this.#end(frame.failure ?? (this.#words === "" ? { reason: "noSpeech" } : undefined));
     }
   }
@@ -141,6 +193,7 @@ export class Dictation {
         break;
       case "finished":
         this.#stopping = true;
+        this.#drained = true;
         this.#target.onListening(undefined);
         if (this.#used !== 0) this.#enqueue();
         if (!this.#ready && this.#next === 0 && this.#queue.length === 0)
@@ -169,40 +222,57 @@ export class Dictation {
   async #write(): Promise<void> {
     if (this.#ended || this.#writing || !this.#ready || this.#sentStop) return;
     this.#writing = true;
-    while (!this.#ended && this.#queue.length) {
+    while (!this.#ended && this.#ready && this.#queue.length) {
       const audio = this.#queue.shift();
       if (!audio) break;
-      const frame = { audio, sequenceNumber: this.#next++ };
-      let result = await callDaemon(this.#target.bridge, "voice.dictation.write", frame);
-      // A lost acknowledgment is safe to repeat with the same sequence number.
-      if (!this.#ended && result.status === "refused" && result.refusal.code === "call-rejected") {
-        result = await callDaemon(this.#target.bridge, "voice.dictation.write", frame);
-      }
+      const frame = { operationId: this.#operationId, audio, sequenceNumber: this.#next++ };
+      const result = await callDaemon(this.#target.bridge, "voice.dictation.write", frame);
       if (result.status === "refused") {
+        if (
+          !this.#ready ||
+          result.refusal.code === "call-rejected" ||
+          this.#target.bridge.transportReconnect.reachability === "unreachable"
+        ) {
+          // A lost acknowledgment is safe to repeat with the same sequence number.
+          this.#queue.unshift(audio);
+          this.#next--;
+          this.#writing = false;
+          this.#reconnect();
+          return;
+        }
         this.#end(startFailure(result.refusal.code));
         return;
       }
     }
     this.#writing = false;
-    if (!this.#ended && this.#stopping) await this.#stopService(false);
+    if (!this.#ended && this.#ready && this.#drained) await this.#stopService(false);
   }
 
   async #stopService(cancel: boolean): Promise<void> {
-    if (this.#sentStop) return;
+    if (this.#sentStop && !cancel) return;
     this.#sentStop = true;
-    const answer = await callDaemon(this.#target.bridge, "voice.dictation.stop", { cancel });
-    if (answer.status === "refused") this.#end({ reason: "notSent" });
+    const answer = await callDaemon(this.#target.bridge, "voice.dictation.stop", {
+      operationId: this.#operationId,
+      cancel,
+    });
+    if (answer.status === "refused" && this.#ready) {
+      if (answer.refusal.code === "call-rejected") this.#reconnect();
+      else this.#end({ reason: "notSent" });
+    }
   }
 
   #end(failure?: VoiceFailure, canceled = false): void {
     if (this.#ended) return;
     this.#ended = true;
     this.#release?.();
+    if (this.#reconnectDeadline !== undefined) this.#target.clock.cancel(this.#reconnectDeadline);
     this.#microphone.dispose();
     void this.#context.close();
-    if (this.#ready) void this.#stopService(true);
+    if (this.#started) void this.#stopService(true);
+    if (failure?.reason === "notSent" && this.#used !== 0)
+      this.#recorded.push(this.#buffer.subarray(0, this.#used));
     this.#target.onListening(undefined);
-    this.#finished(canceled || failure ? undefined : this.#words);
     if (failure) this.#target.onFailure(failure);
+    this.#finished(canceled || failure ? undefined : this.#words);
   }
 }

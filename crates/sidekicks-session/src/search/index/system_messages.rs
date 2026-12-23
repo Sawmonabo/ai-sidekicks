@@ -5,6 +5,7 @@ use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::transcript::search as words;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
+use sidekicks_std::number::LocalNumberFormat;
 
 /// The search text of one system message, absent for rows the conversation does not draw.
 pub(super) fn message_text(
@@ -12,6 +13,8 @@ pub(super) fn message_text(
     event: &Value,
     lead: Option<&str>,
     find_descriptor: Option<&ProviderDescriptorLookup>,
+    numbers: &LocalNumberFormat,
+    live_children: Option<u64>,
 ) -> Option<String> {
     let descriptor = event["provider"]
         .as_str()
@@ -47,7 +50,9 @@ pub(super) fn message_text(
         | SessionEventType::SessionExchangeEnded
         | SessionEventType::AgentTurnInterrupted
         | SessionEventType::AgentChildrenStopped
-        | SessionEventType::AgentRunTokenLimitReached => interruption(kind, event)?,
+        | SessionEventType::AgentRunTokenLimitReached => {
+            interruption(kind, event, numbers, live_children)?
+        }
         SessionEventType::SessionNoticePosted => notice(event, for_lead, provider, settings)?,
         SessionEventType::GitSettled => git(event)?,
         SessionEventType::SessionSideQuestionAnswered => format!(
@@ -64,7 +69,8 @@ pub(super) fn message_text(
             let count = event["count"].as_u64()?;
             let step = if count == 1 { "step" } else { "steps" };
             format!(
-                "Added {count} {step} from {}'s record after the restart",
+                "Added {} {step} from {}'s record after the restart",
+                numbers.count(count),
                 provider?
             )
         }
@@ -84,11 +90,32 @@ pub(super) fn message_text(
     })
 }
 
-fn interruption(kind: SessionEventType, event: &Value) -> Option<String> {
+fn interruption(
+    kind: SessionEventType,
+    event: &Value,
+    numbers: &LocalNumberFormat,
+    live_children: Option<u64>,
+) -> Option<String> {
+    let label = || {
+        let mut label = words::TURN_INTERRUPTED_LABEL.to_owned();
+        if let Some(live) = live_children {
+            let suffix = if live == 1 {
+                words::RUNNING_CHILD_LABEL
+            } else {
+                words::RUNNING_CHILDREN_LABEL
+            };
+            label = format!("{label} · {} {suffix}", numbers.count(live));
+        }
+        label
+    };
     let text = |key: &str| event[key].as_str();
     Some(match kind {
         SessionEventType::AgentRunStepLimitReached => {
-            format!("{} · {}", words::STEP_LIMIT_LABEL, event["count"].as_u64()?)
+            format!(
+                "{} · {}",
+                words::STEP_LIMIT_LABEL,
+                numbers.count(event["count"].as_u64()?)
+            )
         }
         SessionEventType::SessionSpendLimitReached => {
             let amount = event["spendLimitUsdMicros"].as_u64()?;
@@ -101,17 +128,13 @@ fn interruption(kind: SessionEventType, event: &Value) -> Option<String> {
             format!("{} · ${dollars}", words::SPEND_LIMIT_LABEL)
         }
         SessionEventType::SessionExchangeEnded => {
-            let mut line = format!(
-                "{} · exchange with {} ended",
-                words::TURN_INTERRUPTED_LABEL,
-                text("peerName")?
-            );
+            let mut line = format!("{} · exchange with {} ended", label(), text("peerName")?);
             if let Some(count) = event["undeliveredMessageCount"]
                 .as_u64()
                 .filter(|count| *count > 0)
             {
                 let noun = if count == 1 { "message" } else { "messages" };
-                line = format!("{line} · {count} {noun} not delivered");
+                line = format!("{line} · {} {noun} not delivered", numbers.count(count));
             }
             line
         }
@@ -121,7 +144,7 @@ fn interruption(kind: SessionEventType, event: &Value) -> Option<String> {
         SessionEventType::AgentTurnInterrupted
             if text("cause").is_none() && text("origin") == Some("provider") =>
         {
-            words::TURN_INTERRUPTED_LABEL.into()
+            label()
         }
         SessionEventType::AgentChildrenStopped => {
             let label = match text("word")? {

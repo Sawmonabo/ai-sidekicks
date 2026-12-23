@@ -207,14 +207,15 @@ pub(crate) struct QueueRecorder {
     signals: Arc<QueueChangeSignals>,
 }
 
-/// Whether a retarget points the items at a live run or at the session's current lead run
-/// resting interrupted.
+/// Whether waiting items move to a live run or one resting interrupted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetargetRun {
     /// A run that has not ended.
     Live(RunId),
     /// The session's current lead run, resting interrupted for a continue.
     Interrupted(RunId),
+    /// An independent agent whose turn can continue.
+    InterruptedChild(RunId),
 }
 
 impl QueueRecorder {
@@ -583,6 +584,10 @@ impl QueueRecorder {
             RetargetRun::Interrupted(run_id) => {
                 (current_interrupted_lead_run_statement(&run_id), run_id)
             }
+            RetargetRun::InterruptedChild(run_id) => (
+                sidekicks_session::queue_store::interrupted_child_statement(&run_id),
+                run_id,
+            ),
         };
         let mut statements = vec![guard];
         statements.extend(

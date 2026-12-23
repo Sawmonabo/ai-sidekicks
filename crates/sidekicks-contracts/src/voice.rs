@@ -2,7 +2,7 @@
 //! kinds, dictation into the composer and a spoken call with the provider, of which each provider's
 //! section declares the ones it offers. Voice is on in one session at a time on this computer,
 //! held by the daemon and off after it restarts, and there is one recording and one call at a
-//! time, so the methods on the one in progress name no session. Dictation audio is 16 kHz 16-bit
+//! time. Each start has a private operation id. Dictation audio is 16 kHz 16-bit
 //! mono PCM in 100 ms frames; the window is a call's WebRTC peer and hands its offer here. No
 //! provider credential crosses these methods in either direction.
 
@@ -17,6 +17,7 @@ use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::attachment::Bytes;
+use crate::wire::id::ClientUuid;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::closed_list_key;
 use crate::wire::text::NonEmptyText;
@@ -92,11 +93,22 @@ pub struct VoiceState {
     pub session_id: Option<SessionId>,
 }
 
+/// The private address of one recording or call, never published on the state stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct VoiceOperation {
+    /// Minted afresh by the window for each start.
+    pub operation_id: ClientUuid,
+}
+
 /// `voice.dictation.start`: starts a recording in a session whose voice is dictation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceDictationStartRequest {
+    /// The window’s private id for this start.
+    pub operation_id: ClientUuid,
     /// The session.
     pub session_id: SessionId,
 }
@@ -106,6 +118,9 @@ pub struct VoiceDictationStartRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoiceDictationWriteRequest {
+    /// The window’s private id for this start.
+    #[garde(skip)]
+    pub operation_id: ClientUuid,
     /// The frame's place in the recording, counted from 0.
     #[garde(skip)]
     pub sequence_number: SafeInt<0>,
@@ -122,12 +137,12 @@ pub struct VoiceDictationWriteRequest {
 }
 
 /// `voice.dictation.stop`: stops the recording; `cancel` drops it, and its words with it.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
-)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceDictationStopRequest {
+    /// The window’s private id for this start.
+    pub operation_id: ClientUuid,
     /// Whether to drop the recording.
     pub cancel: bool,
 }
@@ -223,6 +238,8 @@ pub enum VoiceDictationFrame {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceCallStartRequest {
+    /// The window’s private id for this start.
+    pub operation_id: ClientUuid,
     /// The session.
     pub session_id: SessionId,
     /// The window's offer.
@@ -407,10 +424,10 @@ methods! {
         /// Follows the recording's words.
         VoiceDictationSubscribe = subscription "voice.dictation.subscribe" {
             mutating: false,
-            params: EmptyPayload,
+            params: VoiceOperation,
             result: SubscribeAcknowledgmentResponse,
             emission: VoiceDictationFrame,
-            refusals: [],
+            refusals: [VoiceNotOn],
         },
         /// Starts a spoken call.
         VoiceCallStart = mutation "voice.call.start" {
@@ -431,17 +448,17 @@ methods! {
         /// Stops the call.
         VoiceCallStop = mutation "voice.call.stop" {
             mutating: true,
-            params: EmptyPayload,
+            params: VoiceOperation,
             result: EmptyPayload,
             refusals: [],
         },
         /// Follows the call.
         VoiceCallSubscribe = subscription "voice.call.subscribe" {
             mutating: false,
-            params: EmptyPayload,
+            params: VoiceOperation,
             result: SubscribeAcknowledgmentResponse,
             emission: VoiceCallFrame,
-            refusals: [],
+            refusals: [VoiceNotOn],
         },
         /// The voices the provider offers a call.
         VoiceList = query "voice.list" {
@@ -464,6 +481,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VoiceAccountNotEntitledReason>(),
         Definition::read::<VoiceAccountNotEntitledDetails>(),
         Definition::read::<VoiceState>(),
+        Definition::read::<VoiceOperation>(),
         Definition::read::<VoiceDictationStartRequest>(),
         Definition::read::<VoiceDictationWriteRequest>(),
         Definition::read::<VoiceDictationStopRequest>(),

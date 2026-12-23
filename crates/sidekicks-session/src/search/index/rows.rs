@@ -24,6 +24,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::search::TRANSCRIPT_SEARCH_EVENTS;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{IndexRowKind, IndexRowTag, find_page_end};
+use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
     optional_text_column, unsigned_integer_column, wrong_type_failure,
@@ -34,6 +35,7 @@ use sidekicks_store::events::content::codec::{
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_store::transcript::rejoin::row_condition_sql;
 
+use crate::messaging::exchanges::ended_exchange_sql;
 use crate::search::index::columns::{
     index_key_of, index_key_sql, index_row_kind_of, source_rowid_of,
 };
@@ -71,27 +73,17 @@ static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
            WHEN event.type IN ('{agent_message}', '{reasoning}') THEN CASE WHEN event.content_payload IS NOT NULL THEN '' END
            WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
            WHEN event.type = '{interrupted}' AND json_extract(event.payload, '$.cause') IS NULL
-             AND EXISTS (
-               SELECT 1 FROM session_events AS related
-                WHERE related.session_id = event.session_id AND related.run_id = event.run_id
-                  AND (related.type = '{exchange}' OR (related.type IN ('{pausing}', '{paused}')
-                       AND related.sequence < event.sequence))
-                  AND {related_readable}
-                  AND NOT EXISTS (
-                    SELECT 1 FROM session_events AS boundary
-                     WHERE boundary.session_id = event.session_id AND boundary.run_id = event.run_id
-                       AND boundary.type = '{started}'
-                       AND boundary.sequence BETWEEN min(event.sequence, related.sequence)
-                                                 AND max(event.sequence, related.sequence)))
+             AND {exchange}
              THEN NULL
            ELSE event.payload
          END",
         interrupted = SessionEventType::AgentTurnInterrupted.as_str(),
-        exchange = SessionEventType::SessionExchangeEnded.as_str(),
-        pausing = SessionEventType::AgentRunPausing.as_str(),
-        paused = SessionEventType::AgentRunPaused.as_str(),
-        started = SessionEventType::AgentTurnStarted.as_str(),
-        related_readable = outside_skipped_ranges_sql("related"),
+        exchange = ended_exchange_sql(
+            "event.session_id",
+            "event.run_id",
+            "event.turn_number",
+            &outside_skipped_ranges_sql("exchange"),
+        ),
     )
 });
 
@@ -288,6 +280,8 @@ pub(crate) struct IndexRowReader<'connection> {
     /// The connection the rows are read on.
     reader: &'connection Connection,
     find_descriptor: Option<&'connection ProviderDescriptorLookup>,
+    numbers: LocalNumberFormat,
+    live_children: HashMap<u64, u64>,
 }
 
 impl<'connection> IndexRowReader<'connection> {
@@ -299,7 +293,20 @@ impl<'connection> IndexRowReader<'connection> {
         Self {
             reader,
             find_descriptor,
+            numbers: LocalNumberFormat::of_locale(None),
+            live_children: HashMap::new(),
         }
+    }
+
+    /// Read the text of a transcript hit with this window's numbers and current child counts.
+    pub(crate) fn with_transcript_counts(
+        mut self,
+        numbers: LocalNumberFormat,
+        live_children: HashMap<u64, u64>,
+    ) -> Self {
+        self.numbers = numbers;
+        self.live_children = live_children;
+        self
     }
 
     /// The highest rowid of the `kind` rows' source table, 0 when it holds none.
@@ -355,7 +362,7 @@ impl<'connection> IndexRowReader<'connection> {
                 .reader
                 .prepare_cached(&row_sql(kind, RowChoice::Keys))?;
             let read = statement.query_map(named_params! { "@rowids": rowids }, |row| {
-                source_row_of(kind, row, self.find_descriptor)
+                source_row_of(kind, row, self)
             })?;
             for row in read {
                 let row = row?;
@@ -386,7 +393,7 @@ impl<'connection> IndexRowReader<'connection> {
             .prepare_cached(&row_sql(kind, RowChoice::Between))?;
         let read = statement.query_map(
             named_params! { "@after_rowid": after_rowid, "@through_rowid": through_rowid },
-            |row| source_row_of(kind, row, self.find_descriptor),
+            |row| source_row_of(kind, row, self),
         )?;
         for row in read {
             let row = row?;
@@ -592,12 +599,12 @@ fn damage_of(
 fn source_row_of(
     kind: IndexRowKind,
     row: &Row<'_>,
-    find_descriptor: Option<&ProviderDescriptorLookup>,
+    reader: &IndexRowReader<'_>,
 ) -> rusqlite::Result<SourceRowRead> {
     let key = unsigned_integer_column(row, 0)?;
     let owner_key = unsigned_integer_column(row, 1)?;
     let sequence: Option<i64> = row.get(4)?;
-    match whole_source_row_of(kind, row, key, owner_key, sequence, find_descriptor) {
+    match whole_source_row_of(kind, row, key, owner_key, sequence, reader) {
         Ok(whole) => Ok(SourceRowRead::Whole(whole)),
         Err(error) => damage_of(error, key, owner_key, sequence).map(SourceRowRead::Damaged),
     }
@@ -610,7 +617,7 @@ fn whole_source_row_of(
     key: u64,
     owner_key: u64,
     sequence: Option<i64>,
-    find_descriptor: Option<&ProviderDescriptorLookup>,
+    reader: &IndexRowReader<'_>,
 ) -> rusqlite::Result<SourceRow> {
     let event_id: Option<String> = row.get(3)?;
     let tag_fold: Option<String> = row.get(5)?;
@@ -641,7 +648,9 @@ fn whole_source_row_of(
                 kind,
                 &payload,
                 lead.as_deref(),
-                find_descriptor,
+                reader.find_descriptor,
+                &reader.numbers,
+                reader.live_children.get(&key).copied(),
             )
             .unwrap_or_default();
             true

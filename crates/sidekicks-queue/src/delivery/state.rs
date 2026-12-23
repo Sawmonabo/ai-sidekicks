@@ -188,7 +188,10 @@ impl DeliveryState {
             let item = Borrow::<QueueItemRecord>::borrow(item);
             // Native helper messages wait in a driver hook. They can be withdrawn until the
             // callback takes them, and never survive as part of the lead process's next turn.
-            let route = if !item.goes_to_lead()
+            let route = if item
+                .body
+                .as_message()
+                .is_some_and(|message| message.followup.is_none())
                 && item
                     .child_handle
                     .as_ref()

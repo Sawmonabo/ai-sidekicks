@@ -1,12 +1,34 @@
-import type {
-  AgentDefinitionListEntry,
-  AgentDefinitionId,
+import {
+  INHERIT_MODEL,
+  type AgentDefinitionListEntry,
+  type AgentDefinitionId,
 } from "@ai-sidekicks/contracts/agent/definition";
+import { foldName } from "@ai-sidekicks/contracts/name-fold";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { placedPath } from "#renderer/lib/place.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
+
+/** The provider that can supply a model omitted from its own role file. */
+export function nativeProviderOf(
+  entry: AgentDefinitionListEntry | undefined,
+): ProviderId | undefined {
+  return entry?.origin === "plugin" ? entry.bindings.default.providerName : entry?.originProvider;
+}
+
+/** A native file may omit the model. Only that provider can supply its default at launch. */
+export function explicitModelOf(
+  entry: AgentDefinitionListEntry,
+  binding: AgentDefinitionListEntry["bindings"]["default"],
+): string | undefined {
+  return binding.providerName !== undefined &&
+    binding.providerName === nativeProviderOf(entry) &&
+    binding.modelId === INHERIT_MODEL
+    ? undefined
+    : binding.modelId;
+}
 
 /** Search the names shown on a card as well as every configured model and tool. */
 export function matchesDefinition(
@@ -14,7 +36,7 @@ export function matchesDefinition(
   query: string,
   providers: readonly ProviderSection[],
 ): boolean {
-  const needle = query.trim().toLocaleLowerCase();
+  const needle = foldName(query.trim());
   if (!needle) return true;
   return [
     entry.name,
@@ -31,9 +53,9 @@ export function matchesDefinition(
       binding.providerName === undefined
         ? binding.unsupportedProviderName
         : providerNameOf(providers, binding.providerName),
-      binding.modelId,
+      explicitModelOf(entry, binding) ?? "Default",
     ]),
-  ].some((word) => word.toLocaleLowerCase().includes(needle));
+  ].some((word) => foldName(word).includes(needle));
 }
 
 /** The source path is display text only, including its distribution when it has one. */

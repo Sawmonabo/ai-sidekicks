@@ -322,12 +322,14 @@ pub enum CutGroupStart {
     },
 }
 
-/// Why a turn was interrupted or failed, where the daemon knows it: it saw the provider process
-/// exit, a restart settled the open turn, the person stopped the service under it, or a limit the
-/// person set cut it.
+/// Why an interrupted or failed turn ended, when the daemon knows the cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum TurnEndCause {
+    /// The provider stopped the turn to pause the run.
+    Pause,
+    /// The driver stopped the turn for a faster-model retry.
+    ModelRetry,
     /// The daemon saw the provider process exit under the turn.
     ProcessExit,
     /// A restart settled the open turn.

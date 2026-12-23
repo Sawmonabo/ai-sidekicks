@@ -1,5 +1,10 @@
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
-import { CALL_RATE, type CaptureMessage } from "../capture/frames.js";
+import {
+  CALL_RATE,
+  FRAMES_PER_SECOND,
+  RECORDING_SECONDS,
+  type CaptureMessage,
+} from "../capture/frames.js";
 import { Microphone } from "../capture/microphone.js";
 import { captureFailure, type RecordingTarget, type VoiceFailure } from "../recording.js";
 import { CallPeer } from "./peer.js";
@@ -9,7 +14,7 @@ import { HeldSpeech, Playback } from "./playback.js";
 export class Conversation {
   readonly #target: RecordingTarget;
   readonly #context = new AudioContext({ sampleRate: CALL_RATE });
-  readonly #output = this.#context.createMediaStreamDestination();
+  readonly #output: MediaStreamAudioDestinationNode;
   readonly #queue: Request[];
   readonly #ended: (failure: VoiceFailure | undefined, held: HeldSpeech[]) => void;
   #peer: CallPeer | undefined;
@@ -25,6 +30,12 @@ export class Conversation {
     held: HeldSpeech[],
     ended: (failure: VoiceFailure | undefined, held: HeldSpeech[]) => void,
   ) {
+    try {
+      this.#output = this.#context.createMediaStreamDestination();
+    } catch (error) {
+      void this.#context.close();
+      throw error;
+    }
     this.#target = target;
     this.#queue = held.map((speech) => ({ speech }));
     this.#ended = ended;
@@ -32,13 +43,18 @@ export class Conversation {
 
   connect(): void {
     if (this.#peer || this.#disposed) return;
-    this.#peer = new CallPeer(this.#target, this.#output, {
-      connected: () => {
-        this.#connected = true;
-        this.#playNext();
-      },
-      ended: (failure) => this.#finish(failure),
-    });
+    try {
+      this.#peer = new CallPeer(this.#target, this.#output, {
+        connected: () => {
+          this.#connected = true;
+          this.#playNext();
+        },
+        ended: (failure) => this.#finish(failure),
+      });
+    } catch (error) {
+      this.#finish(captureFailure(error));
+      return;
+    }
     void this.#context
       .resume()
       .then(() => this.#peer?.connect())
@@ -53,6 +69,18 @@ export class Conversation {
     if (this.#microphone || this.#disposed) return;
     this.#mode = mode;
     if (mode === "hold") {
+      // A stalled peer may retain one playing request and up to one full recording waiting.
+      const waiting = this.#queue.reduce(
+        (frames, { speech }, index) =>
+          this.#playing && index === 0
+            ? frames
+            : frames + Math.ceil(speech.duration * FRAMES_PER_SECOND),
+        0,
+      );
+      if (waiting >= RECORDING_SECONDS * FRAMES_PER_SECOND) {
+        this.#drop();
+        return;
+      }
       this.#hold = { speech: new HeldSpeech() };
       if (this.#queue.length === 0)
         this.#hold.playback = new Playback(this.#context, this.#target.clock, () => this.#drop());
@@ -110,8 +138,11 @@ export class Conversation {
         this.stop();
         break;
       case "noSound":
-        this.#clearCapture();
-        this.#target.onFailure({ reason: "noSound" });
+        if (!this.#peer) this.#finish({ reason: "noSound" });
+        else {
+          this.#clearCapture();
+          this.#target.onFailure({ reason: "noSound" });
+        }
         break;
       case "overflow":
         this.#drop();

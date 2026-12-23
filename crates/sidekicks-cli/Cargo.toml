@@ -37,8 +37,6 @@ anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true
 garde.workspace = true
-icu_decimal.workspace = true
-icu_locale_core.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -46,6 +44,7 @@ serde_json.workspace = true
 sidekicks-client.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-platforms.workspace = true
+sidekicks-std.workspace = true
 # Every exit code listed from the enum itself, so reading a run's code misses none added later.
 strum.workspace = true
 thiserror.workspace = true

@@ -16,11 +16,11 @@ use sidekicks_contracts::daemon::data::{
     DataExportJobId, DataExportProgress,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
 use crate::connected_command::run_connected;
 use crate::exit_codes::ExitCode;
-use crate::local::number::LocalNumberFormat;
 
 /// The `data export` command's argument.
 #[derive(Debug, Args)]

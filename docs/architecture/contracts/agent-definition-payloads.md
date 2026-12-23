@@ -59,11 +59,21 @@ interface AgentProviderBinding {
   // The larger window chosen, in tokens, recorded when it was picked: the `contextWindow` of the
   // larger row picked (`ProviderModel.largerWindow`). Absent means the model's default window. A
   // figure is recorded only for a larger row that shares its default row's id (Codex); a Claude
-  // larger row is chosen by its own id, which carries Claude Code's `[1m]` mark, so a Claude
-  // binding never carries one. Every resume and fork sends the recorded figure, whatever the
-  // catalog says later. Set on a running agent's binding through agent.config.update; a saved
-  // definition's bindings leave it absent, because the editor authors no window.
+  // larger row is chosen by its own id, which carries Claude Code's `[1m]` mark. Every resume
+  // and fork sends the recorded figure. The editor saves the selected model and window together.
   largerWindow?: number;
+}
+
+// A session lead, a dispatched agent or a workflow step can override just the settings it needs.
+// Omitted settings come from the selected provider's binding. Null clears a saved choice.
+interface AgentBindingOverrides {
+  providerName?: string;
+  modelId?: string; // required when the definition has no binding for this provider
+  providerAccountId?: ProviderAccountId | null;
+  effort?: string | null;
+  largerWindow?: number | null;
+  outputSpeed?: string | null;
+  options?: ProviderOptionSetting[] | null;
 }
 
 // An edit preserves an unsupported binding until the person replaces it.

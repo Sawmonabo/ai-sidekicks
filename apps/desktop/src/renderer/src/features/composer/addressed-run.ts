@@ -11,7 +11,8 @@ import type { StoredEntity } from "#renderer/store/session/entities/vocabulary.j
 const NEWER_THAN_NOTHING = -1;
 
 /**
- * The newest live run, or the interrupted one for a stopped lead's working line (by `touchedAt`) bound to `agentId`, or `undefined`.
+ * The newest live run of `agentId`, or for a stopped lead's working line its newest run only
+ * when that run was interrupted. Order is by `touchedAt`.
  * Ties keep the first seen; a run without `touchedAt` sorts below one that has it.
  */
 export function resolveAddressedRun(
@@ -28,7 +29,7 @@ export function resolveAddressedRun(
     if (
       boundAgentId !== agentId ||
       state === undefined ||
-      (interrupted ? state !== "interrupted" : !isLiveRunState(state))
+      (!interrupted && !isLiveRunState(state))
     ) {
       continue;
     }
@@ -44,5 +45,5 @@ export function resolveAddressedRun(
       addressed = run;
     }
   }
-  return addressed;
+  return interrupted && addressed?.state !== "interrupted" ? undefined : addressed;
 }

@@ -70,6 +70,8 @@ struct OwnBinding {
     provider_name: ProviderToken,
     model_id: ProviderToken,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    larger_window: Option<SafeInt<1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_account_id: Option<ProviderAccountId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<ProviderToken>,
@@ -249,7 +251,7 @@ fn listed_binding(
             effort: binding.effort,
             output_speed: None,
             options: None,
-            larger_window: None,
+            larger_window: binding.larger_window,
         }),
         None => AgentListedProviderBinding::Unsupported(UnsupportedListedBinding {
             provider_name: None,
@@ -259,23 +261,25 @@ fn listed_binding(
             effort: binding.effort,
             output_speed: None,
             options: None,
-            larger_window: None,
+            larger_window: binding.larger_window,
         }),
     }
 }
 
 fn own_binding(binding: &AgentListedProviderBinding, keeps_account: bool) -> OwnBinding {
-    let (provider_name, model_id, provider_account_id, effort) = match binding {
+    let (provider_name, model_id, larger_window, provider_account_id, effort) = match binding {
         AgentListedProviderBinding::Supported(binding) => (
             ProviderToken::new(binding.provider_name.as_str().to_owned())
                 .expect("a provider id is a provider token"),
             &binding.model_id,
+            binding.larger_window,
             &binding.provider_account_id,
             &binding.effort,
         ),
         AgentListedProviderBinding::Unsupported(binding) => (
             binding.unsupported_provider_name.clone(),
             &binding.model_id,
+            binding.larger_window,
             &binding.provider_account_id,
             &binding.effort,
         ),
@@ -283,6 +287,7 @@ fn own_binding(binding: &AgentListedProviderBinding, keeps_account: bool) -> Own
     OwnBinding {
         provider_name,
         model_id: model_id.clone(),
+        larger_window,
         provider_account_id: provider_account_id.clone().filter(|_| keeps_account),
         effort: effort.clone(),
     }

@@ -8,6 +8,7 @@ import {
   inspectorRequests,
   toggleAutoMemory,
 } from "#renderer/services/daemon/session/inspector.js";
+import { voices } from "#renderer/services/voice/controller.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { readCanMoveToBackground, requestMoveToBackground } from "../../background-requests.js";
@@ -31,8 +32,17 @@ export function sessionActions({
   sessionId,
   sessionStore,
   lead,
+  controls,
 }: SessionActions): Map<string, CommandExecutor> {
   const actions = new Map<string, CommandExecutor>();
+  actions.set("voice", async (line) => {
+    const argument = splitFirstWord(line.text).rest.trim();
+    const applied =
+      argument === "settings"
+        ? controls?.apply("voice", argument)
+        : voices.acquire(bridge).command(sessionId, argument);
+    return applied ? APPLIED : AS_TYPED;
+  });
   actions.set("goal", async (line) => {
     const command = goalCommand(bridge, sessionId, lead(), line.text);
     return command === undefined ? AS_TYPED : settled(await command());
@@ -89,6 +99,7 @@ export function mountedActions(
     sessionId,
     sessionStore,
     bridge,
+    controls,
     lead: () => readComposerTarget(sessionStore).agentId,
   });
   const press = (word: ConsoleWord, act: () => boolean): void => {
@@ -182,6 +193,7 @@ export function mountedActions(
 }
 
 interface SessionActions {
+  readonly controls?: ComposerControls;
   readonly bridge: PlatformBridge;
   readonly sessionStore?: ComposerProps["sessionStore"];
   readonly sessionId: SessionId;

@@ -10,8 +10,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::definition::binding::AgentBindingOverrides;
 use crate::agent::definition::{AgentDefinitionId, AgentId};
 use crate::agent::tree::{AgentTreeMember, ChildHandle};
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::method::{KeyedRequest, methods};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{
@@ -33,7 +35,6 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
-use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
 
 /// Why the daemon itself interrupted a run: a step or spend limit the person set was reached, the
@@ -119,6 +120,14 @@ run_create_request! {
     DefinitionRunCreateRequest {
         /// The definition.
         pub target_definition_id: AgentDefinitionId,
+        /// Only the settings the caller changed for this use of the definition.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "AgentBindingOverrides")]
+        pub binding: Option<AgentBindingOverrides>,
     }
 }
 
@@ -314,8 +323,8 @@ pub struct ChildRunHead {
     #[schemars(with = "crate::wire::NullableSchema<ChildRunFailureReason>")]
     #[garde(dive)]
     pub failure_reason: Option<ChildRunFailureReason>,
-    /// Its ancestry, from the lead down to its parent.
-    pub ancestry: BoundedVec<AgentTreeMember, 1, { usize::MAX }>,
+    /// The agents above it, empty for a step directly under a workflow run.
+    pub ancestry: Vec<AgentTreeMember>,
 }
 
 /// One child in the tree: a run of its own under an agent, linked to exactly one parent run, or a
@@ -460,7 +469,39 @@ pub struct ChildRunCounts {
     pub waiting: SafeInt<0>,
 }
 
-/// The whole tree, the badge's figures, and the refused creates.
+/// The working line a lead leaves frozen while its session still has running children.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterruptedLead {
+    /// The lead's current run.
+    pub run_id: RunId,
+    /// When its last turn began.
+    pub started_at: WireInstant,
+    /// When it stopped.
+    pub interrupted_at: WireInstant,
+    /// Output tokens the provider reported for the turn.
+    pub tokens_received: SafeInt<0>,
+    /// The last action the turn started, if any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ToolCallAction")]
+    pub activity: Option<ToolCallAction>,
+}
+
+/// One interrupted turn that still has live descendants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterruptedTurnCount {
+    /// The interruption or exchange message in the session's log.
+    pub row_id: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// Descendants still running in branches dispatched by this turn.
+    pub live: SafeInt<1>,
+}
+
+/// The whole tree, its live counts, and the refused creates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentChildRunLinkListResponse {
@@ -470,6 +511,18 @@ pub struct AgentChildRunLinkListResponse {
     /// The badge's figures.
     #[garde(dive)]
     pub counts: ChildRunCounts,
+    /// Only interruptions whose live count is nonzero, in log order.
+    #[garde(skip)]
+    pub interrupted_turns: Vec<InterruptedTurnCount>,
+    /// The stopped working line, including when the opening page contains none of its events.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "InterruptedLead")]
+    #[garde(skip)]
+    pub interrupted_lead: Option<InterruptedLead>,
     /// The refused creates.
     #[garde(dive)]
     pub rejected_creates: Vec<ChildRunRejection>,
@@ -532,6 +585,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ChildRunLink>(),
         Definition::read::<ChildRunRejection>(),
         Definition::read::<ChildRunCounts>(),
+        Definition::read::<InterruptedLead>(),
+        Definition::read::<InterruptedTurnCount>(),
         Definition::read::<AgentChildRunLinkListResponse>(),
     ],
     constants: &[],

@@ -1,9 +1,8 @@
 //! The saved agents a session offers through native helpers and the bridge.
 
-use super::resolver::INHERIT_MODEL;
 use super::store::DefinitionOrigin;
 use sidekicks_contracts::agent::definition::AgentDefinitionCallForm;
-use sidekicks_contracts::agent::definition::binding::AgentListedProviderBinding;
+use sidekicks_contracts::agent::definition::binding::{AgentListedProviderBinding, INHERIT_MODEL};
 use sidekicks_provider::driver::agent_run::memory::AgentMemory;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use std::collections::BTreeMap;

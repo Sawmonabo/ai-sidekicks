@@ -1,3 +1,4 @@
+import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
 import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
 // The session screen mounts the composer and the composer feature fills it; neither imports
@@ -60,7 +61,7 @@ export interface DraftComposerProps
   readonly compaction: SessionCompactionBound | undefined;
   /** Promote the message into the store before navigating. Only a served start permits delivery. */
   readonly start:
-    | ((promote: (store: SessionStore) => void) => Promise<DaemonReply<void>>)
+    | ((promote: (store: SessionStore, agentId: AgentId) => void) => Promise<DaemonReply<void>>)
     | undefined;
 }
 
@@ -134,6 +135,13 @@ export interface ScratchControlProps extends ComposerProps {
   readonly conversation: React.ReactNode;
 }
 
-/** One composer owns the controls for a scratch session. */
-export const scratchControls: SingleEntryRegistry<(props: ScratchControlProps) => React.ReactNode> =
-  new SingleEntryRegistry("scratch controls", "one composer controls a scratch turn");
+/** A scratch chat uses the same run controls and addressed goal commands as the full composer. */
+export const scratchControls: SingleEntryRegistry<{
+  readonly open: (props: ScratchControlProps) => React.ReactNode;
+  readonly goalCommand: (
+    bridge: PlatformBridge,
+    sessionId: SessionId,
+    agentId: AgentId,
+    line: string,
+  ) => (() => Promise<DaemonReply<unknown>>) | undefined;
+}> = new SingleEntryRegistry("scratch controls", "one composer controls a scratch turn");

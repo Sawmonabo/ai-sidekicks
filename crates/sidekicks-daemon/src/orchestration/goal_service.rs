@@ -30,12 +30,12 @@ use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_queue::error::{driver_failure_answer, wake_failure_answer};
 use sidekicks_session::agents::projection::{AgentRow, read_agent_row};
 use sidekicks_session::directory::lookups::session_exists;
-use sidekicks_session::run::agent::{RunAgentReadError, read_lead_agent_through};
+use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 /// Routes goal changes to their provider, waking a sleeping lead when needed.
 pub(crate) struct SessionGoals {
@@ -64,9 +64,6 @@ pub(crate) enum SessionGoalError {
     /// The session's or the agent's row could not be read.
     #[error("the session's rows could not be read")]
     Query(#[from] rusqlite::Error),
-    /// The session's lead could not be read from its log.
-    #[error(transparent)]
-    Lead(#[from] RunAgentReadError),
     /// The session's leg could not be read.
     #[error(transparent)]
     Leg(#[from] RuntimeBindingStoreError),
@@ -127,8 +124,7 @@ impl SessionGoals {
         session_id: SessionId,
         agent_id: AgentId,
     ) -> Result<Destination, SessionGoalError> {
-        let row = self.read_agent_of_session(session_id, agent_id).await?;
-        let lead = read_lead_agent_through::<SessionGoalError>(&self.pool, session_id).await?;
+        let (row, is_lead) = self.read_agent_of_session(session_id, agent_id).await?;
         let provider = &row.binding.provider_name;
         self.providers
             .check_capability(provider, DriverCapabilityFlag::SessionGoals)?;
@@ -141,7 +137,7 @@ impl SessionGoals {
             provider.clone(),
         )
         .await?;
-        let target = if lead == agent_id {
+        let target = if is_lead {
             if leg.is_some() {
                 self.session_wakes
                     .wake_for_message(session_id)
@@ -168,15 +164,19 @@ impl SessionGoals {
         &self,
         session_id: SessionId,
         agent_id: AgentId,
-    ) -> Result<AgentRow, SessionGoalError> {
+    ) -> Result<(AgentRow, bool), SessionGoalError> {
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
         self.pool
             .read(ReadLength::Short, move |reader| {
                 if !session_exists(reader, &session_id)? {
                     return Err(session_not_found(&session_id).into());
                 }
-                read_agent_row(reader, &agent_id)?
+                let row = read_agent_row(reader, &agent_id)?
                     .filter(|row| row.session_id == session_id)
-                    .ok_or_else(|| agent_not_found(&agent_id).into())
+                    .ok_or_else(|| agent_not_found(&agent_id))?;
+                // Workflow sessions have independent agents and no lead.
+                let lead = read_session_lead(reader, &session_id, bound)?;
+                Ok((row, lead.is_some_and(|lead| lead.agent_id == agent_id)))
             })
             .await
     }
@@ -194,7 +194,6 @@ impl From<SessionGoalError> for HandlerError {
                 .unwrap_or_else(|| Self::Internal(Box::new(SessionGoalError::Wake(cause)))),
             fault @ (SessionGoalError::Read(_)
             | SessionGoalError::Query(_)
-            | SessionGoalError::Lead(_)
             | SessionGoalError::Leg(_)) => Self::Internal(Box::new(fault)),
         }
     }

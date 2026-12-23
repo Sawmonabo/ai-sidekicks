@@ -8,6 +8,7 @@ use futures::FutureExt as _;
 use sidekicks_agent::definition::run_start_resolution::{
     AgentResolutionError, prepare_agent_tools,
 };
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
@@ -15,6 +16,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
 };
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -25,15 +27,17 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_session::agent_tree::latest_child_run;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
 use sidekicks_session::queue_store::{BridgeTask, HelperFollowup, QueueItemRecord};
-use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
+use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_session_lead};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
 use sidekicks_session::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::run_setup_gates::ParentRun;
 use sidekicks_workspace::working_folder::read_working_folder;
@@ -43,15 +47,34 @@ use super::{Placed, QueueAdmission, TIMED_OUT_DETAIL, opening_words};
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
 
-/// Instructions for an ended helper travel on its parent's turn. Its message stays on its row.
+/// The provider conversation that created a native helper, even if its original turn ended.
+pub(crate) enum HelperParent {
+    /// The session lead and the account its next turn would use.
+    Lead(ProviderAccountId),
+    /// An independent agent, whose own queue and provider can differ from the lead's.
+    Agent {
+        /// The agent that can reach this helper.
+        agent_id: AgentId,
+        /// Its newest standalone turn.
+        run_id: RunId,
+        /// How to deliver to that turn.
+        state: RunState,
+        /// Whether an interrupted turn can continue on this queue.
+        can_continue: bool,
+    },
+}
+
+/// Instructions for a helper travel on its parent's turn. Its message stays on its row.
 pub(crate) fn helper_followup(
     driver: &dyn ProviderDriver,
     node: &AgentTreeNode,
     content: &MessageContent,
+    parent: &HelperParent,
 ) -> Box<HelperFollowup> {
     Box::new(HelperFollowup {
         child_handle: node.child_handle.clone(),
         child_run_id: node.own_run_id,
+        through_lead: matches!(parent, HelperParent::Lead(_)),
         instruction: driver
             .helper_followup(
                 &node.subagent_id,
@@ -68,6 +91,7 @@ pub(crate) struct Dispatch {
     pub(crate) agent: AgentSubscribeEntry,
     /// The account that will run it.
     pub(crate) account: ProviderAccountId,
+    workflow_run_id: Option<WorkflowRunId>,
     working_folder: PathBuf,
     prepared: Arc<SessionProviderOpening>,
 }
@@ -81,6 +105,7 @@ pub(super) struct AgentStart {
     pub(super) run_id: RunId,
     pub(super) parent: RunId,
     pub(super) workflow_run_id: Option<WorkflowRunId>,
+    pub(super) origin: OutboundTextOrigin,
     pub(super) message: QueueItemRecord,
     pub(super) working_folder: PathBuf,
     pub(super) prepared: Arc<SessionProviderOpening>,
@@ -115,16 +140,41 @@ impl QueueAdmission {
                 .await?
             }
         };
-        let working_folder = self
+        let agent_id = agent.agent_id;
+        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
+        let (working_folder, workflow) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| -> Result<_, PortError> {
+                if let Some(opening) =
+                    Self::read_agent_opening(reader, session_id, agent_id, bound)?
+                {
+                    return Ok((
+                        PathBuf::from(opening.working_folder.as_str()),
+                        Some(opening),
+                    ));
+                }
                 read_working_folder(reader, &session_id)?
                     .working_folder
+                    .map(|folder| (folder, None))
                     .ok_or_else(|| "the session has no working folder".into())
             })
             .await
             .map_err(QueueError::AgentStart)?;
+        if let Some(opening) = workflow {
+            let mut prepared = self
+                .prepare_agent(session_id, &agent, account.clone(), &opening, None)
+                .await
+                .map_err(QueueError::AgentStart)?;
+            prepared.create_params.output_schema = task.and_then(|task| task.output_schema.clone());
+            return Ok(Dispatch {
+                agent,
+                account,
+                workflow_run_id: Some(opening.step.workflow_run_id),
+                working_folder,
+                prepared: Arc::new(prepared),
+            });
+        }
         let mut prepared = self
             .deps
             .provider_sessions
@@ -152,9 +202,60 @@ impl QueueAdmission {
         Ok(Dispatch {
             agent,
             account,
+            workflow_run_id: None,
             working_folder,
             prepared: Arc::new(prepared),
         })
+    }
+
+    /// Finds the conversation that owns a helper. A different provider cannot wake it.
+    pub(crate) async fn helper_parent(
+        &self,
+        node: &AgentTreeNode,
+    ) -> Result<Option<(HelperParent, Arc<dyn ProviderDriver>)>, QueueError> {
+        let session_id = node.session_id;
+        let run_id = node.own_run_id;
+        let provider = node.provider_name.clone();
+        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
+        let owner = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let agents = RunAgentReader::new(reader);
+                let agent = agents.read_agent_binding(&session_id, &run_id)?;
+                if agent.binding.provider_name != provider {
+                    return Ok::<_, QueueError>(None);
+                }
+                let agent_id = agent.agent_id;
+                if read_session_lead(reader, &session_id, bound)?
+                    .is_some_and(|lead| lead.agent_id == agent_id)
+                {
+                    return Ok(Some(None));
+                }
+                Ok(latest_child_run(reader, session_id, agent_id, bound)?.map(
+                    |(run_id, state, source)| {
+                        Some(HelperParent::Agent {
+                            agent_id,
+                            run_id,
+                            state,
+                            can_continue: source == ChildRunProvenance::BridgeRun,
+                        })
+                    },
+                ))
+            })
+            .await?;
+        match owner {
+            Some(Some(parent)) => Ok(Some((
+                parent,
+                self.deps.providers.lookup(&node.provider_name)?,
+            ))),
+            Some(None) => {
+                let (provider, account, driver) = self.admit_session_account(session_id).await?;
+                Ok((provider == node.provider_name)
+                    .then_some((HelperParent::Lead(account), driver)))
+            }
+            None => Ok(None),
+        }
     }
 
     /// A native helper interrupted at a tool hook still belongs to this process.
@@ -285,6 +386,7 @@ impl QueueAdmission {
         let Dispatch {
             agent,
             account,
+            workflow_run_id,
             working_folder,
             prepared,
         } = if let Some(dispatch) = dispatch {
@@ -362,7 +464,8 @@ impl QueueAdmission {
             session_id,
             run_id,
             parent,
-            workflow_run_id: None,
+            workflow_run_id,
+            origin: OutboundTextOrigin::HumanText,
             message,
             working_folder,
             prepared,
@@ -455,16 +558,6 @@ impl AgentStart {
                 })
                 .await?;
         }
-        if self.workflow_run_id.is_some()
-            && matches!(
-                self.message.state,
-                sidekicks_session::queue_store::RecordedQueueItemState::Queued
-            )
-        {
-            self.admission
-                .record_admitted(&self.message, run_id)
-                .await?;
-        }
         Ok(())
     }
 
@@ -496,11 +589,7 @@ impl AgentStart {
                     message_id: self.message.id,
                     item,
                 },
-                origin: if self.workflow_run_id.is_some() {
-                    OutboundTextOrigin::SystemNarration
-                } else {
-                    OutboundTextOrigin::HumanText
-                },
+                origin: self.origin,
                 model: Some(session.model.clone()),
                 larger_window: session.larger_window,
                 effort: session.effort.clone(),

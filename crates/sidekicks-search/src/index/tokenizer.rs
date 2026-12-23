@@ -3,9 +3,10 @@
 
 use icu_casemap::{CaseMapper, CaseMapperBorrowed};
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_SEARCH_TEXT_MAX_LEN;
+use sidekicks_contracts::transcript::search::is_dropped_mark;
 use tantivy::tokenizer::MAX_TOKEN_LEN;
-use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
-use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
+use unicode_normalization::char::decompose_canonical;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use writeable::Writeable;
 
 // Full case folding from ICU's compiled data, built at compile time.
@@ -145,21 +146,6 @@ pub(crate) fn fold_into(character: char, folded: &mut String, scratch: &mut Stri
             });
         }
     });
-}
-
-/// Whether `character` is a nonspacing mark that is a diacritic or spells nothing: an accent of
-/// Latin, Greek or Cyrillic set on its letter (combining classes 200 and up), a Hebrew point or an
-/// Arabic vowel mark (10 to 35), or an invisible joiner or variation selector. A mark that spells a
-/// sound, an Indic vowel sign or virama, a Thai or Tibetan vowel, or the kana voicing mark, stays:
-/// dropped, it would merge different words.
-pub(crate) fn is_dropped_mark(character: char) -> bool {
-    character.general_category() == GeneralCategory::NonspacingMark
-        && (matches!(canonical_combining_class(character), 10..=35 | 200..)
-            || matches!(
-                character,
-                '\u{34F}' | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}'
-                    | '\u{E0100}'..='\u{E01EF}'
-            ))
 }
 
 /// The first `length` characters of `token`, or `None` when it is shorter.

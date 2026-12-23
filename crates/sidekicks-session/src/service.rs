@@ -21,9 +21,10 @@ use sidekicks_contracts::session::controls::events::{SessionAddedFolder, Session
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::live_run::SessionLiveRun;
 use sidekicks_contracts::session::methods::{
-    SessionLiveRun, SessionPendingWorkingFolder, SessionReadRequest, SessionShape,
-    SessionStandingEvent, SessionState, SessionTranscriptCursors,
+    SessionPendingWorkingFolder, SessionReadRequest, SessionShape, SessionStandingEvent,
+    SessionState, SessionTranscriptCursors,
 };
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::tag::{Tag, TagList};
@@ -708,6 +709,7 @@ fn live_run_of(
     };
     Ok(SessionLiveRun {
         turn_started_at: row.turn_started_at,
+        paused_at: row.paused_at,
         run_id: row.run_id,
         parent_run_id: row.parent_run_id,
         state: row.state,

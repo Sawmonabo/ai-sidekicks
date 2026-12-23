@@ -5,7 +5,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
-use crate::agent::definition::AgentId;
 use crate::event::envelope::EventEnvelope;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
@@ -14,9 +13,6 @@ use crate::jsonrpc::streaming::stream_frame;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::Place;
-use crate::provider::account::record::ProviderAccountId;
-use crate::run::id::RunId;
-use crate::run::state::RunState;
 use crate::session::controls::events::{SessionAddedFolder, SessionWaitingChange};
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::convert::{
@@ -25,6 +21,7 @@ use crate::session::convert::{
 use crate::session::draft::{HeldSessionDraft, SessionAttachmentSummary};
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
+use crate::session::live_run::SessionLiveRun;
 use crate::session::name::SESSION_NAME_MAX_LEN;
 use crate::session::search::{
     SESSION_SEARCH_HIT_LINE_MAX_LEN, SESSION_SEARCH_PAGE_LIMIT_MAX, SESSION_SEARCH_QUERY_MAX_LEN,
@@ -230,50 +227,6 @@ impl ListKey for SessionAddress {
 pub struct SessionReadRequest {
     /// The session.
     pub session_id: SessionId,
-}
-
-/// One run of the session not yet ended, as the daemon's run record holds it now.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionLiveRun {
-    /// The run.
-    pub run_id: RunId,
-    /// The run that started it; absent on a lead run.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "RunId")]
-    pub parent_run_id: Option<RunId>,
-    /// Its state now.
-    pub state: RunState,
-    /// Its record's version.
-    pub run_version: SafeInt<0>,
-    /// The agent the run was created for, as its `agent.run.queued` names it.
-    pub agent_id: AgentId,
-    /// Who the run's first event naming anyone names, as sent; absent while none has.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
-    pub actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// The account the run was admitted under, as its creation named it.
-    pub admitted_provider_account_id: ProviderAccountId,
-    /// When the run's newest `runLifecycle` event occurred.
-    #[garde(dive)]
-    pub touched_at: WireInstant,
-    /// When this run's current turn began, absent before the first turn.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "WireInstant")]
-    pub turn_started_at: Option<WireInstant>,
 }
 
 /// One event of the session's log a `session.read` carries whole, at the position the stream

@@ -45,7 +45,7 @@ use crate::run::engine::turns::guards::{
 use crate::run::engine::{
     LIVE_APPEND_VERSION_GUARD_INDEX, RunEngine, safe_run_version, with_cleanup_failures,
 };
-use crate::run::read::RunRead;
+use crate::run::read::{RunRead, RunStateReader};
 use crate::run::restart::{TurnCut, limit_turn_cause, read_turn_cuts};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 use crate::transcript::turn_attribution::RunTurnReads;
@@ -93,10 +93,6 @@ static SELECT_SENT_MESSAGE_SQL: LazyLock<String> = LazyLock::new(|| {
         SessionEventType::UserMessageSent.as_str()
     )
 });
-
-// The run's newest started turn that holds no end.
-static SELECT_OPEN_TURN_SQL: LazyLock<String> =
-    LazyLock::new(|| open_turns_sql("@run_id", "ORDER BY started.turn_number DESC\n  LIMIT 1"));
 
 // Every started turn of the run that holds no end, oldest first.
 static SELECT_OPEN_TURNS_SQL: LazyLock<String> =
@@ -666,14 +662,7 @@ impl RunEngine {
     ) -> Result<Option<SafeInt<1>>, RunEngineError> {
         self.pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, RunEngineError>(
-                    reader
-                        .prepare_cached(&SELECT_OPEN_TURN_SQL)?
-                        .query_row(named_params! { "@run_id": run_id.text().as_str() }, |row| {
-                            safe_int_column(row, 0)
-                        })
-                        .optional()?,
-                )
+                Ok::<_, RunEngineError>(RunStateReader::new(reader).read_open_turn(&run_id)?)
             })
             .await
     }

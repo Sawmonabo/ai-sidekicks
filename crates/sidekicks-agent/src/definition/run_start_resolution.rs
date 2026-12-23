@@ -4,8 +4,7 @@
 use std::error::Error;
 use std::path::Path;
 
-use crate::session_pack::session_scope;
-use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionResolutionRefusedCode;
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentId, AgentResolvedConfiguration, ToolName,
@@ -35,6 +34,7 @@ use super::resolver::resolve_binding;
 use super::store::{AgentDefinitionStore, AgentDefinitionStoreError};
 use super::tool_catalog::find_unlisted_tools;
 use crate::errors::AgentDefinitionRefusal;
+use crate::session_pack::session_scope;
 
 /// Why an agent could not start. A resolution refusal identifies the exact input it could not use.
 #[derive(Debug, thiserror::Error)]
@@ -48,9 +48,6 @@ pub enum AgentResolutionError {
     /// A provider, model, account or tool is unavailable.
     #[error("{}", resolution_message(.0))]
     Refused(WorkflowStepAgentResolutionRefusedDetails),
-    /// A binding override is malformed.
-    #[error("The sidekick's provider settings could not be read.")]
-    InvalidBinding(#[source] serde_json::Error),
     /// General has no saved provider.
     #[error("Choose a provider for General.")]
     MissingProvider,
@@ -87,9 +84,7 @@ impl AgentResolutionError {
             Self::Definition(reason) => reason.code(),
             Self::Unreadable(_) => RefusalCode::AgentDefinitionUnreadable,
             Self::Refused(_) => RefusalCode::AgentDefinitionResolutionRefused,
-            Self::MissingProvider
-            | Self::InvalidBinding(_)
-            | Self::Provider(DriverError::ProviderAxisInvalid(_)) => {
+            Self::MissingProvider | Self::Provider(DriverError::ProviderAxisInvalid(_)) => {
                 RefusalCode::AgentProviderAxisInvalid
             }
             Self::Provider(DriverError::Refused(refusal)) => refusal.code,
@@ -201,7 +196,7 @@ pub async fn resolve_agent(
     pool: &DatabaseReadPool,
     providers: &ProviderRegistry,
     start: AgentResolutionTarget,
-    binding: Option<Map<String, Value>>,
+    binding: Option<AgentBindingOverrides>,
 ) -> Result<ResolvedAgent, AgentResolutionError> {
     let (definition, session_id) = match start {
         AgentResolutionTarget::Lead(id) => (Some(id), None),
@@ -215,8 +210,14 @@ pub async fn resolve_agent(
         }
         None => None,
     };
-    let (mut binding, pin) =
-        resolve_binding(pool, providers, agent_id, saved.as_ref(), binding).await?;
+    let (mut binding, pin) = resolve_binding(
+        pool,
+        providers,
+        agent_id,
+        saved.as_ref(),
+        binding.unwrap_or_default(),
+    )
+    .await?;
     let place = saved
         .as_ref()
         .filter(|stored| !is_shared(&stored.place))

@@ -3,6 +3,7 @@
 use sidekicks_agent::definition::run_start_resolution::{
     AgentResolutionError, AgentResolutionTarget, resolve_agent,
 };
+use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
 use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -40,7 +41,8 @@ use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::queue_store::{
-    BridgeTask, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
+    BridgeTask, HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord,
+    QueueMessageBody,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
@@ -50,6 +52,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
+use crate::admission::agent::{HelperParent, helper_followup};
 use crate::error::QueueError;
 use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
@@ -61,6 +64,13 @@ pub enum AgentRunSender {
     Device(DeviceId),
     /// An agent invoking a peer in the session.
     Bridge(BridgeTask),
+}
+
+// A new turn in an existing child conversation keeps its parent, including a workflow parent.
+struct ChildFollowup {
+    previous: RunId,
+    helper: Option<Box<HelperFollowup>>,
+    replaces: Option<QueueItemId>,
 }
 
 impl RunQueue {
@@ -90,7 +100,7 @@ impl RunQueue {
         self.refuse_unchangeable(session_id).await?;
         let handle = child_handle.clone();
         let read_bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
-        let (run_id, state, provenance, node) = self
+        let (mut run_id, mut state, provenance, node) = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 if !session_exists(reader, &session_id)? {
@@ -129,7 +139,7 @@ impl RunQueue {
             })
             .await
             .map_err(|error| QueueError::Child(Box::new(error)))?;
-        let resumes_held = state == RunState::Interrupted
+        let mut resumes_held = state == RunState::Interrupted
             && match provenance {
                 ChildRunProvenance::BridgeRun => true,
                 ChildRunProvenance::WorkflowStep => false,
@@ -144,47 +154,62 @@ impl RunQueue {
                 .needs_helper_followup(run_id),
             _ => false,
         };
-        if (state.is_terminal() && !resumes_held) || needs_followup {
-            if let Some(node) = node {
-                let (provider, provider_account_id, driver) =
-                    self.admission.admit_session_account(session_id).await?;
-                if provider != node.provider_name {
-                    return Err(QueueError::Child(Box::new(ChildRunControlError::Refused {
-                        reason: AgentChildRunControlRefusedReason::ProviderRefused,
-                    })));
+        let mut target = child_queue_agent(&child_handle);
+        let mut helper = None;
+        if let Some(node) = node
+            && ((state.is_terminal() && !resumes_held) || needs_followup)
+        {
+            let Some((parent, driver)) = self.admission.helper_parent(&node).await? else {
+                return Err(QueueError::Child(Box::new(ChildRunControlError::Refused {
+                    reason: AgentChildRunControlRefusedReason::ProviderRefused,
+                })));
+            };
+            helper = Some(helper_followup(driver.as_ref(), &node, &content, &parent));
+            match parent {
+                HelperParent::Agent {
+                    agent_id,
+                    run_id: owner,
+                    state: status,
+                    can_continue,
+                } => {
+                    target = Some(agent_id);
+                    run_id = owner;
+                    state = status;
+                    resumes_held = state == RunState::Interrupted && can_continue;
                 }
-                let followup =
-                    crate::admission::agent::helper_followup(driver.as_ref(), &node, &content);
-                let mut body = QueueMessageBody::words(content);
-                body.followup = Some(followup);
-                let message = QueueSendMessage {
-                    mentions: Vec::new(),
-                    item_id: QueueItemId::try_from(mint_uuid_v7())
-                        .expect("a minted UUID is a queue item id"),
-                    provider_account_id,
-                    run_config: self.admission.lead_run_config(session_id).await?,
-                    body,
-                    client_idempotency_key,
-                };
-                let written = match replaces_queue_item_id {
-                    Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
-                    None => {
-                        self.sends
-                            .send(&hold, QueueSendItem::Message { message, device_id }, None)
-                            .await?
+                HelperParent::Lead(provider_account_id) => {
+                    let mut body = QueueMessageBody::words(content);
+                    body.followup = helper;
+                    let message = QueueSendMessage {
+                        mentions: Vec::new(),
+                        item_id: QueueItemId::try_from(mint_uuid_v7())
+                            .expect("a minted UUID is a queue item id"),
+                        provider_account_id,
+                        run_config: self.admission.lead_run_config(session_id).await?,
+                        body,
+                        client_idempotency_key,
+                    };
+                    let written = match replaces_queue_item_id {
+                        Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
+                        None => {
+                            self.sends
+                                .send(&hold, QueueSendItem::Message { message, device_id }, None)
+                                .await?
+                        }
+                    };
+                    let held = self.delivery.is_lead_held(session_id);
+                    drop(hold);
+                    if let Some((id, run)) = written.resumes
+                        && !held
+                    {
+                        let _resumed = self.resume_paused_run(id, run.version).await;
                     }
-                };
-                let held = self.delivery.is_lead_held(session_id);
-                drop(hold);
-                if let Some((id, run)) = written.resumes
-                    && !held
-                {
-                    let _resumed = self.resume_paused_run(id, run.version).await;
+                    return Ok(created_response_of(written.item));
                 }
-                return Ok(created_response_of(written.item));
             }
-            let target_agent_id =
-                child_queue_agent(&child_handle).expect("a standalone queue names its agent");
+        }
+        if state.is_terminal() && !resumes_held {
+            let target_agent_id = target.expect("a standalone queue names its agent");
             drop(hold);
             let request = AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
                 session_id,
@@ -198,7 +223,11 @@ impl RunQueue {
                 .dispatch(
                     request,
                     AgentRunSender::Device(device_id),
-                    replaces_queue_item_id,
+                    Some(ChildFollowup {
+                        previous: run_id,
+                        helper,
+                        replaces: replaces_queue_item_id,
+                    }),
                 )
                 .await?;
             return Ok(created_response_of(saved));
@@ -210,6 +239,7 @@ impl RunQueue {
             content,
             client_idempotency_key,
             Some(device_id),
+            helper,
         );
         let route = if resumes_held {
             SendRoute::InterruptedChild
@@ -258,7 +288,10 @@ fn child_message(
     content: MessageContent,
     key: ClientUuid,
     device_id: Option<DeviceId>,
+    followup: Option<Box<HelperFollowup>>,
 ) -> NewQueueItem {
+    let mut message = QueueMessageBody::words(content);
+    message.followup = followup;
     NewQueueItem {
         id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
         session_id,
@@ -266,7 +299,7 @@ fn child_message(
         child_handle: Some(child_handle),
         device_id,
         client_idempotency_key: Some(key),
-        body: QueueItemBody::Message(QueueMessageBody::words(content)),
+        body: QueueItemBody::Message(message),
         replaces_queue_item_id: None,
         now: WireInstant::now(),
     }
@@ -290,6 +323,7 @@ impl RunQueue {
             agent_queue_handle(agent_id),
             content,
             key,
+            None,
             None,
         );
         let saved = self
@@ -318,7 +352,7 @@ impl RunQueue {
         &self,
         request: AgentRunCreateRequest,
         sender: AgentRunSender,
-        replaces: Option<QueueItemId>,
+        followup: Option<ChildFollowup>,
     ) -> Result<(AgentRunCreateResponse, QueueItemRecord), QueueError> {
         let (session_id, target, definition, requested_parent, config, content, key) = match request
         {
@@ -334,7 +368,7 @@ impl RunQueue {
             AgentRunCreateRequest::Definition(request) => (
                 request.session_id,
                 None,
-                Some(request.target_definition_id),
+                Some((request.target_definition_id, request.binding)),
                 request.parent_run_id,
                 request.config,
                 request.content,
@@ -356,6 +390,7 @@ impl RunQueue {
                 target,
                 definition,
                 task.as_ref(),
+                followup.as_ref().map(|followup| followup.previous),
             )
             .await;
         let hold = self.session_lock.hold_session(session_id).await;
@@ -440,14 +475,14 @@ impl RunQueue {
                 })
                 .await?;
         }
-        let mut item = child_message(
-            session_id,
-            run_id,
-            agent_queue_handle(dispatch.agent.agent_id),
-            content,
-            key,
-            device_id,
+        let (helper, replaces) = followup.map_or((None, None), |followup| {
+            (followup.helper, followup.replaces)
+        });
+        let handle = helper.as_ref().map_or_else(
+            || agent_queue_handle(dispatch.agent.agent_id),
+            |helper| helper.child_handle.clone(),
         );
+        let mut item = child_message(session_id, run_id, handle, content, key, device_id, helper);
         if let QueueItemBody::Message(message) = &mut item.body {
             message.bridge_task = task.map(Box::new);
         }
@@ -482,6 +517,11 @@ impl RunQueue {
                     .as_ref()
                     .and_then(child_queue_agent)
                     .is_some()
+                    || item
+                        .body
+                        .as_message()
+                        .and_then(|body| body.followup.as_ref())
+                        .is_some_and(|helper| !helper.through_lead)
             })
             .ok_or_else(|| queue_item_not_found(item.id))?;
         self.pool
@@ -506,8 +546,9 @@ impl RunQueue {
         session_id: SessionId,
         requested_parent: Option<RunId>,
         target: Option<AgentId>,
-        definition: Option<AgentDefinitionId>,
+        definition: Option<(AgentDefinitionId, Option<AgentBindingOverrides>)>,
         task: Option<&BridgeTask>,
+        previous: Option<RunId>,
     ) -> Result<(RunId, Dispatch), QueueError> {
         let (parent, ancestry, agent) = self
             .pool
@@ -523,6 +564,14 @@ impl RunQueue {
                             .ok_or_else(|| QueueError::from(agent_not_found(&id)))
                     })
                     .transpose()?;
+                if let Some(run_id) = previous {
+                    let parent = RunStateReader::new(reader)
+                        .read_run_parentage(&run_id)?
+                        .filter(|run| run.session_id == session_id)
+                        .and_then(|run| run.parent_run_id)
+                        .ok_or(RunRefusal::NotFound { run_id })?;
+                    return Ok((parent, Vec::new(), agent));
+                }
                 let parent = if let Some(run_id) = requested_parent {
                     RunStateReader::new(reader)
                         .read_run_parentage(&run_id)?
@@ -552,26 +601,12 @@ impl RunQueue {
         let agent = if let Some(agent) = agent {
             agent
         } else {
-            let binding = task.map(|task| {
-                let mut binding = serde_json::Map::new();
-                if let Some(model) = &task.model {
-                    binding.insert(
-                        "modelId".to_owned(),
-                        serde_json::Value::from(model.as_str()),
-                    );
-                }
-                if let Some(effort) = &task.effort {
-                    binding.insert(
-                        "effort".to_owned(),
-                        serde_json::Value::from(effort.as_str()),
-                    );
-                }
-                binding
-            });
+            let (definition, binding) =
+                definition.expect("a run without a live agent targets a definition");
             let mut agent = resolve_agent(
                 &self.pool,
                 &self.providers,
-                AgentResolutionTarget::Run(session_id, definition),
+                AgentResolutionTarget::Run(session_id, Some(definition)),
                 binding,
             )
             .await

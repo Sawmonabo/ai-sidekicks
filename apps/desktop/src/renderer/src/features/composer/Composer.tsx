@@ -40,7 +40,6 @@ import {
 } from "#renderer/hooks/useComposerControls.js";
 import { consoleWord } from "./command-list/console/words.js";
 import { readSlashCommandName, splitFirstWord } from "./slash-command-syntax.js";
-import { AccountCommand } from "./command-list/components/AccountCommand.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
 import { useComposerCommandLineHandlers } from "./command-list/hooks/useComposerCommandLineHandlers.js";
 import { ProviderCommandEnumeration } from "./command-list/provider/enumeration.js";
@@ -432,7 +431,8 @@ function FirstMessage(
     const text = draftStore.read(draftId)?.text ?? "";
     const spelling = readSlashCommandName(text);
     const name = spelling === undefined ? undefined : consoleWord(spelling);
-    if (name !== undefined && controls.apply(name, splitFirstWord(text).rest.trim())) {
+    const argument = splitFirstWord(text).rest.trim();
+    if (name !== undefined && controls.apply(name, argument)) {
       draftStore.clear(draftId);
       return;
     }
@@ -456,7 +456,6 @@ function FirstMessage(
             {...staging}
           />
         )}
-        <AccountCommand {...props} provider={props.providerName} draftKey={draftId} />
         <CommandChoices
           {...props}
           draftKey={draftId}

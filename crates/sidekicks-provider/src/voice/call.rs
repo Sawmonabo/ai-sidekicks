@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use super::feed::PictureFeed;
+use super::state::VoiceOwner;
 
 /// The hand-off from the machine holding the call to the provider's conversation.
 pub struct CallRequest {
@@ -87,6 +88,8 @@ struct Picture {
 
 /// One active call and the latest words it heard and spoke.
 pub struct Call {
+    /// The window that supplied this peer's offer.
+    pub owner: VoiceOwner,
     /// Its session, also the address of the provider's live conversation.
     pub session: SessionId,
     picture: watch::Sender<Picture>,
@@ -95,8 +98,9 @@ pub struct Call {
 
 impl Call {
     /// Creates the call before the driver sends the offer.
-    pub fn new(session: SessionId, log: Box<dyn CallLog>) -> Self {
+    pub fn new(owner: VoiceOwner, session: SessionId, log: Box<dyn CallLog>) -> Self {
         Self {
+            owner,
             session,
             picture: watch::channel(Picture::default()).0,
             log: Mutex::new(Some(log)),
@@ -194,6 +198,12 @@ impl Call {
     /// Whether a stop or service close has already ended this call.
     pub fn is_ended(&self) -> bool {
         self.picture.borrow().end.is_some()
+    }
+
+    /// Release the peer disconnect watch as soon as the provider or a local stop ends the call.
+    pub async fn wait_for_end(&self) {
+        let mut picture = self.picture.subscribe();
+        let _ended = picture.wait_for(|state| state.end.is_some()).await;
     }
 
     /// Replays the two latest settled texts in their original order, then the new utterance.

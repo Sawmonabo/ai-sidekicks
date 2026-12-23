@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::admission::agent::helper_followup;
+use crate::admission::agent::{HelperParent, helper_followup};
 use crate::delivery::run_end::failed_delivery;
 use crate::run_lifecycle::ContinueCause;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -255,10 +255,9 @@ impl QueueRunLifecycle {
             return Ok(false);
         };
         let admission = &self.deps.admission;
-        let (provider, account, driver) = admission.admit_session_account(session_id).await?;
-        if provider != node.provider_name {
+        let Some((owner, driver)) = admission.helper_parent(&node).await? else {
             return Ok(false);
-        }
+        };
         let mut followups = waiting.to_vec();
         for item in &mut followups {
             let QueueItemBody::Message(message) = &mut item.body else {
@@ -267,8 +266,55 @@ impl QueueRunLifecycle {
             let Some(words) = read_message_words(&message.content) else {
                 return Ok(false);
             };
-            message.followup = Some(helper_followup(driver.as_ref(), &node, &words));
+            message.followup = Some(helper_followup(driver.as_ref(), &node, &words, &owner));
         }
+        let account = match owner {
+            HelperParent::Lead(account) => account,
+            HelperParent::Agent {
+                run_id,
+                state,
+                can_continue,
+                ..
+            } => {
+                if state.is_terminal() {
+                    let parent = self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            Ok::<_, QueueError>(
+                                RunStateReader::new(reader)
+                                    .read_run_parentage(&run_id)?
+                                    .and_then(|run| run.parent_run_id),
+                            )
+                        })
+                        .await?;
+                    let Some(parent) = parent else {
+                        return Ok(false);
+                    };
+                    if state == RunState::Interrupted && can_continue {
+                        self.deps
+                            .recorder
+                            .record_retarget(
+                                RetargetRun::InterruptedChild(run_id),
+                                &followups,
+                                &WireInstant::now(),
+                            )
+                            .await?;
+                        admission.start_child(session_id, run_id, parent, None);
+                    } else {
+                        self.next_child_run(session_id, run_id, parent, &followups)
+                            .await?;
+                    }
+                } else {
+                    self.deps
+                        .recorder
+                        .record_retarget(RetargetRun::Live(run_id), &followups, &WireInstant::now())
+                        .await?;
+                    self.hand_waiting(hold, run_id).await?;
+                }
+                return Ok(true);
+            }
+        };
         if let Some(current) = current.filter(|lead| !lead.state.is_final()) {
             let target = if current.state == RunState::Interrupted {
                 RetargetRun::Interrupted(current.run_id)

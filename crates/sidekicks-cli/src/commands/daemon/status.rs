@@ -40,7 +40,7 @@ use crate::commands::daemon::service_status::{
 };
 use crate::connected_command::run_connected;
 use crate::exit_codes::ExitCode;
-use crate::local::time::LocalClock;
+use crate::local::LocalClock;
 
 /// `daemon status`'s options.
 #[derive(Debug, Args)]

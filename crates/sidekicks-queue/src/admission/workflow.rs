@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sidekicks_agent::definition::run_start_resolution::{AgentResolutionTarget, resolve_agent};
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
+use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -70,7 +71,7 @@ use crate::service::RunQueue;
 #[serde(rename_all = "camelCase")]
 struct AgentParams {
     definition: Option<AgentDefinitionId>,
-    binding: Option<Map<String, Value>>,
+    binding: Option<AgentBindingOverrides>,
     prompt: MessageContent,
     #[serde(default)]
     helpers: Vec<WorkflowTeamMember>,

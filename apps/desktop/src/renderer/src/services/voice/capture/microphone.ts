@@ -36,6 +36,7 @@ export class Microphone {
           this.#stream = stream;
           for (const track of stream.getAudioTracks()) {
             track.onended = () => this.#receive({ kind: "noSound" });
+            track.onmute = track.onended;
           }
         }
       });
@@ -74,13 +75,25 @@ export class Microphone {
   dispose(): void {
     this.#disposed = true;
     this.#closeTracks();
-    this.#processor?.disconnect();
-    this.#processor?.port.close();
+    if (this.#processor) {
+      const processor = this.#processor;
+      this.#processor = undefined;
+      processor.onprocessorerror = null;
+      processor.port.onmessage = null;
+      processor.port.postMessage("dispose");
+      processor.disconnect();
+      processor.port.close();
+    }
   }
 
   #closeTracks(): void {
     this.#source?.disconnect();
-    for (const track of this.#stream?.getTracks() ?? []) track.stop();
+    this.#source = undefined;
+    for (const track of this.#stream?.getTracks() ?? []) {
+      track.onended = null;
+      track.onmute = null;
+      track.stop();
+    }
     this.#stream = undefined;
   }
 }

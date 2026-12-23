@@ -48,6 +48,10 @@ use crate::run::engine::turns::guards::{open_turns_sql, turn_holds_no_end_sql};
 use crate::run::restart::read_is_run_stopping;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
+// The run's newest started turn that holds no end.
+static SELECT_OPEN_TURN_SQL: LazyLock<String> =
+    LazyLock::new(|| open_turns_sql("@run_id", "ORDER BY started.turn_number DESC\n  LIMIT 1"));
+
 // A late turn end must leave the question in control of the run until its answer commits.
 static HAS_RECOVERY_QUESTION: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -327,6 +331,11 @@ static SELECT_SESSION_LIVE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     let agent = queued_run_agent_sql("queued");
     let readable_lifecycle = readable_event_sql("lifecycle");
     let readable_turn = readable_event_sql("turn");
+    let readable_pause = readable_event_sql("pause");
+    let pause_states = sql_list_of([RunState::Pausing, RunState::Paused].map(<&'static str>::from));
+    let pausing_state = <&'static str>::from(RunState::Pausing);
+    let pausing = SessionEventType::AgentRunPausing.as_str();
+    let paused = SessionEventType::AgentRunPaused.as_str();
     let started = SessionEventType::AgentTurnStarted.as_str();
     format!(
         "SELECT run_id, parent_run_id, state, run_version,
@@ -352,7 +361,14 @@ static SELECT_SESSION_LIVE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
         AND turn.type = '{started}'
         AND turn.run_id = +runs.run_id
         AND {readable_turn}
-      ORDER BY turn.sequence DESC LIMIT 1) AS turn_started_at
+      ORDER BY turn.sequence DESC LIMIT 1) AS turn_started_at,
+    CASE WHEN runs.state IN ({pause_states}) THEN (
+      SELECT pause.occurred_at FROM session_events AS pause
+       WHERE pause.session_id = runs.session_id AND pause.run_id = +runs.run_id
+         AND {readable_pause}
+         AND (pause.type = '{pausing}' OR (pause.type = '{paused}'
+              AND json_extract(pause.payload, '$.previousState') IS NOT '{pausing_state}'))
+       ORDER BY pause.sequence DESC LIMIT 1) END AS paused_at
   FROM runs
   WHERE session_id = @session_id
     AND state NOT IN ({terminal_states})
@@ -392,6 +408,16 @@ impl<'connection> RunStateReader<'connection> {
     /// A reader over `reader`, the daemon's read-only connection.
     pub fn new(reader: &'connection Connection) -> Self {
         Self { reader }
+    }
+
+    /// The newest turn of this run without a recorded end. Fails on a bad stored turn number.
+    pub fn read_open_turn(&self, run_id: &RunId) -> rusqlite::Result<Option<SafeInt<1>>> {
+        self.reader
+            .prepare_cached(&SELECT_OPEN_TURN_SQL)?
+            .query_row(named_params! { "@run_id": run_id.text().as_str() }, |row| {
+                safe_int_column(row, 0)
+            })
+            .optional()
     }
 
     /// The run's current state and version, or `None` for a run the daemon has no row for.
@@ -653,6 +679,8 @@ pub struct SessionLiveRunRow {
     pub touched_at: Option<WireInstant>,
     /// Start of the last turn visible within the same read bound.
     pub(crate) turn_started_at: Option<WireInstant>,
+    /// When the current pause took effect.
+    pub(crate) paused_at: Option<WireInstant>,
 }
 
 /// The live runs of `session_id` in the order they were written, read on `reader` with the log
@@ -679,6 +707,7 @@ pub fn read_session_live_runs(
                     agent_id: optional_text_column(row, 4, |text| AgentId::new(&text))?,
                     touched_at: optional_text_column(row, 5, WireInstant::try_from)?,
                     turn_started_at: optional_text_column(row, 6, WireInstant::try_from)?,
+                    paused_at: optional_text_column(row, 7, WireInstant::try_from)?,
                 })
             },
         )?

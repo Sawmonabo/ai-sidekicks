@@ -372,8 +372,7 @@ impl ChildRunControls {
                             read_agent_row(reader, agent_id)?.map(|row| row.name.into_string())
                         }
                         AgentTreeMember::ProviderChild { child_handle, .. } => {
-                            read_node(reader, child_handle)?
-                                .and_then(|node| node.name.or(node.role))
+                            read_node(reader, child_handle)?.and_then(|node| node.role)
                         }
                     };
                     if let Some(name) = name {

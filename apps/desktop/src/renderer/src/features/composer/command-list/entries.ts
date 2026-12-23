@@ -155,6 +155,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
           entry.projectId === projectId &&
           !entry.orphaned &&
           !entry.disabledInProvider &&
+          entry.loadErrors.length === 0 &&
           isAvailableInPlace(entry, input.place),
       )
       .map((entry) => entry.callForms[providerName]?.text),
@@ -177,7 +178,9 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       description: agent.description,
       agent,
       callForm,
-      loadError: agent.loadErrors.find((failure) => failure.provider === providerName)?.reason,
+      loadError:
+        agent.loadErrors.find((failure) => failure.provider === providerName)?.reason ??
+        agent.loadErrors[0]?.reason,
     });
   }
   for (const prompt of list?.serverPrompts ?? []) {

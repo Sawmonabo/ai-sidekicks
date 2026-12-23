@@ -95,7 +95,6 @@ fn search_index_schema_sql() -> String {
     let operations = sql_list_of_every::<OutboxOperation>();
     let indexed_event_types = INDEXED_EVENT_TYPES_SQL.as_str();
     let exchange = SessionEventType::SessionExchangeEnded.as_str();
-    let started = SessionEventType::AgentTurnStarted.as_str();
     let interrupted = SessionEventType::AgentTurnInterrupted.as_str();
     let turn_key = index_key_sql("turn.rowid", IndexRowKind::Event);
     let skipped_type = DAMAGED_EVENTS_SKIPPED_TYPE.as_str();
@@ -204,17 +203,15 @@ END;
 -- An exchange can end after the provider confirms an interruption. Its message replaces
 -- the ordinary interruption for that turn.
 CREATE TRIGGER trg_session_search_exchange_ended AFTER INSERT ON {SESSION_EVENTS_TABLE}
-WHEN NEW.type = '{exchange}' AND NEW.run_id IS NOT NULL
+WHEN NEW.type = '{exchange}' AND NEW.run_id IS NOT NULL AND json_valid(NEW.payload)
 BEGIN
   INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
   SELECT {turn_key}, '{event}', session.rowid, '{row}'
     FROM sessions AS session
-    JOIN {SESSION_EVENTS_TABLE} AS turn ON turn.rowid = (
-      SELECT previous.rowid FROM {SESSION_EVENTS_TABLE} AS previous
-       WHERE previous.session_id = NEW.session_id AND previous.run_id = NEW.run_id
-         AND previous.type IN ('{started}', '{interrupted}')
-       ORDER BY previous.sequence DESC LIMIT 1)
-   WHERE session.id = NEW.session_id AND turn.type = '{interrupted}';
+    JOIN {SESSION_EVENTS_TABLE} AS turn ON turn.session_id = session.id
+     AND turn.run_id = NEW.run_id AND turn.type = '{interrupted}'
+     AND turn.turn_number = json_extract(NEW.payload, '$.turnNumber')
+   WHERE session.id = NEW.session_id;
 END;
 
 CREATE TRIGGER trg_session_search_event_update

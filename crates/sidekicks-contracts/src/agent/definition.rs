@@ -39,6 +39,8 @@ ts_constants! {
     AGENT_ACCENT_HUES = AgentAccentHue::VARIANTS;
     /// The `effort` value of the effort control's automatic level: the model's own default level.
     AUTO_EFFORT = binding::AUTO_EFFORT;
+    /// A native agent file that leaves the model to its provider.
+    INHERIT_MODEL = binding::INHERIT_MODEL;
 }
 
 branded_uuid_id! {
@@ -494,6 +496,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentDefinitionId>(),
         Definition::read::<AgentId>(),
         Definition::read::<binding::AgentProviderBinding>(),
+        Definition::read::<binding::AgentBindingOverrides>(),
         Definition::read::<binding::AgentDefinitionBindings>(),
         Definition::read::<binding::AgentDefinitionBindingsDraft>(),
         Definition::read::<binding::AgentListedProviderBinding>(),

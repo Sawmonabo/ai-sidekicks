@@ -9,7 +9,9 @@
 //! those no later text can move while it is still arriving, or why its cut failed. A row of a tool
 //! call the session's driver reads as a change to the agent's task list stands as no row.
 
-use rusqlite::Connection;
+use std::sync::LazyLock;
+
+use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::encode_event_cursor;
@@ -24,11 +26,13 @@ use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::integer::count_bound;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_store::events::session::read::{
-    MalformedStoredEventError, MalformedStoredEventFault, SessionEventReads, session_read_bound,
+    MalformedStoredEventError, MalformedStoredEventFault, SessionEventReads, readable_event_sql,
+    session_read_bound,
 };
 use sidekicks_store::transcript::rejoin::{RowReads, joined_body_of, joined_row_content_of};
 use sidekicks_store::transcript::whole_patch::OMITTED_PATCHES_PAYLOAD_KEY;
 
+use crate::messaging::exchanges::ended_exchange_sql;
 use crate::run::agent::read_session_lead;
 use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::{BlockParse, prose_body_of, with_block_starts};
@@ -36,6 +40,19 @@ use crate::transcript::task_list_call::is_task_list_call;
 use crate::transcript::turn_attribution::{
     RunEventAttribution, RunTurnReads, SessionTurnAttribution, TurnAttributionError,
 };
+
+// An exchange can lie on another page, on either side of its provider's interruption.
+static ENDED_EXCHANGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {}",
+        ended_exchange_sql(
+            "@session_id",
+            "@run_id",
+            "@turn_number",
+            &readable_event_sql("exchange")
+        )
+    )
+});
 
 /// The most UTF-8 bytes a row's body is read with its row: a JSON string takes its text's bytes
 /// plus its two quotes, so a longer body cannot travel inline and is read as its size alone.
@@ -133,6 +150,11 @@ where
                 Ok(attributed) => attributed,
                 Err(error) => return Some(Err(TranscriptProjectionError::from(error))),
             };
+            match is_exchange_interruption(reader, session_id, event, read_bound) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(error) => return Some(Err(error.into())),
+            }
             // A body too large to travel is not loaded, so the call is asked without it.
             let body = match &content {
                 TranscriptRowContent::Available { body, .. } => Some(body.as_str()),
@@ -146,6 +168,28 @@ where
             (!is_dropped).then(|| row_of(event, attributed, content))
         })
         .collect()
+}
+
+fn is_exchange_interruption(
+    reader: &Connection,
+    session_id: &SessionId,
+    event: &EventEnvelope,
+    read_bound: i64,
+) -> rusqlite::Result<bool> {
+    if event.event_type.0.as_str() != SessionEventType::AgentTurnInterrupted.as_str()
+        || event.payload.contains_key("cause")
+    {
+        return Ok(false);
+    }
+    reader.prepare_cached(&ENDED_EXCHANGE_SQL)?.query_row(
+        named_params! {
+            "@session_id": session_id.text().as_str(),
+            "@run_id": event.payload.get("runId").and_then(serde_json::Value::as_str),
+            "@turn_number": event.payload.get("turnNumber").and_then(serde_json::Value::as_i64),
+            "@read_bound": read_bound,
+        },
+        |row| row.get(0),
+    )
 }
 
 fn row_of(

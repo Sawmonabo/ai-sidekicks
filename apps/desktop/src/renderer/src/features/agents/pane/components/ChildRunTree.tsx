@@ -30,6 +30,7 @@ import type { StopAllChildRuns } from "#renderer/services/daemon/child-run-stop.
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { stopsFor } from "#renderer/store/session/stops.js";
@@ -88,12 +89,20 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     () => (response === undefined ? NO_STOP_FAILURES : stopFailuresOf(response)),
     [response],
   );
-  const rows = useMemo(
-    () => (state.kind === "loaded" ? childRunTreeRows(state.value.children) : NO_ROWS),
-    [state],
-  );
-  const links = useMemo(() => rows.map((row) => row.link), [rows]);
+  const links = state.kind === "loaded" ? state.value.children : NO_LINKS;
   const markOf = useChildMarks(props.bridge, sessionId, links);
+  const rows = useMemo(
+    () =>
+      childRunTreeRows(
+        links.map((link) => {
+          const name = markOf(link)?.name;
+          return name === undefined || name === link.head.agentName
+            ? link
+            : { ...link, head: { ...link.head, agentName: name } };
+        }),
+      ),
+    [links, markOf],
+  );
   // Every child the tree holds, so a root whose parent is one of them is not called orphaned.
   const memberKeys = useMemo(() => new Set(links.map(linkMemberKeyOf)), [links]);
   // A finished dispatcher stays on the path to any live descendant, at its original depth.
@@ -109,15 +118,16 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     }
     return rows.filter((row) => shown.has(row.key));
   }, [isFinishedHidden, rows]);
-  const selectedRun = selected?.id ?? selectedId;
+  const selectedRun =
+    selected?.kind === "agent"
+      ? links.findLast((link) => link.kind === "run" && link.agentId === selected.id)?.childRunId
+      : (selected?.id ?? selectedId);
   const previous = previouslyShown.current;
   const shown =
-    selected?.kind === "agent"
-      ? rows.findLast(({ link }) => link.kind === "run" && link.agentId === selected.id)
-      : (rows.find(({ link }) => link.childRunId === selectedRun) ??
-        (previous !== undefined && previous.childRunId === selectedRun
-          ? rows.find(({ link }) => link.childHandle === previous.childHandle)
-          : undefined));
+    rows.find(({ link }) => link.childRunId === selectedRun) ??
+    (previous !== undefined && previous.childRunId === selectedRun
+      ? rows.find(({ link }) => link.childHandle === previous.childHandle)
+      : undefined);
   useEffect(() => {
     if (state.kind !== "loaded") return;
     previouslyShown.current = shown?.link;
@@ -162,8 +172,8 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         disclosure={disclosure}
         row={shown}
         isLatestRun={
-          state.value.children.findLast((link) => link.childHandle === shown.link.childHandle) ===
-          shown.link
+          links.findLast((link) => link.childHandle === shown.link.childHandle)?.childRunId ===
+          shown.link.childRunId
         }
         rows={rows}
         definition={markOf(shown.link)}
@@ -209,7 +219,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
 }
 
 /** The tree before its read settles, one array so the memo above holds. */
-const NO_ROWS: readonly ChildRunTreeRow[] = [];
+const NO_LINKS: readonly ChildRunLink[] = [];
 
 /** No child left unstopped, one map so a cleared state holds. */
 const NO_STOP_FAILURES: ReadonlyMap<string, string> = new Map();
@@ -313,8 +323,13 @@ function ChildRunRow(props: {
     .join(" ");
   const activityLine = childActivityWords(head.activity);
   const inBackground = link.kind === "providerChild" && link.isInBackground && !isSettled;
-  const failure = runFailureWords(head.failureReason?.failureCause, clockLocale);
-  const tuning = [head.modelId, head.effort].filter((part) => part !== undefined).join(" · ");
+  const failure =
+    head.failureReason?.providerFailureDetail ??
+    runFailureWords(head.failureReason?.failureCause, clockLocale);
+  const providerName = useProviderName(head.providerName);
+  const tuning = [providerName, head.modelId, head.effort]
+    .filter((part) => part !== undefined)
+    .join(" · ");
   return (
     <li
       className="meridian-child-runs__item"

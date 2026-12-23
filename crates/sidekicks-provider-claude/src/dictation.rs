@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use crate::account::credentials::ClaudeSignInReading;
+use crate::account::credentials::{ClaudeSignInReading, INFERENCE_SCOPE};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::settings_file::{ClaudeSettingsSource, read_claude_setting};
 use crate::spawn::environment::claude_text_variable;
@@ -125,6 +125,9 @@ impl ClaudeDriver {
                     "dictation could not renew the account and will use its existing token"
                 );
             }
+        }
+        if !sign_in.scopes.iter().any(|scope| scope == INFERENCE_SCOPE) {
+            return Ok(None);
         }
         let session = request.session;
         let guest = self

@@ -84,6 +84,7 @@ import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/ses
 import type { FilePathRef } from "#shared/preload-api.js";
 import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
+import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
 import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
 import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import {
@@ -108,13 +109,13 @@ export const SEND_FAILED_ROW_TYPE = "send-failed";
 /** What the transcript knows about the agent whose conversation it shows. */
 export interface SystemMessageContext {
   readonly agentId: string | undefined;
+  readonly interruptedTurns?: ReadonlyMap<string, number>;
   readonly providers: readonly ProviderSection[];
   readonly places: SettingsFilePlaces | undefined;
 }
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
-  readonly interruptedRunId?: string;
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
   readonly command?: ProviderPlaceRequest;
@@ -196,6 +197,13 @@ interface SystemMessageBinding {
   ) => SystemMessageContent | undefined;
 }
 
+function interruptionLabel(rowId: string, context: SystemMessageContext): string {
+  const live = context.interruptedTurns?.get(rowId);
+  return live === undefined
+    ? TURN_INTERRUPTED_LABEL
+    : `${TURN_INTERRUPTED_LABEL} · ${runningChildrenWords(live)}`;
+}
+
 /** Every event or notice the transcript presents as a system message. */
 export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemMessageBinding>> = {
   "plan-accepted": {
@@ -271,19 +279,15 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   "exchange-ended": {
     wireType: "session.exchange.ended",
     tone: "quiet",
-    read: (row) => {
-      const {
-        runId,
-        peerName,
-        undeliveredMessageCount: count,
-      } = row.payload as unknown as SessionExchangeEndedPayload;
+    read: (row, context) => {
+      const { peerName, undeliveredMessageCount: count } =
+        row.payload as unknown as SessionExchangeEndedPayload;
       const lost =
         count === 0
           ? ""
           : ` · ${formatCount(count)} ${count === 1 ? "message" : "messages"} not delivered`;
       return {
-        label: `${TURN_INTERRUPTED_LABEL} · exchange with ${peerName} ended${lost}`,
-        ...(runId === undefined ? {} : { interruptedRunId: runId }),
+        label: `${interruptionLabel(row.id, context)} · exchange with ${peerName} ended${lost}`,
       };
     },
   },
@@ -301,11 +305,11 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   "turn-interrupted": {
     wireType: "agent.turn.interrupted",
     tone: "quiet",
-    read: (row) => {
-      const { cause, origin, runId } = row.payload as unknown as AgentTurnInterruptedPayload;
+    read: (row, context) => {
+      const { cause, origin } = row.payload as unknown as AgentTurnInterruptedPayload;
       if (cause === "spendLimit") return { label: SPEND_INTERRUPTION_LABEL };
       return cause === undefined && origin === "provider"
-        ? { label: TURN_INTERRUPTED_LABEL, interruptedRunId: runId }
+        ? { label: interruptionLabel(row.id, context) }
         : undefined;
     },
   },

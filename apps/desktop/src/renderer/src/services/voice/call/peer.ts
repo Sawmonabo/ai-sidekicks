@@ -16,7 +16,7 @@ export class CallPeer {
   #peer: RTCPeerConnection | undefined;
   #timeout: ScheduledHandle | undefined;
   #release: Unsubscribe | undefined;
-  #remoteStarted = false;
+  #operationId: string | undefined;
   #connected = false;
   #retried = false;
   #disposed = false;
@@ -80,29 +80,42 @@ export class CallPeer {
         this.#failed();
         return;
       }
+      const operationId = crypto.randomUUID();
       const reply = await callDaemon(bridge, "voice.call.start", {
+        operationId,
         sessionId,
         offerSdp,
       });
-      if (this.#peer !== current) return;
-      if (reply.status === "refused") {
-        this.#failed(startFailure(reply.refusal.code));
+      if (this.#peer !== current) {
+        if (reply.status === "served") this.#stop(operationId);
         return;
       }
-      this.#remoteStarted = true;
-      this.#release = openObservedSubscription(bridge.transportReconnect, () =>
+      if (reply.status === "refused") {
+        const { code } = reply.refusal;
+        this.#failed(
+          startFailure(code),
+          code === "provider.timeout" || code === "voice.call.startFailed",
+        );
+        return;
+      }
+      this.#operationId = operationId;
+      const release = openObservedSubscription(bridge.transportReconnect, () =>
         bridge.daemon.subscribe(
           VOICE_CALL_STREAM,
-          {},
+          { operationId },
           (payload) => {
             if (this.#peer === current) this.#receive(payload as VoiceCallFrame);
           },
           () => {
-            if (this.#peer === current) this.#failed();
+            if (this.#peer === current) this.#failed(undefined, false);
           },
         ),
       );
-      if (this.#peer !== current) return;
+      if (this.#peer !== current) {
+        release();
+        return;
+      }
+      this.#release = release;
       this.#timeout = clock.scheduleTimeout(() => this.#failed(), 15_000);
       await current.setRemoteDescription({ type: "answer", sdp: reply.value.answerSdp });
     } catch {
@@ -118,10 +131,12 @@ export class CallPeer {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#closePeer();
-    if (this.#remoteStarted)
-      void callDaemon(this.#target.bridge, "voice.call.stop", {}).then((answer) => {
-        if (answer.status === "refused") this.#target.onFailure(startFailure(answer.refusal.code));
-      });
+  }
+
+  #stop(operationId: string): void {
+    void callDaemon(this.#target.bridge, "voice.call.stop", { operationId }).then((answer) => {
+      if (answer.status === "refused") this.#target.onFailure(startFailure(answer.refusal.code));
+    });
   }
 
   #receive(frame: VoiceCallFrame): void {
@@ -136,17 +151,18 @@ export class CallPeer {
         this.#target.onWords("", "");
         break;
       case "ended":
-        this.#remoteStarted = false;
+        this.#operationId = undefined;
         if (frame.cause === "stopped") this.#events.ended();
-        else this.#failed();
+        else
+          this.#failed(undefined, frame.cause === "closed" && frame.reason === "transport_closed");
         break;
     }
   }
 
-  #failed(failure: VoiceFailure = { reason: "notSent" }): void {
+  #failed(failure: VoiceFailure = { reason: "notSent" }, retry = true): void {
     if (this.#disposed) return;
     // A fresh offer is needed even when the first start failed before returning an answer.
-    if (!this.#connected && !this.#retried && failure.reason === "notSent") {
+    if (retry && !this.#connected && !this.#retried && failure.reason === "notSent") {
       this.#retried = true;
       this.#closePeer();
       void this.connect();
@@ -167,6 +183,10 @@ export class CallPeer {
     this.#speaker.pause();
     this.#speaker.srcObject = null;
     peer?.close();
+    if (this.#operationId) {
+      this.#stop(this.#operationId);
+      this.#operationId = undefined;
+    }
   }
 }
 

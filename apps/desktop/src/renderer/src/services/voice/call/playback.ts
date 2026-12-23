@@ -55,6 +55,7 @@ export class HeldSpeech {
 /** Warm the processor while Space is held. A release feeds one second at a time. */
 export class Playback {
   readonly #ready: Promise<Stretch | undefined>;
+  readonly #failed: () => void;
   #worker: WorkerPort<StretchRequest, never> | undefined;
   #control: MessagePort | undefined;
   #source: MessagePort | undefined;
@@ -65,6 +66,9 @@ export class Playback {
 
   constructor(context: AudioContext, clock: Clock, failed: () => void) {
     this.#clock = clock;
+    this.#failed = () => {
+      if (!this.#closed) failed();
+    };
     // A processor that fails before reporting ready cannot reject its pending setup promise.
     this.#deadline = clock.scheduleTimeout(failed, 5_000);
     this.#ready = this.#prepare(context, failed)
@@ -87,10 +91,10 @@ export class Playback {
         done();
         return;
       }
-      void node.dropBuffers(time - 0.5);
+      void node.dropBuffers(time - 0.5).catch(this.#failed);
       while (next < request.duration && next < time + 1) {
         const samples = request.second(next++);
-        void node.addBuffers([samples], [samples.buffer]);
+        void node.addBuffers([samples], [samples.buffer]).catch(this.#failed);
       }
     };
     feed(0);

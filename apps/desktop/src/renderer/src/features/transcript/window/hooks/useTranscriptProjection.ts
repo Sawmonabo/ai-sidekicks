@@ -11,6 +11,14 @@ import {
   readLeadAgentId,
   readLeadProviderId,
 } from "#renderer/services/daemon/session/event/agents.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import { useSettingsFilePlaces } from "../../system-messages/hooks/useSettingsFilePlaces.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
@@ -99,9 +107,20 @@ export function useTranscriptProjection(
     [standingEvents, child],
   );
   const places = useSettingsFilePlaces(sessionStore.sessionId, transcript);
+  const clock = useClock();
+  const bridge = usePlatformBridge();
+  const links = useSessionChildRunLinks(sessionStore, () =>
+    createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
+  );
+  const children = usePushDrivenRead(links);
+  const counts = children.kind === "loaded" ? children.value.interruptedTurns : undefined;
+  const interruptedTurns = useMemo(
+    () => new Map(counts?.map(({ rowId, live }) => [rowId, live] as const)),
+    [counts],
+  );
   const messageContext = useMemo<SystemMessageContext>(
-    () => ({ providers, agentId, places }),
-    [providers, agentId, places],
+    () => ({ providers, agentId, places, interruptedTurns }),
+    [providers, agentId, places, interruptedTurns],
   );
   const deriveHeldWindow = useCallback(
     (heldTranscript: readonly ProjectedSessionEvent[]) =>

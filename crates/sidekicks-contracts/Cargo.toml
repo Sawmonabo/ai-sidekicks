@@ -43,6 +43,9 @@ strum.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
+# Index and renderer use the same distinction between diacritics and spelling marks.
+unicode-normalization.workspace = true
+unicode-properties.workspace = true
 url.workspace = true
 uuid.workspace = true
 wasm-bindgen = { workspace = true, optional = true }

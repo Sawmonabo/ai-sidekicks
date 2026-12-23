@@ -30,9 +30,15 @@ class MicrophoneProcessor extends AudioWorkletProcessor {
   constructor(options: { processorOptions: { target: CaptureTarget } }) {
     super();
     this.#target = options.processorOptions.target;
-    this.port.onmessage = (event: MessageEvent<"stop" | "connected">) => {
+    this.port.onmessage = (event: MessageEvent<"stop" | "connected" | "dispose">) => {
       if (event.data === "connected") this.#ready = true;
-      else this.#stop();
+      else if (event.data === "stop") this.#stop();
+      else {
+        // An abandoned hold or an interrupted tap must not stay alive on the shared call context.
+        this.#closed = true;
+        this.#waiting.length = 0;
+        this.port.close();
+      }
     };
   }
 
@@ -90,6 +96,7 @@ class MicrophoneProcessor extends AudioWorkletProcessor {
           this.#closed = true;
           this.#waiting.length = 0;
         } else {
+          if (this.#used < FRAME_SIZE) this.#input.fill(0, this.#used);
           this.#waiting.push(this.#input);
           this.#input = new Float32Array(FRAME_SIZE);
         }

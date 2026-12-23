@@ -20,16 +20,16 @@ export function useVoice(
 ): {
   state: ReturnType<VoiceController["snapshot"]> | undefined;
   value: VoiceController | undefined;
-  acquire: () => VoiceController;
+  ready: boolean;
   mode: VoiceMode;
   kind: VoiceKind | undefined;
   provider: ProviderSection | undefined;
   accountId: ProviderAccountId | undefined;
   active: boolean;
 } {
-  const { value, subscribe, acquire } = useKeyBoundValue(voices, bridge, start);
+  const { value, subscribe } = useKeyBoundValue(voices, bridge, start);
   const state = useSyncExternalStore(subscribe, () => value?.snapshot());
-  const { mode } = useMachineSettings(bridge).settings.voice;
+  const { settings, snapshot } = useMachineSettings(bridge);
   const agents = useSessionAgentList(agentListFeedFor(bridge), sessionId);
   const lead = findSessionLead(agents)?.binding;
   const provider = useProviderSections().find((section) => section.provider === lead?.providerName);
@@ -37,8 +37,8 @@ export function useVoice(
   return {
     state,
     value,
-    acquire,
-    mode,
+    ready: snapshot.reading !== undefined,
+    mode: settings.voice.mode,
     kind,
     provider,
     accountId: lead?.providerAccountId ?? undefined,

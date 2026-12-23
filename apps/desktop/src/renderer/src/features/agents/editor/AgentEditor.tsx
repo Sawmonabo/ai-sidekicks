@@ -1,5 +1,6 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
@@ -16,7 +17,7 @@ import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { DeleteQuestion } from "../components/DeleteQuestion.js";
-import { definitionPath } from "../library/view.js";
+import { definitionPath, nativeProviderOf } from "../library/view.js";
 import { DefinitionFields } from "./components/DefinitionFields.js";
 import { ProviderBindings } from "./components/ProviderBindings.js";
 import { TryIt } from "./components/TryIt.js";
@@ -77,7 +78,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
       entry.projectId === draft.projectId &&
       entry.origin === (saved?.origin ?? "ours") &&
       entry.originProvider === saved?.originProvider &&
-      entry.name.toLocaleLowerCase() === draft.name.trim().toLocaleLowerCase(),
+      foldName(entry.name) === foldName(draft.name.trim()),
   );
   useLayoutEffect(
     () =>
@@ -285,6 +286,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
               <ProviderBindings
                 reading={providers}
                 bindings={draft.bindings}
+                nativeProvider={nativeProviderOf(saved)}
                 onChange={readOnly ? undefined : (bindings) => change({ bindings })}
               />
             </div>

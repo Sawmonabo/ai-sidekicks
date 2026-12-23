@@ -17,7 +17,7 @@ The mode, the call voice and the dictation language are keys in the machine's se
 
 `/voice settings` in a session opens Settings › Providers at that session's provider, on its voice row. No method here carries the mode, and nothing is written into any provider's own configuration. From another device the device in hand is the microphone: dictation's frames reach the machine over the encrypted relay, and a call's offer and answer pass through the machine. The speech socket and `thread/realtime/appendSpeech` are the daemon's own, and no client calls them.
 
-There is one recording and one call at a time on this computer, so the verbs on the one in progress name no session; the frames they stream still carry it.
+The window mints a private UUID for each start. Only the issuing connection and that operation id can write audio, subscribe or stop. A reconnecting recorder on the same device may resume with its id after its old connection closes. A disconnected call ends with its peer. Late writes and stops are harmless, and subscribing to an operation the caller no longer owns returns `voice.notOn`. The shared state and transcript never contain this id.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
@@ -26,10 +26,10 @@ There is one recording and one call at a time on this computer, so the verbs on 
 | `voice.dictation.start` | `mutation` | `VoiceDictationStartRequest` | `EmptyPayload` |
 | `voice.dictation.write` | `mutation` | `VoiceDictationWriteRequest` | `EmptyPayload` |
 | `voice.dictation.stop` | `mutation` | `VoiceDictationStopRequest` | `EmptyPayload` |
-| `voice.dictation.subscribe` | `subscription` | `EmptyPayload` | `VoiceDictationFrame` (stream) |
+| `voice.dictation.subscribe` | `subscription` | `VoiceOperation` | `VoiceDictationFrame` (stream) |
 | `voice.call.start` | `mutation` | `VoiceCallStartRequest` | `VoiceCallStartResponse` |
-| `voice.call.stop` | `mutation` | `EmptyPayload` | `EmptyPayload` |
-| `voice.call.subscribe` | `subscription` | `EmptyPayload` | `VoiceCallFrame` (stream) |
+| `voice.call.stop` | `mutation` | `VoiceOperation` | `EmptyPayload` |
+| `voice.call.subscribe` | `subscription` | `VoiceOperation` | `VoiceCallFrame` (stream) |
 | `voice.list` | `query` | `VoiceListRequest` | `VoiceListResponse` |
 
 Voice on an account whose sign-in kind its provider gives no voice (on Claude Code, an API-key or cloud-provider account) is refused with `voice.accountNotEntitled` (403) on `voice.state.update` and on each start, `data.fields` `{reason: signInKindNotEntitled, provider}`, `provider` the session's, and the strip draws one sentence, the same on every provider: `Voice isn't available on <account>.` A provider or installed build without voice refuses `voice.dictation.start` and `voice.call.start` with `provider.capability.unsupported`, `data.fields` `{providerId, leg}` with `leg` `dictation` or `voiceCall`. `voice.call.start` refuses with `voice.call.startFailed` (503) when the provider's realtime service or the network failed before its answer arrived, with `provider.account.notAuthenticated` when the provider refused the account's sign-in, with `provider.account.allowanceExhausted` (429) when the account's allowance is spent, and with `provider.timeout` when no answer came in time. `voice.dictation.start` and `voice.call.start` in a session voice is not on in refuse with `voice.notOn` (409). A second start in the same session stops the recording or call in progress without canceling it, keeping its words, and starts the new one. `voice.list {provider}` is answered by that provider's driver: an id no driver answers is refused `provider.notFound`, a provider without a spoken call `provider.capability.unsupported` with `leg` `voiceCall`, and a list call the provider fails `provider.unavailable` with its own words.
@@ -46,22 +46,26 @@ interface VoiceState {
   sessionId: SessionId | null;
 }
 
+interface VoiceOperation {
+  operationId: string; // UUID
+}
+
 // Dictation, on a Claude Code session. The request carries no mode: hold or tap is the window's,
 // read from the machine's settings file, and the socket runs the same in both.
-interface VoiceDictationStartRequest {
+interface VoiceDictationStartRequest extends VoiceOperation {
   sessionId: SessionId;
 }
 // One frame of the recording's audio: 16 kHz 16-bit mono PCM, at most 100 ms (3,200 bytes) and whole
 // 16-bit samples, sent as a `Bytes<2, 3200>` attachment beside the JSON. 600 frames a minute, about
-// 32 KB a second. `sequenceNumber` counts the recording's frames from 0. The recording is bound to its
-// session, not to the connection that started it, so after a reconnect the window's writes continue the
-// same recording, and a frame whose number the service already holds is dropped.
-interface VoiceDictationWriteRequest {
+// 32 KB a second. `sequenceNumber` counts the recording's frames from 0. After reconnecting, the
+// window uses the same operation id and repeats any unacknowledged frame. The service drops a
+// frame whose number it already holds.
+interface VoiceDictationWriteRequest extends VoiceOperation {
   sequenceNumber: number;
   audio: Uint8Array;
 }
 // Ends the recording. `cancel: true` is Escape's: the recording is dropped and its words with it.
-interface VoiceDictationStopRequest {
+interface VoiceDictationStopRequest extends VoiceOperation {
   cancel: boolean;
 }
 // One push of the dictation stream. The speech service's in-progress words replace `inProgress`,
@@ -91,14 +95,14 @@ type VoiceDictationFailure =
 // A Codex call, started at the first hold or tap of Space once voice is on there. The daemon passes
 // the offer in `thread/realtime/start` with the voice picked in the machine's settings file, where
 // one is picked, and the session's earlier spoken exchange, and returns Codex's answer.
-interface VoiceCallStartRequest {
+interface VoiceCallStartRequest extends VoiceOperation {
   sessionId: SessionId;
   offerSdp: string; // non-empty
 }
 interface VoiceCallStartResponse {
   answerSdp: string; // non-empty
 }
-// `voice.call.stop` takes `EmptyPayload`, sent once the window has closed the call: when voice
+// `voice.call.stop` takes `VoiceOperation`, sent once the window has closed the call when voice
 // is turned off or moves to another session.
 // One push of the call stream: the call started; the words the call hears from the person as they
 // arrive, then settled; the voice's reply, settled; the call ended, with its cause.

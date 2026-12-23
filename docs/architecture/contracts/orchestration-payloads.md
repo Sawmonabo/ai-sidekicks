@@ -29,7 +29,7 @@ type InterruptReason = "stepLimit" | "spendLimit" | "workflowPhaseCanceled" | "d
 // agent.run.queued's `resolvedAgent` (AgentRunQueuedPayload below).
 type OrchestrationRunTarget =
   | { targetAgentId: AgentId } // must resolve in the agents projection (agent.notFound)
-  | { targetDefinitionId: AgentDefinitionId }; // resolved at the queue insert (agent.definition.notFound / agent.definition.resolutionRefused)
+  | { targetDefinitionId: AgentDefinitionId; binding?: AgentBindingOverrides };
 type AgentRunCreateRequest = OrchestrationRunTarget & {
   sessionId: SessionId;
   content: string; // opening instruction recorded with the helper's run and queue item
@@ -88,7 +88,7 @@ interface ChildRunHead {
     failureCause?: object; // the cause agent.run.failed recorded, tagged by `cause`; a provider's own helper whose lead's process ended reads `leadProcessEnded`
     providerFailureDetail?: string; // the provider's own words, where it sent them
   } | null; // null unless it failed
-  ancestry: AgentTreeMember[]; // from the lead down to this child's parent
+  ancestry: AgentTreeMember[]; // the agents above this child, empty for a step directly under a workflow run
 }
 // What one tool call does and to what, which its driver reads from the call's own input and
 // records on its `agent.toolCall.invoked` row, and on its `agent.toolCall.completed` row only where
@@ -141,6 +141,17 @@ interface AgentChildRunLinkListResponse {
   // The Sidekicks badge's figures — children running now, children dispatched in all, and children
   // waiting on an approval — supplied by the daemon because the screen may hold only part of the list.
   counts: { live: number; total: number; waiting: number };
+  // Interruption and exchange rows with live descendants, in event order. A descendant belongs
+  // to the turn that dispatched its branch even when the first run of that branch has ended.
+  interruptedTurns: Array<{ rowId: string; live: number }>;
+  // The stopped working line while the session still has running children.
+  interruptedLead?: {
+    runId: RunId;
+    startedAt: string;
+    interruptedAt: string;
+    tokensReceived: number;
+    activity?: ToolCallAction;
+  };
   rejectedCreates: Array<{
     parentRunId: RunId;
     targetAgentId?: AgentId;

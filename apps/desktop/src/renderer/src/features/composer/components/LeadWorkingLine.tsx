@@ -3,8 +3,7 @@ import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/Rele
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
-import { childActivityWords } from "#renderer/lib/child-run-words.js";
-import { isRunSettled } from "#renderer/lib/run-state.js";
+import { childActivityWords, runningChildrenWords } from "#renderer/lib/child-run-words.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -67,52 +66,50 @@ export function LeadWorkingLine(
     createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
   );
   const children = usePushDrivenRead(links);
-  const liveChildren =
-    children.kind === "loaded"
-      ? children.value.children.filter((link) => !isRunSettled(link.state)).length
-      : 0;
+  const liveChildren = children.kind === "loaded" ? children.value.counts.live : 0;
+  const frozen =
+    run === undefined && children.kind === "loaded" ? children.value.interruptedLead : undefined;
+  // Keep the same run mounted while the tree catches up to its interruption.
   const stopped =
-    run === undefined && liveChildren > 0 && target.agentId !== undefined
+    run === undefined && frozen === undefined && liveChildren > 0 && target.agentId !== undefined
       ? runForControls(resolveAddressedRun(runs, target.agentId, true))
       : undefined;
-  const shown = run ?? stopped;
+  const shown =
+    run ?? stopped ?? (frozen && { runId: frozen.runId, state: "interrupted" as const });
   const body = shown === undefined ? undefined : runs[shown.runId]?.body;
   const everything = useInterruptEverything(
     bridge,
     sessionStore,
     run !== undefined || liveChildren > 0,
   );
-  const background =
-    children.kind === "loaded"
-      ? children.value.children.filter(
-          (link) =>
-            link.kind === "providerChild" && link.isInBackground && !isRunSettled(link.state),
-        ).length
-      : 0;
   const rows = useContext(RunningCommandsContext)?.rows;
   const running = rows?.findLast(
     ({ command }) => command.runId === run?.runId && command.waitingInForeground,
   );
   const [failure, setFailure] = useState<Refusal>();
   const step = useSessionStore(sessionStore, (state) =>
-    shown === undefined
+    shown === undefined || frozen !== undefined
       ? undefined
       : selectTranscript(state).findLast(
           (event) =>
-            event.kind === "agent.toolCall.invoked" && event.payload?.["runId"] === shown.runId,
+            (event.kind === "agent.turn.started" || event.kind === "agent.toolCall.invoked") &&
+            event.payload?.["runId"] === shown.runId,
         ),
   );
-  const action = step === undefined ? undefined : payloadOf(step, "agent.toolCall.invoked")?.action;
+  const action =
+    step?.kind === "agent.toolCall.invoked"
+      ? payloadOf(step, "agent.toolCall.invoked")?.action
+      : frozen?.activity;
   const words = childActivityWords(action ?? null);
   const activity = compacting
     ? "Compacting…"
-    : run === undefined
-      ? words
-      : run.state === "starting" || run.state === "queued"
+    : shown === undefined
+      ? undefined
+      : shown.state === "starting" || shown.state === "queued"
         ? "Sending…"
-        : run.state === "waitingForApproval"
+        : shown.state === "waitingForApproval"
           ? "Waiting for approval"
-          : run.state === "waitingForInput"
+          : shown.state === "waitingForInput"
             ? "Waiting for an answer"
             : running !== undefined
               ? "Running " + running.command.name
@@ -124,7 +121,6 @@ export function LeadWorkingLine(
     question === undefined &&
     update === undefined &&
     warnings.length === 0 &&
-    run === undefined &&
     activity === undefined &&
     liveChildren === 0 &&
     failure === undefined &&
@@ -153,13 +149,13 @@ export function LeadWorkingLine(
         state={shown?.state}
         activity={activity}
         turnId={readWireString(body?.["providerTurnId"])}
-        startedAt={readWireString(body?.["turnStartedAt"])}
+        startedAt={frozen?.startedAt ?? readWireString(body?.["turnStartedAt"])}
+        stoppedAt={frozen?.interruptedAt ?? readWireString(body?.["stateChangedAt"])}
+        tokensReceived={frozen?.tokensReceived}
       >
         {run === undefined && liveChildren > 0 ? (
           <>
-            <span>
-              {liveChildren} {liveChildren === 1 ? "sidekick" : "sidekicks"} still running
-            </span>
+            <span>{runningChildrenWords(liveChildren)}</span>
             <button
               className="meridian-running-list__action"
               type="button"
@@ -175,20 +171,7 @@ export function LeadWorkingLine(
               Interrupt everything
             </button>
           </>
-        ) : background === 0 ? null : (
-          <button
-            className="meridian-running-list__action"
-            type="button"
-            onClick={() =>
-              props.frameStore.paneOpenRequests.request({
-                sessionId: sessionStore.sessionId,
-                address: { kind: "agents" },
-              })
-            }
-          >
-            {background} in background
-          </button>
-        )}
+        ) : null}
         {runControlCommandRows(run).map((row) => {
           const interrupt = row.control === "interrupt";
           return (

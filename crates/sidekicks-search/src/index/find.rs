@@ -73,10 +73,20 @@ pub(crate) fn find_in_session(
 /// Where the query's phrases match in `text`, in order: each token a phrase occurrence covers, in
 /// UTF-16 code units, once however many phrases cover it.
 pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
+    marked_tokens(text, query, false)
+}
+
+/// Whether one complete line contains every query phrase, using the index's token rules.
+pub fn matches_query(text: &str, query: &SearchQuery) -> bool {
+    !marked_tokens(text, query, true).is_empty()
+}
+
+fn marked_tokens(text: &str, query: &SearchQuery, require_all: bool) -> Vec<MatchRange> {
     let phrases = query_phrases(query);
     let tokens = tokenize(text);
     let mut marked = vec![false; tokens.len()];
     for phrase in &phrases {
+        let mut found = false;
         let width = phrase.parts.len();
         for start in 0..tokens.len() {
             let first_position = tokens[start].position;
@@ -89,8 +99,12 @@ pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
                 })
             });
             if occurs {
+                found = true;
                 marked[start..start + width].fill(true);
             }
+        }
+        if require_all && !found {
+            return Vec::new();
         }
     }
     tokens

@@ -13,12 +13,9 @@ interface SessionCreateRequest {
   // Where the new session works, bound in this same call, so no session exists unbound and its shape is
   // known from its first record.
   binding: SessionBinding;
-  // The lead spelled out: its driver, model and effort, and its output speed where one was picked,
-  // as the app chose them for a new session. A create names this, `leadDefinitionId`, or both;
-  // beside a definition, it is the binding the definition runs on. It names no account: the daemon
-  // resolves it.
-  // Keep a chosen window with the binding. The provider resolves it at startup.
-  lead?: SessionLead;
+  // Without a definition, supply a complete SessionLead. The daemon chooses the current account.
+  // With a definition, supply only the settings to change in its selected binding.
+  lead?: SessionLead | AgentBindingOverrides;
   // A draft can choose either control. Activation takes each missing value from the provider.
   // The service records these choices with the key while the project is still cloning.
   permissionLevel?: PermissionLevel;
@@ -114,6 +111,8 @@ interface SessionReadResponse {
     actor?: string; // who the run's first event naming anyone names, as a window's run facts say
     admittedProviderAccountId: ProviderAccountId; // the account its `agent.run.queued` admitted it under
     touchedAt: string; // ISO 8601: when the run's newest `runLifecycle` event occurred
+    turnStartedAt?: string; // start of this turn
+    pausedAt?: string; // when the current pause froze the clock
   }>;
   // Keep these events outside the window, in stream order, advancing by subject and kind.
   // For live runs keep the latest measured usage.contextWindow.updated (both counts, positive
@@ -695,6 +694,7 @@ interface SessionFileSearchResponse {
 interface TranscriptSearchRequest {
   sessionId: SessionId;
   query: string;
+  numberLocale?: string; // the locale used for counts in this conversation
   order: "newestFirst" | "oldestFirst";
   afterCursor?: EventCursor;
   beforeCursor?: EventCursor;
@@ -881,7 +881,7 @@ The console's `session.*` operations beyond the [Plan-005](../../plans/005-local
 
 `session.goal.update` and `session.goal.clear` are registered in orchestration-payloads.md §Plan-013's method registry, where the goal's delivery contract lives, and are listed here only so the console's session surface reads whole in one place.
 
-**Every search read goes over one index.** The palette's search box and a session's own find box are answered by ONE daemon search over session titles, message text, tool calls, session group names and tags, so the find box counts tool rows through it: `session.search`, the cross-session form, returns hits grouped by session, each hit carrying its own message anchor, in the index's own ranked order with no cap; `transcript.search`, the single-session form, pages that session's hits in either direction and counts matching rows inside the requested bounds, so the find box counts the whole session and loads the history a hit sits in only when the person steps to it. The single-session form includes reasoning and persisted system messages. A streamed reply counts once, at its first readable piece. Both shapes are in the §Plan-001 block above. `transcript.search` sits in the `transcript` namespace with the session's other row reads and is registered in [§Transcript Method-Name Registry](./transcript-payloads.md#transcript-method-name-registry). The renderer walks no rows it does not hold, which is the whole reason the read is daemon-side. The index behind both is the daemon's own full-text index on Tantivy over session titles, message text, tool calls, session group names and tags, fed from the daemon's SQLite database through an outbox ([ADR-041](../../decisions/041-session-search-on-tantivy.md), [Session Search Index Tables §Session Search Index](../schemas/local-sqlite-session-search-tables.md#session-search-index)).
+**Every search read goes over one index.** The palette's search box and a session's own find box are answered by ONE daemon search over session titles, message text, tool calls, session group names and tags, so the find box counts tool rows through it: `session.search`, the cross-session form, returns hits grouped by session, each hit carrying its own message anchor, in the index's own ranked order with no cap; `transcript.search`, the single-session form, pages that session's hits in either direction and counts matching rows inside the requested bounds, so the find box counts the whole session and loads the history a hit sits in only when the person steps to it. The single-session form includes reasoning and persisted system messages. Before counting and paging, the daemon checks interruption text against the live agent tree and writes counts in the reader's number locale. It uses ICU decimal formatting for the same grouping as the desktop and uses the same Unicode mark classes for indexing and highlighting so that marks that spell sounds stay in their words. A streamed reply counts once, at its first readable piece. Both shapes are in the §Plan-001 block above. `transcript.search` sits in the `transcript` namespace with the session's other row reads and is registered in [§Transcript Method-Name Registry](./transcript-payloads.md#transcript-method-name-registry). The renderer walks no rows it does not hold, which is the whole reason the read is daemon-side. The index behind both is the daemon's own full-text index on Tantivy over session titles, message text, tool calls, session group names and tags, fed from the daemon's SQLite database through an outbox ([ADR-041](../../decisions/041-session-search-on-tantivy.md), [Session Search Index Tables §Session Search Index](../schemas/local-sqlite-session-search-tables.md#session-search-index)).
 
 **A session's address mints no read.** The addresses another session writes to when it messages this one ride `SessionRecord` above as `addresses`, one `{place?, address}` per place where Claude Code is installed, the session's own place first, because the one surface that shows it — the inspector's `Copy address` — already reads that record, and a second verb would be a second source for one fact. Each is an inbox the daemon holds for the session, present for the session's whole life. The two operations two sessions actually talk through are tools the daemon serves to the providers and are registered in orchestration-payloads.md §Plan-013's registry note, not here.
 

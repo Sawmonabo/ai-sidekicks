@@ -148,6 +148,7 @@ impl From<LiveIndexSearchError<TranscriptSearchError>> for HandlerError {
             )) => unresolvable.into(),
             LiveIndexSearchError::Search(
                 fault @ (TranscriptSearchError::Database(_)
+                | TranscriptSearchError::Tree(_)
                 | TranscriptSearchError::Index(_)
                 | TranscriptSearchError::HitPosition(_)
                 | TranscriptSearchError::HitRowId(_)),

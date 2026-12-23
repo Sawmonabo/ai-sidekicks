@@ -23,7 +23,7 @@ mod version;
 mod view;
 
 pub use self::engine::SearchIndex;
-pub use self::find::mark_matches;
+pub use self::find::{mark_matches, matches_query};
 pub use self::long_row::documents::{LongRowDocument, LongRowDocuments};
 pub use self::tokenizer::{find_page_end, find_tail_start};
 pub use self::view::HeldSearch;

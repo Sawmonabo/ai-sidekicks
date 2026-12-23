@@ -1,4 +1,8 @@
-import type { AgentListedProviderBinding } from "@ai-sidekicks/contracts/agent/definition";
+import {
+  INHERIT_MODEL,
+  type AgentListedProviderBinding,
+} from "@ai-sidekicks/contracts/agent/definition";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { AxisCombobox } from "#renderer/components/AxisField/AxisCombobox.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -18,6 +22,7 @@ import { emptyBinding, type DefinitionDraft } from "../draft.js";
 export function ProviderBindings(props: {
   readonly reading: BindingCatalog;
   readonly bindings: DefinitionDraft["bindings"];
+  readonly nativeProvider: ProviderId | undefined;
   readonly onChange: ((bindings: DefinitionDraft["bindings"]) => void) | undefined;
 }): React.JSX.Element {
   const { reading, bindings, onChange } = props;
@@ -39,8 +44,33 @@ export function ProviderBindings(props: {
       )}
       {bindings.map((binding, index) => {
         const choices = sections.filter(
-          (section) => section.provider === binding?.providerName || free.includes(section),
+          (section) =>
+            index === 0 ||
+            binding?.unsupportedProviderName !== undefined ||
+            section.provider === binding?.providerName ||
+            free.includes(section),
         );
+        function choose(provider: ProviderId): void {
+          if (onChange === undefined || provider === binding?.providerName) return;
+          const oldIndex = bindings.findIndex((row) => row?.providerName === provider);
+          const existing = bindings[oldIndex];
+          if (existing == null) {
+            onChange(bindings.with(index, emptyBinding(provider)));
+          } else if (binding?.unsupportedProviderName !== undefined) {
+            if (oldIndex === 0) {
+              // Choosing the existing default for an override leaves one binding.
+              onChange(bindings.filter((_, at) => at !== index));
+              return;
+            }
+            // A provider already set up here keeps its account and effort when promoted.
+            const { largerWindow: _previous, ...rest } = existing;
+            onChange(
+              bindings.with(index, { ...rest, modelId: "" }).filter((_, at) => at !== oldIndex),
+            );
+          } else {
+            onChange(bindings.with(oldIndex, binding).with(index, existing));
+          }
+        }
         const change =
           onChange === undefined
             ? undefined
@@ -68,12 +98,12 @@ export function ProviderBindings(props: {
                 </span>
                 {change !== undefined && (
                   <div className="meridian-agent-inline">
-                    {free.map((section) => (
+                    {choices.map((section) => (
                       <button
                         type="button"
                         key={section.provider}
                         className="meridian-link-button"
-                        onClick={() => change(emptyBinding(section.provider))}
+                        onClick={() => choose(section.provider)}
                       >
                         Use {section.name}
                       </button>
@@ -97,15 +127,19 @@ export function ProviderBindings(props: {
                     value={binding?.providerName}
                     onValueChange={(id) => {
                       const section = choices.find((choice) => choice.provider === id);
-                      if (section !== undefined && section.provider !== binding?.providerName)
-                        change(emptyBinding(section.provider));
+                      if (section !== undefined) choose(section.provider);
                     }}
                   />
                 )}
                 {binding === null ? (
                   <span className="meridian-agent-note">Choose a provider first</span>
                 ) : (
-                  <BindingAxes binding={binding} reading={reading} change={change} />
+                  <BindingAxes
+                    binding={binding}
+                    reading={reading}
+                    change={change}
+                    canInherit={props.nativeProvider === binding.providerName}
+                  />
                 )}
               </div>
             )}
@@ -134,8 +168,10 @@ export function BindingAxes({
   binding,
   reading,
   change,
+  canInherit = false,
 }: {
   readonly binding: Extract<AgentListedProviderBinding, { providerName: string }>;
+  readonly canInherit?: boolean;
   readonly reading: BindingCatalog;
   readonly change: ((binding: AgentListedProviderBinding) => void) | undefined;
 }): React.JSX.Element {
@@ -143,14 +179,18 @@ export function BindingAxes({
   const { providerName, modelId, largerWindow, effort, providerAccountId } = binding;
   const report = catalog?.models.providers.find((entry) => entry.providerName === providerName);
   const models = catalog === undefined ? [] : modelsFor(catalog, providerName);
-  const current = modelForBinding(catalog, providerName, modelId, largerWindow);
+  const inherited = canInherit && modelId === INHERIT_MODEL;
+  const current = inherited
+    ? models.find((model) => model.isDefault)
+    : modelForBinding(catalog, providerName, modelId, largerWindow);
   const ids = models.map((model) => modelKeyOf(providerName, model.id, model.largerWindow));
   const levels = current?.effortLevels ?? [];
   const accounts = reading.accounts?.filter((account) => account.provider === providerName) ?? [];
   const account = accounts.find((row) => row.accountId === providerAccountId);
   const unknownAccount =
     providerAccountId !== null && reading.accounts !== undefined && account === undefined;
-  const missing = report?.models !== undefined && modelId !== "" && current === undefined;
+  const missing =
+    !inherited && report?.models !== undefined && modelId !== "" && current === undefined;
   const fallbackAccount =
     providerAccountId === null
       ? "Default"
@@ -158,7 +198,9 @@ export function BindingAxes({
   if (change === undefined)
     return (
       <>
-        <span>Model · {current === undefined ? modelId : modelLabel(current)}</span>
+        <span>
+          Model · {inherited ? "Default" : current === undefined ? modelId : modelLabel(current)}
+        </span>
         <span>Effort · {effort === null ? "Default" : effortWord(effort)}</span>
         <span>Account · {fallbackAccount}</span>
       </>
@@ -172,27 +214,34 @@ export function BindingAxes({
         />
       ) : models.length === 0 ? (
         <span>
-          {modelId || "Model"}
+          {inherited ? "Default" : modelId || "Model"}
           {catalog !== undefined && " · No models available"}
         </span>
       ) : (
         <AxisCombobox
           label="Model"
-          options={ids}
+          options={canInherit ? ["", ...ids] : ids}
           value={
-            current === undefined
-              ? undefined
-              : modelKeyOf(providerName, current.id, current.largerWindow)
+            inherited
+              ? ""
+              : current === undefined
+                ? undefined
+                : modelKeyOf(providerName, current.id, current.largerWindow)
           }
           labelOf={(id) => {
+            if (id === "") return "Default";
             const model = models[ids.indexOf(id)];
             return model === undefined ? "" : modelLabel(model);
           }}
           advisory={missing ? `${modelId} is no longer available` : undefined}
           onValueChange={(id) => {
-            const model = id === undefined ? undefined : models[ids.indexOf(id)];
-            if (model === undefined || model === current) return;
             const { largerWindow: _previous, ...rest } = binding;
+            if (canInherit && id === "") {
+              change({ ...rest, modelId: INHERIT_MODEL });
+              return;
+            }
+            const model = id === undefined ? undefined : models[ids.indexOf(id)];
+            if (model === undefined || (!inherited && model === current)) return;
             change({
               ...rest,
               modelId: model.id,
@@ -201,6 +250,27 @@ export function BindingAxes({
                 : {}),
             });
           }}
+        />
+      )}
+      {reading.accounts !== undefined && (
+        <AxisCombobox
+          label="Account"
+          options={["", ...accounts.map((row) => row.accountId)]}
+          value={providerAccountId ?? ""}
+          labelOf={(id) => {
+            if (!id) return "Default";
+            const selected = accounts.find((row) => row.accountId === id);
+            return selected === undefined
+              ? "Removed account"
+              : selected.label + (selected.isDefault ? " · Default" : "");
+          }}
+          advisory={unknownAccount ? "This account is no longer available" : undefined}
+          onValueChange={(id) =>
+            change({
+              ...binding,
+              providerAccountId: accounts.find((row) => row.accountId === id)?.accountId ?? null,
+            })
+          }
         />
       )}
       {levels.length > 0 && (
@@ -226,27 +296,6 @@ export function BindingAxes({
             Use default
           </button>
         </span>
-      )}
-      {reading.accounts !== undefined && (
-        <AxisCombobox
-          label="Account"
-          options={["", ...accounts.map((row) => row.accountId)]}
-          value={providerAccountId ?? ""}
-          labelOf={(id) => {
-            if (!id) return "Default";
-            const selected = accounts.find((row) => row.accountId === id);
-            return selected === undefined
-              ? "Removed account"
-              : selected.label + (selected.isDefault ? " · Default" : "");
-          }}
-          advisory={unknownAccount ? "This account is no longer available" : undefined}
-          onValueChange={(id) =>
-            change({
-              ...binding,
-              providerAccountId: accounts.find((row) => row.accountId === id)?.accountId ?? null,
-            })
-          }
-        />
       )}
     </>
   );

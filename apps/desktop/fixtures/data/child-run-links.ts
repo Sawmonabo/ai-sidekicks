@@ -11,6 +11,7 @@ export const NO_CHILD_RUN_LINKS_REPLY: ScenarioReply = {
   result: {
     children: [],
     counts: { live: 0, total: 0, waiting: 0 },
+    interruptedTurns: [],
     rejectedCreates: [],
   } satisfies AgentChildRunLinkListResponse,
 };

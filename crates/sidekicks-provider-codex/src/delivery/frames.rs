@@ -182,8 +182,7 @@ pub(crate) struct CodexTurnMove {
     pub(crate) run_id: RunId,
     /// How the turn's run stood when the frame arrived.
     pub(crate) ending: CodexTurnEnding,
-    /// The end the run engine records for a turn whose end moves no run: a paused or retried
-    /// turn's; `None` for an end the run's own move or its interrupt records.
+    /// The end to record separately when an interrupt, pause or retry owns the run's move.
     pub(crate) turn_end: Option<ProviderTurnEnd>,
 }
 
