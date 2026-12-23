@@ -186,14 +186,8 @@ mod tests {
                 expected_revision + 1
             );
             assert_eq!(read["session"]["place"], json!({ "distro": "Ubuntu" }));
-            assert_eq!(
-                read["session"]["addresses"][0]["place"],
-                json!({ "distro": "Ubuntu" })
-            );
-            let address = read["session"]["addresses"][0]["address"]
-                .as_str()
-                .expect("an address is text");
-            assert!(address.starts_with("/tmp/cc-socks/"), "{address}");
+            // Neither the session's distribution nor the native system has a listener.
+            assert_eq!(read["session"]["addresses"], json!([]));
         }
     }
 
@@ -301,10 +295,7 @@ mod tests {
         (builder.freeze(), session_id)
     }
 
-    /// The session inbox addresser of the first provider in the table whose sessions answer an
-    /// inbox, its driver built on the test driver services with the table's reserved names and
-    /// background work, which registers no session place, so each POSIX inbox sits in that
-    /// provider's default folder. Called on a tokio runtime, which the spawner thread starts on.
+    /// A registered inbox driver whose daemon services have yet to bind any listeners.
     fn session_inbox_addresser() -> Arc<dyn SessionInboxAddresser> {
         let services = DriverServices {
             reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),

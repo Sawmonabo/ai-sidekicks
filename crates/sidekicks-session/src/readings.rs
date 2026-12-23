@@ -109,6 +109,7 @@ pub struct OpenSessions {
 #[derive(Default)]
 struct OpenSessionsAndReleases {
     open: HashSet<SessionId>,
+    changes: Vec<Box<dyn Fn(SessionId) + Send + Sync>>,
     releases: Vec<Box<dyn Fn(SessionId) + Send + Sync>>,
 }
 
@@ -200,6 +201,22 @@ impl OpenSessions {
         }
     }
 
+    /// Snapshot the open sessions and follow subsequent changes without a gap. The callback
+    /// runs under the set's lock on the writer's pump and must defer work, including reads.
+    pub fn follow_lifetimes(
+        &self,
+        changed: impl Fn(SessionId) + Send + Sync + 'static,
+    ) -> Vec<SessionId> {
+        let mut held = write(&self.held);
+        held.changes.push(Box::new(changed));
+        held.open.iter().copied().collect()
+    }
+
+    /// Read the current lifetime after a deferred change, including any intervening close.
+    pub fn is_open(&self, session_id: SessionId) -> bool {
+        read(&self.held).open.contains(&session_id)
+    }
+
     /// Adds `release`, which lets go what one reading holds for a session as it closes; it runs
     /// under the set's lock, on the log writer's pump for a close, so it does only quick work.
     fn register_release(&self, release: impl Fn(SessionId) + Send + Sync + 'static) {
@@ -235,14 +252,23 @@ impl OpenSessions {
     }
 
     fn take_in(&self, session_id: SessionId) {
-        write(&self.held).open.insert(session_id);
+        let mut held = write(&self.held);
+        if held.open.insert(session_id) {
+            for changed in &held.changes {
+                changed(session_id);
+            }
+        }
     }
 
     // Lets `session_id` go and every reading let go what it holds for it, under the lock every
     // publish shares, so nothing published for it afterwards is held.
     fn close(&self, session_id: SessionId) {
         let mut held = write(&self.held);
-        held.open.remove(&session_id);
+        if held.open.remove(&session_id) {
+            for changed in &held.changes {
+                changed(session_id);
+            }
+        }
         for release in &held.releases {
             release(session_id);
         }

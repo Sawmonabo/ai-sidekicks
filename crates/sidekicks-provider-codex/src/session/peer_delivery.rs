@@ -513,7 +513,7 @@ pub(crate) fn compose_codex_message(
     moment: CodexArrivalMoment,
 ) -> MessageContent {
     let name = &message.sender_name;
-    let sender = message.sender_session_id;
+    let sender = message.sender.session_id();
     let text = match &message.kind {
         SessionMessageKind::Message { body, .. } => compose_codex_arrival_text(
             name,
@@ -521,9 +521,13 @@ pub(crate) fn compose_codex_message(
             &message_with_files(body, &message.attachments),
             moment,
         ),
-        SessionMessageKind::Answer { body } => compose_codex_answer_text(name, sender, body),
+        SessionMessageKind::Answer { body } => {
+            compose_codex_answer_text(name, sender.expect("an answer names its session"), body)
+        }
         SessionMessageKind::TaskResult { body } => body.clone(),
-        SessionMessageKind::WakeUp(end) => compose_codex_wake_up_text(name, sender, end),
+        SessionMessageKind::WakeUp(end) => {
+            compose_codex_wake_up_text(name, sender.expect("a wait names its session"), end)
+        }
         SessionMessageKind::Reminder {
             set_at,
             due_at,

@@ -10,7 +10,8 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::run_control::PauseRunParams;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
+    SessionMessageTarget,
 };
 use sidekicks_provider::driver::test_registry::{new_message_id, new_session_id};
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
@@ -110,7 +111,7 @@ fn delivery(session: &LiveCodexSession, message_id: QueueItemId) -> SessionMessa
     SessionMessageDelivery {
         target: SessionMessageTarget::Hosted(session.session_id),
         message_id,
-        sender_session_id: new_session_id(),
+        sender: SessionMessageSender::Session(new_session_id()),
         sender_name: "planner".to_owned(),
         attachments: Vec::new(),
         kind: SessionMessageKind::Message {

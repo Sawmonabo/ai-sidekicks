@@ -520,7 +520,7 @@ impl ClaudeSessionTask {
                     session_id,
                     to: &to,
                     senders: self.stream.turn_senders(),
-                    daemon_inbox: daemon_inbox.as_str(),
+                    daemon_inbox: daemon_inbox.as_ref().map(|address| address.as_str()),
                     agent_tree: services.agent_tree_lookup.port().cloned(),
                     directory: services.session_directory_lookup.port().cloned(),
                     registry: ClaudePeerRegistry::for_process(&services.sources, live),

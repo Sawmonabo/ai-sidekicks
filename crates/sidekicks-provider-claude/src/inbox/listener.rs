@@ -14,8 +14,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
     DaemonRunFolder, LocalSocketAddress, LocalSocketListener, SocketPathEntry, Spawner,
@@ -23,21 +25,25 @@ use sidekicks_platforms::{
     read_socket_path_entry,
 };
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+use sidekicks_provider::port::session_inbox_address::SessionInboxHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    SessionMessageReading, SessionMessageReadingPublisher,
+    SessionInboxRoute, SessionMessageReading, SessionMessageReadingPublisher,
 };
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_workspace::wsl::native_place;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf,
+};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::inbox::address::{fresh_process_socket, is_inbox_socket_name};
+use crate::inbox::address::{InboxPaths, fresh_process_socket, is_inbox_socket_name};
+use crate::inbox::binding::Binding;
 use crate::inbox::distribution::{self, Connection, DistributionInboxes, Listener, ProcessSocket};
 use crate::inbox::forward::{ClaudeInboxForwarding, ClaudeReceiptRoute};
-use crate::inbox::receipts::{ClaudeInboxReceipt, read_receipt, session_message_readings};
+use crate::inbox::receipts::{
+    ClaudeInboxReceipt, read_inbox_message, read_receipt, session_message_readings,
+};
 use crate::session::conversation_file::peer_replies::ClaudePeerReplies;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::idle_sleep::ClaudeIdleSleep;
@@ -63,7 +69,7 @@ const REFUSED_RECHECK_WAIT: Duration = Duration::from_millis(50);
 pub(crate) struct ClaudeSessionInboxes {
     /// The sent messages the hosted streams have yet to acknowledge.
     pub(super) hosted: Arc<crate::delivery::peer_arrival::ClaudeHostedMessages>,
-    addresser: Arc<dyn SessionInboxAddresser>,
+    addresser: Arc<dyn InboxPaths>,
     distributions: Option<Arc<DistributionInboxes>>,
     session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
     slots: ClaudeSessionSlots,
@@ -75,8 +81,8 @@ pub(crate) struct ClaudeSessionInboxes {
     // The reply waits of messages sent to terminal sessions, which their idle notices settle.
     peer_replies: Arc<ClaudePeerReplies>,
     // Bound once, so sessions starting together share one sweep and one bind.
-    daemon_inbox: tokio::sync::OnceCell<JoinHandle<()>>,
-    session_inboxes: Mutex<HashMap<SessionId, JoinHandle<()>>>,
+    daemon_inbox: tokio::sync::OnceCell<(FilesystemPath, JoinHandle<()>)>,
+    session_inboxes: Mutex<HashMap<SessionId, Binding>>,
 }
 
 /// Why a connection to a session's inbox reached no process of the session.
@@ -90,6 +96,29 @@ enum ClaudeInboxRefusal {
     NoProcessSocket,
 }
 
+impl SessionInboxHost for ClaudeSessionInboxes {
+    fn listen(
+        self: Arc<Self>,
+        session_id: SessionId,
+        place: Option<WslPlace>,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            if let Some(distributions) = &self.distributions {
+                distributions.bind(&self, session_id, place.as_ref());
+            }
+            // The binding reports a failed attempt and owns the retries.
+            let _attempt = self.bind_native(session_id).await;
+        })
+    }
+
+    fn release(&self, session_id: SessionId) {
+        lock(&self.session_inboxes).remove(&session_id);
+        if let Some(distributions) = &self.distributions {
+            distributions.release(session_id);
+        }
+    }
+}
+
 impl ClaudeSessionInboxes {
     /// The inboxes at the addresses `addresser` gives, waking a sleeping session through
     /// `session_wakes`, passing each connection to the process `slots` holds live, and publishing
@@ -97,7 +126,7 @@ impl ClaudeSessionInboxes {
     /// reply waits of messages sent to terminal sessions; a reading made before that is registered
     /// is dropped.
     pub(crate) fn new(
-        addresser: Arc<dyn SessionInboxAddresser>,
+        addresser: Arc<dyn InboxPaths>,
         distributions: Option<Arc<DistributionInboxes>>,
         session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
         slots: ClaudeSessionSlots,
@@ -122,35 +151,31 @@ impl ClaudeSessionInboxes {
         }
     }
 
-    /// Listens on the session's inbox, and the daemon's own once, unless it already listens; held
-    /// until the session's release. A failed bind is recorded and the session runs without an
-    /// inbox, as Claude Code runs where its own socket cannot be made.
-    pub(crate) async fn bind(self: &Arc<Self>, session_id: SessionId, place: Option<&WslPlace>) {
-        self.bind_native(session_id).await;
-        if let Some(distributions) = &self.distributions {
-            distributions.bind(self, session_id, place).await;
-        }
+    /// Wait for this address's first bind only. A failed bind is never a destination.
+    pub(super) async fn bind_native(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> io::Result<FilesystemPath> {
+        let ready = {
+            let mut sessions = lock(&self.session_inboxes);
+            if sessions.get(&session_id).is_none_or(Binding::is_finished) {
+                let binding =
+                    Binding::start(self, Some(session_id), None, move |owner| async move {
+                        owner.bind_daemon_inbox().await?;
+                        let address = owner.addresser.native_path(Some(&session_id));
+                        let listener = bind_inbox(Path::new(address.as_str())).await?;
+                        Ok((Listener::Native(listener), address))
+                    });
+                sessions.insert(session_id, binding);
+            }
+            sessions[&session_id].ready()
+        };
+        ready.await
     }
 
-    async fn bind_native(self: &Arc<Self>, session_id: SessionId) {
-        if lock(&self.session_inboxes).contains_key(&session_id) {
-            return;
-        }
-        if let Err(error) = self.bind_daemon_inbox().await {
-            record_inbox_failure(None, "binding the daemon's inbox", &error);
-            return;
-        }
-        let address = self.session_inbox_address(session_id);
-        let listener = match bind_inbox(Path::new(address.as_str())).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                record_inbox_failure(Some(session_id), "binding the session's inbox", &error);
-                return;
-            }
-        };
-        let serving =
-            tokio::spawn(self.serve_session(Listener::Native(listener), session_id, &address));
-        lock(&self.session_inboxes).insert(session_id, serving);
+    /// Read the actual bound address, which may differ from the current login environment.
+    pub(super) fn native_inbox(&self, session_id: &SessionId) -> Option<FilesystemPath> {
+        lock(&self.session_inboxes).get(session_id)?.address()
     }
 
     /// Starts one session's listener in the place that owns its address.
@@ -178,7 +203,7 @@ impl ClaudeSessionInboxes {
         let minted = if let Some((spawner, place)) = guest {
             ProcessSocket::in_guest(spawner, place).await
         } else {
-            let address = self.session_inbox_address(session_id);
+            let address = self.addresser.native_path(Some(&session_id));
             let folder = Path::new(address.as_str())
                 .parent()
                 .expect("an inbox address sits in a folder");
@@ -205,22 +230,31 @@ impl ClaudeSessionInboxes {
         }
     }
 
-    /// The daemon's own inbox, the address every message it delivers names as its `from`.
-    pub(crate) fn daemon_inbox_address(&self) -> FilesystemPath {
-        self.daemon_inbox_in(None)
+    /// The live receipt address in the process's own socket namespace.
+    pub(crate) fn daemon_inbox_in(&self, guest: Option<&WslPlace>) -> Option<FilesystemPath> {
+        match guest {
+            Some(place) => self.distributions.as_ref()?.address(place, None),
+            None => self
+                .daemon_inbox
+                .get()
+                .and_then(|(address, serving)| (!serving.is_finished()).then(|| address.clone())),
+        }
     }
 
-    /// The receipt address in the process's own socket namespace.
-    pub(crate) fn daemon_inbox_in(&self, guest: Option<&WslPlace>) -> FilesystemPath {
-        let place = guest.cloned().map(Place::Wsl).or_else(native_place);
-        self.addresser.daemon_inbox_address(place.as_ref())
-    }
-
-    /// The session's own inbox, which wakes the session where it sleeps and passes each frame to
-    /// its live process.
-    pub(crate) fn session_inbox_address(&self, session_id: SessionId) -> FilesystemPath {
-        self.addresser
-            .session_inbox_address(&session_id, native_place().as_ref())
+    async fn receipt_address(
+        self: &Arc<Self>,
+        guest: Option<&WslPlace>,
+    ) -> io::Result<FilesystemPath> {
+        match guest {
+            Some(place) => {
+                self.distributions
+                    .as_ref()
+                    .ok_or(io::ErrorKind::NotConnected)?
+                    .daemon_address(self, place)
+                    .await
+            }
+            None => self.bind_daemon_inbox().await,
+        }
     }
 
     /// The reply waits of messages sent to terminal sessions, for a send to await its reply.
@@ -228,26 +262,17 @@ impl ClaudeSessionInboxes {
         &self.peer_replies
     }
 
-    /// Stops listening on the session's inbox, which removes its socket, for the session's close
-    /// or delete.
-    pub(crate) fn release(&self, session_id: SessionId) {
+    /// Settle pending messages when this provider leaves, keeping the hosted address live.
+    pub(crate) fn settle(&self, session_id: SessionId) {
         self.hosted
             .settle(session_id, None, self.session_message_readings.port());
-        if let Some(serving) = lock(&self.session_inboxes).remove(&session_id) {
-            serving.abort();
-        }
-        if let Some(distributions) = &self.distributions {
-            distributions.release(session_id);
-        }
     }
 
     /// Stops listening on every inbox, the daemon's own included, for the driver's shutdown.
     pub(crate) fn release_all(&self) {
         self.peer_replies.release_all();
-        for (_, serving) in lock(&self.session_inboxes).drain() {
-            serving.abort();
-        }
-        if let Some(serving) = self.daemon_inbox.get() {
+        lock(&self.session_inboxes).clear();
+        if let Some((_, serving)) = self.daemon_inbox.get() {
             serving.abort();
         }
         if let Some(distributions) = &self.distributions {
@@ -257,10 +282,11 @@ impl ClaudeSessionInboxes {
 
     /// Listens on the daemon's inbox once; a bind running when another session's starts is waited
     /// for, and a failed one is left for the next session's to try again.
-    pub(crate) async fn bind_daemon_inbox(&self) -> io::Result<()> {
-        self.daemon_inbox
+    pub(crate) async fn bind_daemon_inbox(&self) -> io::Result<FilesystemPath> {
+        let (address, serving) = self
+            .daemon_inbox
             .get_or_try_init(|| async {
-                let address = self.daemon_inbox_address();
+                let address = self.addresser.native_path(None);
                 let path = Path::new(address.as_str());
                 if let Some(LocalSocketAddress::File(socket)) = local_socket_address(path)
                     && let Some(folder) = socket.parent()
@@ -269,10 +295,14 @@ impl ClaudeSessionInboxes {
                     record_inbox_failure(None, "removing the sockets a stopped run left", &error);
                 }
                 let listener = bind_inbox(path).await?;
-                Ok::<_, io::Error>(tokio::spawn(self.serve_daemon(Listener::Native(listener))))
+                let serving = tokio::spawn(self.serve_daemon(Listener::Native(listener)));
+                Ok::<_, io::Error>((address, serving))
             })
             .await?;
-        Ok(())
+        if serving.is_finished() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(address.clone())
     }
 
     /// Every daemon inbox shares the receipt routes for messages sent across places.
@@ -292,7 +322,7 @@ impl ClaudeSessionInboxes {
     // Carries one connection to the session's process, waking the session first where it sleeps;
     // a message the wake or the hand-off loses reads not delivered by its id.
     async fn carry(
-        &self,
+        self: &Arc<Self>,
         session_id: SessionId,
         session_inbox: &str,
         origin: Option<(Spawner, WslPlace)>,
@@ -312,45 +342,58 @@ impl ClaudeSessionInboxes {
         let (live, held_line) = if let Some(live) = awake {
             (live, None)
         } else {
-            let Some(first_line) = read_first_line(&mut from_sender).await? else {
-                return Ok(());
+            let router = self.session_message_readings.require_port()?;
+            let first_line = loop {
+                let Some(line) = read_first_line(&mut from_sender).await? else {
+                    return Ok(());
+                };
+                if let SessionInboxRoute::Forward = router.route_inbox(session_id, None).await? {
+                    break line;
+                }
+                if let Some(message) = read_inbox_message(&line, origin.is_some()) {
+                    // A translated frame can wait through a pause or a whole turn.
+                    drop(line);
+                    router.route_inbox(session_id, Some(message)).await?;
+                }
             };
             match self.wake_for_message(session_id).await {
                 Ok(live) => (live, Some(first_line)),
                 Err(error) => {
-                    self.publish_unhanded(&first_line);
+                    self.publish_unhanded(session_id, &first_line);
                     return Err(error);
                 }
             }
         };
-        let connected: Result<_, Box<dyn Error + Send + Sync>> = match &live.messaging_socket {
-            Some(process_socket) => process_socket.connect().await.map_err(Box::from),
-            None => Err(Box::from(ClaudeInboxRefusal::NoProcessSocket)),
-        };
-        let process = match connected {
+        let connected: Result<_, Box<dyn Error + Send + Sync>> = async {
+            let socket = live
+                .messaging_socket
+                .as_ref()
+                .ok_or(ClaudeInboxRefusal::NoProcessSocket)?;
+            let sender = self
+                .receipt_address(origin.as_ref().map(|(_, place)| place))
+                .await?;
+            let receiver = self.receipt_address(socket.place()).await?;
+            Ok((socket.connect().await?, sender, receiver))
+        }
+        .await;
+        let (process, sender, receiver) = match connected {
             Ok(process) => process,
             Err(error) => {
                 let lost = match held_line {
                     Some(line) => Some(line),
-                    None => read_first_line(&mut from_sender).await.ok().flatten(),
+                    None => read_first_line(&mut from_sender).await?,
                 };
                 if let Some(line) = lost {
-                    self.publish_unhanded(&line);
+                    self.publish_unhanded(session_id, &line);
                 }
                 return Err(error);
             }
         };
-        let sender = self.daemon_inbox_in(origin.as_ref().map(|(_, place)| place));
-        let receiver = self.daemon_inbox_in(
-            live.messaging_socket
-                .as_ref()
-                .and_then(ProcessSocket::place),
-        );
         let (mut from_process, mut to_process) = tokio::io::split(process);
         let inbound = async {
             let mut line = held_line.unwrap_or_default();
             loop {
-                if line.is_empty() && from_sender.read_until(b'\n', &mut line).await? == 0 {
+                if line.is_empty() && read_inbox_line(&mut from_sender, &mut line).await? == 0 {
                     break;
                 }
                 let text = line.strip_suffix(b"\n").unwrap_or(&line);
@@ -398,17 +441,36 @@ impl ClaudeSessionInboxes {
 
     // Reads the message the frame `line` carries as not delivered, the hand-off having lost it;
     // a line naming no message reads nothing.
-    fn publish_unhanded(&self, line: &[u8]) {
+    fn publish_unhanded(&self, session_id: SessionId, line: &[u8]) {
         let message_id = serde_json::from_slice::<serde_json::Value>(line)
             .ok()
             .and_then(|frame| frame.get("msg_id")?.as_str().map(str::to_owned));
         if let (Some(message_id), Some(publisher)) =
             (message_id, self.session_message_readings.port())
+            && self.hosted.forget_for(session_id, &message_id)
         {
-            self.hosted.forget(&message_id);
             publisher.publish(SessionMessageReading::NotDelivered { message_id });
         }
     }
+}
+
+// Allow the JSON message budget plus its newline. An extra payload byte closes this
+// connection without allocating for or draining the rest of the frame.
+async fn read_inbox_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let read = reader
+        .take(MAX_MESSAGE_BYTES as u64 + 1)
+        .read_until(b'\n', line)
+        .await?;
+    if read > MAX_MESSAGE_BYTES && !line.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the inbox frame exceeds the message byte limit",
+        ));
+    }
+    Ok(read)
 }
 
 // Reads the sender's first line within its bound; `None` where none came whole in time.
@@ -418,7 +480,7 @@ async fn read_first_line(
     let mut first_line = Vec::new();
     let Ok(read) = tokio::time::timeout(
         FIRST_LINE_LIMIT,
-        from_sender.read_until(b'\n', &mut first_line),
+        read_inbox_line(from_sender, &mut first_line),
     )
     .await
     else {
@@ -634,7 +696,7 @@ async fn pass_answers(
     let mut lines = BufReader::new(connection);
     let mut line = Vec::new();
     let mut is_unread_logged = false;
-    while lines.read_until(b'\n', &mut line).await? > 0 {
+    while read_inbox_line(&mut lines, &mut line).await? > 0 {
         let text = line.strip_suffix(b"\n").unwrap_or(&line);
         if let Some((route, mut answer)) = forwarding.route_answer(text) {
             answer.push(b'\n');
@@ -655,7 +717,7 @@ async fn pass_answers(
                     hosted.hold(orig_msg_id, status == "held");
                     false
                 }
-                ClaudeInboxReceipt::FarReply { .. } => false,
+                ClaudeInboxReceipt::FarReply(_) => false,
             };
             if !is_awaited_notice && let Some(publisher) = readings.port() {
                 for reading in session_message_readings(receipt) {

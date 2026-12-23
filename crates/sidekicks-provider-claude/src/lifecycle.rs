@@ -19,7 +19,6 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
-use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
 use sidekicks_provider::pricing::live::LivePricing;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::program_link_folder;
@@ -543,7 +542,7 @@ impl ClaudeDriver {
             );
             let slots = restarts.slots().clone();
             let inboxes = Arc::new(ClaudeSessionInboxes::new(
-                Arc::clone(&self.inbox_addresser) as Arc<dyn SessionInboxAddresser>,
+                Arc::clone(&self.inbox_addresser) as _,
                 self.inbox_addresser
                     .distributions
                     .clone()

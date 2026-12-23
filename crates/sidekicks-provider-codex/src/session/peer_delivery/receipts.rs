@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::session_messages::{SessionMessageDelivery, SessionMessageKind};
+use sidekicks_provider::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
+};
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageArrival, SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -80,11 +82,12 @@ impl CodexPeerMessages {
             return false;
         };
         let message_id = message_id.to_string();
+        let sender = message.sender.session_id();
         let (body, hop_chain) = match &message.kind {
             SessionMessageKind::Message {
                 body, hop_chain, ..
             } => {
-                if opens_turn {
+                if opens_turn && sender.is_some() {
                     lock(&self.turns).insert(
                         (session_id, run_id),
                         Reply {
@@ -97,7 +100,11 @@ impl CodexPeerMessages {
             }
             SessionMessageKind::Answer { body } => (body.clone(), Vec::new()),
             SessionMessageKind::WakeUp(end) => (
-                compose_codex_wake_up_text(&message.sender_name, message.sender_session_id, end),
+                compose_codex_wake_up_text(
+                    &message.sender_name,
+                    sender.expect("a wait names its session"),
+                    end,
+                ),
                 Vec::new(),
             ),
             SessionMessageKind::Reminder { .. } | SessionMessageKind::TaskResult { .. } => {
@@ -108,13 +115,20 @@ impl CodexPeerMessages {
                 return true;
             }
         };
+        let (from, sender_message_id) = match &message.sender {
+            SessionMessageSender::Session(_) => (&message.sender_name, &message_id),
+            SessionMessageSender::External {
+                address,
+                message_id,
+            } => (address, message_id),
+        };
         self.publish(SessionMessageReading::Arrived(SessionMessageArrival {
             session_id,
             run_id: Some(run_id),
-            sender_message_id: Some(message_id.clone()),
+            sender_message_id: Some(sender_message_id.clone()),
             message_id,
-            from: message.sender_name.clone(),
-            from_session: Some(message.sender_session_id.to_string()),
+            from: from.clone(),
+            from_session: sender.map(|id| id.to_string()),
             from_name: Some(message.sender_name.clone()),
             hop_chain,
             sender_process_id: None,

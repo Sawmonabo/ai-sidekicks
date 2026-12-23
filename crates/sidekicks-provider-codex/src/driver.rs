@@ -95,7 +95,7 @@ use sidekicks_provider::driver::task_list::{TaskListChange, ToolCallRecord};
 use sidekicks_provider::port::running_command_publisher::{
     RunningCommandParams, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
 };
-use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+use sidekicks_provider::port::session_inbox_address::SessionInboxProvider;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
@@ -112,6 +112,8 @@ use crate::pricing;
 
 /// The session options the Codex driver declares: none.
 const CODEX_SESSION_OPTIONS: &[ProviderSessionOption] = &[];
+
+impl SessionInboxProvider for CodexDriver {}
 
 impl ProviderDriver for CodexDriver {
     fn generation_limits(
@@ -770,12 +772,6 @@ impl ProviderDriver for CodexDriver {
         deadline: tokio::time::Instant,
     ) -> BoxFuture<'_, ()> {
         self.shutdown(intent, deadline).boxed()
-    }
-
-    // A Codex session takes a message through the daemon's own steer and turn start, never
-    // through an inbox of its own.
-    fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
-        None
     }
 
     fn deliver_session_message(

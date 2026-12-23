@@ -57,10 +57,44 @@ pub(super) struct SendMove {
 #[derive(Default)]
 pub(crate) struct SendStates {
     open: Mutex<HashMap<String, OpenSend>>,
+    inbox: Mutex<HashMap<String, InboxReceipt>>,
     chains: Mutex<HashMap<(SessionId, RunId), Vec<String>>>,
 }
 
+struct InboxReceipt {
+    target: SessionId,
+    outcome: oneshot::Sender<SessionMessageState>,
+}
+
+// Each listener keeps at most one frame per connection until acknowledgment. Closing that
+// listener cancels its connections and releases the entries even during a driver handoff.
+struct InboxWait<'a> {
+    states: &'a SendStates,
+    id: String,
+}
+
+impl Drop for InboxWait<'_> {
+    fn drop(&mut self) {
+        lock(&self.states.inbox).remove(&self.id);
+    }
+}
+
 impl SendStates {
+    /// Start listening before the handoff so an immediate echo or pause cannot be missed.
+    pub(super) fn watch_inbox(
+        &self,
+        target: SessionId,
+        id: String,
+    ) -> impl Future<Output = Result<SessionMessageState, oneshot::error::RecvError>> + '_ {
+        let (outcome, receipt) = oneshot::channel();
+        lock(&self.inbox).insert(id.clone(), InboxReceipt { target, outcome });
+        let wait = InboxWait { states: self, id };
+        async move {
+            let _wait = wait;
+            receipt.await
+        }
+    }
+
     /// Register before handing over to the provider, which can echo synchronously.
     pub(crate) fn open(&self, delivery: &SessionMessageDelivery, context: SendContext) -> bool {
         let mut open = self.lock();
@@ -227,7 +261,21 @@ impl SendStates {
             Reading::FarReply(_) => return None,
         };
         let mut open = self.lock();
-        let entry = open.get_mut(message_id)?;
+        let Some(entry) = open.get_mut(message_id) else {
+            drop(open);
+            if state != State::Held {
+                let mut inbox = lock(&self.inbox);
+                if let Reading::Arrived(arrival) = reading
+                    && inbox.get(message_id)?.target != arrival.session_id
+                {
+                    return None;
+                }
+                if let Some(receipt) = inbox.remove(message_id) {
+                    let _connection = receipt.outcome.send(state);
+                }
+            }
+            return None;
+        };
         if let Reading::Arrived(arrival) = reading
             && arrival.session_id != entry.context.target_session_id
         {

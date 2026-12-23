@@ -378,20 +378,6 @@ impl ClaudeSessionEstablishment {
             self.end_unadopted_live(&started, &live).await;
             return Err(ClaudeEstablishmentError::CommandChannel(error));
         }
-        // Bound while the claim holds the slot, so a close waits for it and releases the inbox
-        // after, and a message meanwhile waits for the process, never waking a closed session.
-        if sources.agent.is_none() {
-            self.task_services
-                .inboxes
-                .bind(
-                    session_id,
-                    live.spawn_bound_legs
-                        .guest
-                        .as_ref()
-                        .map(|guest| &guest.place),
-                )
-                .await;
-        }
         // Taken before the session goes live and kept through the start's report, so a
         // permissions send made once it is live reports its newer reading after this one.
         let turn = hold_claude_permission_sends(session_id).await;

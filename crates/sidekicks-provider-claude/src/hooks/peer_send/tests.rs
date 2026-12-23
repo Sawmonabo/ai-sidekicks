@@ -271,7 +271,7 @@ fn check(
         session_id: fixed_session_id(),
         to,
         senders,
-        daemon_inbox: DAEMON_INBOX,
+        daemon_inbox: Some(DAEMON_INBOX),
         agent_tree: helpers.map(|helpers| Arc::new(helpers) as Arc<dyn AgentTreeLookup>),
         directory,
         registry: ClaudePeerRegistry::Native {

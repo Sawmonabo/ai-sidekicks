@@ -4,7 +4,9 @@
 //! one sender drain into one turn as one frame under the last one's `uuid` and the first one's
 //! `msg_id`, so an arrival is keyed by the frame's `uuid`, never the sender's id.
 
-use sidekicks_provider::driver::session_messages::{SessionMessageDelivery, SessionMessageKind};
+use sidekicks_provider::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
+};
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_std::mutex_lock::lock;
 use std::collections::HashMap;
@@ -171,6 +173,11 @@ impl ClaudeHostedMessages {
         lock(&self.pending).remove(id);
     }
 
+    /// A failed forward names a peer-supplied id. Only the intended inbox can settle it.
+    pub(crate) fn forget_for(&self, session_id: SessionId, id: &str) -> bool {
+        take_for(&mut lock(&self.pending), session_id, id).is_some()
+    }
+
     /// Publishes the messages with no record at the end of the turn or at session close.
     pub(crate) fn settle(
         &self,
@@ -235,19 +242,27 @@ impl ClaudeHostedMessages {
         for id in ids {
             let mut item = arrival.clone();
             item.message_id.clone_from(&id);
-            if pending
-                .get(&id)
-                .is_some_and(|sent| sent.session_id == arrival.session_id)
-                && let Some(sent) = pending.remove(&id)
-            {
+            if let Some(sent) = take_for(&mut pending, arrival.session_id, &id) {
                 item.attachments = sent.delivery.attachments;
+                let answers = sent.delivery.sender.session_id().is_some();
+                if let SessionMessageSender::External {
+                    address,
+                    message_id,
+                } = sent.delivery.sender
+                {
+                    item.from = address;
+                    item.from_name = Some(sent.delivery.sender_name);
+                    item.from_session = None;
+                    item.sender_message_id = Some(message_id);
+                    item.sender_process_id = None;
+                }
                 match sent.delivery.kind {
                     SessionMessageKind::Message {
                         body, hop_chain, ..
                     } => {
                         item.body = Some(body);
                         item.hop_chain = hop_chain;
-                        if item.is_turn_start {
+                        if item.is_turn_start && answers {
                             turn.opening.push(id);
                         }
                     }
@@ -313,6 +328,13 @@ impl ClaudePeerTurn {
             });
         }
     }
+}
+
+fn take_for(pending: &mut HashMap<String, Sent>, session_id: SessionId, id: &str) -> Option<Sent> {
+    if pending.get(id)?.session_id != session_id {
+        return None;
+    }
+    pending.remove(id)
 }
 
 /// Publishes each arrival on the run that received it.

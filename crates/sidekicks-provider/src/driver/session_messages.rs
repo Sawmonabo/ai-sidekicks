@@ -19,6 +19,30 @@ use crate::driver::contract::error::DriverError;
 /// `jiff` `strftime` format.
 pub const PERSON_CLOCK_TIME_FORMAT: &str = "%-I:%M %p";
 
+/// A known session or a peer whose socket and message id are untrusted display metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionMessageSender {
+    /// A session resolved by the daemon.
+    Session(SessionId),
+    /// An external peer has no authenticated session identity or automatic reply route.
+    External {
+        /// The socket the peer named.
+        address: String,
+        /// The sender's own id, distinct from the daemon's delivery id.
+        message_id: String,
+    },
+}
+
+impl SessionMessageSender {
+    /// Only a known session can receive an automatic answer or be named by id.
+    pub fn session_id(&self) -> Option<SessionId> {
+        match self {
+            Self::Session(id) => Some(*id),
+            Self::External { .. } => None,
+        }
+    }
+}
+
 /// A text the daemon delivers into a session: another session's message, the wake-up of a wait,
 /// a reminder coming due, or the result of the session's own background call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,10 +52,9 @@ pub struct SessionMessageDelivery {
     /// The daemon's id for the delivery, a UUID it minted, which the provider carries back and
     /// every reading of it names.
     pub message_id: QueueItemId,
-    /// The session the text comes from: the sender, the awaited session, or for a reminder the
-    /// receiving session itself.
-    pub sender_session_id: SessionId,
-    /// That session's name.
+    /// Who sent the text, or for a reminder the receiving session itself.
+    pub sender: SessionMessageSender,
+    /// The sender's display name.
     pub sender_name: String,
     /// The receiver's readable copies in send order, opened by the model's own file tools.
     pub attachments: Vec<FilesystemPath>,

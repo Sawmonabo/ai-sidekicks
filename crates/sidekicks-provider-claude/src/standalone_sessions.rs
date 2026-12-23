@@ -309,8 +309,6 @@ fn read_activity(
 
 #[cfg(test)]
 mod tests {
-    mod queries;
-
     use std::collections::HashSet;
     use std::path::PathBuf;
 

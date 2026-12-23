@@ -9,12 +9,14 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::session_messages::{SessionMessageKind, SessionWaitEnd};
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryNotes, SessionMessageReading, SessionMessageReadingPublisher,
+    DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
+    SessionMessageReadingPublisher,
 };
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::messaging::reminders::SessionReminderStore;
 use sidekicks_session::messaging::waits::SessionWaitStore;
+use sidekicks_session::readings::OpenSessions;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::armed_instant::ArmedInstant;
@@ -33,6 +35,7 @@ use crate::orchestration::session_messages::states::{SendMove, SendStates};
 use crate::orchestration::session_messages::waits::PendingCalls;
 
 pub(crate) mod composer;
+mod inbox;
 pub(crate) mod interrupt;
 mod notes;
 pub(crate) mod paused;
@@ -51,6 +54,7 @@ pub(crate) struct SessionMessageService {
     pub(crate) appender: Arc<SessionEventAppender>,
     pub(crate) list_feed: Arc<SessionListFeed>,
     pub(crate) deliveries: KeyedLock<SessionId>,
+    open_sessions: Arc<OpenSessions>,
     pub(crate) interventions: Weak<InterventionService>,
     pub(crate) run_states: Arc<dyn RunStatePublisher>,
     pub(crate) stop: CancellationToken,
@@ -96,6 +100,7 @@ impl SessionMessageService {
             interventions: Arc::downgrade(&session.interventions),
             run_states: session.run_safety_holds.clone(),
             deliveries: KeyedLock::new(),
+            open_sessions: Arc::clone(&session.open_sessions),
             states: SendStates::default(),
             alarm: ArmedInstant::new(scheduler, "session reminders", "session reminders retry"),
             arming: Mutex::new(()),
@@ -112,6 +117,7 @@ impl SessionMessageService {
     pub(crate) async fn recover(
         self: &Arc<Self>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.restore_inboxes()?;
         self.recover_notes().await?;
         self.recover_waits().await?;
         self.recover_sends().await?;
@@ -183,6 +189,27 @@ impl SessionMessageService {
 }
 
 impl SessionMessageReadingPublisher for SessionMessageService {
+    fn route_inbox(
+        &self,
+        session_id: SessionId,
+        message: Option<SessionInboxMessage>,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<SessionInboxRoute, sidekicks_provider::driver::contract::error::DriverError>,
+    > {
+        Box::pin(async move {
+            self.stop
+                .run_until_cancelled(self.receive_inbox(session_id, message))
+                .await
+                .unwrap_or(Ok(SessionInboxRoute::Consumed))
+                .map_err(|error| {
+                    sidekicks_provider::driver::contract::error::DriverError::Internal(Box::new(
+                        error,
+                    ))
+                })
+        })
+    }
+
     fn has_notes(&self, session_id: SessionId) -> bool {
         self.notes.has(session_id)
     }

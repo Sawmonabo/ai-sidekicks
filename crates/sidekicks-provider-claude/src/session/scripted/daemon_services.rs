@@ -56,7 +56,8 @@ use sidekicks_provider::port::permission_ask::{
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::reviewer_denial::{ProviderReviewerDenial, ReviewerDenialPort};
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryNotes, SessionMessageReading, SessionMessageReadingPublisher,
+    DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
+    SessionMessageReadingPublisher,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_traces::ToolTraces;
@@ -278,6 +279,14 @@ impl MessageTakenListener for RecordingPorts {
 }
 
 impl SessionMessageReadingPublisher for RecordingPorts {
+    fn route_inbox(
+        &self,
+        _: SessionId,
+        _: Option<SessionInboxMessage>,
+    ) -> BoxFuture<'_, Result<SessionInboxRoute, DriverError>> {
+        Box::pin(async { Ok(SessionInboxRoute::Forward) })
+    }
+
     fn has_notes(&self, _session_id: SessionId) -> bool {
         false
     }

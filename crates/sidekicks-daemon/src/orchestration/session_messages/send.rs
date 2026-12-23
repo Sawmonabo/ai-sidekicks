@@ -18,7 +18,8 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::{ProviderAttachment, compose_attachment_text};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
+    SessionMessageTarget,
 };
 
 use super::SessionMessageService;
@@ -290,7 +291,7 @@ impl SessionMessageService {
             SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(key.0),
                 message_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted message id"),
-                sender_session_id: source,
+                sender: SessionMessageSender::Session(source),
                 sender_name: name,
                 attachments: Vec::new(),
                 kind: SessionMessageKind::Answer { body },
@@ -315,7 +316,7 @@ impl SessionMessageService {
                 SessionMessageTarget::Hosted(context.target_session_id)
             },
             sender_name: context.sender_name.clone(),
-            sender_session_id: context.sender_session_id,
+            sender: SessionMessageSender::Session(context.sender_session_id),
             kind,
             attachments,
         };

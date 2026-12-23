@@ -91,7 +91,6 @@ use crate::driver::task_list::{TaskListChange, ToolCallRecord};
 use crate::port::running_command_publisher::{
     RunningCommandParams, StopCommandParams, WriteCommandInputParams,
 };
-use crate::port::session_inbox_address::SessionInboxAddresser;
 use crate::pricing::receiver::TelemetryExportReader;
 use crate::pricing::rule::RequestPricer;
 
@@ -116,6 +115,7 @@ pub trait ProviderDriver:
     + super::native_helpers::NativeHelpers
     + super::agent_run::AgentRunDriver
     + super::session_messages::TerminalSessionQueries
+    + crate::port::session_inbox_address::SessionInboxProvider
     + super::plugin::ProviderPluginAccess
     + super::import::ProviderConversationAccess
     + rules::ProviderRules
@@ -791,10 +791,6 @@ pub trait ProviderDriver:
 
     /// Stops managed processes by the shared deadline. Restart disconnects surviving services.
     fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) -> BoxFuture<'_, ()>;
-
-    /// The inbox addresses the daemon holds for every session, where this provider's sessions
-    /// must answer them; `None` for a provider whose sessions answer no inbox.
-    fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>>;
 
     /// Delivers to a session inbox. Fails on an unreachable target or unsupported message.
     fn deliver_session_message(

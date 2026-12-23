@@ -415,7 +415,8 @@ mod tests {
     use serde_json::json;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_provider::driver::session_messages::{
-        SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
+        SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
+        SessionMessageTarget,
     };
     use sidekicks_provider::driver::test_registry::{
         RecordedQueue, new_message_id, new_session_id,
@@ -509,7 +510,7 @@ mod tests {
         SessionMessageDelivery {
             target: SessionMessageTarget::Terminal(THREAD.to_owned()),
             message_id: new_message_id(),
-            sender_session_id: new_session_id(),
+            sender: SessionMessageSender::Session(new_session_id()),
             sender_name: "planner".to_owned(),
             attachments: Vec::new(),
             kind: SessionMessageKind::Message {

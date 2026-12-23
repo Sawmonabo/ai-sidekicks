@@ -428,12 +428,8 @@ impl ClaudeDriver {
             )
             .await;
         }
-        // Again once the slot is gone, for a bring-up that bound the inbox after the first release.
-        parts
-            .establishment
-            .task_services
-            .inboxes
-            .release(session_id);
+        // Once the slot is gone no new arrival can reach this provider.
+        parts.establishment.task_services.inboxes.settle(session_id);
         parts
             .establishment
             .task_services
@@ -835,7 +831,7 @@ fn stops_background_tasks(cause: SessionCloseCause) -> bool {
 }
 
 // Forgets what `params`' session held besides its process: a restart waiting for it, its idle
-// sleep, its inbox, its controls, with its review finished unless the daemon stops, and its
+// sleep, its controls, with its review finished unless the daemon stops, and its
 // reviewer's blocks. The conversation of a process that ended here is read first.
 async fn begin_session_close(
     parts: &ClaudeSessionParts,
@@ -847,7 +843,6 @@ async fn begin_session_close(
     parts.restarts.forget_session(session_id);
     let task_services = &parts.establishment.task_services;
     task_services.idle_sleep.forget_session(session_id);
-    task_services.inboxes.release(session_id);
     parts
         .session_controls
         .forget_session(session_id, params.cause != SessionCloseCause::DaemonStop)

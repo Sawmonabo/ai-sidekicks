@@ -74,9 +74,11 @@ impl SessionInboxAddresses {
                 || matches!(own_place, Some(Place::Wsl(_)))
                 || !distributions.is_empty();
             let native = self.own_system.as_ref();
-            if own_place == native || self.installed_places.contains(&self.own_system) {
+            if (own_place == native || self.installed_places.contains(&self.own_system))
+                && let Some(address) = addresser.native_inbox(session_id)
+            {
                 addresses.push(SessionAddress {
-                    address: addresser.session_inbox_address(session_id, native),
+                    address,
                     place: native.cloned().filter(|_| name_places),
                 });
             }

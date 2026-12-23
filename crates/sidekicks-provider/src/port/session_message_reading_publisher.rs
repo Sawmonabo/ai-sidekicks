@@ -92,7 +92,7 @@ pub enum SessionMessageReading {
     /// A hosted session took in a message another session sent.
     Arrived(SessionMessageArrival),
     /// A session sent a message to the daemon's own address.
-    FarReply(SessionFarReply),
+    FarReply(SessionInboxMessage),
 }
 
 /// A message a hosted session took in from another session, as its stream shows it.
@@ -125,9 +125,9 @@ pub struct SessionMessageArrival {
     pub is_turn_start: bool,
 }
 
-/// A message a session sent to the daemon's own address.
+/// A peer frame at a hosted address or at the daemon's own address. All fields are claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionFarReply {
+pub struct SessionInboxMessage {
     /// The address the sending session declared.
     pub from: String,
     /// The message's own id.
@@ -140,8 +140,24 @@ pub struct SessionFarReply {
     pub from_name: Option<String>,
 }
 
+/// How the inbox listener finishes a frame once the current lead is known.
+pub enum SessionInboxRoute {
+    /// The receiving provider takes the original stream on its own transport.
+    Forward,
+    /// The daemon consumed the frame. The listener may read the next one.
+    Consumed,
+}
+
 /// The driver's port for reporting a delivery and collecting the sender's pending notes.
 pub trait SessionMessageReadingPublisher: Send + Sync {
+    /// Route a frame to a hosted session. Only a native receiver can take a non-message frame.
+    /// Fails if the receiver cannot be resolved or the provider cannot accept the message.
+    fn route_inbox(
+        &self,
+        session_id: SessionId,
+        message: Option<SessionInboxMessage>,
+    ) -> BoxFuture<'_, Result<SessionInboxRoute, DriverError>>;
+
     /// Whether this session has delivery results to collect at its next boundary.
     fn has_notes(&self, session_id: SessionId) -> bool;
 

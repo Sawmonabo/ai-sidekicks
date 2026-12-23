@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -19,6 +19,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::wsl::native_place;
 
 use super::distribution::DistributionInboxes;
+use super::listener::ClaudeSessionInboxes;
 
 /// The variable Claude Code puts its socket folder under when it is set and not empty.
 const RUNTIME_FOLDER_VARIABLE: &str = "XDG_RUNTIME_DIR";
@@ -60,9 +61,17 @@ const NAME_STEM_LENGTH: usize = 16;
 /// The suffix of every socket name the daemon mints.
 const SOCKET_SUFFIX: &str = ".sock";
 
+/// Paths for binding a listener or recognizing a reserved destination. Only a bound
+/// listener can supply an address to a sender.
+pub(crate) trait InboxPaths: Send + Sync {
+    /// The socket name to attempt in the local system.
+    fn native_path(&self, session: Option<&SessionId>) -> FilesystemPath;
+}
+
 /// Claude Code's inbox addresses use its socket folder for POSIX places and pipes on Windows.
 pub(crate) struct ClaudeRegisteredPlacesAddresser {
     places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
+    native: OnceLock<Weak<ClaudeSessionInboxes>>,
     /// The running distributions that have bound session inboxes.
     pub(crate) distributions: Option<Arc<DistributionInboxes>>,
 }
@@ -75,17 +84,21 @@ impl ClaudeRegisteredPlacesAddresser {
     ) -> Self {
         Self {
             places,
+            native: OnceLock::new(),
             distributions,
         }
     }
 
-    fn address_in(&self, place: Option<&Place>, session: Option<&SessionId>) -> FilesystemPath {
-        if let Some(Place::Wsl(place)) = place
-            && let Some(distributions) = &self.distributions
-            && let Some(address) = distributions.address(place, session)
-        {
-            return address;
-        }
+    /// Publish only the root driver's listeners, without keeping that driver alive.
+    pub(super) fn follow(&self, inboxes: &Arc<ClaudeSessionInboxes>) {
+        self.native.get_or_init(|| Arc::downgrade(inboxes));
+    }
+}
+
+impl InboxPaths for ClaudeRegisteredPlacesAddresser {
+    fn native_path(&self, session: Option<&SessionId>) -> FilesystemPath {
+        let native = native_place();
+        let place = native.as_ref();
         let address = match place {
             Some(Place::Windows(_)) => pipe_name(&address_digest(session, place)),
             None | Some(Place::Wsl(_)) => {
@@ -107,24 +120,16 @@ impl ClaudeRegisteredPlacesAddresser {
 }
 
 impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
+    fn native_inbox(&self, session_id: &SessionId) -> Option<FilesystemPath> {
+        self.native.get()?.upgrade()?.native_inbox(session_id)
+    }
+
     fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
         self.distributions
             .as_ref()
             .map_or_else(Vec::new, |distributions| {
                 distributions.addresses(session_id)
             })
-    }
-
-    fn session_inbox_address(
-        &self,
-        session_id: &SessionId,
-        place: Option<&Place>,
-    ) -> FilesystemPath {
-        self.address_in(place, Some(session_id))
-    }
-
-    fn daemon_inbox_address(&self, place: Option<&Place>) -> FilesystemPath {
-        self.address_in(place, None)
     }
 }
 

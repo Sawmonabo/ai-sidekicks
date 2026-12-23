@@ -6,11 +6,14 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
+use sidekicks_contracts::wire::text::{FreeFormText, NulFreeText};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::port::session_message_reading_publisher::{
-    SessionFarReply, SessionMessageReading,
+    SessionInboxMessage, SessionMessageReading,
 };
+
+use super::forward::{SOCKET_ADDRESS_PREFIX, sender_socket_of};
 
 /// The control action reporting what became of a message: delivered, held, dropped or expired.
 const MESSAGE_STATUS_ACTION: &str = "peer_message_status";
@@ -26,6 +29,10 @@ pub(super) const ELEMENT_CLOSING: &str = "\n</cross-session-message>";
 
 /// What separates the session ids in an element's `hop-chain` attribute.
 pub(super) const HOP_CHAIN_SEPARATOR: &str = ",";
+
+// The peer envelope carries at most 32 sending sessions, each a 24-digit hex id.
+const MAX_CHAIN_IDS: usize = 32;
+const CHAIN_ID_LENGTH: usize = 24;
 
 /// One frame Claude Code wrote to the daemon's inbox about a message the daemon sent, each named by
 /// the id of the message it is about.
@@ -58,18 +65,7 @@ pub(crate) enum ClaudeInboxReceipt {
     },
     /// A session's message to the daemon's address, read from its `<cross-session-message>`
     /// element with the wrapper stripped.
-    FarReply {
-        /// The address the replying session declared, its element's `from`.
-        from: String,
-        /// The reply's own message id.
-        msg_id: String,
-        /// The reply's text, without the element around it.
-        body: String,
-        /// The ids of the sessions the message passed through, oldest first.
-        hop_chain: Vec<String>,
-        /// The replying session's name, where it has one.
-        from_name: Option<String>,
-    },
+    FarReply(SessionInboxMessage),
 }
 
 /// One line the daemon's inbox received, by its `type`; any other type is no receipt.
@@ -107,14 +103,16 @@ struct ControlFrame {
 /// A `user` frame's members a reply reads.
 #[derive(Deserialize)]
 struct UserFrame {
-    msg_id: Option<String>,
+    from: Option<String>,
+    msg_id: Option<FreeFormText<{ usize::MAX }>>,
     message: Option<UserMessage>,
 }
 
 /// A `user` frame's message, whose content Claude Code writes as one string.
 #[derive(Deserialize)]
 struct UserMessage {
-    content: Option<String>,
+    role: Option<String>,
+    content: Option<NulFreeText<{ usize::MAX }>>,
 }
 
 /// The parts of one `<cross-session-message>` element a reply reads.
@@ -133,7 +131,7 @@ pub(crate) fn read_receipt(line: &[u8]) -> Option<ClaudeInboxReceipt> {
     let frame = serde_json::from_str::<InboxFrame>(&decode_inbound_json(line)).ok()?;
     match frame {
         InboxFrame::Control(control) => read_control(control),
-        InboxFrame::User(user) => read_far_reply(user),
+        InboxFrame::User(user) => read_message(user).map(ClaudeInboxReceipt::FarReply),
         InboxFrame::Other => None,
     }
 }
@@ -203,19 +201,7 @@ pub(crate) fn session_message_readings(receipt: ClaudeInboxReceipt) -> Vec<Sessi
             );
             Vec::new()
         }
-        ClaudeInboxReceipt::FarReply {
-            from,
-            msg_id,
-            body,
-            hop_chain,
-            from_name,
-        } => vec![SessionMessageReading::FarReply(SessionFarReply {
-            from,
-            message_id: msg_id,
-            body,
-            hop_chain,
-            from_name,
-        })],
+        ClaudeInboxReceipt::FarReply(message) => vec![SessionMessageReading::FarReply(message)],
     }
 }
 
@@ -240,12 +226,33 @@ fn read_control(control: ControlFrame) -> Option<ClaudeInboxReceipt> {
     }
 }
 
-fn read_far_reply(user: UserFrame) -> Option<ClaudeInboxReceipt> {
-    let msg_id = user.msg_id?;
-    let element = read_cross_session_message(&user.message?.content?)?;
-    Some(ClaudeInboxReceipt::FarReply {
+/// Only a peer user message is translated to another provider. The sender's session,
+/// permission mode and frame uuid cannot attest to an identity on this transport.
+pub(super) fn read_inbox_message(
+    line: &[u8],
+    in_distribution: bool,
+) -> Option<SessionInboxMessage> {
+    let InboxFrame::User(mut user) = serde_json::from_str(&decode_inbound_json(line)).ok()? else {
+        return None;
+    };
+    let address = user.from.take()?;
+    if user.message.as_ref()?.role.as_deref()? != "user"
+        || !address.starts_with(SOCKET_ADDRESS_PREFIX)
+        || address.contains(['<', '>', '"'])
+        || address.chars().any(char::is_control)
+    {
+        return None;
+    }
+    sender_socket_of(&address, in_distribution)?;
+    let message = read_message(user)?;
+    (message.from == address).then_some(message)
+}
+
+fn read_message(user: UserFrame) -> Option<SessionInboxMessage> {
+    let element = read_cross_session_message(user.message?.content?.as_str())?;
+    Some(SessionInboxMessage {
         from: element.from?,
-        msg_id,
+        message_id: user.msg_id?.into_string(),
         body: element.body,
         hop_chain: element.hop_chain,
         from_name: element.from_name,
@@ -271,10 +278,17 @@ fn read_cross_session_message(content: &str) -> Option<CrossSessionMessage> {
         match name {
             "from" => element.from = Some(value.to_owned()),
             "hop-chain" => {
-                element.hop_chain = value
-                    .split(HOP_CHAIN_SEPARATOR)
-                    .map(str::to_owned)
-                    .collect();
+                for id in value.split(HOP_CHAIN_SEPARATOR) {
+                    if element.hop_chain.len() == MAX_CHAIN_IDS
+                        || id.len() != CHAIN_ID_LENGTH
+                        || !id
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        return None;
+                    }
+                    element.hop_chain.push(id.to_owned());
+                }
             }
             "from-name" => element.from_name = Some(value.to_owned()),
             _ => {}

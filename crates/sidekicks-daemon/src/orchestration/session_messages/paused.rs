@@ -17,7 +17,8 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
+    SessionMessageTarget,
 };
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
@@ -153,7 +154,7 @@ impl SessionMessageService {
             .await
     }
 
-    async fn accepting(&self, target: SessionId) -> Result<bool, SessionSendError> {
+    pub(super) async fn accepting(&self, target: SessionId) -> Result<bool, SessionSendError> {
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -162,7 +163,7 @@ impl SessionMessageService {
             .await
     }
 
-    async fn paused(&self, target: SessionId) -> Result<bool, SessionSendError> {
+    pub(super) async fn paused(&self, target: SessionId) -> Result<bool, SessionSendError> {
         Ok(self
             .lead_run(target)
             .await?
@@ -190,7 +191,7 @@ impl SessionMessageService {
             } else {
                 SessionMessageTarget::Hosted(session)
             },
-            sender_session_id: session,
+            sender: SessionMessageSender::Session(session),
             sender_name: session.to_string(),
             attachments: Vec::new(),
             kind: SessionMessageKind::TaskResult { body },
@@ -349,7 +350,7 @@ impl SessionMessageService {
         Ok(())
     }
 
-    async fn drain_running(
+    pub(super) async fn drain_running(
         &self,
         target: SessionId,
         fresh_task: Option<QueueItemId>,
@@ -368,7 +369,7 @@ impl SessionMessageService {
                 target: SessionMessageTarget::Hosted(target),
                 message_id: QueueItemId::new(&held.send.message_id)
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
-                sender_session_id: held.source_session_id,
+                sender: SessionMessageSender::Session(held.source_session_id),
                 sender_name: held.send.source_name.clone(),
                 attachments: held.send.attachments.clone(),
                 kind: held.send.content.clone().ok_or_else(|| {

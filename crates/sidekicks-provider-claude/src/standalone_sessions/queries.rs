@@ -168,7 +168,7 @@ impl TerminalSessionQueries for ClaudeDriver {
                 ) => {}
             }
             let inboxes = &self.parts()?.establishment.task_services.inboxes;
-            inboxes.bind_daemon_inbox().await.map_err(internal)?;
+            let daemon_inbox = inboxes.bind_daemon_inbox().await.map_err(internal)?;
             let socket = read_live_sessions(&config_folders(&[home]))
                 .await
                 .into_iter()
@@ -179,7 +179,7 @@ impl TerminalSessionQueries for ClaudeDriver {
             let (_guard, idle) = inboxes.peer_replies().listen_for_idle(notice.clone());
             request_idle_notice(
                 &socket,
-                inboxes.daemon_inbox_address().as_str(),
+                daemon_inbox.as_str(),
                 &notice,
                 PermissionLevel::Ask,
             )

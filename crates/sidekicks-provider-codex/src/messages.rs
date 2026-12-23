@@ -33,37 +33,35 @@ pub(crate) enum CodexArrivalMoment {
     MidTurn,
 }
 
-/// The framing of a message `sender_name` (session `sender_session_id`) sent, around `body`,
-/// headed for `moment`; the sender's id is written as is and its name escaped in its attribute.
-/// An idle conversation's turn answers the sender on its own; a message steered into a running
-/// turn gets no answer of its own, so its text sends the model to `session_send` to answer.
+/// An idle turn replies to a known sender automatically. A socket peer can neither claim
+/// another session's identity nor supply a reply destination.
 pub(crate) fn compose_codex_arrival_text(
     sender_name: &str,
-    sender_session_id: SessionId,
+    sender_session_id: Option<SessionId>,
     body: &str,
     moment: CodexArrivalMoment,
 ) -> String {
-    let send = format!("session_send {{\"to\": \"{sender_session_id}\"}}");
-    let (header, reply_line) = match moment {
-        CodexArrivalMoment::Idle => (
-            ARRIVAL_HEADER_IDLE,
-            format!(
-                "Your answer goes back to {sender_name} when you finish; to say more, use \
-                 {send}."
-            ),
-        ),
-        CodexArrivalMoment::MidTurn => (
-            ARRIVAL_HEADER_MID_TURN,
-            format!("To answer {sender_name}, use {send}."),
-        ),
+    let header = match moment {
+        CodexArrivalMoment::Idle => ARRIVAL_HEADER_IDLE,
+        CodexArrivalMoment::MidTurn => ARRIVAL_HEADER_MID_TURN,
     };
     let element = compose_message_element(sender_name, sender_session_id, body);
+    let Some(sender_session_id) = sender_session_id else {
+        return format!("{header}\n{element}\n\n{ARRIVAL_GUIDANCE} The sender is unverified.");
+    };
+    let send = format!("session_send {{\"to\": \"{sender_session_id}\"}}");
+    let reply_line = match moment {
+        CodexArrivalMoment::Idle => format!(
+            "Your answer goes back to {sender_name} when you finish; to say more, use {send}."
+        ),
+        CodexArrivalMoment::MidTurn => format!("To answer {sender_name}, use {send}."),
+    };
     format!("{header}\n{element}\n\n{ARRIVAL_GUIDANCE} {reply_line}")
 }
 
 /// An automatic reply carries no request to reply in turn.
 pub(crate) fn compose_codex_answer_text(name: &str, session_id: SessionId, body: &str) -> String {
-    let element = compose_message_element(name, session_id, body);
+    let element = compose_message_element(name, Some(session_id), body);
     format!("{element}\n\nThis is {name}{WAKE_UP_ANSWER_NOTE}")
 }
 
@@ -78,7 +76,7 @@ pub(crate) fn compose_codex_wake_up_text(
         SessionWaitEnd::Deleted {} => format!("@{name} deleted"),
         SessionWaitEnd::NotFound {} => format!("@{name} not found"),
         SessionWaitEnd::Finished { answer } => {
-            let element = compose_message_element(name, session_id, answer);
+            let element = compose_message_element(name, Some(session_id), answer);
             format!(
                 "{name} finished the turn you were waiting on:\n{element}\n\nThis is \
                  {name}{WAKE_UP_ANSWER_NOTE}"
@@ -132,9 +130,10 @@ pub(crate) fn compose_codex_end_your_turn_text(names: &[String]) -> String {
 }
 
 // The element carrying another session's words, naming it by its escaped name and its id.
-fn compose_message_element(name: &str, session_id: SessionId, body: &str) -> String {
+fn compose_message_element(name: &str, session_id: Option<SessionId>, body: &str) -> String {
+    let identity = session_id.map_or_default(|id| format!(" session=\"{id}\""));
     format!(
-        "<cross-session-message from=\"{}\" session=\"{session_id}\">\n{body}\n{ELEMENT_CLOSE}",
+        "<cross-session-message from=\"{}\"{identity}>\n{body}\n{ELEMENT_CLOSE}",
         escape_attribute(name)
     )
 }

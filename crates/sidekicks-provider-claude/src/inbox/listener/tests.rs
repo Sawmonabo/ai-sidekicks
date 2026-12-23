@@ -11,24 +11,22 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
     CAN_BIND_A_SOCKET_LISTENER, LocalSocketListener, LocalSocketListenerExt as _,
     LocalSocketStream, bind_socket_listener, connect_socket, short_socket_folder,
 };
 use sidekicks_provider::driver::test_registry::new_session_id;
-use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+use sidekicks_provider::port::session_inbox_address::SessionInboxHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    SessionFarReply, SessionMessageReading, SessionMessageReadingPublisher,
+    SessionInboxMessage, SessionMessageReading, SessionMessageReadingPublisher,
 };
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_workspace::wsl::native_place;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::ClaudeSessionInboxes;
-use crate::inbox::address::fresh_process_socket;
+use crate::inbox::address::{InboxPaths, fresh_process_socket};
 use crate::inbox::distribution::ProcessSocket;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::scripted::daemon_services::RecordingPorts;
@@ -84,7 +82,11 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
         Arc::clone(&readings),
         Arc::default(),
     ));
-    inboxes.bind(session_id, None).await;
+    Arc::clone(&inboxes).listen(session_id, None).await;
+    assert_eq!(
+        inboxes.native_inbox(&session_id).as_ref(),
+        Some(session_inbox)
+    );
     let sender_socket = new_socket();
     let sender = bind_socket_listener(&sender_socket).expect("the sender listens");
     let process_socket = inboxes
@@ -176,7 +178,7 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
             SessionMessageReading::Held {
                 message_id: "held".to_owned(),
             },
-            SessionMessageReading::FarReply(SessionFarReply {
+            SessionMessageReading::FarReply(SessionInboxMessage {
                 from: "uds:/tmp/cc-socks/4101.sock".to_owned(),
                 message_id: "reply".to_owned(),
                 body: "amber".to_owned(),
@@ -186,6 +188,7 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
         ]
     );
     inboxes.release_all();
+    assert!(inboxes.native_inbox(&session_id).is_none());
 }
 
 // A socket named as the daemon names one that no process listens on goes; one a live process
@@ -221,23 +224,12 @@ async fn the_sweep_removes_only_the_daemons_sockets_no_process_answers() {
     assert!(other.exists(), "a socket the daemon did not name stays");
 }
 
-impl SessionInboxAddresser for ScratchAddresser {
-    fn distribution_inboxes(&self, _session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
-        Vec::new()
-    }
-
-    fn session_inbox_address(
-        &self,
-        _session_id: &SessionId,
-        place: Option<&Place>,
-    ) -> FilesystemPath {
-        assert_eq!(place, native_place().as_ref());
-        self.session.clone()
-    }
-
-    fn daemon_inbox_address(&self, place: Option<&Place>) -> FilesystemPath {
-        assert_eq!(place, native_place().as_ref());
-        self.daemon.clone()
+impl InboxPaths for ScratchAddresser {
+    fn native_path(&self, session: Option<&SessionId>) -> FilesystemPath {
+        match session {
+            Some(_) => self.session.clone(),
+            None => self.daemon.clone(),
+        }
     }
 }
 

@@ -70,7 +70,8 @@ use crate::driver::{
     ProviderAccountReader, ProviderRegistration,
 };
 use crate::port::session_message_reading_publisher::{
-    DeliveryNotes, SessionMessageReading, SessionMessageReadingPublisher,
+    DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
+    SessionMessageReadingPublisher,
 };
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
@@ -502,6 +503,14 @@ impl MessageGivenBackListener for RecordedQueue {
 }
 
 impl SessionMessageReadingPublisher for RecordedQueue {
+    fn route_inbox(
+        &self,
+        _: SessionId,
+        _: Option<SessionInboxMessage>,
+    ) -> BoxFuture<'_, Result<SessionInboxRoute, DriverError>> {
+        Box::pin(async { Ok(SessionInboxRoute::Forward) })
+    }
+
     fn has_notes(&self, _session_id: SessionId) -> bool {
         false
     }

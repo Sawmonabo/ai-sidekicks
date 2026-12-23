@@ -69,7 +69,7 @@ pub(crate) struct ClaudePeerSendCheck<'a> {
     /// Who sent the open turn's messages.
     pub(crate) senders: ClaudeTurnSenders,
     /// The daemon's own inbox, the `from` of every message the daemon delivers.
-    pub(crate) daemon_inbox: &'a str,
+    pub(crate) daemon_inbox: Option<&'a str>,
     /// The session's agent tree, once registered.
     pub(crate) agent_tree: Option<Arc<dyn AgentTreeLookup>>,
     /// The daemon's session directory, once registered.
@@ -214,11 +214,11 @@ async fn judge(
     {
         return Ok(None);
     }
-    let socket = check.daemon_inbox;
     let address = to.strip_prefix("uds:").unwrap_or(to);
-    let is_daemon = match check.registry.distribution() {
-        None => names_socket(to, socket).await,
-        Some((spawner, guest)) => {
+    let is_daemon = match (check.daemon_inbox, check.registry.distribution()) {
+        (None, _) => false,
+        (Some(socket), None) => names_socket(to, socket).await,
+        (Some(socket), Some((spawner, guest))) => {
             address == socket
                 || (address.starts_with('/')
                     && Request::NamesSocket {

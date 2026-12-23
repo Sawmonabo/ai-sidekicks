@@ -122,8 +122,8 @@ impl ClaudeInboxForwarding {
     }
 }
 
-// Receipts can return only to an unescaped address on the machine's own socket transport.
-fn sender_socket_of(address: &str, in_distribution: bool) -> Option<PathBuf> {
+/// Read an unescaped address on the sender's local socket transport.
+pub(super) fn sender_socket_of(address: &str, in_distribution: bool) -> Option<PathBuf> {
     let path = address
         .strip_prefix(SOCKET_ADDRESS_PREFIX)
         .unwrap_or(address);

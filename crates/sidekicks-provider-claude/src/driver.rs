@@ -91,7 +91,6 @@ use sidekicks_provider::driver::task_list::{TaskListChange, ToolCallRecord};
 use sidekicks_provider::port::running_command_publisher::{
     RunningCommandParams, StopCommandParams, WriteCommandInputParams,
 };
-use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
@@ -788,11 +787,6 @@ impl ProviderDriver for ClaudeDriver {
         deadline: tokio::time::Instant,
     ) -> BoxFuture<'_, ()> {
         self.shutdown(intent, deadline).boxed()
-    }
-
-    // Until the daemon's start registers its places, each place is answered as an unlisted one.
-    fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
-        Some(Arc::clone(&self.inbox_addresser) as _)
     }
 
     fn deliver_session_message(

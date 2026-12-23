@@ -14,14 +14,13 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::connect_socket;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind, SessionMessageSent,
-    SessionMessageTarget, message_with_files, no_session_named,
+    PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
+    SessionMessageSent, SessionMessageTarget, message_with_files, no_session_named,
 };
 use tokio::io::AsyncWriteExt as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
@@ -52,8 +51,8 @@ pub(crate) struct ClaudePeerMessage<'a> {
     /// The daemon's id for the message, minted as a UUID: a record joins its turn only when its
     /// `uuid` parses as one, and the stream's peer reader keys the arrival on it.
     pub(crate) message_id: Uuid,
-    /// The sending session.
-    pub(crate) sender_session_id: SessionId,
+    /// A known session or an outside peer.
+    pub(crate) sender: &'a SessionMessageSender,
     /// The sending session's name.
     pub(crate) sender_name: &'a str,
     /// The sending session's permission level, which tells the receiver whether the sender
@@ -106,12 +105,12 @@ pub(crate) enum ClaudeInboxDeliveryError {
 /// system's words where its inbox refused the frame. Fails as the
 /// relaunch or the registry folders' read fails, and as the reply's wait fails.
 pub(crate) async fn deliver_claude_session_message(
-    inboxes: &ClaudeSessionInboxes,
+    inboxes: &Arc<ClaudeSessionInboxes>,
     start: &ClaudeRunStart,
     registry_folders: BoxFuture<'_, Result<Vec<PathBuf>, DriverError>>,
     delivery: &SessionMessageDelivery,
 ) -> Result<SessionMessageSent, DriverError> {
-    inboxes
+    let daemon_inbox = inboxes
         .bind_daemon_inbox()
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -149,16 +148,23 @@ pub(crate) async fn deliver_claude_session_message(
     };
     let message = ClaudePeerMessage {
         message_id: Uuid::from(delivery.message_id),
-        sender_session_id: delivery.sender_session_id,
+        sender: &delivery.sender,
         sender_name: &delivery.sender_name,
         sender_level,
         hop_chain,
         body: &body,
     };
-    let daemon_inbox = inboxes.daemon_inbox_address();
     let peer_replies = inboxes.peer_replies();
     let written = match &delivery.target {
         SessionMessageTarget::Hosted(session_id) => {
+            let inbox = match inboxes.bind_native(*session_id).await {
+                Ok(address) => address,
+                Err(error) => {
+                    return Ok(SessionMessageSent::Refused {
+                        words: error.to_string(),
+                    });
+                }
+            };
             // A message into an idle session starts Claude Code's own turn, so the relaunch its
             // process owes goes first where it is due.
             start.wake_if_asleep(*session_id).await?;
@@ -166,7 +172,6 @@ pub(crate) async fn deliver_claude_session_message(
                 .restarts
                 .relaunch_owed_before_turn(*session_id)
                 .await?;
-            let inbox = inboxes.session_inbox_address(*session_id);
             let run_id = start
                 .routes
                 .lead_run_on(*session_id)
@@ -328,6 +333,10 @@ fn compose_message_frame(from: &str, message: &ClaudePeerMessage<'_>) -> Value {
 // The element as Claude Code writes one: `from`, `from-session`, `hop-chain` and `from-name` in
 // that order, each left out where empty, then `from-mode`, and the body on lines of its own.
 fn compose_message_element(from: &str, message: &ClaudePeerMessage<'_>) -> String {
+    let (from, identity) = match message.sender {
+        SessionMessageSender::Session(id) => (from, format!(" from-session=\"{id}\"")),
+        SessionMessageSender::External { address, .. } => (address.as_str(), String::new()),
+    };
     let hop_chain = if message.hop_chain.is_empty() {
         String::new()
     } else {
@@ -343,9 +352,8 @@ fn compose_message_element(from: &str, message: &ClaudePeerMessage<'_>) -> Strin
         format!(" from-name=\"{name}\"")
     };
     format!(
-        "{ELEMENT_OPENING} from=\"{from}\" from-session=\"{}\"{hop_chain}{from_name} \
+        "{ELEMENT_OPENING} from=\"{from}\"{identity}{hop_chain}{from_name} \
          from-mode=\"{}\">\n{}{ELEMENT_CLOSING}",
-        message.sender_session_id,
         sender_mode(message.sender_level),
         message.body
     )

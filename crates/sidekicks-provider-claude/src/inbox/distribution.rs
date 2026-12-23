@@ -21,7 +21,6 @@ use sidekicks_provider::installation::read_place_readings;
 use sidekicks_provider::wsl::Request;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::read::read_with_one_retry;
-use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Notify, watch};
@@ -29,6 +28,7 @@ use tokio_util::either::Either;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
+use super::binding::Binding;
 use super::guest::Operation;
 use super::listener::{ClaudeSessionInboxes, record_inbox_failure};
 use crate::DESCRIPTOR;
@@ -166,103 +166,6 @@ impl ProcessSocket {
     }
 }
 
-enum Status {
-    Opening,
-    Listening(FilesystemPath),
-    Unavailable,
-}
-
-struct Binding {
-    status: watch::Receiver<Status>,
-    serving: AbortOnDropHandle<()>,
-}
-
-impl Binding {
-    fn address(&self) -> Option<FilesystemPath> {
-        if self.serving.is_finished() {
-            return None;
-        }
-        match &*self.status.borrow() {
-            Status::Listening(address) => Some(address.clone()),
-            Status::Opening | Status::Unavailable => None,
-        }
-    }
-
-    // One task owns the socket, including retries. Dropping it cancels a pending bind or
-    // accept without holding the session's close behind a distribution request.
-    fn start(
-        spawner: &Spawner,
-        owner: &Arc<ClaudeSessionInboxes>,
-        place: &WslPlace,
-        session: Option<SessionId>,
-        daemon: Option<watch::Receiver<Status>>,
-    ) -> Self {
-        let spawner = spawner.clone();
-        let place = place.clone();
-        let owner = Arc::downgrade(owner);
-        let (report, status) = watch::channel(Status::Opening);
-        let serving = AbortOnDropHandle::new(tokio::spawn(async move {
-            // The daemon must finish its sweep and be ready for receipts before the session
-            // accepts messages. A failed first attempt releases the launch immediately.
-            if let Some(mut daemon) = daemon {
-                loop {
-                    match &*daemon.borrow_and_update() {
-                        Status::Listening(_) => break,
-                        Status::Unavailable => {
-                            report.send_replace(Status::Unavailable);
-                        }
-                        Status::Opening => {}
-                    }
-                    if daemon.changed().await.is_err() {
-                        return;
-                    }
-                }
-            }
-            let mut waits = RETRY_WAITS.into_iter();
-            loop {
-                let operation = Operation::Listen {
-                    place: place.clone(),
-                    session,
-                };
-                match request::<(Uuid, FilesystemPath)>(&spawner, &place, operation).await {
-                    Ok(((key, address), lease)) => {
-                        let Some(inboxes) = owner.upgrade() else {
-                            return;
-                        };
-                        let listener = Listener::Guest {
-                            spawner: spawner.clone(),
-                            place: place.clone(),
-                            key,
-                            lease,
-                            pending: None,
-                        };
-                        let serving = match session {
-                            Some(id) => Either::Left(inboxes.serve_session(listener, id, &address)),
-                            None => Either::Right(inboxes.serve_daemon(listener)),
-                        };
-                        drop(inboxes);
-                        report.send_replace(Status::Listening(address));
-                        let started = tokio::time::Instant::now();
-                        serving.await;
-                        if started.elapsed() >= RETRY_WAITS[0] {
-                            waits = RETRY_WAITS.into_iter();
-                        }
-                    }
-                    Err(error) => {
-                        record_inbox_failure(session, "binding a distribution inbox", &error);
-                    }
-                }
-                report.send_replace(Status::Unavailable);
-                let Some(wait) = waits.next() else {
-                    return;
-                };
-                tokio::time::sleep(wait).await;
-            }
-        }));
-        Self { status, serving }
-    }
-}
-
 #[derive(Default)]
 struct Bindings {
     sessions: HashMap<SessionId, Option<WslPlace>>,
@@ -277,22 +180,40 @@ impl Bindings {
         spawner: &Spawner,
         owner: &Arc<ClaudeSessionInboxes>,
         place: &WslPlace,
-        session: SessionId,
-    ) -> watch::Receiver<Status> {
-        let mut start = |id, daemon| {
-            let key = (place.clone(), id);
-            if let Some(binding) = self.listeners.get(&key)
-                && !binding.serving.is_finished()
-            {
-                return binding.status.clone();
-            }
-            let binding = Binding::start(spawner, owner, place, id, daemon);
-            let status = binding.status.clone();
-            self.listeners.insert(key, binding);
-            status
+        session: Option<SessionId>,
+    ) -> &Binding {
+        let key = (place.clone(), session);
+        let needs_binding = self.listeners.get(&key).is_none_or(Binding::is_finished);
+        let daemon = if session.is_some() {
+            Some(self.listen(spawner, owner, place, None))
+        } else {
+            None
         };
-        let daemon = start(None, None);
-        start(Some(session), Some(daemon))
+        if needs_binding {
+            let spawner = spawner.clone();
+            let place = place.clone();
+            let binding = Binding::start(owner, session, daemon, move |_| {
+                let spawner = spawner.clone();
+                let place = place.clone();
+                async move {
+                    let operation = Operation::Listen {
+                        place: place.clone(),
+                        session,
+                    };
+                    let ((key, address), lease) = request(&spawner, &place, operation).await?;
+                    let listener = Listener::Guest {
+                        spawner,
+                        place,
+                        key,
+                        lease,
+                        pending: None,
+                    };
+                    Ok((listener, address))
+                }
+            });
+            self.listeners.insert(key.clone(), binding);
+        }
+        &self.listeners[&key]
     }
 
     fn address(&self, place: &WslPlace, session: Option<SessionId>) -> Option<FilesystemPath> {
@@ -349,6 +270,19 @@ impl DistributionInboxes {
         lock(&self.bindings).address(place, session.copied())
     }
 
+    /// A live guest process needs a working local receipt address before a forwarded
+    /// message can reach it. Observation never starts a sleeping distribution.
+    pub(super) async fn daemon_address(
+        &self,
+        owner: &Arc<ClaudeSessionInboxes>,
+        place: &WslPlace,
+    ) -> io::Result<FilesystemPath> {
+        let ready = lock(&self.bindings)
+            .listen(&self.spawner, owner, place, None)
+            .ready();
+        ready.await
+    }
+
     /// Closing the last session releases the shared listeners and observer as well.
     pub(super) fn release(&self, session: SessionId) {
         let mut state = lock(&self.bindings);
@@ -366,51 +300,40 @@ impl DistributionInboxes {
         *lock(&self.bindings) = Bindings::default();
     }
 
-    /// Waits only for this session's first attempt in its own distribution. The observer
-    /// reconciles other places independently, including when the owner is native.
-    pub(super) async fn bind(
+    /// Reconcile all running distributions in the background. Restoring a session must
+    /// neither start its sleeping distribution nor wait for a guest connection.
+    pub(super) fn bind(
         self: &Arc<Self>,
         owner: &Arc<ClaudeSessionInboxes>,
         session: SessionId,
         place: Option<&WslPlace>,
     ) {
-        let own = {
-            let mut state = lock(&self.bindings);
-            state.sessions.insert(session, place.cloned());
-            let changed = Arc::clone(&state.changed);
-            state.observer.get_or_insert_with(|| {
-                let mut running = wsl::running_distributions(&self.spawner);
-                let mut installations = self.installation_changes.clone();
-                let weak = Arc::downgrade(self);
-                let owner = Arc::downgrade(owner);
-                AbortOnDropHandle::new(tokio::spawn(async move {
-                    loop {
-                        let update = tokio::select! {
-                            () = changed.notified() => Ok(()),
-                            changed = running.changed() => changed,
-                            changed = installations.changed() => changed,
-                        };
-                        if update.is_err() {
-                            break;
-                        }
-                        let (Some(guests), Some(owner)) = (weak.upgrade(), owner.upgrade()) else {
-                            break;
-                        };
-                        guests.synchronize(&owner).await;
+        let mut state = lock(&self.bindings);
+        state.sessions.insert(session, place.cloned());
+        let changed = Arc::clone(&state.changed);
+        state.observer.get_or_insert_with(|| {
+            let mut running = wsl::running_distributions(&self.spawner);
+            let mut installations = self.installation_changes.clone();
+            let weak = Arc::downgrade(self);
+            let owner = Arc::downgrade(owner);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                loop {
+                    let update = tokio::select! {
+                        () = changed.notified() => Ok(()),
+                        changed = running.changed() => changed,
+                        changed = installations.changed() => changed,
+                    };
+                    if update.is_err() {
+                        break;
                     }
-                }))
-            });
-            state.changed.notify_one();
-            place.map(|place| state.listen(&self.spawner, owner, place, session))
-        };
-        if let Some(mut own) = own
-            && own
-                .wait_for(|status| !matches!(status, Status::Opening))
-                .await
-                .is_err()
-        {
-            tracing::debug!("the distribution closed during the session's first inbox bind");
-        }
+                    let (Some(guests), Some(owner)) = (weak.upgrade(), owner.upgrade()) else {
+                        break;
+                    };
+                    guests.synchronize(&owner).await;
+                }
+            }))
+        });
+        state.changed.notify_one();
     }
 
     async fn synchronize(&self, owner: &Arc<ClaudeSessionInboxes>) {
@@ -450,7 +373,7 @@ impl DistributionInboxes {
         let sessions: Vec<_> = state.sessions.keys().copied().collect();
         for place in running.into_iter().filter(|place| places.contains(place)) {
             for &session in &sessions {
-                state.listen(&self.spawner, owner, &place, session);
+                state.listen(&self.spawner, owner, &place, Some(session));
             }
         }
     }
