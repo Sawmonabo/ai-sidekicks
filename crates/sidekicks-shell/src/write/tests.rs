@@ -273,32 +273,48 @@ async fn writes_from_two_connections_and_the_screen_s_answers_reach_the_program_
 
 #[tokio::test]
 async fn keys_from_another_connection_mid_paste_go_in_after_its_one_end_mark() {
-    let (input, lease, input_bytes) = recording_shell(PasteCut::Kept);
-    for (transport, pane) in [(1, FIRST_PANE), (2, SECOND_PANE)] {
-        lease
-            .take(&caller(transport, pane), false)
-            .await
-            .expect("the device takes the shell");
-    }
+    for (index, expected) in [
+        (1, b"\x1b[200~first last\x1b[201~typed".as_slice()),
+        (0, b"\x1b[200~first \x1b[201~typed"),
+        (2, b"\x1b[200~first \x1b[201~typed"),
+    ] {
+        let (input, lease, input_bytes) = recording_shell(PasteCut::Kept);
+        for (transport, pane) in [(1, FIRST_PANE), (2, SECOND_PANE)] {
+            lease
+                .take(&caller(transport, pane), false)
+                .await
+                .expect("the device takes the shell");
+        }
 
-    // The second connection types between the paste's two parts.
-    let writes = [
-        write(&input, 1, FIRST_PANE, "first ", Some((0, false))),
-        write(&input, 2, SECOND_PANE, "typed", None),
-        write(&input, 1, FIRST_PANE, "last", Some((1, true))),
-    ];
-    for admitted in writes {
-        tokio::time::timeout(OUTPUT_BOUND, admitted.answered())
-            .await
-            .expect("each write is taken in time")
-            .expect("each write is answered");
+        let first = write(&input, 1, FIRST_PANE, "first ", Some((0, false)));
+        let typed = write(&input, 2, SECOND_PANE, "typed", None);
+        let foreign = write(&input, 2, SECOND_PANE, "foreign", Some((1, true)));
+        let last = write(&input, 1, FIRST_PANE, "last", Some((index, true)));
+        for (admitted, refused) in [
+            (first, false),
+            (foreign, true),
+            (last, index != 1),
+            (typed, false),
+        ] {
+            let answer = tokio::time::timeout(OUTPUT_BOUND, admitted.answered())
+                .await
+                .expect("no writes stay held after the owner finishes or loses its place");
+            if refused {
+                assert!(
+                    matches!(answer, Err(HandlerError::Refused(reason)) if reason.code == RefusalCode::TerminalPasteEnded)
+                );
+            } else {
+                answer.expect("the write is accepted");
+            }
+        }
+        assert_eq!(
+            input_bytes
+                .lock()
+                .expect("the recording is available")
+                .as_slice(),
+            expected
+        );
     }
-
-    let written = input_bytes
-        .lock()
-        .expect("no test panics holding the input")
-        .clone();
-    assert_eq!(written, b"\x1b[200~first last\x1b[201~typed");
 }
 
 #[tokio::test]

@@ -35,8 +35,7 @@ use crate::control_lease::{
     WriteAdmission,
 };
 use crate::paste::{
-    HeldWrite, HolderAfterChange, PasteInput, PasteRefusal, ReleasedWrite, ShellPastePart,
-    ShellPastes,
+    HeldWrite, HolderAfterChange, PasteInput, PasteRefusal, ShellPastePart, ShellPastes,
 };
 use crate::record::{ShellMarkState, ShellMarksSeen};
 use crate::refusals::terminal_not_found;
@@ -289,9 +288,10 @@ impl ShellInput {
         }
         let has_ended = self.lease.run_between_writes(|| {
             let mut pastes = self.lock_pastes();
-            if let Some((closing, released)) = pastes.end_refused(paste_id, transport_id) {
-                self.queue_unawaited(closing, "a paste whose part was refused");
-                self.queue_released(released);
+            if pastes.owns_open_paste(paste_id, transport_id) {
+                self.queue_unawaited(pastes.close(), "a paste whose part was refused");
+                self.queue_released(&mut pastes);
+                return true;
             }
             pastes.has_ended(paste_id)
         });
@@ -347,9 +347,9 @@ impl ShellInput {
     /// next subscription continues it. Called under the lease's lock.
     pub(crate) fn close_open_paste(&self, after: &HolderAfterChange<'_>) {
         let mut pastes = self.lock_pastes();
-        let (closing, released) = pastes.close_at_holder_change(after);
+        let closing = pastes.close_at_holder_change(after);
         self.queue_unawaited(closing, "a paste open as its holder changed");
-        self.queue_released(released);
+        self.queue_released(&mut pastes);
     }
 
     /// Ends the open paste when the connection `transport_id`, which sent it, ended, so the writes
@@ -357,9 +357,9 @@ impl ShellInput {
     /// of it lands after its end mark.
     pub(crate) fn close_paste_of_connection(&self, transport_id: TransportId) {
         let mut pastes = self.lock_pastes();
-        let (closing, released) = pastes.close_for(transport_id);
+        let closing = pastes.close_for(transport_id);
         self.queue_unawaited(closing, "a paste open as its connection ended");
-        self.queue_released(released);
+        self.queue_released(&mut pastes);
     }
 
     /// Forgets the open paste and the answers it held, for a shell that takes no more input, and
@@ -368,8 +368,8 @@ impl ShellInput {
     /// the shell's end.
     pub(crate) fn clear_pastes(&self) {
         let mut pastes = self.lock_pastes();
-        let released = pastes.clear();
-        self.queue_released(released);
+        pastes.clear();
+        self.queue_released(&mut pastes);
     }
 
     /// Puts a paste's close on the terminal's input, called under the pastes' lock so no answer
@@ -394,15 +394,16 @@ impl ShellInput {
 
     /// Puts each held write that goes in now on the terminal's input, in order, and hands its
     /// caller the take; called under the pastes' lock.
-    fn queue_released(&self, released: Vec<ReleasedWrite>) {
-        for write in released {
-            let taken = self.queue_write(write.input, write.command.as_deref());
-            let receipt = async move {
-                let answer = taken.await;
-                drop(write.waiting);
-                WriteResult::Terminal(answer)
-            }
-            .boxed();
+    fn queue_released(&self, pastes: &mut ShellPastes) {
+        while let Some(write) = pastes.take_ready() {
+            let receipt = self.queue_ready(
+                pastes,
+                write.input,
+                write.is_bracketed,
+                write.writer,
+                write.waiting,
+                write.command.as_deref(),
+            );
             if write.taken.send(receipt).is_err() {
                 tracing::debug!(
                     terminal = self.terminal_id.as_str(),
@@ -412,18 +413,35 @@ impl ShellInput {
         }
     }
 
-    // The job may have ended while a change of holder or an open paste held the write.
-    fn queue_write(
+    fn queue_ready(
         &self,
-        input: PasteInput,
+        pastes: &mut ShellPastes,
+        input: ShellWriteInput,
+        is_bracketed: bool,
+        writer: Option<ShellConnection>,
+        waiting: Option<WaitingWrite>,
         command: Option<&ShellCommand>,
-    ) -> BoxFuture<'static, Result<(), TerminalWriteError>> {
-        match command {
+    ) -> WriteReceipt {
+        let encoded = match pastes.encode(input, is_bracketed, writer) {
+            Ok(encoded) => encoded,
+            Err((reason, closing)) => {
+                self.queue_unawaited(closing, "a paste with an out-of-order part");
+                return async move { WriteResult::Refused(reason) }.boxed();
+            }
+        };
+        // A change of holder or an open paste may have delayed a write past its job's end.
+        let taken = match command {
             Some(command) => command
-                .write_if_live(|| self.queue_input(input))
+                .write_if_live(|| self.queue_input(encoded))
                 .unwrap_or_else(|| async { Err(TerminalWriteError::Closed) }.boxed()),
-            None => self.queue_input(input),
+            None => self.queue_input(encoded),
+        };
+        async move {
+            let answer = taken.await;
+            drop(waiting);
+            WriteResult::Terminal(answer)
         }
+        .boxed()
     }
 
     /// Puts one input's bytes on the terminal's input, then the answers that waited for them;
@@ -477,20 +495,16 @@ impl ShellInput {
             }
             .boxed();
         }
-        if let Some(reason) = pastes.refusal_for(&input, writer.as_ref()) {
-            return async move { WriteResult::Refused(reason) }.boxed();
-        }
-        let encoded = pastes.encode(input, is_bracketed, writer);
-        let taken = self.queue_write(encoded, command.as_deref());
-        let released = pastes.release_held();
-        self.queue_released(released);
-        async move {
-            let answer = taken.await;
-            // Counted until the terminal's write queue takes its bytes.
-            drop(waiting);
-            WriteResult::Terminal(answer)
-        }
-        .boxed()
+        let receipt = self.queue_ready(
+            &mut pastes,
+            input,
+            is_bracketed,
+            writer,
+            waiting,
+            command.as_deref(),
+        );
+        self.queue_released(&mut pastes);
+        receipt
     }
 
     /// Asks the terminal whether `key`, held behind the open paste, cuts it, then settles the paste
@@ -511,9 +525,9 @@ impl ShellInput {
             });
             shell.lease.run_between_writes(|| {
                 let mut pastes = shell.lock_pastes();
-                let (closing, released, next_key) = pastes.finish_cut(cut);
+                let (closing, next_key) = pastes.finish_cut(cut);
                 shell.queue_unawaited(closing, "a paste an interrupt key cut");
-                shell.queue_released(released);
+                shell.queue_released(&mut pastes);
                 if let Some(key) = next_key {
                     shell.check_paste_cut(key);
                 }
