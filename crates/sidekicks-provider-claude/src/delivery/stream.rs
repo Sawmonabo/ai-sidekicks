@@ -177,11 +177,16 @@ impl ClaudeDeliveryStream {
         let Some(kind) = ClaudeWireFrameKind::read(frame_kind) else {
             return after;
         };
-        // The session task already took these. Neither opens a turn.
+        // Session notices and hook events have their own readers. A running token estimate
+        // carries no transcript text and must never be added to the provider's usage totals.
         if matches!(
             kind,
             ClaudeWireFrameKind::SystemSessionTitleChanged
                 | ClaudeWireFrameKind::SystemCommandsChanged
+                | ClaudeWireFrameKind::SystemThinkingTokens
+                | ClaudeWireFrameKind::SystemHookStarted
+                | ClaudeWireFrameKind::SystemHookProgress
+                | ClaudeWireFrameKind::SystemHookResponse
         ) {
             return after;
         }
@@ -240,6 +245,13 @@ impl ClaudeDeliveryStream {
             ClaudeFrameBody::Message(message) => (Map::new(), Some(message)),
             ClaudeFrameBody::StreamEvent => (Map::new(), None),
         };
+        // Plugin installs can finish outside a turn. Their error text may contain private data.
+        if kind == ClaudeWireFrameKind::SystemPluginInstall {
+            if read_non_empty_string(&members, "status") == Some("failed") {
+                tracing::warn!("Claude Code reported a plugin installation failure");
+            }
+            return after;
+        }
         if kind == ClaudeWireFrameKind::SystemSessionStateChanged {
             if session.is_independent_agent
                 && let Some(lead) = turn_at_read.lead
@@ -364,15 +376,14 @@ impl ClaudeDeliveryStream {
             // A peer message replayed before its turn's `system/init`, which that turn starts with.
             if kind == ClaudeWireFrameKind::User
                 && let Some(message) = &message
+                && let Some(arrival) = read_peer_arrival(message, session.session_id, None, true)
             {
-                if let Some(arrival) = read_peer_arrival(message, session.session_id, None, true) {
-                    let mut readings = session.lock();
-                    readings.turn_senders.observe(&arrival);
-                    self.dependencies
-                        .hosted
-                        .arrivals(message, arrival, &mut readings.peer_turn);
-                    return after;
-                }
+                let mut readings = session.lock();
+                readings.turn_senders.observe(&arrival);
+                self.dependencies
+                    .hosted
+                    .arrivals(message, arrival, &mut readings.peer_turn);
+                return after;
             }
             record_unmapped(
                 session,
@@ -592,6 +603,8 @@ impl ClaudeDeliveryStream {
             | ClaudeWireFrameKind::ResultErrorMaxStructuredOutputRetries
             | ClaudeWireFrameKind::ResultUnlisted { .. }
             // Kinds that add no row; each variant says why.
+            | ClaudeWireFrameKind::SystemThinkingTokens
+            | ClaudeWireFrameKind::SystemPluginInstall
             | ClaudeWireFrameKind::SystemHookStarted
             | ClaudeWireFrameKind::SystemHookProgress
             | ClaudeWireFrameKind::SystemHookResponse

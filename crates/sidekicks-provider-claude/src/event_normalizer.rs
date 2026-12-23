@@ -100,6 +100,12 @@ pub(crate) enum ClaudeWireFrameKind {
     /// `system/worker_shutting_down`.
     #[strum(serialize = "system/worker_shutting_down")]
     SystemWorkerShuttingDown,
+    /// A live block estimate, separate from both the thinking text and billed usage.
+    #[strum(serialize = "system/thinking_tokens")]
+    SystemThinkingTokens,
+    /// Plugin installation progress can arrive before the first turn or between turns.
+    #[strum(serialize = "system/plugin_install")]
+    SystemPluginInstall,
     /// `system/hook_started`: a hook began, the daemon's own orchestration; no event.
     #[strum(serialize = "system/hook_started")]
     SystemHookStarted,
@@ -308,6 +314,7 @@ impl ClaudeWireFrameKind {
             | Self::SystemApiError
             | Self::RateLimitEvent
             | Self::SystemInit
+            | Self::SystemPluginInstall
             | Self::SystemCommandsChanged
             | Self::SystemSessionTitleChanged
             | Self::SystemSessionStateChanged
@@ -348,6 +355,7 @@ impl ClaudeWireFrameKind {
             | Self::ResultErrorDuringExecution
             | Self::ResultErrorMaxStructuredOutputRetries
             | Self::ResultUnlisted { .. }
+            | Self::SystemThinkingTokens
             | Self::SystemHookStarted
             | Self::SystemHookProgress
             | Self::SystemHookResponse
