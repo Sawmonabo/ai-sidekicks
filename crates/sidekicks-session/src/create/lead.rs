@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use super::{CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation};
 use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
@@ -20,11 +19,14 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::resolver::{current_account_guard, select_current_account};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::LeadBindingCheckParams;
-use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
+use sidekicks_provider::driver::contract::params_and_results::{
+    LeadBindingCheckParams, ListModelsParams,
+};
 use sidekicks_provider::driver::default_model::read_default_model;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+
+use super::{CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation};
 
 impl SessionCreation {
     /// Resolves the lead, account and advisor before the session has a name or place.

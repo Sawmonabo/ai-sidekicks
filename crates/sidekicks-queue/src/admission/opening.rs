@@ -852,7 +852,10 @@ pub(super) async fn read_step_bound(
 pub(super) fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
     match body {
         QueueItemBody::Message(message) => read_message_words(&message.content),
-        QueueItemBody::PlanMessage { text, .. } => Some(text.clone()),
+        QueueItemBody::PlanMessage { plan_message, .. } => Some(
+            MessageContent::new(plan_message.kind.label().to_owned())
+                .expect("the plan label is visible text"),
+        ),
         QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
     }
 }

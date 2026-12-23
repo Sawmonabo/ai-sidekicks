@@ -35,7 +35,7 @@ import {
 } from "#renderer/store/session/sent-messages.js";
 import { appendedStretchOf } from "../window/row-positions.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
-import { drawsWaitingRow, waitingRowWordsOf } from "./item-words.js";
+import { drawsWaitingRow, isHandOffSeed, waitingRowWordsOf } from "./item-words.js";
 
 /** A row waiting to be taken: the queue item it is, once known, as the queue reading read it. */
 export interface WaitingRow {
@@ -357,8 +357,14 @@ export class SentMessagePlacement {
           continue;
         }
         const rowKey = retries.first(item.id);
+        // The accepted plan has its own system row. The build label appears only as a waiting
+        // row, so a failed delivery can be retried without a second permanent message.
+        const logged =
+          item.kind === "planMessage" && !isHandOffSeed(item)
+            ? undefined
+            : waitingByItemId.get(item.id);
         const event =
-          waitingByItemId.get(item.id) ??
+          logged ??
           this.#madeEvent(
             madeEvents,
             rowKey,

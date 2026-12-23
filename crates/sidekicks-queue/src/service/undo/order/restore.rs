@@ -97,7 +97,7 @@ impl UndoService {
             None => None,
             Some(TurnOpening::Queued { kind, .. }) => Some(match kind {
                 QueuedOpeningKind::Message(words) => words.as_str().to_owned(),
-                QueuedOpeningKind::PlanMessage(words) => words.as_str().to_owned(),
+                QueuedOpeningKind::PlanMessage(kind) => kind.label().to_owned(),
                 QueuedOpeningKind::Review(target) => match target {
                     SessionReviewTarget::WorkingTree => "Review working tree",
                     SessionReviewTarget::Staged => "Review staged changes",

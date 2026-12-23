@@ -161,6 +161,8 @@ queue_item_summary_by_state! {
     /// row draws it: the plan it carries out, its place in the queue's order, and, once its
     /// delivery has failed, the daemon's reason.
     QueuePlanMessageSummary {
+        /// The transcript label to send on retry, without the provider's instructions.
+        content: MessageText,
         /// The plan it carries out.
         plan_message: PlanMessage,
     }

@@ -34,6 +34,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
       ? undefined
       : pending?.waiting;
   const failures = pending?.failures ?? [];
+  const isHandingOff = sending?.verdict === "fresh" || (!waiting && pending?.isHandingOff);
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
     waiting !== undefined || failures.length > 0,
@@ -46,7 +47,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
       : undefined;
   return (
     <>
-      {!waiting && sending?.verdict !== "fresh" && props.children}
+      {!waiting && !isHandingOff && props.children}
       {state.kind === "failed" && (
         <InlineRefusal
           code={state.refusal.code}
@@ -56,11 +57,11 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
           onTryAgain={state.retryStanding === "spent" ? retry : undefined}
         />
       )}
-      {(waiting || sending?.verdict === "fresh") && (
+      {(waiting || isHandingOff) && (
         <section className="meridian-composer-plan" aria-label="Plan">
           <span className="meridian-composer-plan__eyebrow">Plan</span>
           {waiting && <strong>{formatWireString(waiting.title)}</strong>}
-          {sending?.verdict === "fresh" ? (
+          {isHandingOff ? (
             <AnnouncedLine
               element="span"
               words="Handing the plan to a fresh session…"

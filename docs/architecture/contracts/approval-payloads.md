@@ -544,6 +544,7 @@ interface PlanPendingRequest {
 }
 interface PlanPendingResponse {
   waiting?: Pick<PlanProposedPayload, "planId" | "title" | "stepCount" | "fileCount">;
+  isHandingOff: boolean; // A destination is recorded and awaits its seed or a failure.
   failures: { failure: PlanHandOffFailedPayload; fresh: PlanFreshSession }[];
 }
 

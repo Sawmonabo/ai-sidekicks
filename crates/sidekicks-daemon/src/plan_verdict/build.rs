@@ -71,14 +71,8 @@ impl PlanBuild<'_, '_> {
         Ok(settled)
     }
 
-    /// Builds a plan holding no request: the driver moves the session to Build, the mode is stored
-    /// Build, the driver's follow-up is queued through `queue` under the plan's id, and only then
-    /// does the plan settle `accepted`. A send that fails writes no settle, moves the session back
-    /// to Plan, and fails as the send failed, the plan still waiting; a move back that fails on a
-    /// session closed or gone meanwhile is logged with the plan. Fails as the driver fails,
-    /// nothing written; with `FollowUpMissing` or `FollowUpInvalid` when the driver answers no
-    /// message or one a message refuses, and as the mode's store fails, each with the process
-    /// returned to Plan and nothing written; and as the settle fails.
+    /// Moves to Build and commits the follow-up and acceptance together under the plan's id.
+    /// A failure before the commit returns the session to Plan and leaves the decision open.
     pub(super) async fn build_holding_no_request(
         &self,
         queue: &RunQueue,

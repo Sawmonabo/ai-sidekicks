@@ -208,10 +208,11 @@ type QueueCompactionSummary = QueueItemByState<{
 
 // A message the daemon sent for a plan's verdict, on the lead's queue: the plan it carries out. It
 // carries no words to edit, so an edit naming it is refused (`agent.queueItem.changeRefused`,
-// `planMessage`); one not delivered is sent again only in its own words (`notDelivered`
-// otherwise), and a retry carrying `attachments`, `skills`, `answersQuestionId` or
+// `planMessage`). A retry repeats the public label in `content`, or it is refused
+// (`notDelivered`). A retry carrying `attachments`, `skills`, `answersQuestionId` or
 // `outputSpeedForTurn` is refused (`retryExtras`).
 type QueuePlanMessageSummary = QueueItemByState<{
+  content: string; // "Build it" or "Build this plan." The queue retains the provider prompt.
   planMessage: PlanMessage;
 }>;
 
@@ -263,7 +264,8 @@ interface AgentQueueItemCancelResponse {
 // `agent.queueItem.reorder`: one daemon-held order over the items still waiting, on the lead's
 // queue or a child's. `queueItemIds` is the full new order, naming each item once, and is refused
 // unless it names exactly the items still waiting (`agent.queueItem.changeRefused`,
-// `orderMismatch`). On Codex the daemon reorders its own hold; on Claude Code it cancels and
+// `orderMismatch`). Moving a hand-off's seed is refused with `handOffSeed`.
+// On Codex the daemon reorders its own hold; on Claude Code it cancels and
 // resends in the new order. The daemon holds the order itself because a cancel and a resend on
 // Codex would put the message last. The answer is the queue in its new order.
 interface AgentQueueItemReorderRequest {

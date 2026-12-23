@@ -783,7 +783,8 @@ fn is_unchangeable(state: SessionState) -> bool {
     }
 }
 
-fn change_refused(session_id: &SessionId, state: SessionState) -> DomainError {
+/// A change the session's current state no longer allows.
+pub fn change_refused(session_id: &SessionId, state: SessionState) -> DomainError {
     DomainError::new(
         "The session's state does not take that change.",
         RefusalCode::SessionChangeRefused,

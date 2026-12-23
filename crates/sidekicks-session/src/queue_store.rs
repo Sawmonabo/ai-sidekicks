@@ -39,6 +39,7 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::agent_tree::store::read_child_handle;
+use crate::create::hand_off::seed_not_admitted_sql;
 use crate::directory::lookups::ENDED_SESSION_STATES_SQL;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
@@ -149,7 +150,8 @@ static RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // A fresh session must open with its seed. The recorder inserts a candidate before checking
-// this guard, so the seed itself passes and any earlier send rolls back.
+// this guard, so the seed itself passes and any earlier send rolls back. An outstanding
+// withdrawal also blocks a retry, including after an archive whose task has yet to run.
 static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
     let seed = plan_message::plan_message_item_sql(
         "item",
@@ -160,13 +162,15 @@ static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({})
            AND NOT EXISTS (
              SELECT 1 FROM session_hand_offs AS hand_off
-              WHERE hand_off.session_id = @session_id AND hand_off.seed_queued = 0
-                AND NOT EXISTS (
+              WHERE hand_off.session_id = @session_id
+                AND ((hand_off.end_requested = 1 AND {})
+                  OR (hand_off.seed_queued = 0 AND NOT EXISTS (
                   SELECT 1 FROM queue_items AS item
                    WHERE item.session_id = @session_id
                      AND item.client_idempotency_key = hand_off.client_idempotency_key
-                     AND {seed}))",
-        *ENDED_SESSION_STATES_SQL
+                     AND {seed}))))",
+        *ENDED_SESSION_STATES_SQL,
+        seed_not_admitted_sql("hand_off"),
     )
 });
 
@@ -268,6 +272,12 @@ pub enum QueueItemBody {
 }
 
 impl QueueItemBody {
+    /// A fresh session's seed stays in place until its run takes it or the hand-off ends.
+    pub fn is_hand_off_seed(&self) -> bool {
+        matches!(self, Self::PlanMessage { plan_message, .. }
+            if plan_message.kind == PlanMessageKind::Seed)
+    }
+
     /// The person's message the item carries, `None` for a review, a compaction or a plan message.
     pub fn as_message(&self) -> Option<&QueueMessageBody> {
         match self {

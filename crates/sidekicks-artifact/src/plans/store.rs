@@ -40,7 +40,7 @@ static INSERT_PLAN_SQL: LazyLock<String> = LazyLock::new(|| {
 static END_HOLD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE plans SET state = '{open}'
-  WHERE id = @planId AND state = '{waiting}' AND holds_request = 1",
+  WHERE id = @planId AND session_id = @sessionId AND state = '{waiting}' AND holds_request = 1",
         open = <&'static str>::from(PlanState::Open),
         waiting = <&'static str>::from(PlanState::Waiting)
     )
@@ -50,7 +50,8 @@ static END_HOLD_SQL: LazyLock<String> = LazyLock::new(|| {
 // request.
 static SUPERSEDE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE plans SET state = '{open}' WHERE id = @planId AND state = '{waiting}'",
+        "UPDATE plans SET state = '{open}'
+  WHERE id = @planId AND session_id = @sessionId AND state = '{waiting}'",
         open = <&'static str>::from(PlanState::Open),
         waiting = <&'static str>::from(PlanState::Waiting)
     )
@@ -94,7 +95,7 @@ static WAIT_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
   SET state = CASE WHEN {newer} THEN '{open}' ELSE '{waiting}' END,
       holds_request = 0, fresh_session_id = NULL, hand_off_failure = NULL,
       resolved_by = NULL, resolved_at = NULL
-  WHERE id = @planId AND state = '{handed_off}'",
+  WHERE id = @planId AND session_id = @sessionId AND state = '{handed_off}'",
         newer = *NEWER_CARD_SQL,
         open = <&'static str>::from(PlanState::Open),
         waiting = <&'static str>::from(PlanState::Waiting),
@@ -107,7 +108,7 @@ static WAIT_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
 static REOPEN_OLDER_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE plans SET state = '{open}'
-  WHERE state = '{waiting}' AND EXISTS (
+  WHERE session_id = @sessionId AND state = '{waiting}' AND EXISTS (
     SELECT 1 FROM plans AS put_back
     WHERE put_back.id = @planId AND put_back.state = '{waiting}'
       AND put_back.session_id = plans.session_id
@@ -124,7 +125,7 @@ static SETTLE_VERDICT_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE plans
   SET state = @state, fresh_session_id = @freshSessionId, resolved_by = @resolvedBy,
       resolved_at = @resolvedAt
-  WHERE id = @planId AND state = '{waiting}'",
+  WHERE id = @planId AND session_id = @sessionId AND state = '{waiting}'",
         waiting = <&'static str>::from(PlanState::Waiting)
     )
 });
@@ -199,12 +200,16 @@ pub(crate) fn insert_plan_statement(
 /// waits on a request its driver holds. The first statement refuses the write unless the plan
 /// stands as its reason needs.
 pub(crate) fn hold_end_statements(
+    session_id: SessionId,
     plan_id: &PlanId,
     reason: PlanHoldEndedReason,
 ) -> Vec<WriteStatement> {
     let plan_statement = |sql: &'static str, expected_row_count| WriteStatement {
         sql: Cow::Borrowed(sql),
-        bindings: StatementBindings::Named(vec![text_binding("@planId", plan_id.text().as_str())]),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@planId", plan_id.text().as_str()),
+        ]),
         expected_row_count,
     };
     match reason {
@@ -222,6 +227,7 @@ pub(crate) fn hold_end_statements(
 /// A verdict that settled `plan_id` in `state`, from `device_id` at `resolved_at`, naming the
 /// session it was handed off to when it was; refused unless the plan waits.
 pub fn settle_verdict_statement(
+    session_id: SessionId,
     plan_id: &PlanId,
     state: PlanState,
     fresh_session_id: Option<&SessionId>,
@@ -232,6 +238,7 @@ pub fn settle_verdict_statement(
     WriteStatement {
         sql: Cow::Borrowed(SETTLE_VERDICT_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
             text_binding("@planId", plan_id.text().as_str()),
             text_binding("@state", state.into()),
             nullable_text_binding(
@@ -263,7 +270,7 @@ pub(crate) fn hold_end_write(
         }),
     )
     .expect("a plan.hold.ended payload names only checked ids");
-    (hold_end_statements(&plan_id, reason), event)
+    (hold_end_statements(session_id, &plan_id, reason), event)
 }
 
 /// The plans of `session_id`, or of every session when it is `None`, still waiting on a request

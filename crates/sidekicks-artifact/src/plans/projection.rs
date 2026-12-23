@@ -74,9 +74,15 @@ impl SessionProjectionFold for PlansProjection {
                 ProjectionContradiction(format!("the event's instant does not read: {refusal}"))
             })?;
         if let SessionEvent::PlanProposed(proposed) = event {
+            if proposed.session_id != envelope.session_id {
+                return Err(ProjectionContradiction(
+                    "the proposal belongs to a different session".to_owned(),
+                ));
+            }
             statements.push(insert_plan_statement(proposed, &occurred_at));
         } else if let SessionEvent::PlanAccepted(accepted) = event {
             statements.push(settle_verdict_statement(
+                envelope.session_id,
                 &accepted.plan_id,
                 PlanState::Accepted,
                 None,
@@ -85,6 +91,7 @@ impl SessionProjectionFold for PlansProjection {
             ));
         } else if let SessionEvent::PlanKept(kept) = event {
             statements.push(settle_verdict_statement(
+                envelope.session_id,
                 &kept.plan_id,
                 PlanState::Open,
                 None,
@@ -93,6 +100,7 @@ impl SessionProjectionFold for PlansProjection {
             ));
         } else if let SessionEvent::PlanHandedOff(handed_off) = event {
             statements.push(settle_verdict_statement(
+                envelope.session_id,
                 &handed_off.plan_id,
                 PlanState::HandedOff,
                 Some(&handed_off.fresh_session_id),
@@ -101,18 +109,24 @@ impl SessionProjectionFold for PlansProjection {
             ));
         } else if let SessionEvent::PlanHandOffFailed(failure) = event {
             statements.push(hand_off_progress(
+                envelope.session_id,
                 failure.plan_id,
                 failure.fresh_session_id,
                 Some(failure),
             ));
         } else if let SessionEvent::PlanHandOffCompleted(completed) = event {
             statements.push(hand_off_progress(
+                envelope.session_id,
                 completed.plan_id,
                 completed.fresh_session_id,
                 None,
             ));
         } else if let SessionEvent::PlanHoldEnded(hold_ended) = event {
-            statements.extend(hold_end_statements(&hold_ended.plan_id, hold_ended.reason));
+            statements.extend(hold_end_statements(
+                envelope.session_id,
+                &hold_ended.plan_id,
+                hold_ended.reason,
+            ));
         }
         Ok(())
     }

@@ -15,7 +15,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, MessageText, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageText, PlanMessageKind, QueueItemId};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
@@ -126,9 +126,8 @@ pub enum QueuedOpeningKind {
     Message(MessageText),
     /// The provider's review of `target`, which the person runs again from its own control.
     Review(SessionReviewTarget),
-    /// A plan's message, with the words it opened its run with; the person runs it again from
-    /// its own control.
-    PlanMessage(MessageContent),
+    /// A plan opening, identified by its public label in the preview.
+    PlanMessage(PlanMessageKind),
 }
 
 /// One of the person's messages an undo takes back.
@@ -356,7 +355,9 @@ impl QueuedOpeningKind {
         match body {
             QueueItemBody::Message(message) => Some(Self::Message(message.content.clone())),
             QueueItemBody::Review { target } => Some(Self::Review(*target)),
-            QueueItemBody::PlanMessage { text, .. } => Some(Self::PlanMessage(text.clone())),
+            QueueItemBody::PlanMessage { plan_message, .. } => {
+                Some(Self::PlanMessage(plan_message.kind))
+            }
             QueueItemBody::Compaction {} => None,
         }
     }

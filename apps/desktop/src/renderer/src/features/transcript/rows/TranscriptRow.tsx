@@ -131,7 +131,10 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
     case "agent-message":
     case "thinking": {
       const sessionStore = waitingRowsChannel?.sessionStore;
-      const plan = projectedPayload(props.row)["planMessage"] as PlanMessage | undefined;
+      const plan =
+        waitingRow?.item?.kind === "planMessage"
+          ? waitingRow.item.planMessage
+          : (projectedPayload(props.row)["planMessage"] as PlanMessage | undefined);
       const delivered =
         rowKind.kind === "user-message" &&
         waitingRow === undefined &&

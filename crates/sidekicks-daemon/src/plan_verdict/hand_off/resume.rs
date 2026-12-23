@@ -5,6 +5,7 @@ use std::error::Error;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use rusqlite::OptionalExtension;
 use sidekicks_artifact::plans::verdict::HandOffEnd;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -13,7 +14,9 @@ use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
+use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_queue::service::withdrawal::CancelOutcome;
+use sidekicks_session::changes::change_refused;
 use sidekicks_session::create::SessionCreateError;
 use sidekicks_session::create::hand_off::{HandOffEnding, read_hand_off_by_session};
 use sidekicks_std::error_description::describe_error;
@@ -33,9 +36,37 @@ const PROGRESS: &str = "SELECT seed_queued, end_requested FROM session_hand_offs
     WHERE session_id = ?1";
 
 impl PlanHandOff {
+    /// A press navigates to its destination on success. A withdrawal is a successful recovery
+    /// at startup, but must never take the person to a session they just archived or closed.
+    pub(crate) async fn finish_for_press(
+        &self,
+        hold: &KeyHold<'_, PlanId>,
+        planning: SessionId,
+        fresh: SessionId,
+    ) -> Result<(), PlanResolveError> {
+        self.run_steps(hold, planning, fresh).await?;
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let ending = snapshot
+                    .prepare_cached(PROGRESS)?
+                    .query_row([fresh.text().as_str()], |row| row.get::<_, bool>(1))
+                    .optional()?;
+                if ending == Some(false) {
+                    return Ok(());
+                }
+                Err(match read_session_state(&snapshot, &fresh)? {
+                    Some(state) => change_refused(&fresh, state),
+                    None => session_not_found(&fresh),
+                }
+                .into())
+            })
+            .await
+    }
+
     /// Runs the steps within a single bound and records the same failure for every caller.
     /// Rechecks the destination under the lock so a late retry cannot recreate a withdrawn seed.
-    pub(crate) async fn run_steps(
+    pub(super) async fn run_steps(
         &self,
         hold: &KeyHold<'_, PlanId>,
         planning: SessionId,

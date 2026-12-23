@@ -49,8 +49,7 @@ pub enum AgentQueueItemChangeRefusedReason {
     CompactionItem,
     /// The edit names a plan message, which carries no words to edit.
     PlanMessage,
-    /// The cancel names the first message of a hand-off's fresh session, which only ending the
-    /// hand-off cancels.
+    /// A cancel or reorder would remove or move the seed that opens a hand-off's fresh session.
     HandOffSeed,
     /// A retry of a review, a compaction or a plan message carried files, skills, an answered
     /// question or a speed, which none of them can take.

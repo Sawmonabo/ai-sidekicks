@@ -7,11 +7,11 @@ use std::hash::BuildHasher;
 
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queue::summary::{
     QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
     QueueReviewSummary,
 };
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::draft::SessionAttachmentSummary;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -394,11 +394,13 @@ fn summary_of<Hasher: BuildHasher>(
                 handed_back_reason: reason,
             },
         }),
-        // A plan message is the daemon's, drawn by its plan and never as the person's words; it
-        // waits only on the lead's queue.
+        // Retries repeat only the public label. The provider receives the original queued text.
         QueueItemBody::PlanMessage { plan_message, .. } => {
+            let content = MessageText::new(plan_message.kind.label().to_owned())
+                .expect("the plan label contains no NUL");
             QueueItemSummary::PlanMessage(match state {
                 RecordedQueueItemState::Queued => QueuePlanMessageSummary::Queued {
+                    content,
                     id,
                     client_idempotency_key,
                     position,
@@ -410,6 +412,7 @@ fn summary_of<Hasher: BuildHasher>(
                     handed_back_reason: None,
                 },
                 RecordedQueueItemState::Admitted => QueuePlanMessageSummary::Admitted {
+                    content,
                     id,
                     client_idempotency_key,
                     position,
@@ -421,6 +424,7 @@ fn summary_of<Hasher: BuildHasher>(
                     handed_back_reason: None,
                 },
                 RecordedQueueItemState::Superseded => QueuePlanMessageSummary::Superseded {
+                    content,
                     id,
                     client_idempotency_key,
                     position,
@@ -432,6 +436,7 @@ fn summary_of<Hasher: BuildHasher>(
                     handed_back_reason: None,
                 },
                 RecordedQueueItemState::Canceled => QueuePlanMessageSummary::Canceled {
+                    content,
                     id,
                     client_idempotency_key,
                     position,
@@ -444,6 +449,7 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::NotDelivered { reason } => {
                     QueuePlanMessageSummary::NotDelivered {
+                        content,
                         id,
                         client_idempotency_key,
                         position,
@@ -457,6 +463,7 @@ fn summary_of<Hasher: BuildHasher>(
                 }
                 RecordedQueueItemState::HandedBack { reason } => {
                     QueuePlanMessageSummary::HandedBack {
+                        content,
                         id,
                         client_idempotency_key,
                         position,

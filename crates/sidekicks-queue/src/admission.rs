@@ -46,7 +46,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::process_identity::ProviderProcessIds;
@@ -55,14 +55,14 @@ use sidekicks_session::driver_resolution::{
 };
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
+    session_takes_messages,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::{DaemonStopRefusal, RunStartRequest};
-use sidekicks_std::error_description::describe_error;
+use sidekicks_session::run::start_request::RunStartRequest;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
@@ -80,7 +80,6 @@ use self::run_changes::SessionRunChanges;
 use crate::agent_switch::AgentSwitchBoundary;
 use crate::changes::QueueChangeSignals;
 use crate::delivery::QueueDelivery;
-use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
 use crate::memory_gate::{MemoryAdmission, MemoryAdmissionState, MemoryGate};
 use crate::provider_session::ProviderSessions;
@@ -114,13 +113,6 @@ static TIMED_OUT_DETAIL: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>
     LazyLock::new(|| {
         FreeFormText::new("The run waited longer than the delivery timeout to start".to_owned())
             .expect("the detail is non-blank and within the cap")
-    });
-
-// The detail of a failed start whose failure has no words.
-static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
-    LazyLock::new(|| {
-        FreeFormText::new("The run could not be started".to_owned())
-            .expect("the fallback is non-blank and within the cap")
     });
 
 /// What the admission reads, writes and calls.
@@ -526,11 +518,24 @@ impl QueueAdmission {
                 return self.yield_queued_run(&hold, run_id).await;
             }
             let is_placed = self.lock().places.contains_key(&run_id);
-            let candidates = if is_placed {
+            let mut candidates = if is_placed {
                 self.read_waiting(run_id).await?
             } else {
                 Vec::new()
             };
+            // An archive can commit while its withdrawal still waits for the plan lock.
+            // Leave that seed for the withdrawal, even if this start got the queue lock first.
+            if candidates.iter().any(|item| item.body.is_hand_off_seed())
+                && !self
+                    .deps
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        Ok::<_, QueueError>(session_takes_messages(reader, &session_id)?)
+                    })
+                    .await?
+            {
+                candidates.retain(|item| !item.body.is_hand_off_seed());
+            }
             match self.take_opening(pending, &candidates) {
                 // Handed behind a compaction, it starts a turn of the provider's own, whose run
                 // takes it, so the run gives way once that run holds the session's turn.
@@ -647,68 +652,6 @@ impl QueueAdmission {
         }
         self.deps.openings.remove(run_id);
         Ok(())
-    }
-
-    // What a start that failed leaves: a run an interrupt claimed keeps the interrupt's choice, and
-    // one still queued ends with every message, since a run left queued would hold every later
-    // send.
-    async fn settle_failed_start(&self, session_id: SessionId, run_id: RunId, error: QueueError) {
-        if is_invalid_transition(&error) {
-            return;
-        }
-        let state = match read_run_through::<QueueError>(&self.deps.pool, run_id).await {
-            Ok(run) => run.map(|run| run.state),
-            Err(read) => {
-                log_failure(
-                    session_id,
-                    run_id,
-                    &read,
-                    "reading a run after its failed start",
-                );
-                None
-            }
-        };
-        if state == Some(RunState::Interrupted) {
-            return;
-        }
-        // A start the daemon's stop refused is no failure: its run stays `starting` for the stop's
-        // settle or the next start's.
-        if DaemonStopRefusal::is_among_causes(&error) {
-            tracing::info!(
-                session_id = %session_id,
-                run_id = %run_id,
-                "a queued run's start was refused by the daemon's stop"
-            );
-            return;
-        }
-        log_failure(session_id, run_id, &error, "starting a queued run failed");
-        if state != Some(RunState::Queued) {
-            return;
-        }
-        if let Err(end_error) = self.fail_queued_start(session_id, run_id, &error).await {
-            log_failure(
-                session_id,
-                run_id,
-                &end_error,
-                "ending a run after its failed start failed",
-            );
-        }
-    }
-
-    async fn fail_queued_start(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        error: &(dyn Error + Send + Sync + 'static),
-    ) -> Result<(), QueueError> {
-        self.release(run_id);
-        let detail = bound_failure_detail(&describe_error(error), START_FAILED_FALLBACK.clone());
-        let hold = self.deps.session_lock.hold_session(session_id).await;
-        let waiting = self.read_waiting(run_id).await?;
-        let reason =
-            failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error));
-        self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
-            .await
     }
 
     // Waits until the session's process no longer comes back on its own, within the delivery

@@ -18,6 +18,7 @@ use futures::FutureExt;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::plan::PlanHandOffCompletedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::{
     SessionLinkKind, SessionRelatedListEntry, SessionRelatedListUpdate,
@@ -186,14 +187,18 @@ impl SessionRelatedRanking {
         }
     }
 
-    /// Follows every committed rename of `followers` and starts the re-scoring task, both until
-    /// the returned handle's stop.
+    /// Follows committed renames and plan hand-offs and starts the re-scoring task until stopped.
     pub fn start(self: &Arc<Self>, followers: &Arc<SessionEventFollowers>) -> RelatedRescoring {
         let ranking = Arc::clone(self);
         // Runs on the writer's pump, so it only names the session for the task.
         let attachment = followers.follow_all(move |event| {
             if event.envelope.event_type() == SessionEventType::SessionRenamed {
                 ranking.renamed.add(event.envelope.session_id());
+            } else if event.envelope.event_type() == SessionEventType::PlanHandOffCompleted {
+                let completed: PlanHandOffCompletedPayload = serde_json::from_value(
+                    serde_json::Value::Object(event.envelope.payload().clone()),
+                )?;
+                ranking.rescore_around([event.envelope.session_id(), completed.fresh_session_id]);
             }
             Ok(())
         });

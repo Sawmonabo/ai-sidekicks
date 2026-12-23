@@ -54,6 +54,17 @@ impl RunQueue {
             )
             .into());
         }
+        if waiting
+            .iter()
+            .zip(requested)
+            .any(|(item, requested_id)| item.body.is_hand_off_seed() && item.id != *requested_id)
+        {
+            return Err(change_refused(
+                AgentQueueItemChangeRefusedReason::HandOffSeed,
+                "A hand-off's seed must keep its place",
+            )
+            .into());
+        }
         let withdrawals = self.delivery.take_back(&hold, &waiting).await?;
         let movable: Vec<QueueItemRecord> = waiting
             .iter()

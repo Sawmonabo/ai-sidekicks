@@ -5,6 +5,7 @@
 //! long, back to the person.
 
 use std::error::Error;
+use std::sync::LazyLock;
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
@@ -15,20 +16,98 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
+use sidekicks_session::run::read::read_run_through;
 use sidekicks_session::run::refusals::RunRefusal;
+use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_session::run::state_change::RunStateChange;
+use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::WriteStatement;
 
-use super::QueueAdmission;
-use crate::delivery::run_end::{failed_delivery_outcome, outcome_companions};
+use super::{QueueAdmission, is_invalid_transition, log_failure};
+use crate::delivery::run_end::{
+    failed_delivery_outcome, failed_delivery_reason, outcome_companions,
+};
 use crate::error::QueueError;
 use crate::recorder::QueueRecordError;
 
+static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
+    LazyLock::new(|| {
+        FreeFormText::new("The run could not be started".to_owned())
+            .expect("the fallback is non-blank and within the cap")
+    });
+
 impl QueueAdmission {
+    /// A failed start ends the queued run with all its waiting messages, unless an interrupt or
+    /// the daemon's stop already owns its outcome.
+    pub(super) async fn settle_failed_start(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        error: QueueError,
+    ) {
+        if is_invalid_transition(&error) {
+            return;
+        }
+        let state = match read_run_through::<QueueError>(&self.deps.pool, run_id).await {
+            Ok(run) => run.map(|run| run.state),
+            Err(read) => {
+                log_failure(
+                    session_id,
+                    run_id,
+                    &read,
+                    "reading a run after its failed start",
+                );
+                None
+            }
+        };
+        if state == Some(RunState::Interrupted) {
+            return;
+        }
+        // A start the daemon's stop refused is no failure: its run stays `starting` for the stop's
+        // settle or the next start's.
+        if DaemonStopRefusal::is_among_causes(&error) {
+            tracing::info!(
+                session_id = %session_id,
+                run_id = %run_id,
+                "a queued run's start was refused by the daemon's stop"
+            );
+            return;
+        }
+        log_failure(session_id, run_id, &error, "starting a queued run failed");
+        if state != Some(RunState::Queued) {
+            return;
+        }
+        if let Err(end_error) = self.fail_queued_start(session_id, run_id, &error).await {
+            log_failure(
+                session_id,
+                run_id,
+                &end_error,
+                "ending a run after its failed start failed",
+            );
+        }
+    }
+
+    async fn fail_queued_start(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        error: &(dyn Error + Send + Sync + 'static),
+    ) -> Result<(), QueueError> {
+        self.release(run_id);
+        let detail = bound_failure_detail(&describe_error(error), START_FAILED_FALLBACK.clone());
+        let hold = self.deps.session_lock.hold_session(session_id).await;
+        let waiting = self.read_waiting(run_id).await?;
+        let reason =
+            failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error));
+        self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
+            .await
+    }
+
     /// Ends the queued run `run_id` `stopped`, quietly, once the person removed every message it
     /// was queued for or its held compactions took every item, with `outcomes` and `statements`
     /// in the same write. Called under `hold`; fails with the write's refusal when the run or one

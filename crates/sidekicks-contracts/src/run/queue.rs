@@ -379,6 +379,16 @@ pub enum PlanMessageKind {
     Seed,
 }
 
+impl PlanMessageKind {
+    /// The public words of a plan message, also used for retry. Provider instructions stay private.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build it",
+            Self::Seed => "Build this plan.",
+        }
+    }
+}
+
 /// The plan a daemon-sent message carries out: the plan, what the message is for, and, on a seed,
 /// the planning session it came from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

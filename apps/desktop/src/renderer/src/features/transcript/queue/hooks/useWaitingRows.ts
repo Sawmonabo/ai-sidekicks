@@ -19,7 +19,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { drawsWaitingRow, handBackOf, waitingRowNounOf } from "../item-words.js";
+import { drawsWaitingRow, handBackOf, isHandOffSeed, waitingRowNounOf } from "../item-words.js";
 import { reorderedQueueItemIds, type QueueMoveAnchor } from "../order.js";
 import { handBackLabel, type WaitingRow } from "../placement.js";
 import type { QueueFeed } from "../reading.js";
@@ -51,7 +51,7 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
   const movableKeys = useMemo(
     () =>
       [...waitingRowByKey]
-        .filter(([, waitingRow]) => waitingRow.item?.state === "queued")
+        .filter(([, { item }]) => item?.state === "queued" && !isHandOffSeed(item))
         .map(([rowKey]) => rowKey),
     [waitingRowByKey],
   );

@@ -6,13 +6,13 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCancelResponse, AgentQueueItemCanceledState,
-    PlanMessageKind, QueueItemId,
+    QueueItemId,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::queue_store::{
-    QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
+    QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
 };
 use sidekicks_session::run::read::read_run_through;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -54,23 +54,12 @@ impl RunQueue {
             .read_item(item_id)
             .await?
             .ok_or_else(|| queue_item_not_found(item_id))?;
-        // A plan's build message is the person's to remove as any of theirs; a hand-off's seed is
-        // the daemon's, which the fresh session's archive withdraws, whatever it reads.
-        if let QueueItemBody::PlanMessage { plan_message, .. } = &item.body {
-            match plan_message.kind {
-                PlanMessageKind::Build => {}
-                PlanMessageKind::Seed => {
-                    return Err(change_refused(
-                        AgentQueueItemChangeRefusedReason::HandOffSeed,
-                        &format!(
-                            "Queue item {} is the first message of a hand-off's fresh session, \
-                             which only ending the hand-off cancels",
-                            item.id
-                        ),
-                    )
-                    .into());
-                }
-            }
+        if item.body.is_hand_off_seed() {
+            return Err(change_refused(
+                AgentQueueItemChangeRefusedReason::HandOffSeed,
+                &format!("Only ending the hand-off cancels its seed {}", item.id),
+            )
+            .into());
         }
         let canceled = AgentQueueItemCancelResponse {
             queue_item_id: item_id,

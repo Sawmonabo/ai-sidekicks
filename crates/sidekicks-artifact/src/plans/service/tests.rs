@@ -268,6 +268,7 @@ async fn a_hand_off_whose_fresh_session_went_puts_its_plan_back_up(#[case] newer
         )
         .expect("a plan.handedOff payload names only checked ids");
         let verdict = settle_verdict_statement(
+            session_id,
             &plan_id,
             PlanState::HandedOff,
             Some(&fresh_session_id),

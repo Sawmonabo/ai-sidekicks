@@ -76,15 +76,9 @@ const DESCRIPTORS_BY_ROW_KIND: { readonly [TKind in TranscriptRowKind]: Descript
   },
 };
 
-/**
- * Which row kind each body-bearing event type takes.
- *
- * Keyed by exact type, not prefix: a prefix would silently absorb a later `agent.toolCall.*` type
- * nobody has looked at.
- */
-/** The type of the event a failed tool call ends in. */
 const TOOL_CALL_FAILED_EVENT_TYPE = "agent.toolCall.failed" satisfies SessionEventType;
 
+// An exact type keeps a new tool-call event from silently becoming a transcript row.
 const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
   [USER_MESSAGE_EVENT_TYPE, "user-message"],
   ["plan.proposed", "plan"],

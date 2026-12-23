@@ -312,6 +312,7 @@ impl PlanVerdicts {
         let resolved_at = WireInstant::now();
         let mut transactional_prelude = Vec::with_capacity(1 + caller_statements.len());
         transactional_prelude.push(settle_verdict_statement(
+            session_id,
             &plan_id,
             state,
             fresh_session_id.as_ref(),

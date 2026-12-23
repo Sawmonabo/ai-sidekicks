@@ -16,7 +16,6 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Weak};
 
-use crate::run::agent::read_session_lead;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde_json::json;
@@ -48,6 +47,7 @@ use crate::changes::session_name_of;
 use crate::create::provisioning::{SessionFinishFailure, failed_at, finish_failure};
 use crate::create::{CreateTarget, SessionCreateError, SessionCreation};
 use crate::queue_store::plan_message::plan_message_item_sql;
+use crate::run::agent::read_session_lead;
 
 const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
   (session_id, client_idempotency_key, plan_id, planning_session_id, lead, permission_level,

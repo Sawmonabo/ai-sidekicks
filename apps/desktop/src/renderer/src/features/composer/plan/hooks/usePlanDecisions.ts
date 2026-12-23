@@ -86,7 +86,10 @@ export function usePlanDecisions(
   }
   const current =
     state.kind === "loaded" && answered && state.value.waiting === answered
-      ? { ...state, value: { failures: state.value.failures } }
+      ? {
+          ...state,
+          value: { isHandingOff: state.value.isHandingOff, failures: state.value.failures },
+        }
       : state;
   return { state: current, retry: () => read.refresh("user-request"), resolve, sending, failed };
 }

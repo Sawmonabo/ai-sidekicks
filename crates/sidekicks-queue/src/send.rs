@@ -420,9 +420,7 @@ impl QueueSends {
                 },
                 RecordedQueueItemState::NotDelivered { .. },
             ) => {
-                if message.body.content.as_str()
-                    != crate::recorder::plan_message_label(plan_message.kind)
-                {
+                if message.body.content.as_str() != plan_message.kind.label() {
                     return Err(not_own_words_refusal(replaces.id).into());
                 }
                 let members = message_extras(&message.body);
@@ -635,6 +633,8 @@ impl QueueSends {
     async fn record(&self, send: RecordedSend) -> Result<QueueItemRecord, SendFailure> {
         let session_id = send.item.session_id;
         let key = send.item.client_idempotency_key.clone();
+        let new_run =
+            matches!(send.route, SendRoute::NewRun { .. }).then_some(send.item.target_run_id);
         match self.deps.recorder.record_send(send).await {
             Ok(recorded) => Ok(recorded),
             Err(RecordSendError::Refused(SendRefusal::RouteChanged)) => {
@@ -666,6 +666,14 @@ impl QueueSends {
                 saved.ok_or_else(|| {
                     SendFailure::Error(Box::new(persistence_unavailable(None).into()))
                 })
+            }
+            Err(RecordSendError::ReadBack(error)) => {
+                if let Some(run_id) = new_run {
+                    self.deps.admission.start(session_id, run_id);
+                }
+                Err(SendFailure::Error(Box::new(
+                    persistence_unavailable(Some(error)).into(),
+                )))
             }
             Err(RecordSendError::Record(error)) => Err(SendFailure::Error(Box::new(
                 persistence_unavailable(Some(error)).into(),

@@ -304,6 +304,8 @@ pub struct PlanPendingResponse {
     )]
     #[schemars(with = "WaitingPlan")]
     pub waiting: Option<WaitingPlan>,
+    /// A destination is recorded but the seed has not been queued or failed.
+    pub is_handing_off: bool,
     /// Each unfinished hand-off whose last attempt failed.
     pub failures: Vec<FailedPlanHandOff>,
 }

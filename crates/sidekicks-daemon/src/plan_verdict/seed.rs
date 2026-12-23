@@ -5,7 +5,7 @@
 //! commit-trailer lines and every line naming one of its provider's permission identifiers go
 //! whole. The pointer is added after that, so nothing rewrites it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub(crate) mod writer_vocabulary;
@@ -243,37 +243,34 @@ impl<'a> NameIndex<'a> {
         character: char,
     ) -> Option<(usize, usize, Option<&str>)> {
         let rest = &line[index..];
-        let whole = self.whole_names.get(&character).and_then(|candidates| {
-            candidates.iter().find(|candidate| {
-                rest.starts_with(candidate.name) && ends_a_name(&rest[candidate.name.len()..])
+        let whole = self.whole_names.get(&character);
+        let bare = self.bare_names.get(&character.to_ascii_lowercase());
+        whole
+            .into_iter()
+            .chain(bare)
+            .flatten()
+            .find_map(|candidate| {
+                let end = index + candidate.name.len();
+                let is_whole = candidate.kind_words.is_empty();
+                let text = rest.get(..candidate.name.len())?;
+                let matches = if is_whole {
+                    text == candidate.name
+                } else {
+                    text.eq_ignore_ascii_case(candidate.name)
+                };
+                if !matches || !ends_a_name(&line[end..]) {
+                    return None;
+                }
+                let is_code_span = line[..index].ends_with('`') && line[end..].starts_with('`');
+                if is_code_span {
+                    return Some(match candidate.replacement.as_deref() {
+                        Some(description) => (index, end, Some(description)),
+                        None => (index - 1, end + 1, None),
+                    });
+                }
+                (is_whole || stands_beside_kind_word(line, index, end, candidate.kind_words))
+                    .then_some((index, end, candidate.replacement.as_deref()))
             })
-        });
-        if let Some(name) = whole {
-            return Some((index, index + name.name.len(), name.replacement.as_deref()));
-        }
-        let candidates = self.bare_names.get(&character.to_ascii_lowercase())?;
-        candidates.iter().find_map(|candidate| {
-            let end = index + candidate.name.len();
-            let is_name = rest
-                .get(..candidate.name.len())
-                .is_some_and(|text| text.eq_ignore_ascii_case(candidate.name))
-                && ends_a_name(&line[end..]);
-            if !is_name {
-                return None;
-            }
-            let is_code_span = line[..index].ends_with('`') && line[end..].starts_with('`');
-            if is_code_span {
-                return Some(match candidate.replacement.as_deref() {
-                    Some(description) => (index, end, Some(description)),
-                    None => (index - 1, end + 1, None),
-                });
-            }
-            stands_beside_kind_word(line, index, end, candidate.kind_words).then_some((
-                index,
-                end,
-                candidate.replacement.as_deref(),
-            ))
-        })
     }
 }
 
@@ -283,7 +280,8 @@ fn index_names<'a>(
     names: impl Iterator<Item = (&'a WriterName, &'static [&'static str])>,
     key: fn(char) -> char,
 ) -> HashMap<char, Vec<IndexedName<'a>>> {
-    let mut by_name: HashMap<(&'a str, &'static [&'static str]), Option<String>> = HashMap::new();
+    // Equal names can belong to several kinds. Keep their order stable across seed retries.
+    let mut by_name: BTreeMap<(&'a str, &'static [&'static str]), Option<String>> = BTreeMap::new();
     for (name, kind_words) in names {
         let description = name
             .description

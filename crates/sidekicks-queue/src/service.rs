@@ -58,6 +58,7 @@ use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::lost_folder::LostFolderCheck;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use self::answer_continue::HaltedRunRecord;
@@ -185,7 +186,7 @@ pub struct RunQueue {
     // Holds a lead hold's release before it resumes the paused run it opened.
     #[cfg(test)]
     resume_pause: sidekicks_std::pause_point::PausePoint,
-    // The continues the person's answers owe the leads a restart held.
+    // Continues after an answer and plan sends that must finish even if their callers leave.
     continues: TaskTracker,
     // Where a continue that failed on the daemon's side halts its run.
     halted_runs: Arc<dyn HaltedRunRecord>,
@@ -539,14 +540,8 @@ impl RunQueue {
         Ok(created_response_of(written.item))
     }
 
-    /// Queues the message the daemon sends for the verdict `device_id` gave on a plan, `text`
-    /// carrying out `plan_message`, under `client_idempotency_key` (the plan's id for its build,
-    /// the hand-off's key for its seed). It goes as a review does: behind the live lead run's turn
-    /// or the messages waiting to continue the interrupted one, else at once, waking a session
-    /// with no live process, and opens a run of its own with its words; it is recorded as
-    /// `user.message.sent` naming that device and carrying the plan. A send again under the same
-    /// key answers the original item. The first send commits the verdict's event and state
-    /// in the same write as the message.
+    /// Queues a plan's own turn and commits its verdict in the same write. The plan id for a
+    /// build or the hand-off key for a seed identifies the original item on retry.
     pub async fn send_plan_message(
         &self,
         session_id: SessionId,
@@ -564,22 +559,38 @@ impl RunQueue {
         self.refuse_unchangeable(session_id).await?;
         let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
-        let hold = self.session_lock.hold_session(session_id).await;
-        if let Some(saved) = self.read_saved(session_id, &key).await? {
-            return saved_plan_message(saved, &plan_message);
+        // A hand-off timeout can cancel a wait for the lock. Once writing starts, the queue
+        // must still start the run even if the caller leaves during the commit.
+        let queue = self.this.upgrade().expect("the queue lives during a call");
+        let canceled = CancellationToken::new();
+        let _guard = canceled.clone().drop_guard();
+        let sending = self.continues.spawn(async move {
+            let Some(hold) = canceled
+                .run_until_cancelled(queue.session_lock.hold_session(session_id))
+                .await
+            else {
+                return Err(QueueError::Stopped);
+            };
+            if let Some(saved) = queue.read_saved(session_id, &key).await? {
+                return saved_plan_message(saved, &plan_message);
+            }
+            let item = QueueSendItem::PlanMessage {
+                verdict: Some(Box::new(verdict)),
+                item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
+                plan_message: plan_message.clone(),
+                text,
+                device_id,
+                client_idempotency_key: key,
+                provider_account_id,
+                run_config,
+            };
+            let written = queue.sends.send(&hold, item, None).await?;
+            saved_plan_message(written.item, &plan_message)
+        });
+        match sending.await {
+            Ok(result) => result,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
-        let item = QueueSendItem::PlanMessage {
-            verdict: Some(Box::new(verdict)),
-            item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
-            plan_message: plan_message.clone(),
-            text,
-            device_id,
-            client_idempotency_key: key,
-            provider_account_id,
-            run_config,
-        };
-        let written = self.sends.send(&hold, item, None).await?;
-        saved_plan_message(written.item, &plan_message)
     }
 
     // Refuses a send to a session that takes no change before admission reads its provider, so a

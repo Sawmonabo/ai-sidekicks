@@ -36,7 +36,7 @@ impl PlanResolution {
                     && let Ok(hold) = self.verdicts.plan_lock().try_acquire(plan_id)
                 {
                     hand_off
-                        .run_steps(&hold, session_id, fresh_session_id)
+                        .finish_for_press(&hold, session_id, fresh_session_id)
                         .await?;
                 }
                 return Ok(answer);
@@ -100,7 +100,7 @@ impl PlanResolution {
         };
         if outcome == PlanSettleOutcome::Settled {
             hand_off
-                .run_steps(&hold, session_id, fresh_session_id)
+                .finish_for_press(&hold, session_id, fresh_session_id)
                 .await?;
         }
         answer_settle(

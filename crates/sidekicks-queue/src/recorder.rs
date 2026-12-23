@@ -22,8 +22,8 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemAdmittedState, AgentQueueItemCanceledPayload,
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
     AgentQueueItemNotDeliveredState, AgentQueueItemSupersededPayload,
-    AgentQueueItemSupersededState, MessageContent, MessageText, PlanMessage, PlanMessageKind,
-    QueueItemId, QueueItemQueuedState, SessionMention, UserMessageSentPayload,
+    AgentQueueItemSupersededState, MessageContent, MessageText, PlanMessage, QueueItemId,
+    QueueItemQueuedState, SessionMention, UserMessageSentPayload,
 };
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
@@ -149,9 +149,12 @@ pub(crate) enum RecordSendError {
     /// A guard of the write refused it.
     #[error(transparent)]
     Refused(SendRefusal),
-    /// The write failed otherwise, or its item could not be read back.
-    #[error("the send was not recorded or not read back")]
+    /// The write failed otherwise.
+    #[error("the send was not recorded")]
     Record(#[from] QueueRecordError),
+    /// The write committed, so the queue must still start a run it created.
+    #[error("the recorded send could not be read back")]
+    ReadBack(#[source] QueueRecordError),
 }
 
 /// Why a queue change was not recorded or its item not read back.
@@ -373,7 +376,7 @@ impl QueueRecorder {
             // Only the queued opening carries provider instructions and the local transcript path.
             QueueItemBody::PlanMessage { plan_message, .. } => {
                 preceding_events.extend(item_events);
-                let words = plan_message_label(plan_message.kind);
+                let words = plan_message.kind.label();
                 sent_message_draft(
                     &item,
                     MessageText::new(words.to_owned()).expect("the plan label contains no NUL"),
@@ -440,13 +443,14 @@ impl QueueRecorder {
             );
         }
         let item_id = item.id;
-        let recorded = self
-            .pool
+        self.pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueRecordError>(QueueItemReader::new(reader).get(&item_id)?)
+                QueueItemReader::new(reader)
+                    .get(&item_id)?
+                    .ok_or(QueueRecordError::Unreadable { item_id })
             })
-            .await?;
-        Ok(recorded.ok_or(QueueRecordError::Unreadable { item_id })?)
+            .await
+            .map_err(RecordSendError::ReadBack)
     }
 
     /// Moves `item` out of `queued` to `outcome` with its event in one write. Fails as
@@ -767,14 +771,6 @@ fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
         state: AgentQueueItemAdmittedState::Value,
         run_id,
     })
-}
-
-/// The person's words on a plan send, also the only words a retry may repeat.
-pub(crate) fn plan_message_label(kind: PlanMessageKind) -> &'static str {
-    match kind {
-        PlanMessageKind::Build => "Build it",
-        PlanMessageKind::Seed => "Build this plan.",
-    }
 }
 
 // The `user.message.sent` of the words `message` that `item` sends, read as `first_words`, under

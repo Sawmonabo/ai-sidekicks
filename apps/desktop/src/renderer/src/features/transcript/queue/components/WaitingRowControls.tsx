@@ -9,7 +9,7 @@
 
 import type { QueueItemState } from "@ai-sidekicks/contracts/run/queue";
 
-import { handBackOf } from "../item-words.js";
+import { handBackOf, isHandOffSeed } from "../item-words.js";
 import { MessageFiles } from "./MessageFiles.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -73,7 +73,11 @@ export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Elemen
   // the same place is said again.
   const movedHere = lastMove?.rowKey === rowKey ? lastMove : undefined;
   useAnnounceWhenChanged(movedHere?.sentence, "polite", { attempt: movedHere });
-  if (waitingRow.item?.state !== WAITING_STATE || waitingRows.editingRowKey === rowKey) {
+  if (
+    waitingRow.item?.state !== WAITING_STATE ||
+    isHandOffSeed(waitingRow.item) ||
+    waitingRows.editingRowKey === rowKey
+  ) {
     return null;
   }
   return (
@@ -101,7 +105,11 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
   const { rowKey, waitingRow, waitingRows } = props;
   const { item } = waitingRow;
   const { queue, composerRequests, runAct } = waitingRows;
-  if (item?.state !== WAITING_STATE || waitingRows.editingRowKey === rowKey) {
+  if (
+    item?.state !== WAITING_STATE ||
+    isHandOffSeed(item) ||
+    waitingRows.editingRowKey === rowKey
+  ) {
     return null;
   }
   const queueItemId = item.id;
