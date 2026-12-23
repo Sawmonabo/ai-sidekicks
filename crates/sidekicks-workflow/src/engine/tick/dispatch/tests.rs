@@ -302,6 +302,7 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
         StepSettlement::Completed {
             outputs,
             cost,
+            publication,
             records:
                 crate::kinds::records::StepRecords {
                     log_lines,
@@ -309,6 +310,10 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
                     ..
                 },
         } => {
+            assert!(
+                publication.is_none(),
+                "these steps publish no workflow results"
+            );
             let run_variables: Map<String, Value> = run_variables
                 .iter()
                 .map(|(name, variable)| {

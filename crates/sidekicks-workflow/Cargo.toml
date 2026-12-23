@@ -44,7 +44,7 @@ sidekicks-contracts = { workspace = true, features = ["workflow-expressions", "w
 sidekicks-ipc.workspace = true
 sidekicks-platforms.workspace = true
 sidekicks-policy.workspace = true
-sidekicks-std.workspace = true
+sidekicks-std = { workspace = true, features = ["outbound-http"] }
 sidekicks-store.workspace = true
 sidekicks-workspace.workspace = true
 subtle.workspace = true

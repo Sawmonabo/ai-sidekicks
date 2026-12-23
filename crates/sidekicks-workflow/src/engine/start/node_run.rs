@@ -62,11 +62,11 @@ pub(crate) struct StartedReusedStep {
 impl WorkflowRunStarter {
     /// Starts `start`'s run as `node_run`, on its plan: the start's checks, with
     /// `workflow.node.notFound` for a target outside the main flow, the plan on one pooled read, the
-    /// trigger reused where no items were given or the given items equal its earlier input, and
+    /// trigger reused where input was omitted or the given items equal its earlier input, and
     /// every covered node executed where they differ; each reused output read back and split;
     /// then the start's one write naming the node run, holding the trigger's row and input only
-    /// where the trigger runs. A trigger given no items that runs starts on its earlier input, or,
-    /// with no earlier step, fills its declared inputs from none. Reuses only steps of runs that
+    /// where the trigger runs. A trigger with omitted input starts on its earlier items or, with
+    /// no earlier step, the same defaults as a whole run. Reuses only steps of runs that
     /// worked in this run's repository: the named project's, else the session's. Fails as
     /// [`WorkflowRunStarter::start`] does, and with [`WorkflowRunStartError::Plan`],
     /// [`WorkflowRunStartError::ReusedOutput`] or [`WorkflowRunStartError::ReusedOutputStore`]
@@ -146,9 +146,9 @@ impl WorkflowRunStarter {
             // declared inputs as they are now.
             (None, Some(earlier)) => Some(fill_start_items(
                 &checked.declared_inputs,
-                &read_earlier(&earlier).await?,
+                Some(&read_earlier(&earlier).await?),
             )?),
-            (None, None) => Some(fill_start_items(&checked.declared_inputs, &[])?),
+            (None, None) => Some(fill_start_items(&checked.declared_inputs, None)?),
             (Some(items), _) => Some(items),
         };
         let executed_node_ids = plan.executed.clone();

@@ -146,8 +146,8 @@ pub(crate) struct WorkflowRunStart {
     pub parent_step: Option<WorkflowStepKey>,
     /// Its place in its chain.
     pub chain: WorkflowRunChainPlace,
-    /// The items it was given, whose first item's `json` fills the trigger's declared inputs;
-    /// `None` reads as no items on a whole run, and on a node run as its trigger's earlier data.
+    /// The first item's `json` fills the trigger's declared inputs. Omitted input uses defaults
+    /// on a fresh run. Node runs and retries look for the earlier trigger data first.
     pub input: Option<Vec<WorkflowItem>>,
 }
 
@@ -207,7 +207,7 @@ struct CheckedStart {
     /// The inputs the trigger declares.
     declared_inputs: Vec<WorkflowTriggerInput>,
     /// The items the trigger step starts on; `None` where it does not run, or until a node run
-    /// given no items or a retry decides what it runs on.
+    /// with omitted input or a retry decides what it runs on.
     start_items: Option<Vec<WorkflowItem>>,
     session: SessionWorkingFolder,
     /// The folder of the project the start names, which its run works in; `None` where it names

@@ -146,16 +146,12 @@ impl WorkflowRunStarter {
             .map_or(&[][..], UniqueList::as_slice)
             .to_vec();
         let start_items = match (&start.input, target) {
-            // A node run given no items reuses its trigger's earlier data, so whether it fills the
-            // declared inputs waits on whether there is any.
+            // A node run with omitted input looks for earlier trigger data before filling defaults.
             (None, Some(_)) => None,
             // A retry's trigger, where it runs again, starts on the items its source run's did,
             // so nothing is filled anew.
             (input, _) if start.mode == WorkflowRunMode::Retry => input.clone(),
-            (input, _) => Some(fill_start_items(
-                &declared_inputs,
-                input.as_deref().unwrap_or_default(),
-            )?),
+            (input, _) => Some(fill_start_items(&declared_inputs, input.as_deref())?),
         };
         let works_in_repository = session.shape == SessionShape::Project || project_root.is_some();
         let (nodes, graph) =
@@ -287,23 +283,26 @@ pub(crate) fn check_run_graph(
     Ok((nodes, graph))
 }
 
-/// The items a trigger declaring `declared` starts on, given `input`: one item of the declared
-/// inputs' values filled from `input`'s first item, or `input` itself where it declares none.
+/// A start without a payload emits one item holding the defaults, or `{}` with no declarations.
+/// A trigger with no declarations passes supplied items through, including an explicit empty list.
 /// Refuses `workflow.run.inputRequired` for an input left unfilled or a value that does not fit.
 pub(super) fn fill_start_items(
     declared: &[WorkflowTriggerInput],
-    input: &[WorkflowItem],
+    input: Option<&[WorkflowItem]>,
 ) -> Result<Vec<WorkflowItem>, DomainError> {
-    let filled = fill_workflow_trigger_inputs(declared, input).map_err(|details| {
+    if declared.is_empty()
+        && let Some(items) = input
+    {
+        return Ok(items.to_vec());
+    }
+    let supplied = input.unwrap_or_default();
+    let filled = fill_workflow_trigger_inputs(declared, supplied).map_err(|details| {
         DomainError::new(
             "The start leaves an input unfilled, or gives one a value that does not fit it.",
             RefusalCode::WorkflowRunInputRequired,
         )
         .with_detail(details)
     })?;
-    if declared.is_empty() {
-        return Ok(input.to_vec());
-    }
     Ok(vec![WorkflowItem {
         json: AnyValue(serde_json::to_value(&filled).expect("input values write as a JSON object")),
         binary: None,
