@@ -16,9 +16,7 @@
     "@ai-sidekicks/worker": "workspace:*",
     "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@shikijs/langs": "4.5.0",
-    "jsonata": "2.2.2",
-    "picomatch": "4.0.7",
-    "re2js": "2.8.6"
+    "picomatch": "4.0.7"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

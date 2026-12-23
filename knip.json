@@ -164,14 +164,7 @@
     },
     "crates/sidekicks-daemon/js": {
       // Each top-level engine is discovered by bundle.mjs and embedded in the daemon.
-      "entry": ["src/*.{js,mjs}"],
-      // Libraries installed ahead of the engine module that imports each, with what will import it.
-      "ignoreDependencies": [
-        // A workflow's expressions checked against the reference evaluator, and the
-        // regular-expression engine it runs on.
-        "jsonata",
-        "re2js"
-      ]
+      "entry": ["src/*.{js,mjs}"]
     }
   }
 }
