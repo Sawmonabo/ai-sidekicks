@@ -307,6 +307,11 @@ export class ComposerHeldDraft {
 
   /** Insert a failed press after earlier returns and before the next draft, then save it. */
   public async restoreMessage(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
+    if (handBack.append) {
+      const existing = this.#draftStore.read(this.#draftKey)?.text ?? "";
+      this.#draftStore.write(this.#draftKey, wordsAheadOf(existing, handBack.words));
+      return this.#saveAndWait();
+    }
     if (handBack.attachmentEdit) {
       const { previous, next } = handBack.attachmentEdit;
       if (previous !== undefined) this.removeFile(previous);

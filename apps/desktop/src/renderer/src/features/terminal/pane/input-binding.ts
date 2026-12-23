@@ -1,5 +1,5 @@
 // One shell's keystrokes and pastes on their way to it from the app, in the order they were typed
-// and pasted. The app holds one binding per shell (`bridge-shells.ts`), so a pane that closes and
+// and pasted. Each view holds a binding for its subscription, so a pane that closes and
 // opens again on the shell types through the binding it left. Each goes through the input bound to
 // the open output subscription. Every input the binding closes, for its stream's end, its pane's
 // close or the end of a stream the binding opened, is waited on until it is told `closed`: the
@@ -8,8 +8,7 @@
 // while a closed input has not said so, what is typed waits here, so what comes back, even after
 // the next subscription is bound, goes first, in the order it came, then what was typed since. A
 // pane closed while something waits lets its stream go at once; once every closed input has said
-// so, the binding opens the shell's stream itself, after the output the pane last drew so it reads
-// none of the scrollback, sends what waits on it and closes it, which sends what the input queued.
+// so, the binding opens the shell's stream in send-only mode and closes it after sending.
 // A write refused while no pane follows is kept for the next pane that does. A shell found gone
 // lets go of what waits, of the kept refusal and of what is still to come.
 
@@ -19,10 +18,7 @@ import type { SubscriptionId } from "@ai-sidekicks/contracts/jsonrpc/streaming";
 import type { ShellInput, UnsentShellInput, Unsubscribe } from "#shared/preload-api.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ShellInputListener } from "#renderer/services/daemon/terminal/input.js";
-import {
-  outputOffsetAfter,
-  type ShellOutputDelivery,
-} from "#renderer/services/daemon/terminal/output.js";
+import type { ShellOutputDelivery } from "#renderer/services/daemon/terminal/output.js";
 
 /** One shell's input from the app, opened anew through `openInput` for each subscription. */
 export class ShellInputBinding {
@@ -30,10 +26,7 @@ export class ShellInputBinding {
     outputSubscriptionId: SubscriptionId,
     listener: ShellInputListener,
   ) => ShellInput;
-  readonly #followOutput: (
-    onDelivery: (delivery: ShellOutputDelivery) => void,
-    afterOffset: number | undefined,
-  ) => Unsubscribe;
+  readonly #followOutput: (onDelivery: (delivery: ShellOutputDelivery) => void) => Unsubscribe;
   readonly #onIdle: () => void;
   /** The open subscription's input, while one is bound. */
   #bound: OpenedInput | undefined;
@@ -45,31 +38,32 @@ export class ShellInputBinding {
   #handedBackCount = 0;
   /** Whether a pane follows the shell's output. */
   #isFollowed = false;
+  #isGone = false;
   /** Hears each write refused, and `undefined` once one is taken, while a pane follows. */
   #onRefusal: ((refusal: Refusal | undefined) => void) | undefined;
   /** The newest write refused while no pane followed, for the next pane that does. */
   #keptRefusal: Refusal | undefined;
-  /** The newest output offset a stream of the shell drew to, where the binding's own opens. */
-  #outputOffset: number | undefined;
   /** Closes the stream the binding opened to send what a closed pane left waiting. */
   #stopSending: Unsubscribe | undefined;
 
   /**
-   * A binding that opens each input through `openInput`, opens the shell's output stream after an
-   * offset through `followOutput` when a closed pane left something waiting, and calls `onIdle`
+   * A binding that opens each input through `openInput`, opens a send-only stream
+   * through `followOutput` when a closed pane left something waiting, and calls `onIdle`
    * each time no pane follows the shell and nothing waits.
    */
   public constructor(
     openInput: (outputSubscriptionId: SubscriptionId, listener: ShellInputListener) => ShellInput,
-    followOutput: (
-      onDelivery: (delivery: ShellOutputDelivery) => void,
-      afterOffset: number | undefined,
-    ) => Unsubscribe,
+    followOutput: (onDelivery: (delivery: ShellOutputDelivery) => void) => Unsubscribe,
     onIdle: () => void,
   ) {
     this.#openInput = openInput;
     this.#followOutput = followOutput;
     this.#onIdle = onIdle;
+  }
+
+  /** A second pane needs its own output subscription and corresponding input. */
+  public get isFollowed(): boolean {
+    return this.#isFollowed;
   }
 
   /**
@@ -116,7 +110,7 @@ export class ShellInputBinding {
       this.#bound = undefined;
       this.#closeInput(ended);
     }
-    if (outputSubscriptionId === undefined) {
+    if (outputSubscriptionId === undefined || this.#isGone) {
       return;
     }
     const token = {};
@@ -156,6 +150,7 @@ export class ShellInputBinding {
    * for a shell that is gone; answers whether anything was held.
    */
   public dropHeld(): boolean {
+    this.#isGone = true;
     const hadHeld = this.#held.length > 0;
     this.#held = [];
     this.#handedBackCount = 0;
@@ -166,15 +161,14 @@ export class ShellInputBinding {
   }
 
   /**
-   * The pane closed, having drawn the shell's output to `outputOffset`: `stopFollowing` closes its
+   * The pane closed. `stopFollowing` closes its
    * output stream, which sends what the bound input queued, and the bound input closes after it and
    * is waited on until it is told `closed`. What still waits goes then, on a stream the binding
    * opens for it.
    */
-  public close(stopFollowing: () => void, outputOffset: number | undefined): void {
+  public close(stopFollowing: () => void): void {
     this.#isFollowed = false;
     this.#onRefusal = undefined;
-    this.#outputOffset = outputOffset ?? this.#outputOffset;
     const bound = this.#bound;
     this.#bound = undefined;
     stopFollowing();
@@ -185,6 +179,7 @@ export class ShellInputBinding {
   }
 
   #send(typed: UnsentShellInput): void {
+    if (this.#isGone) return;
     if (this.#bound !== undefined && this.#closing.size === 0 && this.#held.length === 0) {
       sendHeld(this.#bound.input, typed);
     } else {
@@ -200,6 +195,7 @@ export class ShellInputBinding {
 
   /** A write refused or taken: told to the pane that follows, else a refusal kept for the next. */
   #hearRefusal(refusal: Refusal | undefined): void {
+    if (this.#isGone) return;
     if (this.#onRefusal !== undefined) {
       this.#onRefusal(refusal);
     } else if (refusal !== undefined) {
@@ -213,7 +209,7 @@ export class ShellInputBinding {
    * nothing more.
    */
   #takeBack(token: OpenedInput["token"], unsent: UnsentShellInput): void {
-    if (token !== this.#bound?.token && !this.#closing.has(token)) {
+    if (this.#isGone || (token !== this.#bound?.token && !this.#closing.has(token))) {
       return;
     }
     this.#held.splice(this.#handedBackCount, 0, unsent);
@@ -242,9 +238,16 @@ export class ShellInputBinding {
       return;
     }
     if (this.#held.length > 0) {
-      this.#stopSending ??= this.#followOutput((delivery) => {
-        this.#takeSendingDelivery(delivery);
-      }, this.#outputOffset);
+      if (this.#stopSending === undefined) {
+        // An immediate open can drain the queue before followOutput returns its disposer.
+        let endedOnOpen = false;
+        this.#stopSending = () => {
+          endedOnOpen = true;
+        };
+        const stop = this.#followOutput((delivery) => this.#takeSendingDelivery(delivery));
+        if (endedOnOpen) stop();
+        else this.#stopSending = stop;
+      }
       return;
     }
     const stopSending = this.#stopSending;
@@ -271,7 +274,6 @@ export class ShellInputBinding {
         this.bind(undefined);
         return;
       case "frame":
-        this.#outputOffset = outputOffsetAfter(delivery.frame) ?? this.#outputOffset;
         return;
       case "reopenRefusal":
         if (isShellGone(delivery.refusal)) {

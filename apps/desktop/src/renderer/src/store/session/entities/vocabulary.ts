@@ -158,6 +158,8 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly commandEnd?: AgentCommandEndedPayload;
           /** This ending already has its status and timer on its opening row. */
           readonly hasCommandOpening?: true;
+          /** The command supplied the complete output for this tool result. */
+          readonly hasCommandOutput?: true;
         }
     : never
   : never;

@@ -10,6 +10,7 @@
 // entities, so new run facts over the same log seal again only the groups whose header they move.
 // A whole derivation carries each stretch's count of the rows the store let go to the next one.
 
+import { hasToolBody } from "../rows/kind.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type {
   WorkflowResultsPostedPayload,
@@ -182,6 +183,8 @@ class WindowAccumulation {
   readonly #questions = new Map<string, number>();
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
+  readonly #commandOutputs = new Set<string>();
+  readonly #toolResults = new Map<string, number>();
   readonly #callOpenings = new Map<string, number>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
@@ -406,7 +409,10 @@ class WindowAccumulation {
   #pairCommand(row: ProjectedTranscriptRow): ProjectedTranscriptRow {
     if (
       row.kind !== "run" ||
-      (row.type !== TOOL_CALL_OPENING_EVENT_TYPE && row.type !== "agent.command.ended")
+      (row.type !== TOOL_CALL_OPENING_EVENT_TYPE &&
+        row.type !== "agent.command.ended" &&
+        row.type !== "agent.toolCall.completed" &&
+        row.type !== "agent.toolCall.failed")
     )
       return row;
     const callId = transcriptToolCallIdOf(row.category, row.payload);
@@ -415,6 +421,18 @@ class WindowAccumulation {
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
       this.#callOpenings.set(key, this.#rows.length);
       return row;
+    }
+    // A provider may send a shortened result before or after the complete command output.
+    if (row.type !== "agent.command.ended") {
+      if (this.#commandOutputs.delete(key)) return { ...row, hasCommandOutput: true };
+      if (this.#callOpenings.has(key)) this.#toolResults.set(key, this.#rows.length);
+      return row;
+    }
+    const result = this.#toolResults.get(key);
+    this.#toolResults.delete(key);
+    if (hasToolBody(row)) {
+      if (result === undefined) this.#commandOutputs.add(key);
+      else this.#rows.set(result, { ...this.#rows.at(result)!, hasCommandOutput: true });
     }
     const position = this.#callOpenings.get(key);
     if (position === undefined) return row;

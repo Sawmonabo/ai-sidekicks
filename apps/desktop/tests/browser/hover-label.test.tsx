@@ -8,7 +8,10 @@ import { userEvent } from "vitest/browser";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
-import { FindBox } from "#renderer/features/transcript/find/components/FindBox.js";
+import { FindBox } from "#renderer/components/FindBox/FindBox.js";
+import { registerTranscriptCommands } from "#renderer/features/transcript/contributions/commands.js";
+import { commandContributionRegistry } from "#renderer/registries/commands/contributions.js";
+import { useFindKeybindings } from "#renderer/registries/keybindings/hooks/useFindKeybindings.js";
 import { findInTranscript } from "#renderer/features/transcript/find/matcher.js";
 
 afterEach(() => {
@@ -75,18 +78,12 @@ it("shows on keyboard focus and lets the next Escape reach the page", async () =
 });
 
 it("closes the Find field and a label the pointer alone opened on one Escape", async () => {
+  registerTranscriptCommands(commandContributionRegistry);
   let closeCount = 0;
   const { getByRole } = render(
     <LiveAnnouncerProvider>
       <div style={{ display: "flex", flexDirection: "column", gap: "64px", padding: "64px" }}>
-        <FindBox
-          query=""
-          result={findInTranscript([], "", new Map(), new Set())}
-          areRowsShown
-          currentMatchIndex={-1}
-          openRequestCount={1}
-          onQueryChange={() => undefined}
-          onStep={() => undefined}
+        <TestFindBox
           onClose={() => {
             closeCount += 1;
           }}
@@ -204,4 +201,22 @@ function touch(element: HTMLElement, type: "pointerdown" | "pointerup"): void {
 
 function shownLabel(): HTMLElement | null {
   return document.querySelector<HTMLElement>(".meridian-hover-label");
+}
+
+function TestFindBox(props: { readonly onClose: () => void }): React.JSX.Element {
+  const onStep = (): void => undefined;
+  const onKeyDown = useFindKeybindings(onStep, props.onClose);
+  return (
+    <FindBox
+      query=""
+      result={findInTranscript([], "", new Map(), new Set())}
+      areRowsShown
+      currentMatchIndex={-1}
+      openRequestCount={1}
+      onKeyDown={onKeyDown}
+      onQueryChange={() => undefined}
+      onStep={onStep}
+      onClose={props.onClose}
+    />
+  );
 }

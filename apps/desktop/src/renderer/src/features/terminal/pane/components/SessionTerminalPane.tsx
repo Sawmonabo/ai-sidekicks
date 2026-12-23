@@ -12,11 +12,12 @@
 // while it was not shown, the pane shut included, carries a quiet mark until it is shown; nothing
 // rings or is said.
 
-import { useLayoutEffect, useMemo } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalId, TerminalListEntry } from "@ai-sidekicks/contracts/terminal";
 
+import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -28,6 +29,9 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import { isLinkLoss } from "../link.js";
+import { SHELL_HISTORY, ShellHistory } from "../history.js";
 import { finishedCommandMarksFor } from "../finished-command-marks.js";
 import { useProjectTreeLine } from "../hooks/useProjectTreeLine.js";
 import { useSessionShells } from "../hooks/useSessionShells.js";
@@ -48,24 +52,43 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   // The store keys a session by the daemon's own id.
   const sessionId = sessionStore.sessionId as SessionId;
   const thisDeviceId = useMainProcessState(frameStore).negotiation?.deviceId;
-  const shells = useSessionShells(bridge, sessionId, thisDeviceId);
+  const { isFocused } = useSessionViews();
+  const history = sessionStore.heldValues.valueOf(SHELL_HISTORY, () => new ShellHistory());
+  const shells = useSessionShells(bridge, sessionId, thisDeviceId, history);
   const projectTreeLine = useProjectTreeLine(bridge, sessionId);
   const clock = useClock();
   const { terminals, activeTerminalId, shownTerminalIds, refusal, openShell, closeShells } = shells;
+  const { split } = shells;
+  const visible = useMemo(
+    () => split ?? (activeTerminalId === undefined ? [] : [activeTerminalId]),
+    [split, activeTerminalId],
+  );
+  useLayoutEffect(() => {
+    if (terminals !== undefined && isFocused) {
+      history.active = activeTerminalId;
+      history.split = split;
+      history.keepListed(terminals);
+    }
+  }, [terminals, activeTerminalId, split, history, isFocused]);
+  const splitId = useId();
+  const top = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState<number>();
+  const [preview, setPreview] = useState<number>();
+  const [isResizing, setIsResizing] = useState(false);
   const finishedCommandMarks = useMemo(
     () => finishedCommandMarksFor(bridge, sessionId),
     [bridge, sessionId],
   );
   const markedTerminalIds = useMemo(
-    () => finishedCommandMarks.markedAmong(terminals ?? [], activeTerminalId),
-    [finishedCommandMarks, terminals, activeTerminalId],
+    () => finishedCommandMarks.markedAmong(terminals ?? [], visible),
+    [finishedCommandMarks, terminals, visible],
   );
   // Once the strip is on screen, so a render thrown away takes in no tab as seen.
   useLayoutEffect(() => {
     if (terminals !== undefined) {
-      finishedCommandMarks.takeInDrawn(terminals, activeTerminalId);
+      finishedCommandMarks.takeInDrawn(terminals, visible);
     }
-  }, [finishedCommandMarks, terminals, activeTerminalId]);
+  }, [finishedCommandMarks, terminals, visible]);
   const tabs = useMemo(
     () =>
       terminals?.map((shell) => stripTabOf(shell, markedTerminalIds.has(shell.terminalId))) ?? [],
@@ -88,7 +111,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
     );
   // The code's words, since the service's sentence can name a shell or the session by its id.
   const refusalLine =
-    refusal === undefined ? null : (
+    refusal === undefined || isLinkLoss(refusal) ? null : (
       <InlineRefusal
         code={refusal.code}
         detail={refusalCause(refusal.code, undefined, refusal.detail)}
@@ -98,7 +121,9 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   if (terminals === undefined || (terminals.length === 0 && shells.isOpening)) {
     return (
       <>
-        <LoadingNotice clock={clock} placement="block" title="Loading…" />
+        {refusalLine === null ? (
+          <LoadingNotice clock={clock} placement="block" title="Loading…" />
+        ) : null}
         {refusalLine}
       </>
     );
@@ -128,26 +153,74 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
         }}
         onReorder={shells.reorderShell}
         menuRowsOf={(terminalId) => closeRowsOf(terminals, terminalId, closeShells)}
-        trailing={<OpenShellButton onOpen={openShell} isFocusedOnMount={false} />}
+        trailing={
+          <>
+            <button type="button" className="meridian-clickable-word" onClick={shells.toggleSplit}>
+              {split === undefined ? "Split terminal" : "Join terminals"}
+            </button>
+            <OpenShellButton onOpen={openShell} isFocusedOnMount={false} />
+          </>
+        }
       />
       {projectTreeLine === undefined ? null : (
         <p className="meridian-terminal-pane__tree-line">{projectTreeLine}</p>
       )}
       {closeQuestion}
       {refusalLine}
-      {keptShells.map((shell) => (
-        <ShellBody
-          key={shell.terminalId}
-          bridge={bridge}
-          sessionId={sessionId}
-          sessionStore={sessionStore}
-          frameStore={frameStore}
-          shell={shell}
-          isShown={shell.terminalId === activeTerminalId}
-          isFocusedOnOpen={shell.terminalId === shells.openedTerminalId}
-          onTryAgain={openShell}
-        />
-      ))}
+      <div className="meridian-terminal-pane__shells" data-resizing={isResizing || undefined}>
+        {keptShells.map((shell) => {
+          const { terminalId } = shell;
+          const isTop = split?.[0] === terminalId;
+          const isShown = visible.includes(terminalId);
+          const isActive = activeTerminalId === terminalId;
+          return (
+            <div
+              key={terminalId}
+              hidden={!isShown}
+              className="meridian-terminal-pane__shell"
+              id={isTop ? splitId : undefined}
+              ref={isTop ? top : undefined}
+              style={isTop ? { flexBasis: preview ?? height ?? "50%" } : undefined}
+              data-top={isTop || undefined}
+              onFocusCapture={() => {
+                if (!isActive) shells.selectShell(terminalId, false);
+              }}
+            >
+              <ShellBody
+                bridge={bridge}
+                sessionId={sessionId}
+                sessionStore={sessionStore}
+                frameStore={frameStore}
+                shell={shell}
+                history={history}
+                isShown={isShown}
+                isActive={isActive}
+                isFocusedOnOpen={isFocused && terminalId === shells.openedTerminalId}
+              />
+              {isTop ? (
+                <>
+                  <span hidden id={splitId + "-name"}>
+                    {shell.title}
+                  </span>
+                  <PaneEdge
+                    growKey="ArrowDown"
+                    labelledBy={splitId + "-name"}
+                    controls={splitId}
+                    measure={() => {
+                      const sizePx = top.current?.clientHeight ?? 0;
+                      const total = top.current?.parentElement?.clientHeight ?? 0;
+                      return { sizePx, minimumPx: total / 5, maximumPx: total * 0.8 };
+                    }}
+                    onPreview={setPreview}
+                    onSet={setHeight}
+                    onResizingChange={setIsResizing}
+                  />
+                </>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
     </>
   );
 }
@@ -187,7 +260,7 @@ function closeRowsOf(
       onPress: () => {
         closeShells(others);
       },
-      disabledReason: others.length === 0 ? "This is the only terminal" : undefined,
+      disabledReason: others.length === 0 ? "This is the only terminal." : undefined,
     },
     {
       label: "Close to the right",

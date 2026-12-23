@@ -136,6 +136,7 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
     {
       id: SESSIONS_LIST_COMMAND.commandId,
       title: SESSIONS_LIST_COMMAND.title,
+      actPhrase: "opens the sessions list",
       group: SESSIONS_COMMAND_GROUP,
       keywords: ["sidebar", "flyout"],
       run: acts.toggleSessionsList,

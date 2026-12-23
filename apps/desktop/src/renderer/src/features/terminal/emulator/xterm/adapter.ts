@@ -11,8 +11,12 @@
 // (`loader.ts`) with the code that draws the grid.
 import "@xterm/xterm/css/xterm.css";
 
-import { Terminal, type ITerminalOptions } from "@xterm/xterm";
+import { Terminal, type ITerminalOptions, type ITheme } from "@xterm/xterm";
 
+import type { TerminalCellSize } from "@ai-sidekicks/contracts/terminal";
+import type { SelectionEnd } from "#renderer/components/SendToDraft/SendToDraft.js";
+import type { FindStepDirection } from "#renderer/lib/find.js";
+import type { TerminalScroll } from "#renderer/registries/commands/terminal.js";
 import { TERMINAL_DEFAULT_SCROLLBACK_LINES } from "../../caps.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -65,6 +69,17 @@ export class XtermTerminalAdapter {
   // emulator and its buffer outlives it.
   #terminal: Terminal | undefined;
   #isDisposed = false;
+  #historyPosition: number | undefined;
+
+  /** History controls never send bytes to the process. */
+  public readonly scroll: TerminalScroll = {
+    pageUp: () => this.#terminal?.scrollPages(-1),
+    pageDown: () => this.#terminal?.scrollPages(1),
+    lineUp: () => this.#terminal?.scrollLines(-1),
+    lineDown: () => this.#terminal?.scrollLines(1),
+    toTop: () => this.#terminal?.scrollToTop(),
+    toBottom: () => this.#terminal?.scrollToBottom(),
+  };
 
   public constructor(options: XtermTerminalAdapterOptions) {
     this.#onActivateLink = options.onActivateLink;
@@ -195,6 +210,10 @@ export class XtermTerminalAdapter {
     terminal.resize(window.columns, window.rows);
     terminal.write(window.data, () => {
       this.fitToMountPoint();
+      if (this.#historyPosition !== undefined && !this.#isDisposed) {
+        terminal.scrollToLine(Math.max(0, terminal.buffer.active.baseY - this.#historyPosition));
+        this.#historyPosition = undefined;
+      }
       onDrawn?.();
     });
   }
@@ -235,9 +254,107 @@ export class XtermTerminalAdapter {
     return this.#addons.serialize();
   }
 
-  /** Find text in the scrollback. The search addon, exposed rather than re-implemented. */
-  public findNext(query: string): boolean {
-    return this.#addons.findNext(query);
+  /** Distance from the live bottom, in rows. A following reader stays on the latest line. */
+  public get historyPosition(): number {
+    const buffer = this.#terminal?.buffer.active;
+    return this.#historyPosition ?? (buffer ? buffer.baseY - buffer.viewportY : 0);
+  }
+
+  /** Restore a returning reader once the first replay is drawn at its actual size. */
+  public restoreHistoryPosition(position: number | undefined): void {
+    this.#historyPosition = position;
+  }
+
+  /** Empty the local history without changing the running program. */
+  public clear(): void {
+    this.#terminal?.clearSelection();
+    this.#terminal?.clear();
+  }
+
+  /** Apply an appearance change to the running emulator. */
+  public applyTheme(theme: ITheme): void {
+    this.#mountBinding.applyTheme(theme);
+  }
+
+  /** Measure the painted screen rather than the padding around the grid. */
+  public get cellSize(): TerminalCellSize | undefined {
+    const terminal = this.#terminal;
+    const screen = terminal?.element?.querySelector(".xterm-screen")?.getBoundingClientRect();
+    if (!terminal || !screen?.width || !screen.height) return undefined;
+    const width = Math.round(screen.width / terminal.cols);
+    const height = Math.round(screen.height / terminal.rows);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  /** The text of a selection, which may span wrapped rows in the scrollback. */
+  public get selection(): string {
+    return this.#terminal?.getSelection() ?? "";
+  }
+
+  /** Follow the selection's end in viewport coordinates, including as the history scrolls. */
+  public watchSelection(update: (end: SelectionEnd | undefined) => void): Unsubscribe {
+    const terminal = this.#terminal;
+    if (!terminal) return () => undefined;
+    const place = (): void => {
+      const end = terminal.getSelectionPosition()?.end;
+      const screen =
+        end && terminal.element?.querySelector(".xterm-screen")?.getBoundingClientRect();
+      if (!end || !screen?.width || !screen.height) {
+        update(undefined);
+        return;
+      }
+      const row = end.y - terminal.buffer.active.viewportY;
+      update({
+        x: screen.left + (end.x / terminal.cols) * screen.width,
+        y: screen.top + ((row + 1) / terminal.rows) * screen.height,
+      });
+    };
+    const subscriptions = [
+      terminal.onSelectionChange(place),
+      terminal.onScroll(() => {
+        if (terminal.hasSelection()) place();
+      }),
+      terminal.onResize(place),
+    ];
+    place();
+    return () => subscriptions.forEach((subscription) => subscription.dispose());
+  }
+
+  /** Draw matches with the current terminal palette and advance the active one. */
+  public findNext(
+    query: string,
+    direction: FindStepDirection = "next",
+    incremental = false,
+  ): boolean {
+    const search = this.#addons.search;
+    const theme = this.#terminal?.options.theme;
+    if (!search || !theme?.yellow || !theme.cyan || !query) return false;
+    const options = {
+      incremental,
+      decorations: {
+        matchBorder: theme.yellow,
+        matchOverviewRuler: theme.yellow,
+        activeMatchBorder: theme.cyan,
+        activeMatchColorOverviewRuler: theme.cyan,
+      },
+    };
+    return direction === "previous"
+      ? search.findPrevious(query, options)
+      : search.findNext(query, options);
+  }
+
+  /** Watch the search addon's match count and its zero-based current index. */
+  public watchMatches(
+    update: (result: { resultIndex: number; resultCount: number }) => void,
+  ): Unsubscribe {
+    const subscription = this.#addons.search?.onDidChangeResults(update);
+    return () => subscription?.dispose();
+  }
+
+  /** Release only the find marks and its selection. */
+  public clearFind(): void {
+    this.#addons.search?.clearDecorations();
+    this.#terminal?.clearSelection();
   }
 
   /**
@@ -261,6 +378,9 @@ export class XtermTerminalAdapter {
   #buildTerminal(): Terminal {
     const options: ITerminalOptions = {
       scrollback: TERMINAL_DEFAULT_SCROLLBACK_LINES,
+      cursorBlink: false,
+      cursorStyle: "block",
+      cursorInactiveStyle: "outline",
       // The only proposed API this wrapper uses is the `unicode` getter.
       allowProposedApi: true,
       // The only textual output: the grid is a canvas under WebGL and positioned spans under

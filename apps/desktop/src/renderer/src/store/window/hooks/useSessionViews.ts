@@ -1,0 +1,44 @@
+import { createContext, useContext } from "react";
+import type { ViewRoute } from "../layout/views.js";
+import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
+
+/** Actions on the view containing this control, or the focused view for window chrome. */
+export interface SessionViewActions {
+  readonly isFocused: boolean;
+  readonly route?: ViewRoute;
+  readonly routeWriteCount?: number;
+  readonly isCommandTarget: boolean;
+  readonly canCloseView: boolean;
+  readonly titleGrip: (element: HTMLElement | null) => void;
+  readonly isOnScreen: (sessionId: string) => boolean;
+  readonly canOpenInNewWindow: (sessionId: string) => boolean;
+  readonly openBeside: (sessionId: string, cursor?: string) => void;
+  readonly openInNewWindow: (sessionId: string) => void;
+  readonly closeView: () => void;
+  readonly paneWindows?: {
+    readonly registerDetach: (action: () => void) => () => void;
+    readonly detach: (address: BlockPaneAddress) => boolean;
+    readonly raise: (address: BlockPaneAddress) => boolean;
+    readonly isDetached: (kind: BlockPaneKind) => boolean;
+    readonly setFloor: (paneFloorRem: number) => void;
+  };
+}
+
+/** A single screen without window management, such as an isolated pane. */
+export const SessionViewsContext = createContext<SessionViewActions>({
+  isFocused: true,
+  isCommandTarget: true,
+  canCloseView: false,
+  titleGrip: () => undefined,
+  isOnScreen: () => false,
+  canOpenInNewWindow: () => false,
+  openBeside: () => undefined,
+  openInNewWindow: () => undefined,
+  closeView: () => undefined,
+});
+
+/** The view's own actions and focus, independent of the session store. */
+export function useSessionViews(): SessionViewActions {
+  return useContext(SessionViewsContext);
+}

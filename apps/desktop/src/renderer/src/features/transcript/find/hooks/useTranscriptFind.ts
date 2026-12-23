@@ -1,3 +1,4 @@
+import type { FindStepDirection } from "#renderer/lib/find.js";
 // The find field's state and the walk over every row the window holds, whether a run group's fold
 // or a long run's window hides it and whether or not the viewport's window holds it: the caller's
 // step opens what hides a row before it lands on it, as a link does. The search is held across
@@ -7,13 +8,7 @@
 import { useCallback, useMemo, useState } from "react";
 
 import { type SystemMessageReading } from "../../system-messages/classifier.js";
-import {
-  FindMatchList,
-  stepFindMatch,
-  type FindMatch,
-  type FindStepDirection,
-  type FindResult,
-} from "../matcher.js";
+import { FindMatchList, stepFindMatch, type FindMatch, type FindResult } from "../matcher.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 
 /** The find field's state, and the walk over one window's matches. */

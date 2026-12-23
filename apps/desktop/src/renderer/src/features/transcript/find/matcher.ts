@@ -7,6 +7,7 @@
 // set the log moves under it on every admitted event, so a held search reads only the rows that
 // moved.
 
+import type { FindStepDirection } from "#renderer/lib/find.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
@@ -21,15 +22,6 @@ import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vo
  * past either end moves. It bounds what is held, never what is counted or reached.
  */
 export const FIND_MATCH_CAP = 500;
-
-/**
- * Which way a walk through the matches moves. Closed, so a third direction is a compile
- * error at every consumer.
- */
-export const FIND_STEP_DIRECTIONS = ["next", "previous"] as const;
-
-/** One direction of a walk. Derived from the enumeration, never restated. */
-export type FindStepDirection = (typeof FIND_STEP_DIRECTIONS)[number];
 
 /** One row the query matched. */
 export interface FindMatch {

@@ -39,6 +39,13 @@ export type TransportReachability = "unknown" | "unreachable" | "reachable";
 export class TransportReconnectSignal implements TransportReconnectObservable {
   readonly #reconnects = new Emitter<void>("transport reconnect");
   #reachability: TransportReachability = "unknown";
+  #isServiceDown = false;
+
+  /** A port accepting an outgoing request cannot overrule a disconnect reported by main. */
+  public reportService(reachability: Exclude<TransportReachability, "unknown">): void {
+    this.#isServiceDown = reachability === "unreachable";
+    this.observe(reachability);
+  }
 
   /** What has been observed so far. Read where a call or a stream leaves, never by a view. */
   public get reachability(): TransportReachability {
@@ -50,6 +57,7 @@ export class TransportReconnectSignal implements TransportReconnectObservable {
    * states, since the edge is a property of the transition and this class decides it once.
    */
   public observe(reachability: Exclude<TransportReachability, "unknown">): void {
+    if (this.#isServiceDown && reachability === "reachable") return;
     const wasUnreachable = this.#reachability === "unreachable";
     this.#reachability = reachability;
     if (wasUnreachable && reachability === "reachable") {

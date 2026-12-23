@@ -1,29 +1,37 @@
-// The emulator's output opener for a shell body that takes the focus as its emulator appears: the
-// typing cursor lands in the shell this pane just opened, so the first keystroke reaches it.
+import { useCallback, useEffect, useState } from "react";
 
-import { useCallback, useRef } from "react";
-
+import type { TerminalId } from "@ai-sidekicks/contracts/terminal";
+import type { ShellHistory } from "../history.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { XtermTerminalAdapter } from "../../emulator/xterm/adapter.js";
 import type { ShellOutputSink } from "../output-writer.js";
 
-/**
- * Wrap `openOutput` so the first emulator it is handed takes the focus when `isFocusedOnOpen` was
- * set at mount; an emulator built again later for the same body leaves the focus where it is.
- */
+/** Keep one stream across focus changes. The shell list and the open reply can race. */
 export function useOpenOutputFocused(
   openOutput: (sink: ShellOutputSink) => Unsubscribe,
   isFocusedOnOpen: boolean,
-): (adapter: XtermTerminalAdapter) => Unsubscribe {
-  const isFocusPending = useRef(isFocusedOnOpen);
-  return useCallback(
-    (adapter: XtermTerminalAdapter) => {
-      if (isFocusPending.current) {
-        isFocusPending.current = false;
-        adapter.focus();
-      }
-      return openOutput(adapter);
+  history: ShellHistory,
+  terminalId: TerminalId,
+): {
+  readonly adapter: XtermTerminalAdapter | undefined;
+  readonly attach: (adapter: XtermTerminalAdapter) => Unsubscribe;
+} {
+  const [adapter, setAdapter] = useState<XtermTerminalAdapter>();
+  const attach = useCallback(
+    (mounted: XtermTerminalAdapter) => {
+      mounted.restoreHistoryPosition(history.scroll.get(terminalId));
+      const stop = openOutput(mounted);
+      setAdapter(mounted);
+      return () => {
+        history.scroll.set(terminalId, mounted.historyPosition);
+        setAdapter(undefined);
+        stop();
+      };
     },
-    [openOutput],
+    [openOutput, history, terminalId],
   );
+  useEffect(() => {
+    if (isFocusedOnOpen) adapter?.focus();
+  }, [adapter, isFocusedOnOpen]);
+  return { adapter, attach };
 }

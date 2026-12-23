@@ -173,6 +173,8 @@ describe("watching the link", () => {
     await linkToRunningService(under);
 
     supervisor.linkStateChanged("reconnecting");
+    expect(link.state.connection.kind).toBe("transient_disconnect");
+    supervisor.linkStateChanged("open");
 
     expect(service.endings).toStrictEqual([]);
     expect(service.links[0]?.isClosedByMain()).toBe(false);

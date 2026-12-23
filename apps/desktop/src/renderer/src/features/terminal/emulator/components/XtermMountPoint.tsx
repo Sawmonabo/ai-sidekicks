@@ -10,7 +10,7 @@
 
 import "./XtermMountPoint.css";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
@@ -210,7 +210,7 @@ export function XtermMountPoint(props: XtermMountPointProps): React.JSX.Element 
 
   // Separate from the mount effect because the lease changes far more often than the pane
   // mounts. It watches the lease only and is the write gate's one mutator.
-  useEffect(() => {
+  useLayoutEffect(() => {
     adapterRef.current?.setWriteEnabled(isWritable);
   }, [isWritable]);
 

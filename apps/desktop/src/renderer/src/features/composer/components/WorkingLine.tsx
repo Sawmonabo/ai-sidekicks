@@ -2,6 +2,11 @@ import { useContext, useEffect, useId, useRef, useState } from "react";
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import type { TurnTask, TurnTasksUpdate, TurnUsageUpdate } from "@ai-sidekicks/contracts/turn";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
+import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import type { ServiceBootStage } from "#renderer/store/window/main-process-state.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
@@ -103,12 +108,14 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
       (stream, refusal) => setFailures((current) => ({ ...current, [stream]: refusal })),
     );
   }, [bridge, sessionId, wireRun, active]);
+  const offline = props.connectionStage !== undefined && props.connectionStage !== "answered";
   const available =
-    open === "tasks"
+    !offline &&
+    (open === "tasks"
       ? list.length > 0
       : open === "warnings"
         ? warnings.length > 0
-        : rows.length > 0;
+        : rows.length > 0);
   useEffect(() => {
     const line = root.current;
     if (open === undefined || line === null) return;
@@ -140,11 +147,20 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const activity =
     props.activity ?? (latest === undefined ? undefined : "Running " + latest.command.name);
   const failure = failures.tasks ?? failures.usage;
+  const start =
+    props.startedAt === undefined ? undefined : parseInstant(props.startedAt).epochMilliseconds;
+  if (offline) {
+    return (
+      <ConnectionLine
+        bridge={bridge}
+        start={active && !stopped ? start : undefined}
+        canRetry={props.connectionStage === "notAnswering"}
+      />
+    );
+  }
   if (activity === undefined && !props.children && !props.questionCount && warnings.length === 0) {
     return null;
   }
-  const start =
-    props.startedAt === undefined ? undefined : parseInstant(props.startedAt).epochMilliseconds;
   return (
     <div className="meridian-running-list" ref={root}>
       {open === undefined || !available ? null : (
@@ -235,6 +251,7 @@ interface WorkingLineProps {
   readonly sessionId: string;
   readonly runId: string | undefined;
   readonly isChild?: boolean;
+  readonly connectionStage?: ServiceBootStage;
   readonly state: RunState | undefined;
   readonly turnId?: string | undefined;
   readonly startedAt: string | undefined;
@@ -242,6 +259,43 @@ interface WorkingLineProps {
   readonly questionCount?: React.ReactNode;
   readonly warnings?: readonly ProviderWarning[];
   readonly children: React.ReactNode;
+}
+
+function ConnectionLine(props: {
+  readonly bridge: PlatformBridge;
+  readonly start: number | undefined;
+  readonly canRetry: boolean;
+}): React.JSX.Element {
+  const retry = useDaemonStartAction(props.bridge.daemon.requestStart);
+  const [failure, setFailure] = useState<Refusal>();
+  const status = props.canRetry ? "Not connected" : "Reconnecting…";
+  return (
+    <div className="meridian-running-list">
+      <AnnouncedLine
+        element="div"
+        className="meridian-working-line meridian-working-line--disconnected"
+        words={`Connection lost · ${status}`}
+        politeness="assertive"
+      >
+        <WorkingIndicator isPaused={props.canRetry} />
+        <span className="meridian-working-line__action">Connection lost</span>
+        {props.start === undefined ? null : <Elapsed start={props.start} stopped={false} />}
+        <span>{status}</span>
+        {props.canRetry ? (
+          <TryAgainButton
+            word="Retry"
+            onPress={() => {
+              setFailure(undefined);
+              void retry().catch((error: unknown) => {
+                setFailure(coerceToRefusal(error, "daemon-start"));
+              });
+            }}
+          />
+        ) : null}
+      </AnnouncedLine>
+      {props.canRetry && failure !== undefined ? <InlineRefusal {...failure} /> : null}
+    </div>
+  );
 }
 
 function Elapsed({

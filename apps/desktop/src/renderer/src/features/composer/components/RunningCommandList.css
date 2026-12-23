@@ -81,3 +81,15 @@
   color: var(--meridian-text-faint);
   overflow-wrap: anywhere;
 }
+
+.meridian-working-line--disconnected {
+  --meridian-working-indicator-color: var(--meridian-amber-mark);
+}
+
+.meridian-working-line--disconnected .meridian-working-line__action {
+  color: var(--meridian-amber-text);
+}
+
+.meridian-working-line--disconnected .meridian-clickable-word {
+  margin-inline-start: auto;
+}

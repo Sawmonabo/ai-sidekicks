@@ -4,9 +4,13 @@
 import "./WorkingIndicator.css";
 
 /** The three stepped bars that say work is under way; the line beside them says what it is. */
-export function WorkingIndicator(): React.JSX.Element {
+export function WorkingIndicator(props: { readonly isPaused?: boolean }): React.JSX.Element {
   return (
-    <span className="meridian-working-indicator" aria-hidden="true">
+    <span
+      className="meridian-working-indicator"
+      data-paused={props.isPaused || undefined}
+      aria-hidden="true"
+    >
       <span />
       <span />
       <span />

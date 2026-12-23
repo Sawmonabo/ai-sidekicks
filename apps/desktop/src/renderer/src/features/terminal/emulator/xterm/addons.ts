@@ -125,9 +125,9 @@ export class TerminalAddonSuite {
     return this.#serializeAddon?.serialize() ?? "";
   }
 
-  /** Find text in the scrollback. The search addon, exposed rather than re-implemented. */
-  public findNext(query: string): boolean {
-    return this.#searchAddon?.findNext(query) ?? false;
+  /** The emulator's own view and history search, until the terminal is disposed. */
+  public get search(): SearchAddon | undefined {
+    return this.#searchAddon;
   }
 
   /**

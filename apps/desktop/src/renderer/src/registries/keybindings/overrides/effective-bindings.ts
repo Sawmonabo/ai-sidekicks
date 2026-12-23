@@ -14,6 +14,9 @@ import type { CommandDefinition } from "../../commands/definition.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
+import { normalizePressForComparison, parseChord } from "../chord.js";
+import { prepareBindings } from "../conflicts.js";
+import { deriveTerminalPresses } from "../terminal.js";
 import { auditKeybindings, reservedChordReason } from "../audit.js";
 
 /**
@@ -114,6 +117,26 @@ export function refuseCandidateChord(
       "chord-taken",
       `${formatChordForPlatform(chord, convention)} already ${describeHeldAct(input.readCommand(holder))}`,
     );
+  }
+  // Check the table before applying the override. Adding a shifted chord would otherwise
+  // displace the terminal key that another row already answers.
+  const candidate = parseChord(chord);
+  if (candidate.ok) {
+    const before = prepareBindings(composeEffectiveBindings(defaults, overrides)).prepared;
+    const target = normalizePressForComparison(candidate.press);
+    for (const [held, press] of deriveTerminalPresses(before, convention)) {
+      if (
+        held.binding.commandId !== commandId &&
+        normalizePressForComparison(held.press) !== target &&
+        normalizePressForComparison(press) === target
+      ) {
+        const act = describeHeldAct(input.readCommand(held.binding.commandId));
+        return refuseOverride(
+          "chord-taken",
+          `${formatChordForPlatform(chord, convention)} already ${act}.`,
+        );
+      }
+    }
   }
   return undefined;
 }

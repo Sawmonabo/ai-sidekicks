@@ -22,7 +22,10 @@ import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { describeCannotStart } from "#renderer/store/window/main-process-state.js";
 import { NOT_ANSWERING_MESSAGE, type MainProcessState } from "#shared/daemon/status-topic.js";
-import { useDaemonStartAction, type DaemonStartCall } from "./hooks/useDaemonStartAction.js";
+import {
+  useDaemonStartAction,
+  type DaemonStartCall,
+} from "#renderer/hooks/useDaemonStartAction.js";
 import type { DrawnBootCover } from "./hooks/useBootCover.js";
 
 /** What a window hands its boot cover. */

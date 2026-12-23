@@ -49,6 +49,8 @@ export interface DraftHandBack {
   };
   readonly unanswered?: UnansweredSend;
   readonly words: string;
+  /** Insert a selection below the existing draft and move the caret to its end. */
+  readonly append?: true;
   readonly caret?: {
     readonly selectionStart: number;
     readonly selectionEnd: number;
@@ -190,6 +192,12 @@ export class ComposerRequests {
     return await new Promise<ExtendedRefusal | undefined>((resolve) => {
       this.#waitingHandBacks.push({ handBack, answer: resolve });
     });
+  }
+
+  /** Add formatted text below the current draft and surface any save refusal in the composer. */
+  public async appendToDraft(words: string): Promise<void> {
+    const refusal = await this.returnToDraft({ words, append: true });
+    if (refusal !== undefined) this.postLateRefusal(refusal);
   }
 
   /** Whether a restore would affect a draft the person already started. */

@@ -9,7 +9,7 @@
   inline-size: var(--meridian-space-1);
   block-size: var(--meridian-space-2);
   border-radius: var(--meridian-radius-xs);
-  background: var(--meridian-accent);
+  background: var(--meridian-working-indicator-color, var(--meridian-accent));
   opacity: 0.35;
   animation: meridian-working-indicator-step var(--meridian-motion-step) step-end infinite;
 }
@@ -20,6 +20,11 @@
 
 .meridian-working-indicator > span:nth-child(3) {
   animation-delay: calc(var(--meridian-motion-step) / -3);
+}
+
+.meridian-working-indicator[data-paused] > span {
+  animation: none;
+  opacity: 1;
 }
 
 @keyframes meridian-working-indicator-step {

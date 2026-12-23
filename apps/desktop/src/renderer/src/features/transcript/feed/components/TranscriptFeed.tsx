@@ -52,6 +52,7 @@ import { useTranscriptFeedWindows } from "../hooks/useTranscriptFeedWindows.js";
 import { useTranscriptFindAndJump } from "../hooks/useTranscriptFindAndJump.js";
 import { useTranscriptStructureActs } from "../hooks/useTranscriptStructureActs.js";
 import { useTypefacesSettled } from "../../hooks/useTypefacesSettled.js";
+import { ConversationSelection } from "./ConversationSelection.js";
 import { useConversationCopy } from "../../copy/hooks/useConversationCopy.js";
 import {
   readLargeBodyRowId,
@@ -381,7 +382,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
         : { sessionStore: props.sessionStore, readPage, deriveRowSourceWindows },
     [props.sessionStore, readPage, deriveRowSourceWindows],
   );
-  useConversationCopy({
+  const readSelection = useConversationCopy({
     selectionTracker: viewport.selectionTracker,
     selectedRowKeys: viewport.selectedRowKeys,
     rowSourceWindows: { unfurledWindow: windows.unfurledWindow, transcriptWindow },
@@ -421,6 +422,13 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   // `Load earlier` comes from `history/`, over the daemon's verdict about the log before the head.
   return (
     <div className="meridian-transcript-feed">
+      {isDrawable ? (
+        <ConversationSelection
+          tracker={viewport.selectionTracker}
+          read={readSelection}
+          sessionStore={props.sessionStore}
+        />
+      ) : null}
       <div className="meridian-transcript-feed__head">
         {props.child === undefined && props.isActive !== false ? (
           <TranscriptCommands

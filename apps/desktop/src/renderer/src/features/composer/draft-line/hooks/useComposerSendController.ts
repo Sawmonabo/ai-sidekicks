@@ -65,7 +65,7 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
 /**
  * The caret of the message line in `region`. It is put back on the frame after the words are
  * written back, once the line has drawn them, since a line drawing new words moves its caret, and
- * only while no field outside the region takes typing.
+ * only while no other field takes typing unless a person explicitly asks to move focus.
  */
 export function draftLineCaretIn(
   region: React.RefObject<HTMLElement | null>,
@@ -84,10 +84,14 @@ export function draftLineCaretIn(
             textLength: line.value.length,
           };
     },
-    place: (caret) => {
+    place: (caret, takeFocus = false) => {
       clock.scheduleFrame(() => {
         const line = lineOf();
-        if (line === null || region.current === null || !isCaretFreeFor(region.current)) {
+        if (
+          line === null ||
+          region.current === null ||
+          (!takeFocus && !isCaretFreeFor(region.current))
+        ) {
           return;
         }
         line.focus();

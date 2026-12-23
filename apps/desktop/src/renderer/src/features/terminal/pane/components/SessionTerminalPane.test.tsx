@@ -2,8 +2,7 @@
 // middle-click closes one, a session read empty opens one shell and no more; a close of a shell
 // another device holds is asked first and forced on the answer, and a moved tab sends its order; a
 // command that ends on a tab not shown marks that tab until it is selected, and one that ends on
-// the shown tab marks nothing; an exited shell reads its exit line and one that did not start reads
-// its cause with `Try again`; the holding pane tells the shell its grid's size; a paste goes into
+// the shown tab marks nothing; a paste goes into
 // the shell's input as one paste; on a re-opened output stream what the ended one handed back goes
 // first, even when it comes after the re-open, then the keys typed since the end, across a switch
 // of tabs, which keeps the shell's stream, and a pane closed meanwhile; and what an input hands
@@ -170,7 +169,7 @@ describe("the shell's input and size", () => {
 
     // A pane closed for good while an ended input may still hand back lets its stream go too, and
     // once that input and the pane's own are told closed, what waits goes on a stream opened for
-    // it alone after the output the pane drew, then closed.
+    // it alone without reading any more output, then closed.
     endShellStream(wire);
     await openShellAs(wire, 3, THIRD_SUBSCRIPTION_ID);
     typeOneCharacter(emulatorElementOf(container));
@@ -187,7 +186,7 @@ describe("the shell's input and size", () => {
     expect(shellOpens(wire)[3]?.params).toStrictEqual({
       sessionId: SESSION_ID,
       terminalId: "terminal-1",
-      afterOffset: 1,
+      sendOnly: true,
     });
     expect(wire.shellInputs.slice(6)).toStrictEqual([
       { outputSubscriptionId: FOURTH_SUBSCRIPTION_ID, kind: "keys", data: "a" },

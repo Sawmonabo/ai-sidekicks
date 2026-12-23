@@ -1,5 +1,7 @@
 // The palette keeps the label, commands and folder that were offered together at open.
 
+import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
+import { withPaletteSource } from "#renderer/registries/commands/terminal.js";
 import type { CommandFolder } from "#renderer/registries/commands/definition.js";
 import type { CommandSearchResult } from "#renderer/registries/commands/ranking.js";
 import { reportCommandFailure } from "#renderer/registries/commands/refusal.js";
@@ -21,6 +23,7 @@ export function capturePaletteScope(
   scopeLabel: string | undefined,
   folder: CommandFolder | undefined,
 ): LatchedPaletteScope {
+  const source = readCommandWindow()?.activeElement ?? null;
   return {
     scopeLabel,
     context,
@@ -29,7 +32,7 @@ export function capturePaletteScope(
       if (registry.get(command.id) !== command) {
         return;
       }
-      const outcome = registry.invoke(command.id, context, folder);
+      const outcome = withPaletteSource(source, () => registry.invoke(command.id, context, folder));
       if (outcome.status === "ran") {
         reportCommandFailure(outcome.command, outcome.completion);
       }

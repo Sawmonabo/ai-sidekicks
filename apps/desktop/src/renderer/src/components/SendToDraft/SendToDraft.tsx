@@ -1,0 +1,53 @@
+import { useLayoutEffect, useRef } from "react";
+import { createPortal } from "react-dom";
+
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+
+import "./SendToDraft.css";
+
+/** The end of a text selection, in CSS pixels from the window's top left. */
+export interface SelectionEnd {
+  readonly x: number;
+  readonly y: number;
+}
+
+/** Append the selection as a code block without changing the selection or submitting the draft. */
+export function SendToDraft(props: {
+  readonly end: SelectionEnd;
+  readonly read: () => string | undefined | Promise<string | undefined>;
+  readonly append: (text: string) => Promise<void>;
+}): React.JSX.Element {
+  const ownerWindow = useOwnerWindow();
+  const button = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const element = button.current;
+    if (!element) return;
+    const { width, height } = element.getBoundingClientRect();
+    const { x, y } = props.end;
+    const left = Math.max(0, Math.min(x - width / 2, ownerWindow.innerWidth - width));
+    const top = y + height <= ownerWindow.innerHeight ? y : y - 2 * height;
+    element.style.left = String(left) + "px";
+    element.style.top = String(Math.max(0, Math.min(top, ownerWindow.innerHeight - height))) + "px";
+  }, [props.end, ownerWindow]);
+  const send = async (): Promise<void> => {
+    const text = await props.read();
+    if (!text) return;
+    // A shell or reply can itself contain fenced code. Never let it close our block.
+    let length = 3;
+    for (const run of text.matchAll(/`+/g)) length = Math.max(length, run[0].length + 1);
+    const fence = "`".repeat(length);
+    await props.append(fence + "\n" + text + (text.endsWith("\n") ? "" : "\n") + fence);
+  };
+  return createPortal(
+    <button
+      type="button"
+      className="meridian-send-to-draft meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+      ref={button}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => void send()}
+    >
+      Send to draft
+    </button>,
+    ownerWindow.document.body,
+  );
+}

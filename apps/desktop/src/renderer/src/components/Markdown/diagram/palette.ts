@@ -6,15 +6,11 @@
 
 import { getWindow } from "@floating-ui/utils/dom";
 
-import {
-  DEFAULT_APPEARANCE_RECORD,
-  RESOLVED_SCHEME_ATTRIBUTE,
-  THEME_ATTRIBUTE,
-} from "#shared/appearance.js";
-import { COLOR_SCHEMES, type ColorScheme } from "#shared/color-scheme.js";
+import { RESOLVED_SCHEME_ATTRIBUTE, THEME_ATTRIBUTE } from "#shared/appearance.js";
+import { DARK_SCHEME_QUERY, readAppearance } from "#renderer/lib/appearance.js";
 import { formatPaintedHex } from "#shared/color.js";
 import type { ColorRole } from "#shared/theme/palette.js";
-import { APPEARANCE_THEMES, THEME_PALETTES, type AppearanceTheme } from "#shared/theme/registry.js";
+import { THEME_PALETTES } from "#shared/theme/registry.js";
 import { rootFontSizePx } from "#renderer/lib/root-font-size.js";
 import { scaleStep } from "#renderer/styles/palette.js";
 import { FONT_STACKS, TYPE_SCALE_REM } from "#renderer/styles/typography.js";
@@ -94,9 +90,6 @@ export function watchDiagramPalette(ownerWindow: Window): DiagramPaletteWatch {
   return diagramPaletteWatches.watchFor(ownerWindow);
 }
 
-/** The query the token sheet follows when the root names no scheme. */
-const DARK_SCHEME_QUERY = "(prefers-color-scheme: dark)";
-
 /** The role a picture's ground is painted with, the ground of the frame it sits in. */
 const PICTURE_GROUND_ROLE: ColorRole = "surface";
 
@@ -161,9 +154,7 @@ const PICTURE_FONT_FAMILY = readPictureFontFamily();
  * absent or unknown theme is the default theme, and an absent scheme is the platform's.
  */
 function composeDiagramPalette(ownerWindow: Window): DiagramPalette {
-  const root = ownerWindow.document.documentElement;
-  const theme = readTheme(root.getAttribute(THEME_ATTRIBUTE));
-  const scheme = readScheme(root.getAttribute(RESOLVED_SCHEME_ATTRIBUTE), ownerWindow);
+  const { theme, scheme } = readAppearance(ownerWindow);
   const rootPx = rootFontSizePx(ownerWindow.document);
   const themeColors = THEME_PALETTES[theme].colors;
   const hexOf = (role: ColorRole): string => formatPaintedHex(themeColors[role][scheme]);
@@ -177,15 +168,4 @@ function composeDiagramPalette(ownerWindow: Window): DiagramPalette {
       Object.entries(DRAWING_COLOR_ROLES).map(([name, role]) => [name, hexOf(role)]),
     ),
   };
-}
-
-function readTheme(attribute: string | null): AppearanceTheme {
-  return APPEARANCE_THEMES.find((theme) => theme === attribute) ?? DEFAULT_APPEARANCE_RECORD.theme;
-}
-
-function readScheme(attribute: string | null, ownerWindow: Window): ColorScheme {
-  return (
-    COLOR_SCHEMES.find((scheme) => scheme === attribute) ??
-    (ownerWindow.matchMedia(DARK_SCHEME_QUERY).matches ? "dark" : "light")
-  );
 }

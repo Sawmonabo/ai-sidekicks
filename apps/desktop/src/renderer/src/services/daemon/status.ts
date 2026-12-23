@@ -23,7 +23,7 @@ export function subscribeDaemonStatus(
   return bridge.daemon.subscribe(DAEMON_STATUS_TOPIC, {}, (state) => {
     const reachability = reachabilityOf(state.connection);
     if (reachability !== undefined) {
-      bridge.transportReconnect.observe(reachability);
+      bridge.transportReconnect.reportService(reachability);
     }
     onReport(state);
   });

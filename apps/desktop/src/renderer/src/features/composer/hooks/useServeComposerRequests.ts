@@ -47,6 +47,10 @@ export function useServeComposerRequests(
           return undefined;
         }
         const saved = heldDraft.restoreMessage(handBack);
+        if (handBack.append && composerRequests.editSnapshot() === undefined) {
+          const end = draftStore.read(draftKey)?.text.length ?? 0;
+          lineCaret?.place({ selectionStart: end, selectionEnd: end, textLength: end }, true);
+        }
         if (handBack.attachmentEdit?.focus && composerRequests.editSnapshot() === undefined) {
           const caret = lineCaret?.read();
           if (caret) lineCaret?.place(caret);

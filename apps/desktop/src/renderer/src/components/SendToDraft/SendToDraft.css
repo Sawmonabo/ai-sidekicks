@@ -1,0 +1,6 @@
+.meridian-send-to-draft {
+  position: fixed;
+  z-index: 2;
+  white-space: nowrap;
+  user-select: none;
+}

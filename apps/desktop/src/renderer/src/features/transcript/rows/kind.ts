@@ -98,10 +98,9 @@ const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
  * Events with no card are left to the rest of the feed.
  */
 export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescriptor | undefined {
-  // Keep a failed command's summary on its own body row. Its status belongs to the opening.
   if (row.type === "question.asked" && projectedPayload(row)["isAgentWaiting"] === false)
     return DESCRIPTORS_BY_ROW_KIND.question;
-  if (row.hasSessionOpening) return undefined;
+  if (row.hasSessionOpening || row.hasCommandOutput) return undefined;
   if (row.sessionTool !== undefined) return DESCRIPTORS_BY_ROW_KIND["tool-call"];
   if (row.workflow !== undefined) return DESCRIPTORS_BY_ROW_KIND.workflow;
   if (row.hasCommandOpening && !hasToolBody(row)) return undefined;
@@ -126,7 +125,8 @@ export function isFoldableCall(row: ProjectedTranscriptRow, hasLiveText: boolean
   return row.sessionTool !== undefined || hasLiveText || hasToolBody(row);
 }
 
-function hasToolBody(row: ProjectedTranscriptRow): boolean {
+/** Whether the service recorded a body for this tool activity. */
+export function hasToolBody(row: ProjectedTranscriptRow): boolean {
   return (readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY) ?? 0) > 0;
 }
 

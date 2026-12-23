@@ -18,7 +18,7 @@
 // one paste rather than as typed keys. Its line breaks become carriage returns, as a terminal's
 // paste sends them; marking it as pasted is the shell's side's, never the pane's.
 
-import type { IDisposable, Terminal } from "@xterm/xterm";
+import type { IDisposable, ITheme, Terminal } from "@xterm/xterm";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
@@ -44,6 +44,7 @@ export class XtermMountBinding {
   readonly #onPaste: ((text: string) => void) | undefined;
   readonly #onMountResize: () => void;
   #terminal: Terminal | undefined;
+  #theme: ITheme = {};
   #mountElement: HTMLElement | undefined;
   #stopObservingMountSize: Unsubscribe | undefined;
   #keystrokeSubscription: IDisposable | undefined;
@@ -77,7 +78,11 @@ export class XtermMountBinding {
   public bindEmulator(terminal: Terminal): void {
     this.#terminal = terminal;
     if (this.#onKeystroke !== undefined) {
-      this.#keystrokeSubscription = terminal.onData(this.#onKeystroke);
+      const onKeystroke = this.#onKeystroke;
+      this.#keystrokeSubscription = terminal.onData((data) => {
+        terminal.scrollToBottom();
+        onKeystroke(data);
+      });
     }
   }
 
@@ -127,6 +132,12 @@ export class XtermMountBinding {
     this.#terminal = undefined;
   }
 
+  /** Keep the actual cursor color across transitions between writable and read-only. */
+  public applyTheme(theme: ITheme): void {
+    this.#theme = theme;
+    this.#applyStdinGate();
+  }
+
   // Captured on the way down, so neither of the library's own paste listeners runs; a paste
   // while the gate is shut goes nowhere, as a keystroke would.
   #takePastesOn(mountElement: HTMLElement): Unsubscribe | undefined {
@@ -139,6 +150,7 @@ export class XtermMountBinding {
       event.stopPropagation();
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (this.isWriteEnabled && text !== "") {
+        this.#terminal?.scrollToBottom();
         onPaste(text.replace(/\r?\n/g, "\r"));
       }
     };
@@ -158,14 +170,9 @@ export class XtermMountBinding {
     }
     const isWriteEnabled = this.isWriteEnabled;
     this.#terminal.options.disableStdin = !isWriteEnabled;
-    const {
-      cursor: _cursor,
-      cursorAccent: _cursorAccent,
-      ...theme
-    } = this.#terminal.options.theme ?? {};
     this.#terminal.options.theme = isWriteEnabled
-      ? theme
-      : { ...theme, cursor: HIDDEN_CURSOR_COLOR, cursorAccent: HIDDEN_CURSOR_COLOR };
+      ? this.#theme
+      : { ...this.#theme, cursor: HIDDEN_CURSOR_COLOR, cursorAccent: HIDDEN_CURSOR_COLOR };
   }
 }
 

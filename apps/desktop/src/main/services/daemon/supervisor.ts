@@ -251,9 +251,23 @@ export class DaemonSupervisor implements ClientHelperListener {
    * socket's initial reconnection.
    */
   public linkStateChanged(state: ClientHelperLinkState): void {
-    if (this.#phase !== "linked" || (state !== "silent" && state !== "down")) {
+    if (this.#phase !== "linked") return;
+    // The client still owns this link. Keep its handshake and leave queued input with it.
+    if (state === "reconnecting") {
+      this.#link.report({ ...this.#link.state, connection: this.#returningConnection() });
       return;
     }
+    if (state === "open" && this.#link.state.connection.kind === "transient_disconnect") {
+      const { negotiation } = this.#link.state;
+      this.#link.report({
+        ...this.#link.state,
+        connection: negotiation?.compatible
+          ? { kind: "connected" }
+          : { kind: "version_incompatible" },
+      });
+      return;
+    }
+    if (state !== "silent" && state !== "down") return;
     const identity = this.#current?.identity;
     this.#helper.closeLink();
     if (

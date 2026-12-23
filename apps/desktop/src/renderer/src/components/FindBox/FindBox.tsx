@@ -7,15 +7,17 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
-import { type FindStepDirection, type FindResult } from "../matcher.js";
-import { useCaretOnOpen } from "../hooks/useCaretOnOpen.js";
+import type { FindStepDirection } from "#renderer/lib/find.js";
+import { useCaretOnOpen } from "./hooks/useCaretOnOpen.js";
 
 import "./FindBox.css";
 
 /** The query, its result, and the acts the field offers. */
 export interface FindBoxProps {
   readonly query: string;
-  readonly result: FindResult;
+  readonly result: { readonly query: string; readonly totalMatchCount: number };
+  readonly onKeyDown: React.KeyboardEventHandler<HTMLInputElement>;
+  readonly label?: string;
   /** Whether the feed shows its rows; until it does the walk holds none, and the count is blank. */
   readonly areRowsShown: boolean;
   /** Which match the walk is on, or `-1` before the first step. */
@@ -38,7 +40,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
     <div className="meridian-find" role="search">
       <label className="meridian-find__field">
         <Glyph name="search" size={GLYPH_SIZE_CHROME} />
-        <span className="meridian-find__label">Find in this session</span>
+        <span className="meridian-find__label">{props.label ?? "Find in this session"}</span>
         <input
           ref={inputRef}
           className="meridian-find__input"
@@ -47,19 +49,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
           onChange={(event) => {
             props.onQueryChange(event.currentTarget.value);
           }}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              // The field takes focus when it opens, so it needs a keyboard way out.
-              event.preventDefault();
-              props.onClose();
-              return;
-            }
-            if (event.key !== "Enter") {
-              return;
-            }
-            event.preventDefault();
-            props.onStep(event.shiftKey ? "previous" : "next");
-          }}
+          onKeyDown={props.onKeyDown}
         />
       </label>
 
@@ -111,7 +101,7 @@ export function FindBox(props: FindBoxProps): React.JSX.Element {
  * The counter text: none with nothing typed, else `N of M` or `No matches`. `M` is every match in
  * the rows searched, each of which the walk reaches, and `N` the selected one's place among them.
  */
-function matchCountText(result: FindResult, currentMatchIndex: number): string {
+function matchCountText(result: FindBoxProps["result"], currentMatchIndex: number): string {
   if (result.query.length === 0) {
     return "";
   }

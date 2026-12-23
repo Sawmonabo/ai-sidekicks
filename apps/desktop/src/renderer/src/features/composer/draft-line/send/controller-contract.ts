@@ -26,7 +26,7 @@ export interface DraftLineCaret {
   /** The caret as it stands, or `undefined` while no line is drawn. */
   read(): DraftCaret | undefined;
   /** Focus the line and put the caret at `caret` once the line holds the words written back. */
-  place(caret: DraftCaret): void;
+  place(caret: DraftCaret, takeFocus?: boolean): void;
 }
 
 /** Everything the controller is built from, as one object. */

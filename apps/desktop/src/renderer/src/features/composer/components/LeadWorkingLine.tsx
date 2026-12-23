@@ -37,6 +37,8 @@ import type { RunControlDispatchState } from "../run/controls/hooks/useRunContro
 import { inFlightKeyFor } from "../run/controls/keys.js";
 import { QuestionCount, useQuestionForMessage } from "../question-card/QueuedQuestions.js";
 import { providerNotices } from "../provider-notices.js";
+import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
+import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { WorkingLine } from "./WorkingLine.js";
 
 /** Show what the lead is doing and share the palette’s dispatcher with the inline controls. */
@@ -47,6 +49,8 @@ export function LeadWorkingLine(
   },
 ): React.JSX.Element | null {
   const { sessionStore, bridge, sessionContext, dispatchState } = props;
+  const { connection } = useMainProcessState(props.frameStore);
+  const stage = connection.kind === "unreported" ? "answered" : serviceBootStageOf(connection);
   const question = useQuestionForMessage();
   const sections = useProviderSections();
   const standing = useSessionStore(sessionStore, selectStandingEvents);
@@ -116,6 +120,7 @@ export function LeadWorkingLine(
                 ? "Thinking"
                 : words.slice(0, 1).toUpperCase() + words.slice(1);
   if (
+    stage === "answered" &&
     question === undefined &&
     update === undefined &&
     warnings.length === 0 &&
@@ -138,6 +143,7 @@ export function LeadWorkingLine(
         </div>
       )}
       <WorkingLine
+        connectionStage={stage}
         questionCount={question === undefined ? undefined : <QuestionCount />}
         warnings={warnings}
         key={shown?.runId ?? sessionStore.sessionId}

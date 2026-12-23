@@ -52,6 +52,7 @@ const FOCUS_COMPOSER_COMMAND: CommandDefinition = {
   title: "Focus message box",
   group: COMPOSE_COMMAND_GROUP,
   description: "Puts the caret in the message box.",
+  actPhrase: "puts the caret in the message box",
   keywords: ["message", "type", "prompt", "input"],
   run: () => {
     requestComposerFocus();

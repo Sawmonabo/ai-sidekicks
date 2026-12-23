@@ -159,7 +159,10 @@ const CONVERSATION_COPY_SOURCE = "features/transcript/useConversationCopy";
  * copy wins. A selection settled in the conversation, by a drag or the keys, hands the same text to
  * the system's primary selection. A refused write or read is said aloud.
  */
-export function useConversationCopy(source: ConversationCopySource): void {
+export function useConversationCopy(
+  source: ConversationCopySource,
+): () => Promise<string | undefined> {
+  const readSelection = useRef<(() => Promise<string | undefined>) | undefined>(undefined);
   const bridge = usePlatformBridge();
   const announce = useAnnounce();
   const ownerWindow = useOwnerWindow();
@@ -456,6 +459,14 @@ export function useConversationCopy(source: ConversationCopySource): void {
       }
       return isCurrent() ? text : undefined;
     };
+    readSelection.current = async () => {
+      try {
+        return (await readSettledText(() => true))?.text;
+      } catch (failure: unknown) {
+        sayCopyFailed(failure);
+        return undefined;
+      }
+    };
     ownerWindow.document.addEventListener("copy", copySelection);
     const stopHearingSettles = selectionTracker.subscribeToSettledSelection(() => {
       settleCount.current += 1;
@@ -470,6 +481,7 @@ export function useConversationCopy(source: ConversationCopySource): void {
         });
     });
     return () => {
+      readSelection.current = undefined;
       ownerWindow.document.removeEventListener("copy", copySelection);
       stopHearingSettles();
     };
@@ -489,6 +501,7 @@ export function useConversationCopy(source: ConversationCopySource): void {
     rowSourceWindows,
     eventSpan,
   ]);
+  return async () => await readSelection.current?.();
 }
 
 /**

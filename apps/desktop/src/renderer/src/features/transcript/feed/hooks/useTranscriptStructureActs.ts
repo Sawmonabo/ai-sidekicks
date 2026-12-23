@@ -4,7 +4,7 @@
 
 import { useMemo } from "react";
 
-import { type FindStepDirection } from "../../find/matcher.js";
+import { type FindStepDirection } from "#renderer/lib/find.js";
 import { useMountedTranscript } from "../../hooks/useMountedTranscript.js";
 import { type TranscriptActs } from "#renderer/registries/transcript/registry.js";
 

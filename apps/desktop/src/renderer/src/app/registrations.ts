@@ -44,7 +44,10 @@ import {
 } from "#renderer/features/sessions/index.js";
 import { registerSettingsScreen } from "#renderer/features/settings/index.js";
 import { registerSkillsScreen } from "#renderer/features/skills/index.js";
-import { registerTerminalPane } from "#renderer/features/terminal/index.js";
+import {
+  registerTerminalCommands,
+  registerTerminalPane,
+} from "#renderer/features/terminal/index.js";
 import {
   registerTranscriptScreens,
   registerTranscriptPanes,
@@ -83,6 +86,7 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   registerReposCommands(commands);
   registerComposerKeybindings(commands);
   registerTranscriptCommands(commands);
+  registerTerminalCommands(commands);
   registerWorkflowCommands(commands, workflowCommandTargets);
   registerPaneLayoutCommands(commands);
   registerPreviewKeys(commands);

@@ -1,10 +1,5 @@
-// What every pane over one bridge shares about one shell: its output flow and its one input
-// binding. One bridge serves every window of the app, so this is the app's, not a window's. The
-// bridge declares one flow state per shell, behind while any of its panes watching the shell is
-// behind, and the client helper hears a change only when that state changes. Every pane that shows
-// the shell types through the one binding, so keys typed before a pane closed and after it opened
-// again reach the shell in the order typed. A shell is let go once no pane is behind on it, no pane
-// follows it and its binding holds nothing, or once its session's shell list no longer has it.
+// Output flow is shared across the bridge. Input belongs to a pane's own subscription.
+// Reuse a closed pane's queue when a shell moves, keeping unsent keys ahead of new input.
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalId } from "@ai-sidekicks/contracts/terminal";
@@ -19,21 +14,41 @@ import { ShellInputBinding } from "./input-binding.js";
 
 /** One shell as every pane over one bridge shares it. */
 export class BridgeShell {
-  /** The shell's one input binding, which every pane showing it types through. */
-  public readonly inputBinding: ShellInputBinding;
+  readonly #inputs = new Set<ShellInputBinding>();
+  readonly #bridge: PlatformBridge;
+  readonly #shell: ShellOutputSubject;
   readonly #onForgotten: () => void;
   #behindPaneCount = 0;
 
   /** The shell `shell` over `bridge`, calling `onForgotten` once no pane uses it. */
   public constructor(bridge: PlatformBridge, shell: ShellOutputSubject, onForgotten: () => void) {
     this.#onForgotten = onForgotten;
-    this.inputBinding = new ShellInputBinding(
+    this.#bridge = bridge;
+    this.#shell = shell;
+  }
+
+  /** Reserve a separate input for each pane that follows this shell. */
+  public acquireInput(): ShellInputBinding {
+    for (const input of this.#inputs) {
+      if (!input.isFollowed) return input;
+    }
+    const bridge = this.#bridge;
+    const shell = this.#shell;
+    const binding = new ShellInputBinding(
       (outputSubscriptionId, listener) => openShellInput(bridge, outputSubscriptionId, listener),
-      (onDelivery, afterOffset) => followShellOutput(bridge, shell, onDelivery, afterOffset),
+      (onDelivery) => followShellOutput(bridge, { ...shell, sendOnly: true }, onDelivery),
       () => {
+        if (binding.isIdle) this.#inputs.delete(binding);
         this.#forgetWhenIdle();
       },
     );
+    this.#inputs.add(binding);
+    return binding;
+  }
+
+  /** Discard input for every subscription once the shell disappears. */
+  public dropHeld(): void {
+    for (const input of this.#inputs) input.dropHeld();
   }
 
   /**
@@ -49,7 +64,7 @@ export class BridgeShell {
   }
 
   #forgetWhenIdle(): void {
-    if (this.#behindPaneCount === 0 && this.inputBinding.isIdle) {
+    if (this.#behindPaneCount === 0 && this.#inputs.size === 0) {
       this.#onForgotten();
     }
   }
@@ -115,7 +130,7 @@ class BridgeShells {
     }
     for (const { subject, shell } of [...shells.values()]) {
       if (subject.sessionId === sessionId && !listedTerminalIds.includes(subject.terminalId)) {
-        shell.inputBinding.dropHeld();
+        shell.dropHeld();
       }
     }
   }

@@ -24,13 +24,13 @@ export class FinishedCommandMarks {
    */
   public markedAmong(
     terminals: readonly TerminalListEntry[],
-    activeTerminalId: TerminalId | undefined,
+    visible: readonly TerminalId[],
   ): ReadonlySet<TerminalId> {
     const marked = new Set<TerminalId>();
     for (const shell of terminals) {
       const seenEnd = this.#seenEnds.get(shell.terminalId);
       if (
-        shell.terminalId !== activeTerminalId &&
+        !visible.includes(shell.terminalId) &&
         seenEnd !== undefined &&
         !isSameEnd(seenEnd, shell.lastCommandEnd)
       ) {
@@ -46,10 +46,10 @@ export class FinishedCommandMarks {
    */
   public takeInDrawn(
     terminals: readonly TerminalListEntry[],
-    activeTerminalId: TerminalId | undefined,
+    visible: readonly TerminalId[],
   ): void {
     for (const shell of terminals) {
-      if (shell.terminalId === activeTerminalId || !this.#seenEnds.has(shell.terminalId)) {
+      if (visible.includes(shell.terminalId) || !this.#seenEnds.has(shell.terminalId)) {
         this.#seenEnds.set(shell.terminalId, shell.lastCommandEnd);
       }
     }

@@ -3,9 +3,8 @@
 // and a fresh shell is opened only when that first read finds none, once per visit, so closing the
 // last tab leaves the pane empty rather than opening another.
 //
-// The active tab is this pane's own: the list's first on the first read; a shell this pane opened
-// once the list carries it, whose body then takes the focus; the neighbor of a closed active tab;
-// and a shell another device opened only when no tab was active. Each tab shown since the pane
+// The pane returns to its previous active tab when it still exists. A shell this pane opened
+// takes the focus once the list carries it. Each tab shown since the pane
 // opened is kept, so its shell's body keeps its screen while another tab is shown, until the list
 // drops it; a shell the list drops is let go of what is held for it.
 //
@@ -13,7 +12,7 @@
 // elsewhere wait on the person's answer and go with `force` once they confirm. A close the daemon
 // refuses because another device took the shell meanwhile is asked the same way.
 
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -24,6 +23,8 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { followShellList } from "#renderer/services/daemon/terminal/list.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { ShellHistory } from "../history.js";
+import { isLinkLoss } from "../link.js";
 import { forgetUnlistedShells } from "../bridge-shells.js";
 
 /** The session's shells in tab order and the one shown, with the acts the tab strip sends. */
@@ -34,7 +35,10 @@ export interface SessionShells {
   readonly activeTerminalId: TerminalId | undefined;
   /** The listed shells whose tab has been shown since the pane opened, in the order first shown. */
   readonly shownTerminalIds: readonly TerminalId[];
-  /** A shell this pane opened and now shows, whose body takes the focus as it appears. */
+  /** The pair on screen, in top-to-bottom order, while the pane is split. */
+  readonly split: ShellPair | undefined;
+  readonly toggleSplit: () => void;
+  /** The shell whose body takes focus after a tab selection, open or close. */
   readonly openedTerminalId: TerminalId | undefined;
   /** Whether a shell this pane asked for is not yet on the list. */
   readonly isOpening: boolean;
@@ -44,7 +48,7 @@ export interface SessionShells {
   readonly heldShellsAsked: readonly TerminalListEntry[];
   /** Why the list could not be opened again, or a shell could not be opened, closed or moved. */
   readonly refusal: Refusal | undefined;
-  readonly selectShell: (terminalId: TerminalId) => void;
+  readonly selectShell: (terminalId: TerminalId, focusBody?: boolean) => void;
   /** Open another shell and show it once the list carries it. */
   readonly openShell: () => void;
   /**
@@ -67,49 +71,87 @@ export function useSessionShells(
   bridge: PlatformBridge,
   sessionId: SessionId,
   thisDeviceId: string | undefined,
+  history: ShellHistory,
 ): SessionShells {
   const { value, publish: publishState } = useSubjectScopedState<SessionShellsState>(
     bridge,
     sessionId,
-    () => UNREAD_SESSION_SHELLS,
+    () => ({
+      ...UNREAD_SESSION_SHELLS,
+      activeTerminalId: history.active,
+      openedTerminalId: history.active,
+      split: history.split,
+      shownTerminalIds: history.split ?? [],
+    }),
   );
   // Every change keeps the shown tabs to the listed ones and adds the active one.
   const publish = useCallback(
     (update: (current: SessionShellsState) => SessionShellsState) => {
-      publishState((current) => withActiveShellShown(update(current)));
+      publishState((current) => withActiveShellShown(update(current), current.activeTerminalId));
     },
     [publishState],
   );
 
-  const openShell = useCallback(() => {
+  const newestOpen = useRef<string | undefined>(undefined);
+  const requestShell = useCallback(
+    (splitFrom?: TerminalId) => {
+      const clientIdempotencyKey = crypto.randomUUID();
+      newestOpen.current = clientIdempotencyKey;
+      publish((current) => ({
+        ...current,
+        openingCount: current.openingCount + 1,
+        hasClosedHere: false,
+      }));
+      void callDaemon(bridge, "terminal.open", {
+        sessionId,
+        clientIdempotencyKey,
+      }).then((reply) => {
+        publish((current) => {
+          const settled = { ...current, openingCount: current.openingCount - 1 };
+          if (reply.status === "refused") {
+            return { ...settled, refusal: reply.refusal };
+          }
+          // An earlier reply cannot take focus back from a more recent press.
+          if (clientIdempotencyKey !== newestOpen.current) return settled;
+          const { terminalId } = reply.value;
+          // The list frame and the reply race; whichever comes second makes the tab active.
+          return current.terminals?.some((shell) => shell.terminalId === terminalId) === true
+            ? { ...settled, ...shownAfterOpen(terminalId, splitFrom), refusal: undefined }
+            : { ...settled, awaitedTerminalId: terminalId, splitFrom, refusal: undefined };
+        });
+      });
+    },
+    [bridge, publish, sessionId],
+  );
+
+  const openShell = useCallback(() => requestShell(), [requestShell]);
+  const toggleSplit = useCallback(() => {
+    const { activeTerminalId, split, terminals } = value;
+    if (activeTerminalId === undefined) return;
+    if (split !== undefined) {
+      publish((current) => ({ ...current, split: undefined }));
+      return;
+    }
+    const other = terminals?.find((shell) => shell.terminalId !== activeTerminalId);
+    if (other === undefined) {
+      requestShell(activeTerminalId);
+      return;
+    }
     publish((current) => ({
       ...current,
-      openingCount: current.openingCount + 1,
-      hasClosedHere: false,
+      split: [activeTerminalId, other.terminalId],
+      activeTerminalId: other.terminalId,
+      openedTerminalId: other.terminalId,
     }));
-    void callDaemon(bridge, "terminal.open", {
-      sessionId,
-      clientIdempotencyKey: crypto.randomUUID(),
-    }).then((reply) => {
-      publish((current) => {
-        const settled = { ...current, openingCount: current.openingCount - 1 };
-        if (reply.status === "refused") {
-          return { ...settled, refusal: reply.refusal };
-        }
-        const { terminalId } = reply.value;
-        // The list frame and the reply race; whichever comes second makes the tab active.
-        return current.terminals?.some((shell) => shell.terminalId === terminalId) === true
-          ? { ...settled, ...shownAfterOpen(terminalId), refusal: undefined }
-          : { ...settled, awaitedTerminalId: terminalId, refusal: undefined };
-      });
-    });
-  }, [bridge, publish, sessionId]);
+  }, [value, requestShell, publish]);
 
   useEffect(() => {
     let isFirstRead = true;
     return followShellList(bridge, sessionId, (frame) => {
       if (frame.kind === "reopenRefusal") {
-        publish((current) => ({ ...current, refusal: frame.refusal }));
+        if (!isLinkLoss(frame.refusal)) {
+          publish((current) => ({ ...current, refusal: frame.refusal }));
+        }
         return;
       }
       forgetUnlistedShells(
@@ -133,11 +175,11 @@ export function useSessionShells(
   }, [bridge, openShell, publish, sessionId]);
 
   const selectShell = useCallback(
-    (terminalId: TerminalId) => {
+    (terminalId: TerminalId, focusBody = true) => {
       publish((current) => ({
         ...current,
         activeTerminalId: terminalId,
-        openedTerminalId: undefined,
+        openedTerminalId: focusBody ? terminalId : undefined,
       }));
     },
     [publish],
@@ -216,13 +258,21 @@ export function useSessionShells(
         ...TerminalId[],
       ];
       const reply = await callDaemon(bridge, "terminal.reorder", { sessionId, terminalIds });
-      return reply.status === "refused" ? reply.refusal : undefined;
+      if (reply.status === "refused") return reply.refusal;
+      publish((current) =>
+        current.terminals?.some((shell) => shell.terminalId === terminalId)
+          ? { ...current, activeTerminalId: terminalId, openedTerminalId: undefined }
+          : current,
+      );
+      return undefined;
     },
-    [bridge, sessionId, terminals],
+    [bridge, sessionId, terminals, publish],
   );
 
   return {
     terminals,
+    split: value.split,
+    toggleSplit,
     activeTerminalId: value.activeTerminalId,
     shownTerminalIds: value.shownTerminalIds,
     openedTerminalId: value.openedTerminalId,
@@ -243,11 +293,15 @@ export function useSessionShells(
 /** The refusal the daemon gives an unforced close of a shell another device holds. */
 const HELD_BY_OTHER_DEVICE: RefusalCode = "terminal.control.heldByOther";
 
+type ShellPair = readonly [TerminalId, TerminalId];
+
 /** What the hook holds: the list, the tabs it shows and asks about, its opens, and the refusal. */
 interface SessionShellsState {
   readonly terminals: readonly TerminalListEntry[] | undefined;
   readonly activeTerminalId: TerminalId | undefined;
   readonly shownTerminalIds: readonly TerminalId[];
+  readonly split: ShellPair | undefined;
+  readonly splitFrom: TerminalId | undefined;
   /** A shell this pane opened that the list does not carry yet. */
   readonly awaitedTerminalId: TerminalId | undefined;
   readonly openedTerminalId: TerminalId | undefined;
@@ -261,6 +315,8 @@ const UNREAD_SESSION_SHELLS: SessionShellsState = {
   terminals: undefined,
   activeTerminalId: undefined,
   shownTerminalIds: [],
+  split: undefined,
+  splitFrom: undefined,
   awaitedTerminalId: undefined,
   openedTerminalId: undefined,
   openingCount: 0,
@@ -284,7 +340,10 @@ function isHeldByAnotherDevice(
 }
 
 // The shown tabs kept to those the list has, with the active one added last if it is new.
-function withActiveShellShown(state: SessionShellsState): SessionShellsState {
+function withActiveShellShown(
+  state: SessionShellsState,
+  previous: TerminalId | undefined,
+): SessionShellsState {
   const { terminals, activeTerminalId, shownTerminalIds } = state;
   const listed =
     terminals === undefined
@@ -297,13 +356,26 @@ function withActiveShellShown(state: SessionShellsState): SessionShellsState {
   const isUnchanged =
     shown.length === shownTerminalIds.length &&
     shown.every((terminalId, index) => terminalId === shownTerminalIds[index]);
-  return isUnchanged ? state : { ...state, shownTerminalIds: shown };
+  let split = state.split;
+  if (split !== undefined) {
+    if (!split.every((id) => shown.includes(id))) split = undefined;
+    else if (activeTerminalId !== undefined && !split.includes(activeTerminalId)) {
+      // Switching tabs replaces only the half that had focus.
+      split = previous === split[0] ? [activeTerminalId, split[1]] : [split[0], activeTerminalId];
+    }
+  }
+  return isUnchanged && split === state.split
+    ? state
+    : { ...state, split, shownTerminalIds: isUnchanged ? shownTerminalIds : shown };
 }
 
 function shownAfterOpen(
   terminalId: TerminalId,
-): Pick<SessionShellsState, "activeTerminalId" | "awaitedTerminalId" | "openedTerminalId"> {
+  splitFrom: TerminalId | undefined,
+): Partial<SessionShellsState> {
   return {
+    ...(splitFrom === undefined ? {} : { split: [splitFrom, terminalId] as const }),
+    splitFrom: undefined,
     activeTerminalId: terminalId,
     awaitedTerminalId: undefined,
     openedTerminalId: terminalId,
@@ -314,18 +386,24 @@ function shownAfterOpen(
 function activeShellAfter(
   current: SessionShellsState,
   terminals: readonly TerminalListEntry[],
-): Pick<SessionShellsState, "activeTerminalId" | "awaitedTerminalId" | "openedTerminalId"> {
+): Partial<SessionShellsState> {
   const isListed = (terminalId: TerminalId | undefined): boolean =>
     terminals.some((shell) => shell.terminalId === terminalId);
   const { activeTerminalId, awaitedTerminalId, openedTerminalId } = current;
   if (awaitedTerminalId !== undefined && isListed(awaitedTerminalId)) {
-    return shownAfterOpen(awaitedTerminalId);
+    return shownAfterOpen(awaitedTerminalId, current.splitFrom);
   }
   if (isListed(activeTerminalId)) {
     return { activeTerminalId, awaitedTerminalId, openedTerminalId };
   }
   const closedIndex =
     current.terminals?.findIndex((shell) => shell.terminalId === activeTerminalId) ?? -1;
-  const neighbor = terminals[Math.min(Math.max(closedIndex, 0), terminals.length - 1)];
-  return { activeTerminalId: neighbor?.terminalId, awaitedTerminalId, openedTerminalId: undefined };
+  const neighbor =
+    terminals.find((shell) => current.split?.includes(shell.terminalId)) ??
+    terminals[Math.min(Math.max(closedIndex, 0), terminals.length - 1)];
+  return {
+    activeTerminalId: neighbor?.terminalId,
+    awaitedTerminalId,
+    openedTerminalId: neighbor?.terminalId,
+  };
 }

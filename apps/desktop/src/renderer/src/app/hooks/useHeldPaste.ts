@@ -9,7 +9,6 @@
 // the one a middle-button release makes where that pastes the primary selection: the browser makes
 // it in the same task as the release, after the release's listeners.
 
-import { isHTMLElement } from "@floating-ui/utils/dom";
 import { useEffect } from "react";
 
 import { RealClock } from "#renderer/lib/clock.js";
@@ -18,6 +17,7 @@ import {
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import { pasteInWindow } from "#renderer/services/platform/clipboard/paste.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { primarySelectionFor } from "#renderer/services/platform/primary-selection/host.js";
 
@@ -52,14 +52,9 @@ export function useHeldPaste(bridge: PlatformBridge, ownerWindow: Window, window
     // Main pastes into the window's focused element, so the field the paste was pressed in takes
     // focus again first.
     const pasteInto = async (field: Element | null): Promise<void> => {
-      if (field === null || !field.isConnected) {
+      if (!(await pasteInWindow(bridge, windowId, field))) {
         dropPaste("the field it was pressed in is gone");
-        return;
       }
-      if (ownerWindow.document.activeElement !== field && isHTMLElement(field)) {
-        field.focus();
-      }
-      await bridge.window.paste(windowId);
     };
     const holdPaste = (event: ClipboardEvent): void => {
       if (!copies.isPending || isMiddleClickPasting) {

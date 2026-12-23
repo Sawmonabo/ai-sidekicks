@@ -1,18 +1,5 @@
-// One shell on screen: its emulator fed with its live output, reading `Loading…` until the first
-// frame arrives unless a refusal stands, then its lease line above the emulator, under it the line
-// saying the service ended this pane's paste, the line saying its program exited, and the line
-// saying why its stream, another write or a size was refused. A shell that did not start draws
-// only its cause with `Try again`; that cause is the daemon's own words for why, which carry no
-// code. A shell this pane opened takes the focus. A body whose tab is not the active one draws
-// nothing but keeps its emulator and its output stream, so its screen is whole when its tab is
-// shown again.
-//
-// The write gate opens on the lease folded from the shell list's holder and the session's standing
-// events against this device's id, once the pane's own output feed is followed, since every write
-// is bound to its subscription; through a re-open what is typed waits for the new one. Until this
-// device's id is known another device's hold, or this device's own, reads as not yet read and the
-// body stays read-only. A shell whose program exited takes no input. Only while this device holds
-// the shell is its grid's size handed to the shell.
+// A failed start keeps an ended tab. A running or exited shell keeps its emulator and output
+// subscription even when hidden, so switches preserve selection, history and pending writes.
 
 import { useEffect, useMemo, useState } from "react";
 
@@ -27,7 +14,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
@@ -47,6 +34,9 @@ import {
 } from "../../lease/state.js";
 import { useOpenOutputFocused } from "../hooks/useOpenOutputFocused.js";
 import { usePasteEndedLine } from "../hooks/usePasteEndedLine.js";
+import type { ShellHistory } from "../history.js";
+import { ShellScreen } from "./ShellScreen.js";
+import { useShellAppearance } from "../hooks/useShellAppearance.js";
 import { useShellOutput } from "../hooks/useShellOutput.js";
 
 /** The shell body's accessible name. */
@@ -61,33 +51,59 @@ export interface ShellBodyProps {
   readonly shell: TerminalListEntry;
   /** Whether the shell's tab is the active one, so the body is on screen. */
   readonly isShown: boolean;
+  readonly isActive: boolean;
+  readonly history: ShellHistory;
   /** Whether the body takes the focus once its emulator is on screen: a shell this pane opened. */
   readonly isFocusedOnOpen: boolean;
-  /** Opens a fresh shell in place of one that did not start. */
-  readonly onTryAgain: () => void;
 }
 
 /** One shell's lease line, live emulator, exit line and refusal line, or why it did not start. */
 export function ShellBody(props: ShellBodyProps): React.JSX.Element | null {
-  const { shell, isShown, onTryAgain } = props;
+  const { shell, isShown } = props;
   if (shell.status.state === "didNotStart") {
     return !isShown ? null : (
       <Nothing
         kind="error"
         placement="block"
-        title={`Couldn't start terminal · ${shell.status.cause}`}
-        action={<TryAgainButton onPress={onTryAgain} />}
+        title={["Couldn't start terminal · ", ...startFailureWords(shell.status.cause)]}
       />
     );
   }
   return <StartedShellBody {...props} />;
 }
 
+function startFailureWords(
+  cause: Extract<TerminalListEntry["status"], { state: "didNotStart" }>["cause"],
+): readonly FigureSentencePart[] {
+  switch (cause.kind) {
+    case "systemLimitReached":
+      return ["System limit reached"];
+    case "workingFolderGone":
+      return ["Working folder gone"];
+    case "serviceStopping":
+      return ["Background service stopping"];
+    case "diskFull":
+      return ["Disk full"];
+    case "workingFolderAccessDenied":
+      return ["No access to working folder"];
+    case "programNotFound":
+      return [{ wire: cause.program }, " was not found"];
+    case "other":
+      return ["Background service error"];
+  }
+}
+
 function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const { bridge, sessionId, sessionStore, frameStore, shell, isShown, isFocusedOnOpen } = props;
   const { terminalId, status } = shell;
   const standingEvents = useSessionStore(sessionStore, selectStandingEvents);
-  const thisDeviceId = useMainProcessState(frameStore).negotiation?.deviceId;
+  // An unlinked report carries no handshake. Keep typing into the same device's queue until
+  // a fresh negotiation says who it is, including while the service restarts.
+  const negotiatedId = useMainProcessState(frameStore).negotiation?.deviceId;
+  const [thisDeviceId, setThisDeviceId] = useState(negotiatedId);
+  if (negotiatedId !== undefined && negotiatedId !== thisDeviceId) {
+    setThisDeviceId(negotiatedId);
+  }
   const output = useShellOutput(bridge, { sessionId, terminalId });
   const clock = useClock();
   const openLink = useOpenWebLink(bridge, frameStore, sessionStore);
@@ -100,28 +116,43 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
       projectTerminalLease(standingEvents, {
         terminalId,
         thisDeviceId,
-        listedLease: { holder: shell.holder, leaseVersion: shell.leaseVersion },
+        listedLease:
+          output.lease !== undefined && output.lease.leaseVersion > shell.leaseVersion
+            ? output.lease
+            : shell,
       }),
-    [terminalId, thisDeviceId, standingEvents, shell.holder, shell.leaseVersion],
+    [terminalId, thisDeviceId, standingEvents, shell, output.lease],
   );
   const { outputSubscriptionId, resizeShell } = output;
-  const openOutput = useOpenOutputFocused(output.openOutput, isFocusedOnOpen);
+  const { adapter, attach } = useOpenOutputFocused(
+    output.openOutput,
+    isFocusedOnOpen,
+    props.history,
+    terminalId,
+  );
   const isHeldHere = lease.holder === "held-by-this-device";
-  const hasExited = status.state === "exited";
+  const exitCode = status.state === "exited" ? status.exitCode : output.exitCode;
+  const hasExited = exitCode !== undefined;
+  const appearanceRefusal = useShellAppearance(
+    bridge,
+    { sessionId, terminalId },
+    isShown ? adapter : undefined,
+    isShown && isHeldHere && !hasExited ? outputSubscriptionId : undefined,
+  );
   const pasteEndedLine = usePasteEndedLine(output.refusal, isHeldHere);
 
   // A take moves the hold here, so the size goes again then even if the grid did not change.
   useEffect(() => {
-    if (isHeldHere && !hasExited && gridSize !== undefined) {
+    if (isShown && isHeldHere && !hasExited && outputSubscriptionId && gridSize !== undefined) {
       resizeShell(gridSize);
     }
-  }, [isHeldHere, hasExited, gridSize, resizeShell]);
+  }, [isShown, isHeldHere, hasExited, outputSubscriptionId, gridSize, resizeShell]);
 
   // Until the first frame, which says who holds the shell, the loading line stands alone under the
   // strip.
   return (
     <>
-      {!isShown || !output.hasOutput || outputSubscriptionId === undefined ? null : (
+      {!isShown || hasExited || !output.hasOutput || outputSubscriptionId === undefined ? null : (
         <ShellLeaseLine
           bridge={bridge}
           sessionId={sessionId}
@@ -139,25 +170,37 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
           politeness="polite"
         />
       )}
-      <XtermMountPoint
+      <ShellScreen
+        adapter={adapter}
+        history={props.history}
         terminalId={terminalId}
-        isWriteEnabled={canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited}
-        isAwaitingOutput={!output.hasOutput && output.refusal === undefined}
+        bridge={bridge}
+        sessionStore={sessionStore}
+        isActive={props.isActive}
         isShown={isShown}
-        label={TERMINAL_OUTPUT_LABEL}
-        clock={clock}
-        onActivateLink={(url) => {
-          void openLink(new URL(url)).then(setLinkRefusal);
-        }}
-        onKeystroke={output.typeKeys}
-        onPaste={output.pasteText}
-        onGridResize={setGridSize}
-        openOutput={openOutput}
-      />
+        typeKeys={output.typeKeys}
+      >
+        <XtermMountPoint
+          terminalId={terminalId}
+          isWriteEnabled={canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited}
+          isAwaitingOutput={!output.hasOutput && output.refusal === undefined}
+          isShown={isShown}
+          label={TERMINAL_OUTPUT_LABEL}
+          clock={clock}
+          onActivateLink={(url) => {
+            void openLink(new URL(url)).then(setLinkRefusal);
+          }}
+          onKeystroke={output.typeKeys}
+          onPaste={output.pasteText}
+          onGridResize={setGridSize}
+          openOutput={attach}
+        />
+      </ShellScreen>
+      {appearanceRefusal ? <InlineRefusal {...appearanceRefusal} /> : null}
       {isShown && linkRefusal ? <InlineRefusal {...linkRefusal} /> : null}
-      {isShown && status.state === "exited" ? (
+      {isShown && exitCode !== undefined ? (
         <p className="meridian-terminal-pane__exit-line">
-          {processEndLine({ kind: "exitCode", exitCode: status.exitCode })}
+          {processEndLine({ kind: "exitCode", exitCode })}
         </p>
       ) : null}
       {!isShown || output.refusal === undefined || pasteEndedLine.isPasteDropped ? null : (

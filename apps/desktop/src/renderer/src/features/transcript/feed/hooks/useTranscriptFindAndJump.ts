@@ -6,7 +6,7 @@ import { useContext, useCallback, useLayoutEffect, useRef } from "react";
 
 import type { CommandId } from "@ai-sidekicks/contracts/command";
 import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
-import { type FindStepDirection } from "../../find/matcher.js";
+import { type FindStepDirection } from "#renderer/lib/find.js";
 import { type SystemMessageReading } from "../../system-messages/classifier.js";
 import { type TranscriptFindState, useTranscriptFind } from "../../find/hooks/useTranscriptFind.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
