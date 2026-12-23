@@ -644,7 +644,7 @@ function registryWithFrames(): PaneRegistry {
       kind,
       owner: "reorder-drag-test",
       render: (context) => (
-        <PaneFrame kind={kind} sessionId={undefined}>
+        <PaneFrame kind={kind}>
           <p>{context.paneId}</p>
         </PaneFrame>
       ),

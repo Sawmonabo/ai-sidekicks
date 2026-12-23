@@ -74,7 +74,6 @@ export function DetachedPane({
             uiStateStore,
             draftStore,
           }}
-          sessionId={frameStore.activeSessionId}
           isSessionOpen={sessionStore !== undefined}
         />
       </PaneControlsContext>

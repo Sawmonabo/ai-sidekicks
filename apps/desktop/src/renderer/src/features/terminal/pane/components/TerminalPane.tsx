@@ -16,7 +16,7 @@ export function TerminalPane(context: PaneContextOf<"terminal">): React.JSX.Elem
   // The shells are the session's, so the pane's own id is not read.
   const { bridge, sessionStore, frameStore } = context;
   return (
-    <PaneFrame kind="terminal" sessionId={sessionStore?.sessionId}>
+    <PaneFrame kind="terminal">
       <div className="meridian-terminal-pane">
         {sessionStore === undefined ? null : (
           <SessionTerminalPane

@@ -81,8 +81,7 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
 
 /** The pane body: tab strip, address line, and the viewport a native view is placed over. */
 export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.Element {
-  const { bridge, paneId, sessionStore, navigation, pages, acts, pageHost } = props;
-  const sessionId = sessionStore?.sessionId;
+  const { bridge, paneId, navigation, pages, acts, pageHost } = props;
   const geometry = useGeometryPublisher(bridge, paneId, pageHost);
   const { addressField, setAddressField } = usePaneAddressField(bridge, paneId);
   const paneActs = usePreviewPaneActs(bridge, paneId);
@@ -162,7 +161,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   const isLoading = reported?.loadState.kind === "loading";
 
   return (
-    <PaneFrame kind="browser" sessionId={sessionId} onKeyDownCapture={onKeyDown}>
+    <PaneFrame kind="browser" onKeyDownCapture={onKeyDown}>
       <div className="meridian-preview-pane" ref={root} data-preview-pane="" tabIndex={-1}>
         <PageTabStrip
           reading={pages}

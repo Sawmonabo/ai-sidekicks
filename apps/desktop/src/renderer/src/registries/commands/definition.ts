@@ -55,6 +55,13 @@ export interface CommandDefinition {
    * cannot run if their target disappears before the press.
    */
   readonly isUnavailable?: boolean;
+  /** Keep the command visible with this explanation while it cannot run. */
+  readonly disabledReason?: string | undefined;
+  /** A live command keeps the subject it was offered on while its availability changes. */
+  readonly target?: {
+    readonly id: string | undefined;
+    readonly subscribe: (listener: () => void) => () => void;
+  };
   /**
    * `false` for a palette-only act no chord may claim: Settings › Keyboard lists no row for it.
    * Absent for every other command.

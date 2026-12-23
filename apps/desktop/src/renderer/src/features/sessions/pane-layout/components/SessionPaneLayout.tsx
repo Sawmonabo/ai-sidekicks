@@ -37,6 +37,7 @@ import {
 import { usePaneLayoutState } from "../hooks/usePaneLayoutState.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { type PaneLayoutStore } from "../store.js";
+import type { SessionPaneControls } from "../../header/panes.js";
 import { paneLayoutActsOn } from "../acts.js";
 import { useMountedPaneLayout } from "../hooks/useMountedPaneLayout.js";
 import { rowPanes, terminalPane, type SessionPane } from "../state.js";
@@ -48,15 +49,14 @@ import { SessionPaneSlot, paneSlotSelector, type PaneSlotPlacement } from "./Ses
 /** What the pane layout needs: its store, its registry, each pane's context, the conversation. */
 export interface SessionPaneLayoutProps {
   readonly layout: PaneLayoutStore;
-  readonly toggleReview?: (() => void) | undefined;
-  readonly openPreview?: (() => void) | undefined;
+  readonly controls?: SessionPaneControls | undefined;
   /** Where pane bodies come from. Passed rather than reached for, so a host picks its own. */
   readonly registry: PaneRegistry;
   /** What each pane's body is handed, or why its address cannot be served. */
   readonly paneContextFor: (pane: SessionPane) => PaneContext | Refusal;
   /** Whether the session's store has opened; until it has, each pane draws its frame alone. */
   readonly isSessionOpen: boolean;
-  /** The session the panes are about, which a pane's frame names while it draws no body. */
+  /** The session whose workspace the inspector opens. */
   readonly sessionId: string | undefined;
   /** The conversation the block stands beside: its header, transcript and composer. */
   readonly conversation: React.ReactNode;
@@ -144,16 +144,14 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     () =>
       paneLayoutActsOn(layout, announce, {
         focusPane: focusPaneFrame,
-        openPreview: props.openPreview,
-        toggleReview: props.toggleReview,
         readInspectedCheckout: async () =>
           sessionId === undefined
             ? { status: "served", value: undefined }
             : readSessionWorkspace(bridge, sessionId),
       }),
-    [layout, announce, focusPaneFrame, bridge, sessionId, props.openPreview, props.toggleReview],
+    [layout, announce, focusPaneFrame, bridge, sessionId],
   );
-  useMountedPaneLayout(acts);
+  useMountedPaneLayout(acts, props.controls);
 
   // A pane holding the full width does not move; the order it sits in stays as it was.
   const rowKeys = useMemo(() => (isFull ? [] : row.map((pane) => pane.paneId)), [isFull, row]);
@@ -390,7 +388,6 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         registry={props.registry}
         paneContextFor={props.paneContextFor}
         isSessionOpen={props.isSessionOpen}
-        sessionId={props.sessionId}
         registerItem={drag.itemRef(pane.paneId)}
         registerDragHandle={drag.handleRef(pane.paneId)}
         measureWidthCeilingPx={measureWidthCeilingPx}

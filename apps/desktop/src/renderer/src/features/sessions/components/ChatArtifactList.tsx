@@ -11,7 +11,7 @@ export function ChatArtifactList({
   frameStore,
   children,
 }: {
-  readonly session: SessionStore;
+  readonly session: SessionStore | undefined;
   readonly frameStore: WindowStore;
   readonly children: React.ReactNode;
 }): React.JSX.Element {

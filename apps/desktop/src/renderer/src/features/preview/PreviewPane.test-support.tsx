@@ -161,15 +161,9 @@ export async function mountPreviewPaneForSubject(
   return { rebindTo };
 }
 
-/**
- * The region's accessible name: the chrome names a pane by its address trail, and an unbound
- * mount opens on the no-address crumb.
- */
-const UNBOUND_PREVIEW_PANE_NAME = "No session Preview";
-
-/** The mounted pane's region, read by role and name (what assistive technology uses), not class. */
+/** Find the mounted pane by its accessible name. */
 export function previewPaneRegion(): HTMLElement {
-  return screen.getByRole("region", { name: UNBOUND_PREVIEW_PANE_NAME });
+  return screen.getByRole("region", { name: "Preview" });
 }
 
 /** Mounts the pane's chrome and lets its first effects settle. */

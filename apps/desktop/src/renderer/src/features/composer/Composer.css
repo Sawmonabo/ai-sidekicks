@@ -30,7 +30,9 @@
   display: flex;
   flex-direction: column;
   justify-content: center;
-  min-block-size: var(--meridian-space-6);
+  --meridian-text-box-padding: var(--meridian-space-2);
+  font-size: var(--meridian-text-sm);
+  min-block-size: max(var(--meridian-space-6), 1lh + 2 * var(--meridian-text-box-padding));
 }
 
 /*
@@ -45,11 +47,8 @@
   --meridian-text-box-height-cap: calc(
     (var(--meridian-session-flow-height) - var(--meridian-composer-chrome-height)) / 4
   );
-  --meridian-text-box-padding: var(--meridian-space-2);
   color: var(--meridian-text);
   font: inherit;
-  font-family: var(--meridian-font-sans);
-  font-size: var(--meridian-text-sm);
   /* The card is the frame: the line draws no ground or edge of its own. */
   background: transparent;
   border: 0;

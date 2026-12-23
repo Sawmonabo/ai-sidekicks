@@ -60,13 +60,13 @@ function registryWithShell(onKeystroke: (data: string) => void): PaneRegistry {
   registry.register({
     kind: "browser",
     owner: "pane-chords-test",
-    render: () => <PaneFrame kind="browser" sessionId={undefined} />,
+    render: () => <PaneFrame kind="browser" />,
   });
   registry.register({
     kind: "terminal",
     owner: "pane-chords-test",
     render: () => (
-      <PaneFrame kind="terminal" sessionId={undefined}>
+      <PaneFrame kind="terminal">
         <XtermMountPoint
           clock={MOUNT_POINT_CLOCK}
           terminalId={TERMINAL_ID}
@@ -87,7 +87,7 @@ function framedRegistry(kinds: readonly ("browser" | "agents" | "inspector")[]):
     registry.register({
       kind,
       owner: "pane-chords-test",
-      render: () => <PaneFrame kind={kind} sessionId={undefined} />,
+      render: () => <PaneFrame kind={kind} />,
     });
   }
   return registry;

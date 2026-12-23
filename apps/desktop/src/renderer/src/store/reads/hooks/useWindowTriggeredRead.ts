@@ -21,11 +21,8 @@ export interface AlwaysOpenWindowTriggeredReadHold<TValue> extends WindowTrigger
 }
 
 /**
- * Hold one read that no session event bears on for as long as `subject` and `key` name it:
- * `open` builds it, the window's triggers start it on mount and read it again when the window
- * regains focus or `transportReconnect` fires, and it is disposed when the view goes or `subject`
- * or `key` moves, and built again on a re-mount of the same view. An `open` answering
- * `undefined`, while nothing on screen draws the read, asks nothing and leaves it `not-loaded`.
+ * Hold a read for this subject and key, refreshing it on mount, window focus and reconnect.
+ * An absent read holds no listeners and stays `not-loaded` until the subject or key changes.
  */
 export function useWindowTriggeredRead<TValue>(
   transportReconnect: TransportReconnectObservable,
@@ -52,13 +49,14 @@ export function useWindowTriggeredRead<TValue>(
     open,
     CONTROLLER_DISPOSAL,
   );
-  const triggerTarget = useMemo<ReadTriggerTarget>(
-    () => ({
-      triggeringEventKinds: NO_TRIGGERING_EVENT_KINDS,
-      requestRead: (reason) => {
-        read?.refresh(reason);
-      },
-    }),
+  const triggerTarget = useMemo<ReadTriggerTarget | undefined>(
+    () =>
+      read === undefined
+        ? undefined
+        : {
+            triggeringEventKinds: NO_TRIGGERING_EVENT_KINDS,
+            requestRead: (reason) => read.refresh(reason),
+          },
     [read],
   );
   useWindowReadTriggers(triggerTarget, transportReconnect);

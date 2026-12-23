@@ -1,9 +1,3 @@
-// The transcript pane: the address it hands the shared pane chrome, the registered row renderer
-// its rows are drawn with, the `transcript.read` its history is read through and the
-// `transcript.body.read` an opened large body is read with. The close control is not defaulted: a
-// control nobody can perform is left out, so a close prop is forwarded only where the caller owns
-// the pane.
-
 import { ChatArtifacts } from "#renderer/services/artifacts/hooks/useSessionArtifacts.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useMemo } from "react";
@@ -12,7 +6,7 @@ import { OpenWebLink } from "#renderer/components/Markdown/WebLink.js";
 import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
 import { transcriptPageReadThroughDaemon } from "#renderer/services/daemon/transcript/page.js";
-import { routeSessionId, sessionMessageAnchorCursor } from "#renderer/routing/readers.js";
+import { sessionMessageAnchorCursor } from "#renderer/routing/readers.js";
 import { useMainProcessState } from "#renderer/store/window/hooks/useMainProcessState.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
@@ -66,9 +60,6 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
   return (
     <PaneFrame
       kind="transcript"
-      sessionId={routeSessionId(route)}
-      // Straight through, including the absent arm: an unattributed pane sets no hue and the
-      // sheet's neutral fallback applies.
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
       <OpenWebLink value={openLink}>

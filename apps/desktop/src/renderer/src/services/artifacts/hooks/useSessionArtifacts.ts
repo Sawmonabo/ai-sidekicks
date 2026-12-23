@@ -1,4 +1,4 @@
-import { type Context, createContext, useCallback, useMemo } from "react";
+import { type Context, createContext, useMemo } from "react";
 import type { ArtifactListEntry } from "@ai-sidekicks/contracts/artifacts/operations";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -25,13 +25,25 @@ export const ChatArtifacts: Context<SessionArtifacts | undefined> = createContex
 export function useSessionArtifacts(
   session: SessionStore,
   frameStore: WindowStore,
-): SessionArtifacts {
+): SessionArtifacts;
+/** A chat's list stays closed before its store arrives and when the chat becomes a project. */
+export function useSessionArtifacts(
+  session: SessionStore | undefined,
+  frameStore: WindowStore,
+): SessionArtifacts | undefined;
+export function useSessionArtifacts(
+  session: SessionStore | undefined,
+  frameStore: WindowStore,
+): SessionArtifacts | undefined {
   const bridge = usePlatformBridge();
   const operations = useMemo(() => artifactOperations(bridge), [bridge]);
-  const { reading, refresh } = useArtifactList(bridge, session, session.sessionId, operations);
+  const list = useArtifactList(bridge, session, session?.sessionId, operations);
+  const state = list?.reading.artifacts;
+  const refresh = list?.refresh;
   const openArtifact = useOpenArtifact(frameStore);
-  const open = useCallback(
-    (entry: ArtifactListEntry) => {
+  return useMemo(() => {
+    if (session === undefined || state === undefined || refresh === undefined) return undefined;
+    const open = (entry: ArtifactListEntry): void => {
       const { id, metadata } = entry.manifest;
       const mimeType = metadata["mediaType"];
       openArtifact({
@@ -42,9 +54,7 @@ export function useSessionArtifacts(
           ? { name: entry.title, plan: true, planState: entry.state }
           : { name: entry.path, versionCount: entry.versionCount }),
       });
-    },
-    [openArtifact, session],
-  );
-  const state = reading.artifacts;
-  return useMemo(() => ({ session, state, open, refresh }), [session, state, open, refresh]);
+    };
+    return { session, state, open, refresh };
+  }, [openArtifact, session, state, refresh]);
 }

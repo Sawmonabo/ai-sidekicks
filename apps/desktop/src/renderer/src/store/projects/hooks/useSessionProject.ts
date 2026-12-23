@@ -15,13 +15,14 @@ export interface SessionProject {
   readonly project: ProjectListEntry | undefined;
 }
 
-/** Read `sessionId`'s listing and project from the two feeds while the caller is mounted. */
+/** Follow both feeds while the caller has a session to look up. */
 export function useSessionProject(
   directoryFeed: SessionDirectoryFeed,
   projectFeed: ProjectListFeed,
-  sessionId: string,
+  sessionId: string | undefined,
 ): SessionProject {
-  const session = listedSessionOf(useSessionDirectory(directoryFeed), sessionId);
-  const project = projectOfSession(useProjectList(projectFeed), session);
+  const directory = useSessionDirectory(directoryFeed, sessionId !== undefined);
+  const session = sessionId === undefined ? undefined : listedSessionOf(directory, sessionId);
+  const project = projectOfSession(useProjectList(projectFeed, sessionId !== undefined), session);
   return { session, project };
 }

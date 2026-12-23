@@ -117,7 +117,7 @@ export class CommandRegistry {
     if (!this.#whenClauses.evaluate(command.when, context)) {
       return { status: "hidden-in-context", commandId };
     }
-    if (command.isUnavailable === true) {
+    if (command.isUnavailable === true || command.disabledReason !== undefined) {
       // Before `recordInvocation`: a row that did not run must not move to the top of recents.
       return { status: "unavailable", commandId };
     }
@@ -136,9 +136,8 @@ export class CommandRegistry {
 
   /** Search only the commands offered at open, preserving their order and recency until close. */
   public paletteSearch(
-    context: WhenClauseContext,
+    visibleCommands: readonly CommandDefinition[],
   ): (query: string) => readonly CommandSearchResult[] {
-    const visibleCommands = this.commandsFor(context);
     const recentRankById = new Map(this.#recentCommandIds.map((id, rank) => [id, rank]));
     return (query) => {
       const trimmedQuery = query.trim();

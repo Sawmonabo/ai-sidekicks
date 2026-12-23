@@ -8,7 +8,7 @@ import { StoredFile } from "../diff/components/StoredFile/StoredFile.js";
 export const Body: (context: PaneContext) => React.ReactNode = paneBodyForKind(
   "file",
   ({ entity, sessionStore, bridge }) => (
-    <PaneFrame kind="file" sessionId={sessionStore?.sessionId} entity={entity}>
+    <PaneFrame kind="file">
       <StoredFile
         key={JSON.stringify([entity.id, entity.line])}
         sessionId={sessionStore?.sessionId}

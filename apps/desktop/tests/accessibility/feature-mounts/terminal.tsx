@@ -1,6 +1,7 @@
 // The terminal pane mounted for the accessibility tier, with its store fed the terminal-lease
 // scenario's beats so the lease reading is the fixture's.
 
+import { letFramesPass } from "#test/helpers/animation-frame.js";
 import type { FunctionComponent } from "react";
 
 import { registerTerminalPane } from "#renderer/features/terminal/contributions/panes.js";
@@ -13,7 +14,7 @@ import { renderSettled } from "../../helpers/app/harness.js";
 import { FixtureBridgeProvider } from "../../helpers/app/frame-fixtures.js";
 import { settleEmulatorLoad } from "#renderer/features/terminal/emulator/components/XtermMountPoint.test-support.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
-import { type MountedView, paneTrailName, requireLabeledRegion } from "./queries.js";
+import { type MountedView, requireLabeledRegion } from "./queries.js";
 import { paneContext } from "../../helpers/pane-context.js";
 import { resolvedPaneBody } from "./pane-body-resolution.js";
 import { COMPOSED_ENTITY_PROJECTORS } from "./projector-composition.js";
@@ -60,10 +61,9 @@ export async function mountTerminalPane(): Promise<MountedView> {
     </FixtureBridgeProvider>,
   );
   await settleEmulatorLoad();
-  const region = requireLabeledRegion(
-    container,
-    paneTrailName(TERMINAL_LEASE_SCENARIO.sessionId, "Terminal"),
-  );
+  // Let the first resize reading reach the rendered view before measuring it.
+  await letFramesPass(2);
+  const region = requireLabeledRegion(container, "Terminal");
   if (region.querySelector(".meridian-terminal-mount-point__mount-element textarea") === null) {
     throw new Error("the terminal emulator has not mounted its input");
   }

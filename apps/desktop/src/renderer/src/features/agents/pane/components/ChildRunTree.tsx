@@ -199,8 +199,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   return (
     <PaneFrame
       kind="agents"
-      sessionId={sessionId}
-      heading={name == null || failed ? title : `${title} › ${name}`}
+      heading={name == null || failed ? undefined : `${title} › ${name}`}
       actions={
         shown === undefined || failed ? null : (
           <SiblingNavigation row={shown} rows={rows} onOpen={open} />

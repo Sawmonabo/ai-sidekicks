@@ -48,11 +48,11 @@ const Approvals = createContext<ApprovalReading | undefined>(undefined);
 /** One read and one resolution per ask, shared by the session and every open child. */
 export function ApprovalProvider(props: {
   readonly bridge: PlatformBridge;
-  readonly sessionStore: SessionStore;
+  readonly sessionStore: SessionStore | undefined;
+  readonly sessionId: SessionId | undefined;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
-  const { bridge, sessionStore } = props;
-  const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
+  const { bridge, sessionStore, sessionId } = props;
   const agents = useSessionAgentList(agentListFeedFor(bridge), sessionId);
   const lead = findSessionLead(agents);
   const { session, project } = useSessionProject(
@@ -76,10 +76,11 @@ export function ApprovalProvider(props: {
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
-    bridge,
+    sessionStore ?? bridge,
     sessionId,
-    () =>
-      new PushDrivenRead<readonly ApprovalProjectionRow[]>({
+    () => {
+      if (sessionStore === undefined || sessionId === undefined) return undefined;
+      return new PushDrivenRead<readonly ApprovalProjectionRow[]>({
         clock,
         origin: "pending-approvals",
         shouldRetryFailedReads: true,
@@ -110,7 +111,8 @@ export function ApprovalProvider(props: {
             ["approval.requested", "approval.approved", "approval.rejected", "approval.canceled"],
             refresh,
           ),
-      }),
+      });
+    },
   );
   const pending = state.kind === "loaded" ? state.value : NO_APPROVALS;
   const resolving = useRef(new Set<string>());
@@ -145,7 +147,7 @@ export function ApprovalProvider(props: {
       setResolving(new Set(resolving.current));
       void callDaemon(bridge, "approval.resolve", request).then((reply) => {
         if (reply.status === "served") {
-          read.refresh("terminal-event");
+          read?.refresh("terminal-event");
         } else {
           resolving.current.delete(id);
           setResolving(new Set(resolving.current));
@@ -163,13 +165,13 @@ export function ApprovalProvider(props: {
     place,
     requester,
     refusal: state.kind === "failed" ? state.refusal : undefined,
-    retry: () => read.refresh("user-request"),
+    retry: () => read?.refresh("user-request"),
   };
   useApprovalCommands({
     ...reading,
     pending: pending.filter(({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined),
   });
-  return <Approvals value={reading}>{props.children}</Approvals>;
+  return <Approvals value={read === undefined ? undefined : reading}>{props.children}</Approvals>;
 }
 
 /** Another approval card takes the place of the last workflow receipt. */

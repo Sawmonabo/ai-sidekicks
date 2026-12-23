@@ -70,6 +70,13 @@
   transition: background-color var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
+.command-palette__reason {
+  display: block;
+  white-space: normal;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
 .command-palette__item[data-highlighted] {
   background: var(--meridian-surface);
   border-left-color: var(--meridian-accent);

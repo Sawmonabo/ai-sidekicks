@@ -33,6 +33,7 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { openSessionPane } from "#renderer/store/window/open-session-pane.js";
 import {
+  canConvertSession,
   canDeleteSession,
   canEditSession,
   isRetiredSession,
@@ -60,7 +61,7 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
   const copy = useClipboardCopy({ text: composeAppLink({ kind: "session", sessionId }) });
   const copyLink = useLatestRef(copy.copy);
   const [hasCopyResult, setHasCopyResult] = useState(false);
-  const canConvert = row.shape === "chat" && findComposerRenderers() !== undefined;
+  const canConvert = canConvertSession(row) && findComposerRenderers() !== undefined;
   const canDelete = canDeleteSession(row);
   const isLive = canEditSession(row);
   const canRestore = row.state === "archived" && row.historyDamage === undefined;

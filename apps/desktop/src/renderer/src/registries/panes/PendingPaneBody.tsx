@@ -18,12 +18,5 @@ export interface PendingPaneBodyProps {
  * layout's context, so the strip is identical across the swap.
  */
 export function PendingPaneBody(props: PendingPaneBodyProps): React.JSX.Element {
-  const { context } = props;
-  return (
-    <PaneFrame
-      kind={context.kind}
-      sessionId={context.sessionStore?.sessionId}
-      entity={"entity" in context ? context.entity : undefined}
-    />
-  );
+  return <PaneFrame kind={props.context.kind} />;
 }

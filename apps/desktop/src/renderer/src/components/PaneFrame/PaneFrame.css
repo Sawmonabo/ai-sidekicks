@@ -37,61 +37,15 @@
   color: var(--meridian-text-muted);
 }
 
-/* The breadcrumb takes the row's slack; the crumbs inside it decide what is lost. */
-.meridian-pane__breadcrumb {
+.meridian-pane__heading {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-}
-
-.meridian-pane__subject {
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: var(--meridian-text-sm);
-  font-weight: 600;
-}
-
-.meridian-pane__crumbs {
-  display: flex;
-  gap: var(--meridian-space-1);
-  align-items: center;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  list-style: none;
-}
-
-/*
- * A long address loses its outermost crumbs, not the pane's name: address crumbs may shrink and
- * ellipse, the current crumb may not. Shrink factors, not `direction: rtl`, which renders the
- * trail backwards.
- */
-.meridian-pane__crumb,
-.meridian-pane__crumb-absent {
-  display: inline-flex;
-  flex: 0 1 auto;
-  gap: var(--meridian-space-1);
-  align-items: center;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.meridian-pane__crumb-absent {
-  color: var(--meridian-text-faint);
-  font-style: italic;
-}
-
-/* The pane's own name; it never shrinks, since an ellipsed name cannot tell panes apart. */
-.meridian-pane__heading {
-  flex: 0 0 auto;
   color: var(--meridian-text);
   font-size: var(--meridian-text-sm);
   font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .meridian-pane__controls {

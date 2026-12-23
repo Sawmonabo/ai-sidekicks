@@ -27,7 +27,7 @@ import { RunningCommands } from "./components/RunningCommands.js";
 import { SessionCatchUpLine } from "./components/SessionCatchUpLine.js";
 import { PaneBody } from "./pane-layout/components/PaneBody.js";
 import { usePaneLayoutStore } from "./pane-layout/hooks/usePaneLayoutStore.js";
-import type { SessionPane } from "./pane-layout/state.js";
+import { terminalPane, type SessionPane } from "./pane-layout/state.js";
 import { usePaneLayoutPersistence } from "./pane-layout/hooks/usePaneLayoutPersistence.js";
 import { usePaneOpenRequests } from "./pane-layout/hooks/usePaneOpenRequests.js";
 import {
@@ -145,30 +145,57 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const { sessionStore } = props;
   const isChat = entry?.shape === "chat";
   const isReadOnly = entry !== undefined && !canEditSession(entry);
-  const preview = usePreview(props.bridge, isChat || isReadOnly ? undefined : sessionStore);
-  const previewReason = isChat
-    ? "Chats have no page or dev server. Convert to a project to preview one."
-    : preview.pages?.pages.length || preview.servers?.length
-      ? undefined
-      : "No page or dev server yet.";
-  const openPreview = useCallback(() => {
-    if (previewReason !== undefined) return;
-    const { sessionsTrackList } = props.frameStore.getState();
-    if (sessionsTrackList !== undefined)
-      props.frameStore.toggleSessionsTrackList(sessionsTrackList);
-    layout.open({ kind: "browser" });
-  }, [layout, previewReason, props.frameStore]);
   const workflowDefinitionId = useSyncExternalStore(
     sessionStore?.readable.subscribe ?? subscribeToNothing,
     () => sessionStore?.snapshot().workflowDefinitionId ?? entry?.workflowDefinitionId,
   );
   const isWorkflow = workflowDefinitionId !== undefined;
+  const isOrdinaryChat = isChat && !isWorkflow;
+  const preview = usePreview(props.bridge, isOrdinaryChat || isReadOnly ? undefined : sessionStore);
+  const previewReason = isOrdinaryChat
+    ? "Chats have no page or dev server. Convert to a project to preview one."
+    : preview.pages?.pages.length || preview.servers?.length
+      ? undefined
+      : "No page or dev server yet.";
+  const terminalReason = isChat
+    ? "Chats have no repository for a terminal. Convert to a project to open one."
+    : undefined;
+  const showPane = useCallback(
+    (kind: "browser" | "terminal") => {
+      const { sessionsTrackList } = props.frameStore.getState();
+      if (sessionsTrackList !== undefined)
+        props.frameStore.toggleSessionsTrackList(sessionsTrackList);
+      layout.open({ kind });
+    },
+    [layout, props.frameStore],
+  );
   const review = useReviewMenu(
     props.bridge,
     props.frameStore,
     layout,
     isReadOnly ? undefined : sessionStore,
     entry,
+  );
+  const controls = useMemo(
+    () =>
+      entry === undefined
+        ? undefined
+        : {
+            sessionId: entry.sessionId,
+            review: isWorkflow ? undefined : review,
+            preview: { reason: previewReason, run: () => showPane("browser") },
+            terminal: isWorkflow
+              ? undefined
+              : {
+                  reason: terminalReason,
+                  run: () => {
+                    const pane = terminalPane(layout.snapshot().panes);
+                    if (pane) layout.close(pane.paneId);
+                    else showPane("terminal");
+                  },
+                },
+          },
+    [entry, review, isWorkflow, previewReason, terminalReason, layout, showPane],
   );
   const WorkflowSession = workflowSession.renderer();
   const composer = findComposerRenderers();
@@ -206,14 +233,11 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         )
       }
       sessionId={sessionId}
-      review={isWorkflow || isReadOnly ? undefined : review}
-      previewReason={previewReason}
       panes={
         isReadOnly
           ? undefined
           : {
-              openPreview,
-              toggleReview: isWorkflow ? undefined : review.toggle,
+              controls,
               layout,
               registry,
               paneContextFor,
@@ -235,7 +259,6 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
               descriptor={transcriptDescriptor}
               context={transcriptContext}
               isSessionOpen={props.sessionStore !== undefined}
-              sessionId={sessionId}
             />
           </ChildNavigationContext>
         )
@@ -278,24 +301,29 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       }
     />
   );
-  const screen =
-    isChat && props.sessionStore !== undefined && !isReadOnly ? (
-      <ChatArtifactList key={sessionId} session={props.sessionStore} frameStore={props.frameStore}>
-        {frame}
-      </ChatArtifactList>
-    ) : (
-      frame
-    );
-  return isReadOnly ||
-    composer === undefined ||
-    props.sessionStore === undefined ||
-    wireSessionId === undefined ? (
+  // Adding a provider when the store opens would replace the layout under the boot cover.
+  // Keep the providers mounted for this session and start their reads when the store arrives.
+  const screen = (
+    <ChatArtifactList
+      key={sessionId}
+      session={isChat && !isReadOnly ? sessionStore : undefined}
+      frameStore={props.frameStore}
+    >
+      {frame}
+    </ChatArtifactList>
+  );
+  return isReadOnly || composer === undefined || wireSessionId === undefined ? (
     screen
   ) : (
-    <RunningCommands key={wireSessionId} sessionId={wireSessionId} bridge={props.bridge}>
+    <RunningCommands
+      key={wireSessionId}
+      sessionId={wireSessionId}
+      bridge={props.bridge}
+      isSessionOpen={sessionStore !== undefined}
+    >
       {createElement(composer.approvals, {
         bridge: props.bridge,
-        sessionStore: props.sessionStore,
+        sessionStore,
         children: screen,
       })}
     </RunningCommands>

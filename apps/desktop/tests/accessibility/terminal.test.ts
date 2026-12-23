@@ -5,6 +5,7 @@
 // The host names the region and lets xterm.js own the live region inside it. The pane is
 // audited with the emulator's chunk landed, so axe walks the library's real nodes.
 
+import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { emulateSystemScheme } from "../helpers/media-emulation.js";
@@ -20,6 +21,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  cleanup();
   await emulateSystemScheme("light");
 });
 

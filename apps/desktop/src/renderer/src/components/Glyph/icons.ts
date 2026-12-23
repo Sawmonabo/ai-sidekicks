@@ -24,7 +24,7 @@ import MoonFace from "~icons/tabler/moon";
 // Rail destination; sliders rather than the gear the set rejects, drawn as rules and handles.
 import SettingsFace from "~icons/tabler/adjustments-horizontal";
 
-// --- Entity and pane kinds — the breadcrumb's kind glyph.
+// --- Entity and pane kinds.
 // The robot, the one generic agent mark; Tabler's `robot` rounds its head and adds a body.
 import AgentFace from "~icons/signature/agent";
 // Runs are reserved as ours; Tabler's `activity` is near-identical, so the pair must match.

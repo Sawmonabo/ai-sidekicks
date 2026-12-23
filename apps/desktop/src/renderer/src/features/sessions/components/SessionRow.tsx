@@ -15,7 +15,12 @@ import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { SessionMenu } from "../header/components/SessionMenu.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
-import { canDeleteSession, canEditSession, isRetiredSession } from "../rows/lifecycle.js";
+import {
+  canConvertSession,
+  canDeleteSession,
+  canEditSession,
+  isRetiredSession,
+} from "../rows/lifecycle.js";
 import { sessionRowDetail } from "../rows/list-row.js";
 import { SessionConversion } from "./SessionConversion.js";
 import { SessionName } from "./SessionName.js";
@@ -76,7 +81,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               aria-current={props.isCurrent ? "page" : undefined}
               aria-haspopup={hasMenu ? "menu" : undefined}
               disabled={!canOpen && !hasMenu}
-              draggable={canEdit}
+              draggable={row.shape === "chat" ? canConvertSession(row) : canEdit}
               onDragStart={(event) => {
                 cancelOpen();
                 dragging.current = row;

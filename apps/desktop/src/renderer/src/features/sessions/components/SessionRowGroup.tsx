@@ -14,6 +14,7 @@ import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
+import { canConvertSession } from "../rows/lifecycle.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { drawnSessionActivityOf, sessionRowAge } from "../rows/list-row.js";
 import type { sessionDirectoryRows } from "../rows/session-directory-rows.js";
@@ -65,7 +66,10 @@ export function SessionRowGroup(props: {
   }
 
   function canDrop(row: SessionListEntry): boolean {
-    return project !== undefined && (row.shape === "chat" || row.projectId === project.projectId);
+    return (
+      project !== undefined &&
+      (row.shape === "chat" ? canConvertSession(row) : row.projectId === project.projectId)
+    );
   }
 
   return (

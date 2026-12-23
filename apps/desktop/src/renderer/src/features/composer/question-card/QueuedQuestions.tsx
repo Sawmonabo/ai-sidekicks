@@ -53,7 +53,7 @@ export function useQuestionForMessage(): QuestionAskedPayload | undefined {
 export function QueuedQuestionsProvider(props: {
   readonly questions: readonly QuestionAskedPayload[];
   readonly bridge: PlatformBridge;
-  readonly sessionStore: SessionStore;
+  readonly sessionStore: SessionStore | undefined;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const { sessionStore, bridge } = props;
@@ -67,7 +67,7 @@ export function QueuedQuestionsProvider(props: {
   const selected = pending.find((asked) => asked.questionId === target) ?? pending[0];
   const send = (asked: QuestionAskedPayload, text: string): void => {
     const id = asked.questionId;
-    if (inFlight.current.has(id)) return;
+    if (sessionStore === undefined || inFlight.current.has(id)) return;
     const message = router.resolveAsTyped(
       text,
       { kind: "session", sessionId: sessionStore.sessionId },

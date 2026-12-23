@@ -4,7 +4,7 @@ import { useAgentsPaneModels } from "./hooks/useAgentsPaneModels.js";
 import type { AgentsPaneCalls } from "../reads.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { PaneFrame, TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { ChildRunTree } from "./components/ChildRunTree.js";
@@ -26,11 +26,7 @@ export function AgentsPane(props: AgentsPaneProps): React.JSX.Element {
 
   if (models === undefined || props.bridge === undefined) {
     return (
-      <PaneFrame
-        kind="agents"
-        heading={TITLE_BY_PANE_KIND.agents}
-        sessionId={props.sessionStore?.sessionId}
-      >
+      <PaneFrame kind="agents">
         {props.bridge === undefined || props.sessionStore === undefined ? (
           <Nothing kind="not-checked" placement="block" title="No session" />
         ) : null}

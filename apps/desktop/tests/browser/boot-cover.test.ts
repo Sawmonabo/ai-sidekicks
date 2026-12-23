@@ -117,14 +117,14 @@ function panesOf(appWindow: Window): readonly HTMLElement[] {
   return [...appWindow.document.querySelectorAll<HTMLElement>(".meridian-pane")];
 }
 
-/** Each pane's head as a person reads it: its trail's words and its controls' names. */
-function paneHeadsOf(appWindow: Window): readonly string[] {
+/** The title and control names of each pane in display order. */
+function paneHeadsOf(appWindow: Window): readonly (readonly string[])[] {
   return panesOf(appWindow).map((pane) => {
     const head = pane.querySelector(".meridian-pane__head");
-    const controls = [...(head?.querySelectorAll("button") ?? [])].map((button) =>
-      button.getAttribute("aria-label"),
+    const controls = [...(head?.querySelectorAll("button") ?? [])].map(
+      (button) => button.getAttribute("aria-label") ?? "",
     );
-    return `${head?.textContent ?? ""} | ${controls.join(", ")}`;
+    return [head?.textContent ?? "", ...controls];
   });
 }
 
@@ -246,8 +246,11 @@ describe("browser — opening the app", () => {
     ).toBeNull();
     const paneLayout = appWindow.document.querySelector(".meridian-pane-layout");
     const boxesUnderCover = paneBoxesOf(appWindow);
-    const headsUnderCover = paneHeadsOf(appWindow);
-    expect(headsUnderCover[1]).toContain("worktree-01");
+    expect(paneHeadsOf(appWindow)).toStrictEqual([
+      ["Transcript"],
+      ["Inspector", "Close this pane"],
+      ["Terminal", "Full width", "Close this pane"],
+    ]);
     expect(boxesUnderCover[1]?.width).toBeLessThan(boxesUnderCover[0]?.width ?? 0);
 
     await main.report({ kind: "connected" });
@@ -262,8 +265,14 @@ describe("browser — opening the app", () => {
     // having arrived in the room held for it.
     expect(appWindow.document.querySelector(".meridian-pane-layout")).toBe(paneLayout);
     expect(paneBoxesOf(appWindow)).toStrictEqual(boxesUnderCover);
-    // Each head wears the same trail and controls it wore under the cover.
-    expect(paneHeadsOf(appWindow)).toStrictEqual(headsUnderCover);
+    // The titles stay in place while the open session adds its navigation controls.
+    await waitFor(() => {
+      expect(paneHeadsOf(appWindow)).toStrictEqual([
+        ["Transcript"],
+        ["Inspector", "Back", "Open in new window", "Close this pane"],
+        ["Terminal", "Open in new window", "Full width", "Close this pane"],
+      ]);
+    });
   });
 
   it("draws the not-answering card at boot, its Retry asking for a start", async () => {

@@ -5,7 +5,7 @@
 // artifact must not keep the first artifact's bytes or its held control.
 
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 
 import { useStoreBoundReader } from "#renderer/hooks/subject-scoped/useStoreBoundReader.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -37,28 +37,44 @@ export function useArtifactList(
   sessionStore: SessionStore,
   subjectArtifactId: string,
   operations: ArtifactOperations,
-): ArtifactListBinding {
+): ArtifactListBinding;
+/** A provider mounted before its session opens holds no reader until the store arrives. */
+export function useArtifactList(
+  bridge: PlatformBridge,
+  sessionStore: SessionStore | undefined,
+  subjectArtifactId: string | undefined,
+  operations: ArtifactOperations,
+): ArtifactListBinding | undefined;
+export function useArtifactList(
+  bridge: PlatformBridge,
+  sessionStore: SessionStore | undefined,
+  subjectArtifactId: string | undefined,
+  operations: ArtifactOperations,
+): ArtifactListBinding | undefined {
   const clock = useBridgeClock();
   const ownerWindow = useOwnerWindow();
   // The reader reads the session's whole list, so the artifact id is not passed to it: the
   // key only decides whose subject-scoped state this reader holds.
   const subject = useMemo(() => ({ bridge, operations }), [bridge, operations]);
-  const { reader, reading } = useStoreBoundReader(
+  const binding = useStoreBoundReader(
     subject,
     subjectArtifactId,
     sessionStore,
-    () => new ArtifactListReader({ ...operations, sessionStore, ownerWindow, clock }),
+    (store) => new ArtifactListReader({ ...operations, sessionStore: store, ownerWindow, clock }),
   );
-  const refresh = useCallback(() => {
-    reader.refresh();
-  }, [reader]);
-  const readManifest = useCallback(
-    (artifactId: ArtifactId) => reader.readManifest(artifactId),
+  const reader = binding?.reader;
+  const actions = useMemo(
+    () =>
+      reader === undefined
+        ? undefined
+        : {
+            refresh: () => reader.refresh(),
+            readManifest: (artifactId: ArtifactId) => reader.readManifest(artifactId),
+            fetchPayload: (artifactId: ArtifactId) => reader.fetchPayload(artifactId),
+          },
     [reader],
   );
-  const fetchPayload = useCallback(
-    (artifactId: ArtifactId) => reader.fetchPayload(artifactId),
-    [reader],
-  );
-  return { reading, refresh, readManifest, fetchPayload };
+  return binding === undefined || actions === undefined
+    ? undefined
+    : { reading: binding.reading, ...actions };
 }

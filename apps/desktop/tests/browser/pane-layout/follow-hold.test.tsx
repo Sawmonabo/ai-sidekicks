@@ -106,7 +106,7 @@ async function mountConversationBesidePreview(
   registry.register({
     kind: "browser",
     owner: "follow-hold-test",
-    render: () => <PaneFrame kind="browser" sessionId={undefined} />,
+    render: () => <PaneFrame kind="browser" />,
   });
   const layout = new PaneLayoutStore();
   layout.open({ kind: "browser" });

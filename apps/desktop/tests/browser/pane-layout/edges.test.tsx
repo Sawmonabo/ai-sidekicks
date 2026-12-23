@@ -214,7 +214,7 @@ async function mountLayout(
     registry.register({
       kind,
       owner: "pane-edges-test",
-      render: () => <PaneFrame kind={kind} sessionId={undefined} />,
+      render: () => <PaneFrame kind={kind} />,
     });
   }
   const BridgeHost = bridgeWrapper(fixture.bridge);

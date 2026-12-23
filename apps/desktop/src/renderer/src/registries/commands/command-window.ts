@@ -5,14 +5,27 @@
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { PublishedValue } from "#renderer/lib/published-value.js";
 
-/** Publishes how to read the document of the window used last; only the app calls it. */
-export function publishCommandWindow(readDocument: () => Document | undefined): Unsubscribe {
-  return commandWindows.publish(readDocument);
+/** Publish the window used last and how to follow focus across windows. */
+export function publishCommandWindow(
+  readDocument: CommandWindow["readDocument"],
+  subscribe?: CommandWindow["subscribe"],
+): Unsubscribe {
+  return commandWindows.publish({ readDocument, subscribe });
+}
+
+/** Keep open commands in step with the window they will act on. */
+export function followCommandWindow(listener: () => void): Unsubscribe | undefined {
+  return commandWindows.current?.subscribe?.(listener);
 }
 
 /** The document of the window a command acts in; `undefined` while no window is open. */
 export function readCommandWindow(): Document | undefined {
-  return commandWindows.current?.();
+  return commandWindows.current?.readDocument();
 }
 
-const commandWindows = new PublishedValue<() => Document | undefined>();
+interface CommandWindow {
+  readonly readDocument: () => Document | undefined;
+  readonly subscribe: ((listener: () => void) => Unsubscribe) | undefined;
+}
+
+const commandWindows = new PublishedValue<CommandWindow>();

@@ -273,10 +273,10 @@ describe("the overlay scrollbar", () => {
             renderRow={(rowIndex) => <span>row {rowIndex}</span>}
           />
           <div style={{ display: "flex", blockSize: "12rem" }}>
-            <PaneFrame kind="inspector" sessionId="session-overlay-scrollbar">
+            <PaneFrame kind="inspector">
               <div style={{ blockSize: "40rem" }}>an inspector body taller than its pane</div>
             </PaneFrame>
-            <PaneFrame kind="transcript" sessionId="session-overlay-scrollbar">
+            <PaneFrame kind="transcript">
               <div style={{ blockSize: "40rem" }}>a conversation taller than its pane</div>
             </PaneFrame>
           </div>

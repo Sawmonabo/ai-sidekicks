@@ -13,19 +13,24 @@ import {
 
 /**
  * Read `sessionId`'s agents off `feed`: `reading` until the list arrives, then the list as each
- * agent leaves it. No feed opens nothing and reads `reading`; a replaced feed reads afresh.
+ * agent leaves it. The subscription waits for both the feed and the session.
  */
 export function useSessionAgentList(
   feed: SessionAgentListFeed | undefined,
-  sessionId: SessionId,
+  sessionId: SessionId | undefined,
 ): SessionAgentListState {
   const watch = useCallback(
     (onChange: () => void) =>
-      feed === undefined ? () => undefined : sessionAgentLists.watch(feed, sessionId, onChange),
+      feed === undefined || sessionId === undefined
+        ? () => undefined
+        : sessionAgentLists.watch(feed, sessionId, onChange),
     [feed, sessionId],
   );
   const read = useCallback(
-    () => (feed === undefined ? NOT_OPENED : sessionAgentLists.stateOf(feed, sessionId)),
+    () =>
+      feed === undefined || sessionId === undefined
+        ? NOT_OPENED
+        : sessionAgentLists.stateOf(feed, sessionId),
     [feed, sessionId],
   );
   return useSyncExternalStore(watch, read, read);

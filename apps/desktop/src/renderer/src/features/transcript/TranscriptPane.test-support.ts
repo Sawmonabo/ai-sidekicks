@@ -10,10 +10,7 @@ import type { TranscriptPaneContext } from "./TranscriptPane.js";
 /** The session id the pane suite's route and store share. */
 const TRANSCRIPT_PANE_SESSION_ID = "session-transcript";
 
-/**
- * The transcript pane's context over the shared builder. The window store opens on the session's
- * route, because the pane subscribes to it for its breadcrumb address.
- */
+/** Mount the transcript with its window store already on the session's route. */
 export function transcriptPaneContext(
   sessionStore: SessionStore,
   sessionId: string = TRANSCRIPT_PANE_SESSION_ID,

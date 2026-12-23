@@ -32,17 +32,12 @@ export interface PaneLayoutActs {
   readonly moveFocusedPaneRight: () => void;
   readonly moveTerminalUp: () => void;
   readonly moveTerminalDown: () => void;
-  readonly toggleTerminal: () => void;
   readonly toggleAgents: () => void;
-  readonly toggleReview: () => void;
-  readonly openPreview: () => void;
   readonly openInspector: () => void;
 }
 
 /** What the acts reach beyond the layout: the view's focus and the session's workspace. */
 export interface PaneLayoutActReach {
-  readonly toggleReview?: (() => void) | undefined;
-  readonly openPreview?: (() => void) | undefined;
   /** Moves DOM focus into a pane and brings it into view; the layout follows the focus. */
   readonly focusPane: (paneId: string) => void;
   /** Reads the checkout the inspector opens on; `undefined` when the session has none. */
@@ -110,15 +105,12 @@ export function paneLayoutActsOn(
     announce(announcement.message, announcement.politeness);
   };
 
-  const togglePane = (kind: "terminal" | "agents"): void => {
-    const pane = layout.snapshot().panes.find((candidate) => candidate.kind === kind);
-    if (pane) layout.close(pane.paneId);
-    else layout.open({ kind });
-  };
-
   return {
-    toggleTerminal: () => togglePane("terminal"),
-    toggleAgents: () => togglePane("agents"),
+    toggleAgents: () => {
+      const pane = layout.snapshot().panes.find((candidate) => candidate.kind === "agents");
+      if (pane) layout.close(pane.paneId);
+      else layout.open({ kind: "agents" });
+    },
     focusNextPane: () => {
       focusStep(1);
     },
@@ -146,12 +138,6 @@ export function paneLayoutActsOn(
     },
     moveTerminalDown: () => {
       placeTerminal("below");
-    },
-    toggleReview: () => {
-      reach.toggleReview?.();
-    },
-    openPreview: () => {
-      reach.openPreview?.();
     },
     openInspector: () => {
       void reach.readInspectedCheckout().then((read) => {

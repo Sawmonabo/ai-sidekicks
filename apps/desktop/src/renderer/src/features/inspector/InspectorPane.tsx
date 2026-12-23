@@ -17,15 +17,9 @@ export function InspectorPane(context: PaneContextOf<"inspector">): React.JSX.El
     ? (listing.shape === "chat" ? "Workspace" : "Worktree") +
       " · " +
       sessionDisplayTitleOf(listing).text
-    : "Inspector";
+    : undefined;
   return (
-    <PaneFrame
-      kind="inspector"
-      sessionId={sessionId}
-      entity={context.entity}
-      heading={heading}
-      onBack={controls?.onClose}
-    >
+    <PaneFrame kind="inspector" heading={heading} onBack={controls?.onClose}>
       <InspectorPaneBody key={sessionId} context={context} />
     </PaneFrame>
   );

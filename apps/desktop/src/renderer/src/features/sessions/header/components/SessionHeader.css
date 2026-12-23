@@ -60,9 +60,9 @@
   color: var(--meridian-text-muted);
 }
 
-.meridian-session-header__added {
+.meridian-session-header__pane[aria-disabled="false"] .meridian-session-header__added {
   color: var(--meridian-diff-insert-sign);
 }
-.meridian-session-header__removed {
+.meridian-session-header__pane[aria-disabled="false"] .meridian-session-header__removed {
   color: var(--meridian-diff-delete-sign);
 }

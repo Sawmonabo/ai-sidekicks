@@ -10,7 +10,7 @@ import { ComposerMeterStrip } from "./ComposerMeterStrip.js";
 export function ComposerRestingSpace(): React.JSX.Element {
   return (
     <section className="meridian-composer">
-      {/* The send box with no draft: its floor is taller than one empty line. */}
+      {/* Reserve one padded line or the Send control, whichever is taller. */}
       <div className="meridian-composer__send" />
       <ComposerMeterStrip contextReading={undefined} />
       {/* The strip's row, empty until the session's listing is read. */}

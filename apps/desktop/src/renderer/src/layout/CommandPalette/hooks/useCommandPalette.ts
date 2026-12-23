@@ -2,7 +2,7 @@
 // while closed and the clear after the commit.
 
 import type { Combobox } from "@base-ui/react/combobox";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
 import type { RowWindow } from "#renderer/hooks/useRowWindow.js";
@@ -78,8 +78,13 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
   if (open !== (scope !== undefined)) {
     setScope(open ? capturePaletteScope(registry, context, scopeLabel, folder) : undefined);
   }
+  const [revision, refresh] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => scope?.subscribe(refresh), [scope]);
   const matcher = useFuzzyMatcher(query, open);
-  const results = useMemo(() => scope?.search(query) ?? NO_RESULTS, [scope, query, matcher]);
+  const results = useMemo(
+    () => scope?.search(query) ?? NO_RESULTS,
+    [scope, query, matcher, revision],
+  );
   const groups = useMemo(() => groupResults(results), [results]);
   const { rows, rowIndexByItemIndex } = useMemo(() => paletteRowsFromGroups(groups), [groups]);
 
@@ -94,6 +99,7 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
 
   const runResult = useCallback(
     (result: CommandSearchResult): void => {
+      if (result.command.disabledReason !== undefined) return;
       onOpenChange(false);
       queueMicrotask(() => scope?.run(result));
     },

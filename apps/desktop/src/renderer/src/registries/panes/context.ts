@@ -1,7 +1,4 @@
-// What a pane body is handed. It sits below `registry.ts` because the registry reaches
-// `PendingPaneBody.tsx` and `PaneFrame.tsx`, which both name this context; declaring it in the
-// registry would make a cycle through type imports, which the layering check counts. It imports
-// nothing from this folder.
+// The registry loads PendingPaneBody, so their shared context lives outside both modules.
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type DraftStore } from "#renderer/store/drafts.js";
 import { type UiStateStore } from "#renderer/store/persistence/ui-state-store.js";

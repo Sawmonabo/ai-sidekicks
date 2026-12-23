@@ -1,5 +1,5 @@
-import { useCallback } from "react";
-import type { GitDiffSummaryResponse } from "@ai-sidekicks/contracts/git/local";
+import { useCallback, useMemo } from "react";
+import type { ReviewMenu } from "../panes.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { requestWords } from "#renderer/lib/change-request.js";
@@ -13,14 +13,6 @@ import { projectOfSession } from "#renderer/store/projects/list.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import type { PaneLayoutStore } from "../../pane-layout/store.js";
-
-/** The header button and the command share the same checkout and availability. */
-export interface ReviewMenu {
-  readonly summary: GitDiffSummaryResponse | undefined;
-  readonly reason: string | undefined;
-  readonly toggle: () => void;
-  readonly request: { readonly label: string; readonly open: () => void } | undefined;
-}
 
 /** Keep only line counts in the header, leaving the whole patch to the open pane. */
 export function useReviewMenu(
@@ -47,11 +39,12 @@ export function useReviewMenu(
   );
   const newest = host.requests?.find((request) => request.state === "open");
   const summary = state.kind === "loaded" ? state.value : undefined;
+  const canRetry = state.kind === "failed" && sessionId !== undefined;
   const reason =
     entry?.shape === "chat"
       ? "Chats keep files, not changes. Convert to a project to review changes."
-      : state.kind === "failed"
-        ? "Couldn't load review · Try again"
+      : canRetry
+        ? undefined
         : summary === undefined
           ? "Loading…"
           : summary.files === 0
@@ -79,8 +72,10 @@ export function useReviewMenu(
     [store, sessionId, bridge, current, frame, read],
   );
   const toggle = useCallback(() => {
-    if (state.kind === "failed") read?.refresh("user-request");
-    if (reason !== undefined) return;
+    if (canRetry) {
+      read?.refresh("user-request");
+      return;
+    }
     const pane = layout
       .snapshot()
       .panes.find(
@@ -90,15 +85,19 @@ export function useReviewMenu(
       );
     if (pane) layout.close(pane.paneId);
     else void open();
-  }, [state.kind, read, reason, layout, open]);
+  }, [canRetry, read, layout, open]);
   const words = requestWords(host.hostKind);
-  return {
-    summary,
-    reason,
-    toggle,
-    request: newest && {
-      label: `${words.short} ${words.prefix}${newest.number}`,
-      open: () => void open(newest.number),
-    },
-  };
+  return useMemo(
+    () => ({
+      summary,
+      reason,
+      canRetry,
+      run: toggle,
+      request: newest && {
+        label: `${words.short} ${words.prefix}${newest.number}`,
+        open: () => void open(newest.number),
+      },
+    }),
+    [summary, reason, canRetry, toggle, newest, words.short, words.prefix, open],
+  );
 }

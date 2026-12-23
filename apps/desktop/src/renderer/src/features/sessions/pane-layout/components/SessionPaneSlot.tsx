@@ -39,13 +39,8 @@ export interface SessionPaneSlotProps {
    * partition that never held the row.
    */
   readonly paneContextFor: (pane: SessionPane) => PaneContext | Refusal;
-  /**
-   * Whether the session's store has opened. Until it has, the pane draws its frame alone, at its
-   * place and width with its address's trail, since its body reads the session.
-   */
+  /** Until the session opens, the frame holds the pane's place and width. */
   readonly isSessionOpen: boolean;
-  /** The session the pane is about, which its frame names while it draws no body. */
-  readonly sessionId: string | undefined;
   /** Registers the element its drag moves. */
   readonly registerItem: (element: HTMLElement | null) => void;
   /** Registers the pane's header as the grip it is dragged by; absent while it cannot move. */
@@ -201,7 +196,6 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
             descriptor={descriptor}
             context={props.paneContextFor(pane)}
             isSessionOpen={props.isSessionOpen}
-            sessionId={props.sessionId}
           />
         </PaneControlsContext.Provider>
         {hasWidthEdge ? (

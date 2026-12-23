@@ -5,7 +5,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { TransportReconnectObservable } from "#renderer/lib/transport-reconnect.js";
 
 /**
- * The three triggers that are properties of the window rather than of a session.
+ * Follow the window's three triggers only while a reader is open.
  *
  * A machine-scoped reading (the provider accounts, declared driver capabilities, this
  * machine's health) holds no session, so no session's transcript bears on it.
@@ -17,23 +17,25 @@ import type { TransportReconnectObservable } from "#renderer/lib/transport-recon
  * away pays nothing for it.
  */
 export function useWindowReadTriggers(
-  reader: ReadTriggerTarget,
+  reader: ReadTriggerTarget | undefined,
   transportReconnect: TransportReconnectObservable,
 ): void {
   const ownerWindow = useOwnerWindow();
   useEffect(() => {
     // In an effect, not the render body: a discarded render would otherwise call the wire for a
     // view nobody saw.
-    reader.requestRead("subscribe");
+    reader?.requestRead("subscribe");
   }, [reader]);
 
-  useEffect(() => requestReadOnWindowFocus(reader, ownerWindow), [reader, ownerWindow]);
+  useEffect(() => {
+    if (reader === undefined) return;
+    return requestReadOnWindowFocus(reader, ownerWindow);
+  }, [reader, ownerWindow]);
 
-  useEffect(
-    () =>
-      transportReconnect.subscribe(() => {
-        reader.requestRead("reconnect");
-      }),
-    [reader, transportReconnect],
-  );
+  useEffect(() => {
+    if (reader === undefined) return;
+    return transportReconnect.subscribe(() => {
+      reader.requestRead("reconnect");
+    });
+  }, [reader, transportReconnect]);
 }

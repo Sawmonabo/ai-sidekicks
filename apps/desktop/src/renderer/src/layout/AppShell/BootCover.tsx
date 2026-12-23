@@ -102,7 +102,7 @@ function NotAnsweringCard(props: {
   return (
     <div className="meridian-boot-cover__card-line">
       <AnnouncedLine
-        element="div"
+        element={failure === undefined ? "span" : "div"}
         words={failure?.detail === undefined ? title : `${title} ${failure.detail}`}
         politeness="assertive"
       >
@@ -113,7 +113,7 @@ function NotAnsweringCard(props: {
             Folder <WireFigure value={failure.folder} />
           </div>
         )}
-      </AnnouncedLine>
+      </AnnouncedLine>{" "}
       {props.cannotStart?.reason === "savedSessionsUnrepaired" && props.recovery != null ? (
         props.recovery
       ) : (

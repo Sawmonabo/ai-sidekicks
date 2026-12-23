@@ -110,6 +110,7 @@ export function PaletteResultList(props: PaletteResultListProps): React.JSX.Elem
                 );
               }
               const { result } = row;
+              const reason = result.command.disabledReason;
               const chord = bindings?.chordFor(result.command.id, context);
               return (
                 <Combobox.Item
@@ -118,6 +119,7 @@ export function PaletteResultList(props: PaletteResultListProps): React.JSX.Elem
                   // combobox cannot count rows that are not in the DOM.
                   index={row.itemIndex}
                   value={result.command.id}
+                  disabled={reason !== undefined}
                   className="command-palette__item"
                   // Only a window is in the DOM, so each row says where it sits in its category.
                   aria-setsize={row.groupSize}
@@ -129,6 +131,7 @@ export function PaletteResultList(props: PaletteResultListProps): React.JSX.Elem
                 >
                   <span className="command-palette__item-title">
                     {renderTitle(result.command.title, result.titleMatch?.matchedIndices)}
+                    {reason && <span className="command-palette__reason">{reason}</span>}
                   </span>
                   {result.recentRank === undefined ? null : (
                     <span className="command-palette__recent-mark">Recent</span>

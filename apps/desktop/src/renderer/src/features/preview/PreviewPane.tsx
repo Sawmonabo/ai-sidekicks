@@ -32,9 +32,7 @@ export function PreviewPane(context: PaneContextOf<"browser">): React.JSX.Elemen
   return session ? (
     <SessionPreview key={session.sessionId} context={context} session={session} />
   ) : (
-    <PaneFrame kind="browser" sessionId={undefined}>
-      Open a session to use Preview.
-    </PaneFrame>
+    <PaneFrame kind="browser">Open a session to use Preview.</PaneFrame>
   );
 }
 

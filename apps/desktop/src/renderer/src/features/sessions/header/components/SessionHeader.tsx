@@ -1,7 +1,7 @@
 import "./SessionHeader.css";
 
-import type { ReviewMenu } from "../hooks/useReviewMenu.js";
-import { useContext } from "react";
+import type { SessionPaneControl, SessionPaneControls } from "../panes.js";
+import { type ReactNode, useContext } from "react";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -20,15 +20,16 @@ import { SessionTitle } from "./SessionTitle.js";
 /** A draft already knows its shape. An open session reads its title from the live directory. */
 export interface SessionHeaderProps {
   readonly sessionId: string | undefined;
-  readonly review?: ReviewMenu | undefined;
-  readonly previewReason?: string | undefined;
-  readonly openPreview?: (() => void) | undefined;
+  readonly controls?: SessionPaneControls | undefined;
   readonly draftShape: SessionShape | undefined;
 }
 
 /** Keep the title's place while the session list loads, without displaying a raw identifier. */
 export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
   const views = useSessionViews();
+  const { controls } = props;
+  const review = controls?.review;
+  const summary = review?.summary;
   const actions = useContext(SessionActionsContext);
   const { title, entry } = useSessionHeaderRead(props.sessionId, props.draftShape);
   const name = title === undefined ? null : <SessionTitle title={title} />;
@@ -53,20 +54,43 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
             </SessionName>
           )}
         </span>
-        {props.review && <ReviewControl review={props.review} />}
-        {props.openPreview ? (
-          <HoverLabel textRole="description" text={props.previewReason ?? "Preview"}>
-            <button
-              type="button"
-              aria-label="Preview"
-              className="meridian-session-header__pane"
-              aria-disabled={props.previewReason !== undefined}
-              onClick={props.openPreview}
-            >
-              <Glyph name="globe" />
-            </button>
-          </HoverLabel>
-        ) : null}
+        {review?.request && (
+          <button type="button" className="meridian-clickable-word" onClick={review.request.open}>
+            {review.request.label}
+          </button>
+        )}
+        {review && (
+          <PaneButton
+            label="Review"
+            control={review}
+            hint={review.canRetry ? "Couldn't load review · Try again" : undefined}
+          >
+            {review.canRetry ? (
+              "Try again"
+            ) : summary === undefined && entry?.shape !== "chat" ? (
+              "+… −…"
+            ) : (
+              <>
+                <span className="meridian-session-header__added">
+                  +{formatCount(summary?.additions ?? 0)}
+                </span>{" "}
+                <span className="meridian-session-header__removed">
+                  −{formatCount(summary?.deletions ?? 0)}
+                </span>
+              </>
+            )}
+          </PaneButton>
+        )}
+        {controls && (
+          <PaneButton label="Preview" control={controls.preview}>
+            <Glyph name="globe" />
+          </PaneButton>
+        )}
+        {controls?.terminal && (
+          <PaneButton label="Terminal" control={controls.terminal}>
+            <Glyph name="terminal" />
+          </PaneButton>
+        )}
         {entry === undefined ? null : <SessionMenu key={entry.sessionId} row={entry} />}
         {views.canCloseView ? (
           <HoverLabel text="Close session view" textRole="name">
@@ -88,37 +112,28 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
   );
 }
 
-function ReviewControl({ review }: { readonly review: ReviewMenu }): React.JSX.Element {
-  const { summary, reason, request } = review;
+function PaneButton({
+  label,
+  control,
+  hint,
+  children,
+}: {
+  readonly label: string;
+  readonly hint?: string | undefined;
+  readonly control: SessionPaneControl;
+  readonly children: ReactNode;
+}): React.JSX.Element {
   return (
-    <>
-      {request && (
-        <button type="button" className="meridian-clickable-word" onClick={request.open}>
-          {request.label}
-        </button>
-      )}
-      <HoverLabel textRole="description" text={reason ?? "Review"}>
-        <button
-          aria-label="Review"
-          type="button"
-          className="meridian-session-header__pane"
-          aria-disabled={reason !== undefined}
-          onClick={review.toggle}
-        >
-          {summary === undefined ? (
-            "+… −…"
-          ) : (
-            <>
-              <span className="meridian-session-header__added">
-                +{formatCount(summary.additions)}
-              </span>{" "}
-              <span className="meridian-session-header__removed">
-                −{formatCount(summary.deletions)}
-              </span>
-            </>
-          )}
-        </button>
-      </HoverLabel>
-    </>
+    <HoverLabel textRole="description" text={control.reason ?? hint ?? label}>
+      <button
+        type="button"
+        aria-label={label}
+        className="meridian-session-header__pane"
+        aria-disabled={control.reason !== undefined}
+        onClick={control.reason === undefined ? control.run : undefined}
+      >
+        {children}
+      </button>
+    </HoverLabel>
   );
 }

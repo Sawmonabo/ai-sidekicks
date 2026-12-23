@@ -166,7 +166,7 @@ function framedRegistry(): PaneRegistry {
       kind,
       owner: "main-column-test",
       render: () => (
-        <PaneFrame kind={kind} sessionId={SESSION_ID}>
+        <PaneFrame kind={kind}>
           <div style={{ blockSize: `${String(BODY_HEIGHT_PX)}px` }}>{kind} body</div>
         </PaneFrame>
       ),

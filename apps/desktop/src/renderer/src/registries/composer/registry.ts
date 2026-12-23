@@ -69,12 +69,12 @@ export interface DraftComposerProps
 
 /** What the composer feature fills the registry with. */
 export interface ComposerRenderers {
-  /** Mount the one session-wide approval reading around the lead and child composers. */
-  readonly approvals: (
-    props: Pick<ComposerProps, "bridge" | "sessionStore"> & {
-      readonly children: React.ReactNode;
-    },
-  ) => React.JSX.Element;
+  /** Share approvals and questions across the session once its store opens. */
+  readonly approvals: (props: {
+    readonly bridge: PlatformBridge;
+    readonly sessionStore: SessionStore | undefined;
+    readonly children: React.ReactNode;
+  }) => React.JSX.Element;
   /** Session questions and approvals in a workflow session with no chat composer. */
   readonly pending: () => React.ReactNode;
   /** A question in a running conversation is answered as an ordinary message. */

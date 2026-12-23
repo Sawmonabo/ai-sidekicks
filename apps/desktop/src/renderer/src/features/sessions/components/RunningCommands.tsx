@@ -15,9 +15,10 @@ import { RunningCommandsContext, type ShowCommand } from "#renderer/store/sessio
 export function RunningCommands(props: {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
+  readonly isSessionOpen: boolean;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
-  const { bridge, sessionId } = props;
+  const { bridge, sessionId, isSessionOpen } = props;
   const ownerDocument = useOwnerWindow().document;
   const [helperFailures, setHelperFailures] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
@@ -46,6 +47,7 @@ export function RunningCommands(props: {
   const [show] = useState(() => new Emitter<ShowCommand>("show running command"));
   const [rows, setRows] = useState<readonly LiveCommand[]>([]);
   useEffect(() => {
+    if (!isSessionOpen) return;
     const tails = new Map<CommandId, CommandTail>();
     const attempts = new Map<CommandTail, Promise<DaemonReply<unknown>>>();
     return followRunningCommands(bridge, sessionId, (frame) => {
@@ -108,7 +110,7 @@ export function RunningCommands(props: {
         return next.map((row) => ({ ...row, failure: failures.get(row.tail) }));
       });
     });
-  }, [bridge, sessionId]);
+  }, [bridge, sessionId, isSessionOpen]);
   const hasFailures = helperFailures.size > 0 || rows.some((row) => row.failure !== undefined);
   useEffect(() => {
     if (!hasFailures) return;
@@ -123,5 +125,9 @@ export function RunningCommands(props: {
     () => ({ rows, show, moveHelper, helperFailures }),
     [rows, show, moveHelper, helperFailures],
   );
-  return <RunningCommandsContext value={reading}>{props.children}</RunningCommandsContext>;
+  return (
+    <RunningCommandsContext value={isSessionOpen ? reading : undefined}>
+      {props.children}
+    </RunningCommandsContext>
+  );
 }

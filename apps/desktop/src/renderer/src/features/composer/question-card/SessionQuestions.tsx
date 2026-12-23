@@ -43,18 +43,20 @@ export function useHasWaitingQuestion(): boolean {
 /** Share a durable reading between transcript and composer, including cards older than the window. */
 export function QuestionProvider(props: {
   readonly bridge: PlatformBridge;
-  readonly sessionStore: SessionStore;
+  readonly sessionStore: SessionStore | undefined;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const { bridge, sessionStore } = props;
-  const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
+  const sessionId =
+    sessionStore === undefined ? undefined : heldIdAsWireId<SessionId>(sessionStore.sessionId);
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
-    bridge,
+    sessionStore ?? bridge,
     sessionId,
-    () =>
-      new PushDrivenRead<QuestionListResponse>({
+    () => {
+      if (sessionStore === undefined || sessionId === undefined) return undefined;
+      return new PushDrivenRead<QuestionListResponse>({
         clock,
         origin: "session-questions",
         shouldRetryFailedReads: true,
@@ -77,17 +79,22 @@ export function QuestionProvider(props: {
             ],
             refresh,
           ),
-      }),
+      });
+    },
   );
   return (
-    <ApprovalProvider bridge={bridge} sessionStore={sessionStore}>
+    <ApprovalProvider bridge={bridge} sessionStore={sessionStore} sessionId={sessionId}>
       <Questions
-        value={{
-          bridge,
-          state,
-          refresh: () => read.refresh("terminal-event"),
-          retry: () => read.refresh("user-request"),
-        }}
+        value={
+          read === undefined
+            ? undefined
+            : {
+                bridge,
+                state,
+                refresh: () => read.refresh("terminal-event"),
+                retry: () => read.refresh("user-request"),
+              }
+        }
       >
         <QueuedQuestionsProvider
           bridge={bridge}

@@ -167,7 +167,9 @@ export function useAppCommands(input: AppCommandsInput): void {
         });
       };
     });
-    const withdrawCommandWindow = publishCommandWindow(documentUsedLast);
+    const withdrawCommandWindow = publishCommandWindow(documentUsedLast, (listener) =>
+      windowStores.subscribe(listener),
+    );
     return () => {
       withdrawCommandWindow();
       withdrawRefusalSink();

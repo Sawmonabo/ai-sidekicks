@@ -69,7 +69,7 @@ export const GLYPH_NAMES = [
   "bell",
   "moon",
   "settings",
-  // --- Entity and pane kinds — the breadcrumb's kind glyph.
+  // --- Entity and pane kinds.
   "agent",
   "run",
   "approval",

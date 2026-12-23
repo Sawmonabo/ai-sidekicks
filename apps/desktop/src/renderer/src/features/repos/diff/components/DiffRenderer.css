@@ -108,6 +108,13 @@
   color: var(--meridian-text-faint);
 }
 
+.meridian-diff__file-path > button,
+.meridian-diff__gap-button {
+  min-block-size: var(--meridian-diff-file-row-height);
+  min-inline-size: var(--meridian-diff-file-row-height);
+  overflow-wrap: anywhere;
+}
+
 .meridian-diff__gap-button {
   display: inline-flex;
   align-items: center;

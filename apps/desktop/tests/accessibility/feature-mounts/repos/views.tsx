@@ -1,5 +1,6 @@
 // Mount the Review pane and the transcript's inline diff over the same parsed change set.
 
+import { letFramesPass } from "#test/helpers/animation-frame.js";
 import { DiffPane } from "#renderer/features/repos/diff/components/DiffPane.js";
 import { AlignmentWorkerProvider } from "#renderer/features/repos/index.js";
 import { DiffCardWithOpenState } from "#renderer/features/repos/diff/components/InlineDiffCard.test-support.js";
@@ -26,9 +27,7 @@ export async function mountDiffPane(): Promise<MountedView> {
       </AlignmentWorkerProvider>
     </PlatformBridgeProvider>,
   );
-  // Anchored at the kind: the chrome names the pane by its trail, so the full name carries the
-  // session id and workspace, both stated by the fixture.
-  return { element: requireLabeledRegion(container, /Review$/u), bridge };
+  return { element: requireLabeledRegion(container, "Review"), bridge };
 }
 
 /**
@@ -55,6 +54,8 @@ export async function mountInlineDiffCard(): Promise<MountedView> {
       </AlignmentWorkerProvider>
     </PlatformBridgeProvider>,
   );
+  // Let the first resize reading reach the rendered view before measuring it.
+  await letFramesPass(2);
   const card = container.querySelector<HTMLElement>(".meridian-diff-card");
   if (card?.querySelector(".meridian-diff-block") == null) {
     throw new Error("the inline diff drew no block");

@@ -16,6 +16,7 @@ import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar
 import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import {
+  DIFF_FILE_ROW_HEIGHT_PX,
   DIFF_ROW_HEIGHT_REM,
   DIFF_VIEWPORT_FALLBACK_HEIGHT_PX,
   DIFF_WINDOW_OVERSCAN_ROWS,
@@ -206,7 +207,10 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
       // The row height has one home, `measures.ts`; the sheet reads it from here so the
       // window arithmetic and the painted rows cannot disagree.
       style={
-        { "--meridian-diff-row-height": `${String(DIFF_ROW_HEIGHT_REM)}rem` } as React.CSSProperties
+        {
+          "--meridian-diff-file-row-height": `${String(DIFF_FILE_ROW_HEIGHT_PX)}px`,
+          "--meridian-diff-row-height": `${String(DIFF_ROW_HEIGHT_REM)}rem`,
+        } as React.CSSProperties
       }
     >
       {/* The content box holds the full height so the scrollbar spans the whole diff, and the

@@ -41,7 +41,7 @@ function registryWithFields(): PaneRegistry {
       kind,
       owner: "pane-layout-test",
       render: (context) => (
-        <PaneFrame kind={kind} sessionId={undefined}>
+        <PaneFrame kind={kind}>
           <p data-pane={context.paneId}>{kind} body</p>
           <textarea aria-label={`${kind} notes`} />
         </PaneFrame>

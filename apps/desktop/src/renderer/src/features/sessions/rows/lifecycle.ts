@@ -10,6 +10,11 @@ export function canEditSession(row: SessionListEntry): boolean {
   return !isRetiredSession(row) && row.historyDamage === undefined;
 }
 
+/** A workflow's history has no chat workspace to copy into a project. */
+export function canConvertSession(row: SessionListEntry): boolean {
+  return row.shape === "chat" && row.workflowDefinitionId === undefined && canEditSession(row);
+}
+
 /** Permanent deletion is a recovery action, including after an unfinished create was closed. */
 export function canDeleteSession(row: SessionListEntry): boolean {
   return row.historyDamage !== undefined || row.isCreateUnfinished === true;

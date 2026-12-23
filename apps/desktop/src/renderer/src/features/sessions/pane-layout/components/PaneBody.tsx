@@ -21,39 +21,29 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 export function PaneBody(props: {
   readonly descriptor: PaneDescriptor;
   readonly context: PaneContext | Refusal;
-  /**
-   * Whether the session's store has opened. Until it has, the pane draws its frame alone, at its
-   * place with its address's trail, since its body reads the session.
-   */
+  /** The frame can appear before the session store is ready for its body. */
   readonly isSessionOpen: boolean;
-  /** The session the pane is about, which its frame names while it draws no body. */
-  readonly sessionId: string | undefined;
 }): React.ReactNode {
   const { context, descriptor } = props;
   const clock = useClock();
+  if (!props.isSessionOpen) {
+    return <PaneFrame kind={descriptor.kind} />;
+  }
   if (!isPaneContext(context)) {
-    // No session: the address that would name one is what could not be read.
     return (
-      <PaneFrame kind={descriptor.kind} sessionId={undefined}>
-        {props.isSessionOpen ? <InlineRefusal {...context} /> : null}
+      <PaneFrame kind={descriptor.kind}>
+        <InlineRefusal {...context} />
       </PaneFrame>
     );
   }
   const entity = "entity" in context ? context.entity : undefined;
-  if (!props.isSessionOpen) {
-    return <PaneFrame kind={descriptor.kind} sessionId={props.sessionId} entity={entity} />;
-  }
   return (
     <ErrorBoundary
       // A failure line leaves with the subject that threw; a re-pointed body drawing well stays.
       subjectKey={paneEntityKey(entity)}
       regionName={paneRegionName(descriptor.kind)}
       clock={clock}
-      frame={(line) => (
-        <PaneFrame kind={descriptor.kind} sessionId={props.sessionId} entity={entity}>
-          {line}
-        </PaneFrame>
-      )}
+      frame={(line) => <PaneFrame kind={descriptor.kind}>{line}</PaneFrame>}
     >
       <RegisteredBody descriptor={descriptor} context={context} />
     </ErrorBoundary>

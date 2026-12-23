@@ -14,16 +14,11 @@ import { useId } from "react";
 import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { type EntityRef } from "#renderer/lib/entity-kinds.js";
-import { GLYPH_DEFAULT_SIZE, GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
-import { PaneBreadcrumb } from "./PaneBreadcrumb.js";
+import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
 import { usePaneControls } from "./usePaneControls.js";
 import { type PaneKind } from "#renderer/routing/panes/kinds.js";
 
-/**
- * The glyph each pane kind wears, total over the closed set so a new kind fails to compile here.
- */
-export const GLYPH_BY_PANE_KIND: Readonly<Record<PaneKind, GlyphName>> = {
+const GLYPH_BY_PANE_KIND: Readonly<Record<PaneKind, GlyphName>> = {
   transcript: "transcript",
   inspector: "inspector",
   diff: "diff",
@@ -33,10 +28,7 @@ export const GLYPH_BY_PANE_KIND: Readonly<Record<PaneKind, GlyphName>> = {
   agents: "agent",
 };
 
-/**
- * What a pane kind is called everywhere: the heading, the trail's current crumb and the
- * mismatch refusal, keyed by the same pane ids as `GLYPH_BY_PANE_KIND`.
- */
+/** The titles shared by pane headings, window titles and announcements. */
 export const TITLE_BY_PANE_KIND: Readonly<Record<PaneKind, string>> = {
   transcript: "Transcript",
   inspector: "Inspector",
@@ -47,28 +39,13 @@ export const TITLE_BY_PANE_KIND: Readonly<Record<PaneKind, string>> = {
   agents: "Sidekicks",
 };
 
-/** The part a failed pane names. The conversation has no visible pane title. */
-export function paneRegionName(kind: PaneKind): string {
-  return kind === "transcript" ? "conversation" : TITLE_BY_PANE_KIND[kind].toLowerCase();
-}
-
-/**
- * The kind glyph's size in CSS pixels: the default size, larger than the chrome's control glyphs.
- */
-const PANE_KIND_GLYPH_SIZE = GLYPH_DEFAULT_SIZE;
-
-/** Props for `PaneFrame`: its kind, the address it is scoped to, and its body. */
+/** A pane's kind, optional display heading, controls and body. */
 export interface PaneFrameProps {
   readonly kind: PaneKind;
-  /** The id the pane's `<section>` names itself by; minted with `useId` when absent. */
-  readonly headingId?: string;
   /** A short heading for a pane whose subject has a display name. */
   readonly heading?: string | undefined;
   /** Return to the pane that opened this one. */
   readonly onBack?: (() => void) | undefined;
-  readonly sessionId: string | undefined;
-  readonly runId?: string | undefined;
-  readonly entity?: EntityRef | undefined;
   /** The kind's own actions, rendered before the close control. */
   readonly actions?: React.ReactNode;
   /** Overrides the host's close, where the caller owns this pane's lifetime. */
@@ -82,20 +59,20 @@ export interface PaneFrameProps {
   readonly children?: React.ReactNode;
 }
 
-/**
- * One pane's frame: kind glyph, breadcrumb, control strip, body. The section has `tabIndex={-1}`
- * so the pane layout can route focus to it without a tab stop per pane. It is named by its whole
- * trail through `aria-labelledby`, so its name is "session-1 worktree-01 Inspector" rather than
- * "Inspector" for every such pane.
- */
+/** The part a failed pane names. The conversation has no visible pane title. */
+export function paneRegionName(kind: PaneKind): string {
+  return kind === "transcript" ? "conversation" : TITLE_BY_PANE_KIND[kind].toLowerCase();
+}
+
+/** The visible heading names both the focusable pane and its resize handles. */
 export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
   const mintedHeadingId = useId();
-  const headingId = props.headingId ?? mintedHeadingId;
   const hostControls = usePaneControls();
+  const headingId = hostControls?.titleId ?? mintedHeadingId;
   const onClose = props.onClose ?? hostControls?.onClose;
   const registerDragHandle = hostControls?.registerDragHandle;
   const fullWidth = hostControls?.fullWidth;
-  const title = TITLE_BY_PANE_KIND[props.kind];
+  const title = props.heading ?? TITLE_BY_PANE_KIND[props.kind];
   // The conversation draws no bar, its right edge being the ask rail's, so the transcript's body
   // attaches none either.
   const bodyScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>(undefined, {
@@ -122,25 +99,14 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
           </button>
         ) : (
           <span className="meridian-pane__kind">
-            <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} size={PANE_KIND_GLYPH_SIZE} />
+            <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} />
           </span>
         )}
-        {props.heading === undefined ? (
-          <PaneBreadcrumb
-            crumbsId={headingId}
-            currentCrumb={title}
-            currentCrumbId={hostControls?.titleId}
-            sessionId={props.sessionId}
-            runId={props.runId}
-            entity={props.entity}
-          />
-        ) : (
-          <HoverLabel text={props.heading} textRole="visible-text">
-            <span id={headingId} className="meridian-pane__breadcrumb meridian-pane__subject">
-              <span id={hostControls?.titleId}>{props.heading}</span>
-            </span>
-          </HoverLabel>
-        )}
+        <HoverLabel text={title} textRole="visible-text">
+          <span id={headingId} className="meridian-pane__heading">
+            {title}
+          </span>
+        </HoverLabel>
         <span className="meridian-pane__controls">
           {props.actions}
           {hostControls?.window ? (

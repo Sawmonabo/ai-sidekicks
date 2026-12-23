@@ -1,7 +1,3 @@
-// Holds one section's reader: built through the subject-scoped seam and never in a render
-// body, started once it commits, rebuilt when the store it reads against is replaced, and
-// subscribed through `useSyncExternalStore` so a publish is one transition.
-
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -31,7 +27,8 @@ export interface StoreBoundReaderBinding<TReader extends StoreBoundReader<unknow
 }
 
 /**
- * Hold one reader per `(subject, key)` and start it once it commits.
+ * Hold one reader per `(subject, key)` and start it once it commits. The reader stays
+ * closed until both the store and its key are present.
  *
  * The store is not part of the key: the seam cannot see a store replaced under the same key
  * (a projection rebuilt across a reconnect), so the reader is asked, and its replacement is
@@ -43,30 +40,31 @@ export interface StoreBoundReaderBinding<TReader extends StoreBoundReader<unknow
 export function useStoreBoundReader<TStore, TReader extends StoreBoundReader<TStore>>(
   subject: object,
   key: SubjectKey,
-  store: TStore,
-  open: () => TReader,
-): StoreBoundReaderBinding<TReader> {
+  store: TStore | undefined,
+  open: (store: TStore) => TReader,
+): StoreBoundReaderBinding<TReader> | undefined {
   const { value: reader, settle } = useSubjectScopedResource(
     subject,
-    key,
-    open,
+    store === undefined ? undefined : key,
+    () => (store === undefined || key === undefined ? undefined : open(store)),
     CONTROLLER_DISPOSAL,
   );
   // Call sites pass a fresh closure every render; a listed one would re-run the effect on
   // unrelated renders.
   const latestOpen = useLatestRef(open);
   useEffect(() => {
+    if (reader === undefined || store === undefined) return;
     if (!reader.isReadingFor(store)) {
-      settle()(latestOpen.current());
+      settle()(latestOpen.current(store));
       return;
     }
     reader.start();
   }, [reader, settle, store, latestOpen]);
   const subscribe = useCallback(
-    (onReadingChange: () => void) => reader.subscribe(onReadingChange),
+    (onReadingChange: () => void) => reader?.subscribe(onReadingChange) ?? (() => undefined),
     [reader],
   );
-  const read = useCallback((): TReader["snapshot"] => reader.snapshot, [reader]);
+  const read = useCallback((): TReader["snapshot"] | undefined => reader?.snapshot, [reader]);
   const reading = useSyncExternalStore(subscribe, read, read);
-  return { reader, reading };
+  return reader === undefined || reading === undefined ? undefined : { reader, reading };
 }
