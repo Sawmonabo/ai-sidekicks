@@ -263,9 +263,6 @@ function devContentSecurityPolicyPlugin(): Plugin {
 // `tests/budget/release-absence.test.ts` imports this module (it reads `isFixtureOnlyModule`), so
 // it is part of a checked program.
 const electronViteConfig: ElectronViteConfigFnObject = defineConfig(({ command, mode }) => {
-  if (command === "build") {
-    clearThirdPartyNotices();
-  }
   // `--mode=smoke` builds ship the probe; the default build tree-shakes it out. See the header.
   const isSmokeBuild = mode === "smoke";
   // The builds that carry the scenario catalog: `electron-vite dev` (mode `development`) and
@@ -281,7 +278,14 @@ const electronViteConfig: ElectronViteConfigFnObject = defineConfig(({ command, 
 
   return {
     main: {
-      plugins: thirdPartyNoticesPlugins(() => "main"),
+      plugins: [
+        // Main builds first. Reading the config alone must leave the last build intact.
+        command === "build" && {
+          name: "clear-third-party-notices",
+          buildStart: clearThirdPartyNotices,
+        },
+        ...thirdPartyNoticesPlugins(() => "main"),
+      ],
       // See the header on `define`: a textual substitution, so Rollup folds `if (false && expr)`
       // and drops the probe body from the release bundle.
       define: {
