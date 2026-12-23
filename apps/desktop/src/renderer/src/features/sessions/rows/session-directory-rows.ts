@@ -23,7 +23,7 @@ export function sessionDirectoryRows(
   const rowsByProject = new Map<string, SessionListEntry[]>();
   for (const row of sessions) {
     const project = row.shape === "project" ? byId.get(row.projectId) : undefined;
-    if (isRetiredSession(row) || project?.state === "archived") {
+    if (isRetiredSession(row, project)) {
       archived.push(row);
     } else if (row.shape === "chat") {
       chats.push(row);

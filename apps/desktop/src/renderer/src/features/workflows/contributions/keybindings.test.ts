@@ -8,6 +8,7 @@
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 
+import { shortcutKeydown } from "#test/helpers/keydown.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { WORKFLOW_RUN_IDS, WORKFLOW_RUN_RECORDS } from "#fixtures/data/workflow/run/records.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
@@ -33,7 +34,7 @@ async function pressChordOf(commandId: string, target: EventTarget): Promise<Key
     throw new Error(`the workflows screen binds no chord to ${commandId}`);
   }
   const [modifiers, , code] = parsed.press;
-  const keyPress = new KeyboardEvent("keydown", {
+  const keyPress = shortcutKeydown({
     code,
     key: code,
     bubbles: true,
@@ -43,8 +44,6 @@ async function pressChordOf(commandId: string, target: EventTarget): Promise<Key
     altKey: modifiers.includes("Alt"),
     shiftKey: modifiers.includes("Shift"),
   });
-  // Happy DOM reports AltGraph for every Alt press. Supply the modifiers of this chord.
-  keyPress.getModifierState = (key) => modifiers.includes(key);
   await act(async () => {
     target.dispatchEvent(keyPress);
     await crossMacrotaskBoundary();

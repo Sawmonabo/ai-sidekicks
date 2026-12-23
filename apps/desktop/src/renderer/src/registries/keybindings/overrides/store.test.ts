@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import { shortcutKeydown } from "#test/helpers/keydown.js";
 import type { KeyboardMap, KeyboardMapReading } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
@@ -102,7 +103,7 @@ function heldMapHolding(commandId: string, chord: string): MemoryKeyboardMap {
 
 /** A press of `Alt+1`. */
 function altOnePress(): KeyboardEvent {
-  return new KeyboardEvent("keydown", { key: "1", code: "Digit1", altKey: true });
+  return shortcutKeydown({ key: "1", code: "Digit1", altKey: true });
 }
 
 /** The two navigation commands, recording which one a press ran. */
@@ -168,10 +169,10 @@ describe("a chord is held in one spelling", () => {
       readContext: () => ({}),
     });
     table.setBindings(overrides.snapshot.bindings);
-    const controlK = new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true });
+    const controlK = shortcutKeydown({ key: "k", code: "KeyK", ctrlKey: true });
     const altShiftJ = { key: "J", code: "KeyJ", altKey: true, shiftKey: true };
     expect(table.handleKeyDown(controlK)).toBe(true);
-    expect(table.handleKeyDown(new KeyboardEvent("keydown", altShiftJ))).toBe(true);
+    expect(table.handleKeyDown(shortcutKeydown(altShiftJ))).toBe(true);
     expect(ran).toStrictEqual(["sessions", "workflows"]);
   });
 

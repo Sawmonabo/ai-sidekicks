@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import { shortcutKeydown } from "#test/helpers/keydown.js";
 import { LINUX_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/linux.js";
 import { CommandRegistry } from "../commands/registry.js";
 import { type Keybinding } from "../commands/keybinding.js";
@@ -42,7 +43,7 @@ function buildTable(): TableUnderTest {
 }
 
 function pressChord(target: EventTarget): void {
-  target.dispatchEvent(new KeyboardEvent("keydown", { code: CHORD, key: "j" }));
+  target.dispatchEvent(shortcutKeydown({ code: CHORD, key: "j" }));
 }
 
 describe("KeybindingTable — a stale disposer cannot orphan the live listener", () => {
@@ -94,7 +95,7 @@ describe("KeybindingTable — the sessions list's key inside the terminal off ma
     const stopTable = table.install(terminal);
 
     const pressB = (shiftKey: boolean): KeyboardEvent => {
-      const press = new KeyboardEvent("keydown", {
+      const press = shortcutKeydown({
         key: shiftKey ? "B" : "b",
         code: "KeyB",
         ctrlKey: true,

@@ -5,17 +5,25 @@ import { MissingTargetLine } from "#renderer/components/MissingTargetLine/Missin
 import { NEW_SESSION_COMMAND } from "#renderer/registries/commands/groups.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
+import { projectOfSession } from "#renderer/store/projects/list.js";
 import { useGoneSessionRaise } from "#renderer/store/window/hooks/useGoneSessionRaise.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { NewSessionChoices } from "./new-session/components/NewSessionChoices.js";
+import { isRetiredSession } from "./rows/lifecycle.js";
 
-/** Offer the first session only after the directory has confirmed there are none. */
+/** Offer a new session when the directory has no active chats or projects. */
 export function SessionsScreen(
   props: Pick<ScreenContext, "frameStore" | "bridge">,
 ): React.JSX.Element {
   const destinations = useSessionDestinations();
   const { directory } = useAttention();
+  const projects = useProjectList(projectListFeedFor(props.bridge), directory.status === "served");
+  const hasNoActiveSessions =
+    directory.status === "served" &&
+    directory.sessions.every((row) => isRetiredSession(row, projectOfSession(projects, row)));
   const pickerOpen = useWindowStore(
     props.frameStore,
     (state) => state.newSessionPicker !== undefined,
@@ -26,7 +34,7 @@ export function SessionsScreen(
       <LogoMark />
       {raise !== undefined ? (
         <MissingTargetLine target={raise.target} raisedKey={raise.raisedKey} />
-      ) : !pickerOpen && directory.status === "served" && directory.sessions.length === 0 ? (
+      ) : !pickerOpen && hasNoActiveSessions ? (
         <>
           <h1 className="meridian-sessions__title">{NEW_SESSION_COMMAND.title}</h1>
           <NewSessionChoices

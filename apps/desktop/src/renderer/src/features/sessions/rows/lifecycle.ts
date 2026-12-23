@@ -1,8 +1,14 @@
+import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
 /** Rows kept apart from live sessions, including an interrupted deletion. */
-export function isRetiredSession(row: SessionListEntry): boolean {
-  return row.state === "archived" || row.state === "closed" || row.state === "purgeRequested";
+export function isRetiredSession(row: SessionListEntry, project?: ProjectListEntry): boolean {
+  return (
+    row.state === "archived" ||
+    row.state === "closed" ||
+    row.state === "purgeRequested" ||
+    project?.state === "archived"
+  );
 }
 
 /** A retired session or one awaiting a recovery decision opens read-only. */

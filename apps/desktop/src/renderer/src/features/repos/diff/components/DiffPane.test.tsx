@@ -53,7 +53,7 @@ describe("diff pane — expanding a gap in a file that is not the first", () => 
       <DiffPane context={diffPaneContextFor(WORKSPACE_ENTITY)} diff={UNEVEN_GAP_DIFF} />,
       { wrapper: withAlignmentWorker(withAnnouncer(liveBridgeWrapper())) },
     );
-    fireEvent.click(getByRole("button", { name: /module-01\.ts/u }));
+    fireEvent.click(getByRole("button", { name: /^src\/\s*module-01\.ts/u }));
     // The label is the second file's own count, not the first file's.
     const gaps = getAllByRole("button", {
       name: gapLabelFor(SMALL_DIFF_SHAPE.precedingContextPerHunk),
@@ -88,7 +88,7 @@ describe("diff pane — reused for a different diff", () => {
       />,
       { wrapper: withAlignmentWorker(withAnnouncer(liveBridgeWrapper())) },
     );
-    fireEvent.click(getByRole("button", { name: /module-01\.ts/u }));
+    fireEvent.click(getByRole("button", { name: /^src\/\s*module-01\.ts/u }));
     rerender(<DiffPane context={diffPaneContextFor(WORKSPACE_ENTITY)} diff={OTHER_DIFF} />);
     expect(container.querySelector(".meridian-nothing--empty")).toBeNull();
     expect(container.querySelectorAll(".meridian-diff__row").length).toBeGreaterThan(0);
