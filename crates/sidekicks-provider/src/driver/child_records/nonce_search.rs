@@ -22,27 +22,15 @@ pub async fn is_carried(nonce: String) -> io::Result<bool> {
 /// Lists candidates for a single launch. Pin and recheck each before sending a signal.
 pub(super) async fn carriers(nonce: String) -> io::Result<Vec<u32>> {
     tokio::task::spawn_blocking(move || {
-        Ok(search(&HashSet::from([nonce.as_str()]))?
-            .into_keys()
-            .collect())
+        let found = find_processes_carrying_nonces(&HashSet::from([nonce.as_str()]))?;
+        Ok(found.into_keys().collect())
     })
     .await?
 }
 
-/// Reads the environment of each process this user runs, once, and answers which of `nonces`
-/// each carries, by process id; empty where the system shows no other process's environment.
-/// Blocks on the reads; a process or a listing that cannot be read is logged and skipped.
-pub fn find_processes_carrying_nonces(nonces: &HashSet<&str>) -> HashMap<u32, String> {
-    search(nonces).unwrap_or_else(|error| {
-        tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            "This user's processes could not be listed for the nonce search."
-        );
-        HashMap::new()
-    })
-}
-
-fn search(nonces: &HashSet<&str>) -> io::Result<HashMap<u32, String>> {
+/// Lists candidate ids with their nonces, skipping unreadable processes and unsupported systems.
+/// This blocking read reports listing errors, and [`pin_carrier`] must verify any signal target.
+pub fn find_processes_carrying_nonces(nonces: &HashSet<&str>) -> io::Result<HashMap<u32, String>> {
     if nonces.is_empty() {
         return Ok(HashMap::new());
     }
@@ -63,7 +51,10 @@ pub fn pin_carrier(process_id: u32, nonce: &str) -> io::Result<Option<PinnedProc
     let Some(process) = pin_running_process(process_id)? else {
         return Ok(None);
     };
-    Ok((read_carried_nonce(process_id)?.as_deref() == Some(nonce)).then_some(process))
+    if read_carried_nonce(process_id)?.as_deref() != Some(nonce) || process.record()?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(process))
 }
 
 fn read_carried_nonce(process_id: u32) -> io::Result<Option<String>> {

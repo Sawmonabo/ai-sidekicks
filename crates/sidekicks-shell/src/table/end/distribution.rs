@@ -10,7 +10,7 @@ use sidekicks_provider::driver::child_records::nonce_search::is_carried;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{TerminalHandle, Terminals};
 
-use super::folder::end_processes_inside;
+use super::folder::{ShellRoot, end_processes_inside};
 
 static SHELLS: LazyLock<Mutex<HashMap<TerminalId, Shell>>> = LazyLock::new(Mutex::default);
 
@@ -66,16 +66,19 @@ pub fn shell_process_ids(ids: &[TerminalId]) -> Vec<u32> {
 
 /// Ends the distribution's descendants working in the folder and identifies live shells inside it.
 pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId>> {
-    let mut live = HashMap::new();
+    let mut roots = Vec::new();
     let mut ended = HashSet::new();
     let mut nonces = HashSet::new();
     for (id, shell) in lock(&SHELLS).iter() {
-        if let Some(pid) = shell
-            .terminals
-            .upgrade()
-            .and_then(|terminals| terminals.process_id(shell.handle))
+        if let Some(terminals) = shell.terminals.upgrade()
+            && terminals.process_id(shell.handle).is_some()
         {
-            live.insert(pid, id.clone());
+            roots.push(ShellRoot {
+                id: id.clone(),
+                terminals,
+                handle: shell.handle,
+                told_folder: None,
+            });
         } else {
             ended.insert(id.clone());
         }
@@ -84,15 +87,10 @@ pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId
     if nonces.is_empty() {
         return Ok(HashSet::new());
     }
-    let roots = live.keys().map(|pid| (*pid, None)).collect();
     let result = end_processes_inside(roots, nonces, folder)
         .await
         .map_err(io::Error::other)?;
     lock(&SHELLS)
         .retain(|id, shell| !ended.contains(id) || result.carried_nonces.contains(&shell.nonce));
-    Ok(result
-        .roots_inside
-        .into_iter()
-        .filter_map(|pid| live.remove(&pid))
-        .collect())
+    Ok(result.roots_inside)
 }

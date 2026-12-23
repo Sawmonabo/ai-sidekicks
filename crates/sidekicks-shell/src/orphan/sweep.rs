@@ -1,12 +1,9 @@
 //! The start's sweep over what a previous run of the daemon left: first the shells' own holds the
 //! system keeps (this instance's shell cgroups on Linux), then the orphan registry, where a child
 //! running from that run is killed with its group and everything under it, and every other entry
-//! is discarded. A kill needs proof the process is the child or its own: the recorded process,
-//! pinned by its boot, id and start, or the child's nonce in its environment, which a descendant
-//! that left the child's tree, and each survivor of the child's group, still carries, read again
-//! once the process is pinned. A pinned process is signaled through its pin, so the sweep never
-//! kills a stranger. A process that cannot be read, pinned or killed is skipped and answered, so
-//! one process exiting mid-read never fails the start.
+//! that can be settled is discarded. A kill needs proof the process is the recorded child, pinned by
+//! its boot, id and start, or that it carries the child's nonce, read again after pinning.
+//! Failed entries remain for the next sweep without preventing startup.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -18,7 +15,7 @@ use sidekicks_provider::driver::child_records::nonce_search::{
 };
 use tokio::task::JoinError;
 
-use crate::orphan::registry::OrphanRegistryLeftover;
+use crate::orphan::registry::{OrphanRegistryEntry, OrphanRegistryLeftover};
 
 /// What the sweep did, counted in registry entries, and what it could not end.
 #[derive(Debug, Default)]
@@ -29,6 +26,8 @@ pub struct OrphanSweepResult {
     pub discarded: usize,
     /// Why the registry file could not be trusted, when it could not; then nothing was signaled.
     pub unreadable_cause: Option<String>,
+    /// Why detached children could not be searched for, leaving their entries for another sweep.
+    pub listing_error: Option<io::Error>,
     /// The processes that could not be read or killed, each skipped, so it may still run.
     pub skipped: Vec<UnendedProcess>,
 }
@@ -39,12 +38,11 @@ pub struct OrphanSweepResult {
 pub struct OrphanSweepInterrupted(#[source] JoinError);
 
 /// Ends the shells' holds a previous run left, kills each child it left running in the boot
-/// `boot_id` and discards every other entry. A process that cannot be read or killed is skipped
-/// and answered; fails only when the sweep's task ends early.
+/// `boot_id` and returns unsettled entries for the next sweep. Fails if the task ends early.
 pub(crate) async fn sweep_orphans(
     leftover: OrphanRegistryLeftover,
     boot_id: String,
-) -> Result<OrphanSweepResult, OrphanSweepInterrupted> {
+) -> Result<(OrphanSweepResult, Vec<OrphanRegistryEntry>), OrphanSweepInterrupted> {
     tokio::task::spawn_blocking(move || sweep(leftover, &boot_id))
         .await
         .map_err(OrphanSweepInterrupted)
@@ -53,6 +51,12 @@ pub(crate) async fn sweep_orphans(
 impl OrphanSweepResult {
     /// Writes what the sweep did to the service log.
     pub(crate) fn log(&self) {
+        if let Some(error) = &self.listing_error {
+            tracing::warn!(
+                error = error as &(dyn std::error::Error + 'static),
+                "The nonce search failed. This boot's entries were kept for the next sweep."
+            );
+        }
         for process in &self.skipped {
             tracing::warn!(
                 error = process as &(dyn std::error::Error + 'static),
@@ -75,7 +79,10 @@ impl OrphanSweepResult {
     }
 }
 
-fn sweep(leftover: OrphanRegistryLeftover, boot_id: &str) -> OrphanSweepResult {
+fn sweep(
+    leftover: OrphanRegistryLeftover,
+    boot_id: &str,
+) -> (OrphanSweepResult, Vec<OrphanRegistryEntry>) {
     end_leftover_shell_containments();
     let total = leftover.entries.len();
     // A reboot ended every process of the earlier boot, and a process now holding a recorded id is
@@ -86,10 +93,16 @@ fn sweep(leftover: OrphanRegistryLeftover, boot_id: &str) -> OrphanSweepResult {
         .filter(|entry| entry.boot_id == boot_id)
         .collect();
     let nonces: HashSet<&str> = entries.iter().map(|entry| entry.nonce.as_str()).collect();
-    let carriers: HashMap<u32, String> = find_processes_carrying_nonces(&nonces);
+    let (carriers, listing_error) = match find_processes_carrying_nonces(&nonces) {
+        Ok(carriers) => (carriers, None),
+        Err(error) => (HashMap::new(), Some(error)),
+    };
     let mut killed = 0;
+    let mut discarded = total - entries.len();
     let mut skipped = Vec::new();
-    for entry in &entries {
+    let mut retained = Vec::new();
+    for entry in entries {
+        let skipped_before = skipped.len();
         let mut is_killed = false;
         if let Some(record) = &entry.child {
             let ended = match record.pin() {
@@ -114,13 +127,22 @@ fn sweep(leftover: OrphanRegistryLeftover, boot_id: &str) -> OrphanSweepResult {
             is_killed |= ended.unwrap_or_else(|error| skip(&mut skipped, *process_id, error));
         }
         killed += usize::from(is_killed);
+        if listing_error.is_some() || skipped.len() > skipped_before {
+            retained.push(entry);
+        } else {
+            discarded += usize::from(!is_killed);
+        }
     }
-    OrphanSweepResult {
-        killed,
-        discarded: total - killed,
-        unreadable_cause: leftover.unreadable_cause,
-        skipped,
-    }
+    (
+        OrphanSweepResult {
+            killed,
+            discarded,
+            unreadable_cause: leftover.unreadable_cause,
+            listing_error,
+            skipped,
+        },
+        retained,
+    )
 }
 
 // Kills the process with its group and what it started at once; `true` once it is killed.
@@ -191,18 +213,18 @@ mod tests {
             .as_str()
             .to_owned();
 
-        let other_boot = sweep_orphans(entry("another boot", record.clone()), boot_id.clone())
+        let (other_boot, _) = sweep_orphans(entry("another boot", record.clone()), boot_id.clone())
             .await
             .expect("the sweep runs");
         let mut other_start = serde_json::to_value(&record).expect("the record serializes");
         other_start["start"] = serde_json::json!(record_start(&other_start) + 1);
         let other_start: ProcessRecord =
             serde_json::from_value(other_start).expect("the changed record reads");
-        let stranger = sweep_orphans(entry(&boot_id, other_start), boot_id.clone())
+        let (stranger, _) = sweep_orphans(entry(&boot_id, other_start), boot_id.clone())
             .await
             .expect("the sweep runs");
         let is_running_after_both = child.try_wait().expect("the child is read").is_none();
-        let own = sweep_orphans(entry(&boot_id, record), boot_id)
+        let (own, _) = sweep_orphans(entry(&boot_id, record), boot_id)
             .await
             .expect("the sweep runs");
         let ended = child.wait().await.expect("the child is reaped");

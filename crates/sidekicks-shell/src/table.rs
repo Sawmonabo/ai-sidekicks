@@ -38,7 +38,7 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::command::running_set::RunningCommandSets;
-use sidekicks_provider::driver::child_records::nonce_search::is_carried;
+use sidekicks_provider::driver::child_records::nonce_search::find_processes_carrying_nonces;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::port::command_capture::CommandCapture;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
@@ -265,7 +265,12 @@ impl ShellTable {
                 Some(session) => {
                     let missing = named
                         .iter()
-                        .find(|id| !session.shells.contains_key(*id))
+                        .find(|id| {
+                            session
+                                .shells
+                                .get(*id)
+                                .is_none_or(|shell| shell.is_removed())
+                        })
                         .cloned();
                     if missing.is_none() {
                         let unnamed: Vec<TerminalId> = session
@@ -605,18 +610,26 @@ impl TableShared {
         shell.record_end(end, is_removed)
     }
 
-    /// Drops an ended shell's `spawn_nonce` when no process carries it, by one scan of this user's
-    /// processes; run once the shell's terminal was let go, so the shell itself carries it no more.
-    async fn forget_uncarried_nonce(&self, spawn_nonce: Option<String>) {
-        let Some(spawn_nonce) = spawn_nonce else {
+    /// Drops the nonces no process carries after a batch of terminals closes, in one scan.
+    async fn forget_uncarried_nonces(&self, mut nonces: HashSet<String>) {
+        if nonces.is_empty() {
             return;
-        };
-        let carried = is_carried(spawn_nonce.clone()).await;
-        match carried {
-            Ok(true) => {}
-            Ok(false) => {
-                self.lock_ended_nonces().remove(&spawn_nonce);
+        }
+        let uncarried = tokio::task::spawn_blocking(move || {
+            let carried =
+                find_processes_carrying_nonces(&nonces.iter().map(String::as_str).collect())?;
+            for nonce in carried.values() {
+                nonces.remove(nonce);
             }
+            Ok::<_, std::io::Error>(nonces)
+        })
+        .await
+        .map_err(std::io::Error::from)
+        .flatten();
+        match uncarried {
+            Ok(nonces) => self
+                .lock_ended_nonces()
+                .retain(|nonce| !nonces.contains(nonce)),
             Err(error) => tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "The search for an ended shell's processes ended before it finished, so its \
@@ -681,6 +694,7 @@ impl TableShared {
         self.lock_sessions()
             .get(session_id)
             .and_then(|session| session.shells.get(terminal_id))
+            .filter(|shell| !shell.is_removed())
             .cloned()
     }
 

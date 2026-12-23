@@ -3,9 +3,9 @@
 //! under a shell outside each process working inside is ended with every process under it, while
 //! the shell lives. A shell whose program the `shell` mode starts as its child, keeping its own
 //! folder, is judged by its last reported location or, before then, its starting folder.
-//! A sandboxed shell is bound to the folder it opened in. A process that left its shell's tree,
-//! as a daemonized server does, is found by the shell's nonce in its environment and judged the
-//! same way, and so is one an ended shell left behind, its nonce kept while a process carries it.
+//! A sandboxed shell is bound to the folder it opened in. A detached process is found by the
+//! shell's job or its launch nonce and judged the same way. An ended shell's nonce is kept while
+//! any process carries it.
 //! The close holds back the opens of the sessions working in the folder until its hold
 //! drops, so no shell starts there before the move lands.
 
@@ -15,24 +15,29 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use futures::future::{BoxFuture, join_all};
+use futures::future::BoxFuture;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DOES_SHELL_MODE_KEEP_ITS_FOLDER, ShellLaunchFailure, end_processes, pin_running_process,
-    process_table, tree_under,
+    DOES_SHELL_MODE_KEEP_ITS_FOLDER, PinnedProcess, ShellLaunchFailure, end_processes,
+    pin_running_process, process_table,
 };
-use sidekicks_provider::driver::child_records::nonce_search::find_processes_carrying_nonces;
-use sidekicks_std::settle_all::{SettleFailures, settle_all};
+use sidekicks_provider::driver::child_records::nonce_search::{
+    find_processes_carrying_nonces, pin_carrier,
+};
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_terminal::{TerminalHandle, Terminals};
 use sidekicks_workspace::folder::canonical_path::{canonical_folder_path, folder_key_with_spawner};
 use sidekicks_workspace::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
 use sidekicks_workspace::trust_envelope::is_contained_within;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::sync::watch;
 use tokio::task::JoinError;
 
+use super::{CloseFailures, CloseReason};
 use crate::record::ShellRecord;
 use crate::table::{FolderHold, ShellTable, TableShared};
 
@@ -60,27 +65,31 @@ pub(crate) enum FolderShellsCloseError {
     ProcessesNotEnded(#[source] io::Error),
     /// A shell working in the folder could not be ended.
     #[error(transparent)]
-    NotEnded(#[from] SettleFailures<HandlerError>),
+    NotEnded(#[from] CloseFailures),
 }
 
 /// The shells left for the caller to close and the nonces carried by their descendants.
 pub(super) struct FolderKillOutcome {
-    pub(super) roots_inside: HashSet<u32>,
+    pub(super) roots_inside: HashSet<TerminalId>,
     pub(super) carried_nonces: HashSet<String>,
 }
 
-// One process of a tree, with its parent and its working folder; `None` where the process ended
-// or the system will not tell its folder.
+/// The live handle that vouches for a shell's process and its reported folder when needed.
+pub(super) struct ShellRoot {
+    pub(super) id: TerminalId,
+    pub(super) terminals: Arc<Terminals>,
+    pub(super) handle: TerminalHandle,
+    pub(super) told_folder: Option<PathBuf>,
+}
+
 struct TreeProcess {
-    id: Pid,
-    parent: Option<Pid>,
+    process: PinnedProcess,
+    parent: Option<u32>,
     working_folder: Option<PathBuf>,
 }
 
-// The processes under one root: a shell's, or one that carries a shell's nonce outside every
-// shell's tree.
 struct ProcessTree {
-    is_shell: bool,
+    shell: Option<TerminalId>,
     processes: Vec<TreeProcess>,
 }
 
@@ -140,86 +149,76 @@ impl ShellTable {
                 while waiting.changed().await.is_ok() {}
             }
         }
-        let mut picked = if let Some(distribution) = distribution {
-            let inside =
-                crate::wsl::close_folder(self.shared.deps.terminals.spawner(), distribution)
-                    .await
-                    .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
-            self.shared
-                .lock_sessions()
-                .values()
-                .flat_map(|session| session.shells.values())
-                .filter(|shell| inside.contains(&shell.terminal_id))
-                .cloned()
-                .collect()
+        let shells = self.shared.every_shell();
+        let inside = if let Some(distribution) = distribution {
+            crate::wsl::close_folder(self.shared.deps.terminals.spawner(), distribution)
+                .await
+                .map_err(FolderShellsCloseError::ProcessesNotEnded)?
         } else {
-            self.end_native_processes(&folder_key).await?
+            self.end_native_processes(&shells, &folder_key).await?
         };
-        // A sandbox hosts its own terminal and process tree, outside the native and
-        // distribution shell registries. Its launch recorded the key in the session's place.
-        picked.extend(
-            self.shared
-                .lock_sessions()
-                .values()
-                .flat_map(|session| session.shells.values())
-                .filter(|shell| {
-                    shell.key.sandbox.is_some()
-                        && shell.handle().is_some()
-                        && is_contained_within(&shell.start_folder, &folder_key)
-                })
-                .cloned(),
-        );
-        let ended = join_all(
-            picked
-                .iter()
-                .filter_map(|shell| self.shared.end_shell(shell)),
-        )
-        .await;
-        for shell in &picked {
-            self.shared.forget_if_idle(&shell.session_id);
+        let mut picked = Vec::new();
+        for shell in shells {
+            // A sandbox is bound to its launch folder. A concurrent close may already have
+            // released the process id or guest registration while the terminal is settling.
+            let is_inside = if shell.key.sandbox.is_some() {
+                is_contained_within(&shell.start_folder, &folder_key)
+            } else {
+                let is_closing = lock(&shell.closing).is_some();
+                inside.contains(&shell.terminal_id)
+                    || (is_closing && !self.is_session_outside(shell.session_id, &folder_key).await)
+            };
+            if is_inside {
+                picked.push(shell);
+            }
         }
-        settle_all(ended, "closing the shells working in the folder")?;
+        self.shared
+            .end_shells(
+                &picked,
+                CloseReason::Folder,
+                "closing the shells working in the folder",
+            )
+            .await?;
         Ok(hold)
     }
 
     async fn end_native_processes(
         &self,
+        shells: &[Arc<ShellRecord>],
         folder_key: &Path,
-    ) -> Result<Vec<Arc<ShellRecord>>, FolderShellsCloseError> {
-        let terminals = &self.shared.deps.terminals;
-        let shells: Vec<(Arc<ShellRecord>, u32)> = self
-            .shared
-            .lock_sessions()
-            .values()
-            .flat_map(|session| session.shells.values())
-            .filter_map(|shell| Some((Arc::clone(shell), terminals.process_id(shell.handle()?)?)))
-            .collect();
-        // The live shells' nonces are read before the ended ones: a shell's end keeps its nonce
-        // among the ended before letting it go, so one ending between the two reads is in either.
-        let live_nonces: Vec<String> = shells
-            .iter()
-            .filter_map(|(shell, _)| shell.spawn_nonce())
-            .collect();
-        let ended_nonces = self.shared.lock_ended_nonces().clone();
-        if shells.is_empty() && ended_nonces.is_empty() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<HashSet<TerminalId>, FolderShellsCloseError> {
+        // A process can exit before its terminal reports the end. Keep its nonce in the search.
+        let mut nonces = HashSet::new();
         let roots = shells
             .iter()
-            .map(|(shell, process_id)| {
+            .filter_map(|shell| {
+                let closing = lock(&shell.closing);
+                let closing = closing.as_ref();
+                nonces.insert(
+                    shell
+                        .spawn_nonce()
+                        .or_else(|| closing?.spawn_nonce.clone())?,
+                );
+                let handle = shell.handle().or_else(|| closing?.handle)?;
                 let told_folder = DOES_SHELL_MODE_KEEP_ITS_FOLDER.then(|| {
                     shell
                         .marks
                         .prompt_folder()
                         .unwrap_or_else(|| shell.start_folder.clone())
                 });
-                (*process_id, told_folder)
+                Some(ShellRoot {
+                    id: shell.terminal_id.clone(),
+                    terminals: Arc::clone(&self.shared.deps.terminals),
+                    handle,
+                    told_folder,
+                })
             })
             .collect();
-        let nonces = live_nonces
-            .into_iter()
-            .chain(ended_nonces.iter().cloned())
-            .collect();
+        let ended_nonces = self.shared.lock_ended_nonces().clone();
+        nonces.extend(ended_nonces.iter().cloned());
+        if nonces.is_empty() {
+            return Ok(HashSet::new());
+        }
         let FolderKillOutcome {
             roots_inside,
             carried_nonces,
@@ -228,11 +227,7 @@ impl ShellTable {
         self.shared
             .lock_ended_nonces()
             .retain(|nonce| !ended_nonces.contains(nonce) || carried_nonces.contains(nonce));
-        Ok(shells
-            .into_iter()
-            .filter(|(_, process_id)| roots_inside.contains(process_id))
-            .map(|(shell, _)| shell)
-            .collect())
+        Ok(roots_inside)
     }
 
     // Whether the session works outside the folder whose key is `folder_key`: `false` for a
@@ -332,51 +327,31 @@ impl FolderProcessOwner for ShellTable {
     }
 }
 
-/// Ends descendants working inside the folder and returns the roots for the shell owner to end.
+/// Ends matching descendants and returns the shells their owner should close.
+/// Fails if ownership cannot be established or a selected process cannot be ended.
 pub(super) async fn end_processes_inside(
-    roots: Vec<(u32, Option<PathBuf>)>,
+    roots: Vec<ShellRoot>,
     nonces: HashSet<String>,
     folder_key: &Path,
 ) -> Result<FolderKillOutcome, FolderShellsCloseError> {
-    let (root_ids, told_folders): (Vec<u32>, Vec<Option<PathBuf>>) = roots.into_iter().unzip();
-    let (mut trees, carried_nonces) =
-        tokio::task::spawn_blocking(move || read_trees(&root_ids, &nonces))
-            .await
-            .map_err(FolderShellsCloseError::Interrupted)?;
-    // The shells' trees come first, in the roots' order, each root first.
-    for (tree, told_folder) in trees.iter_mut().zip(told_folders) {
-        if let (Some(root), Some(told_folder)) = (tree.processes.first_mut(), told_folder) {
-            root.working_folder = Some(told_folder);
-        }
-    }
-    let mut folders_inside: HashMap<PathBuf, bool> = HashMap::new();
-    let mut roots_inside = HashSet::new();
-    let mut ending_ids = Vec::new();
-    let mut is_listed = HashSet::new();
-    for tree in trees {
-        let Some(root) = tree.processes.first().map(|process| process.id) else {
-            continue;
-        };
-        // Each process comes after its parent, so an ending parent is known before its children.
-        let mut ending = HashSet::new();
-        for process in &tree.processes {
-            let is_parent_ending = process
-                .parent
-                .is_some_and(|parent| ending.contains(&parent));
-            if !is_parent_ending
-                && !is_working_inside(process, folder_key, &mut folders_inside).await
+    let (trees, carried_nonces) = tokio::task::spawn_blocking(move || {
+        let mut pinned = Vec::new();
+        for root in roots {
+            // The terminal marks the child exited under its reap lock. Check it after pinning
+            // so a child reaped between the two reads cannot lend its id to another tree.
+            if let Some(id) = root.terminals.process_id(root.handle)
+                && let Some(process) = pin_running_process(id)?
+                && root.terminals.process_id(root.handle) == Some(id)
             {
-                continue;
-            }
-            ending.insert(process.id);
-            if tree.is_shell && process.id == root {
-                roots_inside.insert(root.as_u32());
-            } else if is_listed.insert(process.id) {
-                ending_ids.push(process.id.as_u32());
+                pinned.push((root.id, process, root.told_folder));
             }
         }
-    }
-    end_processes(ending_ids, pin_running_process)
+        read_trees(pinned, &nonces)
+    })
+    .await
+    .map_err(FolderShellsCloseError::Interrupted)?
+    .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
+    let roots_inside = end_matching_processes(trees, folder_key)
         .await
         .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
     Ok(FolderKillOutcome {
@@ -385,16 +360,45 @@ pub(super) async fn end_processes_inside(
     })
 }
 
-// Whether `process` works in the folder whose key is `folder_key` or inside it: a working folder
-// whose own path lies inside is, and any other is resolved once into `folders_inside`. A folder
-// that cannot be resolved, behind a refused permission or an unresponsive mount, counts as outside,
-// so one such process elsewhere never holds back every close.
+async fn end_matching_processes(
+    trees: Vec<ProcessTree>,
+    folder_key: &Path,
+) -> io::Result<HashSet<TerminalId>> {
+    let mut folders_inside = HashMap::new();
+    let mut roots_inside = HashSet::new();
+    let mut selected = Vec::new();
+    let mut listed = HashSet::new();
+    for tree in trees {
+        let mut ending = HashSet::new();
+        for entry in tree.processes {
+            let is_parent_ending = entry.parent.is_some_and(|parent| ending.contains(&parent));
+            if !is_parent_ending
+                && !is_working_inside(&entry, folder_key, &mut folders_inside).await
+            {
+                continue;
+            }
+            ending.insert(entry.process.id());
+            if entry.parent.is_none()
+                && let Some(shell) = &tree.shell
+            {
+                roots_inside.insert(shell.clone());
+            } else if listed.insert(entry.process.id()) {
+                selected.push(entry.process);
+            }
+        }
+    }
+    end_processes(selected, |process| Ok(Some(process))).await?;
+    Ok(roots_inside)
+}
+
+// Resolve an outside path once in case a link leads inside. An inaccessible mount elsewhere
+// must never block every close.
 async fn is_working_inside(
-    process: &TreeProcess,
+    entry: &TreeProcess,
     folder_key: &Path,
     folders_inside: &mut HashMap<PathBuf, bool>,
 ) -> bool {
-    let Some(working_folder) = &process.working_folder else {
+    let Some(working_folder) = &entry.working_folder else {
         return false;
     };
     if is_contained_within(working_folder, folder_key) {
@@ -407,7 +411,7 @@ async fn is_working_inside(
         Ok(key) => is_contained_within(&key, folder_key),
         Err(error) => {
             tracing::debug!(
-                process_id = process.id.as_u32(),
+                process_id = entry.process.id(),
                 error = &error as &(dyn Error + 'static),
                 "a process's working folder could not be resolved, so it counts as outside"
             );
@@ -418,42 +422,52 @@ async fn is_working_inside(
     is_inside
 }
 
-// Every process in each tree under the shells `roots`, in their order, then under each topmost
-// process outside those trees carrying one of `nonces`, each tree's root first and each process
-// after its parent: one pass of pids and parents for every process to find the trees, then the
-// working folders of their processes alone. Answers too the nonces some process carries. Blocks on
-// the reads.
-fn read_trees(roots: &[u32], nonces: &HashSet<String>) -> (Vec<ProcessTree>, HashSet<String>) {
+// Pin before reading folders. Keep each pin through path resolution and the kill, even if the
+// process leaves the tree or its id is reused in the meantime.
+fn read_trees(
+    roots: Vec<(TerminalId, PinnedProcess, Option<PathBuf>)>,
+    nonces: &HashSet<String>,
+) -> io::Result<(Vec<ProcessTree>, HashSet<String>)> {
+    let carried = find_processes_carrying_nonces(&nonces.iter().map(String::as_str).collect())?;
+    if roots.is_empty() && carried.is_empty() {
+        return Ok((Vec::new(), HashSet::new()));
+    }
     let mut system = process_table();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().without_tasks(),
     );
-    let mut trees: Vec<(bool, Vec<Pid>)> = roots
-        .iter()
-        .map(|root| (true, tree_under(&system, Pid::from_u32(*root))))
-        .collect();
-    let in_shell_trees: HashSet<Pid> = trees.iter().flat_map(|(_, tree)| tree).copied().collect();
-    let carried = find_processes_carrying_nonces(&nonces.iter().map(String::as_str).collect());
-    let carriers: HashSet<Pid> = carried.keys().copied().map(Pid::from_u32).collect();
-    let carried_nonces = carried.into_values().collect();
-    let mut escaped: Vec<Pid> = carriers
-        .iter()
-        .copied()
-        .filter(|carrier| !in_shell_trees.contains(carrier))
-        .filter(|carrier| {
-            let parent = system.process(*carrier).and_then(sysinfo::Process::parent);
-            parent.is_none_or(|parent| !carriers.contains(&parent))
-        })
-        .collect();
-    escaped.sort_unstable();
-    trees.extend(
-        escaped
-            .into_iter()
-            .map(|carrier| (false, tree_under(&system, carrier))),
-    );
-    let pids: Vec<Pid> = trees.iter().flat_map(|(_, tree)| tree).copied().collect();
+    let mut trees = Vec::new();
+    let mut seen = HashSet::new();
+    for (shell, process, folder) in roots {
+        trees.push(ProcessTree::pin(
+            &system,
+            process,
+            Some(shell),
+            folder,
+            &mut seen,
+        )?);
+    }
+    // Prefer topmost carriers, but try a child independently if its parent disappeared.
+    let mut candidates: Vec<_> = carried.keys().copied().collect();
+    candidates.sort_unstable_by_key(|&id| {
+        let parent = system
+            .process(Pid::from_u32(id))
+            .and_then(sysinfo::Process::parent);
+        (
+            parent.is_some_and(|parent| carried.contains_key(&parent.as_u32())),
+            id,
+        )
+    });
+    for id in candidates {
+        if !seen.contains(&id)
+            && let Some(process) = pin_carrier(id, &carried[&id])?
+        {
+            trees.push(ProcessTree::pin(&system, process, None, None, &mut seen)?);
+        }
+    }
+    let pids: Vec<_> = seen.into_iter().map(Pid::from_u32).collect();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
@@ -461,405 +475,46 @@ fn read_trees(roots: &[u32], nonces: &HashSet<String>) -> (Vec<ProcessTree>, Has
             .without_tasks()
             .with_cwd(UpdateKind::Always),
     );
-    let trees = trees
-        .iter()
-        .map(|(is_shell, tree)| ProcessTree {
-            is_shell: *is_shell,
-            processes: tree
-                .iter()
-                .map(|pid| {
-                    let process = system.process(*pid);
-                    TreeProcess {
-                        id: *pid,
-                        parent: process.and_then(sysinfo::Process::parent),
-                        working_folder: process
-                            .and_then(sysinfo::Process::cwd)
-                            .map(Path::to_path_buf),
-                    }
-                })
-                .collect(),
-        })
-        .collect();
-    (trees, carried_nonces)
+    for entry in trees.iter_mut().flat_map(|tree| &mut tree.processes) {
+        if entry.working_folder.is_none()
+            && let Some(folder) = system
+                .process(Pid::from_u32(entry.process.id()))
+                .and_then(sysinfo::Process::cwd)
+            && entry.process.record()?.is_some()
+        {
+            entry.working_folder = Some(folder.to_owned());
+        }
+    }
+    Ok((trees, carried.into_values().collect()))
+}
+
+impl ProcessTree {
+    fn pin(
+        system: &System,
+        root: PinnedProcess,
+        shell: Option<TerminalId>,
+        working_folder: Option<PathBuf>,
+        seen: &mut HashSet<u32>,
+    ) -> io::Result<Self> {
+        seen.insert(root.id());
+        let descendants = root.pin_descendants(system);
+        let mut processes = vec![TreeProcess {
+            process: root,
+            parent: None,
+            working_folder,
+        }];
+        for child in descendants {
+            let (process, parent) = child?;
+            seen.insert(process.id());
+            processes.push(TreeProcess {
+                process,
+                parent: Some(parent),
+                working_folder: None,
+            });
+        }
+        Ok(Self { shell, processes })
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-    use std::io::{self, BufRead as _, BufReader, Write as _};
-    use std::path::Path;
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::sync::Arc;
-    use std::sync::mpsc;
-    use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
-
-    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-    use sidekicks_contracts::terminal::{TerminalId, TerminalOpenRequest};
-    use sidekicks_contracts::wire::id::ClientUuid;
-    use sidekicks_ipc::registry::HandlerError;
-    use sidekicks_platforms::{harness_test_name, pass_through_start};
-    use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
-    use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
-    use tokio::sync::watch;
-
-    use super::end_processes_inside;
-    use crate::output::stream::ShellOutputEnd;
-    use crate::record::ShellRecord;
-    use crate::table::TableShared;
-    use crate::test_table::{session, table_fixture};
-
-    // Set on a stand-in's start, so the harness running ignored tests leaves the stand-in idle.
-    const STAND_IN_VARIABLE: &str = "SIDEKICKS_TEST_FOLDER_STAND_IN";
-    // The folder a stand-in starts a child stand-in working in.
-    const CHILD_FOLDER_VARIABLE: &str = "SIDEKICKS_TEST_FOLDER_STAND_IN_CHILD";
-    const READY_LINE: &str = "ready";
-    // What a stand-in prints once its child stand-in has ended.
-    const CHILD_ENDED_LINE: &str = "child ended";
-    // How long a test waits for a line a stand-in prints or for its end.
-    const LINE_WAIT: Duration = Duration::from_secs(30);
-
-    // A stand-in process working in a folder, which ends once its standard input closes; its
-    // output stays open until it has ended, so the harness's last lines have somewhere to go.
-    struct StandIn {
-        child: Child,
-        output: Option<BufReader<ChildStdout>>,
-    }
-
-    impl StandIn {
-        // Starts this test program's stand-in working in `folder`, and its child in
-        // `child_folder`, answering once both are ready.
-        fn start(folder: &Path, child_folder: Option<&Path>) -> Self {
-            Self::start_carrying(folder, child_folder, None)
-        }
-
-        // Starts a stand-in as [`Self::start`] does, carrying `nonce` in its environment as a
-        // shell's processes carry their shell's.
-        fn start_carrying(folder: &Path, child_folder: Option<&Path>, nonce: Option<&str>) -> Self {
-            let program = pass_through_start(&harness_test_name(
-                module_path!(),
-                "folder_process_stand_in",
-            ));
-            let mut command = Command::new(program.program);
-            command
-                .args(program.arguments)
-                .current_dir(folder)
-                .env(STAND_IN_VARIABLE, "1")
-                .env_remove(CHILD_FOLDER_VARIABLE)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
-            if let Some(child_folder) = child_folder {
-                command.env(CHILD_FOLDER_VARIABLE, child_folder);
-            }
-            if let Some(nonce) = nonce {
-                command.env(SPAWN_NONCE_ENVIRONMENT_NAME, nonce);
-            }
-            let mut child = command.spawn().expect("the stand-in starts");
-            let mut output =
-                BufReader::new(child.stdout.take().expect("the stand-in's output is piped"));
-            // The harness writes its own lines around the test's.
-            let is_ready = (&mut output)
-                .lines()
-                .any(|line| line.expect("the stand-in's output reads") == READY_LINE);
-            assert!(is_ready, "the stand-in became ready");
-            Self {
-                child,
-                output: Some(output),
-            }
-        }
-
-        fn process_id(&self) -> u32 {
-            self.child.id()
-        }
-
-        // Whether the stand-in still runs.
-        fn is_running(&mut self) -> bool {
-            self.child
-                .try_wait()
-                .expect("the stand-in's exit reads")
-                .is_none()
-        }
-
-        // Whether the stand-in has ended within the wait; a killed process can still be exiting
-        // once its kill's wait answers, so its end is read again until it lands.
-        fn ends_within_wait(&mut self) -> bool {
-            let deadline = Instant::now() + LINE_WAIT;
-            while self.is_running() {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            true
-        }
-
-        // Whether the stand-in prints `line` within the wait, its output read from here on.
-        fn prints_line(&mut self, line: &str) -> bool {
-            let output = self
-                .output
-                .take()
-                .expect("the stand-in's output is read once");
-            let (sender, lines) = mpsc::channel();
-            thread::spawn(move || {
-                // The test may stop listening first; the rest is still read, so the stand-in's
-                // last lines have somewhere to go.
-                let mut is_listening = true;
-                for printed in output.lines() {
-                    let printed = printed.expect("the stand-in's output reads");
-                    if is_listening {
-                        is_listening = sender.send(printed).is_ok();
-                    }
-                }
-            });
-            let deadline = Instant::now() + LINE_WAIT;
-            while let Ok(printed) =
-                lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                if printed == line {
-                    return true;
-                }
-            }
-            false
-        }
-    }
-
-    impl Drop for StandIn {
-        fn drop(&mut self) {
-            drop(self.child.stdin.take());
-            if let Err(error) = self.child.wait() {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a stand-in could not be waited for"
-                );
-            }
-        }
-    }
-
-    // The stand-in a folder test starts: it starts its own child where asked, says it is ready,
-    // says when its child has ended, and ends its child and itself once its standard input closes.
-    #[test]
-    #[ignore = "a stand-in process the folder tests start"]
-    fn folder_process_stand_in() {
-        if std::env::var_os(STAND_IN_VARIABLE).is_none() {
-            return;
-        }
-        let child: Option<(Option<ChildStdin>, JoinHandle<()>)> =
-            std::env::var_os(CHILD_FOLDER_VARIABLE).map(|folder| {
-                let mut child = StandIn::start(Path::new(&folder), None);
-                let input = child.child.stdin.take();
-                let waiting = thread::spawn(move || {
-                    child
-                        .child
-                        .wait()
-                        .expect("the child stand-in is waited for");
-                    writeln!(io::stdout().lock(), "{CHILD_ENDED_LINE}")
-                        .expect("the stand-in writes its child's end");
-                });
-                (input, waiting)
-            });
-        {
-            let mut output = io::stdout().lock();
-            writeln!(output, "{READY_LINE}").expect("the stand-in writes its ready line");
-            output.flush().expect("the ready line is flushed");
-        }
-        io::copy(&mut io::stdin().lock(), &mut io::sink()).expect("the stand-in reads its input");
-        if let Some((input, waiting)) = child {
-            drop(input);
-            waiting.join().expect("the child's wait ends");
-        }
-    }
-
-    // Closing a folder ends its descendants and escaped carriers that work inside. It keeps
-    // unrelated processes and parent shells working outside, including those in a sibling folder
-    // whose name starts with the same bytes.
-    #[tokio::test]
-    async fn a_folder_close_keeps_outside_shells_and_ends_inside_children_and_escaped_carriers() {
-        let scratch = tempfile::tempdir().expect("a scratch folder");
-        let tree = scratch.path().join("tree");
-        let outside = scratch.path().join("tree-next");
-        for folder in [&tree, &outside] {
-            std::fs::create_dir(folder).expect("a folder is made");
-        }
-        let inside_shell = StandIn::start(&tree, None);
-        let nonce = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d10";
-        let mut parent_shell = StandIn::start_carrying(&outside, Some(&tree), Some(nonce));
-        let told_shell = StandIn::start(&outside, None);
-        let mut escaped = StandIn::start_carrying(&tree, None, Some(nonce));
-        let tree_key = canonical_folder_path(&tree)
-            .await
-            .expect("the tree's folder resolves");
-
-        let ended = end_processes_inside(
-            vec![
-                (inside_shell.process_id(), None),
-                (parent_shell.process_id(), None),
-                (told_shell.process_id(), Some(tree.clone())),
-            ],
-            HashSet::from([nonce.to_owned()]),
-            &tree_key,
-        )
-        .await
-        .expect("the processes inside are ended");
-
-        assert_eq!(
-            ended.roots_inside,
-            HashSet::from([inside_shell.process_id(), told_shell.process_id()])
-        );
-        assert!(
-            parent_shell.prints_line(CHILD_ENDED_LINE),
-            "the child working inside is ended"
-        );
-        assert!(parent_shell.is_running(), "the shell outside lives");
-        assert!(
-            escaped.ends_within_wait(),
-            "the process that left the tree is ended"
-        );
-        assert_eq!(ended.carried_nonces, HashSet::from([nonce.to_owned()]));
-    }
-
-    // Kills dropping the held open's wake on the session's deletion: a deletion begun while a
-    // folder hold keeps an open waiting settles with the hold still in force, and the open is
-    // refused as the session's other opens are.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_deleted_while_its_open_waits_on_a_folder_hold_refuses_the_open() {
-        let (_gate, gate_reader) = watch::channel(true);
-        let fixture = table_fixture(gate_reader).await;
-        let request = TerminalOpenRequest {
-            session_id: session(),
-            client_idempotency_key: ClientUuid::new(
-                "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002".to_owned(),
-            )
-            .expect("a client UUID"),
-        };
-
-        let hold = fixture
-            .table
-            .close_shells_in_folder(&fixture.working_folder)
-            .await
-            .expect("the folder's shells close");
-        let mut opening = tokio::spawn({
-            let table = Arc::clone(&fixture.table);
-            async move { table.open(request).await }
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut opening)
-                .await
-                .is_err(),
-            "the open waits while the hold lasts"
-        );
-        assert!(
-            fixture
-                .table
-                .shared
-                .lock_sessions()
-                .get(&session())
-                .is_none_or(|session| session.shells.is_empty()),
-            "no shell starts while the hold lasts"
-        );
-        let deleted =
-            tokio::time::timeout(LINE_WAIT, fixture.table.close_session_shells(&session())).await;
-        drop(hold);
-        let opened = opening.await.expect("the open's task ends");
-
-        drop(
-            deleted
-                .expect("the deletion settles while the folder's hold lasts")
-                .expect("the deletion ends every shell"),
-        );
-        let refusal = match opened.expect_err("the held open is refused") {
-            HandlerError::Refused(refusal) => refusal.code,
-            other @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
-                panic!("a refusal, not {other:?}")
-            }
-        };
-        assert_eq!(refusal, RefusalCode::SessionNotFound);
-    }
-
-    // A record of the fixture's session carrying `spawn_nonce`, as a started shell's does.
-    fn record_carrying(shared: &Arc<TableShared>, spawn_nonce: &str) -> Arc<ShellRecord> {
-        let list = shared
-            .session_of(&mut shared.lock_sessions(), &session())
-            .list
-            .clone();
-        let record = ShellRecord::new(
-            session(),
-            TerminalId::new(spawn_nonce.to_owned()).expect("a UUID is a terminal id"),
-            crate::record::ShellOpenKey {
-                client_idempotency_key: ClientUuid::new(spawn_nonce.to_owned())
-                    .expect("a client UUID"),
-                sandbox: None,
-            },
-            "sh".to_owned(),
-            std::env::temp_dir(),
-            Arc::clone(&shared.record_deps),
-            list,
-        );
-        record.set_spawn_nonce(spawn_nonce);
-        record
-    }
-
-    // Kills a shell's end that lets its nonce go before keeping it among the ended, an end with no
-    // scan for its carriers, and a close that keeps a nonce whose carrier ended: an ended shell's
-    // nonce joins the ended ones before its record lets it go, goes at once when nothing carries
-    // it, and stays while its carrier lives, until a close finds the carrier ended.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_ended_shell_s_nonce_is_kept_only_while_a_process_carries_it() {
-        let (_gate, gate_reader) = watch::channel(true);
-        let fixture = table_fixture(gate_reader).await;
-        let shared = Arc::clone(&fixture.table.shared);
-        let outside = tempfile::tempdir().expect("a scratch folder");
-        let uncarried = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0003";
-        let carried = "0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0004";
-        let carrier = StandIn::start_carrying(outside.path(), None, Some(carried));
-        let uncarried_shell = record_carrying(&shared, uncarried);
-        let carried_shell = record_carrying(&shared, carried);
-
-        let ended_held = shared.lock_ended_nonces();
-        let ending = thread::spawn({
-            let shared = Arc::clone(&shared);
-            let shell = Arc::clone(&uncarried_shell);
-            move || {
-                shared.record_shell_end(&shell, ShellOutputEnd::Closed, true);
-            }
-        });
-        thread::sleep(Duration::from_millis(200));
-        let is_kept_while_waiting = uncarried_shell.spawn_nonce().is_some();
-        drop(ended_held);
-        ending.join().expect("the end is recorded");
-        let is_kept_at_end = shared.lock_ended_nonces().contains(uncarried);
-        shared
-            .forget_uncarried_nonce(Some(uncarried.to_owned()))
-            .await;
-        shared.record_shell_end(&carried_shell, ShellOutputEnd::Closed, true);
-        shared
-            .forget_uncarried_nonce(Some(carried.to_owned()))
-            .await;
-        let after_end = shared.lock_ended_nonces().clone();
-        let live_close = fixture
-            .table
-            .close_shells_in_folder(&fixture.working_folder)
-            .await
-            .expect("the close ends nothing");
-        drop(live_close);
-        let after_live_close = shared.lock_ended_nonces().clone();
-        drop(carrier);
-        let ended_close = fixture
-            .table
-            .close_shells_in_folder(&fixture.working_folder)
-            .await
-            .expect("the close ends nothing");
-        drop(ended_close);
-
-        assert!(
-            is_kept_while_waiting,
-            "the record keeps its nonce until it is among the ended"
-        );
-        assert!(is_kept_at_end, "the ended shell's nonce is among the ended");
-        assert_eq!(after_end, HashSet::from([carried.to_owned()]));
-        assert_eq!(after_live_close, HashSet::from([carried.to_owned()]));
-        assert!(
-            shared.lock_ended_nonces().is_empty(),
-            "the ended carrier's nonce is kept"
-        );
-    }
-}
+mod tests;

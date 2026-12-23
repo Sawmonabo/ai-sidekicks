@@ -145,7 +145,7 @@ async fn erase_held_data_folder(
             describe_error(failure)
         )
     };
-    // The sweep empties the registry a stopped or crashed service left.
+    // Report any children the sweep could not find or end before erasing the registry.
     match sweep_left_orphans(data_folder).await {
         Ok(sweep) => failures.extend(describe_sweep_failures(sweep)),
         Err(failure) => failures.push(not_ended(&failure)),
@@ -366,7 +366,7 @@ fn left_signed_in(
 }
 
 // What the sweep of the orphan registry could not do, each as one of the erase's failures: the
-// registry it discarded unread, and each process it could not read or kill.
+// registry it discarded unread, a failed search and each process it could not read or kill.
 fn describe_sweep_failures(sweep: OrphanSweepResult) -> impl Iterator<Item = String> {
     let unread = sweep.unreadable_cause.map(|cause| {
         format!(
@@ -380,7 +380,13 @@ fn describe_sweep_failures(sweep: OrphanSweepResult) -> impl Iterator<Item = Str
             describe_error(&process)
         )
     });
-    unread.into_iter().chain(skipped)
+    let listing = sweep.listing_error.map(|error| {
+        format!(
+            "the search for children a stopped service left failed: {}",
+            describe_error(&error)
+        )
+    });
+    unread.into_iter().chain(listing).chain(skipped)
 }
 
 #[cfg(test)]

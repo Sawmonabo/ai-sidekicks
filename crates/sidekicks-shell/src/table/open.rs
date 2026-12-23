@@ -33,7 +33,6 @@ use crate::start::{
     INITIAL_SHELL_SIZE, ShellInspection, ShellStartInput, inspect_shell, plan_shell_start,
     read_program,
 };
-use crate::table::end::{close_terminal, let_shell_go};
 use crate::table::output::drain_output;
 use crate::table::{ShellTable, TableShared, log_failure};
 
@@ -94,7 +93,11 @@ impl ShellTable {
                 {
                     return Ok(None);
                 }
-                if let Some(shell) = session.shells.values().find(|shell| shell.key == key) {
+                if let Some(shell) = session
+                    .shells
+                    .values()
+                    .find(|shell| shell.key == key && !shell.is_removed())
+                {
                     return Ok(Some(TerminalOpenResponse {
                         terminal_id: shell.terminal_id.clone(),
                     }));
@@ -427,7 +430,12 @@ impl TableShared {
 
     // Records the started child in the orphan registry; one that cannot be recorded is ended, so
     // no child runs unrecorded, and its shell reads as one that did not start.
-    async fn record_child(&self, record: &Arc<ShellRecord>, spawn_nonce: &str, process_id: u32) {
+    async fn record_child(
+        self: &Arc<Self>,
+        record: &Arc<ShellRecord>,
+        spawn_nonce: &str,
+        process_id: u32,
+    ) {
         let Err(error) = self
             .deps
             .orphan_guard
@@ -437,20 +445,9 @@ impl TableShared {
             return;
         };
         record_failure(record, error.as_ref());
-        let (handle, mark_nonce, spawn_nonce) =
-            self.record_shell_end(record, ShellOutputEnd::DidNotStart, false);
-        let closing = close_terminal(&self.deps.terminals, handle);
-        if let Err(error) = let_shell_go(
-            &self.deps.orphan_guard,
-            closing,
-            mark_nonce,
-            spawn_nonce.clone(),
-        )
-        .await
-        {
+        if let Err(error) = self.finish_shell(record, ShellOutputEnd::DidNotStart).await {
             log_failure(record, "could not close its unrecorded child", &error);
         }
-        self.forget_uncarried_nonce(spawn_nonce).await;
     }
 }
 

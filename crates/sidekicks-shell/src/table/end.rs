@@ -3,15 +3,18 @@
 //! subscriptions and releases the holds they carried before the shell leaves its session, then has
 //! the terminal let it go and forgets its child in the orphan registry.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Shared, join_all};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalCloseRequest;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::child_records::DaemonChildRecords as _;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_terminal::{TerminalError, TerminalHandle, Terminals};
 
 use crate::integration::injection::ShellMarkNonce;
@@ -24,6 +27,25 @@ use crate::table::{ShellTable, TableShared};
 
 pub(crate) mod distribution;
 mod folder;
+
+type CloseResult = Result<(), Arc<TerminalError>>;
+type CloseFailures = SettleFailures<Arc<TerminalError>>;
+
+#[derive(Clone, Copy)]
+enum CloseReason {
+    Pane,
+    Session,
+    Folder,
+    ProgramEnded(ShellOutputEnd),
+}
+
+/// A terminal stays reachable until its close succeeds, even after its tab disappears.
+#[derive(Clone)]
+pub(crate) struct ClosingShell {
+    handle: Option<TerminalHandle>,
+    spawn_nonce: Option<String>,
+    completion: Shared<BoxFuture<'static, CloseResult>>,
+}
 
 /// Holds a deleted session's opens refused until it drops.
 pub struct SessionShellsClosed {
@@ -50,20 +72,25 @@ impl ShellTable {
         let ending = shell
             .lease
             .admit_close(device_id, request.force == Some(true), || {
-                self.shared.end_shell(&shell)
+                self.shared
+                    .begin_close(&shell, CloseReason::Pane)
+                    .map(|closing| {
+                        self.shared
+                            .start_closes(vec![(Arc::clone(&shell), closing)], "closing a shell")
+                    })
             })
             .await?;
         // Another close may have removed the shell while this one waited on its lease.
         let ending = ending.ok_or_else(|| terminal_not_found(&request.terminal_id))?;
-        self.shared.forget_if_idle(&request.session_id);
-        ending.await
+        ending
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))
     }
 
     /// Ends every shell of a session being deleted, whoever holds it and those still opening, so
     /// none keeps running in a folder about to go, and refuses the session's opens
-    /// `session.notFound` until the answered hold drops. Answers once every shell's program has
-    /// exited; fails with the first program that will not end, the session's opens no longer
-    /// refused.
+    /// `session.notFound` until the answered hold drops. Reports any failures once every close
+    /// settles, releasing the hold on failure.
     pub async fn close_session_shells(
         &self,
         session_id: &SessionId,
@@ -88,26 +115,71 @@ impl ShellTable {
             .lock_sessions()
             .get(session_id)
             .map_or_default(|session| session.shells.values().cloned().collect());
-        let endings: Vec<_> = shells
-            .iter()
-            .filter_map(|shell| self.shared.end_shell(shell))
-            .collect();
-        for ending in endings {
-            ending.await?;
-        }
+        self.shared
+            .end_shells(
+                &shells,
+                CloseReason::Session,
+                "closing a deleted session's shells",
+            )
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         Ok(hold)
     }
 }
 
 impl TableShared {
-    /// Takes `shell` out of its session and starts its end; `None` once it already left. The
-    /// answered future lets the terminal go, then forgets the shell's nonces.
-    fn end_shell(
+    async fn end_shells(
+        self: &Arc<Self>,
+        shells: &[Arc<ShellRecord>],
+        reason: CloseReason,
+        operation: &'static str,
+    ) -> Result<(), CloseFailures> {
+        let closings: Vec<_> = shells
+            .iter()
+            .filter_map(|shell| {
+                let closing = self.begin_close(shell, reason)?;
+                Some((Arc::clone(shell), closing))
+            })
+            .collect();
+        if closings.is_empty() {
+            return Ok(());
+        }
+        self.start_closes(closings, operation).await
+    }
+
+    /// Releases an exited shell's terminal, keeping its tab until a close removes it.
+    pub(super) async fn finish_shell(
         self: &Arc<Self>,
         shell: &Arc<ShellRecord>,
-    ) -> Option<BoxFuture<'static, Result<(), HandlerError>>> {
-        {
-            let mut sessions = self.lock_sessions();
+        end: ShellOutputEnd,
+    ) -> Result<(), CloseFailures> {
+        let Some(closing) = self.begin_close(shell, CloseReason::ProgramEnded(end)) else {
+            return Ok(());
+        };
+        self.refresh_list(&shell.session_id);
+        self.start_closes(vec![(Arc::clone(shell), closing)], "releasing a terminal")
+            .await
+    }
+
+    // Install the completion under the same lock that hides the tab. A second pane close
+    // is refused, while a session or folder close can join or retry the first one.
+    fn begin_close(&self, shell: &Arc<ShellRecord>, reason: CloseReason) -> Option<ClosingShell> {
+        let mut sessions = self.lock_sessions();
+        let mut closing = lock(&shell.closing);
+        let end = match reason {
+            CloseReason::Pane | CloseReason::ProgramEnded(_) if shell.is_removed() => return None,
+            CloseReason::ProgramEnded(end) => end,
+            // A folder move waits for a natural exit without removing its scrollback.
+            CloseReason::Folder if shell.handle().is_none() => {
+                closing.as_ref()?;
+                *shell.progress.borrow()
+            }
+            CloseReason::Pane | CloseReason::Session | CloseReason::Folder => {
+                ShellOutputEnd::Closed
+            }
+        };
+        let remove = end == ShellOutputEnd::Closed;
+        if remove {
             let session = sessions.get_mut(&shell.session_id)?;
             if !session
                 .shells
@@ -116,28 +188,82 @@ impl TableShared {
             {
                 return None;
             }
-            session.shells.remove(&shell.terminal_id);
-            session.order.retain(|id| *id != shell.terminal_id);
-            session.list.mark_changed();
-        }
-        let (handle, mark_nonce, spawn_nonce) =
-            self.record_shell_end(shell, ShellOutputEnd::Closed, true);
-        self.release_streams(shell);
-        let table = Arc::clone(self);
-        Some(
-            async move {
-                let let_go = let_shell_go(
-                    &table.deps.orphan_guard,
-                    close_terminal(&table.deps.terminals, handle),
-                    mark_nonce,
-                    spawn_nonce.clone(),
-                )
-                .await;
-                table.forget_uncarried_nonce(spawn_nonce).await;
-                let_go.map_err(|error| HandlerError::Internal(Box::new(error)))
+            if !shell.is_removed() {
+                session.order.retain(|id| *id != shell.terminal_id);
+                session.list.mark_changed();
             }
-            .boxed(),
-        )
+        }
+        let (mut handle, mark_nonce, mut spawn_nonce) = self.record_shell_end(shell, end, remove);
+        if let Some(previous) = closing.as_ref() {
+            if !matches!(previous.completion.peek(), Some(Err(_))) {
+                return Some(previous.clone());
+            }
+            handle = previous.handle;
+            spawn_nonce.clone_from(&previous.spawn_nonce);
+        }
+        let terminals = Arc::clone(&self.deps.terminals);
+        let orphan_guard = Arc::clone(&self.deps.orphan_guard);
+        let nonce = spawn_nonce.clone();
+        let completion = async move {
+            let_shell_go(
+                &orphan_guard,
+                close_terminal(&terminals, handle),
+                mark_nonce,
+                nonce,
+            )
+            .await
+            .map_err(Arc::new)
+        }
+        .boxed()
+        .shared();
+        let started = ClosingShell {
+            handle,
+            spawn_nonce,
+            completion,
+        };
+        *closing = Some(started.clone());
+        drop(closing);
+        drop(sessions);
+        self.release_streams(shell);
+        Some(started)
+    }
+
+    // An admitted close owns the terminal and its nonces even if the caller stops waiting.
+    fn start_closes(
+        self: &Arc<Self>,
+        closings: Vec<(Arc<ShellRecord>, ClosingShell)>,
+        operation: &'static str,
+    ) -> impl Future<Output = Result<(), CloseFailures>> + use<> {
+        let table = Arc::clone(self);
+        let task = self.deps.runtime.spawn(async move {
+            let mut nonces = HashSet::new();
+            let ended = join_all(closings.into_iter().map(|(shell, closing)| async move {
+                (shell, closing.spawn_nonce, closing.completion.await)
+            }))
+            .await;
+            let mut results = Vec::with_capacity(ended.len());
+            for (shell, nonce, result) in ended {
+                if result.is_ok() {
+                    nonces.extend(nonce);
+                    let mut sessions = table.lock_sessions();
+                    *lock(&shell.closing) = None;
+                    if shell.is_removed()
+                        && let Some(session) = sessions.get_mut(&shell.session_id)
+                    {
+                        session.shells.remove(&shell.terminal_id);
+                    }
+                    drop(sessions);
+                    table.forget_if_idle(&shell.session_id);
+                }
+                results.push(result);
+            }
+            table.forget_uncarried_nonces(nonces).await;
+            settle_all(results, operation).map(drop)
+        });
+        async move {
+            task.await
+                .map_err(|error| SettleFailures::One(Arc::new(TerminalError::Close(error))))?
+        }
     }
 
     fn allow_opens(&self, session_id: &SessionId) {
@@ -156,8 +282,7 @@ impl Drop for SessionShellsClosed {
     }
 }
 
-/// Has the terminals let an ended shell's terminal `handle` go, when it had one.
-pub(super) async fn close_terminal(
+async fn close_terminal(
     terminals: &Terminals,
     handle: Option<TerminalHandle>,
 ) -> Result<(), TerminalError> {
@@ -170,7 +295,7 @@ pub(super) async fn close_terminal(
 /// Waits for an ended shell's terminal to be let go through `closing`, removes its nonce file, and
 /// forgets its child in the orphan registry only once the terminal let it go, so a child that
 /// outlived its kill stays for the next start's sweep. Fails as the close does.
-pub(super) async fn let_shell_go(
+async fn let_shell_go(
     orphan_guard: &OrphanGuard,
     closing: impl Future<Output = Result<(), TerminalError>>,
     mark_nonce: Option<ShellMarkNonce>,

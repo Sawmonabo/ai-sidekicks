@@ -61,9 +61,8 @@ pub enum OrphanRegistryError {
     Write(#[from] AtomicWriteError),
 }
 
-/// The registry over one data folder. It starts empty in memory; the first change, or
-/// [`OrphanRegistry::forget`], replaces whatever a previous run left. Each change returns once it
-/// is durable on disk, and changes are written one at a time, each with the entries as they are.
+/// The registry over one data folder, including unresolved entries from a previous run.
+/// Changes are written one at a time and return once durable.
 pub(crate) struct OrphanRegistry {
     file_path: PathBuf,
     entries: Mutex<Vec<OrphanRegistryEntry>>,
@@ -112,10 +111,14 @@ impl OrphanRegistry {
         })
     }
 
-    /// Replaces what a previous run left with this run's entries, none until a child starts.
+    /// Carries unresolved entries into this run so the next sweep can retry them.
     /// Fails when the file cannot be written.
-    pub(crate) async fn forget(&self) -> Result<(), OrphanRegistryError> {
-        let entries = self.entries.lock().await;
+    pub(crate) async fn keep_unsettled(
+        &self,
+        retained: Vec<OrphanRegistryEntry>,
+    ) -> Result<(), OrphanRegistryError> {
+        let mut entries = self.entries.lock().await;
+        *entries = retained;
         self.write(&entries).await
     }
 

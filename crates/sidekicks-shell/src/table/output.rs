@@ -13,7 +13,6 @@ use sidekicks_terminal::{TerminalEvent, TerminalExit, TerminalOutput};
 
 use crate::output::stream::{ShellOutputEnd, ShellOutputSource, ShellOutputStream};
 use crate::record::ShellRecord;
-use crate::table::end::{close_terminal, let_shell_go};
 use crate::table::open::discard_unread_nonce;
 use crate::table::{ShellTable, TableShared, log_failure};
 
@@ -80,28 +79,16 @@ impl TableShared {
     // An exited shell keeps its record: its streams send the exit after its last output, the holds
     // its panes carried are released as closed panes, its child leaves the orphan registry and the
     // terminal lets it go.
-    async fn take_exit(&self, record: &Arc<ShellRecord>, exit: TerminalExit) {
+    async fn take_exit(self: &Arc<Self>, record: &Arc<ShellRecord>, exit: TerminalExit) {
         let exit_code = ExitCode::new(exit.exit_code)
             .unwrap_or_else(|| ExitCode::new(1).expect("one is an exit code"));
         let end = ShellOutputEnd::Exited {
             exit_code,
             cursor: record.output_offset(),
         };
-        let (handle, mark_nonce, spawn_nonce) = self.record_shell_end(record, end, false);
-        self.release_streams(record);
-        self.refresh_list(&record.session_id);
-        let closing = close_terminal(&self.deps.terminals, handle);
-        if let Err(error) = let_shell_go(
-            &self.deps.orphan_guard,
-            closing,
-            mark_nonce,
-            spawn_nonce.clone(),
-        )
-        .await
-        {
+        if let Err(error) = self.finish_shell(record, end).await {
             log_failure(record, "could not let its exited terminal go", &error);
         }
-        self.forget_uncarried_nonce(spawn_nonce).await;
     }
 
     /// Releases the hold bindings every open output subscription of the shell carried, as closed

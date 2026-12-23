@@ -1,8 +1,7 @@
 //! What the daemon reports each of its own children's life to, so that none outlives the daemon
 //! unreaped: a terminal's shell, a Claude Code process and the Codex service of a capability read,
 //! each recorded as its intent before the start and its process after it, and retired once its
-//! reap sees it end. The guard opens by sweeping what a previous run left, so the registry holds
-//! only this run's children.
+//! reap sees it end. The guard opens by sweeping what a previous run left, keeping failed entries.
 
 use std::error::Error;
 use std::io;
@@ -40,7 +39,7 @@ pub struct OrphanGuard {
     boot_id: String,
 }
 
-/// Sweeps what a previous run left in `data_folder`'s registry, empties it, logs what the sweep
+/// Sweeps what a previous run left in `data_folder`'s registry, logs what the sweep
 /// did and answers a guard over it. Fails as [`sweep_left_orphans`] does.
 pub async fn open_orphan_guard(data_folder: &Path) -> Result<OrphanGuard, OrphanGuardError> {
     let (registry, boot_id, sweep) = sweep_registry(data_folder).await?;
@@ -48,7 +47,7 @@ pub async fn open_orphan_guard(data_folder: &Path) -> Result<OrphanGuard, Orphan
     Ok(OrphanGuard { registry, boot_id })
 }
 
-/// Sweeps what a previous run left in `data_folder`'s registry and empties it, with no guard kept,
+/// Sweeps what a previous run left in `data_folder`'s registry, with no guard kept,
 /// for a run that starts no children; answers what the sweep did and could not do. Fails when this
 /// boot cannot be read, the sweep's task ends early or the registry cannot be read or written.
 pub async fn sweep_left_orphans(data_folder: &Path) -> Result<OrphanSweepResult, OrphanGuardError> {
@@ -108,8 +107,7 @@ impl DaemonChildRecords for OrphanGuard {
     }
 }
 
-// Sweeps and empties `data_folder`'s registry, answering it with this boot's id and the sweep's
-// result.
+// Keep failures in the live registry too, so a new launch cannot overwrite them.
 async fn sweep_registry(
     data_folder: &Path,
 ) -> Result<(OrphanRegistry, String, OrphanSweepResult), OrphanGuardError> {
@@ -125,8 +123,8 @@ async fn sweep_registry(
         .as_str()
         .to_owned();
     let registry = OrphanRegistry::new(data_folder);
-    let sweep = sweep_orphans(registry.read_leftover().await?, boot_id.clone()).await?;
-    registry.forget().await?;
+    let (sweep, retained) = sweep_orphans(registry.read_leftover().await?, boot_id.clone()).await?;
+    registry.keep_unsettled(retained).await?;
     Ok((registry, boot_id, sweep))
 }
 

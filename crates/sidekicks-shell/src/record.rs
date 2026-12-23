@@ -48,6 +48,7 @@ use crate::paste::HolderAfterChange;
 use crate::refusals::{output_subscription_not_found, terminal_not_found};
 use crate::resize::{ResizeTerminal, ShellResizeError, ShellResizeQueue, ShellSize};
 use crate::start::INITIAL_SHELL_SIZE;
+use crate::table::end::ClosingShell;
 use crate::write::{ShellInput, ShellInputHooks};
 
 /// A shell's screen copy and scrollback window, as the terminal shares them with its read loop.
@@ -169,6 +170,8 @@ pub(crate) struct ShellRecord {
     pub(crate) marks: Arc<ShellMarkState>,
     /// Signals each chunk of output and each change of how the shell stands to its streams.
     pub(crate) progress: watch::Sender<ShellOutputEnd>,
+    /// A terminal being released or awaiting a retry after a failed close.
+    pub(crate) closing: Mutex<Option<ClosingShell>>,
     /// The answers the terminal takes for the program, once the shell started.
     answers: OnceLock<TerminalAnswers>,
     flow_control: Mutex<ShellFlowControl>,
@@ -217,6 +220,7 @@ impl ShellRecord {
                 listener,
                 marks: Arc::new(ShellMarkState::default()),
                 progress: watch::Sender::new(ShellOutputEnd::Running),
+                closing: Mutex::default(),
                 answers: OnceLock::new(),
                 flow_control: Mutex::new(ShellFlowControl::new()),
                 resize_queue: ShellResizeQueue::new(resize_terminal(record.clone())),
