@@ -135,8 +135,6 @@ const OS_PERMISSION_READ_DISPOSAL: SubjectScopedDisposal<OsNotificationPermissio
  * Watch this machine's permission, re-read whenever it can have changed.
  *
  * Keyed on the bridge because the subject is the machine, not a session or a user.
- *
- * @consumedBy the Notifications page's permission notice
  */
 export function useOsNotificationPermission(
   bridge: PlatformBridge,

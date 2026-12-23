@@ -38,6 +38,7 @@ use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
 use sidekicks_recovery::restart_settle::RestartSettle;
 use sidekicks_recovery::startup::StartupRecovery;
 use sidekicks_recovery::stop_intent::StopIntentFile;
+use sidekicks_session::attention::delivery::digest::EmailDigest;
 use sidekicks_session::attention::delivery::web_address::sender::WebAddressSender;
 use sidekicks_session::attention::service::AttentionService;
 use sidekicks_session::directory::list_feed::SessionListFeed;
@@ -185,6 +186,8 @@ pub(crate) struct MethodInputs {
     pub(crate) attention: Arc<AttentionService>,
     /// The web address's sender, started right after the attention service.
     pub(crate) web_address_sender: Arc<WebAddressSender>,
+    /// Sends scheduled and test emails.
+    pub(crate) email_digest: Arc<EmailDigest>,
     /// The workspace services' work, which the start begins once the recovery pass has ended.
     pub(crate) workspace_work: WorkspaceWork,
     /// The plan's hand-off, which the create reaches only through a weak handle, so it is held

@@ -22,8 +22,6 @@ ignored = [
   # The DPoP proofs on the program's control-plane calls.
   "jwt-simple",
   "p256",
-  # The email digest of what needs the person's attention.
-  "lettre",
   # Its build script hands the daemon's build the bundled `sqlite3.h` the SQLite shell compiles
   # against.
   "libsqlite3-sys",
@@ -170,10 +168,9 @@ cc.workspace = true
 flate2.workspace = true
 sha3.workspace = true
 
-# Resolve the planned certificate, notification, passkey and relay dependencies until used.
+# Resolve the planned certificate, passkey and relay dependencies until used.
 [target."cfg(false)".dependencies]
 instant-acme.workspace = true
-lettre.workspace = true
 llrt_buffer.workspace = true
 llrt_crypto.workspace = true
 pasetors.workspace = true

@@ -3,9 +3,9 @@
 use super::MethodInputsStart;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_session::attention::banner_launcher::BannerLauncher;
-use sidekicks_session::attention::delivery::web_address::sender::{
-    WebAddressSender, WebAddressSenderDependencies,
-};
+use sidekicks_session::attention::delivery::DeliveryDependencies;
+use sidekicks_session::attention::delivery::digest::EmailDigest;
+use sidekicks_session::attention::delivery::web_address::sender::WebAddressSender;
 use sidekicks_session::attention::service::{AttentionService, AttentionServiceDependencies};
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
@@ -19,6 +19,8 @@ pub(super) struct Notifications {
     pub(super) attention: Arc<AttentionService>,
     /// Sends to the person's configured webhook.
     pub(super) web_address_sender: Arc<WebAddressSender>,
+    /// Sends the unread activity digest.
+    pub(super) email_digest: Arc<EmailDigest>,
 }
 
 /// Prepares the notification services without delivering before recovery.
@@ -39,7 +41,7 @@ pub(super) fn prepare(start: &MethodInputsStart<'_>) -> Notifications {
         scheduler: Arc::clone(&start.scheduler),
         find_descriptor: Arc::clone(&start.providers.find_descriptor),
     }));
-    let web_address_sender = Arc::new(WebAddressSender::new(WebAddressSenderDependencies {
+    let delivery = DeliveryDependencies {
         writer: Arc::clone(&database.writer),
         pool: Arc::clone(&database.pool),
         changes: database.attention_changes.clone(),
@@ -51,10 +53,11 @@ pub(super) fn prepare(start: &MethodInputsStart<'_>) -> Notifications {
         ),
         scheduler: Arc::clone(&start.scheduler),
         clock: Arc::clone(&start.clock),
-    }));
+    };
     Notifications {
         presence,
         attention,
-        web_address_sender,
+        web_address_sender: Arc::new(WebAddressSender::new(delivery.clone())),
+        email_digest: Arc::new(EmailDigest::new(delivery, Arc::clone(&database.event_log))),
     }
 }

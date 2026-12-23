@@ -25,11 +25,16 @@ garde.workspace = true
 # The web address's signature: HMAC-SHA256 under a key minted from the system's random source.
 getrandom.workspace = true
 hmac.workspace = true
+http.workspace = true
+# The digest connects over the service's TLS roots and sends through SMTP or Microsoft Graph.
+hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 ignore.workspace = true
 jiff = { workspace = true, features = ["serde"] }
+lettre.workspace = true
 lru.workspace = true
 memchr.workspace = true
 notify.workspace = true
+oauth2.workspace = true
 # The user info a web address carries, decoded into its `Basic` header.
 percent-encoding.workspace = true
 regex.workspace = true
@@ -55,11 +60,14 @@ sidekicks-store.workspace = true
 sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
 strum.workspace = true
+subtle.workspace = true
 # The home folder of the questions service other crates' tests open.
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 # The test message's id, minted at the call and kept nowhere.
 uuid.workspace = true
@@ -94,6 +102,11 @@ tempfile.workspace = true
 # The paused clock the live index's and the list feed's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+# Check the embedded mail-server directory against the upstream release.
+base16ct.workspace = true
+sha3.workspace = true
 
 [features]
 # Helpers other crates' tests use: the run engine built over a test database and its restart pause,

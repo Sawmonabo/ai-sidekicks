@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row};
 use sidekicks_contracts::attention::{
-    AttentionDeliveryChannel, AttentionDeliveryOutcome, AttentionDeliveryResult,
-    AttentionDeliveryStoreUnavailableCause,
+    AttentionDeliveryChannel, AttentionDeliveryOutcome, AttentionDeliveryRefusalStage,
+    AttentionDeliveryResult, AttentionDeliveryStoreUnavailableCause,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::{BoundedInt, SafeInt};
@@ -27,12 +27,13 @@ use crate::attention::projection::{binding, statement};
 static RECORD_ATTEMPT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO attention_delivery_outcomes
-    (channel, attempted_at, result, cause, http_status, undelivered)
-  VALUES (@channel, @attempted_at, @result, @cause, @http_status, 0)
+    (channel, attempted_at, result, cause, http_status, undelivered, stage)
+  VALUES (@channel, @attempted_at, @result, @cause, @http_status, 0, @stage)
   ON CONFLICT (channel) DO UPDATE SET
     attempted_at = excluded.attempted_at,
     result = excluded.result,
     cause = excluded.cause,
+    stage = excluded.stage,
     http_status = excluded.http_status,
     undelivered = CASE WHEN excluded.result = '{delivered}' THEN 0 ELSE undelivered END",
         delivered = <&'static str>::from(AttentionDeliveryResult::Delivered),
@@ -47,7 +48,7 @@ const COUNT_UNDELIVERED_SQL: &str =
 const REMOVE_OUTCOME_SQL: &str = "DELETE FROM attention_delivery_outcomes WHERE channel = @channel";
 
 const READ_OUTCOMES_SQL: &str =
-    "SELECT channel, attempted_at, result, cause, http_status, undelivered
+    "SELECT channel, attempted_at, result, cause, http_status, undelivered, stage
   FROM attention_delivery_outcomes";
 
 /// The outcome table's schema part, one row per channel.
@@ -55,6 +56,9 @@ pub(crate) fn delivery_outcome_schema_part() -> SchemaPart {
     let channels = sql_list_of_every::<AttentionDeliveryChannel>();
     let results = sql_list_of_every::<AttentionDeliveryResult>();
     let causes = sql_list_of_every::<AttentionDeliveryStoreUnavailableCause>();
+    let stages = sql_list_of_every::<AttentionDeliveryRefusalStage>();
+    let email = <&'static str>::from(AttentionDeliveryChannel::EmailDigest);
+    let refused = <&'static str>::from(AttentionDeliveryResult::Refused);
     let store_unavailable = <&'static str>::from(AttentionDeliveryResult::StoreUnavailable);
     SchemaPart::new(
         "attention_delivery_outcomes",
@@ -67,9 +71,11 @@ CREATE TABLE attention_delivery_outcomes (
   attempted_at  TEXT,
   result        TEXT CHECK(result IN ({results})),
   cause         TEXT CHECK(cause IN ({causes})),
+  stage         TEXT CHECK(stage IN ({stages})),
   http_status   INTEGER CHECK(http_status BETWEEN 100 AND 599),
   undelivered   INTEGER NOT NULL DEFAULT 0 CHECK(undelivered >= 0),
   CHECK((attempted_at IS NULL) = (result IS NULL)),
+  CHECK((channel = '{email}' AND result IS '{refused}') = (stage IS NOT NULL)),
   CHECK((result IS '{store_unavailable}') = (cause IS NOT NULL))
 ) STRICT;
 "
@@ -86,6 +92,7 @@ pub(crate) fn attempt_outcome_statement(
     result: AttentionDeliveryResult,
     cause: Option<AttentionDeliveryStoreUnavailableCause>,
     http_status: Option<BoundedInt<100, 599>>,
+    stage: Option<AttentionDeliveryRefusalStage>,
 ) -> WriteStatement {
     statement(
         &RECORD_ATTEMPT_SQL,
@@ -102,6 +109,10 @@ pub(crate) fn attempt_outcome_statement(
             binding(
                 "@cause",
                 Value::from(cause.map(|cause| <&'static str>::from(cause).to_owned())),
+            ),
+            binding(
+                "@stage",
+                Value::from(stage.map(|stage| <&'static str>::from(stage).to_owned())),
             ),
             binding(
                 "@http_status",
@@ -183,6 +194,7 @@ fn channel_outcome_of_row(
                 at,
                 result: text_column(row, 2, closed_word)?,
                 cause: optional_text_column(row, 3, closed_word)?,
+                stage: optional_text_column(row, 6, closed_word)?,
                 http_status,
                 undelivered,
             })

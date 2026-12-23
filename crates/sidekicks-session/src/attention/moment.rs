@@ -569,6 +569,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::SessionSideQuestionAnswered(_)
         | SessionEvent::SessionSpendLimitReached(_)
         | SessionEvent::GitSettled(_)
+        | SessionEvent::AttentionMailAccountSignInCompleted(_)
         | SessionEvent::RelayPinRefused(_)
         | SessionEvent::AgentCommandEnded(_)
         | SessionEvent::UsageTokenCountRecorded(_)

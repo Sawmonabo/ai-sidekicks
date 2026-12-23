@@ -186,6 +186,8 @@ pub(crate) struct DaemonProcess {
     pub(crate) provider_accounts: Option<ProviderAccountObservation>,
     /// The web address's sender, which ends with the work's stop and is waited out.
     pub(crate) web_address_sender: Option<JoinHandle<()>>,
+    /// The digest timer and mail account task.
+    pub(crate) email_digest: Option<JoinHandle<()>>,
     /// The price list's fetch and the repricing, which end with the work's stop and are waited out.
     pub(crate) pricing: Option<PricingTasks>,
     /// The clone service, which owns the askpass broker; the stop closes it.
@@ -278,6 +280,7 @@ impl DaemonProcess {
             keep_awake: None,
             provider_accounts: None,
             web_address_sender: None,
+            email_digest: None,
             pricing: None,
             clones: None,
             project_list_feed: None,

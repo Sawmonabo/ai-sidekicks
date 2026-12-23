@@ -31,6 +31,7 @@ import {
 } from "../NavigationRail/destinations.js";
 import { NotificationsList } from "../NotificationsList/NotificationsList.js";
 import { AppFrame } from "./AppFrame.js";
+import { useMarkAttentionSeen } from "./hooks/useMarkAttentionSeen.js";
 import { useRailChords } from "./hooks/useRailChords.js";
 
 /** What the window hands `AppShell`: its store, screens, palette and chords, and the screen. */
@@ -72,10 +73,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const isModalDialogOpen = useWindowStore(frameStore, (state) => state.isModalDialogOpen);
   const sessionsTrackList = useWindowStore(frameStore, (state) => state.sessionsTrackList);
   const toasts = useWindowStore(frameStore, (state) => state.toasts);
-  // Read only while a toast shows, so a window with none re-renders on no focus change.
-  const isWindowFocused = useWindowStore(
+  const isWindowFocused = useWindowStore(frameStore, (state) => state.isWindowFocused);
+  useMarkAttentionSeen(
+    context.bridge,
     frameStore,
-    (state) => state.toasts.length === 0 || state.isWindowFocused,
+    route,
+    reading,
+    isWindowFocused && !props.isUnderBootCover && !palette.open && !isModalDialogOpen,
   );
   const clock = useClock();
   const sessionsListId = useId();

@@ -45,3 +45,30 @@ pub fn has_network_route(address: SocketAddr) -> io::Result<bool> {
 pub fn is_no_route(error: &io::Error) -> bool {
     NO_ROUTE_KINDS.contains(&error.kind())
 }
+
+/// Waits for a non-local address without opening a network service or testing connectivity.
+/// An existing address returns at once. Dropping the future releases the system watch.
+pub async fn wait_for_network_address() -> io::Result<()> {
+    let mut watch = netwatcher::watch_interfaces_async::<netwatcher::async_adapter::Tokio>()
+        .map_err(io::Error::other)?;
+    loop {
+        let update = watch.changed().await;
+        if update
+            .interfaces
+            .values()
+            .flat_map(|interface| &interface.ips)
+            .any(|record| {
+                let ip = record.ip.to_canonical();
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && match ip {
+                        std::net::IpAddr::V4(address) => !address.is_link_local(),
+                        std::net::IpAddr::V6(address) => !address.is_unicast_link_local(),
+                    }
+            })
+        {
+            return Ok(());
+        }
+    }
+}

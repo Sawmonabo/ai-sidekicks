@@ -118,6 +118,7 @@ pub(crate) async fn register_method_inputs(
         presence,
         attention,
         web_address_sender,
+        email_digest,
     } = attention::prepare(&start);
     let MethodInputsStart {
         is_isolated: _,
@@ -847,6 +848,7 @@ pub(crate) async fn register_method_inputs(
             presence: Arc::clone(&presence),
             attention: Arc::clone(&attention),
             web_address_sender: Arc::clone(&web_address_sender),
+            email_digest: Arc::clone(&email_digest),
             repo_mounts: workspace.repo_mounts,
             workspaces: roots.workspaces,
             execution_roots: roots.execution_roots,
@@ -878,6 +880,7 @@ pub(crate) async fn register_method_inputs(
         presence,
         attention,
         web_address_sender,
+        email_digest,
         workspace_work: workspace.work,
         plan_hand_off,
         mcp_inventory,

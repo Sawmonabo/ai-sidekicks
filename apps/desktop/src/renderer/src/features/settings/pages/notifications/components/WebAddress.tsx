@@ -1,0 +1,163 @@
+import { useState } from "react";
+import {
+  MACHINE_SETTINGS_DEFAULTS,
+  type WebAddressSettings,
+} from "@ai-sidekicks/contracts/machine/settings";
+import type { AttentionWebAddressDelivery } from "@ai-sidekicks/contracts/attention";
+import { Switch } from "#renderer/components/Switch/Switch.js";
+import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { MOMENT_KINDS, NOTIFICATION_CONTROLS } from "../controls.js";
+import { refusalWords } from "../outcome.js";
+import { DeliverySecret } from "./DeliverySecret.js";
+import { DeliveryTest } from "./DeliveryTest.js";
+
+/** The address is only ever shown as a host. The secret is disclosed once, by the creating call. */
+export function WebAddress(props: {
+  readonly bridge: PlatformBridge;
+  readonly settings: WebAddressSettings;
+  readonly delivery: AttentionWebAddressDelivery;
+  readonly disabled: boolean;
+  readonly choose: (settings: WebAddressSettings) => void;
+  readonly refresh: () => void;
+}): React.JSX.Element {
+  const { bridge, settings, delivery, choose, refresh, disabled } = props;
+  const control = NOTIFICATION_CONTROLS.webAddress;
+  const [secret, setSecret] = useState<string>();
+  const [confirming, setConfirming] = useState(false);
+  const [rotating, setRotating] = useState(false);
+  const [notice, setNotice] = useState<string>();
+  const [revision, setRevision] = useState(0);
+  const reset = (signingSecret?: string): void => {
+    setSecret(signingSecret);
+    setRevision((value) => value + 1);
+    setNotice(undefined);
+    setConfirming(false);
+    refresh();
+  };
+  async function rotate(): Promise<void> {
+    setRotating(true);
+    setNotice(undefined);
+    const reply = await callDaemon(bridge, "attention.webAddress.secret.rotate", {});
+    setRotating(false);
+    if (reply.status === "served") reset(reply.value.signingSecret);
+    else setNotice(refusalWords(reply.refusal));
+  }
+  async function copy(text: string): Promise<void> {
+    try {
+      await bridge.native.copyToClipboard({ text });
+      setNotice("Copied.");
+    } catch {
+      setNotice("Could not copy the secret.");
+    }
+  }
+  return (
+    <section className="meridian-settings-page__block" aria-label={control.label}>
+      <PreferenceToggleRow
+        control={control}
+        descriptionLines={
+          delivery.saved ? [control.hint] : [control.hint, "Save an address first."]
+        }
+        checked={settings.enabled}
+        checkedByDefault={MACHINE_SETTINGS_DEFAULTS.notifications.webAddress.enabled}
+        isPending={disabled || (!delivery.saved && !settings.enabled)}
+        onCheckedChange={(enabled) => choose({ ...settings, enabled })}
+      />
+      <DeliverySecret
+        label="Address"
+        hint="For ntfy, add ?template=yes&message={{.text}} to the address."
+        disabled={disabled || rotating}
+        saved={delivery.host === null ? null : `${delivery.host}/…`}
+        save={async (address) => {
+          const reply = await callDaemon(bridge, "attention.webAddress.update", { address });
+          if (reply.status === "refused") return reply.refusal;
+          reset(reply.value.signingSecret ?? undefined);
+          return undefined;
+        }}
+        remove={async () => {
+          const reply = await callDaemon(bridge, "attention.webAddress.delete", {});
+          if (reply.status === "refused") return reply.refusal;
+          if (settings.enabled) choose({ ...settings, enabled: false });
+          reset();
+          return undefined;
+        }}
+      />
+      <div role="group" aria-label="Send" className="meridian-delivery-fields">
+        <span>Send</span>
+        {MOMENT_KINDS.map((kind) => (
+          <Switch
+            key={kind}
+            label={NOTIFICATION_CONTROLS[kind].label}
+            checked={settings.kinds[kind]}
+            disabled={disabled}
+            onCheckedChange={(checked) =>
+              choose({ ...settings, kinds: { ...settings.kinds, [kind]: checked } })
+            }
+          />
+        ))}
+      </div>
+      {delivery.saved && (
+        <>
+          <div className="meridian-delivery-fields">
+            <span>Signing secret</span>
+            {secret !== undefined && (
+              <>
+                <code className="meridian-delivery-secret">{secret}</code>
+                <button
+                  className="meridian-settings-page__action meridian-action-button"
+                  type="button"
+                  disabled={rotating}
+                  onClick={() => void copy(secret)}
+                >
+                  Copy secret
+                </button>
+              </>
+            )}
+            {confirming && (
+              <span>
+                Make a new secret? The receiver will reject messages until you give it the new one.
+              </span>
+            )}
+            <button
+              className="meridian-settings-page__action meridian-action-button"
+              type="button"
+              disabled={disabled || rotating}
+              onClick={() => {
+                if (confirming) void rotate();
+                else setConfirming(true);
+              }}
+            >
+              Make a new secret
+            </button>
+            {confirming && (
+              <button
+                className="meridian-settings-page__action meridian-action-button"
+                type="button"
+                disabled={rotating}
+                onClick={() => setConfirming(false)}
+              >
+                Cancel
+              </button>
+            )}
+            <span role="status">{notice}</span>
+          </div>
+          {secret !== undefined && (
+            <p className="meridian-settings-page__aside">
+              Shown once. The receiver can check that each message came from this computer; every
+              message is signed the Standard Webhooks way.
+            </p>
+          )}
+        </>
+      )}
+      <DeliveryTest
+        key={revision}
+        bridge={bridge}
+        channel="webAddress"
+        lastOutcome={delivery.lastOutcome}
+        disabled={disabled || rotating || !delivery.saved}
+        refresh={refresh}
+      />
+    </section>
+  );
+}

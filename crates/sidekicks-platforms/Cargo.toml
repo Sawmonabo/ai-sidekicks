@@ -26,6 +26,8 @@ icu_locale_core.workspace = true
 interprocess.workspace = true
 keepawake.workspace = true
 keyring-core.workspace = true
+# Interface events after wake, with no poll or network probe.
+netwatcher.workspace = true
 polling.workspace = true
 process-wrap.workspace = true
 process-wrap.features = ["creation-flags", "job-object", "kill-on-drop", "process-group"]

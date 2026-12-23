@@ -45,13 +45,12 @@ use sidekicks_contracts::dpop::{DPOP_AUTHORIZATION_SCHEME, DPOP_PROOF_HEADER_NAM
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::outbound_http::BEARER_AUTHORIZATION_SCHEME;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{MappedMutexGuard, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::client::http::{
-    AuthorizationResult, BEARER_AUTHORIZATION_SCHEME, McpRequestAuthorizer, RefusalAnswer,
-};
+use crate::client::http::{AuthorizationResult, McpRequestAuthorizer, RefusalAnswer};
 use crate::oauth::dpop_proof::{DpopKey, DpopKeyError, DpopProofError, make_proof};
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::credential_store::{

@@ -203,19 +203,23 @@ interface AttentionDeliveryTestResponse {
   outcome: AttentionDeliveryOutcome;
 }
 interface AttentionMailPasswordUpdateRequest {
-  password: string; // write-only: sealed in the credential store or secrets.json, never read back
+  // Bound to this recipient, server, port and user name. A missing address or server, or a
+  // server requiring Microsoft sign-in, refuses the save as attention.delivery.notConfigured.
+  password: string; // sealed in the credential store or secrets.json, never read back
 }
 // `attention.mailAccount.signIn` answers the Microsoft sign-in page's address for the client to
 // open. One attempt runs at a time: a second press ends the first, and an attempt ends 15 minutes
 // after it opened. `attention.mailAccount.signOut` removes the signed-in token.
 interface AttentionMailAccountSignInResponse {
   authorizationUrl: string;
+  // The service log's position before the attempt so a prompt browser reply cannot be missed.
+  afterCursor: EventCursor;
 }
 // The payload of `attention.mailAccount.signIn.completed`, appended at every sign-in attempt's end;
 // the page reads `attention.delivery.list` again on it.
 interface AttentionMailAccountSignInCompletedPayload {
   outcome: "success" | "failure";
-  reason?: string;
+  reason?: "canceled" | "expired" | "differentAccount" | "failed" | "locked" | "unavailable";
 }
 interface AttentionWebAddressUpdateRequest {
   address: string; // an http or https address with a host; any other text is refused

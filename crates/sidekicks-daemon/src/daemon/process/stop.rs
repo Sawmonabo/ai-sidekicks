@@ -380,8 +380,7 @@ pub(crate) async fn stop_work(
             Err(failure) => failures.push(failure),
         }
     }
-    // The work's stop ends the attention decisions and the web address's sender; a write under way
-    // is waited out within the bound, and either is ended past it.
+    // Both senders and the attention decisions finish pending writes within the stop bound.
     if let Some(attention) = process.attention.take() {
         process
             .stop_record
@@ -401,6 +400,13 @@ pub(crate) async fn stop_work(
         failures.extend(
             end_start_tasks([("web address sender", web_address_sender)], remaining()).await,
         );
+    }
+    if let Some(digest) = process.email_digest.take() {
+        process
+            .stop_record
+            .write_step(DaemonStopStep::EmailDigest)
+            .await;
+        failures.extend(end_start_tasks([("email digest", digest)], remaining()).await);
     }
     // The work's stop ends the list's fetch and the repricing; a write under way is waited out
     // within the bound, and either is ended past it.

@@ -67,6 +67,8 @@ pub enum DaemonStopStep {
     AttentionDecisions,
     /// The web address's sender ending, a write under way waited out.
     WebAddressSender,
+    /// Finishing a digest attempt and stopping any mail sign-in.
+    EmailDigest,
     /// The price list's fetch and the held requests' repricing ending, a write under way waited
     /// out.
     Pricing,
@@ -118,6 +120,7 @@ impl DaemonStopStep {
             Self::RunQueue => "pausing the queued messages",
             Self::RepositoryAttachments => "ending the repositories' background work",
             Self::AttentionDecisions => "finishing the notifications under way",
+            Self::EmailDigest => "finishing the email digest",
             Self::WebAddressSender => "sending the last message to the web address",
             Self::Pricing => "finishing the price updates",
             Self::SessionFollows | Self::ChatsRecount | Self::ChatsChanges => {

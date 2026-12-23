@@ -145,13 +145,15 @@ refusal_codes! {
     ArtifactNotFound = "artifact.notFound" (NotFound, 404);
     /// `data.fields.reason` names which bound it hit.
     ArtifactTooLarge = "artifact.tooLarge" (ResourceExhausted, 413);
-    /// `attention.delivery.test` for a channel that is not set up, or
-    /// `attention.webAddress.secret.rotate` with no web address saved.
+    /// A test, sign-in or signing secret rotation lacks a required delivery setting.
     AttentionDeliveryNotConfigured = "attention.delivery.notConfigured" (FailedPrecondition, 409);
+    /// The service could not start the Microsoft sign-in.
+    AttentionDeliverySignInFailed = "attention.delivery.signInFailed" (Unavailable, 503);
+    /// The mail server takes a password.
+    AttentionDeliverySignInUnsupported = "attention.delivery.signInUnsupported" (Unimplemented, 422);
     /// The keychain holding a channel's secret is locked or unavailable.
     AttentionDeliveryStoreUnavailable = "attention.delivery.storeUnavailable" (Unavailable, 503);
-    /// `attention.webAddress.update` with text that is not an `http` or `https` address with a
-    /// host; nothing is saved.
+    /// The web address lacks an HTTP or HTTPS scheme or a host.
     AttentionWebAddressNotAnAddress = "attention.webAddress.notAnAddress" (InvalidArgument, 422);
     /// `connection.initialize` with the right session token from a process the daemon itself
     /// started outside the person's terminals, such as a command an agent ran, from one a provider

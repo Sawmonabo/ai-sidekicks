@@ -31,11 +31,10 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 use super::WebAddressCallError;
+use crate::attention::delivery::DeliveryDependencies;
 use crate::attention::delivery::outcome::attempt_outcome_statement;
 use crate::attention::delivery::web_address::SIGNING_SECRET_ACCOUNT;
-use crate::attention::delivery::web_address::sender::{
-    WebAddressSender, WebAddressSenderDependencies,
-};
+use crate::attention::delivery::web_address::sender::WebAddressSender;
 use crate::attention::projection::{MACHINE_VERSION_BUMP_SQL, statement};
 use crate::attention::test_log::AttentionTestLog;
 
@@ -91,24 +90,22 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
 
     let entry = fixture.queue_message().await;
 
-    let listed = fixture
-        .sender
-        .list_deliveries()
-        .await
-        .expect("the list reads");
-    assert!(listed.web_address.saved);
+    let listed = fixture.sender.delivery().await.expect("the list reads");
+    assert!(listed.saved);
     assert_eq!(
-        listed.web_address.host.as_ref().map(NonEmptyText::as_str),
+        listed.host.as_ref().map(NonEmptyText::as_str),
         Some("https://ntfy.sh")
     );
     assert_eq!(
-        listed
-            .web_address
-            .last_outcome
-            .map(|outcome| outcome.result),
+        listed.last_outcome.map(|outcome| outcome.result),
         Some(AttentionDeliveryResult::Refused)
     );
-    assert!(!listed.email_digest.password_saved);
+    assert!(
+        fixture
+            .keychain
+            .item(crate::attention::delivery::MAIL_PASSWORD_ACCOUNT)
+            .is_none()
+    );
 
     // A keychain that does not open refuses before any row changes.
     *lock(&fixture.keychain.is_refusing) = true;
@@ -152,10 +149,9 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
     assert!(
         fixture
             .sender
-            .list_deliveries()
+            .delivery()
             .await
             .expect("the list reads")
-            .web_address
             .saved,
         "the address stays saved"
     );
@@ -188,15 +184,8 @@ async fn a_removal_takes_the_address_its_secret_its_row_and_its_messages() {
         fixture.count("SELECT COUNT(*) FROM attention_delivery_outcomes"),
         0
     );
-    let listed = fixture
-        .sender
-        .list_deliveries()
-        .await
-        .expect("the list reads");
-    assert_eq!(
-        (listed.web_address.saved, listed.web_address.host),
-        (false, None)
-    );
+    let listed = fixture.sender.delivery().await.expect("the list reads");
+    assert_eq!((listed.saved, listed.host), (false, None));
 }
 
 /// A keychain in memory that yields once in each write, so two calls interleave, and refuses the
@@ -341,7 +330,7 @@ impl Fixture {
             watch::channel(0).1,
         ));
         let keychain = TestKeychain::new();
-        let sender = WebAddressSender::new(WebAddressSenderDependencies {
+        let sender = WebAddressSender::new(DeliveryDependencies {
             writer: Arc::clone(&log.writer),
             pool: Arc::clone(&log.pool),
             changes: log.changes.clone(),
@@ -387,6 +376,7 @@ impl Fixture {
                     &WireInstant::try_from("2026-10-29T09:00:00.000Z".to_owned())
                         .expect("an instant"),
                     AttentionDeliveryResult::Refused,
+                    None,
                     None,
                     None,
                 ),

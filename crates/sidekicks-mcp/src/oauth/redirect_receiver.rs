@@ -31,6 +31,13 @@ use url::Host;
 
 use crate::oauth::address::is_loopback_address;
 
+/// How long an attempt waits for the browser's return before it ends.
+pub const ATTEMPT_LIFETIME: Duration = Duration::from_mins(15);
+
+/// How long the code's exchange may take: inside the 30 s the receiver holds the browser, so the
+/// page the browser is sent to is the outcome the event records.
+pub const REDEMPTION_BOUND: Duration = Duration::from_secs(25);
+
 /// Connections served at once; a browser opens a few, and the rest wait in the listen queue.
 const MAX_CONNECTIONS: usize = 4;
 /// How long a connection may take to send its request's headers before it is closed.
@@ -127,7 +134,7 @@ pub struct RedirectCallback {
     pub return_url: Url,
 }
 
-/// The page the receiver serves itself after an MCP sign-in.
+/// The page the receiver serves itself after the browser returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultPage {
     /// `Signed in. You can close this tab.`

@@ -269,9 +269,9 @@ type PageMethods = Extract<
   `preview.page.${string}` | `preview.mark.${string}` | "preview.devServer.subscribe"
 >;
 
-// The sessions list reads the projection without access to notification delivery settings.
-const ATTENTION_SUBSCRIBE: AttentionMethodDescriptors["attention.subscribe"] =
-  ATTENTION_METHOD_DESCRIPTORS["attention.subscribe"];
+// Only main posts a banner and can settle it.
+const { "attention.banner.settle": _settleBanner, ...WINDOW_ATTENTION_METHOD_DESCRIPTORS } =
+  ATTENTION_METHOD_DESCRIPTORS;
 
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = DaemonBackupMethodDescriptors &
@@ -283,7 +283,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
     "approval.list" | "approval.resolve" | "approval.rule.list" | "approval.rule.revoke"
   > &
   ArtifactMethodDescriptors &
-  Pick<AttentionMethodDescriptors, typeof ATTENTION_SUBSCRIBE.method> &
+  Omit<AttentionMethodDescriptors, "attention.banner.settle"> &
   CallbackToolMethodDescriptors &
   CloudMethodDescriptors &
   TurnMethodDescriptors &
@@ -338,7 +338,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
     "approval.list" | "approval.resolve" | "approval.rule.list" | "approval.rule.revoke"
   > &
   ArtifactMethodTypes &
-  Pick<AttentionMethodTypes, typeof ATTENTION_SUBSCRIBE.method> &
+  Omit<AttentionMethodTypes, "attention.banner.settle"> &
   CallbackToolMethodTypes &
   CloudMethodTypes &
   TurnMethodTypes &
@@ -455,7 +455,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     "approval.rule.list": APPROVAL_METHOD_DESCRIPTORS["approval.rule.list"],
     "approval.rule.revoke": APPROVAL_METHOD_DESCRIPTORS["approval.rule.revoke"],
     ...ARTIFACT_METHOD_DESCRIPTORS,
-    [ATTENTION_SUBSCRIBE.method]: ATTENTION_SUBSCRIBE,
+    ...WINDOW_ATTENTION_METHOD_DESCRIPTORS,
     ...CALLBACK_TOOL_METHOD_DESCRIPTORS,
     ...CLOUD_METHOD_DESCRIPTORS,
     ...TURN_METHOD_DESCRIPTORS,

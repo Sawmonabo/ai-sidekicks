@@ -7,3 +7,7 @@ pub(crate) mod client_authentication;
 pub mod dpop_proof;
 pub mod pushed_authorization;
 pub mod redirect_receiver;
+
+/// The most bytes of an authorization server's response body the send reads, rmcp's own bound
+/// for its OAuth calls.
+pub const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;

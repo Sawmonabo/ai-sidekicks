@@ -15,8 +15,8 @@
     "strictTaskEntrypointSelection": true
   },
   "globalDependencies": ["tsconfig.base.json", "tsconfig.node.json", "eslint.config.mjs"],
-  // Strict environment mode withholds anything not named; Cargo reads this one.
-  "globalEnv": ["CARGO_BUILD_WARNINGS"],
+  // Cargo reads the warning policy and embeds the public mail application ID in the service.
+  "globalEnv": ["CARGO_BUILD_WARNINGS", "SIDEKICKS_MICROSOFT_MAIL_CLIENT_ID"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],

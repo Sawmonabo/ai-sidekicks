@@ -16,22 +16,18 @@
 //!   served.
 
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use futures::future::BoxFuture;
 use rmcp::transport::auth::AuthError;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::oauth::redirect_receiver::{
-    AuthorizationResponse, CallbackAnswer, RedirectCallback, RedirectCallbackOwner, ResultPage,
+    AuthorizationResponse, CallbackAnswer, REDEMPTION_BOUND, RedirectCallback,
+    RedirectCallbackOwner, ResultPage,
 };
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::completion_event::{SignInFailureReason, append_sign_in_completed};
 use crate::sign_in::service::{SignInAttempt, SignInService};
-
-/// How long the code's exchange may take: inside the 30 s the receiver holds the browser, so the
-/// page the browser is sent to is the outcome the event records.
-pub(super) const REDEMPTION_BOUND: Duration = Duration::from_secs(25);
 
 /// The issuer a callback must name (RFC 9207), as the server's metadata gave it at the launch.
 #[derive(Clone, Debug)]

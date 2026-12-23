@@ -59,7 +59,7 @@ export class AttentionSummary {
   readonly #groups: readonly AttentionSessionGroup[];
   /** The entries counted on the bell, newest first. */
   public readonly waiting: readonly AttentionItem[];
-  /** The other live entries, newest first. */
+  /** Unseen informational entries and current provider builds, newest first. */
   public readonly earlier: readonly AttentionItem[];
 
   public constructor(items: readonly AttentionItem[]) {
@@ -69,7 +69,10 @@ export class AttentionSummary {
     this.#groups = groupBySession(this.#liveItems);
     const newestFirst = [...this.#liveItems].reverse();
     this.waiting = newestFirst.filter(isWaiting);
-    this.earlier = newestFirst.filter((item) => item.severity !== "actionable");
+    this.earlier = newestFirst.filter(
+      (item) =>
+        item.trigger === "providerBuild" || (item.severity === "informational" && !item.seen),
+    );
   }
 
   /**

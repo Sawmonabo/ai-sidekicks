@@ -719,19 +719,7 @@ impl DaemonProcess {
         let binding_cursors = follow_binding_cursors(session, &followers);
         // Before the recovery pass, whose resumes and the socket's first writes are the first calls
         // that can run a command, so every open window it reads is the last run's.
-        match session.command_windows.settle_open_windows().await {
-            Ok(settled) if settled > 0 => {
-                tracing::info!(
-                    settled,
-                    "the command windows the last stop left open closed uncovered"
-                );
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the command windows the last stop left open could not be settled"
-            ),
-        }
+        session.settle_command_windows().await;
         // Before the recovery pass too, so a turn its resumes end is captured; its own pass over
         // the turn ends the last run left lists them once the recovery pass has marked each
         // damaged session, beside the rest of the start.
@@ -770,7 +758,12 @@ impl DaemonProcess {
             let send_settings = settings
                 .watch()
                 .await
-                .map_err(DaemonStartError::WebAddressSettings)?;
+                .map_err(DaemonStartError::DeliverySettings)?;
+            self.email_digest = Some(
+                inputs
+                    .email_digest
+                    .start(send_settings.clone(), self.work_stop.clone()),
+            );
             self.web_address_sender =
                 Some(web_address_sender.start(send_settings, self.work_stop.clone()));
         }

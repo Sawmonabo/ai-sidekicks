@@ -8,21 +8,33 @@ use strum::{IntoStaticStr, VariantArray};
 
 use crate::attention::provider_build::{AttentionProviderBuild, AttentionProviderBuildItem};
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
-use crate::keychain::KeychainRefusalCause;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::{BoundedInt, SafeInt};
+use crate::wire::integer::SafeInt;
 use crate::wire::text::{FreeFormText, NonEmptyText};
-use crate::wire::{Never, NullableSchema, literal, nullable};
+use crate::wire::{Never, literal};
 use crate::workflow::definition::document::WorkflowNodeId;
 use crate::workflow::run::id::WorkflowRunId;
 
+mod delivery;
 mod projection;
 pub mod provider_build;
 
+pub use delivery::{
+    AttentionDeliveryChannel, AttentionDeliveryListResponse, AttentionDeliveryMissing,
+    AttentionDeliveryNotConfiguredDetails, AttentionDeliveryOutcome, AttentionDeliveryRefusalStage,
+    AttentionDeliveryResult, AttentionDeliverySecret, AttentionDeliveryStoreUnavailableCause,
+    AttentionDeliveryStoreUnavailableDetails, AttentionDeliveryTestRequest,
+    AttentionDeliveryTestResponse, AttentionEmailDigestDelivery,
+    AttentionMailAccountSignInCompletedPayload, AttentionMailAccountSignInResponse,
+    AttentionMailPasswordUpdateRequest, AttentionMailSignIn, AttentionMailSignInOutcome,
+    AttentionMailSignInReason, AttentionWebAddressDelivery,
+    AttentionWebAddressSecretRotateResponse, AttentionWebAddressUpdateRequest,
+    AttentionWebAddressUpdateResponse, MailDomain,
+};
 pub use projection::{AttentionProjection, BannerDelivery};
 
 /// Windows history survives both the desktop and the daemon. Notify banners never withdraw.
@@ -34,6 +46,8 @@ ts_constants! {
     pub const ATTENTION_ID_MAX_LEN: usize = 256;
     /// The longest mail password or web address the daemon accepts.
     pub const ATTENTION_DELIVERY_SECRET_MAX_LEN: usize = 8192;
+    /// Domains whose outgoing service requires Microsoft sign-in.
+    pub const MICROSOFT_MAIL_HOSTS: [&str; 3] = ["office365.com", "outlook.com", "hotmail.com"];
     /// Every attention trigger; a client never invents one.
     ATTENTION_TRIGGERS = AttentionTrigger::VARIANTS;
     /// Every attention severity.
@@ -459,301 +473,6 @@ pub struct AttentionSeenSubject {
     pub run_id: Option<WorkflowRunId>,
 }
 
-/// The two ways a moment leaves the machine.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    IntoStaticStr,
-    VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase")]
-pub enum AttentionDeliveryChannel {
-    /// The person's web address.
-    WebAddress,
-    /// The email digest.
-    EmailDigest,
-}
-
-/// How one delivery attempt ended.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    IntoStaticStr,
-    VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase")]
-pub enum AttentionDeliveryResult {
-    /// Accepted.
-    Delivered,
-    /// Refused by the address.
-    Refused,
-    /// No answer.
-    Unreachable,
-    /// No answer in time.
-    TimedOut,
-    /// The mail server refused the sign-in.
-    SignInRefused,
-    /// The mail server would not encrypt, so nothing was sent.
-    NotEncrypted,
-    /// The keychain could not be used or held no usable secret, so nothing was sent.
-    StoreUnavailable,
-}
-
-/// Why a channel's secret could not be used: the keychain is locked or cannot be opened, or the web
-/// address is saved with a signing secret that is missing or damaged. The email digest never reads
-/// `secretMissing` or `secretDamaged`, since a missing mail password is
-/// `attention.delivery.notConfigured`.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    IntoStaticStr,
-    VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase")]
-pub enum AttentionDeliveryStoreUnavailableCause {
-    /// The keychain is locked.
-    Locked,
-    /// The keychain cannot be used now, or this machine has none the app can use.
-    Unavailable,
-    /// The web address's signing secret is missing from the keychain.
-    SecretMissing,
-    /// The web address's stored signing secret is not `whsec_` and base64.
-    SecretDamaged,
-}
-
-impl From<KeychainRefusalCause> for AttentionDeliveryStoreUnavailableCause {
-    /// The keychain's own cause.
-    fn from(cause: KeychainRefusalCause) -> Self {
-        match cause {
-            KeychainRefusalCause::Locked => Self::Locked,
-            KeychainRefusalCause::Unavailable => Self::Unavailable,
-        }
-    }
-}
-
-/// A channel's last attempt. `httpStatus` is the address's answer, `null` where it gave none;
-/// `cause` is present exactly on a `storeUnavailable` attempt; `undelivered` counts the messages
-/// given up on since the last delivery.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-#[garde(custom(|outcome: &Self, (): &()| {
-    if outcome.cause.is_some() == (outcome.result == AttentionDeliveryResult::StoreUnavailable) {
-        Ok(())
-    } else {
-        Err(garde::Error::new("cause is present exactly on a storeUnavailable attempt"))
-    }
-}))]
-#[schemars(extend(
-    "if" = {
-        "type": "object",
-        "properties": { "result": { "const": "storeUnavailable" } },
-        "required": ["result"],
-    },
-    "then" = { "type": "object", "properties": { "cause": true }, "required": ["cause"] },
-    "else" = { "type": "object", "not": { "required": ["cause"] } },
-))]
-pub struct AttentionDeliveryOutcome {
-    /// When.
-    #[garde(dive)]
-    pub at: WireInstant,
-    /// How it ended.
-    pub result: AttentionDeliveryResult,
-    /// Why the secret could not be used, on a `storeUnavailable` attempt alone.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "AttentionDeliveryStoreUnavailableCause")]
-    pub cause: Option<AttentionDeliveryStoreUnavailableCause>,
-    /// The address's HTTP status, or `null`.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<BoundedInt<100, 599>>")]
-    pub http_status: Option<BoundedInt<100, 599>>,
-    /// Messages given up on since the last delivery.
-    pub undelivered: SafeInt<0>,
-}
-
-/// What the web address last did. The address is shown back as its scheme and host only, present
-/// exactly when an address is saved; neither the address nor its signing secret is ever sent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-#[garde(custom(|delivery: &Self, (): &()| {
-    if delivery.saved == delivery.host.is_some() {
-        Ok(())
-    } else {
-        Err(garde::Error::new("host is present exactly when an address is saved"))
-    }
-}))]
-#[schemars(extend(
-    "if" = {
-        "type": "object",
-        "properties": { "saved": { "const": false } },
-        "required": ["saved"],
-    },
-    "then" = { "type": "object", "properties": { "host": { "type": "null" } } },
-    "else" = { "type": "object", "properties": { "host": { "type": "string" } } },
-))]
-pub struct AttentionWebAddressDelivery {
-    /// Whether an address is saved.
-    pub saved: bool,
-    /// The saved address's scheme and host, or `null` when nothing is saved.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<NonEmptyText>")]
-    pub host: Option<NonEmptyText>,
-    /// Its last attempt, or `null`.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<AttentionDeliveryOutcome>")]
-    #[garde(dive)]
-    pub last_outcome: Option<AttentionDeliveryOutcome>,
-}
-
-/// What the email digest last did; the mail password is never sent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AttentionEmailDigestDelivery {
-    /// Whether a mail password is saved.
-    pub password_saved: bool,
-    /// Its last attempt, or `null`.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<AttentionDeliveryOutcome>")]
-    #[garde(dive)]
-    pub last_outcome: Option<AttentionDeliveryOutcome>,
-}
-
-/// What each channel last did.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttentionDeliveryListResponse {
-    /// The web address.
-    #[garde(dive)]
-    pub web_address: AttentionWebAddressDelivery,
-    /// The email digest.
-    #[garde(dive)]
-    pub email_digest: AttentionEmailDigestDelivery,
-}
-
-/// `attention.delivery.test`: sends one test message on a channel.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
-)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AttentionDeliveryTestRequest {
-    /// The channel.
-    pub channel: AttentionDeliveryChannel,
-}
-
-/// How the test ended.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttentionDeliveryTestResponse {
-    /// The attempt.
-    #[garde(dive)]
-    pub outcome: AttentionDeliveryOutcome,
-}
-
-/// A delivery secret: the mail password or the web address.
-pub type AttentionDeliverySecret = FreeFormText<ATTENTION_DELIVERY_SECRET_MAX_LEN>;
-
-/// `attention.mailPassword.update`: saves the mail account's password. Write-only: it is sealed and
-/// never sent back.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AttentionMailPasswordUpdateRequest {
-    /// The password.
-    pub password: AttentionDeliverySecret,
-}
-
-/// `attention.webAddress.update`: saves the web address, a secret because chat services put their
-/// token in it. Text that is not an `http` or `https` address with a host is refused and nothing
-/// is saved.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AttentionWebAddressUpdateRequest {
-    /// The address, with an `http` or `https` scheme and a host.
-    pub address: AttentionDeliverySecret,
-}
-
-/// The saved address's scheme and host, and the signing secret the receiver checks each message
-/// with: minted by the first save and shown this once, `null` on every later save.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AttentionWebAddressUpdateResponse {
-    /// The saved address's scheme and host.
-    pub host: NonEmptyText,
-    /// The signing secret, or `null`.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<NonEmptyText>")]
-    pub signing_secret: Option<NonEmptyText>,
-}
-
-/// A new signing secret, shown this once; the old one stops verifying at once.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct AttentionWebAddressSecretRotateResponse {
-    /// The secret.
-    pub signing_secret: NonEmptyText,
-}
-
-/// The `attention.delivery.storeUnavailable` refusal's details: why the keychain holding the
-/// delivery secrets could not be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttentionDeliveryStoreUnavailableDetails {
-    /// Why.
-    pub cause: KeychainRefusalCause,
-}
-
-/// What a channel asked to test is missing: the web address, or the mail password.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum AttentionDeliveryMissing {
-    /// The web address.
-    Address,
-    /// The mail password.
-    Password,
-}
-
-/// The `attention.delivery.notConfigured` refusal's details.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttentionDeliveryNotConfiguredDetails {
-    /// What is missing.
-    pub missing: AttentionDeliveryMissing,
-}
-
 methods! {
     /// The `attention.*` methods.
     pub const ATTENTION_METHOD_DESCRIPTORS = [
@@ -799,10 +518,24 @@ methods! {
             mutating: true,
             params: AttentionMailPasswordUpdateRequest,
             result: EmptyPayload,
-            refusals: [AttentionDeliveryStoreUnavailable],
+            refusals: [AttentionDeliveryStoreUnavailable, AttentionDeliveryNotConfigured],
         },
         /// Removes the mail password.
         AttentionMailPasswordDelete = mutation "attention.mailPassword.delete" {
+            mutating: true,
+            params: EmptyPayload,
+            result: EmptyPayload,
+            refusals: [AttentionDeliveryStoreUnavailable],
+        },
+        /// Begins a Microsoft sign-in for the configured mailbox.
+        AttentionMailAccountSignIn = mutation "attention.mailAccount.signIn" {
+            mutating: true,
+            params: EmptyPayload,
+            result: AttentionMailAccountSignInResponse,
+            refusals: [AttentionDeliveryNotConfigured, AttentionDeliverySignInUnsupported, AttentionDeliverySignInFailed, AttentionDeliveryStoreUnavailable],
+        },
+        /// Cancels an open sign-in and removes a saved Microsoft account.
+        AttentionMailAccountSignOut = mutation "attention.mailAccount.signOut" {
             mutating: true,
             params: EmptyPayload,
             result: EmptyPayload,
@@ -853,6 +586,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AttentionBannerSettleRequest>(),
         Definition::read::<AttentionSeenSubject>(),
         Definition::read::<AttentionSeenUpdateRequest>(),
+        Definition::read::<AttentionDeliveryRefusalStage>(),
+        Definition::read::<MailDomain>(),
+        Definition::read::<AttentionMailSignIn>(),
+        Definition::read::<AttentionMailAccountSignInResponse>(),
+        Definition::read::<AttentionMailSignInOutcome>(),
+        Definition::read::<AttentionMailSignInReason>(),
+        Definition::read::<AttentionMailAccountSignInCompletedPayload>(),
         Definition::read::<AttentionDeliveryChannel>(),
         Definition::read::<AttentionDeliveryResult>(),
         Definition::read::<AttentionDeliveryStoreUnavailableCause>(),

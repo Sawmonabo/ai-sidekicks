@@ -31,7 +31,6 @@ reqwest.workspace = true
 ring.workspace = true
 rmcp.workspace = true
 rusqlite.workspace = true
-rustls-platform-verifier.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -18,6 +18,7 @@ use crate::approval::events::{
     ApprovalRuleRevokedPayload,
 };
 use crate::artifacts::publication::ArtifactPublicationPayload;
+use crate::attention::AttentionMailAccountSignInCompletedPayload;
 use crate::cloud::{CloudTaskCheckpointedPayload, CloudTaskUpdatedPayload};
 use crate::command::AgentCommandEndedPayload;
 use crate::daemon::backup::{
@@ -387,6 +388,9 @@ session_events! {
     /// Emitted when the provider refused a message, which goes back to the person as a failed send,
     /// with why.
     AgentQueueItemHandedBack(AgentQueueItemHandedBackPayload) = "agent.queueItem.handedBack",
+    /// The mail account's sign-in ended on this machine.
+    AttentionMailAccountSignInCompleted(AttentionMailAccountSignInCompletedPayload) =
+        "attention.mailAccount.signIn.completed",
     /// Emitted when an MCP server sign-in ends, in success or failure.
     McpServerSignInCompleted(McpServerSignInCompletedPayload) = "mcp.server.signIn.completed",
     /// Emitted when a file checkpoint is taken for a cloud task.

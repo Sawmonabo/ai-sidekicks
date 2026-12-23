@@ -2,3 +2,4 @@
 crates/sidekicks-daemon/js/vendor/** -text linguist-vendored
 crates/sidekicks-daemon/vendor/** -text linguist-vendored
 crates/sidekicks-provider-codex/vendor/** -text linguist-vendored
+crates/sidekicks-session/vendor/** -text linguist-vendored

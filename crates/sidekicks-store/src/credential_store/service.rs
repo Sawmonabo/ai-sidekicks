@@ -19,7 +19,7 @@ pub enum KeychainService {
     ProviderTokens,
     /// Each MCP server's sign-in, its credentials and any proof key, under the server's address.
     McpSignIns,
-    /// The delivery channels' secrets: the web address and its signing secret.
+    /// The web address, its signing secret, the mail password and the Microsoft sign-in.
     DeliverySecrets,
     /// The key every MCP mutation receipt's digests are keyed with, under one account.
     McpReceiptKey,

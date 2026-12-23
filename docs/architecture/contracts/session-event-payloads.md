@@ -106,13 +106,16 @@ type EventCategory =
 // these type strings are listed in Spec-005 §Event Type Summary, so
 // registering them adds no event type.
 //
-// Session binding (Spec-005 §Daemon-Scope Event Binding): relay.pin.refused and
-// the eventMaintenance types bind the reserved RFC 9562 §5.10 Max UUID sentinel
+// Session binding (Spec-005 §Daemon-Scope Event Binding): securityEvents and
+// eventMaintenance bind the reserved RFC 9562 §5.10 Max UUID sentinel
 // sessionId (lowercase). Binding is an emitter obligation: the envelope's
 // SessionId already admits the sentinel, so no schema carve-out exists.
 //
 // Of these, only agent.turn.rerouted is run-scoped (its payload carries runId),
 // so it alone admits the sourceEpoch + sourcePosition pair documented above.
+// attention.mailAccount.signIn.completed (securityEvents) carries only the outcome and an
+// optional reason. The payload is AttentionMailAccountSignInCompletedPayload in attention.rs.
+// Settings follows this session from the cursor supplied when it started the sign-in.
 // relay.pin.refused payload (securityEvents): the relay's host and the two key-hash prefixes, and
 // nothing else (Spec-005 §Security Events). The daemon records it on its sentinel session when a
 // pinned relay presents a key other than the one pinned when it was linked, and refuses the

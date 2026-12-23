@@ -10,8 +10,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::machine::local::read_local_machine;
 use uuid::Uuid;
 
-use super::secrets::{WebAddressCallError, address_not_configured, store_unavailable};
+use super::secrets::{WebAddressCallError, address_not_configured};
 use super::{SecretsReadError, TryEnd, WebAddressSender, end_of_post, end_of_unread_secrets};
+use crate::attention::delivery::store_unavailable;
 use crate::attention::delivery::web_address::message::test_message_body;
 use crate::attention::delivery::web_address::post::WebAddressPost;
 
@@ -90,6 +91,7 @@ impl WebAddressSender {
                 at,
                 result: end.outcome.result,
                 cause: end.cause,
+                stage: None,
                 http_status: end.outcome.http_status,
                 undelivered,
             },

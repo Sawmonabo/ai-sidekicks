@@ -30,9 +30,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::{CappedBodyError, read_capped_body};
 use sidekicks_std::random_hex::random_hex;
 
-/// The most bytes of an authorization server's response body the send reads, rmcp's own bound
-/// for its OAuth calls.
-const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+use super::MAX_RESPONSE_BODY_BYTES;
 
 /// The random bytes in a proof's `jti`, written as twice as many hex digits.
 const JTI_BYTE_COUNT: usize = 16;

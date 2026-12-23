@@ -25,6 +25,8 @@ use crate::wire::text::FreeFormText;
 use crate::wire::{NullableSchema, named_scalar};
 
 ts_constants! {
+    /// The daemon's session for events about this machine, including sign-in completions.
+    DAEMON_SCOPE_SENTINEL_SESSION_ID = *DAEMON_SCOPE_SENTINEL_SESSION_ID;
     /// The largest `sequence` an envelope may carry, not a tunable: `sequence` travels as an
     /// IEEE-754 double, which holds integers exactly only up to 2^53 − 1, so above it two events
     /// would share an order key.
@@ -75,7 +77,7 @@ pub enum EventCategory {
     UsageTelemetry,
     /// What the daemon recovered after a restart.
     RecoveryEvents,
-    /// A refusal or check that guards the machine.
+    /// A sign-in outcome or a check that guards the machine.
     SecurityEvents,
     /// Upkeep of the event log itself, such as a deletion's receipt.
     EventMaintenance,

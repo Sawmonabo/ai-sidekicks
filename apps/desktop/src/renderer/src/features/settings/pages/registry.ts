@@ -13,6 +13,7 @@ import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { LoaderBackedBody, type LazyBodyLoader } from "#renderer/components/LazyBody/loader.js";
 import { AppearancePage } from "./appearance/AppearancePage.js";
 import { APPEARANCE_CONTROLS } from "./appearance/controls.js";
+import { NOTIFICATION_CONTROLS } from "./notifications/controls.js";
 import { BROWSER_CONTROLS } from "./browser/controls.js";
 import { generalControlListOn } from "./general/controls.js";
 import { GeneralPage } from "./general/GeneralPage.js";
@@ -287,11 +288,17 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         "mute",
         "attention",
         "interruptions",
+        "webhook",
+        "mail server",
+        "signing secret",
+        "Microsoft",
+        "password",
         "badges",
         "do not disturb",
       ],
       note: "When the app tells you something is waiting.",
-      render: () => createElement(RegisteredBodyPage, { pageId: "notifications" }),
+      controls: Object.values(NOTIFICATION_CONTROLS),
+      body: () => import("./notifications/Body.js"),
     },
     {
       pageId: "runtime",

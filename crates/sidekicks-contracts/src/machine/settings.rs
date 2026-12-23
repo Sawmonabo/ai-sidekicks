@@ -286,8 +286,8 @@ pattern_text! {
 }
 
 /// The email digest's settings other than its password, which the service seals in the keychain.
-/// A field left unset is `null`; `userName` unset means the address itself, and `mailServer` and
-/// `port` unset mean the mail library's own entry for the address's domain.
+/// Only an unknown domain uses the typed server, port and user name. A null user name means the
+/// address itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EmailDigestSettings {

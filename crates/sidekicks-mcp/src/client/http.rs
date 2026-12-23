@@ -52,7 +52,9 @@ use sidekicks_contracts::dpop::{DPOP_AUTHORIZATION_SCHEME, DPOP_NONCE_HEADER_NAM
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::outbound_http::{CappedBodyError, read_capped_body};
+use sidekicks_std::outbound_http::{
+    BEARER_AUTHORIZATION_SCHEME, CappedBodyError, read_auth_param, read_capped_body,
+};
 
 use crate::client::connection::{
     McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
@@ -76,9 +78,6 @@ const STREAM_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// The headers the transport sets itself, which a server's entry may not set, as rmcp's own client
 /// refuses them.
 const RESERVED_HEADERS: [&str; 3] = ["accept", HEADER_SESSION_ID, HEADER_LAST_EVENT_ID];
-
-/// The `Authorization` scheme of a token presented as it is, with no proof (RFC 6750).
-pub(crate) const BEARER_AUTHORIZATION_SCHEME: &str = "Bearer";
 
 /// A stream cut past the bound: its session and the last event id before the cut, which a resume
 /// of it names.
@@ -702,55 +701,6 @@ fn auth_challenge(response: &reqwest::Response) -> Option<StreamableHttpError<Mc
 /// The `scope` a `Bearer` challenge names, quoted or bare.
 fn required_scope(challenge: &str) -> Option<String> {
     read_auth_param(challenge, BEARER_AUTHORIZATION_SCHEME, "scope")
-}
-
-/// The value of the parameter `name` of the `scheme` challenge in `challenge`, a header value that
-/// may hold several, as RFC 9110 §11.2 writes one: the scheme and the name matched without case,
-/// the value a token or a quoted string with its escapes undone. `None` when no such challenge has
-/// such a parameter.
-fn read_auth_param(challenge: &str, scheme: &str, name: &str) -> Option<String> {
-    let mut rest = challenge;
-    let mut current_scheme = "";
-    while !rest.is_empty() {
-        let name_end = rest.find(['=', ',', ' ', '\t']).unwrap_or(rest.len());
-        let candidate = &rest[..name_end];
-        let after_name = rest[name_end..].trim_start_matches([' ', '\t']);
-        rest = if let Some(value) = after_name.strip_prefix('=') {
-            let (read, after_value) = read_param_value(value.trim_start_matches([' ', '\t']));
-            if current_scheme.eq_ignore_ascii_case(scheme) && candidate.eq_ignore_ascii_case(name) {
-                return read;
-            }
-            after_value
-        } else {
-            // A scheme, or a token68 credential, has no `=` after it, and starts a challenge.
-            current_scheme = candidate;
-            &rest[name_end..]
-        };
-        rest = rest.trim_start_matches([',', ' ', '\t']);
-    }
-    None
-}
-
-/// One parameter's value at the start of `value`, a quoted string or a token, and what follows
-/// it; `None` for an empty token or an unclosed quoted string.
-fn read_param_value(value: &str) -> (Option<String>, &str) {
-    if let Some(quoted) = value.strip_prefix('"') {
-        let mut text = String::new();
-        let mut characters = quoted.char_indices();
-        while let Some((offset, character)) = characters.next() {
-            match character {
-                '"' => return (Some(text), &quoted[offset + 1..]),
-                '\\' => match characters.next() {
-                    Some((_, escaped)) => text.push(escaped),
-                    None => break,
-                },
-                _ => text.push(character),
-            }
-        }
-        return (None, "");
-    }
-    let end = value.find([',', ' ', '\t']).unwrap_or(value.len());
-    ((end > 0).then(|| value[..end].to_owned()), &value[end..])
 }
 
 /// The typed failure of a 429 or 5xx answer: its status and its first `Retry-After` value read as

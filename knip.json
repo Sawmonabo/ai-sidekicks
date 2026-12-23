@@ -149,11 +149,6 @@
         // What the git host reports about a pull request, for the Pull request tab's header,
         // check rows and review list.
         "src/renderer/src/features/repos/mounts/hosting-status.ts",
-        // The Notifications page's notice when the system denies notifications.
-        "src/renderer/src/features/settings/pages/notifications/components/NotificationPermissionNotice.tsx",
-        // The operating-system notification permission fold, which moves to main beside the
-        // notification poster.
-        "src/renderer/src/features/settings/pages/notifications/os/delivery.ts",
         // A footnote's definition at the foot of its reply.
         "src/renderer/src/features/transcript/rows/markdown/footnotes/DefinitionBody.tsx"
       ]

@@ -241,7 +241,7 @@ pub(crate) struct SessionName {
 
 impl SessionName {
     /// The columns starting at `first`: the name and the shape.
-    fn of_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+    pub(crate) fn of_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             name: row.get(first)?,
             shape: text_column(row, first + 1, closed_word)?,
@@ -512,7 +512,7 @@ fn item_of(
 }
 
 /// The workflow run's name, read once per projection read.
-fn workflow_name(
+pub(crate) fn workflow_name(
     reader: &Connection,
     workflow_names: &mut HashMap<AttentionId, NonEmptyText>,
     workflow_run_id: &AttentionId,

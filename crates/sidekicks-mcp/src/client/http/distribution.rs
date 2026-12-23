@@ -4,27 +4,21 @@
 use std::error::Error;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use http::header::{HOST, USER_AGENT};
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper_util::rt::TokioIo;
-use rustls_platform_verifier::BuilderVerifierExt as _;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::{Spawner, wsl::loopback};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::OnceCell;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::{self, ClientConfig, pki_types::ServerName};
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_util::task::AbortOnDropHandle;
 use url::Position;
 
 use crate::oauth::address::literal_ip;
 
 type TransportError = Box<dyn Error + Send + Sync>;
-
-static TLS: OnceCell<TlsConnector> = OnceCell::const_new();
 
 /// Sends one request to a loopback address using the original host for TLS and HTTP.
 pub(super) async fn send(
@@ -59,22 +53,7 @@ pub(super) async fn send(
     *request.uri_mut() = path;
     let stream = loopback::open(spawner, place, ip, port).await?;
     if https {
-        let connector = TLS
-            .get_or_try_init(|| async {
-                tokio::task::spawn_blocking(|| {
-                    let config = ClientConfig::builder_with_provider(Arc::new(
-                        rustls::crypto::aws_lc_rs::default_provider(),
-                    ))
-                    .with_safe_default_protocol_versions()?
-                    .with_platform_verifier()?
-                    .with_no_client_auth();
-                    Ok::<_, rustls::Error>(TlsConnector::from(Arc::new(config)))
-                })
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)
-            })
-            .await?;
+        let connector = sidekicks_std::tls::connector().await?;
         exchange(connector.connect(name, stream).await?, request).await
     } else {
         exchange(stream, request).await

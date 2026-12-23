@@ -249,6 +249,7 @@ session_event_types! {
     ]
     /// The event types of the `securityEvents` category.
     SECURITY_EVENTS_EVENT_TYPES = SecurityEvents [
+        AttentionMailAccountSignInCompleted = "attention.mailAccount.signIn.completed",
         RelayPinRefused = "relay.pin.refused",
     ]
     /// The event types of the `eventMaintenance` category.

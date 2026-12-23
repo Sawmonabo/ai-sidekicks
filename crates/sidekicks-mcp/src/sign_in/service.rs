@@ -30,7 +30,6 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
@@ -54,7 +53,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::errors::{McpRefusal, SignInLaunchError};
 use crate::oauth::dpop_proof::DpopKey;
 use crate::oauth::pushed_authorization::{AuthorizationRequestEndpoints, PushedAuthorizationError};
-use crate::oauth::redirect_receiver::{RedirectListener, RedirectReceiver};
+use crate::oauth::redirect_receiver::{ATTEMPT_LIFETIME, RedirectListener, RedirectReceiver};
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::admitted_client::AdmittedClientStore;
 use crate::sign_in::authorization_page::{
@@ -74,9 +73,6 @@ use crate::sign_in::server::OwnerClientSecretReads;
 use crate::sign_in::service::redirect::SignInRedirect;
 
 mod redirect;
-
-/// How long an attempt waits for the browser's return before it ends.
-pub(super) const ATTEMPT_LIFETIME: Duration = Duration::from_mins(15);
 
 /// The metadata field (RFC 9449 §5.1) listing the proof algorithms the server takes.
 const DPOP_SIGNING_ALGORITHMS: &str = "dpop_signing_alg_values_supported";

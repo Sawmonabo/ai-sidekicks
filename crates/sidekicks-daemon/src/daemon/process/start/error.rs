@@ -159,9 +159,9 @@ pub(crate) enum DaemonStartError {
     /// A port of the daemon's own tool server was registered already.
     #[error("the daemon's tool server could not register its ports")]
     ToolServer(#[source] PortRegistrationError),
-    /// The machine's settings could not be read for the web address's sender, so it did not start.
-    #[error("the web address's sender could not read the machine's settings")]
-    WebAddressSettings(#[source] MachineSettingsFileError),
+    /// Neither delivery channel can start until its settings are known.
+    #[error("the notification senders could not read the machine's settings")]
+    DeliverySettings(#[source] MachineSettingsFileError),
     /// The attention entries a stop left could not be swept, so their decisions did not start.
     #[error(transparent)]
     Attention(#[from] AttentionServiceError),

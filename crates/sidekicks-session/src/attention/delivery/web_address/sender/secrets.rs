@@ -3,14 +3,10 @@
 //! lock while it reads or changes them, the lock an attempt holds while it reads them, so two first
 //! saves at once mint one secret and a removal never races an attempt.
 
-use std::error::Error;
-
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::attention::{
-    AttentionDeliveryChannel, AttentionDeliveryListResponse, AttentionDeliveryMissing,
-    AttentionDeliveryNotConfiguredDetails, AttentionDeliverySecret,
-    AttentionDeliveryStoreUnavailableDetails, AttentionEmailDigestDelivery,
-    AttentionWebAddressDelivery, AttentionWebAddressSecretRotateResponse,
+    AttentionDeliveryChannel, AttentionDeliveryMissing, AttentionDeliveryNotConfiguredDetails,
+    AttentionDeliverySecret, AttentionWebAddressDelivery, AttentionWebAddressSecretRotateResponse,
     AttentionWebAddressUpdateResponse,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -18,16 +14,15 @@ use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::machine::local::LocalMachineError;
 
 use super::{WebAddressSender, drop_statements};
-use crate::attention::delivery::MAIL_PASSWORD_ACCOUNT;
 use crate::attention::delivery::outcome::{
     DeliveryOutcomes, outcome_removal_statement, read_delivery_outcomes,
 };
+use crate::attention::delivery::store_unavailable;
 use crate::attention::delivery::web_address::queue::read_pending;
 use crate::attention::delivery::web_address::signature::mint_signing_secret;
 use crate::attention::delivery::web_address::{
@@ -174,12 +169,8 @@ impl WebAddressSender {
         Ok(())
     }
 
-    /// What each delivery channel holds and last did: whether an address is saved and its scheme
-    /// and host, whether a mail password is saved, and each channel's last attempt. Refuses a
-    /// keychain that could not be used `attention.delivery.storeUnavailable`.
-    pub async fn list_deliveries(
-        &self,
-    ) -> Result<AttentionDeliveryListResponse, WebAddressCallError> {
+    /// The address's public host and last delivery. Refuses an unavailable keychain.
+    pub async fn delivery(&self) -> Result<AttentionWebAddressDelivery, WebAddressCallError> {
         let held = self.lock_secrets().await;
         let accounts = self.accounts().await?;
         let host = if accounts
@@ -197,18 +188,10 @@ impl WebAddressSender {
         };
         drop(held);
         let outcomes = self.read_outcomes().await?;
-        Ok(AttentionDeliveryListResponse {
-            web_address: AttentionWebAddressDelivery {
-                saved: host.is_some(),
-                host,
-                last_outcome: outcomes.web_address.last_outcome,
-            },
-            email_digest: AttentionEmailDigestDelivery {
-                password_saved: accounts
-                    .iter()
-                    .any(|account| account == MAIL_PASSWORD_ACCOUNT),
-                last_outcome: outcomes.email_digest.last_outcome,
-            },
+        Ok(AttentionWebAddressDelivery {
+            saved: host.is_some(),
+            host,
+            last_outcome: outcomes.web_address.last_outcome,
         })
     }
 
@@ -247,19 +230,6 @@ pub(super) fn address_not_configured() -> DomainError {
     .with_detail(AttentionDeliveryNotConfiguredDetails {
         missing: AttentionDeliveryMissing::Address,
     })
-}
-
-/// The refusal of a keychain that could not be used, with its cause.
-pub(super) fn store_unavailable(refusal: KeychainRefusal) -> DomainError {
-    tracing::info!(
-        error = &refusal as &(dyn Error + 'static),
-        "the delivery secrets' keychain could not be used"
-    );
-    DomainError::keychain_refused(
-        refusal,
-        RefusalCode::AttentionDeliveryStoreUnavailable,
-        |cause| AttentionDeliveryStoreUnavailableDetails { cause },
-    )
 }
 
 #[cfg(test)]

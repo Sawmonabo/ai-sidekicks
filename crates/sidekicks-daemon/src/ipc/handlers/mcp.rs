@@ -18,7 +18,7 @@ use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, S
 use sidekicks_contracts::mcp::event::{McpGovernanceEvent, McpSubscribe, McpSubscribeEmission};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::event_cursor::{
-    EventCursor, START_OF_LOG_POSITION, decode_event_cursor, encode_event_cursor,
+    EventCursor, decode_event_cursor, encode_event_cursor,
 };
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -33,9 +33,7 @@ use sidekicks_mcp::registry_search::{MCP_REGISTRY_ADDRESS, McpRegistryClient};
 use sidekicks_mcp::sign_in::commands::McpSignInCommands;
 use sidekicks_mcp::status::notices::{McpNoticeBoard, McpNoticeFeed};
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
-use sidekicks_store::events::log_service::{
-    EventLogFollowError, EventLogReadError, EventLogService, FollowStart,
-};
+use sidekicks_store::events::log_service::{EventLogReadError, EventLogService, FollowStart};
 use tokio::sync::watch;
 
 use self::inventory::register_inventory_methods;
@@ -147,16 +145,9 @@ async fn open_mcp_subscribe_feed(
     board: Arc<McpNoticeBoard>,
 ) -> Result<McpSubscribeFeed, HandlerError> {
     let notices = board.follow().await?;
-    let cursor = match log
+    let cursor = log
         .read_follow_start(*DAEMON_SCOPE_SENTINEL_SESSION_ID, FollowStart::Newest)
-        .await
-    {
-        Ok(cursor) => cursor,
-        Err(EventLogFollowError::SessionNotFound(_)) => {
-            encode_event_cursor(START_OF_LOG_POSITION).expect("the start of the log has a cursor")
-        }
-        Err(error) => return Err(error.into()),
-    };
+        .await?;
     let events = ChangeFeed::open(
         Arc::new(McpGovernanceRecord { log }),
         cursor,

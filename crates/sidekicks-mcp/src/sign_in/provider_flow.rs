@@ -55,17 +55,14 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::binding::store::McpBindingKey;
 use crate::errors::{McpRefusal, SignInLaunchError};
 use crate::oauth::redirect_receiver::{
-    CallbackAnswer, CallbackPath, RedirectCallback, RedirectCallbackOwner, RedirectListener,
-    RedirectReceiver, ResultPage,
+    ATTEMPT_LIFETIME, CallbackAnswer, CallbackPath, REDEMPTION_BOUND, RedirectCallback,
+    RedirectCallbackOwner, RedirectListener, RedirectReceiver, ResultPage,
 };
 use crate::sign_in::address_digest::ServerAddressDigest;
 use crate::sign_in::completion_event::{SignInFailureReason, append_sign_in_completed};
 use crate::sign_in::credential_store::SignOutGeneration;
-use crate::sign_in::redemption::REDEMPTION_BOUND;
 use crate::sign_in::registration::SignInClient;
-use crate::sign_in::service::{
-    ATTEMPT_LIFETIME, AddressedServer, ProviderAccounts, SignInService, SignInTarget,
-};
+use crate::sign_in::service::{AddressedServer, ProviderAccounts, SignInService, SignInTarget};
 
 /// What a driver's flow came to: its credentials or its failure, or `None` when it was ended
 /// first.

@@ -407,6 +407,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::DaemonRecoverySucceeded
         | SessionEventType::DaemonRecoveryFailed
         | SessionEventType::SessionDamagedEventsSkipped
+        | SessionEventType::AttentionMailAccountSignInCompleted
         | SessionEventType::RelayPinRefused
         | SessionEventType::SessionEventCompacted
         | SessionEventType::DaemonBackupCompleted

@@ -34,6 +34,8 @@ pub mod standard_error;
 pub mod standard_output;
 pub mod terminal_text;
 pub mod text_cut;
+#[cfg(feature = "outbound-http")]
+pub mod tls;
 pub mod unix_time;
 pub mod utf8_stream;
 pub(crate) mod wall_clock_deadline;

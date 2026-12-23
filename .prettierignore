@@ -8,5 +8,5 @@ pnpm-lock.yaml
 LICENSE
 docs/reference/**
 docs/archive/reference/**
-# LiteLLM's price list, kept byte for byte from the commit its sidecar names.
-crates/sidekicks-daemon/vendor/litellm/
+# Upstream files are verified byte for byte when each crate builds.
+crates/*/vendor/**

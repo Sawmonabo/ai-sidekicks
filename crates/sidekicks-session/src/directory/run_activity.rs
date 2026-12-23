@@ -187,6 +187,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::DaemonRecoverySucceeded
         | SessionEventType::DaemonRecoveryFailed
         | SessionEventType::SessionDamagedEventsSkipped
+        | SessionEventType::AttentionMailAccountSignInCompleted
         | SessionEventType::RelayPinRefused
         | SessionEventType::SessionEventCompacted
         | SessionEventType::DaemonBackupCompleted

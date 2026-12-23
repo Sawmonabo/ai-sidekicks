@@ -32,7 +32,8 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{Passes, WebAddressSender, WebAddressSenderDependencies};
+use super::{Passes, WebAddressSender};
+use crate::attention::delivery::DeliveryDependencies;
 use crate::attention::delivery::web_address::queue::MAX_WAITING_MESSAGES;
 use crate::attention::delivery::web_address::receiver_double::{
     Answer, ReceivedRequests, closed_port, serve_answers,
@@ -335,7 +336,7 @@ impl Fixture {
     /// Starts a sender, after stopping the one running, as a restart of the daemon does.
     async fn start(&mut self) {
         self.stop().await;
-        let sender = Arc::new(WebAddressSender::new(WebAddressSenderDependencies {
+        let sender = Arc::new(WebAddressSender::new(DeliveryDependencies {
             writer: Arc::clone(&self.log.writer),
             pool: Arc::clone(&self.log.pool),
             changes: self.log.changes.clone(),

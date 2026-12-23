@@ -147,7 +147,6 @@ typed-path = "0.13.0"
 walkdir = "2.5.0"
 zip = { version = "9.4.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-# Wire, contracts and network.
 axum = { version = "0.8.9", default-features = false, features = ["json"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
@@ -162,6 +161,8 @@ hyper-util = "0.1.21"
 instant-acme = "0.8.5"
 interprocess = { version = "2.4.6", features = ["tokio"] }
 jsonschema = { version = "0.58.6", default-features = false }
+# Wire, contracts and network.
+netwatcher = { version = "0.8.0", features = ["tokio"] }
 # rmcp's token responses are its types, read through its `TokenResponse` trait.
 oauth2 = { version = "5.0.0", default-features = false }
 percent-encoding = "2.3.2"
@@ -268,13 +269,11 @@ image-webp = "0.2.4"
 jiff = { version = "0.2.38", features = ["tzdb-bundle-always"] }
 jsonata-core = { version = "2.2.13", default-features = false }
 jsonc-parser = { version = "0.34.0", features = ["cst"] }
-lettre.version = "0.11.23"
+lettre.version = "0.11.26"
 lettre.default-features = false
 lettre.features = [
   "aws-lc-rs",
   "builder",
-  "hostname",
-  "pool",
   "rustls-platform-verifier",
   "smtp-transport",
   "tokio1-rustls"

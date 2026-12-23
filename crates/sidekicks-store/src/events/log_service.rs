@@ -26,7 +26,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use sidekicks_contracts::event::envelope::EventEnvelope;
+use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventEnvelope};
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::session::event_cursor::{
@@ -508,8 +508,8 @@ impl EventLogService {
     /// The position a follow of `session_id` starts after, as a cursor: the start of its log, its
     /// newest readable event, or the event `start` names, checked against its head. Fails with
     /// [`EventLogFollowError::SessionNotFound`] for a session with no events and no damaged
-    /// history, with [`EventLogReadError::CursorUnresolvable`] for a cursor that names no position
-    /// or one past the head, and as the read fails.
+    /// history, with [`EventLogReadError::CursorUnresolvable`] for an invalid cursor or one past
+    /// the head, and as the read fails. The daemon's session is valid before its first event.
     pub async fn read_follow_start(
         &self,
         session_id: SessionId,
@@ -521,7 +521,10 @@ impl EventLogService {
                 let head = reads
                     .read_head(&session_id)
                     .map_err(EventLogReadError::from)?;
-                if head.is_none() && read_damaged_from_sequence(&session_id).is_none() {
+                if head.is_none()
+                    && session_id != *DAEMON_SCOPE_SENTINEL_SESSION_ID
+                    && read_damaged_from_sequence(&session_id).is_none()
+                {
                     return Err(EventLogFollowError::SessionNotFound(session_id));
                 }
                 let position = match start {

@@ -835,6 +835,23 @@ fn console_helper(daemon_program: PathBuf) -> Result<CommandLine, SessionService
 mod tests;
 
 impl SessionServices {
+    /// Close command windows left by an interrupted run before recovery can open new ones.
+    pub(super) async fn settle_command_windows(&self) {
+        match self.command_windows.settle_open_windows().await {
+            Ok(settled) if settled > 0 => {
+                tracing::info!(
+                    settled,
+                    "the command windows the last stop left open closed uncovered"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the command windows the last stop left open could not be settled"
+            ),
+        }
+    }
+
     /// Shares captures and checkout leases between forks and undo.
     pub(crate) fn checkpoint_files(
         &self,

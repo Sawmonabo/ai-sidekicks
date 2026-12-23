@@ -48,7 +48,6 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::WallClock;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 use sidekicks_store::database::connection::read_pool::{
@@ -63,6 +62,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::attention::changes::AttentionChanges;
+use crate::attention::delivery::DeliveryDependencies;
 use crate::attention::delivery::outcome::{attempt_outcome_statement, undelivered_count_statement};
 use crate::attention::delivery::web_address::message::read_message_body;
 use crate::attention::delivery::web_address::post::{
@@ -96,24 +96,6 @@ const SEND_JOB: &str = "web address send";
 
 /// The timer's retry's job name, as the program's log names it.
 const SEND_RETRY_JOB: &str = "web address send retry";
-
-/// What the sender works over.
-pub struct WebAddressSenderDependencies {
-    /// The writer every settle and try goes through.
-    pub writer: Arc<DatabaseWriter>,
-    /// The read pool the queue and the moments are read on.
-    pub pool: Arc<DatabaseReadPool>,
-    /// The attention change counts, whose machine count wakes a pickup.
-    pub changes: AttentionChanges,
-    /// The machine's settings file, read at each pass.
-    pub settings: Arc<dyn MachineSettingsReader>,
-    /// The delivery secrets' keychain, holding the address and its signing secret.
-    pub keychain: Arc<dyn SecretKeychain>,
-    /// The daemon's scheduler, whose wall-clock timer wakes the sender when a retry is due.
-    pub scheduler: Arc<Scheduler>,
-    /// The wall clock every due time and attempt is read from, the scheduler's own.
-    pub clock: Arc<dyn WallClock>,
-}
 
 /// Sends each moment's message to the web address the person saved.
 pub struct WebAddressSender {
@@ -239,7 +221,7 @@ struct ChangeFollow {
 
 impl WebAddressSender {
     /// The sender over `dependencies`; nothing runs until [`WebAddressSender::start`].
-    pub fn new(dependencies: WebAddressSenderDependencies) -> Self {
+    pub fn new(dependencies: DeliveryDependencies) -> Self {
         Self {
             timer: ArmedInstant::new(
                 Arc::clone(&dependencies.scheduler),
@@ -712,6 +694,7 @@ fn tried_statements(
         outcome.result,
         end.cause,
         outcome.http_status,
+        None,
     )];
     let failed_tries =
         usize::try_from(due.attempt_count).expect("an attempt count is never negative");
