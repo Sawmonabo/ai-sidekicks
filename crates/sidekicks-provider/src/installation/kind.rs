@@ -21,6 +21,7 @@ use crate::program_run::{ProgramRunRequest, run_program_to_end};
 pub type ReadUpdate = for<'a> fn(UpdateSource<'a>) -> BoxFuture<'a, io::Result<UpdatePolicy>>;
 
 /// The person's own login environment, home and resolved command.
+#[derive(Clone, Copy)]
 pub struct UpdateSource<'a> {
     /// The resolved command path.
     pub path: &'a Path,
@@ -75,7 +76,7 @@ impl UpdateReading {
             automatic: false,
         };
         let mut policy = match descriptor.command.read_update {
-            Some(read) => read(UpdateSource { path, home, login })
+            Some(read) => read(UpdateSource { path, login, home })
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error,"the provider’s update preference could not be read");
@@ -129,7 +130,12 @@ async fn system_package(
                 ProviderInstallKind::Dpkg => "dpkg-query",
                 ProviderInstallKind::Rpm => "rpm",
                 ProviderInstallKind::Apk => "apk",
-                _ => continue,
+                ProviderInstallKind::Native
+                | ProviderInstallKind::PinnedNative
+                | ProviderInstallKind::GlobalPackage
+                | ProviderInstallKind::HomebrewCask(_)
+                | ProviderInstallKind::WinGet
+                | ProviderInstallKind::Unknown => continue,
             })
         else {
             continue;

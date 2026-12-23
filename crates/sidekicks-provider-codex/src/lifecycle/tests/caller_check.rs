@@ -15,6 +15,7 @@ use sidekicks_platforms::{
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, daemon_stop_deadline};
 
 use super::{driver_on_codex_folder, listen_on_codex_folder};
+use crate::service::registry::personal_folder::TerminalCommand;
 
 // A service already listening on the person's Codex folder, joined through the driver's registry,
 // its serving process this test's own; the daemon's caller check, over the services' one set of
@@ -32,7 +33,7 @@ async fn the_caller_check_refuses_the_process_serving_a_codex_service_the_driver
 
     driver
         .registry
-        .set_terminal_reach(None, None, true)
+        .set_terminal_reach(None, TerminalCommand::Stored, true)
         .await
         .expect("the driver joins the listening service");
     let check = CallerCheck::new(

@@ -56,17 +56,32 @@ pub(crate) enum Request {
         to: String,
     },
     /// Carry deny and ask rules with their original, absolute Linux anchors.
-    Deny { working: PathBuf, config: PathBuf },
+    Deny {
+        /// The session's working directory inside the distribution.
+        working: PathBuf,
+        /// The configuration folder the provider uses in this distribution.
+        config: PathBuf,
+    },
     /// Read the conversation's active chain with the installed SDK.
-    Outline { home: PathBuf, handle: String },
+    Outline {
+        /// The provider account's local configuration folder.
+        home: PathBuf,
+        /// The conversation to read.
+        handle: String,
+    },
     /// Ensure the SDK and its staging area before stopping a live session.
     PrepareFork,
     /// Copy one conversation through a provider message.
     Fork {
+        /// The project that owns the conversation.
         project: PathBuf,
+        /// The provider's original conversation id.
         source: String,
+        /// The last message to include.
         entry: String,
+        /// The new conversation's title.
         title: String,
+        /// Size of the source conversation in bytes.
         bytes: u64,
     },
     /// Delete the session's conversations and their side files, including saved plan paths.
@@ -268,7 +283,7 @@ async fn note_build(sdk: &ClaudeAgentSdkCalls, spawner: &Spawner, command: Optio
     match read_build(spawner, &DESCRIPTOR, command).await {
         Ok(Some(build)) => {
             sdk.note_installed_version(&parse_cli_version_report(&build.version_output))
-                .await
+                .await;
         }
         Ok(None) => sdk.note_version_read_failure(&io::Error::from(io::ErrorKind::NotFound)),
         Err(error) => sdk.note_version_read_failure(&error),

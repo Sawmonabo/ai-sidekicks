@@ -45,12 +45,12 @@ impl GuestHome {
         environment: &[(String, String)],
         version_arguments: Vec<String>,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
+        type Build = (String, PathBuf, Vec<(String, String)>);
         let request = Request::Resolve {
             provider: provider.provider_id(),
             command: self.command.clone(),
             version_arguments,
         };
-        type Build = (String, PathBuf, Vec<(String, String)>);
         let read = async {
             let mut stream = wsl::open(spawner, &self.place, &request).await?;
             stream.reply(environment).await?;

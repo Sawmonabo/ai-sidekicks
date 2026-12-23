@@ -128,13 +128,13 @@ impl DistributionHomes {
             .accounts
             .require_port()
             .map_err(|error| AccountFoldersError::Read(Box::new(error)))?;
-        let account = registry
-            .read(account_id)
-            .await
-            .map_err(|error| match error {
-                ProviderAccountRegistryError::NotFound => AccountFoldersError::NotFound,
-                other => AccountFoldersError::Read(Box::new(other)),
-            })?;
+        let account = registry.read(account_id).await.map_err(|error| {
+            if matches!(error, ProviderAccountRegistryError::NotFound) {
+                AccountFoldersError::NotFound
+            } else {
+                AccountFoldersError::Read(Box::new(error))
+            }
+        })?;
         let descriptor = registry
             .provider_descriptor(&account.provider)
             .ok_or(AccountFoldersError::NotFound)?;

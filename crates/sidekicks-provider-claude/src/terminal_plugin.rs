@@ -124,7 +124,9 @@ impl TerminalPlugin {
         };
         let installed = tokio::time::timeout(std::time::Duration::from_secs(10), refresh)
             .await
-            .map_err(|_| plugin_failure("Claude Code didn't return the plugin list in time."))??;
+            .map_err(|_elapsed| {
+                plugin_failure("Claude Code didn't return the plugin list in time.")
+            })??;
         if let Some(status) = lock(&self.places).get_mut(&place)
             && revision == status.revision
         {
@@ -195,13 +197,13 @@ impl ProviderAction for ClaudeDriver {
                     .override_for(&DESCRIPTOR.provider_id(), place.as_ref())
                     .await?;
                 let target = Target::resolve(&sources, place.as_ref(), command).await?;
-                let _hold = if place.is_none() {
+                let hold = if place.is_none() {
                     Some(accounts.own_setup.hold_changes().await)
                 } else {
                     None
                 };
                 let before = target.read().await?;
-                Ok::<_, DriverError>((target, _hold, before))
+                Ok::<_, DriverError>((target, hold, before))
             };
             let apply = async {
                 let (target, _hold, before) = tokio::select! {

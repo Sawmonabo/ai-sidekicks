@@ -22,6 +22,14 @@ use crate::service::supervisor::CodexService;
 pub(crate) mod read;
 pub(crate) mod stored_turns;
 
+/// Selects the command for a terminal service without rereading settings during a check.
+pub(crate) enum TerminalCommand {
+    /// Apply the currently stored command.
+    Stored,
+    /// Use the checked override, or the provider's default when absent.
+    Checked(Option<String>),
+}
+
 impl CodexServiceRegistry {
     /// Every distribution's terminal service and the native one, including any reconnecting.
     pub(crate) fn terminal_services(&self) -> Vec<Arc<CodexService>> {
@@ -62,7 +70,7 @@ impl CodexServiceRegistry {
     pub(crate) async fn set_terminal_reach(
         &self,
         place: Option<Place>,
-        checked_command: Option<Option<String>>,
+        command: TerminalCommand,
         enabled: bool,
     ) -> Result<(), DriverError> {
         let distribution = match place {
@@ -84,9 +92,9 @@ impl CodexServiceRegistry {
             let mut guest = prepare_home(&self.dependencies.spawner, place, &DESCRIPTOR, None)
                 .await
                 .map_err(internal)?;
-            guest.command = match checked_command {
-                Some(command) => command,
-                None => {
+            guest.command = match command {
+                TerminalCommand::Checked(checked) => checked,
+                TerminalCommand::Stored => {
                     self.dependencies
                         .command_search
                         .override_for(&DESCRIPTOR.provider_id(), Some(&Place::Wsl(place.clone())))
@@ -110,7 +118,7 @@ impl CodexServiceRegistry {
             self.check_personal_folder(None, &home.codex_home).await?;
             let socket = home_socket_path(&home.codex_home);
             let mut dependencies = (*self.dependencies).clone();
-            dependencies.personal_home = home.codex_home.clone();
+            dependencies.personal_home.clone_from(&home.codex_home);
             (home, socket, Arc::new(dependencies), make_default)
         };
         if let Some(previous) = self.terminal_home_service(distribution.as_ref()) {

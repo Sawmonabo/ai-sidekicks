@@ -55,6 +55,7 @@ use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::service::home::{CodexConversationHome, CodexServiceKind};
+use crate::service::registry::personal_folder::TerminalCommand;
 use crate::service::registry::remove_capability_read_home;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::wait_for_codex_turns;
@@ -188,16 +189,14 @@ impl CodexDriver {
                 let parts = Arc::clone(self.parts()?);
                 self.tasks
                     .spawn(async move {
-                        parts
-                            .side_questions
-                            .ask_at_rest(
-                                &parts.establishment,
-                                params.resume.as_ref().expect("a resting session's resume"),
-                                &params,
-                                Arc::clone(&parts.ports.usage),
-                                Arc::clone(&parts.pricing),
-                            )
-                            .await
+                        Box::pin(parts.side_questions.ask_at_rest(
+                            &parts.establishment,
+                            params.resume.as_ref().expect("a resting session's resume"),
+                            &params,
+                            Arc::clone(&parts.ports.usage),
+                            Arc::clone(&parts.pricing),
+                        ))
+                        .await
                     })
                     .await
                     .map_err(super::internal)??
@@ -546,7 +545,7 @@ impl ProviderSettings for CodexDriver {
                 _ => true,
             };
             self.registry
-                .set_terminal_reach(place, Some(command), enabled)
+                .set_terminal_reach(place, TerminalCommand::Checked(command), enabled)
                 .await
         }
         .boxed()
@@ -562,7 +561,7 @@ impl ProviderSettings for CodexDriver {
             }
             let enabled = matches!(params.value, Some(ProviderValue::Switch(true)));
             self.registry
-                .set_terminal_reach(params.place, None, enabled)
+                .set_terminal_reach(params.place, TerminalCommand::Stored, enabled)
                 .await
         }
         .boxed()
