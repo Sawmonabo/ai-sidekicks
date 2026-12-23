@@ -311,8 +311,10 @@ pub(crate) struct StepContext {
     /// The input item a per-item call's item 0 stands for, so its params evaluate over its own
     /// item; 0 for a step run once over all its items.
     item_call_offset: AtomicUsize,
+    /// Whether the executor will run another item while holding this call's results.
+    pub(super) has_next_item: AtomicBool,
     /// Output retained across sequential Quick calls on this step.
-    quick_output_bytes: AtomicU64,
+    pub(super) quick_output_bytes: AtomicU64,
     /// The log lines the step wrote, kept or not, which [`STEP_LOG_LINE_CAP`] is held against.
     log_lines_written: AtomicUsize,
     /// What the step recorded since the step's driver last took it.
@@ -477,6 +479,7 @@ impl StepContext {
             params,
             expressions,
             item_call_offset: AtomicUsize::new(0),
+            has_next_item: AtomicBool::new(false),
             quick_output_bytes: AtomicU64::new(0),
             log_lines_written: AtomicUsize::new(0),
             records: Mutex::default(),
@@ -486,24 +489,10 @@ impl StepContext {
 
     /// Starts the per-item call over the step's input item `item_index`, so the call's item 0 is
     /// that item when it reads its params.
-    pub(crate) fn begin_item_call(&self, item_index: usize) {
+    pub(crate) fn begin_item_call(&self, item_index: usize, item_count: usize) {
         self.item_call_offset.store(item_index, Ordering::Relaxed);
-    }
-
-    /// Counts retained output once per call. Only growth beyond the initial estimate needs
-    /// the gate's lock, and the caller never waits for another admission.
-    pub(crate) fn retain_quick_output(&self, size: usize, reserved: u64) {
-        let bytes = u64::try_from(size).expect("a buffer length fits in 64 bits");
-        let total = self
-            .quick_output_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(bytes);
-        self.quick_output_bytes.store(total, Ordering::Relaxed);
-        if total > reserved
-            && let Some(ticket) = &self.admission
-        {
-            ticket.reserve_quick_output(total);
-        }
+        self.has_next_item
+            .store(item_index + 1 < item_count, Ordering::Relaxed);
     }
 
     /// The call's position in input order, including the offset of a per-item execution.

@@ -248,9 +248,13 @@ impl AttachedNodes {
                 Arc::from(self.dispatch.ports.admission.enqueue(work));
             let mut admitted = ticket.admitted();
             let outcome = tokio::select! {
+                biased;
                 () = cancel.cancelled() => return Err("The tool call was canceled.".into()),
                 outcome = admitted.wait_for(Option::is_some) => *outcome?,
             };
+            if cancel.is_cancelled() {
+                return Err("The tool call was canceled.".into());
+            }
             if outcome != Some(AdmissionOutcome::Admitted) {
                 return Err("The tool left the memory queue.".into());
             }

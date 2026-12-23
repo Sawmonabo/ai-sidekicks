@@ -399,10 +399,10 @@ impl StepDispatch {
             // to tell.
             GateWaitEnd::ReportsClosed => return,
         };
+        drop(ticket);
         drop(context);
         self.report(&step, &cancel, StepReportKind::Settled(settlement))
             .await;
-        drop(ticket);
     }
 
     /// Drives the admitted step `ready`, its inputs already cut for execute-once, to its
@@ -447,7 +447,25 @@ impl StepDispatch {
             permission_level: None,
             pin_hash: None,
         };
-        if !ready.is_continuing && !self.report(&step, cancel, started).await {
+        if !ready.is_continuing {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                sent = self.report(&step, cancel, started) => {
+                    if !sent {
+                        return;
+                    }
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            drop(context);
+            let canceled = StepSettlement::Canceled {
+                hold_started_at: None,
+                cancellation_reason: None,
+            };
+            self.report(&step, cancel, StepReportKind::Settled(canceled))
+                .await;
             return;
         }
         if let Some(settlement) = self.run_executor(node, kind, &context, ready.inputs).await {

@@ -6,14 +6,15 @@ use std::cell::Cell;
 use std::io::{BufReader, Seek as _, Write as _};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::wsl::{self, Request, read_bytes};
 use rquickjs::{Array, CatchResultExt as _, Context, Function, Runtime, Value};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
+use sidekicks_contracts::workflow::definition::item::{
+    WorkflowItem, WorkflowPairedItems, WorkflowStepError,
+};
 use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepThreadFailedDetails, WorkflowStepThreadFailedReason,
 };
@@ -25,12 +26,14 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{checked_output, failed};
+use crate::kinds::rows::value_bytes;
 use crate::kinds::step_context::{
     STEP_LOG_LINE_BYTE_CAP, STEP_LOG_LINE_CAP, StepContext, step_timed_out,
 };
 use crate::kinds::{StepFailure, coded_step_error};
 use crate::packages::QUICK_THREAD_BYTES;
 use crate::secrets::redaction::RunRedaction;
+use crate::wsl::{self, Request, read_bytes};
 
 mod peak;
 
@@ -88,16 +91,77 @@ impl Output {
         Ok(Self::File(file, text.len()))
     }
 
-    fn read(self) -> Result<Vec<WorkflowItem>, StepFailure> {
-        let decoded = match self {
-            Self::Inline(text) => serde_json::from_str(&text),
-            Self::File(mut file, _) => {
+    fn read(self) -> Result<(Vec<WorkflowItem>, usize), StepFailure> {
+        let (decoded, text_bytes) = match self {
+            Self::Inline(text) => (serde_json::from_str(&text), text.len()),
+            Self::File(mut file, size) => {
                 let result = serde_json::from_reader(BufReader::new(file.as_file_mut()));
                 file.close().map_err(failed)?;
-                result
+                (result, size)
             }
         };
-        checked_output(decoded)
+        let items = checked_output(decoded)?;
+        let retained = if items.is_empty() {
+            0
+        } else {
+            items.iter().map(item_bytes).sum::<usize>().max(text_bytes)
+        };
+        Ok((items, retained))
+    }
+}
+
+// Count nested allocations on the decoder's thread. Compact JSON can represent an entire
+// array of numbers in a fraction of the space needed by its decoded values.
+fn item_bytes(item: &WorkflowItem) -> usize {
+    let inline = size_of::<WorkflowItem>() - size_of::<serde_json::Value>();
+    let mut bytes = inline + value_bytes(&item.json.0);
+    if let Some(WorkflowPairedItems::Many(links)) = &item.paired_item {
+        bytes += std::mem::size_of_val(links.as_slice());
+    }
+    if let Some(binary) = &item.binary {
+        for (name, file) in binary.as_map() {
+            bytes += size_of::<String>()
+                + name.len()
+                + std::mem::size_of_val(file)
+                + file.mime_type.as_str().len()
+                + file.file_name.as_str().len();
+        }
+    }
+    if let Some(error) = &item.error {
+        let message = match error {
+            WorkflowStepError::Uncoded(error) => &error.message,
+            WorkflowStepError::AgentResolution(error) => &error.message,
+            WorkflowStepError::Coded(error) => {
+                if let Some(details) = &error.details {
+                    for (key, value) in details.as_map() {
+                        bytes += size_of::<String>() + key.len() + value_bytes(&value.0);
+                    }
+                }
+                &error.message
+            }
+        };
+        bytes += message.as_str().len();
+    }
+    bytes
+}
+
+/// Keeps earlier results and room for the next call on the step's original reservation.
+/// A running step must never wait for itself to release memory.
+pub(crate) fn retain_output(context: &StepContext, size: usize, reserved: u64) {
+    let Some(ticket) = &context.admission else {
+        return;
+    };
+    if size == 0 {
+        return;
+    }
+    let bytes = u64::try_from(size).expect("a buffer length fits in 64 bits");
+    let retained = &context.quick_output_bytes;
+    let total = retained.load(Ordering::Relaxed).saturating_add(bytes);
+    retained.store(total, Ordering::Relaxed);
+    if context.has_next_item.load(Ordering::Relaxed) {
+        ticket.reserve_quick_output(total.saturating_add(reserved));
+    } else if bytes > reserved {
+        ticket.reserve_quick_output(total);
     }
 }
 
@@ -135,22 +199,11 @@ pub(super) async fn run(
         ticket.observe_peak_bytes(result.peak).map_err(failed)?;
     }
     let output = result.output?;
-    let size = match &output {
-        Output::Inline(text) => text.len(),
-        Output::File(_, size) => *size,
-    };
-    let items = tokio::task::spawn_blocking(move || output.read())
+    let (items, size) = tokio::task::spawn_blocking(move || output.read())
         .await
         .map_err(failed)??;
-    record_output(context, &items, size, budget);
+    retain_output(context, size, budget);
     Ok(items)
-}
-
-fn record_output(context: &StepContext, items: &[WorkflowItem], size: usize, budget: u64) {
-    if !items.is_empty() {
-        // For many small items the decoded records alone can outweigh the compact JSON.
-        context.retain_quick_output(size.max(std::mem::size_of_val(items)), budget);
-    }
 }
 
 async fn on_thread(step: QuickStep) -> Result<ResultAndLog, StepFailure> {
@@ -214,12 +267,12 @@ async fn run_in(
                 let size = output.map_err(StepFailure::Failed)?;
                 let bytes = read_bytes(stream, size).await.map_err(failed)?;
                 let redaction = Arc::clone(&context.redaction);
-                let items = tokio::task::spawn_blocking(move || {
+                let (items, retained) = tokio::task::spawn_blocking(move || {
                     Output::from_json(String::from_utf8(bytes).map_err(failed)?, &redaction)?.read()
                 })
                 .await
                 .map_err(failed)??;
-                record_output(context, &items, size, budget);
+                retain_output(context, retained, budget);
                 return Ok(items);
             }
         }

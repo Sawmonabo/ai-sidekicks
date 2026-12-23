@@ -48,13 +48,7 @@ pub(crate) async fn wait_at_gate(
     let decided = *admission.borrow_and_update();
     match decided {
         Some(AdmissionOutcome::Admitted) => {
-            let admitted = StepReportKind::Admitted {
-                hold_started_at: None,
-            };
-            return match send(reports, &step, WireInstant::now(), admitted).await {
-                Ok(()) => GateWaitEnd::Admitted,
-                Err(ReportsClosed) => GateWaitEnd::ReportsClosed,
-            };
+            return send_admitted(reports, &step, None, cancel).await;
         }
         Some(AdmissionOutcome::Withdrawn) => {
             return GateWaitEnd::Withdrawn {
@@ -91,13 +85,7 @@ pub(crate) async fn wait_at_gate(
                 let outcome = *admission.borrow_and_update();
                 match outcome {
                     Some(AdmissionOutcome::Admitted) => {
-                        let admitted = StepReportKind::Admitted {
-                            hold_started_at: Some(hold_started_at),
-                        };
-                        return match send(reports, &step, WireInstant::now(), admitted).await {
-                            Ok(()) => GateWaitEnd::Admitted,
-                            Err(ReportsClosed) => GateWaitEnd::ReportsClosed,
-                        };
+                        return send_admitted(reports, &step, Some(hold_started_at), cancel).await;
                     }
                     Some(AdmissionOutcome::Withdrawn) => {
                         return GateWaitEnd::Withdrawn { hold_started_at: Some(hold_started_at) };
@@ -114,6 +102,26 @@ pub(crate) async fn wait_at_gate(
                 let next = repeat.deadline() + MEMORY_WAIT_REPEAT;
                 repeat.as_mut().reset(next);
             }
+        }
+    }
+}
+
+// A canceled step can give up its reservation even while the tick's channel is full.
+async fn send_admitted(
+    reports: &mpsc::Sender<StepReport>,
+    step: &WorkflowStepKey,
+    hold_started_at: Option<WireInstant>,
+    cancel: &CancellationToken,
+) -> GateWaitEnd {
+    let admitted = StepReportKind::Admitted {
+        hold_started_at: hold_started_at.clone(),
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => GateWaitEnd::Canceled { hold_started_at },
+        sent = send(reports, step, WireInstant::now(), admitted) => match sent {
+            Ok(()) => GateWaitEnd::Admitted,
+            Err(ReportsClosed) => GateWaitEnd::ReportsClosed,
         }
     }
 }

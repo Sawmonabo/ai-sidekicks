@@ -45,7 +45,8 @@ impl Rows {
     }
 }
 
-fn value_bytes(value: &Value) -> usize {
+/// Storage for a JSON value and its nested strings, fields and array elements.
+pub(super) fn value_bytes(value: &Value) -> usize {
     size_of::<Value>()
         + match value {
             Value::String(text) => text.len(),

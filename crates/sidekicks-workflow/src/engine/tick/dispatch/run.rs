@@ -12,6 +12,7 @@ use crate::engine::tick::node_settings::{
 };
 use crate::engine::tick::step_failure::{passed_on_outputs, step_retry};
 use crate::engine::tick::{StepReportKind, StepSettlement};
+use crate::kinds::code::quick;
 use crate::kinds::records::StepRecords;
 use crate::kinds::step_context::StepContext;
 use crate::kinds::{
@@ -139,12 +140,13 @@ pub(super) async fn execute(
     );
     let is_last_try = context.step.attempt.get() >= step_retry(node).max_tries;
     let main_input = main_inputs(&kind.spec, inputs).next().unwrap_or_default();
+    let item_count = main_input.len();
     let mut joined = Vec::new();
     for (call_index, item) in main_input.into_iter().enumerate() {
         if context.cancel.is_cancelled() {
             break;
         }
-        context.begin_item_call(call_index);
+        context.begin_item_call(call_index, item_count);
         let call_inputs = vec![vec![item]];
         // Kept only where a failing call may go on, since only then are its items passed on.
         let kept_inputs = (can_go_on && is_last_try).then(|| call_inputs.clone());
@@ -176,7 +178,7 @@ pub(super) async fn execute(
                 kind.executor.admission_need(node)
                 && let Some(error) = failure.error_mut()
             {
-                context.retain_quick_output(error_members(error).0.as_str().len(), output_bytes);
+                quick::retain_output(context, error_members(error).0.as_str().len(), output_bytes);
             }
             let outputs = passed_on_call_outputs(node, kind, failure, &call_inputs, call_index);
             append_item_outputs(&mut joined, outputs, call_index);
