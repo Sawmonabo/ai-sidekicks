@@ -17,6 +17,8 @@ import "./NotificationsList.css";
 /** What the notifications list draws from: the attention reading and how to open an entry. */
 export interface NotificationsListProps {
   readonly id?: string;
+  /** Widening a window restores its list alongside the still-focused conversation. */
+  readonly focusOnMount?: boolean;
   /** The projection read's result; the destination performs it and the session list shares it. */
   readonly reading: AttentionReading;
   /**
@@ -34,9 +36,11 @@ export function NotificationsList(props: NotificationsListProps): React.JSX.Elem
   const { reading } = props;
   const clock = useClock();
   const list = useRef<HTMLElement>(null);
+  const focusOnMount = useRef(props.focusOnMount !== false);
   const scroll = useDrawOverlayScrollbar(list);
   useAttentionSettlementAnnouncement(reading);
   useLayoutEffect(() => {
+    if (!focusOnMount.current) return;
     const element = list.current;
     (element?.querySelector("button") ?? element)?.focus({ preventScroll: true });
   }, []);

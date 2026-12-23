@@ -151,6 +151,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   const { windows } = props;
   const actions = useSessionViews();
   const layout = useWindowStore(frameStore, (state) => state.layout);
+  const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const detachedPane = useWindowStore(frameStore, (state) => state.detachedPane);
 
   const route = useWindowStore(frameStore, (state) => state.route);
@@ -215,6 +216,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     <SessionViewsContext
       value={{
         ...actions,
+        isFrameFolded,
         isCommandTarget: detachedPane
           ? windows.list()[0]?.store === frameStore
           : windows.commandWindow()?.store === frameStore,

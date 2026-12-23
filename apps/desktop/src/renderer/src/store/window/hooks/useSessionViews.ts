@@ -6,6 +6,7 @@ import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 /** Actions on the view containing this control, or the focused view for window chrome. */
 export interface SessionViewActions {
   readonly isFocused: boolean;
+  readonly isFrameFolded: boolean;
   readonly route?: ViewRoute;
   readonly routeWriteCount?: number;
   readonly isCommandTarget: boolean;
@@ -28,6 +29,7 @@ export interface SessionViewActions {
 /** A single screen without window management, such as an isolated pane. */
 export const SessionViewsContext: Context<SessionViewActions> = createContext<SessionViewActions>({
   isFocused: true,
+  isFrameFolded: false,
   isCommandTarget: true,
   canCloseView: false,
   titleGrip: () => undefined,

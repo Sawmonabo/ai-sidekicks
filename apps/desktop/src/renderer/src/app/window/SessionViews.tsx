@@ -13,6 +13,7 @@ import { routeSessionId } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type ScreenContext } from "#renderer/registries/screens/context.js";
 import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
+import { isScreenBehindList } from "#renderer/store/window/store.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import {
   SessionViewsContext,
@@ -35,6 +36,7 @@ export function SessionViews({
   readonly windows: WindowStores;
 }): React.JSX.Element {
   const { frameStore } = context;
+  const isBehindList = useWindowStore(frameStore, isScreenBehindList);
   const { views, focused } = useWindowStore(frameStore, (state) => state.layout);
   const announce = useAnnounce();
   const clock = useClock();
@@ -74,7 +76,7 @@ export function SessionViews({
           index={index}
           context={context}
           windows={windows}
-          isFocused={index === focused}
+          isFocused={!isBehindList && index === focused}
           hasNeighbor={index < views.length - 1}
           register={reorder.itemRef(view.id)}
           grip={drag.native ? drag.handle(view) : reorder.handleRef(view.id)}

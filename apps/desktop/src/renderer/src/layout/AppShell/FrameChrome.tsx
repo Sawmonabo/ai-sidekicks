@@ -10,6 +10,8 @@
 // This is separate from `AppFrame.tsx` because the announcement hook below must run under the
 // announcer provider that `AppFrame` mounts.
 
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { type WindowBanner } from "#renderer/store/window/store.js";
@@ -44,6 +46,9 @@ export interface FrameChromeProps {
   readonly toasts?: React.ReactNode;
   /** What the sessions track holds; with nothing, the track is closed and zero wide. */
   readonly sessionsTrack?: React.ReactNode;
+  /** A single column showing a conversation keeps the sessions list mounted behind it. */
+  readonly isSessionDetail?: boolean;
+  readonly onFoldChange?: (isFolded: boolean) => void;
   /** The window's smallest size, in CSS px, reported on first layout and on every change. */
   readonly onWindowFloorChange: (floor: WindowSize) => void;
 }
@@ -56,13 +61,14 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
     isEnabled: !isViewRoute(props.route),
   });
   const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
-  const floorRef = useReportWindowFloor(props.onWindowFloorChange);
+  const floorRef = useReportWindowFloor(props.onWindowFloorChange, props.onFoldChange);
   const clock = useClock();
   return (
     <div
       ref={sessionsTrack.frameRef}
       className="meridian-frame"
       data-sessions-track={sessionsTrack.state}
+      data-session-detail={props.isSessionDetail || undefined}
       onTransitionEnd={sessionsTrack.onTransitionEnd}
       onTransitionCancel={sessionsTrack.onTransitionEnd}
     >
@@ -70,13 +76,26 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
         <NavigationRail {...props.rail} />
         {sessionsTrack.content === undefined ? null : (
           // Inert while closing: content on its way out takes no focus and no press.
-          <div className="meridian-frame__sessions-track" inert={sessionsTrack.state === "closing"}>
+          <div
+            className="meridian-frame__sessions-track"
+            inert={sessionsTrack.state === "closing" || props.isSessionDetail === true}
+          >
             <ErrorBoundary regionName="sessions" clock={clock}>
               {sessionsTrack.content}
             </ErrorBoundary>
           </div>
         )}
         <div className="meridian-frame__column">
+          {props.isSessionDetail ? (
+            <button
+              type="button"
+              className="meridian-frame__back meridian-clickable-word"
+              aria-label="Back to sessions"
+              onClick={props.rail.sessionsList.onToggle}
+            >
+              <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> Sessions
+            </button>
+          ) : null}
           {props.banners.length === 0 ? null : (
             <div className="meridian-frame__banners">
               {props.banners.map((banner) => (

@@ -10,6 +10,8 @@ import { useId, useLayoutEffect, useRef } from "react";
 import { Toast } from "#renderer/components/Toast/Toast.js";
 import { ToastStack } from "#renderer/components/Toast/ToastStack.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { isScreenBehindList } from "#renderer/store/window/store.js";
+import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { railDestinationFor } from "#renderer/routing/readers.js";
@@ -72,6 +74,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   // A boolean, so a window with no card up re-renders on nothing.
   const isModalDialogOpen = useWindowStore(frameStore, (state) => state.isModalDialogOpen);
   const sessionsTrackList = useWindowStore(frameStore, (state) => state.sessionsTrackList);
+  const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
+  const isBehindList = useWindowStore(frameStore, isScreenBehindList);
+  const isSessionDetail = isFrameFolded && !isBehindList && isViewRoute(route);
   const toasts = useWindowStore(frameStore, (state) => state.toasts);
   const isWindowFocused = useWindowStore(frameStore, (state) => state.isWindowFocused);
   useMarkAttentionSeen(
@@ -79,7 +84,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     frameStore,
     route,
     reading,
-    isWindowFocused && !props.isUnderBootCover && !palette.open && !isModalDialogOpen,
+    isWindowFocused &&
+      !isBehindList &&
+      !props.isUnderBootCover &&
+      !palette.open &&
+      !isModalDialogOpen,
   );
   const clock = useClock();
   const sessionsListId = useId();
@@ -89,10 +98,12 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const sessionsButton = useRef<HTMLButtonElement>(null);
   const notificationsButton = useRef<HTMLButtonElement>(null);
   const previousList = useRef(sessionsTrackList);
+  const wasFolded = useRef(isFrameFolded);
   const previousRoute = useRef(route);
   useLayoutEffect(() => {
     // A destination change gives focus to the new screen. Only an explicit close returns it.
     if (
+      !isSessionDetail &&
       route === previousRoute.current &&
       sessionsTrackList === undefined &&
       previousList.current !== undefined
@@ -100,13 +111,16 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       const button = previousList.current === "sessions" ? sessionsButton : notificationsButton;
       button.current?.focus({ preventScroll: true });
     }
+    wasFolded.current = isFrameFolded;
     previousList.current = sessionsTrackList;
     previousRoute.current = route;
-  }, [route, sessionsTrackList]);
+  }, [route, sessionsTrackList, isSessionDetail, isFrameFolded]);
 
   return (
     <AppFrame
       route={route}
+      onFoldChange={(folded) => frameStore.setFrameFolded(folded)}
+      isSessionDetail={isSessionDetail}
       rail={{
         entries: RAIL_ENTRIES,
         settingsEntry: RAIL_SETTINGS_ENTRY,
@@ -139,13 +153,14 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         isUpdateStaged: props.isUpdateStaged,
       }}
       sessionsTrack={
-        sessionsTrackList === "sessions" ? (
+        sessionsTrackList === "sessions" || isSessionDetail ? (
           <section id={sessionsListId} aria-label="Sessions">
             {props.isUnderBootCover ? null : <SessionList {...context} />}
           </section>
         ) : sessionsTrackList === "notifications" ? (
           <NotificationsList
             id={notificationsListId}
+            focusOnMount={isFrameFolded || !wasFolded.current}
             reading={reading}
             onOpen={(route) => {
               frameStore.navigate(route);

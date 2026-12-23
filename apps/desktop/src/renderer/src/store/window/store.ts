@@ -98,6 +98,8 @@ export interface RouteMove {
    * step back raised on the move before keeps standing on the screen it moves to.
    */
   readonly carriesGoneSessionRaise?: boolean;
+  /** A draft acquiring a session id must leave a newer list or picker in front. */
+  readonly isDraftPromotion?: boolean;
 }
 
 /** A list the sessions track beside the rail can hold: the sessions list or the notifications. */
@@ -145,6 +147,8 @@ export interface WindowStoreState {
    * track never holds two lists at once.
    */
   readonly sessionsTrackList: SessionsTrackList | undefined;
+  /** In a folded window an open list covers the destination. */
+  readonly isFrameFolded: boolean;
   /** The list Escape restores while the New session picker is open. */
   readonly newSessionPicker: { readonly previousList: SessionsTrackList | undefined } | undefined;
   /**
@@ -196,6 +200,7 @@ export class WindowStore {
   #pressedControl: string | undefined = undefined;
   /** What named the route the window opened at, while it still shows it; a move clears it. */
   #openingCause: WindowOpeningCause | undefined;
+  #listBeforeFold: SessionsTrackList | undefined;
   #nextToastId = 1;
   /** The keys of every toast this window has raised, so none is raised twice. */
   readonly #raisedToastKeys = new Set<string>();
@@ -228,6 +233,7 @@ export class WindowStore {
       isModalDialogOpen: false,
       banners: [],
       toasts: [],
+      isFrameFolded: false,
       sessionsTrackList: initialRoute.kind === "sessions" ? "sessions" : undefined,
       newSessionPicker: undefined,
       isWindowFocused: documentReportsWindowFocus(options.ownerDocument ?? document),
@@ -269,7 +275,7 @@ export class WindowStore {
   public promoteDraft(draftId: string, sessionId: string): void {
     const { layout, route } = this.getState();
     if (route.kind === "draft" && route.draftId === draftId) {
-      this.replaceRoute({ kind: "session", sessionId });
+      this.#moveTo({ kind: "session", sessionId }, "replace", { isDraftPromotion: true });
       return;
     }
     const index = layout.views.findIndex(
@@ -293,7 +299,7 @@ export class WindowStore {
       routeWriteCount: this.getState().routeWriteCount + 1,
       routeHistoryWrite: "replace",
       lastOpenedSessionId: routeSessionId(view.route),
-      newSessionPicker: undefined,
+      ...this.#trackForDestination(view.route),
     });
   }
 
@@ -307,7 +313,7 @@ export class WindowStore {
       routeWriteCount: this.getState().routeWriteCount + 1,
       routeHistoryWrite: "replace",
       lastOpenedSessionId: routeSessionId(view.route),
-      newSessionPicker: undefined,
+      ...this.#trackForDestination(view.route),
     });
   }
 
@@ -586,6 +592,21 @@ export class WindowStore {
     this.#store.setState({ toasts: toasts.filter((toast) => toast.id !== toastId) });
   }
 
+  /** Folding keeps the deepest view in front. Widening restores its companion list. */
+  public setFrameFolded(isFrameFolded: boolean): void {
+    const state = this.getState();
+    if (state.isFrameFolded === isFrameFolded) return;
+    let list = state.sessionsTrackList;
+    if (isFrameFolded) {
+      this.#listBeforeFold = list;
+      if (isViewRoute(state.route) && state.newSessionPicker === undefined) list = undefined;
+    } else {
+      if (isViewRoute(state.route)) list ??= this.#listBeforeFold;
+      this.#listBeforeFold = undefined;
+    }
+    this.#store.setState({ isFrameFolded, sessionsTrackList: list });
+  }
+
   /**
    * Open `list` in the sessions track, in place of the other list, or close the track while it
    * holds `list`.
@@ -639,6 +660,21 @@ export class WindowStore {
     );
   }
 
+  #trackForDestination(
+    route: AppRoute,
+  ): Pick<WindowStoreState, "sessionsTrackList" | "newSessionPicker"> {
+    const state = this.getState();
+    const destination = railDestinationFor(route);
+    const leavesList =
+      destination !== "sessions" && destination !== railDestinationFor(state.route);
+    if (leavesList) this.#listBeforeFold = undefined;
+    const showDestination = state.isFrameFolded && route.kind !== "sessions";
+    return {
+      sessionsTrackList: leavesList || showDestination ? undefined : state.sessionsTrackList,
+      newSessionPicker: undefined,
+    };
+  }
+
   /**
    * The one route writer, so the retained session, the route shown before and the write count
    * cannot be left behind by any move. A route that names no session leaves the retained one alone.
@@ -658,8 +694,6 @@ export class WindowStore {
       this.#pressedControl = move.pressedControl;
       this.#openingCause = undefined;
     }
-    const destination = railDestinationFor(route);
-    const leavesList = destination !== "sessions" && destination !== railDestinationFor(shown);
     const nextWriteCount =
       isMove || routeHistoryWrite === "push" ? routeWriteCount + 1 : routeWriteCount;
     const isRaiseCarried =
@@ -669,14 +703,18 @@ export class WindowStore {
       layout: showRoute(layout, route),
       routeHistoryWrite,
       routeWriteCount: nextWriteCount,
-      ...(leavesList ? { sessionsTrackList: undefined } : {}),
-      newSessionPicker: undefined,
+      ...(move.isDraftPromotion ? {} : this.#trackForDestination(route)),
       lastOpenedSessionId: routeSessionId(route) ?? lastOpenedSessionId,
       ...(isRaiseCarried
         ? { goneSessionRaise: { ...goneSessionRaise, standsAt: nextWriteCount } }
         : {}),
     });
   }
+}
+
+/** A list replaces the destination only while the window is folded. */
+export function isScreenBehindList(state: WindowStoreState): boolean {
+  return state.isFrameFolded && state.sessionsTrackList !== undefined;
 }
 
 /**

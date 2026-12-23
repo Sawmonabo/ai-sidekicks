@@ -44,10 +44,28 @@
     grid-template-columns: var(--meridian-frame-rail-track) var(--meridian-track-available) 0;
   }
 
-  .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="open"])
-    .meridian-frame__column {
+  .meridian-frame:not([data-session-detail]):is(
+      [data-sessions-track="opening"],
+      [data-sessions-track="open"]
+    )
+    .meridian-frame__column,
+  .meridian-frame[data-session-detail] :is(.meridian-rail, .meridian-frame__sessions-track) {
     display: none;
   }
+
+  .meridian-frame[data-session-detail][data-sessions-track] {
+    grid-template-columns: 0 0 minmax(0, 1fr);
+    transition: none;
+  }
+}
+
+.meridian-frame__back {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  align-self: flex-start;
+  margin: var(--meridian-space-2) var(--meridian-space-3);
+  margin-inline-start: calc(env(titlebar-area-x, 0px) + var(--meridian-space-3));
 }
 
 /* The grid itself moves, so the screen column slides over as the sessions track opens or closes.

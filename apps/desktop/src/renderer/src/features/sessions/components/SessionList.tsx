@@ -41,6 +41,7 @@ export function SessionList(
 ): React.JSX.Element {
   const { bridge, frameStore } = props;
   const current = useWindowStore(frameStore, (state) => routeSessionId(state.route));
+  const wasFolded = useRef(frameStore.getState().isFrameFolded);
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
   const positions = useSessionPositions(isOpen);
   const { directory, recheckDirectory } = useAttention();
@@ -82,7 +83,10 @@ export function SessionList(
     [cancelOpen, clock, destinations],
   );
   useLayoutEffect(() => {
-    if (isOpen && edit === undefined && frameStore.getState().newSessionPicker === undefined) {
+    const { isFrameFolded, newSessionPicker } = frameStore.getState();
+    const widened = wasFolded.current && !isFrameFolded;
+    wasFolded.current = isFrameFolded;
+    if (isOpen && !widened && edit === undefined && newSessionPicker === undefined) {
       search.current?.focus({ preventScroll: true });
     }
   }, [frameStore, isOpen, edit]);

@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
@@ -10,6 +11,7 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { NEW_SESSION_COMMAND } from "#renderer/registries/commands/groups.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { useOpenFolder } from "#renderer/services/daemon/hooks/useOpenFolder.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { CloneRepositoryForm } from "../../clone/components/CloneRepositoryForm.js";
 import type { NewSessionControlProps } from "../control-contract.js";
@@ -26,6 +28,7 @@ export function NewSessionChoices(
   },
 ): React.JSX.Element {
   const { destinations, recentProjects } = props;
+  const clock = useClock();
   const isStart = recentProjects === undefined;
   const [isCloning, setCloning] = useState(false);
   const cloneButton = useRef<HTMLButtonElement>(null);
@@ -48,7 +51,7 @@ export function NewSessionChoices(
   const wasCloning = useRef(false);
   useLayoutEffect(() => {
     if (wasCloning.current && !isCloning) {
-      cloneButton.current?.focus({ preventScroll: true });
+      cloneButton.current?.focus();
     }
     wasCloning.current = isCloning;
   }, [isCloning]);
@@ -112,6 +115,7 @@ export function NewSessionChoices(
         <Glyph name="workspace" size={GLYPH_SIZE_CHROME} />
         Open folder…
       </button>
+      {folder.isBusy ? <LoadingNotice clock={clock} title="Opening folder…" /> : null}
       {folder.picked === undefined ? null : (
         <AttachConfirm
           title={folder.picked.name}

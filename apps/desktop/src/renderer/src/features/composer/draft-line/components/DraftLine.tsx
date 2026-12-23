@@ -107,7 +107,7 @@ export function MessageLine(
 
   // Lets a view elsewhere in the window ask for the caret. The ask carries nothing, and one
   // arriving while no composer is mounted reaches nobody.
-  const { isCommandTarget, isFocused } = useSessionViews();
+  const { isCommandTarget, isFocused, isFrameFolded } = useSessionViews();
   useEffect(
     () =>
       isCommandTarget
@@ -117,24 +117,23 @@ export function MessageLine(
         : undefined,
     [isCommandTarget],
   );
-  // Entering the session puts the caret here, once: a session come back to has claimed it already.
-  // Claimed at mount only, so a store handed to a line already drawn never pulls the caret
-  // mid-session, and taken only while no field outside the composer takes typing, so a line
-  // mounted again after its first mount failed leaves the caret with the shell that has it.
-  const wasFocused = useRef(isFocused);
+  // Claim entry once. Revealing a mounted conversation restores typing only if the
+  // previous control disappeared, so another editor or a terminal keeps its focus.
+  const wasFocused = useRef<boolean | undefined>(undefined);
   const entryCaretAtMount = useRef(props.sessionStore?.entryCaret);
   const rowRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
+    const previous = wasFocused.current;
+    wasFocused.current = isFocused;
     const row = rowRef.current;
-    if (
-      wasFocused.current &&
-      entryCaretAtMount.current?.claim() !== false &&
-      row !== null &&
-      isCaretFreeFor(row)
-    ) {
-      lineRef.current?.focus();
-    }
-  }, []);
+    if (!isFocused || row === null || (previous === true && !isFrameFolded)) return;
+    const { activeElement, body } = row.ownerDocument;
+    const takeFocus =
+      previous === undefined
+        ? entryCaretAtMount.current?.claim() !== false && isCaretFreeFor(row)
+        : activeElement === body || activeElement?.closest("[inert]") != null;
+    if (takeFocus) lineRef.current?.focus();
+  }, [isFocused, isFrameFolded]);
 
   return (
     <div ref={rowRef} className="meridian-composer__send">

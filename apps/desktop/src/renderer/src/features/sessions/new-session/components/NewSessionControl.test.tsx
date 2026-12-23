@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { FilePathRef, PickedFolder } from "#shared/preload-api.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
@@ -17,7 +18,7 @@ function mount(
   answer: Parameters<typeof bridgeAnswering>[0],
   choose: () => Promise<PickedFolder | null>,
 ) {
-  const { bridge, calls } = bridgeAnswering(answer);
+  const { bridge, calls, engine } = bridgeAnswering(answer);
   const frameStore = new WindowStore({ initialRoute: { kind: "workflows", tab: "runs" } });
   const openDraft = vi.fn();
   const openSession = vi.fn();
@@ -29,14 +30,16 @@ function mount(
     },
   };
   render(
-    <LiveAnnouncerProvider>
-      <NewSessionControl
-        bridge={picking}
-        frameStore={frameStore}
-        recentProjects={[{ ...PROJECT, folderPath: "/dev/Web", vcsType: "git" }]}
-        destinations={{ openSession, openDraft, openClone: vi.fn() }}
-      />
-    </LiveAnnouncerProvider>,
+    <PlatformBridgeProvider bridge={picking} clock={engine.clock}>
+      <LiveAnnouncerProvider clock={engine.clock}>
+        <NewSessionControl
+          bridge={picking}
+          frameStore={frameStore}
+          recentProjects={[{ ...PROJECT, folderPath: "/dev/Web", vcsType: "git" }]}
+          destinations={{ openSession, openDraft, openClone: vi.fn() }}
+        />
+      </LiveAnnouncerProvider>
+    </PlatformBridgeProvider>,
   );
   return { frameStore, calls, openDraft, openSession };
 }
