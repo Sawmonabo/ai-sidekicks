@@ -113,6 +113,9 @@ export const BRANCH_NAME_TITLE_PLACEHOLDER = "{title}" as const;
 /** Every [`EmailDigestPeriod`], shortest first. */
 export const EMAIL_DIGEST_PERIODS = ["hour", "fourHours", "day"] as const;
 
+/** How the app handles commands an agent sends to a shared terminal. */
+export const SHARED_SHELL_MODES = ["byLevel", "ask", "disabled"] as const;
+
 /** Every [`VoiceMode`]. */
 export const VOICE_MODES = ["hold", "tap"] as const;
 
@@ -127,6 +130,29 @@ export const MACHINE_SETTINGS_DEFAULTS: Readonly<MachineSettings> = {
   providerSettings: {},
   providerCommandPaths: {},
   providerKnobs: {},
+  commandApprovals: {
+    git: {
+      push: true,
+      branch: true,
+      reset: true,
+      checkout: true,
+      switch: true,
+      restore: true,
+      clean: true,
+      stash: true,
+      worktree: true,
+      reflog: true,
+      gc: true,
+      prune: true,
+      updateRef: true,
+      rebase: false,
+      amend: false,
+    },
+    sharedShell: "byLevel",
+    yoloConfirmRemovals: true,
+    yoloConfirmUnknown: true,
+    yoloConfirmGit: false,
+  },
   commitTextModel: null,
   defaultCheckout: "provisionedWorktree",
   newSessionCarriesLastModel: true,
@@ -215,6 +241,10 @@ export type BranchNamePattern = string;
  */
 export type ProviderRowValue = [ProviderPlaceSwitch, ...ProviderPlaceSwitch[]] | (string | null);
 /**
+ * How agents may send commands to a shared terminal. A sandboxed run stays inside its sandbox.
+ */
+export type SharedShellMode = "byLevel" | "ask" | "disabled";
+/**
  * One change to the file: exactly one top-level member, with its whole value. A group such as
  * `notifications` is written whole, so a change to one of its switches carries the group as the
  * page last read it with that switch moved. A pattern's `{title}` rule is the service's coded
@@ -229,6 +259,9 @@ export type MachineSettingsChange =
     }
   | {
       editorId: string | null;
+    }
+  | {
+      commandApprovals: CommandApprovalSettings;
     }
   | {
       commitTextModel: CommitTextModel | null;
@@ -339,8 +372,8 @@ export interface NotificationKindSwitches {
 }
 /**
  * The email digest's settings other than its password, which the service seals in the keychain.
- * A field left unset is `null`; `userName` unset means the address itself, and `mailServer` and
- * `port` unset mean the mail library's own entry for the address's domain.
+ * Only an unknown domain uses the typed server, port and user name. A null user name means the
+ * address itself.
  */
 export interface EmailDigestSettings {
   /**
@@ -514,6 +547,97 @@ export interface ProviderKnobs {
   autoCompactPercent?: number;
 }
 /**
+ * Git operations that require one-time approval when the provider asks.
+ * Turning a switch off lets the normal rules apply without granting permission.
+ */
+export interface GitApprovalSettings {
+  /**
+   * Forced pushes, including `--force-with-lease`, and remote deletions.
+   */
+  push: boolean;
+  /**
+   * Forced branch deletion.
+   */
+  branch: boolean;
+  /**
+   * `reset --hard`.
+   */
+  reset: boolean;
+  /**
+   * Forced checkout or checkout of paths.
+   */
+  checkout: boolean;
+  /**
+   * `switch --force`.
+   */
+  switch: boolean;
+  /**
+   * Restore files in the worktree.
+   */
+  restore: boolean;
+  /**
+   * Forced removal of untracked files.
+   */
+  clean: boolean;
+  /**
+   * `stash drop` and `stash clear`.
+   */
+  stash: boolean;
+  /**
+   * Forced worktree removal.
+   */
+  worktree: boolean;
+  /**
+   * Reflog deletion and expiration.
+   */
+  reflog: boolean;
+  /**
+   * `gc --prune=now`.
+   */
+  gc: boolean;
+  /**
+   * `prune`.
+   */
+  prune: boolean;
+  /**
+   * `update-ref -d`.
+   */
+  updateRef: boolean;
+  /**
+   * `rebase`.
+   */
+  rebase: boolean;
+  /**
+   * `commit --amend`.
+   */
+  amend: boolean;
+}
+/**
+ * When the app asks about commands. Provider and organization policies still apply.
+ */
+export interface CommandApprovalSettings {
+  /**
+   * Which Git operations require one-time approval instead of a remembered allow.
+   */
+  git: GitApprovalSettings;
+  /**
+   * Access to shared terminals for agent commands.
+   */
+  sharedShell: SharedShellMode;
+  /**
+   * Ask before removal commands in a shared terminal at YOLO.
+   */
+  yoloConfirmRemovals: boolean;
+  /**
+   * Ask about commands the app cannot classify in a shared terminal at YOLO.
+   */
+  yoloConfirmUnknown: boolean;
+  /**
+   * Ask about the selected Git operations in shared terminals and workflows at YOLO.
+   */
+  yoloConfirmGit: boolean;
+}
+/**
  * Every value the machine's settings file holds; its check refuses two entries for one place in
  * a provider's command paths or a declared switch row.
  */
@@ -559,6 +683,10 @@ export interface MachineSettings {
   providerKnobs: {
     [k: string]: ProviderKnobs | undefined;
   };
+  /**
+   * When the app asks for one-time approval of a command, across providers.
+   */
+  commandApprovals: CommandApprovalSettings;
   /**
    * `Commit and pull request text`; `null` is `Automatic`, the session's provider and its
    * lowest-priced model.
@@ -682,11 +810,13 @@ export interface MachineSettingsUpdateResponse {
 export {
   validateBackupSettings,
   validateBranchNamePattern,
+  validateCommandApprovalSettings,
   validateCommitTextModel,
   validateEmailAddress,
   validateEmailDigestPeriod,
   validateEmailDigestSettings,
   validateEnvironmentRow,
+  validateGitApprovalSettings,
   validateLastLeadModel,
   validateMachineSettings,
   validateMachineSettingsChange,
@@ -695,6 +825,7 @@ export {
   validateProviderCommandPath,
   validateProviderKnobs,
   validateProviderRowValue,
+  validateSharedShellMode,
   validateVoiceMode,
   validateVoiceSettings,
   validateWebAddressSettings,

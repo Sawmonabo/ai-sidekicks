@@ -9,6 +9,8 @@
  */
 export const REFUSAL_CODE_CATEGORIES = {
   "account.alreadySignedIn": "failedPrecondition",
+  "account.chain.alreadyOpen": "failedPrecondition",
+  "account.notSignedIn": "failedPrecondition",
   "account.passkey.challengeInvalid": "invalidArgument",
   "account.passkey.verificationFailed": "invalidArgument",
   "account.relay.addressInvalid": "invalidArgument",
@@ -54,6 +56,8 @@ export const REFUSAL_CODE_CATEGORIES = {
   "artifact.notFound": "notFound",
   "artifact.tooLarge": "resourceExhausted",
   "attention.delivery.notConfigured": "failedPrecondition",
+  "attention.delivery.signInFailed": "unavailable",
+  "attention.delivery.signInUnsupported": "unimplemented",
   "attention.delivery.storeUnavailable": "unavailable",
   "attention.webAddress.notAnAddress": "invalidArgument",
   "auth.callerRefused": "permissionDenied",
@@ -93,6 +97,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "daemon.repairing": "unavailable",
   "daemon.writeRefused": "unavailable",
   "device.statement.notFound": "notFound",
+  "device.statement.refused": "invalidArgument",
   "git.action.unavailable": "failedPrecondition",
   "git.generateFailed": "unavailable",
   "git.generateRefused": "failedPrecondition",
@@ -240,7 +245,6 @@ export const REFUSAL_CODE_CATEGORIES = {
   "skill.writeRefused": "failedPrecondition",
   "system.internalError": "internal",
   "system.maintenance": "unavailable",
-  "terminal.backendUnavailable": "unavailable",
   "terminal.chatUnsupported": "failedPrecondition",
   "terminal.control.heldByOther": "failedPrecondition",
   "terminal.control.notHeld": "failedPrecondition",
@@ -315,6 +319,8 @@ export const REFUSAL_CODE_CATEGORIES = {
 /** Every refusal code a daemon method or a control plane route answers with. */
 export type RefusalCode =
   | "account.alreadySignedIn"
+  | "account.chain.alreadyOpen"
+  | "account.notSignedIn"
   | "account.passkey.challengeInvalid"
   | "account.passkey.verificationFailed"
   | "account.relay.addressInvalid"
@@ -360,6 +366,8 @@ export type RefusalCode =
   | "artifact.notFound"
   | "artifact.tooLarge"
   | "attention.delivery.notConfigured"
+  | "attention.delivery.signInFailed"
+  | "attention.delivery.signInUnsupported"
   | "attention.delivery.storeUnavailable"
   | "attention.webAddress.notAnAddress"
   | "auth.callerRefused"
@@ -399,6 +407,7 @@ export type RefusalCode =
   | "daemon.repairing"
   | "daemon.writeRefused"
   | "device.statement.notFound"
+  | "device.statement.refused"
   | "git.action.unavailable"
   | "git.generateFailed"
   | "git.generateRefused"
@@ -546,7 +555,6 @@ export type RefusalCode =
   | "skill.writeRefused"
   | "system.internalError"
   | "system.maintenance"
-  | "terminal.backendUnavailable"
   | "terminal.chatUnsupported"
   | "terminal.control.heldByOther"
   | "terminal.control.notHeld"

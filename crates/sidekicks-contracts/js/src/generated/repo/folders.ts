@@ -178,6 +178,34 @@ export type MachineFolderListResponse =
       entries: MachineFolderTopEntry[];
     };
 /**
+ * An offered file in a session or a project folder in a distribution, even before a first run.
+ */
+export type MachineFolderNativePathRequest =
+  | {
+      /**
+       * The session that named the file.
+       */
+      sessionId: SessionId;
+      /**
+       * The file in the session's place.
+       */
+      path: string;
+      /**
+       * Recheck that an editor target from Review still belongs to this checkout.
+       */
+      review?: true;
+    }
+  | {
+      /**
+       * The distribution that holds the project.
+       */
+      place: WslPlace;
+      /**
+       * Its root in the distribution.
+       */
+      path: string;
+    };
+/**
  * Why a folder was refused `repoMount.outsideTrustEnvelope`.
  */
 export type RepoMountOutsideTrustEnvelopeReason = "outsideProject" | "worktreeRemoved";
@@ -249,19 +277,6 @@ export interface MachineFolderListEntry {
    * Whether it is a git repository.
    */
   isRepository: boolean;
-}
-/**
- * A file token's session and path, resolved by the service for opening a native application.
- */
-export interface MachineFolderNativePathRequest {
-  /**
-   * The session that named the file.
-   */
-  sessionId: SessionId;
-  /**
-   * The file in the session's place.
-   */
-  path: string;
 }
 /**
  * An editor's target inside a distribution.

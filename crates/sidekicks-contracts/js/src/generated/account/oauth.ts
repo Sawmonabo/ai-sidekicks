@@ -8,6 +8,7 @@ import type { ReleaseVersion } from "../release-manifest.js";
 import type { UserId } from "../session/id.js";
 import type { MachineAddedStatement, PasskeyPublicKey } from "../trust-statement.js";
 import type { Aaguid, AccessToken, AssertionResponse, RefreshToken } from "../webauthn/ceremony.js";
+import type { AccountSignInSource } from "./sign-in.js";
 
 /** The one client id the service sends and the control plane accepts. */
 export const OAUTH_CLIENT_ID = "sidekicks" as const;
@@ -56,6 +57,10 @@ export type OAuthErrorDescription =
  * proof, carrying the machine's own fields so the sign-in page can name it.
  */
 export interface OAuthPushedAuthorizationRequest {
+  /**
+   * The client where the person can paste the code.
+   */
+  started_from: AccountSignInSource;
   /**
    * `sidekicks`.
    */
@@ -214,11 +219,11 @@ export interface OAuthAuthorizationCodeResponse {
    */
   sidekicks_display_name: string;
   /**
-   * A new account's first passkey; absent for an account that existed.
+   * The first passkey proof while the chain has yet to open.
    */
   sidekicks_first_passkey?: OAuthFirstPasskey;
   /**
-   * A machine new to the account: its passkey-signed `machine.added`; absent otherwise.
+   * A joining machine or a replacement key, approved by a passkey.
    */
   sidekicks_machine_added?: MachineAddedStatement;
 }

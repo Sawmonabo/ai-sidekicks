@@ -51,7 +51,7 @@ export const WORKFLOW_RUN_PROVIDER_REQUIRED_CODE = "workflow.run.providerRequire
 export const WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE = "workflow.run.nodeKindUnavailable" as const;
 
 /**
- * A start of a version with edges naming main handles their nodes' kinds do not declare.
+ * A start of a version with undeclared main or tool handles.
  * Nothing runs.
  */
 export const WORKFLOW_RUN_HANDLE_UNDECLARED_CODE = "workflow.run.handleUndeclared" as const;
@@ -444,8 +444,7 @@ export interface WorkflowRunNodeKindUnavailableDetails {
   nodeIds: [WorkflowNodeId, ...WorkflowNodeId[]];
 }
 /**
- * The undeclared-handle refusal's details: each edge end naming a main handle its node's kind
- * does not declare, as a node and its handle at one index of the two lists.
+ * Each undeclared main or tool handle shares its index with its node in the two lists.
  */
 export interface WorkflowRunHandleUndeclaredDetails {
   /**

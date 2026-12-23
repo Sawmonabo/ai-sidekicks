@@ -4,9 +4,23 @@
 // Backups of what the person would lose with the disk: where they stand, starting one now, the events a run records, and each backup's manifest.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
+import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { DistroName } from "../place.js";
 import type { ReleaseVersion } from "../release-manifest.js";
+
+/** The default folder for backups inside the service's data folder. */
+export const BACKUP_DEFAULT_FOLDER_NAME = "backups" as const;
+
+/** Lists the configured backups or those in a chosen folder without opening the database. */
+export const DATABASE_BACKUPS_MODE = ["database", "backups"] as const;
+
+/** Restores one backup folder, or one id within a backups folder, with the service stopped. */
+export const DATABASE_RESTORE_MODE = ["database", "restore"] as const;
+
+/** The restore result for a part kept because its distribution is missing. */
+export const BACKUP_MISSING_DISTRIBUTION_MESSAGE =
+  "Restored, except {sessions} in {distro}, which is not on this computer." as const;
 
 /** The longest backup id or computer name accepted, in code points. */
 export const BACKUP_LABEL_MAX_LEN = 256 as const;
@@ -103,6 +117,19 @@ export interface BackupListEntry {
   computerName: string;
 }
 /**
+ * The backups available to restore even when the service cannot open the database.
+ */
+export interface OfflineBackupListing {
+  /**
+   * The chosen folder or the default.
+   */
+  folder: string;
+  /**
+   * The backups whose manifests could be read, newest first.
+   */
+  backups: BackupListEntry[];
+}
+/**
  * Where the backups stand: the folder and whether it sits on the service's own disk, the
  * folder's total size, the last run (`null` before the first) and every backup in the folder.
  */
@@ -196,6 +223,11 @@ export interface DaemonBackupMethodDescriptors {
     readonly procedureType: "query";
     readonly mutating: false;
   };
+  readonly "daemon.backup.subscribe": {
+    readonly method: "daemon.backup.subscribe";
+    readonly procedureType: "subscription";
+    readonly mutating: false;
+  };
   readonly "daemon.backup.start": {
     readonly method: "daemon.backup.start";
     readonly procedureType: "mutation";
@@ -208,6 +240,11 @@ export interface DaemonBackupMethodTypes {
     readonly params: EmptyPayload;
     readonly result: DaemonBackupReadResponse;
   };
+  readonly "daemon.backup.subscribe": {
+    readonly params: EmptyPayload;
+    readonly result: SubscribeAcknowledgmentResponse;
+    readonly emission: EmptyPayload;
+  };
   readonly "daemon.backup.start": { readonly params: EmptyPayload; readonly result: EmptyPayload };
 }
 /** The backup methods. A run started now reports its end through the `daemon.backup.*` events. */
@@ -216,6 +253,11 @@ export const DAEMON_BACKUP_METHOD_DESCRIPTORS: DaemonBackupMethodDescriptors =
     "daemon.backup.read": /* @__PURE__ */ Object.freeze({
       method: "daemon.backup.read",
       procedureType: "query",
+      mutating: false,
+    }),
+    "daemon.backup.subscribe": /* @__PURE__ */ Object.freeze({
+      method: "daemon.backup.subscribe",
+      procedureType: "subscription",
       mutating: false,
     }),
     "daemon.backup.start": /* @__PURE__ */ Object.freeze({

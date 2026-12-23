@@ -36,6 +36,9 @@ export const AGENT_ACCENT_HUES = [
 /** The `effort` value of the effort control's automatic level: the model's own default level. */
 export const AUTO_EFFORT = "auto" as const;
 
+/** A native agent file that leaves the model to its provider. */
+export const INHERIT_MODEL = "inherit" as const;
+
 /**
  * A saved definition's daemon-minted id, never its name, so a rename orphans no stored
  * reference.
@@ -265,6 +268,42 @@ export interface AgentProviderBinding {
   largerWindow?: number;
 }
 /**
+ * A run can change individual settings on a saved binding. Omission keeps a saved choice
+ * and an explicit null clears it so the provider can apply its current default.
+ */
+export interface AgentBindingOverrides {
+  /**
+   * Select this provider's binding in place of the definition's default.
+   */
+  providerName?: string;
+  /**
+   * Required for a provider the definition has no binding for.
+   */
+  modelId?: string;
+  /**
+   * The paying account, or null to follow the current account.
+   */
+  providerAccountId?: ProviderAccountId | null;
+  /**
+   * The requested effort, or null for the provider's default.
+   */
+  effort?: string | null;
+  /**
+   * The larger window in tokens, or null for the model's default.
+   */
+  largerWindow?: number | null;
+  /**
+   * The speed, or null for the provider's default.
+   */
+  outputSpeed?: string | null;
+  /**
+   * The provider's session options, or null to leave them unset.
+   *
+   * @minItems 1
+   */
+  options?: [ProviderOptionSetting, ...ProviderOptionSetting[]] | null;
+}
+/**
  * A definition's bindings: the one used when a caller names no driver, and one per further
  * provider. The default is one the resolver may pick, never a fallback the others patch.
  */
@@ -425,6 +464,23 @@ export interface AgentDefinitionCallForm {
   text: string;
 }
 /**
+ * A project where a global agent or skill has a different provider switch from its account.
+ */
+export interface ProjectProviderVisibility {
+  /**
+   * The project whose settings differ.
+   */
+  projectId: ProjectId;
+  /**
+   * The provider reporting the switch.
+   */
+  provider: ProviderId;
+  /**
+   * Whether the provider switches the entry off in this project.
+   */
+  disabled: boolean;
+}
+/**
  * One definition as the list serves it: the record, where it lives, and its provider facts,
  * none excluding another, since an orphaned record can also carry a load error.
  */
@@ -536,6 +592,10 @@ export interface AgentDefinitionListEntry {
    * The provider's own configuration switches the agent off.
    */
   disabledInProvider: boolean;
+  /**
+   * Project exceptions to the global file's account setting, in project order.
+   */
+  projectVisibility?: ProjectProviderVisibility[];
   /**
    * Each provider whose load of the file fails, with the reason; empty when every provider
    * loads it.

@@ -403,9 +403,8 @@ refusal_codes! {
     /// from the account; `data.fields` carries the reset time when the provider gives one.
     ProviderAccountAllowanceExhausted = "provider.account.allowanceExhausted"
         (ResourceExhausted, 429);
-    /// The place the daemon keeps its secrets would not destroy a removed account's token, so the
-    /// removal stopped with the account marked; it no longer reads as registered, and the next
-    /// start destroys the token and finishes the removal. `data.fields.cause` is `locked` or
+    /// The keychain refused to delete a pasted credential. Sign-out leaves the account unchanged,
+    /// while removal keeps it marked until the next start. `data.fields.cause` is `locked` or
     /// `unavailable`.
     ProviderAccountCredentialDestroyRefused = "provider.account.credentialDestroyRefused"
         (Unavailable, 503);

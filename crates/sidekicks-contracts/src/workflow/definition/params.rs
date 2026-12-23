@@ -234,31 +234,26 @@ fn check_literal(
     place: &[IssuePathSegment],
     issues: &mut Vec<WorkflowParamIssue>,
 ) {
-    let message = match spec.param_type {
-        WorkflowParamType::Select => {
-            if spec
-                .options
-                .iter()
-                .flatten()
-                .any(|choice| choice.value.0 == *value)
-            {
-                return;
-            }
-            "Choose a value from the list."
+    let message = if spec.param_type == WorkflowParamType::Select {
+        if spec
+            .options
+            .iter()
+            .flatten()
+            .any(|choice| choice.value.0 == *value)
+        {
+            return;
         }
-        WorkflowParamType::Number => {
-            if code_budget_bytes(Some(value)).is_some() {
-                return;
-            }
-            "Enter a positive whole number of MiB within the memory limit."
+        "Choose a value from the list."
+    } else if spec.param_type == WorkflowParamType::Number {
+        if code_budget_bytes(Some(value)).is_some() {
+            return;
         }
-        _ => {
-            if let Some(text) = value.as_str() {
-                check_secret_literal(text, false, place, issues);
-                return;
-            }
-            "Enter the program as text."
-        }
+        "Enter a positive whole number of MiB within the memory limit."
+    } else if let Some(text) = value.as_str() {
+        check_secret_literal(text, false, place, issues);
+        return;
+    } else {
+        "Enter the program as text."
     };
     issues.push(WorkflowParamIssue {
         path: place.to_vec(),

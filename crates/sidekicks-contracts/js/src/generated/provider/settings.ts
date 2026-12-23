@@ -19,6 +19,9 @@ import type {
 } from "./declaration.js";
 import type { ProviderId } from "./id.js";
 
+/** The step in percentage points between provider compaction choices. */
+export const PROVIDER_COMPACT_PERCENT_STEP = 5 as const;
+
 /**
  * The longest provider command version, as the command prints it, in code points; the
  * provider crate stores and checks a printed version within the same bound.
@@ -385,6 +388,10 @@ export interface ProviderSection {
    * conversation's ignored-settings line names when the provider's report names no file.
    */
   settingsFileWord: string;
+  /**
+   * The cost of checking a pasted token's limits, shown only when the driver declares one.
+   */
+  tokenLimitsLine?: string;
   /**
    * The words its plan ids read as, unique by plan id; may be empty.
    */

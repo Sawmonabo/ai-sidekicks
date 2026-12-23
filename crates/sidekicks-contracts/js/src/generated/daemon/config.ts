@@ -7,6 +7,15 @@ import type { Port, WireInstant } from "../internal/wire-scalars.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { TokensPerRun, UsdMicros } from "../session/cost.js";
 
+/** Run durations offered by the service, in minutes. */
+export const RUN_TIME_LIMIT_MINUTES = [30, 60, 240, 720, 1440] as const;
+
+/** Counts the user may choose before a chain of runs pauses. */
+export const WORKFLOW_CHAIN_ASK_AFTER_RUNS_STEPS = [25, 100, 500, 2000] as const;
+
+/** Number of runs one start may lead to before the first confirmation by default. */
+export const DEFAULT_WORKFLOW_CHAIN_ASK_AFTER_RUNS = 100 as const;
+
 /**
  * `Stop a run after`'s steps, in minutes.
  */

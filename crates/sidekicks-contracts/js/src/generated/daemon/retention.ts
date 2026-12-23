@@ -7,6 +7,12 @@ import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 
+/** How long the service keeps diagnostic logs by default, in days. */
+export const DEFAULT_KEEP_DIAGNOSTIC_LOGS_DAYS = 7 as const;
+
+/** When a finished session first becomes eligible for deletion by default, in days. */
+export const DEFAULT_KEEP_SESSIONS_DAYS = 90 as const;
+
 /** `Keep diagnostic logs for` as the app starts out, seven days, in milliseconds. */
 export const DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS = 604800000 as const;
 

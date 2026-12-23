@@ -3,8 +3,12 @@
 
 // The composer's daemon-held store for one session: the unsent draft with what rides with its words, the staged files, covering part of a staged picture, and the refusals staging can answer with.
 
-import type { AttachmentReferenceList } from "../artifacts/attachment-reference.js";
+import type {
+  AttachmentReferenceList,
+  MessageAttachmentSummary,
+} from "../artifacts/attachment-reference.js";
 import type { ArtifactId } from "../artifacts/id.js";
+import type { ArtifactPictureSize } from "../artifacts/operations.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { WorkspaceId } from "../repo/mount.js";
@@ -33,6 +37,10 @@ export type SessionAttachmentItem =
        * The file's path.
        */
       path: string;
+      /**
+       * Display name for a paste or a covered copy held under a private temporary name.
+       */
+      fileName?: string;
     }
   | {
       kind: "mcpResource";
@@ -219,6 +227,10 @@ export interface SessionDraftSubscribeRequest {
  */
 export interface HeldSessionDraft {
   /**
+   * Files of messages handed back to this draft, resolved alongside the staged set on session.read.
+   */
+  returnedAttachments?: MessageAttachmentSummary[];
+  /**
    * The draft, whole.
    */
   draft: SessionDraft;
@@ -396,6 +408,67 @@ export interface SessionAttachmentCoverResponse {
    */
   attachment: SessionAttachmentSummary;
 }
+/**
+ * A second preview of the same pick with the boxes permanently drawn into its pixels.
+ */
+export interface SessionAttachmentPreviewCover {
+  /**
+   * The preview's digest. A changed source cannot be covered using stale coordinates.
+   */
+  digest: string;
+  /**
+   * Boxes in oriented picture pixels.
+   *
+   * @minItems 1
+   */
+  boxes: [SessionAttachmentCoverBox, ...SessionAttachmentCoverBox[]];
+}
+/**
+ * Preview a local file in a draft before a session exists. Never writes to the picked file.
+ */
+export interface SessionAttachmentPreviewRequest {
+  /**
+   * Only a caller on this machine can name a file on it.
+   */
+  path: string;
+  /**
+   * Start of a text or binary file window. Pictures and PDF previews always begin at zero.
+   */
+  offset?: number;
+  /**
+   * When present, return only the covered picture.
+   */
+  cover?: SessionAttachmentPreviewCover;
+}
+/**
+ * An ordered part of a picture, or a single window of a file. An empty file sends one empty window.
+ */
+export interface SessionAttachmentPreviewChunk {
+  /**
+   * Media type of the pick.
+   */
+  mimeType: string;
+  /**
+   * Total preview bytes. A PDF sends only the first page's picture.
+   */
+  sizeBytes: number;
+  /**
+   * Identifies these bytes on a subsequent cover.
+   */
+  digest: string;
+  /**
+   * The oriented pixel dimensions, used to map a drag to the worker's coordinate system.
+   */
+  naturalSize?: ArtifactPictureSize;
+  /**
+   * A PDF's page count when its first page was drawn.
+   */
+  pageCount?: number;
+  /**
+   * The next bytes, starting at the end of the preceding part.
+   */
+  bytes: Uint8Array;
+}
 
 export { validateSessionAttachmentSummary } from "../checks/session/draft.js";
 
@@ -408,6 +481,11 @@ export interface SessionDraftMethodDescriptors {
   };
   readonly "session.draft.subscribe": {
     readonly method: "session.draft.subscribe";
+    readonly procedureType: "subscription";
+    readonly mutating: false;
+  };
+  readonly "session.attachment.preview": {
+    readonly method: "session.attachment.preview";
     readonly procedureType: "subscription";
     readonly mutating: false;
   };
@@ -438,6 +516,11 @@ export interface SessionDraftMethodTypes {
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: HeldSessionDraft;
   };
+  readonly "session.attachment.preview": {
+    readonly params: SessionAttachmentPreviewRequest;
+    readonly result: SubscribeAcknowledgmentResponse;
+    readonly emission: SessionAttachmentPreviewChunk;
+  };
   readonly "session.attachment.add": {
     readonly params: SessionAttachmentAddRequest;
     readonly result: SessionAttachmentAddResponse;
@@ -461,6 +544,11 @@ export const SESSION_DRAFT_METHOD_DESCRIPTORS: SessionDraftMethodDescriptors =
     }),
     "session.draft.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.draft.subscribe",
+      procedureType: "subscription",
+      mutating: false,
+    }),
+    "session.attachment.preview": /* @__PURE__ */ Object.freeze({
+      method: "session.attachment.preview",
       procedureType: "subscription",
       mutating: false,
     }),

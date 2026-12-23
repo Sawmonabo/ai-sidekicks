@@ -17,6 +17,7 @@ import type {
   ApprovalRuleRevokedPayload,
 } from "../approval.js";
 import type { ArtifactPublicationPayload } from "../artifacts/publication.js";
+import type { AttentionMailAccountSignInCompletedPayload } from "../attention.js";
 import type { CloudTaskCheckpointedPayload, CloudTaskUpdatedPayload } from "../cloud.js";
 import type { AgentCommandEndedPayload } from "../command.js";
 import type {
@@ -34,6 +35,7 @@ import type { McpServerSignInCompletedPayload } from "../mcp/governance.js";
 import type { AgentRunRejectedPayload } from "../orchestration.js";
 import type {
   PlanAcceptedPayload,
+  PlanHandOffCompletedPayload,
   PlanHandOffFailedPayload,
   PlanHandedOffPayload,
   PlanHoldEndedPayload,
@@ -126,8 +128,13 @@ import type {
   SessionRenamedPayload,
 } from "../session/events.js";
 import type { SessionGoalClearedPayload, SessionGoalUpdatedPayload } from "../session/goal.js";
+import type {
+  SessionExchangeEndedPayload,
+  SessionMessageUpdatedPayload,
+} from "../session/messaging.js";
 import type { SessionDamagedEventsSkippedPayload } from "../session/recovery.js";
 import type { SessionRestoreCompletedPayload } from "../session/restore.js";
+import type { SessionToolUpdatedPayload } from "../session/tool.js";
 import type { TerminalControlChangedPayload } from "../terminal.js";
 import type {
   WorkflowTriggerArmedPayload,
@@ -243,6 +250,7 @@ export const SESSION_EVENT_TYPES = [
   "plan.kept",
   "plan.hold.ended",
   "plan.handOff.failed",
+  "plan.handOff.completed",
   "question.asked",
   "question.opened",
   "question.canceled",
@@ -255,12 +263,16 @@ export const SESSION_EVENT_TYPES = [
   "agent.queueItem.canceled",
   "agent.queueItem.notDelivered",
   "agent.queueItem.handedBack",
+  "attention.mailAccount.signIn.completed",
   "mcp.server.signIn.completed",
   "cloud.task.checkpointed",
   "cloud.task.updated",
   "session.restore.completed",
   "session.goal.cleared",
   "session.notice.posted",
+  "session.message.updated",
+  "session.tool.updated",
+  "session.exchange.ended",
   "session.sideQuestion.answered",
   "session.spendLimit.reached",
   "git.settled",
@@ -569,6 +581,10 @@ export type SessionEvent =
       payload: PlanHandOffFailedPayload;
     }
   | {
+      type: "plan.handOff.completed";
+      payload: PlanHandOffCompletedPayload;
+    }
+  | {
       type: "question.asked";
       payload: QuestionAskedPayload;
     }
@@ -617,6 +633,10 @@ export type SessionEvent =
       payload: AgentQueueItemHandedBackPayload;
     }
   | {
+      type: "attention.mailAccount.signIn.completed";
+      payload: AttentionMailAccountSignInCompletedPayload;
+    }
+  | {
       type: "mcp.server.signIn.completed";
       payload: McpServerSignInCompletedPayload;
     }
@@ -639,6 +659,18 @@ export type SessionEvent =
   | {
       type: "session.notice.posted";
       payload: SessionNoticePostedPayload;
+    }
+  | {
+      type: "session.message.updated";
+      payload: SessionMessageUpdatedPayload;
+    }
+  | {
+      type: "session.tool.updated";
+      payload: SessionToolUpdatedPayload;
+    }
+  | {
+      type: "session.exchange.ended";
+      payload: SessionExchangeEndedPayload;
     }
   | {
       type: "session.sideQuestion.answered";

@@ -3,7 +3,7 @@
 
 // The session's agent tree as a client reads it, run admission under an agent and its refusal record, and their two methods, `agent.run.create` and `agent.childRunLink.list`.
 
-import type { AgentDefinitionId, AgentId } from "./agent/definition.js";
+import type { AgentBindingOverrides, AgentDefinitionId, AgentId } from "./agent/definition.js";
 import type { AgentTreeMember, ChildHandle } from "./agent/tree.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { ProviderId } from "./provider/id.js";
@@ -74,6 +74,10 @@ export type AgentRunCreateRequest =
        * The definition.
        */
       targetDefinitionId: AgentDefinitionId;
+      /**
+       * Only the settings the caller changed for this use of the definition.
+       */
+      binding?: AgentBindingOverrides;
       /**
        * The person's instruction that opens the run.
        */
@@ -322,11 +326,9 @@ export interface ChildRunHead {
    */
   failureReason: ChildRunFailureReason | null;
   /**
-   * Its ancestry, from the lead down to its parent.
-   *
-   * @minItems 1
+   * The agents above it, empty for a step directly under a workflow run.
    */
-  ancestry: [AgentTreeMember, ...AgentTreeMember[]];
+  ancestry: AgentTreeMember[];
 }
 /**
  * A child run the daemon refused to create, folded from the session's refusal events. A refusal
@@ -375,7 +377,45 @@ export interface ChildRunCounts {
   waiting: number;
 }
 /**
- * The whole tree, the badge's figures, and the refused creates.
+ * The working line a lead leaves frozen while its session still has running children.
+ */
+export interface InterruptedLead {
+  /**
+   * The lead's current run.
+   */
+  runId: RunId;
+  /**
+   * When its last turn began.
+   */
+  startedAt: WireInstant;
+  /**
+   * When it stopped.
+   */
+  interruptedAt: WireInstant;
+  /**
+   * Output tokens the provider reported for the turn.
+   */
+  tokensReceived: number;
+  /**
+   * The last action the turn started, if any.
+   */
+  activity?: ToolCallAction;
+}
+/**
+ * One interrupted turn that still has live descendants.
+ */
+export interface InterruptedTurnCount {
+  /**
+   * The interruption or exchange message in the session's log.
+   */
+  rowId: string;
+  /**
+   * Descendants still running in branches dispatched by this turn.
+   */
+  live: number;
+}
+/**
+ * The whole tree, its live counts, and the refused creates.
  */
 export interface AgentChildRunLinkListResponse {
   /**
@@ -386,6 +426,14 @@ export interface AgentChildRunLinkListResponse {
    * The badge's figures.
    */
   counts: ChildRunCounts;
+  /**
+   * Only interruptions whose live count is nonzero, in log order.
+   */
+  interruptedTurns: InterruptedTurnCount[];
+  /**
+   * The stopped working line, including when the opening page contains none of its events.
+   */
+  interruptedLead?: InterruptedLead;
   /**
    * The refused creates.
    */

@@ -16,6 +16,7 @@ import type {
   GitHostRemoveRequest,
   GitHostRemoveResponse,
   GitLabelListResponse,
+  GitReviewRecoverRequest,
   GitReviewSubmitRequest,
   GitReviewSubmitResponse,
   GitReviewThreadReplyRequest,
@@ -34,10 +35,13 @@ import type {
   GitActionPreviewResponse,
   GitActionSubscribeRequest,
   GitBranchContextReadResponse,
+  GitChangeRequestTextGenerateRequest,
   GitChangeRequestTextGenerateResponse,
   GitCommitMessageGenerateResponse,
   GitDiffReadRequest,
   GitDiffReadResponse,
+  GitDiffSummaryRequest,
+  GitDiffSummaryResponse,
 } from "./local.js";
 
 /** The methods of {@link GIT_METHOD_DESCRIPTORS}, each with its kind. */
@@ -64,6 +68,11 @@ export interface GitMethodDescriptors {
   };
   readonly "git.diff.read": {
     readonly method: "git.diff.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
+  readonly "git.diff.summary": {
+    readonly method: "git.diff.summary";
     readonly procedureType: "query";
     readonly mutating: false;
   };
@@ -112,6 +121,11 @@ export interface GitMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "git.review.recover": {
+    readonly method: "git.review.recover";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "git.reviewThread.resolve": {
     readonly method: "git.reviewThread.resolve";
     readonly procedureType: "mutation";
@@ -147,6 +161,10 @@ export interface GitMethodTypes {
     readonly params: GitDiffReadRequest;
     readonly result: GitDiffReadResponse;
   };
+  readonly "git.diff.summary": {
+    readonly params: GitDiffSummaryRequest;
+    readonly result: GitDiffSummaryResponse;
+  };
   readonly "git.action.preview": {
     readonly params: GitActionPreviewRequest;
     readonly result: GitActionPreviewResponse;
@@ -165,7 +183,7 @@ export interface GitMethodTypes {
     readonly result: GitCommitMessageGenerateResponse;
   };
   readonly "git.changeRequest.text.generate": {
-    readonly params: GitSessionRequest;
+    readonly params: GitChangeRequestTextGenerateRequest;
     readonly result: GitChangeRequestTextGenerateResponse;
   };
   readonly "git.changeRequest.subscribe": {
@@ -183,6 +201,10 @@ export interface GitMethodTypes {
   };
   readonly "git.review.submit": {
     readonly params: GitReviewSubmitRequest;
+    readonly result: GitReviewSubmitResponse;
+  };
+  readonly "git.review.recover": {
+    readonly params: GitReviewRecoverRequest;
     readonly result: GitReviewSubmitResponse;
   };
   readonly "git.reviewThread.resolve": {
@@ -222,6 +244,11 @@ export const GIT_METHOD_DESCRIPTORS: GitMethodDescriptors = /* @__PURE__ */ Obje
   }),
   "git.diff.read": /* @__PURE__ */ Object.freeze({
     method: "git.diff.read",
+    procedureType: "query",
+    mutating: false,
+  }),
+  "git.diff.summary": /* @__PURE__ */ Object.freeze({
+    method: "git.diff.summary",
     procedureType: "query",
     mutating: false,
   }),
@@ -267,6 +294,11 @@ export const GIT_METHOD_DESCRIPTORS: GitMethodDescriptors = /* @__PURE__ */ Obje
   }),
   "git.review.submit": /* @__PURE__ */ Object.freeze({
     method: "git.review.submit",
+    procedureType: "mutation",
+    mutating: true,
+  }),
+  "git.review.recover": /* @__PURE__ */ Object.freeze({
+    method: "git.review.recover",
     procedureType: "mutation",
     mutating: true,
   }),

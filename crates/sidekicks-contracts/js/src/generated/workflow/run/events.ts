@@ -70,6 +70,10 @@ export interface WorkflowStartedReusedStep {
    */
   outputRef: WorkflowPayloadRef;
   /**
+   * Assignments to replay in this run without writing the workflow's kept values again.
+   */
+  runVariablesRef?: WorkflowPayloadRef;
+  /**
    * How many items each main output holds, in output order.
    */
   outputItemCounts: number[];

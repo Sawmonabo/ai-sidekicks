@@ -216,10 +216,8 @@ export interface WorkflowStepOutputListResponse {
   steps: WorkflowStepOutputs[];
 }
 /**
- * The `workflow.gate.resolve` input: the person's answer to an approval step, named by `nodeId`,
- * or to the question a chain raises on its first run, which names no node: `approved` keeps the
- * chain going and `rejected` stops every run of it. The answer goes through the approvals pipeline
- * and its policy check.
+ * Answers one execution's approval or the chain question on its first run. The same approval
+ * card and policy check apply whether the person answers from the step or the session.
  */
 export interface WorkflowGateResolveRequest {
   /**
@@ -227,9 +225,10 @@ export interface WorkflowGateResolveRequest {
    */
   workflowRunId: WorkflowRunId;
   /**
-   * The approval step answered; absent for a chain's question.
+   * A step's unique position in this run, including retries and loop passes. Only a chain
+   * question omits it.
    */
-  nodeId?: WorkflowNodeId;
+  executionIndex?: number;
   /**
    * The answer.
    */

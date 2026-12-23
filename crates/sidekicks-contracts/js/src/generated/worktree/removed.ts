@@ -76,6 +76,10 @@ export interface RemovedWorktree {
    */
   removedWorktreeId: RemovedWorktreeId;
   /**
+   * The tree named on each swept session's flow row.
+   */
+  originalWorktreeId: WorktreeId;
+  /**
    * Its project.
    */
   projectId: ProjectId;

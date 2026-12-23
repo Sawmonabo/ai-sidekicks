@@ -36,12 +36,14 @@ export type WorkflowDefinitionRule =
   | "edgeOutOfTerminal"
   | "edgeDuplicate"
   | "paramMissing"
+  | "paramInvalid"
   | "expressionUnknownNode"
   | "expressionRegexUnsupported"
   | "toolEdgeWithoutToolInput"
   | "handleTypeUnknown"
   | "handleTypeMismatch"
   | "inputConnectionsExceeded"
+  | "pinRequiresSingleOutput"
   | "nameTaken"
   | "repositoryRequired"
   | "unknownKey"
@@ -137,6 +139,13 @@ export type WorkflowDefinitionFinding =
       nodeIds: WorkflowNodeId[];
     }
   | {
+      rule: "paramInvalid";
+      /**
+       * The nodes the finding marks.
+       */
+      nodeIds: WorkflowNodeId[];
+    }
+  | {
       rule: "expressionUnknownNode";
       /**
        * The nodes the finding marks.
@@ -173,6 +182,13 @@ export type WorkflowDefinitionFinding =
     }
   | {
       rule: "inputConnectionsExceeded";
+      /**
+       * The nodes the finding marks.
+       */
+      nodeIds: WorkflowNodeId[];
+    }
+  | {
+      rule: "pinRequiresSingleOutput";
       /**
        * The nodes the finding marks.
        */
@@ -274,6 +290,10 @@ export interface WorkflowNodeHandles {
    */
   category: WorkflowNodeKindCategory;
   /**
+   * Whether a pin can supply the node's output before any error branch is added.
+   */
+  canPin: boolean;
+  /**
    * The node's input handles.
    */
   inputs: WorkflowInputHandleSpec[];
@@ -329,7 +349,7 @@ export interface WorkflowConnectionCheckInput {
    */
   nodes: WorkflowNode[];
   /**
-   * The document's edges; on a reconnect, without the edge being moved.
+   * The document's edges. A reconnect replaces the edge with the same id.
    */
   edges: WorkflowEdge[];
   /**

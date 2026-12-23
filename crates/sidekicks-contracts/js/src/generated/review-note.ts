@@ -3,6 +3,8 @@
 
 // A held review note: a note the person leaves on a line of Review's diff, held by the daemon and scoped to the session.
 
+import type { PendingReview } from "./git/hosting.js";
+import type { HostingAddress } from "./git/shared.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { GitObjectId } from "./repo/git-reads.js";
@@ -37,6 +39,10 @@ export type ReviewNoteComparison =
        * The head commit.
        */
       headCommitId: GitObjectId;
+      /**
+       * The hosting address the displayed request was read from.
+       */
+      requestUrl?: HostingAddress;
       /**
        * The pull request, in that scope.
        */
@@ -212,6 +218,10 @@ export interface SessionReviewNoteDeleteResponse {
  * The session's held notes.
  */
 export interface ReviewNoteSet {
+  /**
+   * Interrupted submissions, including reviews without line notes.
+   */
+  pendingReviews: PendingReview[];
   /**
    * The notes.
    */

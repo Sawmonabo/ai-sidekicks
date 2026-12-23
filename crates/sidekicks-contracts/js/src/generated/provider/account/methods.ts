@@ -21,6 +21,7 @@ import type {
   ProviderAccountListResponse,
   ProviderAccountMemoryImportOutcome,
   ProviderAccountNotification,
+  ProviderAccountUsageWindow,
   ProviderCredentialRemedy,
 } from "./record.js";
 import type {
@@ -37,7 +38,7 @@ import type {
 } from "./sign-in.js";
 
 /** The longest model id on a usage row, as the provider names it. */
-export const PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN = 128 as const;
+export const PROVIDER_ACCOUNT_USAGE_MODEL_MAX_LEN = 256 as const;
 
 /** The longest reason the wake helper did not install, in the installer's own words. */
 export const PROVIDER_WAKE_HELPER_REASON_MAX_LEN = 1024 as const;
@@ -58,8 +59,8 @@ export const PROVIDER_ACCOUNT_NOT_REGISTERED_CODE = "provider.account.notRegiste
 export const PROVIDER_ACCOUNT_IN_USE_CODE = "provider.account.inUse" as const;
 
 /**
- * The place the daemon keeps its secrets would not destroy the account's token, so the
- * removal stopped; the account no longer reads as registered and the next start finishes it.
+ * The keychain refused to delete a pasted credential. Sign-out can be retried, and a
+ * removal already marked in the registry finishes at the next start.
  */
 export const PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE =
   "provider.account.credentialDestroyRefused" as const;
@@ -138,6 +139,15 @@ export type ProviderAccountCurrentUpdateResponse = {
    */
   movingSessions: ProviderAccountMovingSession[];
 };
+/**
+ * What happened when the person asked for a reading, independent of the last stored health.
+ */
+export type ProviderAccountProbeOutcome =
+  | "checked"
+  | "busy"
+  | "held"
+  | "unanswered"
+  | "unavailable";
 /**
  * The accounts a usage read covers: one account, or every account of one provider.
  */
@@ -266,6 +276,10 @@ export interface ProviderAccountRemedyDetails {
    * The remedy.
    */
   remedy: ProviderCredentialRemedy;
+  /**
+   * The provider's own reason when its latest check found the login gone.
+   */
+  providerFailureDetail?: string;
 }
 /**
  * Checks one account's health now.
@@ -280,6 +294,14 @@ export interface ProviderAccountProbeRequest {
  * The account's health as the probe read it.
  */
 export interface ProviderAccountProbeResponse {
+  /**
+   * Whether this check could give an answer.
+   */
+  outcome: ProviderAccountProbeOutcome;
+  /**
+   * The provider's next allowed attempt, present while checks are held.
+   */
+  heldUntil?: WireInstant;
   /**
    * The account.
    */
@@ -343,14 +365,88 @@ export interface ProviderAccountUsageRow {
    */
   tokens: number;
   /**
-   * What they cost.
+   * The priced requests' cost, null while no request in a nonempty group is priced.
+   */
+  costUsdMicros: UsdMicros | null;
+}
+/**
+ * One account's spend and token counts in the requested interval.
+ */
+export interface ProviderAccountUsageSummary {
+  /**
+   * The account that paid.
+   */
+  accountId: ProviderAccountId;
+  /**
+   * How this account pays for its work.
+   */
+  billingMode: BillingMode;
+  /**
+   * All committed spend over the interval.
+   */
+  costUsdMicros: UsdMicros;
+  /**
+   * All tokens in the interval.
+   */
+  tokens: number;
+  /**
+   * Tokens since midnight on this computer.
+   */
+  todayTokens: number;
+  /**
+   * Spend since midnight on this computer.
+   */
+  todayCostUsdMicros: UsdMicros;
+  /**
+   * Tokens since Monday on this computer.
+   */
+  thisWeekTokens: number;
+  /**
+   * Spend since Monday on this computer.
+   */
+  thisWeekCostUsdMicros: UsdMicros;
+}
+/**
+ * Committed spend for the accounts in one billing mode.
+ */
+export interface ProviderAccountBillingTotal {
+  /**
+   * The billing mode whose accounts the total covers.
+   */
+  billingMode: BillingMode;
+  /**
+   * Their committed spend over the interval.
    */
   costUsdMicros: UsdMicros;
 }
 /**
- * The usage rows for the requested range and grouping.
+ * The usage rows for the requested range and grouping, with totals from the same reading.
  */
 export interface ProviderAccountUsageListResponse {
+  /**
+   * Each account, including those that have spent nothing.
+   */
+  accounts: ProviderAccountUsageSummary[];
+  /**
+   * The committed spend of all accounts together.
+   */
+  costUsdMicros: UsdMicros;
+  /**
+   * Their spend split by how it is paid.
+   */
+  byBillingMode: ProviderAccountBillingTotal[];
+  /**
+   * Their tokens since local midnight.
+   */
+  todayTokens: number;
+  /**
+   * Their committed spend since local midnight.
+   */
+  todayCostUsdMicros: UsdMicros;
+  /**
+   * The current window with the highest share used, excluding stale and reset readings.
+   */
+  tightest: ProviderAccountUsageWindow | null;
   /**
    * The rows.
    */

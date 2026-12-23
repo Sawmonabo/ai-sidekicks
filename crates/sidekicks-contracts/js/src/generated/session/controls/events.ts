@@ -27,6 +27,10 @@ import type {
  */
 export type ProviderWarningSource = "warning" | "deprecation" | "refusal";
 /**
+ * The operation Git would report in the repository's main checkout.
+ */
+export type MainCheckoutOperation = "merge" | "rebase" | "bisect" | "cherryPick" | "revert";
+/**
  * The `session.notice.posted` payload. Its kinds are a closed set, each drawn as one plain
  * sentence; `settingsIgnored` takes one shape per kind of report: a file and a line, or a file and
  * a key, each where known.
@@ -101,6 +105,36 @@ export type SessionNoticePostedPayload =
       text?: string;
     }
   | (
+      | {
+          kind: "toolMemoryCapReached";
+          /**
+           * The session running the tool.
+           */
+          sessionId: SessionId;
+          /**
+           * The command as launched.
+           */
+          command: string;
+          /**
+           * The limit in effect when this command started.
+           */
+          capBytes: number;
+        }
+      | {
+          kind: "toolMemoryCapUnavailable";
+          /**
+           * The session running the tool.
+           */
+          sessionId: SessionId;
+          /**
+           * The command as launched.
+           */
+          command: string;
+          /**
+           * The requested limit.
+           */
+          capBytes: number;
+        }
       | {
           kind: "workflowCommand";
           /**
@@ -410,6 +444,21 @@ export type SessionNoticePostedPayload =
           branch: string;
         }
       | {
+          kind: "mainCheckoutOperationAppeared";
+          /**
+           * The session running the command.
+           */
+          sessionId: SessionId;
+          /**
+           * The run whose command was in progress.
+           */
+          runId: RunId;
+          /**
+           * What appeared, regardless of who started it.
+           */
+          operation: MainCheckoutOperation;
+        }
+      | {
           kind: "chromiumFetching";
           /**
            * The session whose call needed the browser.
@@ -640,6 +689,7 @@ export {
   validateAgentRunStepLimitReachedPayload,
   validateAgentRunTokenLimitReachedPayload,
   validateApprovalReviewerFlaggedPayload,
+  validateMainCheckoutOperation,
   validateModerationReviewSignal,
   validateProviderWarningSource,
   validateSessionAddedFolder,

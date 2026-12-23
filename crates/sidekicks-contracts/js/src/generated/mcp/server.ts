@@ -733,6 +733,13 @@ export type McpServerConfigView =
        * The names of the headers sent when the connection opens.
        */
       headerNames?: string[];
+    }
+  | {
+      transport: "unknown";
+      /**
+       * Its own switch where the provider reports one.
+       */
+      enabled?: boolean;
     };
 /**
  * How a server is reached: a program the provider starts, streamable HTTP or server-sent events.
@@ -756,14 +763,13 @@ export type McpDeclaredConfigMember =
 export type McpServerFailedReason = "commandNotRunnable";
 /**
  * Where a provider's own configuration takes a declaration's place, switches it off or keeps it
- * out: a project root or settings file at a path, or an administrator's layer the provider reads
- * from no file.
+ * out, as a project root, a settings file or a managed layer.
  */
 export type McpOverrideOrigin = PlacedPath | McpManagedLayer;
 /**
- * Where an administrator's layer that no file holds comes from.
+ * Where the administrator's layer comes from.
  */
-export type McpManagedLayerKind = "deviceManagement" | "organizationCloud";
+export type McpManagedLayerKind = "deviceManagement" | "organizationCloud" | "administratorFile";
 /**
  * The interrupted-call classes a person can assign to a tool. `manualReconcileOnly` is the floor
  * a tool reads with no assignment, so it is cleared to, never set.
@@ -851,6 +857,38 @@ export type McpAnsweredInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -891,7 +929,7 @@ export type McpAnsweredInventoryEntry =
        */
       enabled: boolean;
       /**
-       * Its server's tools.
+       * The server's listed tools followed by any unlisted tools with saved overrides.
        */
       tools: McpToolReading[];
     }
@@ -944,6 +982,38 @@ export type McpAnsweredInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -984,7 +1054,7 @@ export type McpAnsweredInventoryEntry =
        */
       enabled: boolean;
       /**
-       * Its server's tools.
+       * The server's listed tools followed by any unlisted tools with saved overrides.
        */
       tools: McpToolReading[];
     }
@@ -1037,6 +1107,38 @@ export type McpAnsweredInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1077,7 +1179,7 @@ export type McpAnsweredInventoryEntry =
        */
       enabled: boolean;
       /**
-       * Its server's tools.
+       * The server's listed tools followed by any unlisted tools with saved overrides.
        */
       tools: McpToolReading[];
     }
@@ -1126,6 +1228,38 @@ export type McpAnsweredInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1166,7 +1300,7 @@ export type McpAnsweredInventoryEntry =
        */
       enabled: boolean;
       /**
-       * Its server's tools.
+       * The server's listed tools followed by any unlisted tools with saved overrides.
        */
       tools: McpToolReading[];
     }
@@ -1215,6 +1349,38 @@ export type McpAnsweredInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1255,7 +1421,7 @@ export type McpAnsweredInventoryEntry =
        */
       enabled: boolean;
       /**
-       * Its server's tools.
+       * The server's listed tools followed by any unlisted tools with saved overrides.
        */
       tools: McpToolReading[];
     }
@@ -1300,6 +1466,38 @@ export type McpAnsweredInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1340,7 +1538,7 @@ export type McpAnsweredInventoryEntry =
        */
       enabled: boolean;
       /**
-       * Its server's tools.
+       * The server's listed tools followed by any unlisted tools with saved overrides.
        */
       tools: McpToolReading[];
     };
@@ -1391,6 +1589,38 @@ export type McpStoreUnavailableInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1480,6 +1710,38 @@ export type McpStoreUnavailableInventoryEntry =
        * file path in it.
        */
       failureReason?: string;
+      /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
       /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
@@ -1571,6 +1833,38 @@ export type McpStoreUnavailableInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1656,6 +1950,38 @@ export type McpStoreUnavailableInventoryEntry =
        * file path in it.
        */
       failureReason?: string;
+      /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
       /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
@@ -1743,6 +2069,38 @@ export type McpStoreUnavailableInventoryEntry =
        */
       failureReason?: string;
       /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
+      /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
        * project's `local` binding wins over its `project` one, either over the `user`
@@ -1824,6 +2182,38 @@ export type McpStoreUnavailableInventoryEntry =
        * file path in it.
        */
       failureReason?: string;
+      /**
+       * Whether the service holds a sign-in at this server's current address.
+       */
+      isSignedIn: boolean;
+      /**
+       * A provider-owned flow cannot carry the proof required by the server.
+       */
+      proofOfPossessionRequired: boolean;
+      /**
+       * The provider's description of a connector, when it supplies one.
+       */
+      description?: string;
+      /**
+       * A human-readable label where the server name is an opaque provider identifier.
+       */
+      displayName?: string;
+      /**
+       * Whether write-only arguments were withheld from the declaration.
+       */
+      hasSecretArgs: boolean;
+      /**
+       * Whether this server accepts a sign-in through the app.
+       */
+      canSignIn: boolean;
+      /**
+       * Whether the provider runs the sign-in in its own service.
+       */
+      signInByProvider: boolean;
+      /**
+       * Each of the provider's policies that keeps the server out of sessions.
+       */
+      keptOutBy: McpPolicyKeepOut[];
       /**
        * Where another declaration of this provider takes this one's place, by the
        * provider's order: a project root, with the distribution it is in, where a
@@ -2020,6 +2410,22 @@ export type McpServerUpsertRequest =
        * The declaration.
        */
       config: McpServerConfigInput;
+      /**
+       * Names of existing environment values to preserve in a replacement map.
+       */
+      keepEnv?: string[];
+      /**
+       * Names of existing header values to preserve in a replacement map.
+       */
+      keepHeaders?: string[];
+      /**
+       * Keep the full address, including credentials and query values withheld from the client.
+       */
+      keepUrl?: boolean;
+      /**
+       * Whether the replacement argument list contains a secret and must be withheld.
+       */
+      hasSecretArgs?: boolean;
     }
   | {
       scope: "project";
@@ -2047,6 +2453,22 @@ export type McpServerUpsertRequest =
        * The declaration.
        */
       config: McpServerConfigInput;
+      /**
+       * Names of existing environment values to preserve in a replacement map.
+       */
+      keepEnv?: string[];
+      /**
+       * Names of existing header values to preserve in a replacement map.
+       */
+      keepHeaders?: string[];
+      /**
+       * Keep the full address, including credentials and query values withheld from the client.
+       */
+      keepUrl?: boolean;
+      /**
+       * Whether the replacement argument list contains a secret and must be withheld.
+       */
+      hasSecretArgs?: boolean;
     }
   | {
       scope: "local";
@@ -2074,6 +2496,22 @@ export type McpServerUpsertRequest =
        * The declaration.
        */
       config: McpServerConfigInput;
+      /**
+       * Names of existing environment values to preserve in a replacement map.
+       */
+      keepEnv?: string[];
+      /**
+       * Names of existing header values to preserve in a replacement map.
+       */
+      keepHeaders?: string[];
+      /**
+       * Keep the full address, including credentials and query values withheld from the client.
+       */
+      keepUrl?: boolean;
+      /**
+       * Whether the replacement argument list contains a secret and must be withheld.
+       */
+      hasSecretArgs?: boolean;
     };
 /**
  * How a mutation went on one live session.
@@ -3031,9 +3469,15 @@ export interface ProviderMcpDeclaration {
    */
   configMembers: McpDeclaredConfigMember[];
   /**
-   * Whether a `local` server is an entry in the provider's user file kept switched off and
-   * switched on by the daemon in that project's sessions, so the provider's own command shows
-   * it as switched off in every folder.
+   * The provider's heading for connectors from an account.
+   */
+  connectorGroupName?: string;
+  /**
+   * The place name shown beside a connector from the provider's app.
+   */
+  connectorPlaceName?: string;
+  /**
+   * Whether a private project server is available only in sessions started by the app.
    */
   isLocalScopeEmulated: boolean;
 }
@@ -3064,25 +3508,37 @@ export interface McpServerLegStatus {
   failedReason?: McpServerFailedReason;
 }
 /**
- * An administrator's layer of a provider's configuration that no file on the computer holds.
+ * Where an administrator set a rule and which account it applies to.
  */
 export interface McpManagedLayer {
   /**
    * Where the layer comes from.
    */
   managedLayer: McpManagedLayerKind;
+  /**
+   * The account where the provider observed the restriction, absent for machine-wide rules.
+   */
+  providerAccountId?: ProviderAccountId;
+  /**
+   * The provider's own explanation of the restriction, where it reports one.
+   */
+  disabledReason?: string;
 }
 /**
- * One tool a binding's server offers, each setting in force and where it came from. The daemon
- * resolves each from the server's own declaration and the person's override, so a client draws
- * them and works none out: an unset approval mode reads the provider's default in the normalized
- * vocabulary, and an unset interrupted-call class reads `manualReconcileOnly`.
+ * The daemon resolves each tool's settings from the server's declaration and any saved override.
+ * An unset approval mode reads the provider's default and an unset interrupted-call class reads
+ * `manualReconcileOnly`.
  */
 export interface McpToolReading {
   /**
    * The tool.
    */
   toolName: string;
+  /**
+   * Whether the server's latest tool list includes this tool. Settings retains unlisted tools
+   * with a saved override so the person can still clear it.
+   */
+  isListed: boolean;
   /**
    * The tool's description in its server's words, from the newest list of the server's tools,
    * cut to its cap; absent where the server gives none or only blank text, or where that list
@@ -3162,13 +3618,13 @@ export interface McpToolReading {
  */
 export interface McpPolicyKeepOut {
   /**
-   * The policy.
+   * The policy, where the provider names it.
    */
-  policy: McpKeepOutPolicy;
+  policy?: McpKeepOutPolicy;
   /**
-   * Where the policy is set.
+   * Where the policy is set, where the provider gives the source.
    */
-  origin: McpOverrideOrigin;
+  origin?: McpOverrideOrigin;
   /**
    * The project whose own settings set it, keeping the server out of that project's sessions
    * alone.
@@ -3272,6 +3728,10 @@ export interface McpConfigFileReadFailure {
  * provider could not read whole.
  */
 export interface McpServerListResponse {
+  /**
+   * Policies applying across a provider, including one that leaves it with no servers.
+   */
+  providerPolicies: McpProviderPolicy[];
   /**
    * Every binding of the providers that answered.
    */
@@ -3630,10 +4090,13 @@ export {
   validateMcpApprovalMode,
   validateMcpAssignableIdempotencyClass,
   validateMcpBindingScope,
+  validateMcpKeepOutPolicy,
   validateMcpManagedLayer,
   validateMcpManagedLayerKind,
   validateMcpOverrideOrigin,
+  validateMcpPolicyKeepOut,
   validateMcpServerBindingId,
+  validateMcpServerBindingRef,
   validateMcpServerConfigView,
   validateMcpServerFailedReason,
   validateMcpServerInventoryEntry,

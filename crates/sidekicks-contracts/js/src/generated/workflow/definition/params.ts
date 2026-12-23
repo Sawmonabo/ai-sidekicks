@@ -5,6 +5,7 @@
 
 import type { IssuePathSegment } from "../../jsonrpc/issue.js";
 import type { WorkflowParamSpec } from "../kind.js";
+import type { WorkflowNodeKindId } from "./document.js";
 import type { WorkflowDefinitionRule } from "./refusals.js";
 
 /**
@@ -23,7 +24,7 @@ export interface WorkflowParamIssue {
    */
   message: string;
   /**
-   * The finding the save raises for the value: `paramMissing`, `unknownKey`,
+   * The finding the save raises for the value: `paramInvalid`, `paramMissing`, `unknownKey`,
    * `secretOutsideSensitiveField` or `secretInExpression`; absent for a reference, a tool
    * binding or a collection that does not read as one.
    */
@@ -34,6 +35,10 @@ export interface WorkflowParamIssue {
  * kind's parameter list.
  */
 export interface WorkflowNodeParamsCheckInput {
+  /**
+   * The node kind that determines which parameters are literal.
+   */
+  kind: WorkflowNodeKindId;
   /**
    * The node's parameters by id.
    */

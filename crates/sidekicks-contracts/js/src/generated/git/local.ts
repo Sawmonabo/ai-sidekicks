@@ -137,6 +137,10 @@ export type DiffFile =
        */
       path: string;
       /**
+       * An editor target on the session's disk, only for a present checkout file.
+       */
+      openPath?: string;
+      /**
        * Whether its mode changed.
        */
       modeChanged?: boolean;
@@ -189,6 +193,10 @@ export type DiffFile =
        * The path.
        */
       path: string;
+      /**
+       * An editor target on the session's disk, only for a present checkout file.
+       */
+      openPath?: string;
       /**
        * Whether its mode changed.
        */
@@ -243,6 +251,10 @@ export type DiffFile =
        */
       path: string;
       /**
+       * An editor target on the session's disk, only for a present checkout file.
+       */
+      openPath?: string;
+      /**
        * Whether its mode changed.
        */
       modeChanged?: boolean;
@@ -295,6 +307,10 @@ export type DiffFile =
        * The path.
        */
       path: string;
+      /**
+       * An editor target on the session's disk, only for a present checkout file.
+       */
+      openPath?: string;
       /**
        * Whether its mode changed.
        */
@@ -726,7 +742,7 @@ export interface DiffCommit {
 }
 /**
  * The `git.diff.read` result, always the whole diff: the daemon never cuts a patch at a size.
- * `head` and `base` name the two ends; `commits` is present on the branch comparison.
+ * `head` and `base` name the two ends. Branch and change request comparisons include commits.
  */
 export interface GitDiffReadResponse {
   /**
@@ -734,9 +750,25 @@ export interface GitDiffReadResponse {
    */
   head: string;
   /**
+   * The branch or request tip, even when the comparison shows only one commit.
+   */
+  headCommitId?: GitObjectId;
+  /**
+   * The host's base before resolving the merge base or selecting one commit.
+   */
+  requestBaseCommitId?: GitObjectId;
+  /**
+   * The address of the change request whose patch was read.
+   */
+  requestUrl?: HostingAddress;
+  /**
    * The base end.
    */
   base: string;
+  /**
+   * The actual merge base or the selected commit's first parent.
+   */
+  baseCommitId?: GitObjectId;
   /**
    * The changed files.
    */
@@ -745,6 +777,57 @@ export interface GitDiffReadResponse {
    * The branch's commits.
    */
   commits?: DiffCommit[];
+}
+/**
+ * Selects whether the checkout's totals should carry a line for each changed file.
+ */
+export interface GitDiffSummaryRequest {
+  /**
+   * The session whose working folder to compare.
+   */
+  sessionId: SessionId;
+  /**
+   * Include changed paths for the Inspector.
+   */
+  includePaths: boolean;
+}
+/**
+ * One path in the working comparison, without the patch.
+ */
+export interface GitDiffPath {
+  /**
+   * The destination of a rename, or the deleted path.
+   */
+  path: string;
+  /**
+   * Lines added.
+   */
+  additions: number;
+  /**
+   * Lines deleted.
+   */
+  deletions: number;
+}
+/**
+ * Working changes. A file can change without any text edits.
+ */
+export interface GitDiffSummaryResponse {
+  /**
+   * Lines added.
+   */
+  additions: number;
+  /**
+   * Lines deleted.
+   */
+  deletions: number;
+  /**
+   * Changed files, including binary and unreadable files.
+   */
+  files: number;
+  /**
+   * The changed paths when requested.
+   */
+  paths?: GitDiffPath[];
 }
 /**
  * The commit form. The subject has no length limit: its counter past 72 is a reading, never a
@@ -900,6 +983,19 @@ export interface GitCommitMessageGenerateResponse {
    * was read.
    */
   unreadPaths: string[];
+}
+/**
+ * The change request includes the branch's commits relative to the base chosen in its form.
+ */
+export interface GitChangeRequestTextGenerateRequest {
+  /**
+   * The session whose working folder holds the branch.
+   */
+  sessionId: SessionId;
+  /**
+   * The selected target branch.
+   */
+  base: string;
 }
 /**
  * The `git.changeRequest.text.generate` result.

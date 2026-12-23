@@ -18,6 +18,7 @@ export const DAEMON_STOP_STEP_PHRASES = {
   repositoryAttachments: "ending the repositories' background work",
   attentionDecisions: "finishing the notifications under way",
   webAddressSender: "sending the last message to the web address",
+  emailDigest: "finishing the email digest",
   pricing: "finishing the price updates",
   sessionFollows: "finishing the chats' updates",
   chatsRecount: "finishing the chats' updates",
@@ -69,6 +70,7 @@ export type DaemonStopStep =
   | "repositoryAttachments"
   | "attentionDecisions"
   | "webAddressSender"
+  | "emailDigest"
   | "pricing"
   | "sessionFollows"
   | "chatsRecount"

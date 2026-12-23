@@ -17,6 +17,9 @@ export const APP_DISPLAY_NAME = "AI Sidekicks" as const;
  */
 export const APP_BUNDLE_IDENTIFIER = "io.github.sawmonabo.ai-sidekicks" as const;
 
+/** Starts the desktop to post pending notifications without opening a window. */
+export const BANNER_ARGUMENT = "--banner" as const;
+
 /**
  * The launchd label the service runs under on a Mac, one label so one service runs there. It
  * differs from the bundle identifier, so launchd's and the privacy settings' records of the

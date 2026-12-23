@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The fields two refusals carry in `data.fields`: `daemon.limitExceeded` and `terminal.backendUnavailable`.
+// The fields a `daemon.limitExceeded` refusal carries.
 
 /** The longest name of a limit a `daemon.limitExceeded` refusal reports. */
 export const RESOURCE_LABEL_MAX_LEN = 128 as const;
@@ -27,14 +27,4 @@ export interface DaemonLimitExceededFields {
    * The count that passed it.
    */
   current: number;
-}
-/**
- * A `terminal.backendUnavailable` refusal's fields: why the daemon could not open the PTY a shell
- * needs, rendered opaquely and never branched on.
- */
-export interface TerminalBackendUnavailableFields {
-  /**
-   * What the platform's PTY reported.
-   */
-  cause?: unknown;
 }

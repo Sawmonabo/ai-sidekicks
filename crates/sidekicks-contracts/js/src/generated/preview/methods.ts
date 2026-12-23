@@ -529,6 +529,10 @@ export interface PreviewPage {
    */
   address: string;
   /**
+   * The original port while this page follows a dev server, including a forwarded one.
+   */
+  devServerPort?: Port;
+  /**
    * Its host, shown in place of an empty `title`, so it is carried rather than re-parsed.
    */
   host: string;

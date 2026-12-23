@@ -6,6 +6,7 @@
 import type { AgentId } from "./agent/definition.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { MachineId } from "./machine/id.js";
+import type { McpServerBindingRef } from "./mcp/server.js";
 import type { ToolCallActionKind, ToolCallId } from "./provider/tool-call.js";
 import type { Sha256Hex } from "./release-manifest.js";
 import type { RunId } from "./run/id.js";
@@ -227,8 +228,7 @@ export type ApprovalProjectionRow =
         [k: string]: unknown | undefined;
       };
       /**
-       * The subject the daemon derived from the ask: the words the standing-allow
-       * button names.
+       * The words on the standing allow for this session.
        */
       subject: string;
       /**
@@ -257,6 +257,11 @@ export type ApprovalProjectionRow =
        * provider relayed.
        */
       projectScopeOffered: boolean;
+      /**
+       * The command prefix offered for the project when the session allows only the
+       * exact command. Both scopes use the subject for other actions.
+       */
+      projectCommandPrefix?: string;
       /**
        * When it was raised.
        */
@@ -316,8 +321,7 @@ export type ApprovalProjectionRow =
         [k: string]: unknown | undefined;
       };
       /**
-       * The subject the daemon derived from the ask: the words the standing-allow
-       * button names.
+       * The words on the standing allow for this session.
        */
       subject: string;
       /**
@@ -346,6 +350,11 @@ export type ApprovalProjectionRow =
        * provider relayed.
        */
       projectScopeOffered: boolean;
+      /**
+       * The command prefix offered for the project when the session allows only the
+       * exact command. Both scopes use the subject for other actions.
+       */
+      projectCommandPrefix?: string;
       /**
        * When it was raised.
        */
@@ -405,8 +414,7 @@ export type ApprovalProjectionRow =
         [k: string]: unknown | undefined;
       };
       /**
-       * The subject the daemon derived from the ask: the words the standing-allow
-       * button names.
+       * The words on the standing allow for this session.
        */
       subject: string;
       /**
@@ -435,6 +443,11 @@ export type ApprovalProjectionRow =
        * provider relayed.
        */
       projectScopeOffered: boolean;
+      /**
+       * The command prefix offered for the project when the session allows only the
+       * exact command. Both scopes use the subject for other actions.
+       */
+      projectCommandPrefix?: string;
       /**
        * When it was raised.
        */
@@ -494,8 +507,7 @@ export type ApprovalProjectionRow =
         [k: string]: unknown | undefined;
       };
       /**
-       * The subject the daemon derived from the ask: the words the standing-allow
-       * button names.
+       * The words on the standing allow for this session.
        */
       subject: string;
       /**
@@ -524,6 +536,11 @@ export type ApprovalProjectionRow =
        * provider relayed.
        */
       projectScopeOffered: boolean;
+      /**
+       * The command prefix offered for the project when the session allows only the
+       * exact command. Both scopes use the subject for other actions.
+       */
+      projectCommandPrefix?: string;
       /**
        * When it was raised.
        */
@@ -570,12 +587,14 @@ export interface ApprovalAction {
    * pattern, then the folder it searches where the provider named one.
    */
   targets: string[];
+  /**
+   * The binding reported for this tool call. Absent for tools outside server governance.
+   */
+  toolServer?: McpServerBindingRef;
 }
 /**
- * The rule a resolution mints. `pattern` is the subject the daemon derived from the ask and the
- * card's button showed: a command's program and first subcommand, a network request's host, a
- * written file's name. The client echoes what it showed, and the daemon refuses an echo that
- * differs from its own derivation, so a rule never covers more than the words the person pressed.
+ * A rule the person approved. The daemon checks the echoed pattern against the exact words
+ * offered for the chosen scope.
  */
 export interface RememberedScope {
   /**

@@ -253,9 +253,22 @@ export interface VoiceState {
   sessionId: SessionId | null;
 }
 /**
+ * The private address of one recording or call, never published on the state stream.
+ */
+export interface VoiceOperation {
+  /**
+   * Minted afresh by the window for each start.
+   */
+  operationId: string;
+}
+/**
  * `voice.dictation.start`: starts a recording in a session whose voice is dictation.
  */
 export interface VoiceDictationStartRequest {
+  /**
+   * The window’s private id for this start.
+   */
+  operationId: string;
   /**
    * The session.
    */
@@ -266,6 +279,10 @@ export interface VoiceDictationStartRequest {
  * 100 ms of it, in whole samples.
  */
 export interface VoiceDictationWriteRequest {
+  /**
+   * The window’s private id for this start.
+   */
+  operationId: string;
   /**
    * The frame's place in the recording, counted from 0.
    */
@@ -280,6 +297,10 @@ export interface VoiceDictationWriteRequest {
  */
 export interface VoiceDictationStopRequest {
   /**
+   * The window’s private id for this start.
+   */
+  operationId: string;
+  /**
    * Whether to drop the recording.
    */
   cancel: boolean;
@@ -289,6 +310,10 @@ export interface VoiceDictationStopRequest {
  * WebRTC offer.
  */
 export interface VoiceCallStartRequest {
+  /**
+   * The window’s private id for this start.
+   */
+  operationId: string;
   /**
    * The session.
    */
@@ -404,7 +429,7 @@ export interface VoiceMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "voice.dictation.subscribe": {
-    readonly params: EmptyPayload;
+    readonly params: VoiceOperation;
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: VoiceDictationFrame;
   };
@@ -412,9 +437,9 @@ export interface VoiceMethodTypes {
     readonly params: VoiceCallStartRequest;
     readonly result: VoiceCallStartResponse;
   };
-  readonly "voice.call.stop": { readonly params: EmptyPayload; readonly result: EmptyPayload };
+  readonly "voice.call.stop": { readonly params: VoiceOperation; readonly result: EmptyPayload };
   readonly "voice.call.subscribe": {
-    readonly params: EmptyPayload;
+    readonly params: VoiceOperation;
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: VoiceCallFrame;
   };

@@ -6,6 +6,7 @@
 import type {
   AgentDefinitionOrigin,
   AgentDefinitionScope,
+  ProjectProviderVisibility,
   ProviderLoadError,
 } from "./agent/definition.js";
 import type { NonBlankText } from "./internal/wire-scalars.js";
@@ -242,6 +243,10 @@ export interface SkillListEntry {
    */
   disabledInProvider: ProviderId[];
   /**
+   * Project exceptions to the global folder's account settings, in project and provider order.
+   */
+  projectVisibility?: ProjectProviderVisibility[];
+  /**
    * Each provider whose load of the folder fails, with the reason; empty when every provider
    * loads it.
    */
@@ -303,11 +308,8 @@ export interface SkillFileReadResponse {
 }
 /**
  * `skill.create`: a new skill, written whole in one save under the scope's
- * `.ai-sidekicks/skills/`: the name folded into the folder name (compatibility folded to ASCII letters,
- * digits and hyphens), and a colliding folder suffixed rather than overwritten; a folder named
- * `new` keeps its name. `description` and `body` become `SKILL.md` and `files` are the other
- * files. It is available on every installed provider. `scope` defaults to `global`; a project
- * scope names its project.
+ * `.ai-sidekicks/skills/`. The folder name folds to ASCII letters, digits and hyphens and a
+ * collision adds a suffix. Scope defaults to global and every provider starts on.
  */
 export interface SkillCreateRequest {
   /**
@@ -315,8 +317,7 @@ export interface SkillCreateRequest {
    */
   name: string;
   /**
-   * Its description: a new skill reaches every installed provider, and a provider can refuse to
-   * load a skill without one.
+   * A provider can refuse to load a skill without a description.
    */
   description: NonBlankText;
   /**
@@ -327,6 +328,10 @@ export interface SkillCreateRequest {
    * Its icon, or `null` for the default mark.
    */
   icon?: string | null;
+  /**
+   * The switches changed from the new folder's defaults.
+   */
+  availabilityChanges?: SkillProviderAvailability[];
   /**
    * The other files.
    *
@@ -383,6 +388,10 @@ export interface SkillUpdateRequest {
    */
   expectedRevision: string;
   /**
+   * Only the switches changed in this edit. Other providers keep their current settings.
+   */
+  availabilityChanges?: SkillProviderAvailability[];
+  /**
    * The changed files.
    */
   files: SkillFileChange[];
@@ -396,16 +405,18 @@ export interface SkillUpdateRequest {
   icon: string | null;
 }
 /**
- * `skill.callForm.read`: the name a skill of ours would be called by, read while its name is typed
- * and before any save: the typed `name`, folded as `skill.create` folds it, at `scope` (default
- * `global`; a project scope names its project). `skillId` names the folder being edited, so it is
- * never its own collision; a new skill sends none.
+ * `skill.callForm.read` previews the name and provider switches before a save.
+ * An existing folder keeps its origin and cannot collide with itself.
  */
 export interface SkillCallFormReadRequest {
   /**
    * The typed name.
    */
   name: string;
+  /**
+   * Preview only the switches changed in the editor.
+   */
+  availabilityChanges?: SkillProviderAvailability[];
   /**
    * Every project, or one.
    */

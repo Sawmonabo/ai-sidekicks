@@ -189,9 +189,8 @@ export interface ProviderAccountCredentialSealRefusedDetails {
   cause: KeychainRefusalCause;
 }
 /**
- * Rebuilds an account's credential home from empty so the person can sign in again. It raises
- * the credential generation; the identity and stored quota readings survive, and the stored
- * health is dropped, so the reply carries the new one.
+ * Signs out of an account and advances its credential generation. Its identity, quota readings,
+ * settings, conversations and imported memory stay in place.
  */
 export interface ProviderAccountCredentialHomeResetRequest {
   /**
@@ -200,7 +199,7 @@ export interface ProviderAccountCredentialHomeResetRequest {
   accountId: ProviderAccountId;
 }
 /**
- * The account's new credential generation and health after the rebuild.
+ * The account's new credential generation and health after sign-out.
  */
 export interface ProviderAccountCredentialHomeResetResponse {
   /**
@@ -208,7 +207,7 @@ export interface ProviderAccountCredentialHomeResetResponse {
    */
   accountId: ProviderAccountId;
   /**
-   * The generation after the rebuild, greater than the one before.
+   * The generation after sign-out, greater than the one before.
    */
   credentialGeneration: CredentialGeneration;
   /**

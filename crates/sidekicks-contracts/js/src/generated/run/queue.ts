@@ -8,6 +8,7 @@ import type {
   AttachmentReferenceList,
   MessageAttachmentSummary,
 } from "../artifacts/attachment-reference.js";
+import type { ArtifactId } from "../artifacts/id.js";
 import type { CloudTaskLink } from "../cloud.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { WslPlace } from "../place.js";
@@ -1130,6 +1131,10 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * The transcript label to send on retry, without the provider's instructions.
+           */
+          content: string;
+          /**
            * The plan it carries out.
            */
           planMessage: PlanMessage;
@@ -1168,6 +1173,10 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * The transcript label to send on retry, without the provider's instructions.
+           */
+          content: string;
           /**
            * The plan it carries out.
            */
@@ -1208,6 +1217,10 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * The transcript label to send on retry, without the provider's instructions.
+           */
+          content: string;
+          /**
            * The plan it carries out.
            */
           planMessage: PlanMessage;
@@ -1246,6 +1259,10 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * The transcript label to send on retry, without the provider's instructions.
+           */
+          content: string;
           /**
            * The plan it carries out.
            */
@@ -1286,6 +1303,10 @@ export type QueueItemSummary =
            */
           position: number;
           /**
+           * The transcript label to send on retry, without the provider's instructions.
+           */
+          content: string;
+          /**
            * The plan it carries out.
            */
           planMessage: PlanMessage;
@@ -1324,6 +1345,10 @@ export type QueueItemSummary =
            * Its place in its queue's order, lowest first.
            */
           position: number;
+          /**
+           * The transcript label to send on retry, without the provider's instructions.
+           */
+          content: string;
           /**
            * The plan it carries out.
            */
@@ -1367,6 +1392,19 @@ export type AgentQueueItemChangeRefusedReason =
   | "retryExtras";
 
 /**
+ * A live session mentioned by the person, preserving its spelling through later name changes.
+ */
+export interface SessionMention {
+  /**
+   * The session to link to.
+   */
+  sessionId: SessionId;
+  /**
+   * The exact @name, including a distinguishing id when names coincide.
+   */
+  text: string;
+}
+/**
  * One skill a send picked: its front-matter name and its folder, as `skill.list` gives them. A
  * provider that takes a skill as its own input item receives the `SKILL.md` path its own skill
  * list gives for that name in that folder.
@@ -1398,6 +1436,10 @@ export interface AgentQueueItemCreateRequest {
    * Another session to deliver to instead; the message arrives there as its own row.
    */
   to?: SessionId;
+  /**
+   * Sessions mentioned in the words, apart from the addressee.
+   */
+  mentions?: SessionMention[];
   /**
    * Binds the run a send starts to its repository.
    */
@@ -1456,6 +1498,10 @@ export interface PlanMessage {
    */
   kind: PlanMessageKind;
   /**
+   * The fresh session's copy of the plan, before rewriting it for the provider.
+   */
+  seedArtifactId?: ArtifactId;
+  /**
    * The planning session, on a seed.
    */
   sourceSessionId?: SessionId;
@@ -1482,9 +1528,17 @@ export interface QuestionAnswerPage {
  */
 export interface UserMessageSentPayload {
   /**
+   * Files in staging order, with enough information to draw the row without opening each file.
+   */
+  attachments?: MessageAttachmentSummary[];
+  /**
    * The session.
    */
   sessionId: SessionId;
+  /**
+   * The session names that resolved when the person sent these words.
+   */
+  mentions?: SessionMention[];
   /**
    * The queued message, where the send went through the queue.
    */
@@ -1850,6 +1904,7 @@ export {
   validateQueueItemNotDeliveredReason,
   validateQueueItemSummary,
   validateQueuedSkillPick,
+  validateSessionMention,
   validateSessionMessageTooLargeDetails,
   validateUserMessageMovedPayload,
   validateUserMessageSentPayload,

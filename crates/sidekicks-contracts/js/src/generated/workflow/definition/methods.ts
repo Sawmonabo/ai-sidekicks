@@ -43,6 +43,7 @@ import type {
   WorkflowNodeKindId,
   WorkflowVersionId,
 } from "./document.js";
+import type { WorkflowPinnedItem } from "./item.js";
 import type {
   WorkflowCodePackageWarning,
   WorkflowVersionDiffReadRequest,
@@ -135,6 +136,10 @@ export type WorkflowDefinitionReadResponse =
 export type WorkflowDefinitionListCursor = string & {
   readonly __brand: "WorkflowDefinitionListCursor";
 };
+/**
+ * What the builder is saving. Other clients send complete documents.
+ */
+export type WorkflowBuilderSave = "draft" | "retryPackages";
 
 /**
  * A control the person pressed from a session, with its outcome recorded there.
@@ -525,6 +530,10 @@ export interface WorkflowDefinitionUpdateRequest {
    */
   document: WorkflowDocument;
   /**
+   * Absent when supplying a complete document with a replacement pin map.
+   */
+  builderSave?: WorkflowBuilderSave;
+  /**
    * On a Restore, the older version the document repeats.
    */
   restoredVersionNumber?: number;
@@ -550,6 +559,12 @@ export interface WorkflowDefinitionUpdateResponse {
    * The hash of its hashed body.
    */
   contentHash: WorkflowContentHash;
+  /**
+   * The pins on the saved nodes after applying this edit and concurrent pin changes.
+   */
+  pinData: {
+    [k: string]: WorkflowPinnedItem[] | undefined;
+  };
   /**
    * Each Code step without a package lock and why. Empty when all packages are locked.
    */

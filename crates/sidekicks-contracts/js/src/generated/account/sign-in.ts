@@ -10,6 +10,41 @@ import type { EmptyPayload } from "../method-descriptor.js";
 import type { UserId } from "../session/id.js";
 import type { SignInAttemptCancelStatus, SignInCodeSubmitStatus } from "../sign-in-attempt.js";
 
+/** Days a sign-in can go unused before its next trade signs the machine out. */
+export const UNUSED_SIGN_IN_DAYS = 90 as const;
+
+/** Explains a decline on the approval page. */
+export const ACCOUNT_SIGN_IN_DECLINED = "The sign-in was declined in the browser" as const;
+
+/** Explains a connection failure during sign-in. */
+export const ACCOUNT_RELAY_UNREACHABLE = "The relay cannot be reached" as const;
+
+/** Explains a refused request or code. */
+export const ACCOUNT_SIGN_IN_REFUSED = "The relay refused the sign-in" as const;
+
+/** Names the next step when the service cannot keep the sign-in. */
+export const ACCOUNT_CREDENTIAL_STORE_UNAVAILABLE =
+  "This computer's keychain is locked · Unlock it, then try again" as const;
+
+/** Explains a failed verification of the passkey's assertion. */
+export const ACCOUNT_PASSKEY_NOT_VERIFIED = "The passkey could not be checked" as const;
+
+/** Names the way to replace a changed key. */
+export const ACCOUNT_MACHINE_KEY_CHANGED =
+  "This computer's key changed · Sign in to replace it" as const;
+
+/** Explains why a timed-out attempt ended. */
+export const ACCOUNT_SIGN_IN_EXPIRED = "The sign-in page expired" as const;
+
+/** Heading for the reason a sign-in failed. */
+export const ACCOUNT_SIGN_IN_UNFINISHED = "Sign-in did not finish" as const;
+
+/** Explains why a pasted code left the attempt waiting. */
+export const ACCOUNT_SIGN_IN_CODE_MISMATCHED = "That code is from another sign-in" as const;
+
+/** Prompts for the waiting attempt's own code. */
+export const ACCOUNT_SIGN_IN_CODE_RETRY = "Paste the code the sign-in page showed" as const;
+
 /** The longest sign-in address the service hands back. */
 export const ACCOUNT_SIGN_IN_ADDRESS_MAX_LEN = 2048 as const;
 
@@ -25,9 +60,39 @@ export const ACCOUNT_SIGN_IN_CODE_MAX_LEN = 256 as const;
 export type AccountSignInAttemptId = string & { readonly __brand: "AccountSignInAttemptId" };
 /**
  * How the sign-in comes back to the service: through a one-time loopback listener the browser is
- * sent to, or as a code the person pastes into the command line.
+ * sent to, or as a code the person pastes where they started the sign-in.
  */
 export type AccountSignInWay = "browser" | "pastedCode";
+/**
+ * Where a sign-in began, so the code page can name the place to paste the code.
+ */
+export type AccountSignInSource = "app" | "commandLine";
+/**
+ * A started sign-in or the relay's refusal before it issued a sign-in address.
+ */
+export type AccountSignInResponse =
+  | {
+      status: "started";
+      /**
+       * The attempt.
+       */
+      attemptId: AccountSignInAttemptId;
+      /**
+       * `https://<relay>/oauth/authorize?client_id=…&request_uri=…`.
+       */
+      authorizationUrl: string;
+      /**
+       * When the attempt expires.
+       */
+      expiresAt: WireInstant;
+    }
+  | {
+      status: "failed";
+      /**
+       * Why the sign-in failed.
+       */
+      reason: AccountSignInFailureReason;
+    };
 /**
  * Where a waiting sign-in stands: the person is in the browser, or the service is finishing it.
  */
@@ -36,7 +101,11 @@ export type AccountSignInStep = "inBrowser" | "finishing";
  * Why the relay signed this machine out, kept until the next sign-in. `unusedSignIn` is the
  * relay ending a sign-in no trade reached in 90 days, never the attempt's own expiry.
  */
-export type AccountSignOutCause = "reusedSignIn" | "machineRemoved" | "unusedSignIn";
+export type AccountSignOutCause =
+  | "machineKeyChanged"
+  | "reusedSignIn"
+  | "machineRemoved"
+  | "unusedSignIn";
 /**
  * Why a sign-in attempt failed; a cancel is no failure.
  */
@@ -68,20 +137,24 @@ export type AccountSignInState =
   | {
       state: "signedIn";
       /**
-       * The relay's `https` origin the service holds, which the window admits as the
-       * relay's; `null` while none is set.
+       * The HTTPS origin for this attempt or the saved origin, null when neither exists.
+       * The service saves a proposed origin only after the first successful sign-in.
        */
       relayOrigin: SiteOrigin | null;
       /**
        * The account.
        */
       userId: UserId;
+      /**
+       * The name the account supplied at sign-in.
+       */
+      displayName: string;
     }
   | {
       state: "signingIn";
       /**
-       * The relay's `https` origin the service holds, which the window admits as the
-       * relay's; `null` while none is set.
+       * The HTTPS origin for this attempt or the saved origin, null when neither exists.
+       * The service saves a proposed origin only after the first successful sign-in.
        */
       relayOrigin: SiteOrigin | null;
       /**
@@ -108,8 +181,8 @@ export type AccountSignInState =
   | {
       state: "signedOut";
       /**
-       * The relay's `https` origin the service holds, which the window admits as the
-       * relay's; `null` while none is set.
+       * The HTTPS origin for this attempt or the saved origin, null when neither exists.
+       * The service saves a proposed origin only after the first successful sign-in.
        */
       relayOrigin: SiteOrigin | null;
       /**
@@ -128,6 +201,10 @@ export type AccountSignInState =
  */
 export interface AccountSignInRequest {
   /**
+   * The client that started the sign-in.
+   */
+  startedFrom: AccountSignInSource;
+  /**
    * How the sign-in comes back.
    */
   way: AccountSignInWay;
@@ -136,23 +213,6 @@ export interface AccountSignInRequest {
    * relay address.
    */
   relayAddress?: string;
-}
-/**
- * The started sign-in: its id, the address to open, which holds no secret, and when it expires.
- */
-export interface AccountSignInResponse {
-  /**
-   * The attempt.
-   */
-  attemptId: AccountSignInAttemptId;
-  /**
-   * `https://<relay>/oauth/authorize?client_id=…&request_uri=…`.
-   */
-  authorizationUrl: string;
-  /**
-   * When the attempt expires.
-   */
-  expiresAt: WireInstant;
 }
 /**
  * Hands a pasted code to the attempt waiting for it. `Debug` prints only a marker for the code.

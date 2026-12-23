@@ -246,7 +246,8 @@ export type McpServerSignInUnsupportedReason =
   | "unusableMetadata"
   | "noS256Challenge"
   | "ownerCallbackUnserved"
-  | "noProviderFlow";
+  | "noProviderFlow"
+  | "proofOfPossessionRequired";
 /**
  * Why the daemon's receipt key could not be used: one `mcp.bindingStoreUnavailable` cause.
  */
@@ -270,6 +271,10 @@ export type McpBindingStoreUnavailableCause =
  * `mcp.server.signIn` has answered arrives here as `failure`, never as a late error.
  */
 export interface McpServerSignInCompletedPayload {
+  /**
+   * The exact inventory row, including its project, distribution or provider account.
+   */
+  serverBindingId: McpServerBindingId;
   /**
    * The provider.
    */
@@ -341,11 +346,11 @@ export interface McpServerBlockedByPolicyDetails {
   /**
    * The policy that keeps the server out.
    */
-  policy: McpKeepOutPolicy;
+  policy?: McpKeepOutPolicy;
   /**
    * Where the policy is set.
    */
-  origin: McpOverrideOrigin;
+  origin?: McpOverrideOrigin;
   /**
    * The provider's own words, where its own command refused the server.
    */

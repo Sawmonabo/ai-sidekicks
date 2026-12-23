@@ -213,15 +213,36 @@ export interface AgentChildRunStopAllRequest {
    * The session whose agents to stop.
    */
   sessionId: SessionId;
+  /**
+   * Interrupt the lead and each session directly exchanging messages with it as well.
+   */
+  interruptEverything: boolean;
 }
 /**
- * Every child the stop reached, each with its own outcome; nothing is atomic.
+ * A session reached by Interrupt everything, with the reason its stop failed, if any.
+ */
+export interface SessionInterruptOutcome {
+  /**
+   * The lead or one of its direct exchange peers.
+   */
+  sessionId: SessionId;
+  /**
+   * A failure on one session leaves all the others eligible for interruption.
+   */
+  failure?: string;
+}
+/**
+ * Every child and session the stop reached, each with its own outcome.
  */
 export interface AgentChildRunStopAllResponse {
   /**
    * One row per child.
    */
   children: ChildStopOutcome[];
+  /**
+   * Lead and peer results, empty for a stop limited to children.
+   */
+  sessions: SessionInterruptOutcome[];
 }
 /**
  * The details an `agent.childRun.controlRefused` refusal carries.

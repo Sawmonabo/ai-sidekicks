@@ -5,10 +5,10 @@
 
 import type { AgentId } from "../../agent/definition.js";
 import type { ProjectId } from "../../project.js";
-import type { SessionWaitingChange } from "../../session/controls/events.js";
 import type { PermissionLevel, SessionMode } from "../../session/controls/methods.js";
 import type { SessionId } from "../../session/id.js";
 import type { SessionCompactionBound } from "../../session/inspector.js";
+import type { ProviderAccountId } from "../account/record.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
 import type { ProviderCommandListResponse } from "./commands.js";
@@ -37,9 +37,8 @@ export const PROVIDER_TIMEOUT_CODE = "provider.timeout" as const;
 /**
  * One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
  * its catalog's read answered, so one provider's outage never hides another's models. With no
- * session named, the provider is read once, on its current account, and the outcome is that
- * read's: its models with that account's own mark, or its failure, a provider with no account
- * registered among them.
+ * session named, a missing or signed-out default account reports a failure. Each available
+ * provider lists models once on its default account.
  */
 export type ProviderModelReport =
   | {
@@ -48,8 +47,7 @@ export type ProviderModelReport =
        */
       providerName: ProviderId;
       /**
-       * Its models in the provider's own order, each named by its id and display name; a model
-       * the provider hides is never listed.
+       * Every model the provider lists, in its own order, with its id and display name.
        */
       models: ProviderModel[];
       /**
@@ -107,13 +105,17 @@ export type ProviderModeReport =
 
 /**
  * The lead's destination and optional model pick. An existing session supplies the folder and
- * bound account. For a draft the provider resolves the person's settings on its current account.
+ * bound account. A draft uses the named account or the provider's current account.
  */
 export interface ProviderLeadReadRequest {
   /**
    * The provider the picker is reading.
    */
   provider: ProviderId;
+  /**
+   * The account chosen for a draft, absent to follow the current account. A session uses its own.
+   */
+  providerAccountId?: ProviderAccountId;
   /**
    * The session whose current lead is being read, absent for a draft.
    */
@@ -164,13 +166,13 @@ export interface ProviderLeadReadResponse {
    */
   providerWarning?: string;
   /**
+   * Whether it is Windows, rather than this account, that rules out Sandboxed.
+   */
+  sandboxUnavailableOnWindows?: boolean;
+  /**
    * The provider's reason where Sandboxed is temporarily unavailable.
    */
   sandboxUnavailableReason?: string;
-  /**
-   * Changes the process has yet to apply. Absent for a draft.
-   */
-  waitingChanges?: SessionWaitingChange[];
   /**
    * The model's window, threshold and known stops, or `null` until the provider reports them.
    */
@@ -224,8 +226,7 @@ export interface ProviderModelsListed {
    */
   providerName: ProviderId;
   /**
-   * Its models in the provider's own order, each named by its id and display name; a model
-   * the provider hides is never listed.
+   * Every model the provider lists, in its own order, with its id and display name.
    */
   models: ProviderModel[];
   /**

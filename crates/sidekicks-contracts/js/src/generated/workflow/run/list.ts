@@ -4,6 +4,7 @@
 // The runs table's page: the `workflow.run.list` filters, one row per run and the count of every run the filters match.
 
 import type { WireInstant } from "../../internal/wire-scalars.js";
+import type { WorkspaceId } from "../../repo/mount.js";
 import type { SessionId } from "../../session/id.js";
 import type { WorkflowDefinitionId, WorkflowVersionId } from "../definition/document.js";
 import type { WorkflowRunId } from "./id.js";
@@ -891,13 +892,17 @@ export type WorkflowRunSummary =
 /**
  * The `workflow.run.list` input: the runs table's filters (workflow, status, trigger kind and date
  * range) and the version scope `Show runs` hands in, which comes only with the workflow it belongs
- * to. Without `sessionId` it lists every run this daemon ran.
+ * to. Session and workspace filters select the owner and the working folder independently.
  */
 export interface WorkflowRunListRequest {
   /**
-   * The session whose runs are listed; absent, every run this daemon ran.
+   * Only runs belonging to this session.
    */
   sessionId?: SessionId;
+  /**
+   * Only runs that worked in this workspace's current folder, even from another session.
+   */
+  workspaceId?: WorkspaceId;
   /**
    * The workflow whose runs are listed.
    */

@@ -39,8 +39,8 @@ export const WORKFLOW_RUN_NOT_DELETABLE_CODE = "workflow.run.notDeletable" as co
 /**
  * The chain's question as its first run's page carries it: open, or answered with the decision and
  * the run count it was taken at, which its receipt reads (`Kept going at 100 runs`). It is
- * answered through `workflow.gate.resolve` naming no node: `approved` keeps the chain going,
- * `rejected` stops every run of it.
+ * answered through `workflow.gate.resolve` without an execution index. Approval keeps the chain
+ * going and rejection stops every run of it.
  */
 export type WorkflowChainQuestion =
   | {

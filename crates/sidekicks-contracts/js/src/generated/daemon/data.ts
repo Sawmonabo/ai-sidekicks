@@ -15,6 +15,9 @@ import type { ProviderId } from "../provider/id.js";
  */
 export const DAEMON_DATA_FOLDER_NAME = ".ai-sidekicks" as const;
 
+/** A completed erase leaves this empty file until the desktop clears its profile and logs. */
+export const DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME = ".erase-desktop-logs" as const;
+
 /**
  * The id of one export job, minted by the service.
  */

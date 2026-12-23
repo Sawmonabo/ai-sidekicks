@@ -20,7 +20,7 @@ export type QuestionId = string & { readonly __brand: "QuestionId" };
  * field is a whole number or a yes-or-no, where its schema types the field so; a workflow reply
  * wait's page and a path question are text.
  */
-export type QuestionKind = "choice" | "text" | "number" | "integer" | "flag";
+export type QuestionKind = "choice" | "text" | "number" | "integer" | "flag" | "url";
 /**
  * The answer a form field starts from, as the form declared it: the label of the option it
  * preselects (several labels on a field of several picks), or a typed field's value in its own

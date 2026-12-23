@@ -379,9 +379,17 @@ export interface WorktreeStatusReadRequest {
  */
 export interface NewWorktreeSuggestion {
   /**
-   * The name's fixed part, from the branch pattern.
+   * The branch pattern before the editable title.
    */
   fixedPart: string;
+  /**
+   * Everything after the title, including a session id when the pattern places it there.
+   */
+  fixedAfter: string;
+  /**
+   * Number of ASCII characters that fit in the worktree folder after the session prefix.
+   */
+  tailLimit: number;
   /**
    * A tail suggested from the session title; absent when the name has none, as for a branch
    * name the person typed that the pattern did not make or a session with no title words.

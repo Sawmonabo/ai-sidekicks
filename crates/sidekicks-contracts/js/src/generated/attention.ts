@@ -8,7 +8,7 @@ import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { KeychainRefusalCause } from "./keychain.js";
 import type { EmptyPayload } from "./method-descriptor.js";
 import type { ProviderId } from "./provider/id.js";
-import type { SessionId } from "./session/id.js";
+import type { EventCursor, SessionId } from "./session/id.js";
 import type { WorkflowNodeId } from "./workflow/definition/document.js";
 import type { WorkflowRunId } from "./workflow/run/id.js";
 
@@ -20,6 +20,9 @@ export const ATTENTION_ID_MAX_LEN = 256 as const;
 
 /** The longest mail password or web address the daemon accepts. */
 export const ATTENTION_DELIVERY_SECRET_MAX_LEN = 8192 as const;
+
+/** Domains whose outgoing service requires Microsoft sign-in. */
+export const MICROSOFT_MAIL_HOSTS = ["office365.com", "outlook.com", "hotmail.com"] as const;
 
 /** Every attention trigger; a client never invents one. */
 export const ATTENTION_TRIGGERS = [
@@ -109,6 +112,10 @@ export type AttentionItem =
        */
       runId?: string;
       /**
+       * The workflow run this moment opens, even when its agent has a run of its own.
+       */
+      workflowRunId?: WorkflowRunId;
+      /**
        * What raised it.
        */
       trigger: AttentionMomentTrigger;
@@ -180,7 +187,7 @@ export type AttentionItem =
       /**
        * The run.
        */
-      runId: string;
+      runId: WorkflowRunId;
       /**
        * Always `workflowNotify`.
        */
@@ -270,9 +277,39 @@ export type AttentionItem =
       bannerState: "withheld";
     };
 /**
+ * Where the desktop sends an eligible banner.
+ */
+export type BannerDelivery = "desktop" | "service" | "unavailable";
+/**
  * How far an `attention.subscribe` that names a session narrows the projection.
  */
 export type AttentionSubscribeScope = "run" | "session";
+/**
+ * Which part of the email the server refused.
+ */
+export type AttentionDeliveryRefusalStage = "address" | "message";
+/**
+ * A key in the mail server directory.
+ */
+export type MailDomain = string;
+/**
+ * Whether this mailbox has a usable Microsoft sign-in.
+ */
+export type AttentionMailSignIn = "signedOut" | "signedIn" | "refused";
+/**
+ * Whether the Microsoft sign-in succeeded.
+ */
+export type AttentionMailSignInOutcome = "success" | "failure";
+/**
+ * Why the sign-in did not finish.
+ */
+export type AttentionMailSignInReason =
+  | "canceled"
+  | "expired"
+  | "differentAccount"
+  | "failed"
+  | "locked"
+  | "unavailable";
 /**
  * The two ways a moment leaves the machine.
  */
@@ -300,9 +337,60 @@ export type AttentionDeliveryStoreUnavailableCause =
   | "secretMissing"
   | "secretDamaged";
 /**
- * What a channel asked to test is missing: the web address, or the mail password.
+ * What the web address last did. The address is shown back as its scheme and host only, present
+ * exactly when an address is saved; neither the address nor its signing secret is ever sent.
  */
-export type AttentionDeliveryMissing = "address" | "password";
+export type AttentionWebAddressDelivery = {
+  lastOutcome?: {
+    [k: string]: unknown | undefined;
+  };
+} & {
+  /**
+   * Whether an address is saved.
+   */
+  saved: boolean;
+  /**
+   * The saved address's scheme and host, or `null` when nothing is saved.
+   */
+  host: string | null;
+  /**
+   * Its last attempt, or `null`.
+   */
+  lastOutcome: AttentionDeliveryOutcome | null;
+};
+/**
+ * What the email digest last did; the mail password is never sent.
+ */
+export type AttentionEmailDigestDelivery = {
+  lastOutcome?: {
+    [k: string]: unknown | undefined;
+  };
+} & {
+  /**
+   * The saved Microsoft account's state.
+   */
+  signIn: AttentionMailSignIn;
+  /**
+   * Domains and aliases the service already knows how to reach.
+   */
+  knownMailDomains: MailDomain[];
+  /**
+   * Domains and aliases that use Microsoft sign-in.
+   */
+  microsoftMailDomains: MailDomain[];
+  /**
+   * Whether a mail password is saved.
+   */
+  passwordSaved: boolean;
+  /**
+   * Its last attempt, or `null`.
+   */
+  lastOutcome: AttentionDeliveryOutcome | null;
+};
+/**
+ * What a channel still needs before it can send.
+ */
+export type AttentionDeliveryMissing = "address" | "mailServer" | "signIn" | "password";
 
 /**
  * A provider's new build: the build its command moved from and to, with the address of the
@@ -336,6 +424,14 @@ export interface AttentionProjection {
    * Every entry.
    */
   items: AttentionItem[];
+  /**
+   * Whether a desktop on this machine is handling banners, for the login task.
+   */
+  hasBannerPoster?: boolean;
+  /**
+   * How the elected desktop posts. Absent on every other subscription.
+   */
+  bannerDelivery?: BannerDelivery;
 }
 /**
  * `attention.subscribe`: with no session named, the whole projection across every session and
@@ -344,6 +440,10 @@ export interface AttentionProjection {
  * `scope` needs a session.
  */
 export interface AttentionSubscribeRequest {
+  /**
+   * Requests the single local desktop role that posts and settles machine-wide banners.
+   */
+  bannerPoster?: boolean;
   /**
    * The session to narrow to.
    */
@@ -399,6 +499,32 @@ export interface AttentionSeenUpdateRequest {
   subject: AttentionSeenSubject;
 }
 /**
+ * The browser address for a new sign-in and where to follow its completion.
+ */
+export interface AttentionMailAccountSignInResponse {
+  /**
+   * The sign-in page.
+   */
+  authorizationUrl: string;
+  /**
+   * Follow the service's log from here so a fast reply is never lost.
+   */
+  afterCursor: EventCursor;
+}
+/**
+ * The end of one sign-in attempt. No token or account identifier leaves the service.
+ */
+export interface AttentionMailAccountSignInCompletedPayload {
+  /**
+   * Whether the account was saved.
+   */
+  outcome: AttentionMailSignInOutcome;
+  /**
+   * Why it was not saved.
+   */
+  reason?: AttentionMailSignInReason;
+}
+/**
  * A channel's last attempt. `httpStatus` is the address's answer, `null` where it gave none;
  * `cause` is present exactly on a `storeUnavailable` attempt; `undelivered` counts the messages
  * given up on since the last delivery.
@@ -417,6 +543,10 @@ export interface AttentionDeliveryOutcome {
    */
   cause?: AttentionDeliveryStoreUnavailableCause;
   /**
+   * What the mail server refused. A web address never carries this.
+   */
+  stage?: AttentionDeliveryRefusalStage;
+  /**
    * The address's HTTP status, or `null`.
    */
   httpStatus: number | null;
@@ -424,37 +554,6 @@ export interface AttentionDeliveryOutcome {
    * Messages given up on since the last delivery.
    */
   undelivered: number;
-}
-/**
- * What the web address last did. The address is shown back as its scheme and host only, present
- * exactly when an address is saved; neither the address nor its signing secret is ever sent.
- */
-export interface AttentionWebAddressDelivery {
-  /**
-   * Whether an address is saved.
-   */
-  saved: boolean;
-  /**
-   * The saved address's scheme and host, or `null` when nothing is saved.
-   */
-  host: string | null;
-  /**
-   * Its last attempt, or `null`.
-   */
-  lastOutcome: AttentionDeliveryOutcome | null;
-}
-/**
- * What the email digest last did; the mail password is never sent.
- */
-export interface AttentionEmailDigestDelivery {
-  /**
-   * Whether a mail password is saved.
-   */
-  passwordSaved: boolean;
-  /**
-   * Its last attempt, or `null`.
-   */
-  lastOutcome: AttentionDeliveryOutcome | null;
 }
 /**
  * What each channel last did.
@@ -551,6 +650,12 @@ export interface AttentionDeliveryNotConfiguredDetails {
   missing: AttentionDeliveryMissing;
 }
 
+export {
+  validateAttentionMailAccountSignInCompletedPayload,
+  validateAttentionMailSignInOutcome,
+  validateAttentionMailSignInReason,
+} from "./checks/attention.js";
+
 /** The methods of {@link ATTENTION_METHOD_DESCRIPTORS}, each with its kind. */
 export interface AttentionMethodDescriptors {
   readonly "attention.subscribe": {
@@ -585,6 +690,16 @@ export interface AttentionMethodDescriptors {
   };
   readonly "attention.mailPassword.delete": {
     readonly method: "attention.mailPassword.delete";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
+  readonly "attention.mailAccount.signIn": {
+    readonly method: "attention.mailAccount.signIn";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
+  readonly "attention.mailAccount.signOut": {
+    readonly method: "attention.mailAccount.signOut";
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
@@ -632,6 +747,14 @@ export interface AttentionMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "attention.mailPassword.delete": {
+    readonly params: EmptyPayload;
+    readonly result: EmptyPayload;
+  };
+  readonly "attention.mailAccount.signIn": {
+    readonly params: EmptyPayload;
+    readonly result: AttentionMailAccountSignInResponse;
+  };
+  readonly "attention.mailAccount.signOut": {
     readonly params: EmptyPayload;
     readonly result: EmptyPayload;
   };
@@ -683,6 +806,16 @@ export const ATTENTION_METHOD_DESCRIPTORS: AttentionMethodDescriptors =
     }),
     "attention.mailPassword.delete": /* @__PURE__ */ Object.freeze({
       method: "attention.mailPassword.delete",
+      procedureType: "mutation",
+      mutating: true,
+    }),
+    "attention.mailAccount.signIn": /* @__PURE__ */ Object.freeze({
+      method: "attention.mailAccount.signIn",
+      procedureType: "mutation",
+      mutating: true,
+    }),
+    "attention.mailAccount.signOut": /* @__PURE__ */ Object.freeze({
+      method: "attention.mailAccount.signOut",
       procedureType: "mutation",
       mutating: true,
     }),

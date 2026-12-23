@@ -6,6 +6,9 @@
 import type { SessionId } from "../session/id.js";
 import type { EventEnvelopeVersion } from "./version.js";
 
+/** The daemon's session for events about this machine, including sign-in completions. */
+export const DAEMON_SCOPE_SENTINEL_SESSION_ID = "ffffffff-ffff-ffff-ffff-ffffffffffff" as const;
+
 /**
  * The largest `sequence` an envelope may carry, not a tunable: `sequence` travels as an
  * IEEE-754 double, which holds integers exactly only up to 2^53 − 1, so above it two events

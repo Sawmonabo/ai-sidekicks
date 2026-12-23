@@ -72,9 +72,13 @@ export type ChangeRequestFrame =
        */
       requests: ChangeRequestSummary[];
       /**
-       * The last successful read.
+       * The service that supplied the request vocabulary.
        */
-      readAt: WireInstant;
+      hostKind?: GitHostKind;
+      /**
+       * The last successful read, absent while the first read keeps failing.
+       */
+      readAt?: WireInstant;
       /**
        * The last failed read since.
        */
@@ -87,9 +91,13 @@ export type ChangeRequestFrame =
        */
       requests: ChangeRequestDetail[];
       /**
-       * The last successful read.
+       * The service that supplied the request vocabulary.
        */
-      readAt: WireInstant;
+      hostKind?: GitHostKind;
+      /**
+       * The last successful read, absent while the first read keeps failing.
+       */
+      readAt?: WireInstant;
       /**
        * The last failed read since.
        */
@@ -186,10 +194,6 @@ export interface ChangeRequestSummary {
    */
   number: ChangeRequestNumber;
   /**
-   * Its address on the host.
-   */
-  url?: HostingAddress;
-  /**
    * Where it stands.
    */
   state: ChangeRequestState;
@@ -205,6 +209,10 @@ export interface ChangeRequestSummary {
    * Its review decision; absent when the host recorded none.
    */
   reviewDecision?: ChangeRequestReviewDecision;
+  /**
+   * Its address on the host.
+   */
+  url?: HostingAddress;
 }
 /**
  * `git.changeRequest.subscribe`: the session's branch and the depth to read at.
@@ -317,10 +325,6 @@ export interface ChangeRequestDetail {
    */
   number: ChangeRequestNumber;
   /**
-   * Its address on the host.
-   */
-  url?: HostingAddress;
-  /**
    * Where it stands.
    */
   state: ChangeRequestState;
@@ -336,6 +340,18 @@ export interface ChangeRequestDetail {
    * Its review decision; absent when the host recorded none.
    */
   reviewDecision?: ChangeRequestReviewDecision;
+  /**
+   * The address identifying this request across repository and host switches.
+   */
+  url: HostingAddress;
+  /**
+   * The request identity, target and signed-in account at the time of this read.
+   */
+  reviewContext: ReviewContext;
+  /**
+   * The author on the hosting service.
+   */
+  author: string;
   /**
    * Whether the person wrote it.
    */
@@ -423,6 +439,27 @@ export interface GitLabelListResponse {
   labels: LabelCandidate[];
 }
 /**
+ * The same head can be reviewed against another base or under another account.
+ */
+export interface ReviewContext {
+  /**
+   * The request's permanent host identity.
+   */
+  requestId: HostHandle;
+  /**
+   * The account the hosting tool is using.
+   */
+  viewerId: HostHandle;
+  /**
+   * The branch the change would merge into.
+   */
+  baseBranch: string;
+  /**
+   * The host's comparison base, absent while a new diff is being prepared.
+   */
+  baseCommitId?: GitObjectId;
+}
+/**
  * `git.review.submit`. The notes are the session's held notes, read from the daemon's own
  * store, so no note text crosses the wire; `body` is the verdict's one free-standing summary.
  */
@@ -436,6 +473,22 @@ export interface GitReviewSubmitRequest {
    */
   changeRequestNumber: ChangeRequestNumber;
   /**
+   * The address of the request the person selected.
+   */
+  requestUrl: HostingAddress;
+  /**
+   * The head the reader reviewed. A newer head requires a fresh review.
+   */
+  headCommitId: GitObjectId;
+  /**
+   * The request and account the person saw.
+   */
+  reviewContext: ReviewContext;
+  /**
+   * Resending this key returns the original result, even after a disconnect.
+   */
+  clientIdempotencyKey: string;
+  /**
    * The verdict.
    */
   verdict: ReviewSubmitVerdict;
@@ -443,6 +496,57 @@ export interface GitReviewSubmitRequest {
    * The summary.
    */
   body?: string;
+}
+/**
+ * The session keeps this review until its outcome can be confirmed.
+ */
+export interface PendingReview {
+  /**
+   * The submission to check, including the original account and summary.
+   */
+  request: GitReviewSubmitRequest;
+  /**
+   * The hosting service that received the submission.
+   */
+  hostKind: GitHostKind;
+  /**
+   * The held notes that may already have posted.
+   */
+  noteIds: ReviewNoteId[];
+}
+/**
+ * The person checked the host and identified exactly what was published.
+ */
+export interface ReviewResolution {
+  /**
+   * Whether the approval or request for changes was recorded.
+   */
+  verdictPosted: boolean;
+  /**
+   * Whether the host posted the summary.
+   */
+  summaryPosted: boolean;
+  /**
+   * Only these notes will leave the held set.
+   */
+  postedNoteIds: ReviewNoteId[];
+}
+/**
+ * Checks an earlier submission without posting. An explicit resolution needs no host access.
+ */
+export interface GitReviewRecoverRequest {
+  /**
+   * The owning session.
+   */
+  sessionId: SessionId;
+  /**
+   * The key of the original submission.
+   */
+  clientIdempotencyKey: string;
+  /**
+   * What the person confirmed on the host. Omit to ask the host to check.
+   */
+  resolution?: ReviewResolution;
 }
 /**
  * A note the host refused to post, and why.
@@ -464,9 +568,17 @@ export interface ReviewNoteFailure {
  */
 export interface GitReviewSubmitResponse {
   /**
+   * A summary can post independently of both line notes and the verdict.
+   */
+  summaryPosted: boolean;
+  /**
    * The review's address.
    */
   reviewUrl?: HostingAddress;
+  /**
+   * The host could not apply the verdict. Already published notes remain posted.
+   */
+  verdictFailure?: string;
   /**
    * The notes posted.
    */
@@ -489,6 +601,10 @@ export interface GitReviewThreadResolveRequest {
    * The change request.
    */
   changeRequestNumber: ChangeRequestNumber;
+  /**
+   * The address of the request the person selected.
+   */
+  requestUrl: HostingAddress;
   /**
    * The thread.
    */
@@ -519,6 +635,10 @@ export interface GitReviewThreadReplyRequest {
    * The change request.
    */
   changeRequestNumber: ChangeRequestNumber;
+  /**
+   * The address of the request the person selected.
+   */
+  requestUrl: HostingAddress;
   /**
    * The thread.
    */
@@ -553,6 +673,10 @@ export interface GitCheckLogReadRequest {
    * The change request.
    */
   changeRequestNumber: ChangeRequestNumber;
+  /**
+   * The address of the request the person selected.
+   */
+  requestUrl: HostingAddress;
   /**
    * The check.
    */

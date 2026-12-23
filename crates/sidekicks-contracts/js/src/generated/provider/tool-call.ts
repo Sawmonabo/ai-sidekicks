@@ -36,6 +36,14 @@ export interface ToolCallAction {
    * as a search whose query the provider names only when the call ends.
    */
   subject?: string;
+  /**
+   * A file's first line, when named by the provider.
+   */
+  line?: number;
+  /**
+   * A one-based column on that line.
+   */
+  column?: number;
 }
 
 export {

@@ -9,8 +9,13 @@ import type { WireInstant } from "../../../internal/wire-scalars.js";
 import type { ProviderAccountId } from "../../../provider/account/record.js";
 import type { ProviderId } from "../../../provider/id.js";
 import type { QuestionId } from "../../../question.js";
+import type { PermissionLevel } from "../../../session/controls/methods.js";
 import type { UsdMicros } from "../../../session/cost.js";
-import type { WorkflowNodeId } from "../../definition/document.js";
+import type {
+  WorkflowContentHash,
+  WorkflowNodeId,
+  WorkflowVersionId,
+} from "../../definition/document.js";
 import type { WorkflowItem, WorkflowStepError } from "../../definition/item.js";
 import type { WorkflowRunId } from "../id.js";
 import type { WorkflowRunEpoch, WorkflowRunPauseNumber } from "../snapshot.js";
@@ -158,6 +163,18 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
        * When it started.
        */
       startedAt: WireInstant;
@@ -259,6 +276,18 @@ export type WorkflowStep =
        * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
        */
       source: (WorkflowStepSource | null)[];
+      /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
       /**
        * When it started.
        */
@@ -363,6 +392,18 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
+           * The version that computed a reused output. Other steps use their run's version.
+           */
+          reusedVersionId?: WorkflowVersionId;
+          /**
+           * The pin this step or its source actually used, independent of later pin edits.
+           */
+          pinHash?: WorkflowContentHash;
+          /**
+           * The level this agent step ran at when its account required a different one.
+           */
+          permissionLevel?: PermissionLevel;
+          /**
            * When it started.
            */
           startedAt: WireInstant;
@@ -462,6 +503,18 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
+           * The version that computed a reused output. Other steps use their run's version.
+           */
+          reusedVersionId?: WorkflowVersionId;
+          /**
+           * The pin this step or its source actually used, independent of later pin edits.
+           */
+          pinHash?: WorkflowContentHash;
+          /**
+           * The level this agent step ran at when its account required a different one.
+           */
+          permissionLevel?: PermissionLevel;
+          /**
            * When it started.
            */
           startedAt: WireInstant;
@@ -559,6 +612,18 @@ export type WorkflowStep =
            * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
            */
           source: (WorkflowStepSource | null)[];
+          /**
+           * The version that computed a reused output. Other steps use their run's version.
+           */
+          reusedVersionId?: WorkflowVersionId;
+          /**
+           * The pin this step or its source actually used, independent of later pin edits.
+           */
+          pinHash?: WorkflowContentHash;
+          /**
+           * The level this agent step ran at when its account required a different one.
+           */
+          permissionLevel?: PermissionLevel;
           /**
            * When it started.
            */
@@ -658,6 +723,18 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
+           * The version that computed a reused output. Other steps use their run's version.
+           */
+          reusedVersionId?: WorkflowVersionId;
+          /**
+           * The pin this step or its source actually used, independent of later pin edits.
+           */
+          pinHash?: WorkflowContentHash;
+          /**
+           * The level this agent step ran at when its account required a different one.
+           */
+          permissionLevel?: PermissionLevel;
+          /**
            * When it started.
            */
           startedAt: WireInstant;
@@ -756,6 +833,18 @@ export type WorkflowStep =
            */
           source: (WorkflowStepSource | null)[];
           /**
+           * The version that computed a reused output. Other steps use their run's version.
+           */
+          reusedVersionId?: WorkflowVersionId;
+          /**
+           * The pin this step or its source actually used, independent of later pin edits.
+           */
+          pinHash?: WorkflowContentHash;
+          /**
+           * The level this agent step ran at when its account required a different one.
+           */
+          permissionLevel?: PermissionLevel;
+          /**
            * When it started.
            */
           startedAt: WireInstant;
@@ -853,6 +942,18 @@ export type WorkflowStep =
            * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
            */
           source: (WorkflowStepSource | null)[];
+          /**
+           * The version that computed a reused output. Other steps use their run's version.
+           */
+          reusedVersionId?: WorkflowVersionId;
+          /**
+           * The pin this step or its source actually used, independent of later pin edits.
+           */
+          pinHash?: WorkflowContentHash;
+          /**
+           * The level this agent step ran at when its account required a different one.
+           */
+          permissionLevel?: PermissionLevel;
           /**
            * When it started.
            */
@@ -954,6 +1055,18 @@ export type WorkflowStep =
        * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
        */
       source: (WorkflowStepSource | null)[];
+      /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
       /**
        * When it started.
        */
@@ -1057,6 +1170,18 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
        * When it started.
        */
       startedAt: WireInstant;
@@ -1158,6 +1283,18 @@ export type WorkflowStep =
        * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
        */
       source: (WorkflowStepSource | null)[];
+      /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
       /**
        * When it started.
        */
@@ -1261,6 +1398,18 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
        * When it started.
        */
       startedAt: WireInstant;
@@ -1363,6 +1512,18 @@ export type WorkflowStep =
        */
       source: (WorkflowStepSource | null)[];
       /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
        * When it started.
        */
       startedAt: WireInstant;
@@ -1464,6 +1625,18 @@ export type WorkflowStep =
        * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
        */
       source: (WorkflowStepSource | null)[];
+      /**
+       * The version that computed a reused output. Other steps use their run's version.
+       */
+      reusedVersionId?: WorkflowVersionId;
+      /**
+       * The pin this step or its source actually used, independent of later pin edits.
+       */
+      pinHash?: WorkflowContentHash;
+      /**
+       * The level this agent step ran at when its account required a different one.
+       */
+      permissionLevel?: PermissionLevel;
       /**
        * When it started.
        */

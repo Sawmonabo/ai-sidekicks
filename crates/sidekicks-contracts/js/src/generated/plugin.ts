@@ -62,6 +62,10 @@ export interface PluginSummary {
    */
   installed: boolean;
   /**
+   * Whether installing or removing this plugin affects only the signed-in account.
+   */
+  accountScoped: boolean;
+  /**
    * Whether the installed plugin offers editable options.
    */
   hasOptions: boolean;
@@ -136,6 +140,10 @@ export interface PluginCatalogEntry {
    * Whether the provider reports it installed.
    */
   installed: boolean;
+  /**
+   * Whether installing or removing this plugin affects only the signed-in account.
+   */
+  accountScoped: boolean;
   /**
    * Whether the installed plugin offers editable options.
    */

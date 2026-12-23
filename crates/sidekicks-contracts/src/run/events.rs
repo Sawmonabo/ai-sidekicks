@@ -103,42 +103,48 @@ literal! {
 /// its own state carries, with its own doc and any rule it holds between its members. Each refuses
 /// another state's `newState` and every member only another state carries.
 macro_rules! run_state_change_payloads {
+    (@declare [content] $($definition:tt)*) => {
+        crate::event::declared_variants::with_machine_content_descriptor! { $($definition)* }
+    };
+    (@declare [] $($definition:tt)*) => { $($definition)* };
     ($(
         $(#[$attribute:meta])+
-        pub struct $name:ident: $new_state:ty { $($extra:tt)* }
+        pub struct $name:ident: $new_state:ty $(, $body:ident)? { $($extra:tt)* }
     )+) => {$(
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        #[garde(allow_unvalidated)]
-        $(#[$attribute])+
-        pub struct $name {
-            /// The session.
-            pub session_id: SessionId,
-            /// The run.
-            pub run_id: RunId,
-            /// The run version after the transition.
-            pub run_version: SafeInt<0>,
-            /// The state it left.
-            pub previous_state: RunState,
-            /// The state it entered.
-            pub new_state: $new_state,
-            /// Why the run failed.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "RunFailureCategory")]
-            pub failure_category: Option<RunFailureCategory>,
-            /// Why the run needs recovery.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "RecoveryCondition")]
-            pub recovery_condition: Option<RecoveryCondition>,
-            $($extra)*
+        run_state_change_payloads! { @declare [$($body)?]
+            #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            #[garde(allow_unvalidated)]
+            $(#[$attribute])+
+            pub struct $name {
+                /// The session.
+                pub session_id: SessionId,
+                /// The run.
+                pub run_id: RunId,
+                /// The run version after the transition.
+                pub run_version: SafeInt<0>,
+                /// The state it left.
+                pub previous_state: RunState,
+                /// The state it entered.
+                pub new_state: $new_state,
+                /// Why the run failed.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "RunFailureCategory")]
+                pub failure_category: Option<RunFailureCategory>,
+                /// Why the run needs recovery.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "RecoveryCondition")]
+                pub recovery_condition: Option<RecoveryCondition>,
+                $($extra)*
+            }
         }
     )+};
 }
@@ -172,8 +178,8 @@ run_state_change_payloads! {
     /// The `agent.run.paused` payload.
     pub struct AgentRunPausedPayload: AgentRunPausedNewState {}
 
-    /// The `agent.run.completed` payload.
-    pub struct AgentRunCompletedPayload: AgentRunCompletedNewState {
+    /// The `agent.run.completed` payload. A structured JSON answer stays in its local body.
+    pub struct AgentRunCompletedPayload: AgentRunCompletedNewState, content {
         /// Present only on a terminal the daemon itself closed, which is never a crash.
         #[serde(
             default,

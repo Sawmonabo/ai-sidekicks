@@ -62,9 +62,36 @@ export const TERMINAL_CONTROL_CHANGED_REASONS = [
  */
 export type TerminalId = string & { readonly __brand: "TerminalId" };
 /**
- * Where one shell's process stands. A shell that ends keeps its entry with its exit code until it
- * is closed; a shell that could not start keeps its entry with the daemon's words for why, and
- * takes no input.
+ * Why a terminal could not start. Only a missing program carries its path.
+ */
+export type TerminalStartFailure =
+  | {
+      kind: "systemLimitReached";
+    }
+  | {
+      kind: "workingFolderGone";
+    }
+  | {
+      kind: "serviceStopping";
+    }
+  | {
+      kind: "diskFull";
+    }
+  | {
+      kind: "workingFolderAccessDenied";
+    }
+  | {
+      kind: "programNotFound";
+      /**
+       * The name or path the shell would have started with.
+       */
+      program: string;
+    }
+  | {
+      kind: "other";
+    };
+/**
+ * A shell that exits or cannot start keeps its entry until the tab is closed.
  */
 export type TerminalShellStatus =
   | {
@@ -80,9 +107,9 @@ export type TerminalShellStatus =
   | {
       state: "didNotStart";
       /**
-       * The daemon's words for why.
+       * What prevented the shell from starting.
        */
-      cause: string;
+      cause: TerminalStartFailure;
     };
 /**
  * One change on a shell's output stream; `cursor` is the shell's output offset once the change is
@@ -192,10 +219,12 @@ export type TerminalOutputChange =
  * output feed (`terminal.output.subscribe`) of that shell: a first write to a shell nobody holds
  * takes it through that subscription, and a holding connection's write binds it to the hold.
  * `keys` is typed text. A `paste` is pasted text sent in one or more parts, each under the wire's
- * message cap, all naming the client-minted `pasteId` and the last one `isLastPart`; when the
+ * message cap. Each names its `pasteId` and zero-based `partIndex`. Only the next part on the
+ * same connection continues a paste. The last part sets `isLastPart`. When the
  * program in the shell asked for pasted text to be marked as pasted, the daemon marks the whole
- * paste once around all its parts. Each pane has one paste open at a time: a part naming a new
- * `pasteId` closes the pane's earlier paste first. Each write's `data` is at most
+ * paste once around all its parts. Other writes wait for that paste to finish. An interrupt
+ * can pass queued paste text only if the terminal turns it into a signal. Each write's `data`
+ * is at most
  * `TERMINAL_WRITE_MAX_BYTES` of UTF-8. The daemon answers a write once the shell's write queue
  * takes it, which it does while the queue holds less than 64 KiB, so typing into a program that
  * is not reading holds no call open and a paste past the queue's bound is paced by the shell. A
@@ -225,6 +254,25 @@ export type TerminalWriteRequest =
       data: string;
     }
   | {
+      kind: "interrupt";
+      /**
+       * The session.
+       */
+      sessionId: SessionId;
+      /**
+       * The shell.
+       */
+      terminalId: TerminalId;
+      /**
+       * The writing pane's output subscription.
+       */
+      outputSubscriptionId: SubscriptionId;
+      /**
+       * The key's ASCII byte.
+       */
+      key: number;
+    }
+  | {
       kind: "paste";
       /**
        * The session.
@@ -247,10 +295,18 @@ export type TerminalWriteRequest =
        */
       pasteId: string;
       /**
+       * Zero opens the paste. Each later part advances by one, even over a pane rebind.
+       */
+      partIndex: number;
+      /**
        * Whether this is the paste's last part.
        */
       isLastPart: boolean;
     };
+/**
+ * Whether the terminal took the write or needs a plain key in its original place.
+ */
+export type TerminalWriteResponse = "accepted" | "inOrder";
 /**
  * `terminal.appearance.report`: the appearance the daemon answers a program's questions about
  * its terminal from, as no screen answers them. `consoleTheme` is the console theme's terminal
@@ -660,6 +716,11 @@ export interface TerminalOutputSubscribeRequest {
    * The output offset the watcher already has.
    */
   afterOffset?: number;
+  /**
+   * Opens only the input binding while pending writes finish without a pane. No output or
+   * scrollback is sent and the stream ends with the shell.
+   */
+  sendOnly?: boolean;
 }
 /**
  * One notify of a shell's output stream. The first frame opens with the `scrollback` change, and
@@ -861,6 +922,7 @@ export {
   validateTerminalOutputChange,
   validateTerminalOutputFrame,
   validateTerminalShellStatus,
+  validateTerminalStartFailure,
 } from "./checks/terminal.js";
 
 /** The methods of {@link TERMINAL_METHOD_DESCRIPTORS}, each with its kind. */
@@ -932,7 +994,7 @@ export interface TerminalMethodTypes {
   };
   readonly "terminal.write": {
     readonly params: TerminalWriteRequest;
-    readonly result: NullPayload;
+    readonly result: TerminalWriteResponse;
   };
   readonly "terminal.resize": {
     readonly params: TerminalResizeRequest;

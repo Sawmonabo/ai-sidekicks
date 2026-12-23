@@ -211,6 +211,24 @@ export interface ProjectEnvironmentUpdateRequest {
   environmentRows: EnvironmentRow[];
 }
 /**
+ * A machine pattern to illustrate using the most recently created session.
+ */
+export interface ProjectBranchPatternPreviewRequest {
+  /**
+   * The pattern as saved.
+   */
+  pattern: BranchNamePattern;
+}
+/**
+ * The branch the pattern would make, absent until a session has usable title words.
+ */
+export interface ProjectBranchPatternPreviewResponse {
+  /**
+   * The name before any collision suffix.
+   */
+  name: string | null;
+}
+/**
  * `project.branchPattern.update`: the project's own branch pattern, or `null` to return the
  * project to the machine's pattern. A pattern git refuses, or one that clashes with a branch in
  * the repository, is refused and nothing is written.

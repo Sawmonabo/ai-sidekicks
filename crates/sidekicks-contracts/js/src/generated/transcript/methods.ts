@@ -15,6 +15,7 @@ import type {
   TranscriptReasoningReadRequest,
   TranscriptReasoningReadResponse,
 } from "./operations.js";
+import type { TranscriptPathResolveRequest, TranscriptPathResolveResponse } from "./path.js";
 import type { TranscriptSearchRequest, TranscriptSearchResponse } from "./search.js";
 
 /** The methods of {@link TRANSCRIPT_METHOD_DESCRIPTORS}, each with its kind. */
@@ -41,6 +42,11 @@ export interface TranscriptMethodDescriptors {
   };
   readonly "transcript.patch.list": {
     readonly method: "transcript.patch.list";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
+  readonly "transcript.path.resolve": {
+    readonly method: "transcript.path.resolve";
     readonly procedureType: "query";
     readonly mutating: false;
   };
@@ -72,6 +78,10 @@ export interface TranscriptMethodTypes {
     readonly params: TranscriptPatchListRequest;
     readonly result: TranscriptPatchListResponse;
   };
+  readonly "transcript.path.resolve": {
+    readonly params: TranscriptPathResolveRequest;
+    readonly result: TranscriptPathResolveResponse;
+  };
   readonly "transcript.search": {
     readonly params: TranscriptSearchRequest;
     readonly result: TranscriptSearchResponse;
@@ -102,6 +112,11 @@ export const TRANSCRIPT_METHOD_DESCRIPTORS: TranscriptMethodDescriptors =
     }),
     "transcript.patch.list": /* @__PURE__ */ Object.freeze({
       method: "transcript.patch.list",
+      procedureType: "query",
+      mutating: false,
+    }),
+    "transcript.path.resolve": /* @__PURE__ */ Object.freeze({
+      method: "transcript.path.resolve",
       procedureType: "query",
       mutating: false,
     }),

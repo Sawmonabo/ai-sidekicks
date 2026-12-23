@@ -19,6 +19,91 @@ export const DAEMON_STATUS_TEXT_MAX_LEN = 4096 as const;
 /** The most frames a report keeps of the crashing thread's stack. */
 export const CRASH_REPORT_STACK_MAX_FRAMES = 256 as const;
 
+/** The Windows service's connection belongs to another program. */
+export const DAEMON_CONNECTION_NAME_TAKEN =
+  "The background service cannot start because another program on this computer is using its connection. Restarting Windows usually clears it." as const;
+
+/** The login agent has been disabled. */
+export const DAEMON_LOGIN_ITEMS_DISABLED =
+  "The background service cannot start because it is turned off in Login Items. Turn it on in System Settings, then it starts on its own." as const;
+
+/** The start could not repair the saved sessions. */
+export const DAEMON_REPAIR_FAILED = "Saved sessions could not be repaired" as const;
+
+/** How to resume after a failed repair. */
+export const DAEMON_REPAIR_ACTION = "Nothing was changed; restore a backup to go on." as const;
+
+/** The service never published its token. */
+export const DAEMON_TOKEN_MISSING =
+  "The background service cannot start because it wrote no token file to let the app in. Restart it with `sidekicks daemon restart`." as const;
+
+/** Why the service would not stop, following the subject of the sentence. */
+export const DAEMON_STOP_INTENT_FAILED =
+  "couldn't save that you stopped it, so it may resume your sessions when it starts" as const;
+
+/** The Windows scheduler could no longer sign in. */
+export const DAEMON_PASSWORD_OUT_OF_DATE =
+  "The background service no longer runs while you are signed out, because the Windows password changed. Run sidekicks daemon install --while-signed-out again." as const;
+
+/** Sessions in distributions require a Windows login. */
+export const DAEMON_WSL_SESSIONS_WAIT =
+  "Sessions in WSL wait while you are signed out of Windows." as const;
+
+/** The service can open its sealed secrets. */
+export const DAEMON_SECRETS_SEALED = "Secrets sealed to this computer" as const;
+
+/** Protection by the security chip. */
+export const DAEMON_SECRETS_CHIP =
+  "Encrypted with the security chip. A disk copy cannot read them." as const;
+
+/** Protection by the computer's own key. */
+export const DAEMON_SECRETS_SYSTEM_KEY =
+  "Encrypted with a system key. A full disk copy could read them." as const;
+
+/** The secrets have only file permissions. */
+export const DAEMON_SECRETS_PLAIN = "Secrets stored without encryption" as const;
+
+/** Who can read the plain file. */
+export const DAEMON_SECRETS_ACCESS = "Only this account can read them." as const;
+
+/** The service cannot read its sealed secrets. */
+export const DAEMON_SECRETS_UNOPENED = "Secrets cannot be opened" as const;
+
+/** The action for each reason a sealed file cannot be opened. */
+export const DAEMON_SECRETS_ACTIONS = {
+  chipUnavailable: "The security chip is off. Turn it on in the firmware settings.",
+  keyChanged: "From another device, remove this computer, then link it again.",
+  sealServiceFailing: "Secrets cannot be read right now. Restart this computer.",
+  sealServiceMissing: "Update the system, or relink this computer from another device.",
+} as const;
+
+/** Where each machine key state stands, with its default action. */
+export const DAEMON_MACHINE_KEY_STATES = {
+  changed: {
+    description: "A different key replaced the one this computer made",
+    action: "Remove this computer on Devices and link it again.",
+  },
+  lost: {
+    description: "The key this computer made is gone",
+    action: "Remove this computer on Devices and link it again.",
+  },
+  notMinted: {
+    description: "None could be read or made",
+    action: "The keychain can't be opened. Restart the background service.",
+  },
+  reading: { description: "Still being read", action: null },
+} as const;
+
+/** The action by cause where the service could not read or create the keys. */
+export const DAEMON_MACHINE_KEY_ACTIONS = {
+  database: "Restart the background service.",
+  locked: "Unlock this computer's keychain, then try again.",
+  random: "Restart the background service.",
+  secretsFile: "The secrets file can't be opened. See its cause.",
+  storedPin: "Remove this computer on Devices and link it again.",
+  unavailable: "The keychain can't be opened. Restart the background service.",
+} as const;
+
 /**
  * Where the service is in its own life.
  */
@@ -201,6 +286,23 @@ export interface DaemonRelayStatus {
   pinRefused: boolean;
 }
 /**
+ * A distribution that went back to its previous runtime after an upgrade failed.
+ */
+export interface DaemonWslRollback {
+  /**
+   * The release that failed to start.
+   */
+  attempted: ReleaseVersion;
+  /**
+   * The release that started instead.
+   */
+  restored: ReleaseVersion;
+  /**
+   * Why the upgrade did not start.
+   */
+  reason: string;
+}
+/**
  * One line of the WSL block: a WSL 2 distribution with a WSL server running or a session in it,
  * where it stands and how many sessions run in it.
  */
@@ -217,6 +319,10 @@ export interface DaemonWslDistribution {
    * How many sessions run in it.
    */
   sessionCount: number;
+  /**
+   * The last upgrade that fell back, until the intended version starts.
+   */
+  rollback?: DaemonWslRollback;
 }
 /**
  * Where the service stands with its keys for other devices while it does not hold them, and
@@ -306,6 +412,10 @@ export interface DaemonStatusReadResponse {
    * else why a key is not held; absent while both are held.
    */
   machineKey?: DaemonMachineKey;
+  /**
+   * Why the app's tools could not start. Absent when all routes are ready.
+   */
+  appToolsFailure?: string;
   /**
    * The machine's one wake helper, `installed`, `turnedOff` or `missing`: present on a system
    * that uses the helper while any account's wake switch is on, and absent on one with no

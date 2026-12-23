@@ -360,9 +360,12 @@ export interface WorkflowNodeKindSpec {
    */
   params: WorkflowParamSpec[];
   /**
-   * Whether the kind runs once per item rather than once over all of them.
+   * When the kind runs once per item. Omit for a single call, use an empty record for
+   * every item, or specify a condition as for a parameter's `showWhen`.
    */
-  perItem?: boolean;
+  perItem?: {
+    [k: string]: unknown[] | undefined;
+  };
   /**
    * What a run of the kind can do.
    */

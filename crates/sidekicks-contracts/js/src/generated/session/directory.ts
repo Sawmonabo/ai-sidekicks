@@ -4,6 +4,7 @@
 // The session directory as a client reads and moves it: the live sessions list, creating, converting and forking a session, moving its working folder and the details of the refusals a lost one raises, and the terminal pane's overview.
 
 import type {
+  AgentBindingOverrides,
   AgentDefinitionId,
   AgentId,
   AgentProviderBinding,
@@ -49,6 +50,20 @@ export const SESSION_ACTIVITY_STALE_AFTER_MS = 45000 as const;
  */
 export type SessionActivity = "running" | "waiting" | "done" | "failed" | "idle";
 /**
+ * A session with damaged history opens read-only through its last readable event, if any.
+ */
+export type SessionListDamage =
+  | {
+      state: "damaged";
+    }
+  | {
+      state: "degraded";
+      /**
+       * The time of the last readable event.
+       */
+      lastAppliedAt: WireInstant;
+    };
+/**
  * One row of the sessions list, everything the row draws from one feed so the list opens no
  * stream per session, split on `shape`.
  */
@@ -79,6 +94,14 @@ export type SessionListEntry =
        * Its lifecycle state; archived and closed sessions sit in the `Archived` group.
        */
       state: SessionState;
+      /**
+       * A create that never finished can still be deleted after an archive or close.
+       */
+      isCreateUnfinished?: true;
+      /**
+       * Present only while the session needs a history recovery decision.
+       */
+      historyDamage?: SessionListDamage;
       /**
        * The row's state word.
        */
@@ -118,6 +141,14 @@ export type SessionListEntry =
        */
       branch?: string;
       /**
+       * The folder name for a linked worktree, absent at the project root.
+       */
+      worktreeName?: string;
+      /**
+       * The original branch an app-created worktree was cut from.
+       */
+      worktreeBase?: string;
+      /**
        * The group it sits in.
        */
       group?: SessionListGroup;
@@ -148,6 +179,14 @@ export type SessionListEntry =
        * Its lifecycle state; archived and closed sessions sit in the `Archived` group.
        */
       state: SessionState;
+      /**
+       * A create that never finished can still be deleted after an archive or close.
+       */
+      isCreateUnfinished?: true;
+      /**
+       * Present only while the session needs a history recovery decision.
+       */
+      historyDamage?: SessionListDamage;
       /**
        * The row's state word.
        */
@@ -306,9 +345,9 @@ export type SessionCreateRequest =
        */
       scratch?: true;
       /**
-       * Use this binding in place of the saved default.
+       * Use these choices in place of the corresponding saved settings.
        */
-      lead?: SessionLead;
+      lead?: AgentBindingOverrides;
       /**
        * The draft's chosen access.
        */

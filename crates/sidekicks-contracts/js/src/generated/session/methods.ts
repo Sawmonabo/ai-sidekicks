@@ -39,14 +39,11 @@ export const UNTITLED_PROJECT_NAME = "New session" as const;
  */
 export type SessionState = "provisioning" | "active" | "archived" | "closed" | "purgeRequested";
 /**
- * What a session is bound to, kept as a stored fact rather than a mode flag: a `chat` works in a
- * managed workspace the daemon owns, a `project` in a repository the person attached. Converting
- * a chat changes it in place, so it is read from the session, never fixed at creation.
+ * A managed chat or a project in an attached repository, read anew after conversion.
  */
 export type SessionShape = "chat" | "project";
 /**
- * The value of each `session.event.subscribe` notify: the changes since the previous frame,
- * or the mark that the stream was moved to the log's head.
+ * Changes since the last frame or the log head the stream moved to.
  */
 export type SessionStreamFrame =
   | {
@@ -67,9 +64,7 @@ export type SessionStreamFrame =
       headCursor: EventCursor;
     };
 /**
- * Where the next `session.search` page starts. The daemon writes it and owns its format; a
- * client passes it back unchanged with the same query. A cursor of a search the daemon has
- * let go is refused, and the client searches again.
+ * A daemon-issued position. Search again if the daemon refuses an expired cursor.
  */
 export type SessionSearchCursor = string & { readonly __brand: "SessionSearchCursor" };
 /**
@@ -267,6 +262,10 @@ export interface SessionLiveRun {
    * When this run's current turn began, absent before the first turn.
    */
   turnStartedAt?: WireInstant;
+  /**
+   * When a pause froze the working line, even if later usage or tool events arrived.
+   */
+  pausedAt?: WireInstant;
 }
 /**
  * One event of the session's log a `session.read` carries whole, at the position the stream
@@ -332,10 +331,7 @@ export interface SessionEventSubscribeRequest {
   afterCursor?: EventCursor;
 }
 /**
- * One piece of a reply or of reasoning on the stream: the row it joins, where its text starts in
- * that row's whole body, its text, and the block starts the row froze with it. A reader places a
- * piece it already read in a row by its offset, so a piece the stream and a read both carry is
- * never drawn twice.
+ * One fragment placed by byte offset, so a page overlapping a stream never doubles text.
  */
 export interface SessionStreamPiece {
   /**
@@ -351,8 +347,7 @@ export interface SessionStreamPiece {
    */
   content: TranscriptRowContent;
   /**
-   * The row's block starts this piece froze, as UTF-16 offsets into the row's whole drawn
-   * body; a frozen start never moves.
+   * Newly frozen block starts as UTF-16 offsets into the whole row.
    */
   blockStarts?: Uint8Array;
   /**
@@ -369,8 +364,7 @@ export interface SessionStreamEndedRow {
    */
   rowId: string;
   /**
-   * The rest of its block starts, as UTF-16 offsets into its whole drawn body; absent when
-   * none.
+   * Remaining starts as UTF-16 offsets into the whole row.
    */
   blockStarts?: Uint8Array;
   /**
@@ -379,10 +373,7 @@ export interface SessionStreamEndedRow {
   blockCutFailure?: BlockCutFailure;
 }
 /**
- * One change on a session's stream: an event of the session's log, the cursor it sits at and,
- * exactly when the event belongs to a run, the daemon's run stamp for it. A piece of a reply or of
- * reasoning also carries its text and its place in its row; a child run's event carries the
- * child's summary; and a change that ends rows carries the rest of their block starts.
+ * A log event and the transcript updates it delivers at its cursor.
  */
 export interface SessionStreamChange {
   /**
@@ -398,8 +389,15 @@ export interface SessionStreamChange {
    */
   runStamp?: TranscriptRunStamp;
   /**
-   * On a piece of a reply or of reasoning: its text and where it sits in its row. A tool
-   * completion is never one: it goes out once, whole, and the parts storing its patches never.
+   * Task-list events intentionally omitted immediately before this change.
+   */
+  skippedBefore?: number;
+  /**
+   * A whole body, including a tool completion, absent on fragments.
+   */
+  content?: TranscriptRowContent;
+  /**
+   * A reply or reasoning fragment and where to place it.
    */
   piece?: SessionStreamPiece;
   /**
@@ -450,9 +448,7 @@ export interface SessionRenameResponse {
   name: string | null;
 }
 /**
- * The `session.search` input: the text typed in the search box and, past the first page, the
- * previous page's `nextCursor`. The daemon matches it against every session's title, message
- * text, tool calls, group name and tags, archived sessions included.
+ * Search session titles, messages, tool calls, groups and tags, including archived sessions.
  */
 export interface SessionSearchRequest {
   /**

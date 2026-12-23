@@ -51,8 +51,8 @@ ts_constants! {
     /// A run bound to the account is live, or a workflow step waits on it, so it is not removed;
     /// the refusal names the sessions or the workflow runs.
     PROVIDER_ACCOUNT_IN_USE_CODE = RefusalCode::ProviderAccountInUse;
-    /// The place the daemon keeps its secrets would not destroy the account's token, so the
-    /// removal stopped; the account no longer reads as registered and the next start finishes it.
+    /// The keychain refused to delete a pasted credential. Sign-out can be retried, and a
+    /// removal already marked in the registry finishes at the next start.
     PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE =
         RefusalCode::ProviderAccountCredentialDestroyRefused;
     /// The named account is not signed in, so it is refused as a switch target before anything
@@ -572,7 +572,7 @@ methods! {
                 ProviderAccountCredentialHomeUnavailable,
             ],
         },
-        /// Rebuilds an account's credential home from empty.
+        /// Signs out while keeping the account, its files and its history.
         ProviderAccountCredentialHomeReset = mutation "provider.account.credentialHome.reset" {
             mutating: true,
             params: ProviderAccountCredentialHomeResetRequest,
@@ -581,6 +581,7 @@ methods! {
                 ProviderAccountPermissionDenied,
                 ProviderAccountNotFound,
                 ProviderAccountCredentialHomeUnavailable,
+                ProviderAccountCredentialDestroyRefused,
                 ProviderAccountSignInInFlight,
             ],
         },

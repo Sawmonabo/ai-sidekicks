@@ -188,6 +188,12 @@ export interface WorkflowNode {
     [k: string]: unknown | undefined;
   };
   /**
+   * Keep these node ids when editing a workflow. Omit this member on a new node. A save binds each new expression by its labels.
+   */
+  expressionBindings?: {
+    [k: string]: WorkflowNodeId | undefined;
+  };
+  /**
    * Whether the node is switched off.
    */
   disabled?: boolean;
@@ -242,6 +248,12 @@ export interface WorkflowTriggerNode {
    */
   params: {
     [k: string]: unknown | undefined;
+  };
+  /**
+   * Keep these node ids when editing a workflow. Omit this member on a new node. A save binds each new expression by its labels.
+   */
+  expressionBindings?: {
+    [k: string]: WorkflowNodeId | undefined;
   };
   /**
    * Whether the node is switched off.

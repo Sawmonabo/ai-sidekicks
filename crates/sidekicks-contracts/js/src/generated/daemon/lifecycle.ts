@@ -4,6 +4,13 @@
 // The service's lifecycle verbs: stop, restart, the flush at quit and the ping on a quiet link.
 
 import type { EmptyPayload } from "../method-descriptor.js";
+import type { WslPlace } from "../place.js";
+
+/** The process option selecting a daemon home apart from the account. */
+export const ISOLATED_HOME_OPTION = "--isolated-home" as const;
+
+/** The daemon process mode that runs a service on an isolated home. */
+export const ISOLATED_SERVICE_MODE = "isolated-service" as const;
 
 /**
  * The words the service's ready line carries, written once it answers on its socket;
@@ -40,6 +47,11 @@ export interface DaemonFlushResponse {
 
 /** The methods of {@link DAEMON_LIFECYCLE_METHOD_DESCRIPTORS}, each with its kind. */
 export interface DaemonLifecycleMethodDescriptors {
+  readonly "daemon.distribution.start": {
+    readonly method: "daemon.distribution.start";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "daemon.stop": {
     readonly method: "daemon.stop";
     readonly procedureType: "mutation";
@@ -63,6 +75,10 @@ export interface DaemonLifecycleMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link DAEMON_LIFECYCLE_METHOD_DESCRIPTORS}. */
 export interface DaemonLifecycleMethodTypes {
+  readonly "daemon.distribution.start": {
+    readonly params: WslPlace;
+    readonly result: EmptyPayload;
+  };
   readonly "daemon.stop": {
     readonly params: EmptyPayload;
     readonly result: DaemonLifecycleAccepted;
@@ -74,12 +90,14 @@ export interface DaemonLifecycleMethodTypes {
   readonly "daemon.flush": { readonly params: EmptyPayload; readonly result: DaemonFlushResponse };
   readonly "daemon.ping": { readonly params: EmptyPayload; readonly result: EmptyPayload };
 }
-/**
- * The lifecycle verbs. Every verb takes an empty request; none is ever refused, so the
- * service can always be stopped, restarted or flushed.
- */
+/** The lifecycle verbs for the service and its distribution servers. */
 export const DAEMON_LIFECYCLE_METHOD_DESCRIPTORS: DaemonLifecycleMethodDescriptors =
   /* @__PURE__ */ Object.freeze({
+    "daemon.distribution.start": /* @__PURE__ */ Object.freeze({
+      method: "daemon.distribution.start",
+      procedureType: "mutation",
+      mutating: true,
+    }),
     "daemon.stop": /* @__PURE__ */ Object.freeze({
       method: "daemon.stop",
       procedureType: "mutation",

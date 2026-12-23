@@ -1055,6 +1055,10 @@ export interface WorkflowStepSkippedPayload {
    */
   reusedFrom?: WorkflowReusedStep;
   /**
+   * The assignments this run replayed from the reused step, where it set any.
+   */
+  runVariablesRef?: WorkflowPayloadRef;
+  /**
    * Present only on a reused skip whose source step recorded one: the hash of the pin that
    * step ran on.
    */

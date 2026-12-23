@@ -149,7 +149,7 @@ pub fn check_workflow_connection_json(input: &str) -> Result<String, JsError> {
     Ok(serde_json::to_string(&findings)?)
 }
 
-/// Runs the parameter check over `{kind, params, specs}` and answers the refused values as a JSON array
+/// Checks one node’s parameters and returns the refused values as a JSON array
 /// of `{path, message, rule?}`, empty when every value is accepted; throws when the input does not
 /// read.
 #[wasm_bindgen]

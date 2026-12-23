@@ -11,6 +11,7 @@ import type {
 import type { CommandId } from "../command.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { ToolCallId } from "../provider/tool-call.js";
+import type { Sha256Hex } from "../release-manifest.js";
 import type { RunId } from "../run/id.js";
 import type { QueueItemId, QueuedSkillPick } from "../run/queue.js";
 import type { EventCursor, SessionId } from "./id.js";
@@ -74,7 +75,9 @@ export type SessionRestoreSkipReason =
   | "tooLarge"
   | "noPlaceOnVolume"
   | "branchMovedByCommand"
-  | "alsoChanged";
+  | "alsoChanged"
+  | "changedSinceCapture"
+  | "unmerged";
 /**
  * An action whose changes the checkpoint store could not establish.
  */
@@ -335,6 +338,10 @@ export interface SessionRestorePreviewResponse {
    */
   alsoChangedBy: SessionRestoreAlsoChanged[];
   /**
+   * The previewed versions of shared files and provider-only changes, echoed on restore.
+   */
+  comparedFiles: Sha256Hex[];
+  /**
    * The person's messages that undo together with the target because they reached the
    * provider together, from the group's first, in send order, which the ask counts; empty
    * where the undo goes back to the target alone.
@@ -387,7 +394,7 @@ export interface SessionRestoreResend {
 /**
  * Undoes to a point, and with `resend` sends an edited message from there in the same call.
  * `clientIdempotencyKey` is unique within the session, so a retried undo never cuts twice.
- * `includeAlsoChanged` puts back the paths another session also changed since the point.
+ * `includeAlsoChanged` names just the other sessions and paths approved in the preview.
  * `resend` goes only with the conversation and the files together; a narrower scope is refused.
  * `stops` names what the person agreed the undo stops; when more runs now, nothing moves and the
  * undo answers what it would stop.
@@ -410,9 +417,13 @@ export interface SessionRestoreRequest {
    */
   clientIdempotencyKey: string;
   /**
-   * Whether to put back the paths another session also changed.
+   * Other sessions' changes to include. A new path or session still stays untouched.
    */
-  includeAlsoChanged: boolean;
+  includeAlsoChanged: SessionRestoreAlsoChanged[];
+  /**
+   * Only the versions shown at preview may replace shared or provider-only work.
+   */
+  comparedFiles: Sha256Hex[];
   /**
    * The commands and agents the person agreed the undo stops, as the dry run named them.
    */

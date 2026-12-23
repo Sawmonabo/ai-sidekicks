@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The plan record and the one call that answers it.
+// A plan, its pending decisions and its verdict.
 
 import type { ArtifactId } from "./artifacts/id.js";
 import type { ProviderId } from "./provider/id.js";
@@ -52,6 +52,10 @@ export type PlanResolveRequest =
   | {
       verdict: "keep";
       /**
+       * The planning session.
+       */
+      sessionId: SessionId;
+      /**
        * The plan.
        */
       planId: PlanId;
@@ -59,12 +63,20 @@ export type PlanResolveRequest =
   | {
       verdict: "build";
       /**
+       * The planning session.
+       */
+      sessionId: SessionId;
+      /**
        * The plan.
        */
       planId: PlanId;
     }
   | {
       verdict: "fresh";
+      /**
+       * The planning session.
+       */
+      sessionId: SessionId;
       /**
        * The plan.
        */
@@ -207,6 +219,10 @@ export interface PlanHoldEndedPayload {
    * Why the hold ended.
    */
   reason: PlanHoldEndedReason;
+  /**
+   * The proposing run when this card returns after the fresh session goes.
+   */
+  restoredRunId?: RunId;
 }
 /**
  * `plan.handedOff`: the plan seeded a fresh session, which the system message opens.
@@ -252,6 +268,19 @@ export interface PlanHandOffFailedPayload {
   cause: string;
 }
 /**
+ * The fresh session accepted its seed. A retry clears its failure in every open client.
+ */
+export interface PlanHandOffCompletedPayload {
+  /**
+   * The plan.
+   */
+  planId: PlanId;
+  /**
+   * The fresh session.
+   */
+  freshSessionId: SessionId;
+}
+/**
  * The details a `plan.handOffUnfinished` refusal carries: the fresh session and the step that did
  * not finish.
  */
@@ -281,9 +310,70 @@ export interface PlanFreshSession {
    */
   level: PermissionLevel;
 }
+/**
+ * The facts the card needs from a proposal, without another copy of its Markdown.
+ */
+export interface WaitingPlan {
+  /**
+   * The plan to answer.
+   */
+  planId: PlanId;
+  /**
+   * The first heading or first line of the plan.
+   */
+  title: string;
+  /**
+   * How many top-level steps it has.
+   */
+  stepCount: number;
+  /**
+   * How many files it names.
+   */
+  fileCount: number;
+}
+/**
+ * A hand-off that can resume with the original choice of provider and level.
+ */
+export interface FailedPlanHandOff {
+  /**
+   * The most recent failed attempt.
+   */
+  failure: PlanHandOffFailedPayload;
+  /**
+   * The original destination.
+   */
+  fresh: PlanFreshSession;
+}
+/**
+ * The session whose plan decisions and interrupted hand-offs need attention.
+ */
+export interface PlanPendingRequest {
+  /**
+   * The planning session.
+   */
+  sessionId: SessionId;
+}
+/**
+ * Outstanding decisions and retries, including those outside the loaded conversation.
+ */
+export interface PlanPendingResponse {
+  /**
+   * The current proposal if one still waits.
+   */
+  waiting?: WaitingPlan;
+  /**
+   * A destination is recorded but the seed has not been queued or failed.
+   */
+  isHandingOff: boolean;
+  /**
+   * Each unfinished hand-off whose last attempt failed.
+   */
+  failures: FailedPlanHandOff[];
+}
 
 export {
   validatePlanAcceptedPayload,
+  validatePlanHandOffCompletedPayload,
   validatePlanHandOffFailedPayload,
   validatePlanHandOffStep,
   validatePlanHandedOffPayload,
@@ -296,6 +386,11 @@ export {
 
 /** The methods of {@link PLAN_METHOD_DESCRIPTORS}, each with its kind. */
 export interface PlanMethodDescriptors {
+  readonly "plan.pending": {
+    readonly method: "plan.pending";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "plan.resolve": {
     readonly method: "plan.resolve";
     readonly procedureType: "mutation";
@@ -304,6 +399,10 @@ export interface PlanMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link PLAN_METHOD_DESCRIPTORS}. */
 export interface PlanMethodTypes {
+  readonly "plan.pending": {
+    readonly params: PlanPendingRequest;
+    readonly result: PlanPendingResponse;
+  };
   readonly "plan.resolve": {
     readonly params: PlanResolveRequest;
     readonly result: PlanResolveResponse;
@@ -311,6 +410,11 @@ export interface PlanMethodTypes {
 }
 /** The `plan.*` methods a client calls. */
 export const PLAN_METHOD_DESCRIPTORS: PlanMethodDescriptors = /* @__PURE__ */ Object.freeze({
+  "plan.pending": /* @__PURE__ */ Object.freeze({
+    method: "plan.pending",
+    procedureType: "query",
+    mutating: false,
+  }),
   "plan.resolve": /* @__PURE__ */ Object.freeze({
     method: "plan.resolve",
     procedureType: "mutation",

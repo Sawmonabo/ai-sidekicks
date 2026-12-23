@@ -56,7 +56,7 @@ export type ModelRerouteScope = "turn" | "session" | "local";
 export type ModelRerouteCause = "safety" | "modelUnavailable" | "modelBlocked" | "outOfCredits";
 
 /**
- * A provider that reports a whole turn's cost names the conversation and turn together.
+ * A provider's whole-turn charge belongs to this conversation and turn.
  */
 export interface UsageBillingTurn {
   /**
@@ -64,9 +64,9 @@ export interface UsageBillingTurn {
    */
   threadId: string;
   /**
-   * The turn whose charge covers the readings.
+   * The turn whose charge covers the readings. A later sighting can supply a missing id.
    */
-  turnId: string;
+  turnId?: string;
 }
 /**
  * The `usage.tokenCount.recorded` payload: one turn's own token figures, never a running total, so

@@ -121,10 +121,13 @@ export interface RunningCommand {
    */
   waitingInForeground: boolean;
   /**
-   * True while the session's provider offers to move this waited-on command to the background,
-   * its output held until the command ends; only then does the row carry `Move to background`.
+   * Whether the person can release the agent's wait on this command.
    */
   canMoveToBackground: boolean;
+  /**
+   * Whether the provider holds this command's output until it ends or moves to the background.
+   */
+  outputHeld: boolean;
   /**
    * True when the command can take typed input for its whole run, so its row has an input line.
    */
@@ -246,8 +249,8 @@ export interface AgentCommandWriteRequest {
 }
 /**
  * The `agent.command.ended` payload: one command's ending, which takes the epoch stamp. A
- * provider's summary of a command it stopped itself is the event's body, only on a `failed`
- * ending.
+ * shared shell supplies the rendered output as the body. A provider may supply its own
+ * summary when it stopped the command.
  */
 export interface AgentCommandEndedPayload {
   /**

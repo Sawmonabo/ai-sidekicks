@@ -4,6 +4,7 @@
 // The stored payloads of a run's state changes, of the markers its provider reports, of its turns' starts, steers and ends, and of its interventions, one per event type.
 
 import type { AgentTreeMember } from "../agent/tree.js";
+import type { ContentEncoding } from "../event/declared-variants.js";
 import type { SourcePosition } from "../event/envelope.js";
 import type { InterruptReason } from "../orchestration.js";
 import type { ExecutionPosture } from "../provider/driver/capabilities.js";
@@ -60,11 +61,11 @@ export type CutGroupStart =
  */
 export type TurnEndOrigin = "provider" | "daemon";
 /**
- * Why a turn was interrupted or failed, where the daemon knows it: it saw the provider process
- * exit, a restart settled the open turn, the person stopped the service under it, or a limit the
- * person set cut it.
+ * Why an interrupted or failed turn ended, when the daemon knows the cause.
  */
 export type TurnEndCause =
+  | "pause"
+  | "modelRetry"
   | "processExit"
   | "daemonRestart"
   | "daemonStop"
@@ -281,7 +282,7 @@ export interface AgentRunPausedPayload {
   recoveryCondition?: RecoveryCondition;
 }
 /**
- * The `agent.run.completed` payload.
+ * The `agent.run.completed` payload. A structured JSON answer stays in its local body.
  */
 export interface AgentRunCompletedPayload {
   /**
@@ -316,6 +317,14 @@ export interface AgentRunCompletedPayload {
    * Present only on a terminal the daemon itself closed, which is never a crash.
    */
   intendedClose?: true;
+  /**
+   * The stored body's UTF-8 byte length.
+   */
+  contentLength?: number;
+  /**
+   * How the stored body is encoded, present only when it is compressed.
+   */
+  contentEncoding?: ContentEncoding;
 }
 /**
  * The `agent.run.interrupted` payload, with why the daemon interrupted the run where it did so
@@ -642,6 +651,10 @@ export interface AgentChildrenStoppedPayload {
    * ended is left out.
    */
   reached: AgentTreeMember[];
+  /**
+   * The names known at the stop, in the same order as the members.
+   */
+  names: string[];
 }
 /**
  * The `agent.turn.failed` payload: the turn failed.

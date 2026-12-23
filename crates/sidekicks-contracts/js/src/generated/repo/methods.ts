@@ -6,6 +6,8 @@
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type {
+  ProjectBranchPatternPreviewRequest,
+  ProjectBranchPatternPreviewResponse,
   ProjectBranchPatternUpdateRequest,
   ProjectEditResponse,
   ProjectEnvironmentUpdateRequest,
@@ -58,6 +60,8 @@ import type {
   RepoMountRequest,
 } from "./folders.js";
 import type {
+  ProjectBranchCheckRequest,
+  ProjectBranchCheckResponse,
   ProjectBranchListRequest,
   ProjectBranchListResponse,
   ProjectFileReadRequest,
@@ -159,6 +163,11 @@ export interface RepoMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "project.branchPattern.preview": {
+    readonly method: "project.branchPattern.preview";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "project.branchPattern.update": {
     readonly method: "project.branchPattern.update";
     readonly procedureType: "mutation";
@@ -193,6 +202,11 @@ export interface RepoMethodDescriptors {
     readonly method: "project.largeFile.pull";
     readonly procedureType: "mutation";
     readonly mutating: true;
+  };
+  readonly "project.branch.check": {
+    readonly method: "project.branch.check";
+    readonly procedureType: "query";
+    readonly mutating: false;
   };
   readonly "project.branch.list": {
     readonly method: "project.branch.list";
@@ -326,6 +340,10 @@ export interface RepoMethodTypes {
     readonly params: ProjectEnvironmentUpdateRequest;
     readonly result: ProjectEditResponse;
   };
+  readonly "project.branchPattern.preview": {
+    readonly params: ProjectBranchPatternPreviewRequest;
+    readonly result: ProjectBranchPatternPreviewResponse;
+  };
   readonly "project.branchPattern.update": {
     readonly params: ProjectBranchPatternUpdateRequest;
     readonly result: ProjectEditResponse;
@@ -354,6 +372,10 @@ export interface RepoMethodTypes {
   readonly "project.largeFile.pull": {
     readonly params: ProjectCloneRequest;
     readonly result: EmptyPayload;
+  };
+  readonly "project.branch.check": {
+    readonly params: ProjectBranchCheckRequest;
+    readonly result: ProjectBranchCheckResponse;
   };
   readonly "project.branch.list": {
     readonly params: ProjectBranchListRequest;
@@ -494,6 +516,11 @@ export const REPO_METHOD_DESCRIPTORS: RepoMethodDescriptors = /* @__PURE__ */ Ob
     procedureType: "mutation",
     mutating: true,
   }),
+  "project.branchPattern.preview": /* @__PURE__ */ Object.freeze({
+    method: "project.branchPattern.preview",
+    procedureType: "query",
+    mutating: false,
+  }),
   "project.branchPattern.update": /* @__PURE__ */ Object.freeze({
     method: "project.branchPattern.update",
     procedureType: "mutation",
@@ -528,6 +555,11 @@ export const REPO_METHOD_DESCRIPTORS: RepoMethodDescriptors = /* @__PURE__ */ Ob
     method: "project.largeFile.pull",
     procedureType: "mutation",
     mutating: true,
+  }),
+  "project.branch.check": /* @__PURE__ */ Object.freeze({
+    method: "project.branch.check",
+    procedureType: "query",
+    mutating: false,
   }),
   "project.branch.list": /* @__PURE__ */ Object.freeze({
     method: "project.branch.list",

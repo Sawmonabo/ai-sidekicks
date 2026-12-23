@@ -10,8 +10,10 @@ import type { InterruptReason } from "../orchestration.js";
 import type { ExecutionPosture } from "../provider/driver/capabilities.js";
 import type { RecoveryCondition } from "../provider/driver/recovery.js";
 import type { ProviderId } from "../provider/id.js";
+import type { ToolCallId } from "../provider/tool-call.js";
 import type { RunSafetyBufferingUpdatedPayload } from "../session/controls/events.js";
 import type { EventCursor, SessionId } from "../session/id.js";
+import type { SessionMessageState } from "../session/messaging.js";
 import type {
   AgentChildRunInterruptRequest,
   AgentChildRunInterruptResponse,
@@ -713,14 +715,15 @@ export type RunStateChangeEvent =
     };
 /**
  * The run stream carries changes of state, rollbacks, recovery questions and answers, and live
- * safety holds. Their closed members keep the deliveries apart.
+ * safety holds and session sends. Their closed members keep the deliveries apart.
  */
 export type RunStateStreamEvent =
   | RunStateChangeEvent
   | AgentRunRolledBackEvent
   | AgentRunRecoveryRequestedPayload
   | AgentRunRecoveryResolvedPayload
-  | RunSafetyBufferingUpdatedPayload;
+  | RunSafetyBufferingUpdatedPayload
+  | RunSessionSend;
 /**
  * The value of each `agent.run.subscribe` notify: the changes since the previous frame, or
  * the mark that the stream was moved to the log's head.
@@ -797,6 +800,35 @@ export interface AgentRunRolledBackEvent {
    * when that differs.
    */
   targetPosition: SourcePosition;
+}
+/**
+ * Where one call's send stands, including the receiving provider's reason when it refused.
+ */
+export interface RunSessionSend {
+  /**
+   * The sending session.
+   */
+  sessionId: SessionId;
+  /**
+   * The run that sent the message.
+   */
+  runId: RunId;
+  /**
+   * The sending call in that run.
+   */
+  toolCallId: ToolCallId;
+  /**
+   * The receiving session.
+   */
+  peerSessionId: SessionId;
+  /**
+   * The last observed delivery state.
+   */
+  state: SessionMessageState;
+  /**
+   * The provider's words for a refusal or failure.
+   */
+  reason?: string;
 }
 /**
  * One change on `agent.run.subscribe`: the delivery and the cursor of the event it came from, or,

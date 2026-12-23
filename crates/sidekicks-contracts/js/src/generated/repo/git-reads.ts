@@ -3,6 +3,7 @@
 
 // The git reads the panes make: the branch list, reading a file's lines by path or by blob, and the signal that a session's working folder changed.
 
+import type { DiffFileUnreadableReason } from "../git/local.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SessionId } from "../session/id.js";
 import type { WorktreeId } from "../worktree/lifecycle.js";
@@ -92,12 +93,27 @@ export type ProjectFileReadResponse =
        * How many lines the file has.
        */
       totalLines: number;
+      /**
+       * The checked absolute path, only for a regular working file.
+       */
+      openPath?: string;
     }
   | {
       outcome: "stale";
     }
   | {
       outcome: "binary";
+      /**
+       * The checked absolute path, only for a regular working file.
+       */
+      openPath?: string;
+    }
+  | {
+      outcome: "unreadable";
+      /**
+       * Why no lines were returned.
+       */
+      reason: DiffFileUnreadableReason;
     };
 /**
  * How the daemon noticed a working folder change: a file watch, or a slow tick for a folder too
@@ -105,6 +121,28 @@ export type ProjectFileReadResponse =
  */
 export type WorkingTreeChangeMode = "watch" | "slowTick";
 
+/**
+ * The proposed branch name, checked in the same repository that would create the tree.
+ */
+export interface ProjectBranchCheckRequest {
+  /**
+   * The project's attached repository.
+   */
+  repoMountId: RepoMountId;
+  /**
+   * The complete name after filling the project's pattern.
+   */
+  branchName: string;
+}
+/**
+ * Git's refusal of the proposed branch, absent when a branch of that name can be made.
+ */
+export interface ProjectBranchCheckResponse {
+  /**
+   * The line under the branch field.
+   */
+  refusal?: string;
+}
 /**
  * `project.branch.list`: the mount whose branches both base pickers list.
  */

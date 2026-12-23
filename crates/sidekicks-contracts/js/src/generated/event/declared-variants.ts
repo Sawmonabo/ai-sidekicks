@@ -290,6 +290,27 @@ export interface ToolActivityPayload {
    */
   toolName: string;
   /**
+   * The shared PascalCase tool word, when its name yields one.
+   */
+  toolWord?: string;
+  /**
+   * The provider's separate server label, absent for the app's own tools.
+   */
+  mcpServerLabel?: string;
+  /**
+   * Ordered argument parts for a call without a more specific action subject.
+   *
+   * @minItems 1
+   * @maxItems 256
+   */
+  toolArgumentSummary?: [string, ...string[]];
+  /**
+   * What the call does and to what, read by its driver from the call's own input; set on
+   * its start, and on its end only where the end names what the start could not, as a
+   * search's query its provider names only when the call ends.
+   */
+  action?: ToolCallAction;
+  /**
    * The provider's id of the call.
    */
   toolCallId?: ToolCallId;
@@ -305,12 +326,6 @@ export interface ToolActivityPayload {
    * its body is stored as any other.
    */
   omittedPatches?: TranscriptOmittedPatch[];
-  /**
-   * What the call does and to what, read by its driver from the call's own input; set on
-   * its start, and on its end only where the end names what the start could not, as a
-   * search's query its provider names only when the call ends.
-   */
-  action?: ToolCallAction;
   /**
    * The execution epoch a late row is attributed to; comes with `sourcePosition`.
    */
@@ -348,6 +363,27 @@ export interface ToolCallFailedPayload {
    * the append path cannot add it.
    */
   toolName: string;
+  /**
+   * The shared PascalCase tool word, when its name yields one.
+   */
+  toolWord?: string;
+  /**
+   * The provider's separate server label, absent for the app's own tools.
+   */
+  mcpServerLabel?: string;
+  /**
+   * Ordered argument parts for a call without a more specific action subject.
+   *
+   * @minItems 1
+   * @maxItems 256
+   */
+  toolArgumentSummary?: [string, ...string[]];
+  /**
+   * What the call does and to what, read by its driver from the call's own input; set on
+   * its start, and on its end only where the end names what the start could not, as a
+   * search's query its provider names only when the call ends.
+   */
+  action?: ToolCallAction;
   /**
    * The provider's id of the call.
    */

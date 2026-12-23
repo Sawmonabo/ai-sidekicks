@@ -96,6 +96,10 @@ export type ArtifactReadResponse =
        */
       manifest: ArtifactManifest;
       /**
+       * Relative to a managed chat folder. Uploaded display names confer no file access.
+       */
+      workspacePath?: string;
+      /**
        * The version in view, from 1, oldest first; never above `versionCount`.
        */
       versionNumber: number;
@@ -126,6 +130,10 @@ export type ArtifactReadResponse =
        * written.
        */
       manifest: ArtifactManifest;
+      /**
+       * Relative to a managed chat folder. Uploaded display names confer no file access.
+       */
+      workspacePath?: string;
       /**
        * The version in view, from 1, oldest first; never above `versionCount`.
        */

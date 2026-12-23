@@ -259,7 +259,11 @@ export interface SavedWorkflowDraftUpdateRequest {
    */
   basedOnVersionNumber?: number;
   /**
-   * The whole unsaved document.
+   * The restored version whose package locks unchanged Code steps keep on save.
+   */
+  restoredVersionNumber?: number;
+  /**
+   * The unsaved document. Its pins are local edits layered over the definition's pins.
    */
   document: WorkflowDraftDocument;
 }
@@ -275,6 +279,10 @@ export interface NewWorkflowDraftUpdateRequest {
    * Never present: a new workflow has no version.
    */
   basedOnVersionNumber?: never;
+  /**
+   * Never present: there is no version to restore on a new workflow.
+   */
+  restoredVersionNumber?: never;
   /**
    * The whole unsaved document.
    */
@@ -312,7 +320,11 @@ export interface SavedWorkflowDraft {
    */
   basedOnVersionNumber?: number;
   /**
-   * The whole unsaved document.
+   * The restored version whose package locks unchanged Code steps keep on save.
+   */
+  restoredVersionNumber?: number;
+  /**
+   * The unsaved document. Its pins are local edits layered over the definition's pins.
    */
   document: WorkflowDraftDocument;
   /**
@@ -332,6 +344,10 @@ export interface NewWorkflowDraft {
    * Never present: a new workflow has no version.
    */
   basedOnVersionNumber?: never;
+  /**
+   * Never present: there is no version to restore on a new workflow.
+   */
+  restoredVersionNumber?: never;
   /**
    * The whole unsaved document.
    */
