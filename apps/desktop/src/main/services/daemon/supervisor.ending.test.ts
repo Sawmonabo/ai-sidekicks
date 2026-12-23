@@ -44,6 +44,7 @@ describe("the person's Stop and Restart", () => {
     // Losing a socket normally starts the client's reconnect window.
     service.connectAnswer = { kind: "absent" };
     supervisor.linkStateChanged("reconnecting");
+    service.exit(4001, { code: 0, signal: null });
     await vi.advanceTimersByTimeAsync(ENDING_MS);
 
     await expect(stopping).resolves.toBe("exited");

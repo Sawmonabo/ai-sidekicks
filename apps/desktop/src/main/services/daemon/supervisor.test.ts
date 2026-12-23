@@ -4,9 +4,9 @@
 // started service that exits before it answers ends the wait with how it exited, and one still
 // running once the client's wait ran out is ended by its identity. A link that stopped answering
 // ends its service at once by the identity it reported, and the next start waits for that ending;
-// one whose socket dropped is left to the client. Lost links come back at the backoff's waits,
-// five failed starts give up, a service that cannot start over its saved sessions is not started
-// again, `Retry` starts afresh, and nothing starts once the quit lets go. The handshake's answer
+// a dropped socket stays with the client while main replaces a process known to have exited.
+// The supervisor retries at the backoff's waits and gives up after five failures or a failed
+// repair. Retry starts afresh, and nothing starts once the quit lets go. The handshake's answer
 // and the status file's cannot-start reach the status topic.
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -67,11 +67,29 @@ describe("starting the service", () => {
     ]);
   });
 
-  it("reaches a running service without starting one", async () => {
+  it("keeps a found service until its process id is reused", async () => {
     await linkToRunningService(under);
-
+    supervisor.linkStateChanged("reconnecting");
+    await vi.advanceTimersByTimeAsync(100);
     expect(service.startTimes).toStrictEqual([]);
     expect(link.state.startedByApp).toBe(false);
+    supervisor.linkStateChanged("open");
+    await vi.advanceTimersByTimeAsync(0);
+
+    vi.spyOn(service.helper, "readProcessIdentity").mockResolvedValue({
+      processId: FOUND_SERVICE_PROCESS_ID,
+      bootId: "boot-1",
+      processStartTime: "a later start",
+    });
+    supervisor.linkStateChanged("reconnecting");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(service.startTimes).toStrictEqual([200]);
+    expect(service.endings).toStrictEqual([]);
+    expect(service.connects).toHaveLength(1);
+    expect(service.links[0]?.isClosedByMain()).toBe(false);
+    supervisor.linkStateChanged("open");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link.state).toMatchObject({ connection: { kind: "connected" }, startedByApp: true });
   });
 
   it.each([
@@ -169,11 +187,27 @@ describe("starting the service", () => {
 });
 
 describe("watching the link", () => {
-  it("leaves a link the client is bringing back after its socket dropped, ending nothing", async () => {
+  it("keeps the client across a dropped socket and replaces only a child that exits", async () => {
     await linkToStartedService(under);
 
     supervisor.linkStateChanged("reconnecting");
     expect(link.state.connection.kind).toBe("transient_disconnect");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(service.startTimes).toStrictEqual([0]);
+    service.exit(4001, { code: null, signal: "SIGKILL" });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(service.startTimes).toStrictEqual([0, 200]);
+    service.exit(4002, { code: 3, signal: null });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(service.startTimes).toStrictEqual([0, 200, 500]);
+    expect(service.connects).toHaveLength(2);
+    supervisor.linkStateChanged("open");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link.state).toMatchObject({ connection: { kind: "connected" }, startedByApp: true });
+
+    supervisor.linkStateChanged("reconnecting");
     service.runningProcessId = FOUND_SERVICE_PROCESS_ID;
     supervisor.linkStateChanged("open");
     await vi.advanceTimersByTimeAsync(0);
@@ -214,6 +248,13 @@ describe("watching the link", () => {
       expect(service.connects.map((connect) => connect.at)).toStrictEqual([0, 100, 400]);
       expect(service.endings).toStrictEqual([]);
       expect(service.startTimes).toStrictEqual([]);
+      vi.spyOn(service.helper, "readProcessIdentity").mockResolvedValue(undefined);
+      tested.supervisor.linkStateChanged("reconnecting");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(service.startTimes).toStrictEqual([]);
+      expect(service.links[1]?.isClosedByMain()).toBe(false);
+      tested.supervisor.linkStateChanged("open");
+      await vi.advanceTimersByTimeAsync(0);
     } else {
       // The app waits for the ending, which can outlast its first retry delay.
       await vi.advanceTimersByTimeAsync(ENDING_MS - 1);

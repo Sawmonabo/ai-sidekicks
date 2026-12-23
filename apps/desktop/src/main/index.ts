@@ -394,10 +394,9 @@ function startApplication(): void {
         finishErase: (result, exit) => finishDesktopErase(result, exit, DAEMON_DATA_FOLDER),
         startService: isolatedService?.isExternallyManaged
           ? undefined
-          : async () => {
-              if (await helperProcess.startScheduledService(serviceProgram.command)) {
-                return undefined;
-              }
+          : async (canStart) => {
+              const scheduled = await helperProcess.startScheduledService(serviceProgram.command);
+              if (scheduled || !canStart()) return undefined;
               return startServiceDetached(serviceProgram, isolatedService);
             },
         log,

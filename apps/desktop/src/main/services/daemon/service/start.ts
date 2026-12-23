@@ -9,6 +9,7 @@ import {
   startDetachedProgram,
 } from "#main/operating-system/detached.js";
 import { privateServiceHome } from "#main/operating-system/ownership.js";
+import { signalWords } from "#shared/signal-words.js";
 
 import type { ServiceProgram } from "./program.js";
 
@@ -47,6 +48,12 @@ export function resolveIsolatedService(
 export interface ServiceExit {
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
+}
+
+/** Describe the exit that interrupted a connect or a reconnect. */
+export function describeExit(exit: ServiceExit): string {
+  if (exit.signal !== null) return signalWords(exit.signal);
+  return exit.code === null ? "how it ended is unknown" : `exit code ${String(exit.code)}`;
 }
 
 /** A service process main started, whose exit it hears while it runs. */
