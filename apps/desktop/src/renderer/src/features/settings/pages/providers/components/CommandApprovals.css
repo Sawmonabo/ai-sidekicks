@@ -3,7 +3,7 @@
   align-items: baseline;
   gap: var(--meridian-space-2);
   width: 100%;
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-md);
 }
 
 .meridian-settings-approvals__trigger strong {
@@ -14,7 +14,7 @@
 .meridian-settings-approvals__hint {
   display: block;
   margin-top: var(--meridian-space-1);
-  font-size: var(--meridian-text-xs);
+  font-size: var(--meridian-text-sm);
   line-height: 1.5;
 }
 

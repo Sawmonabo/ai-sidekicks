@@ -2,9 +2,11 @@ import { useState } from "react";
 import { Menu } from "@base-ui/react/menu";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { codeWords } from "#renderer/lib/code-words.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
 
 /** Only a catalog key crosses the drag boundary. */
@@ -32,12 +34,7 @@ export function Palette(props: {
       word.toLowerCase().includes(query.toLowerCase().trim()),
     ),
   );
-  const groups = new Map<string, WorkflowNodeKindSpec[]>();
-  for (const spec of found) {
-    const group = groups.get(spec.category) ?? [];
-    group.push(spec);
-    groups.set(spec.category, group);
-  }
+  const groups = Map.groupBy(found, (kind) => kind.category);
   return (
     <aside className="meridian-workflow-palette">
       <input
@@ -58,8 +55,15 @@ export function Palette(props: {
       <div ref={scroll} className="meridian-workflow-scroll">
         {found.length === 0 && <p>No matching nodes</p>}
         {[...groups].map(([category, entries]) => (
-          <details key={category} open>
-            <summary>{category === "agent" ? "Sidekicks" : codeWords(category)}</summary>
+          <details key={category} data-workflow-category={category} open>
+            <summary>
+              {category === "agent"
+                ? "Sidekicks"
+                : category === "trigger"
+                  ? "Triggers"
+                  : codeWords(category)}
+              <span>{formatCount(entries.length)}</span>
+            </summary>
             {entries.map((spec) => (
               <button
                 key={spec.kind}
@@ -94,6 +98,7 @@ export function Palette(props: {
                 key={spec.kind}
                 label={spec.displayName}
                 className="meridian-workflow-kind"
+                data-workflow-category={spec.category}
                 onClick={() => menu.choose(spec)}
               >
                 <KindLabel spec={spec} />
@@ -112,7 +117,9 @@ export function KindLabel({ spec }: { readonly spec: WorkflowNodeKindSpec }): Re
     <>
       <Glyph name={workflowKindGlyph(spec)} />
       <strong>{spec.displayName}</strong>
-      <small>{spec.description}</small>
+      <HoverLabel text={spec.description} textRole="visible-text">
+        <small>{spec.description}</small>
+      </HoverLabel>
     </>
   );
 }

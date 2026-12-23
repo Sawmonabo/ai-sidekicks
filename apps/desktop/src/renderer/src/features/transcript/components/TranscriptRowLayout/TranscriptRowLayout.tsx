@@ -82,9 +82,9 @@ export function TranscriptRowLayout(props: TranscriptRowLayoutProps): React.JSX.
       <div className="meridian-transcript-row-layout__gutter">
         {props.authorLabel === undefined ? null : (
           // A line of its own, so text copied out of the row keeps the author off the time.
-          <div className="meridian-transcript-row-layout__actor" id={actorId}>
+          <h3 className="meridian-transcript-row-layout__actor" id={actorId}>
             {props.authorLabel}
-          </div>
+          </h3>
         )}
         {timePlacement === "gutter" ? time : null}
       </div>

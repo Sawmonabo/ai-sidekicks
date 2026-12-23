@@ -1,5 +1,7 @@
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
+import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 // What a caller asks of a route once it has one. `routes.ts` owns the grammar; this module owns
 // the questions, so a caller never narrows the union's arms by hand and two callers cannot
@@ -216,12 +218,30 @@ export function providerAccountControlId(provider: ProviderId): string {
   return `accounts-${provider}`;
 }
 
-/** Open the Providers page, optionally at the account a model picker needs. */
-export function providerAccountsRoute(provider?: ProviderId): AppRoute {
-  return settingsRoute(
-    "providers",
-    provider === undefined ? undefined : providerAccountControlId(provider),
-  );
+/** Open the model picker's provider, keeping its registration control reachable if a pin is gone. */
+export function providerAccountsRoute(
+  provider?: ProviderId,
+  accountId?: ProviderAccountId | null,
+): AppRoute {
+  if (provider === undefined) return settingsRoute("providers", undefined);
+  const control = providerAccountControlId(provider);
+  return settingsRoute("providers", accountId == null ? control : `${control}:${accountId}`);
+}
+
+/** Resolve the provider part of an account address. The account id stays opaque to the client. */
+export function providerAccountTarget(
+  selection: string | undefined,
+  sections: readonly ProviderSection[],
+): { readonly provider: ProviderId; readonly accountId: string | undefined } | undefined {
+  if (selection === undefined) return undefined;
+  for (const { provider } of sections) {
+    const control = providerAccountControlId(provider);
+    if (selection === control) return { provider, accountId: undefined };
+    if (selection.startsWith(`${control}:`)) {
+      return { provider, accountId: selection.slice(control.length + 1) };
+    }
+  }
+  return undefined;
 }
 
 /** The Providers row that configures this kind of speech. */

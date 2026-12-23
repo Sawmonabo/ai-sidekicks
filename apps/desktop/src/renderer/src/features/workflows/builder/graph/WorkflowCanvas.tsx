@@ -618,9 +618,7 @@ function Canvas({
         {nodes.length === 0 && placement === undefined && (
           <section className="meridian-workflow-triggers" ref={cards}>
             <h2>Pick a trigger</h2>
-            <p>
-              Every workflow has exactly one. Place anything else from the palette to start there.
-            </p>
+            <p>Every workflow starts with one trigger</p>
             <div>
               {kinds
                 .filter((kind) => kind.category === "trigger")
@@ -628,6 +626,7 @@ function Canvas({
                   <button
                     type="button"
                     className="meridian-workflow-kind"
+                    data-workflow-category={kind.category}
                     key={kind.kind}
                     onClick={() => {
                       pick(kind);

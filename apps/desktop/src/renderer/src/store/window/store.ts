@@ -24,7 +24,7 @@ import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import { UNREPORTED_MAIN_PROCESS_STATE, mainProcessReportsAreEqual } from "./main-process-state.js";
 import { LeaveGuard } from "#renderer/routing/leave-guard.js";
 import { DEFAULT_ROUTE, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
-import { routeSessionId, routesAreEqual } from "#renderer/routing/readers.js";
+import { railDestinationFor, routeSessionId, routesAreEqual } from "#renderer/routing/readers.js";
 
 /**
  * One frame-level banner: the banner rendering of a refusal that changes what the whole room can
@@ -463,10 +463,11 @@ export class WindowStore {
       this.#setRoute(before, arrival === "push" ? "back" : "replace");
       this.forgetSession(sessionId);
       target = "session";
-      // A screen that names no session keeps the one in hand, which must not be the gone one.
-      const kept = this.#store.getState().lastOpenedSessionId;
-      const restored = kept === sessionId ? lastOpenedSessionIdBefore : kept;
-      lastOpenedSessionId = restored === sessionId ? undefined : restored;
+      // Forgetting the missing view clears its id. Keep the neighbor if one took focus,
+      // otherwise restore the session held before the failed navigation.
+      lastOpenedSessionId =
+        this.lastOpenedSessionId ??
+        (lastOpenedSessionIdBefore === sessionId ? undefined : lastOpenedSessionIdBefore);
     }
     this.#routeShownBefore = undefined;
     this.#lastOpenedSessionIdBefore = undefined;
@@ -657,6 +658,8 @@ export class WindowStore {
       this.#pressedControl = move.pressedControl;
       this.#openingCause = undefined;
     }
+    const destination = railDestinationFor(route);
+    const leavesList = destination !== "sessions" && destination !== railDestinationFor(shown);
     const nextWriteCount =
       isMove || routeHistoryWrite === "push" ? routeWriteCount + 1 : routeWriteCount;
     const isRaiseCarried =
@@ -666,6 +669,7 @@ export class WindowStore {
       layout: showRoute(layout, route),
       routeHistoryWrite,
       routeWriteCount: nextWriteCount,
+      ...(leavesList ? { sessionsTrackList: undefined } : {}),
       newSessionPicker: undefined,
       lastOpenedSessionId: routeSessionId(route) ?? lastOpenedSessionId,
       ...(isRaiseCarried

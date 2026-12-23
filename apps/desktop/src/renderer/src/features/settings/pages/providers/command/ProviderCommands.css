@@ -1,6 +1,15 @@
 .meridian-provider-command h4 {
-  margin: var(--meridian-space-2) 0 0;
+  margin: 0;
+  font-size: var(--meridian-text-md);
+  font-weight: 500;
 }
+
+.meridian-provider-command__version {
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: var(--meridian-text-sm);
+}
+
 .meridian-provider-command__place,
 .meridian-provider-command__setting {
   display: flex;
@@ -9,11 +18,41 @@
   gap: var(--meridian-space-2);
   min-width: 0;
 }
-.meridian-provider-command__place input {
-  flex: 1;
-  min-width: 0;
-  font-family: var(--meridian-font-mono);
+
+.meridian-provider-command__setting,
+.meridian-provider-command > h4:not(:first-of-type) {
+  border-block-start: 1px solid var(--meridian-edge);
+  padding-block-start: var(--meridian-space-3);
 }
+
+.meridian-provider-command__controls,
+.meridian-provider-command__switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2) var(--meridian-space-3);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-provider-command__switch {
+  flex: 1;
+}
+
+.meridian-provider-command__switch label {
+  margin-inline-end: auto;
+}
+
+.meridian-provider-command__controls input {
+  flex: 1 1 24ch;
+  min-width: 0;
+}
+
+.meridian-provider-command__setting :is(select, input[type="text"]) {
+  align-self: start;
+  max-inline-size: 100%;
+  box-sizing: border-box;
+}
+
 .meridian-provider-command__place pre {
   margin: var(--meridian-space-1) 0;
   white-space: pre-wrap;

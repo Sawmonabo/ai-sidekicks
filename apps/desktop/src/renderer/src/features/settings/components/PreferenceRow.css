@@ -7,11 +7,21 @@
   /* A failed read's strip drawn in the control's place sits on the label's line. */
   --meridian-refusal-inline-margin-block-start: 0;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: var(--meridian-settings-row-wrap, nowrap);
   gap: var(--meridian-space-4);
   min-width: 0;
+}
+
+.meridian-settings-row + .meridian-settings-row {
+  padding-block-start: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-settings-row__choice {
+  max-inline-size: 100%;
+  min-inline-size: 0;
 }
 
 .meridian-settings-row__text {
@@ -20,6 +30,7 @@
   gap: var(--meridian-space-1);
   min-width: 0;
   max-width: 56ch;
+  overflow-wrap: anywhere;
 }
 
 /* The label and, while the value is not its default, the changed mark after it. */
@@ -38,7 +49,7 @@
 .meridian-settings-row__label {
   color: var(--meridian-text);
   font-family: var(--meridian-settings-row-label-font, inherit);
-  font-size: var(--meridian-settings-row-label-size, var(--meridian-text-sm));
+  font-size: var(--meridian-settings-row-label-size, var(--meridian-text-md));
   font-weight: 500;
 }
 

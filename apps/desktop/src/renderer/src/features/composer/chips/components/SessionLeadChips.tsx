@@ -12,7 +12,7 @@ import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
+import { useDriverCatalog } from "#renderer/services/provider-models/hooks/useDriverCatalog.js";
 import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
@@ -71,19 +71,29 @@ export function SessionLeadProvider(
     const change = payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT);
     return change !== undefined && change.agentId === lead?.agentId;
   });
-  const account = [sessionId, provider, binding?.providerAccountId, switched?.sequence];
-  const listing = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    JSON.stringify(account),
-    () => (binding === undefined ? undefined : createDriverCatalogRead(bridge, clock, sessionId)),
-  );
+  const { accounts, identities, listing } = useDriverCatalog(bridge, clock, {
+    enabled: binding !== undefined,
+    sessionId,
+    binding,
+    switchSequence: switched?.sequence,
+  });
+  const account = identities?.find((entry) => entry.provider === provider);
   const settings = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
-    JSON.stringify([...account, binding?.modelId, binding?.largerWindow]),
+    JSON.stringify([
+      sessionId,
+      provider,
+      binding?.providerAccountId,
+      switched?.sequence,
+      account ?? accounts.state.kind,
+      binding?.modelId,
+      binding?.largerWindow,
+    ]),
     () =>
-      provider === undefined ? undefined : createLeadRead(bridge, clock, { sessionId, provider }),
+      provider === undefined || accounts.state.kind === "not-loaded" || account?.needsLogin
+        ? undefined
+        : createLeadRead(bridge, clock, { sessionId, provider }),
   );
   // A provider or another window can move the controls while this one stays open.
   const settingsRead = settings.read;
@@ -174,7 +184,10 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       sectionOf={controls.sectionOf}
       catalog={controls.catalog}
       retryCatalog={controls.retryCatalog}
-      manageProviders={(target) => props.frameStore.navigate(providerAccountsRoute(target))}
+      manageProviders={(target) => {
+        const pin = target === provider ? binding?.providerAccountId : undefined;
+        props.frameStore.navigate(providerAccountsRoute(target, pin));
+      }}
       onModel={(name, model) => {
         if (model !== controls.model || lead?.pendingSwitch !== undefined) {
           configure("change model", {

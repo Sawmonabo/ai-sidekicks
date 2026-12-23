@@ -20,9 +20,7 @@
   min-inline-size: 1.25rem;
   block-size: 1.25rem;
   padding-inline: var(--meridian-space-1);
-  border: 1px solid var(--meridian-edge-strong);
-  /* The keycap lip. */
-  border-block-end-width: 2px;
+  border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-sm);
   background: var(--meridian-surface-raised);
   color: var(--meridian-text-muted);

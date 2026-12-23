@@ -8,6 +8,8 @@ import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/ru
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { workflowPinHash } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { RunProgressControl } from "../components/RunControl.js";
@@ -179,6 +181,7 @@ export function WorkflowEditor(props: {
     return (
       <WorkflowPopover
         label={retry ? "Retry package lock" : "Save"}
+        primary={!retry && enabled}
         title={
           retry
             ? "Retry locking packages and save a version if the locks change?"
@@ -244,7 +247,7 @@ export function WorkflowEditor(props: {
         }
       }}
     >
-      <div className="meridian-workflow-line" inert={editing.saving}>
+      <div className="meridian-workflow-line meridian-workflow-toolbar" inert={editing.saving}>
         <input
           className="meridian-workflow-name"
           placeholder="Workflow name"
@@ -254,27 +257,6 @@ export function WorkflowEditor(props: {
             change({ ...document, name: event.target.value }, undefined, "name");
           }}
         />
-        <DefinitionSettings editing={editing} location={location} />
-        <span className="meridian-workflow-spacer" />
-        {saved !== undefined && (
-          <WorkflowPopover
-            label={`v${saved.versionNumber} · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`}
-            title="Versions"
-            open={versionOpen}
-            onOpenChange={setVersionOpen}
-          >
-            <Versions
-              saved={saved}
-              location={location}
-              editing={editing}
-              kinds={start.kinds}
-              initialVersion={initialVersion}
-              close={() => {
-                setVersionOpen(false);
-              }}
-            />
-          </WorkflowPopover>
-        )}
         {saveButton("save")}
         {control !== undefined && run !== undefined ? (
           <RunProgressControl
@@ -295,7 +277,6 @@ export function WorkflowEditor(props: {
           />
         ) : (
           <ActionButton
-            tone="primary"
             disabled={!canSave || !runnable}
             onClick={() => {
               startRun("manual");
@@ -304,8 +285,26 @@ export function WorkflowEditor(props: {
             Run now
           </ActionButton>
         )}
-      </div>
-      <div className="meridian-workflow-line">
+        <DefinitionSettings editing={editing} location={location} />
+        {saved !== undefined && (
+          <WorkflowPopover
+            label={`v${saved.versionNumber} · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`}
+            title="Versions"
+            open={versionOpen}
+            onOpenChange={setVersionOpen}
+          >
+            <Versions
+              saved={saved}
+              location={location}
+              editing={editing}
+              kinds={start.kinds}
+              initialVersion={initialVersion}
+              close={() => {
+                setVersionOpen(false);
+              }}
+            />
+          </WorkflowPopover>
+        )}
         <ActionButton disabled={editing.undo === undefined} onClick={editing.undo}>
           Undo
         </ActionButton>
@@ -339,14 +338,6 @@ export function WorkflowEditor(props: {
         <ActionButton disabled={files.busy} onClick={files.importWorkflow}>
           Import…
         </ActionButton>
-        <ActionButton
-          disabled={saved === undefined}
-          onClick={() => {
-            location.frameStore.navigate({ kind: "workflows", tab: "builder" });
-          }}
-        >
-          New workflow
-        </ActionButton>
         <span className="meridian-workflow-spacer" />
         {run !== undefined && (
           <>
@@ -378,6 +369,16 @@ export function WorkflowEditor(props: {
             {refusedActWords("load the version this run used", pinned.refusal)} · Try again
           </ActionButton>
         )}
+        <HoverLabel text="New workflow" textRole="name">
+          <ActionButton
+            disabled={saved === undefined}
+            onClick={() => {
+              location.frameStore.navigate({ kind: "workflows", tab: "builder" });
+            }}
+          >
+            <Glyph name="plus" />
+          </ActionButton>
+        </HoverLabel>
       </div>
       <div className="meridian-workflow-workspace" inert={editing.saving}>
         <WorkflowCanvas

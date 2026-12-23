@@ -84,7 +84,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       data-disabled={node.disabled}
       data-invalid={data.invalid}
     >
-      <div className="meridian-workflow-node__title">
+      <div className="meridian-workflow-node__title" data-workflow-category={kind?.category}>
         <Glyph name={workflowKindGlyph(kind)} />
         {name === undefined ? (
           <strong

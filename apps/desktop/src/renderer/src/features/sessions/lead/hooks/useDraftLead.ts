@@ -1,4 +1,3 @@
-import { accountIdentity } from "#renderer/lib/provider-accounts/listing.js";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import { createElement, useSyncExternalStore, type ReactNode } from "react";
 
@@ -29,8 +28,7 @@ import { providerAccountsRoute } from "#renderer/routing/readers.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
-import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
+import { useDriverCatalog } from "#renderer/services/provider-models/hooks/useDriverCatalog.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import type { HeldValues } from "#renderer/store/session/held-values.js";
@@ -55,15 +53,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   const settings = preferences.snapshot.reading?.settings;
   const selection = held.valueOf(DRAFT_LEAD, () => new DraftLeadSelection());
   const chosen = useSyncExternalStore(selection.subscribe, selection.snapshot);
-  const accounts = useWindowTriggeredRead(bridge.transportReconnect, bridge, undefined, () =>
-    createProviderAccountRead(bridge, clock),
-  );
-  const registry = accounts.state.kind === "loaded" ? accounts.state.value : undefined;
-  // A change of current account invalidates its catalog. Quota updates and renames do not.
-  const accountKey = registry === undefined ? undefined : accountIdentity(registry);
-  const listing = useWindowTriggeredRead(bridge.transportReconnect, bridge, accountKey, () =>
-    registry === undefined ? undefined : createDriverCatalogRead(bridge, clock),
-  );
+  const { accounts, registry, identities, listing } = useDriverCatalog(bridge, clock);
   const catalog = listing.state.kind === "loaded" ? listing.state.value : undefined;
   const remembered = settings?.newSessionCarriesLastModel ? settings.lastLeadModel : null;
   const saved = chosen.model ?? remembered;
@@ -79,13 +69,12 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
     catalog !== undefined
       ? firstProvider(available, registry, catalog)
       : undefined);
-  const account = registry?.readiness.find((entry) => entry.provider === provider);
+  const account = identities?.find((entry) => entry.provider === provider);
   const request: ProviderLeadReadRequest | undefined =
     provider === undefined ||
     registry === undefined ||
     settings === undefined ||
-    account?.state === "noAccount" ||
-    account?.state === "reauthRequired"
+    account?.needsLogin
       ? undefined
       : {
           provider,
@@ -98,7 +87,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   const defaults = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
-    JSON.stringify([request, account?.resolvedAccountId, account?.state]),
+    JSON.stringify([request, account]),
     () => (request === undefined ? undefined : createLeadRead(bridge, clock, request)),
   );
   const resolved = defaults.state.kind === "loaded" ? defaults.state.value : undefined;

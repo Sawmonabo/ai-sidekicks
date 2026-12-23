@@ -21,7 +21,7 @@ export function DraftScreen(context: ScreenContext): React.JSX.Element {
   const { route } = context;
   const draft = route.kind === "draft" ? sessionDraftAt(context, route.draftId) : undefined;
   if (draft === undefined) {
-    return <SessionsScreen frameStore={context.frameStore} />;
+    return <SessionsScreen frameStore={context.frameStore} bridge={context.bridge} />;
   }
   return draft.isClone ? (
     <CloneConversation context={context} draft={draft} />

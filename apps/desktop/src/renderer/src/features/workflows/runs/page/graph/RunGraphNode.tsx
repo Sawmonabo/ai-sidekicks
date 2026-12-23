@@ -51,7 +51,10 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
           </span>
         )}
       </span>
-      <span className="meridian-run-graph-node__kind">
+      <span
+        className="meridian-run-graph-node__kind"
+        data-workflow-category={props.data.kind?.category}
+      >
         <Glyph name={workflowKindGlyph(props.data.kind)} size={GLYPH_SIZE_ROW} />
         {props.data.kindWords}
       </span>

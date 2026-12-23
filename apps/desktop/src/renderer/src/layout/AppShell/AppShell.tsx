@@ -89,13 +89,20 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const sessionsButton = useRef<HTMLButtonElement>(null);
   const notificationsButton = useRef<HTMLButtonElement>(null);
   const previousList = useRef(sessionsTrackList);
+  const previousRoute = useRef(route);
   useLayoutEffect(() => {
-    if (sessionsTrackList === undefined && previousList.current !== undefined) {
+    // A destination change gives focus to the new screen. Only an explicit close returns it.
+    if (
+      route === previousRoute.current &&
+      sessionsTrackList === undefined &&
+      previousList.current !== undefined
+    ) {
       const button = previousList.current === "sessions" ? sessionsButton : notificationsButton;
       button.current?.focus({ preventScroll: true });
     }
     previousList.current = sessionsTrackList;
-  }, [sessionsTrackList]);
+    previousRoute.current = route;
+  }, [route, sessionsTrackList]);
 
   return (
     <AppFrame

@@ -11,7 +11,6 @@
 
 .meridian-skills-header,
 .meridian-skills-inline,
-.meridian-skills-search,
 .meridian-skills-choice,
 .meridian-skills-files li,
 .meridian-skills-error {
@@ -39,33 +38,6 @@
   white-space: nowrap;
 }
 
-.meridian-skills-header h1:has(+ .meridian-skills-count) {
-  flex: none;
-}
-.meridian-skills-count {
-  margin-inline-end: auto;
-  color: var(--meridian-text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.meridian-skills-search {
-  color: var(--meridian-text-muted);
-  background: var(--meridian-surface);
-  padding: var(--meridian-space-1) var(--meridian-space-2);
-  border: 1px solid var(--meridian-edge-strong);
-  border-radius: var(--meridian-radius-md);
-  flex-wrap: nowrap;
-}
-
-.meridian-skills-search input {
-  min-inline-size: 0;
-  border: none;
-  background: transparent;
-  color: var(--meridian-text);
-  font: inherit;
-}
-
-.meridian-skills-search kbd,
 .meridian-skills code {
   font-family: var(--meridian-font-mono);
 }
@@ -134,8 +106,9 @@
 }
 
 .meridian-skills-rows {
+  display: grid;
+  gap: var(--meridian-space-3);
   margin-block-start: var(--meridian-space-4);
-  border-block-end: 1px solid var(--meridian-edge);
 }
 
 .meridian-skills-row {
@@ -144,8 +117,10 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: var(--meridian-space-3);
-  border-block-start: 1px solid var(--meridian-edge);
-  padding: var(--meridian-space-4) var(--meridian-space-2);
+  padding: var(--meridian-space-4);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
   content-visibility: auto;
   contain-intrinsic-block-size: auto 9rem;
 }
@@ -315,12 +290,5 @@
   .meridian-skills-header,
   .meridian-skills-scroll {
     padding-inline: var(--meridian-space-3);
-  }
-  .meridian-skills-search {
-    flex: 1 1 100%;
-    order: 1;
-  }
-  .meridian-skills-search input {
-    flex: 1;
   }
 }

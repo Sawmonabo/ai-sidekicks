@@ -7,8 +7,12 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 
 /** Apply the machine's screen reader preference to existing windows and to each one as it opens. */
-export function useScreenReaderMode(bridge: PlatformBridge, openWindows: OpenWindows): void {
+export function useScreenReaderMode(
+  bridge: PlatformBridge | undefined,
+  openWindows: OpenWindows,
+): void {
   useLayoutEffect(() => {
+    if (bridge === undefined) return;
     const store = machineSettingsHolder.acquire(bridge);
     store.start();
     let applied: boolean | undefined;

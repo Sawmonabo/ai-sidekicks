@@ -10,8 +10,7 @@ import {
   type DriverCatalogReading,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useDriverCatalog } from "#renderer/services/provider-models/hooks/useDriverCatalog.js";
 
 /** The page's one read and the saved choice's last label if its row disappeared. */
 export interface ProviderModelList {
@@ -26,9 +25,7 @@ export function useProviderModelList(
   clock: Clock,
   chosen: CommitTextModel | null,
 ): ProviderModelList {
-  const { state } = useWindowTriggeredRead(bridge.transportReconnect, bridge, undefined, () =>
-    createDriverCatalogRead(bridge, clock),
-  );
+  const { state } = useDriverCatalog(bridge, clock).listing;
   const reading = state.kind === "loaded" ? state.value : undefined;
   const key =
     chosen === null ? undefined : modelKeyOf(chosen.provider, chosen.modelId, chosen.largerWindow);

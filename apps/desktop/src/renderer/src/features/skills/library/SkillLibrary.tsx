@@ -1,15 +1,16 @@
 import { useMemo, useRef } from "react";
 import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { CatalogList } from "#renderer/components/CatalogList/CatalogList.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
-import { formatCount, quantity, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { skillRoute } from "#renderer/routing/readers.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -34,7 +35,6 @@ export function SkillLibrary(props: {
   const { reading, query, frameStore } = props;
   const { state } = reading;
   const clock = useClock();
-  const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
   const sections = useProviderSections();
   const search = useRef<HTMLInputElement>(null);
   const rows = useRef<HTMLUListElement>(null);
@@ -86,96 +86,72 @@ export function SkillLibrary(props: {
     choices[next]?.focus();
   });
   return (
-    <>
-      <header className="meridian-skills-header">
-        <h1>Skills</h1>
-        <span className="meridian-skills-count">
-          {count === undefined ? UNREADABLE_FIGURE : formatCount(count)}
-        </span>
-        <label className="meridian-skills-search">
-          <Glyph name="search" />
-          <input
-            type="search"
-            aria-label="Search skills"
-            placeholder="Search skills"
-            value={query}
-            ref={search}
-            onChange={(event) => props.onSearch(event.currentTarget.value)}
-          />
-          <kbd>/</kbd>
-        </label>
-        <button
-          className="meridian-clickable-word"
-          type="button"
-          onClick={() => frameStore.navigate({ kind: "sidekicks-plugins" })}
-        >
-          Browse plugins
-        </button>
-        <button
-          className="meridian-action-button meridian-action-button--compact meridian-skills-primary"
-          type="button"
-          onClick={() => frameStore.navigate({ kind: "skills", folder: "new" })}
-        >
-          <Glyph name="plus" /> New skill
-        </button>
-      </header>
-      <div ref={scrollbar} className="meridian-skills-scroll">
-        {state.status === "reading" ? (
-          <>
-            <LoadingNotice clock={clock} title="Loading…" />
-            <div aria-hidden="true" className="meridian-skills-skeleton">
-              <i />
-              <i />
-              <i />
-            </div>
-          </>
-        ) : state.status === "failed" ? (
-          <CatalogFailure
-            words={refusedActWords("load skills", state.refusal)}
-            retry={state.retryStanding === "spent" ? reading.readAgain : undefined}
-          />
-        ) : count === 0 ? (
-          <p>
-            No skills yet — a skill is a folder of instructions and files {providers} read when a
-            task calls for it.
+    <CatalogList
+      title="Skills"
+      count={count}
+      query={query}
+      searchRef={search}
+      searchLabel="Search skills"
+      onSearch={props.onSearch}
+      onBrowse={() => frameStore.navigate({ kind: "sidekicks-plugins" })}
+      onNew={() => frameStore.navigate({ kind: "skills", folder: "new" })}
+      newLabel="New skill"
+      emptyIcon="skills"
+      emptyTitle="No skills yet"
+      emptyDetail={`A skill is a folder of instructions and files ${providers || "providers"} can read when a task calls for it`}
+    >
+      {state.status === "reading" ? (
+        <>
+          <LoadingNotice clock={clock} title="Loading…" />
+          <div aria-hidden="true" className="meridian-skills-skeleton">
+            <i />
+            <i />
+            <i />
+          </div>
+        </>
+      ) : state.status === "failed" ? (
+        <CatalogFailure
+          words={refusedActWords("load skills", state.refusal)}
+          retry={state.retryStanding === "spent" ? reading.readAgain : undefined}
+        />
+      ) : (
+        <StandingContent>
+          <p className="meridian-skills-caption">
+            {quantity(state.skills.length, "folder")} · Sidekicks
+            {sections.map((section) => `, ${section.name}`)} and plugins
           </p>
-        ) : (
-          <StandingContent>
-            <p className="meridian-skills-caption">
-              {quantity(state.skills.length, "folder")} · Sidekicks,{" "}
-              {sections.map((section) => section.name).join(", ")} and plugins
-            </p>
-            <p className="meridian-skills-note">
-              Choose which providers can use a skill. The whole folder travels with it, including
-              scripts, templates and references.
-            </p>
-            {matches.length === 0 && <p>No skills match “{query}”.</p>}
-            {live.length > 0 && (
-              <ul className="meridian-skills-rows" ref={rows}>
-                {live.map((skill) => (
-                  <SkillRow
-                    key={skill.skillId}
-                    skill={skill}
-                    origin={catalogOrigin(skill, sections)}
-                    onOpen={() => frameStore.navigate(skillRoute(skill.skillId, undefined))}
-                  />
+          <p className="meridian-skills-note">
+            Choose which providers can use the whole folder, including scripts, templates and
+            references
+          </p>
+          {matches.length === 0 && (
+            <AnnouncedLine element="p" politeness="polite" words={`No skills match “${query}”`} />
+          )}
+          {live.length > 0 && (
+            <ul className="meridian-skills-rows" ref={rows}>
+              {live.map((skill) => (
+                <SkillRow
+                  key={skill.skillId}
+                  skill={skill}
+                  origin={catalogOrigin(skill, sections)}
+                  onOpen={() => frameStore.navigate(skillRoute(skill.skillId, undefined))}
+                />
+              ))}
+            </ul>
+          )}
+          {gone.length > 0 && (
+            <>
+              <h2>Folder gone</h2>
+              <ul className="meridian-skills-rows">
+                {gone.map((skill) => (
+                  <MissingFolder key={skill.skillId} skill={skill} />
                 ))}
               </ul>
-            )}
-            {gone.length > 0 && (
-              <>
-                <h2>Folder gone</h2>
-                <ul className="meridian-skills-rows">
-                  {gone.map((skill) => (
-                    <MissingFolder key={skill.skillId} skill={skill} />
-                  ))}
-                </ul>
-              </>
-            )}
-          </StandingContent>
-        )}
-      </div>
-    </>
+            </>
+          )}
+        </StandingContent>
+      )}
+    </CatalogList>
   );
 }
 

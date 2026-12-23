@@ -92,3 +92,9 @@
 .meridian-session-screen__composer[data-resting] {
   visibility: hidden;
 }
+
+:root[data-screen-reader-mode] .meridian-session-screen__composer {
+  box-shadow: none;
+  background: transparent;
+  border-color: transparent;
+}

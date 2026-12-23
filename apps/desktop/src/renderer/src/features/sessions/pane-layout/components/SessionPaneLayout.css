@@ -209,3 +209,8 @@
 .meridian-pane-layout[data-side="left"] > .meridian-pane-layout__side-mark {
   inset-inline: auto 0;
 }
+
+:root[data-screen-reader-mode] .meridian-pane-layout .meridian-pane-layout__pane {
+  box-shadow: none;
+  background: transparent;
+}

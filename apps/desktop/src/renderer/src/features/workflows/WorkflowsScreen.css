@@ -9,14 +9,21 @@
  * the focusable controls, or axe reports `scrollable-region-focusable`.
  */
 .meridian-workflows-destination {
+  --meridian-workflows-inset: var(--meridian-space-5);
+  --meridian-workflows-gap: var(--meridian-space-3);
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-3);
+  gap: var(--meridian-workflows-gap);
   block-size: 100%;
   min-block-size: 0;
-  padding: var(--meridian-space-5);
+  padding: 0 var(--meridian-workflows-inset) var(--meridian-workflows-inset);
   overflow-y: auto;
+}
+
+.meridian-workflows-destination:has(> .meridian-workflow-editor) {
+  --meridian-workflows-inset: 0rem;
+  --meridian-workflows-gap: 0rem;
 }
 
 /* A step back off a gone session whose control is not drawn says so across the top of the body,
@@ -25,7 +32,7 @@
 .meridian-workflows-destination__gone-session {
   position: relative;
   block-size: 0;
-  margin-block-start: calc(-1 * var(--meridian-space-3));
+  margin-block-start: calc(-1 * var(--meridian-workflows-gap));
 }
 
 .meridian-workflows-destination__gone-session > * {
@@ -38,32 +45,73 @@
 
 .meridian-workflows-tabs {
   display: flex;
-  gap: var(--meridian-space-4);
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1);
   align-items: center;
+  margin-inline: calc(-1 * var(--meridian-workflows-inset));
+  padding: var(--meridian-space-2) var(--meridian-space-4);
+  background: var(--meridian-surface);
   border-block-end: 1px solid var(--meridian-edge);
 }
 
-.meridian-workflows-tabs__tab {
+.meridian-workflows-tabs h1 {
+  margin: 0;
+  margin-inline-end: var(--meridian-space-3);
+  font-size: var(--meridian-text-lg);
+}
+
+.meridian-workflows-tabs__tab,
+.meridian-workflows-tabs__actions {
   display: inline-flex;
-  gap: var(--meridian-space-2);
-  align-items: baseline;
-  padding-block: var(--meridian-space-2);
-  font-size: var(--meridian-text-sm);
-  font-weight: 600;
-  color: var(--meridian-text);
+  gap: var(--meridian-space-1);
+  align-items: center;
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
   text-decoration: none;
-  border-block-end: 2px solid transparent;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--meridian-radius-sm);
+  cursor: pointer;
+}
+
+.meridian-workflows-tabs__actions {
+  margin-inline-start: auto;
+}
+
+.meridian-workflows-tabs__tab:hover,
+.meridian-workflows-tabs__actions:is(:hover, [data-popup-open]),
+.meridian-workflows-tabs__tab[aria-current] {
+  color: var(--meridian-text);
+  background: var(--meridian-surface-sunken);
 }
 
 .meridian-workflows-tabs__tab[aria-current] {
-  color: var(--meridian-accent-text);
-  border-block-end-color: var(--meridian-accent);
+  border-color: var(--meridian-edge-strong);
 }
 
 .meridian-workflows-tabs__count {
   font-variant-numeric: tabular-nums;
-  font-weight: 400;
   color: var(--meridian-text-muted);
+}
+
+.meridian-workflows-actions {
+  padding: var(--meridian-space-1);
+}
+
+.meridian-workflows-actions [role="menuitem"] {
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border-radius: var(--meridian-radius-sm);
+  cursor: pointer;
+}
+
+.meridian-workflows-actions [data-highlighted] {
+  background: var(--meridian-surface-sunken);
+}
+
+.meridian-workflows-actions [data-disabled] {
+  color: var(--meridian-text-faint);
+  cursor: default;
 }
 
 .meridian-workflows-strip {
@@ -609,11 +657,6 @@
 .meridian-workflow-spacer {
   flex: 1;
 }
-.meridian-workflows-tabs h1 {
-  margin: 0;
-  font-size: var(--meridian-text-lg);
-}
-
 :is(.meridian-workflow-editor, .meridian-workflow-line, .meridian-workflow-popup)
   :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
   box-sizing: border-box;
@@ -636,10 +679,49 @@
   place-content: center;
   justify-items: center;
   flex: 1;
-  gap: var(--meridian-space-3);
+  gap: var(--meridian-space-2);
+  text-align: center;
 }
 .meridian-workflow-empty :is(h2, p) {
   margin: 0;
+}
+.meridian-workflow-empty h2 {
+  font-size: var(--meridian-text-xl);
+}
+.meridian-workflow-empty p {
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text-muted);
+}
+.meridian-workflow-empty .meridian-workflow-line {
+  justify-content: center;
+  margin-block-start: var(--meridian-space-2);
+}
+.meridian-workflow-create {
+  font-weight: 600;
+}
+
+/* The same outline identifies a kind in the palette, builder and run graph. */
+[data-workflow-category="trigger"],
+[data-workflow-category="output"] {
+  --meridian-glyph-color: var(--meridian-tool-hue-edit);
+}
+[data-workflow-category="agent"] {
+  --meridian-glyph-color: var(--meridian-accent-text);
+}
+[data-workflow-category="human"] {
+  --meridian-glyph-color: var(--meridian-tool-hue-thinking);
+}
+[data-workflow-category="files"] {
+  --meridian-glyph-color: var(--meridian-tool-hue-read);
+}
+[data-workflow-category="developer"] {
+  --meridian-glyph-color: var(--meridian-tool-hue-command);
+}
+[data-workflow-category="browser"] {
+  --meridian-glyph-color: var(--meridian-tool-hue-browser);
+}
+[data-workflow-category="flow"] {
+  --meridian-glyph-color: var(--meridian-tool-hue-workflow);
 }
 .meridian-workflow-tag {
   border-radius: var(--meridian-radius-sm);
@@ -720,8 +802,8 @@
   padding: var(--meridian-space-1);
   cursor: pointer;
 }
-.meridian-workflow-popup__content button:hover,
-.meridian-workflow-dialog button:hover,
+.meridian-workflow-popup__content button:not(.meridian-action-button, :disabled):hover,
+.meridian-workflow-dialog button:not(.meridian-action-button, :disabled):hover,
 .meridian-workflow-schema button:hover {
   color: var(--meridian-accent-text);
 }

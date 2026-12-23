@@ -3,7 +3,7 @@
   padding: 0;
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 23rem), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
   gap: var(--meridian-space-3);
   margin-block: var(--meridian-space-4);
 }
@@ -12,33 +12,18 @@
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
 }
-.meridian-agent-search {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-  min-inline-size: 0;
-  color: var(--meridian-text-muted);
-  background: var(--meridian-surface);
-  padding: var(--meridian-space-1) var(--meridian-space-2);
-  border: 1px solid var(--meridian-edge-strong);
-  border-radius: var(--meridian-radius-md);
+.meridian-agent-import {
+  display: inline-flex;
+  transform: rotate(180deg);
 }
-.meridian-agent-search input {
-  font: inherit;
-  color: var(--meridian-text);
-  min-inline-size: 0;
-  background: transparent;
-  border: 0;
-}
-.meridian-agent-search kbd,
 .meridian-agent-card code {
   font-family: var(--meridian-font-mono);
 }
 .meridian-agent-card,
 .meridian-agent-skeleton {
-  background: var(--meridian-surface);
+  background: var(--meridian-surface-raised);
   border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
+  border-radius: var(--meridian-radius-lg);
   padding: var(--meridian-space-4);
 }
 .meridian-agent-skeleton {

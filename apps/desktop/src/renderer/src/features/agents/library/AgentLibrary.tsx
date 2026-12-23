@@ -5,14 +5,15 @@ import type {
   AgentDefinitionListEntry,
 } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { CatalogList } from "#renderer/components/CatalogList/CatalogList.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
-import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
-import { formatCount, quantity, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
+import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { pickFolder } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -39,7 +40,6 @@ export function AgentLibrary(props: {
   const clock = useClock();
   const bridge = usePlatformBridge();
   const sections = useProviderSections();
-  const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   const grid = useRef<HTMLUListElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const [selection, setSelection] = useState<ReadonlySet<AgentDefinitionId>>();
@@ -221,79 +221,74 @@ export function AgentLibrary(props: {
   }
   return (
     <>
-      <header className="meridian-agent-head">
-        <h1>Sidekicks</h1>
-        <span className="meridian-agent-count">
-          {count === undefined ? UNREADABLE_FIGURE : formatCount(count)}
-        </span>
-        <label className="meridian-agent-search">
-          <Glyph name="search" />
-          <input
-            type="search"
-            ref={search}
-            aria-label="Search sidekicks"
-            placeholder="Search sidekicks"
-            value={query}
-            onChange={(event) => props.onSearch(event.currentTarget.value)}
-          />
-          <kbd>/</kbd>
-        </label>
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          disabled={busy}
-          onClick={() => frameStore.navigate({ kind: "sidekicks-plugins" })}
-        >
-          Browse plugins
-        </button>
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          disabled={busy}
-          onClick={() => {
-            void transfer();
-          }}
-        >
-          Import
-        </button>
-        {all.length > 0 && selection === undefined && (
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            disabled={busy}
-            onClick={() => {
-              setAsking(undefined);
-              setSelection(new Set());
-            }}
-          >
-            Export
-          </button>
-        )}
-        <button
-          type="button"
-          className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
-          disabled={busy}
-          onClick={() => props.onNew()}
-        >
-          <Glyph name="plus" />
-          New sidekick
-        </button>
-      </header>
-      <div ref={scroll} className="meridian-agent-scroll">
-        {failure !== undefined && <CatalogFailure words={failure} />}
-        {reading.orderRefusal && (
-          <CatalogFailure words={refusedActWords("save ordering", reading.orderRefusal)} />
-        )}
-        {skips.length > 0 && (
-          <div className="meridian-agent-question">
-            {skips.map((file) => (
-              <CatalogFailure key={file} words={`${file} · not a sidekick definition`} />
-            ))}
-            <button type="button" className="meridian-clickable-word" onClick={() => setSkips([])}>
-              Dismiss
+      <CatalogList
+        title="Sidekicks"
+        count={count}
+        query={query}
+        searchRef={search}
+        searchLabel="Search sidekicks"
+        onSearch={props.onSearch}
+        onBrowse={() => frameStore.navigate({ kind: "sidekicks-plugins" })}
+        onNew={() => props.onNew()}
+        newLabel="New sidekick"
+        emptyIcon="agent"
+        emptyTitle="No sidekicks yet"
+        emptyDetail="Save instructions and a model for use in sessions and workflows"
+        busy={busy}
+        actions={
+          <>
+            <button
+              type="button"
+              className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+              disabled={busy}
+              onClick={() => {
+                void transfer();
+              }}
+            >
+              <span className="meridian-agent-import">
+                <Glyph name="arrow-up" size={GLYPH_SIZE_CHROME} />
+              </span>
+              Import
             </button>
-          </div>
-        )}
+            {all.length > 0 && selection === undefined && (
+              <button
+                type="button"
+                className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+                disabled={busy}
+                onClick={() => {
+                  setAsking(undefined);
+                  setSelection(new Set());
+                }}
+              >
+                <Glyph name="arrow-up" size={GLYPH_SIZE_CHROME} />
+                Export
+              </button>
+            )}
+          </>
+        }
+        notices={
+          <>
+            {failure !== undefined && <CatalogFailure words={failure} />}
+            {reading.orderRefusal && (
+              <CatalogFailure words={refusedActWords("save ordering", reading.orderRefusal)} />
+            )}
+            {skips.length > 0 && (
+              <div className="meridian-agent-question">
+                {skips.map((file) => (
+                  <CatalogFailure key={file} words={`${file} · not a sidekick definition`} />
+                ))}
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  onClick={() => setSkips([])}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </>
+        }
+      >
         {state.status === "reading" ? (
           <>
             <LoadingNotice clock={clock} title="Loading…" />
@@ -307,8 +302,6 @@ export function AgentLibrary(props: {
             words={refusedActWords("load sidekicks", state.refusal)}
             retry={state.retryStanding === "spent" ? reading.readAgain : undefined}
           />
-        ) : count === 0 ? (
-          <p>No sidekicks yet · Save instructions and a model for use in sessions and workflows</p>
         ) : (
           <>
             <div className="meridian-agent-inline meridian-agent-caption">
@@ -361,7 +354,7 @@ export function AgentLibrary(props: {
             )}
           </>
         )}
-      </div>
+      </CatalogList>
       {selection !== undefined && (
         <footer className="meridian-agent-head">
           <span>{formatCount(selected.length)} selected</span>

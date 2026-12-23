@@ -58,7 +58,6 @@ footer.meridian-agent-head {
   border-radius: var(--meridian-radius-md);
 }
 .meridian-agent-note,
-.meridian-agent-count,
 .meridian-agent-chip {
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
@@ -67,10 +66,6 @@ footer.meridian-agent-head {
   border-radius: var(--meridian-radius-sm);
   background: var(--meridian-surface-sunken);
   padding: var(--meridian-space-1) var(--meridian-space-2);
-}
-.meridian-agent-count {
-  font-variant-numeric: tabular-nums;
-  margin-inline-end: auto;
 }
 .meridian-agent-warning {
   color: var(--meridian-amber-text);

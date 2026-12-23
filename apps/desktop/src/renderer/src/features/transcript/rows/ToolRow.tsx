@@ -84,7 +84,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       }
     >
       <div className="meridian-tool-card">
-        <span style={{ color: mark.color }}>
+        <span className="meridian-tool-card__mark" style={{ color: mark.color }}>
           <Glyph name={mark.glyph} />
         </span>
         <div className="meridian-tool-card__header" title={title}>
@@ -119,6 +119,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
           {heading.failed ? (
             <span className="meridian-tool-card__failure">
               <Glyph name="alert" title="Failed" />
+              <span>Failed</span>
             </span>
           ) : null}
           {isFoldable && onDensityToggle ? (

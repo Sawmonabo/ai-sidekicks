@@ -2,15 +2,12 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { DriverCatalogReading } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import {
-  accountIdentity,
   listedAccount,
   type ListedProviderAccount,
 } from "#renderer/lib/provider-accounts/listing.js";
 import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 import { useClock } from "../../platform/hooks/useClock.js";
-import { createDriverCatalogRead } from "../catalog.js";
-import { createProviderAccountRead } from "../../provider-accounts/reading.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useDriverCatalog } from "./useDriverCatalog.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerSectionOf } from "#renderer/store/providers/name.js";
 
@@ -30,17 +27,7 @@ export function useBindingCatalog(enabled = true): BindingCatalog {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const sections = useProviderSections();
-  const accounts = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    enabled ? "accounts" : undefined,
-    () => (enabled ? createProviderAccountRead(bridge, clock) : undefined),
-  );
-  const registry = accounts.state.kind === "loaded" ? accounts.state.value : undefined;
-  const key = registry === undefined ? accounts.state.kind : accountIdentity(registry);
-  const listing = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
-    accounts.state.kind === "not-loaded" ? undefined : createDriverCatalogRead(bridge, clock),
-  );
+  const { accounts, registry, listing } = useDriverCatalog(bridge, clock, { enabled });
   return {
     sections,
     accounts: registry?.accounts.flatMap(

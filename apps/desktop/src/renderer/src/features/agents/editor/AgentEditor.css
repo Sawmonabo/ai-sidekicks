@@ -28,7 +28,7 @@
 .meridian-agent-editor .meridian-agent-stack > button {
   align-self: flex-start;
 }
-.meridian-agents .meridian-agent-head h1:not(:has(+ .meridian-agent-count)) {
+.meridian-agents .meridian-agent-head h1 {
   flex: 1;
 }
 .meridian-agent-text {

@@ -9,6 +9,7 @@ import {
 } from "@ai-sidekicks/contracts/provider/settings";
 import { PROVIDER_INSTALL_STREAM, PROVIDER_UPDATE_STREAM } from "#shared/daemon/streams.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -91,14 +92,16 @@ export function CommandRow({
 
   const error = failure?.refusal ?? install.refusal ?? update.refusal;
   const unavailable = installation?.state === "noBuildForSystem";
-  const description = readingWords(installation);
+  // A single installation already carries its version beside the provider's name.
+  const showReading = place !== undefined || installation?.state !== "installed";
   const checkLabel = checkedAt === null ? "Check" : "Check again";
   return (
     <div className="meridian-provider-command__place">
-      <div className="meridian-settings-page__actions">
+      <div className="meridian-provider-command__controls">
         {label !== "" && <span>{label}</span>}
         {!unavailable && (
           <input
+            className="meridian-form__input meridian-form__input--wire"
             aria-label={`${name} command ${label}`.trim()}
             value={value}
             placeholder="Auto-detect"
@@ -136,10 +139,12 @@ export function CommandRow({
             Save
           </button>
         )}
-        <span>
-          {description}
-          {isStopped && checkedAt !== null ? ` · checked ${formatDate(checkedAt, locale)}` : ""}
-        </span>
+        {showReading && (
+          <span>
+            {readingWords(installation)}
+            {isStopped && checkedAt !== null ? ` · checked ${formatDate(checkedAt, locale)}` : ""}
+          </span>
+        )}
         {!unavailable && (
           <button
             type="button"
@@ -186,7 +191,9 @@ export function CommandRow({
         {installation?.state === "installed" && (
           <>
             {installation.latestVersion !== undefined && (
-              <span>Update available · {installation.latestVersion}</span>
+              <span>
+                Update available · <WireFigure value={installation.latestVersion} />
+              </span>
             )}
             <button
               type="button"
@@ -232,11 +239,11 @@ export function CommandRow({
 
 type Operation = "check" | "save" | "install" | "cancel" | "update";
 
-function readingWords(installation: ProviderInstallation | null): string {
+function readingWords(installation: ProviderInstallation | null): ReactNode {
   if (installation === null) return "Not checked yet";
   switch (installation.state) {
     case "installed":
-      return installation.rawVersion;
+      return <WireFigure value={installation.rawVersion} />;
     case "notInstalled":
       return "Not installed.";
     case "indeterminate":

@@ -8,8 +8,18 @@
  * the inputs line up.
  */
 
+/* A provider link lands on this row, so it needs a box the scroller can measure. */
 .meridian-accounts__registration {
-  display: contents;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-accounts__registration > :is(h4, p, form, .meridian-accounts__signin) {
+  flex-basis: 100%;
+  min-inline-size: 0;
 }
 
 .meridian-accounts__rows {

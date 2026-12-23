@@ -22,9 +22,13 @@ const languages = VOICE_DICTATION_LANGUAGES.map((code) => names.of(code) ?? code
 export function VoiceChoice({
   section,
   kind,
+  hasAccounts,
+  hasDefault,
 }: {
   readonly section: ProviderSection;
   readonly kind: VoiceKind;
+  readonly hasAccounts: boolean;
+  readonly hasDefault: boolean;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const preferences = useMachineSettings(bridge);
@@ -34,7 +38,8 @@ export function VoiceChoice({
       callDaemon(bridge, "voice.list", { provider: section.provider }, { signal }),
     [bridge, section.provider],
   );
-  const { reply, retry } = useDaemonRead(kind === "call" ? read : undefined);
+  // The live voice list comes from the default account. Dictation languages are local.
+  const { reply, retry } = useDaemonRead(kind === "call" && hasDefault ? read : undefined);
   const list = reply?.status === "served" ? reply.value : undefined;
   const member = kind === "call" ? "callVoice" : "dictationLanguage";
   const voice = preferences.settings.voice;
@@ -47,10 +52,15 @@ export function VoiceChoice({
         ? `Follow ${section.name}`
         : `Follow ${section.name} · ${list.defaultVoice}`,
   };
-  const descriptionLines =
-    kind === "call"
-      ? ["Applies from the next call"]
-      : [`Also the language ${section.name} replies in · Applies to sessions started later`];
+  const description =
+    kind === "dictation"
+      ? `Also the language ${section.name} replies in. Applies to sessions started later.`
+      : hasDefault
+        ? "Applies from the next call."
+        : hasAccounts
+          ? `Set a default account for ${section.name} to choose a voice.`
+          : `Sign in to ${section.name} under Register an account to choose a voice.`;
+  const descriptionLines = [description];
   const control = VOICE_CONTROLS[kind];
   return (
     <MachineSettingRow

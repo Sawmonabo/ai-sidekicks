@@ -67,7 +67,7 @@ export function PreferenceChoiceRow(props: PreferenceChoiceRowProps): React.JSX.
           id={selectId}
           title={props.tooltip}
           aria-description={props.tooltip}
-          className="meridian-form__input"
+          className="meridian-form__input meridian-settings-row__choice"
           aria-describedby={describedBy}
           value={props.value}
           disabled={props.isPending ?? false}

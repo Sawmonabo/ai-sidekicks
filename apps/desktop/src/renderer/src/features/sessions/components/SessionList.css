@@ -5,6 +5,7 @@
   min-width: 0;
   min-height: 0;
   container-type: inline-size;
+  background: var(--meridian-surface);
   font-size: var(--meridian-text-sm);
   line-height: 1.45;
   border-inline-end: 1px solid var(--meridian-edge);
@@ -33,7 +34,7 @@
   padding-inline: var(--meridian-space-2);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface-sunken);
+  background: var(--meridian-ground);
 }
 
 .meridian-session-list__search:focus-within {

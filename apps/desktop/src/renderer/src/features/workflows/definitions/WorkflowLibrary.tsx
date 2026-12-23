@@ -13,7 +13,7 @@ import { WORKFLOW_COLUMNS, compareDefinitions } from "./rows.js";
 export function WorkflowLibrary(props: {
   readonly screen: WorkflowsScreenHold;
   readonly edit: (id?: string) => void;
-  readonly ask: () => void;
+  readonly ask: (() => void) | undefined;
   readonly files: WorkflowFiles;
 }): React.JSX.Element {
   const { screen, files, edit } = props;
@@ -48,7 +48,9 @@ export function WorkflowLibrary(props: {
   );
   const create = (
     <ActionButton
+      className="meridian-workflow-create"
       tone="primary"
+      size={definitions.length === 0 ? "regular" : "small"}
       onClick={() => {
         edit();
       }}
@@ -69,10 +71,14 @@ export function WorkflowLibrary(props: {
     return (
       <section className="meridian-workflow-empty">
         <h2>No workflows yet</h2>
-        <p>A workflow is a set of steps that runs on a schedule, a webhook or a command.</p>
+        <p>A workflow is a set of steps that runs on a schedule, a webhook or a command</p>
         <div className="meridian-workflow-line">
           {create}
-          <ActionButton onClick={props.ask}>Ask a sidekick to build one</ActionButton>
+          {props.ask !== undefined && (
+            <ActionButton size="regular" onClick={props.ask}>
+              Ask a sidekick to build one
+            </ActionButton>
+          )}
         </div>
       </section>
     );

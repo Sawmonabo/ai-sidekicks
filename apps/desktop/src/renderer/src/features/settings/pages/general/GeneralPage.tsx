@@ -40,7 +40,7 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
   const keepAwakeControl = keepAwakeControlOn(app.platform);
   return (
     <div className="meridian-settings-page">
-      <dl className="meridian-settings-page__facts">
+      <dl className="meridian-settings-page__facts meridian-settings-page__facts--install">
         <SettingsFact control={GENERAL_CONTROLS.version}>
           <WireFigure value={app.version} />
         </SettingsFact>

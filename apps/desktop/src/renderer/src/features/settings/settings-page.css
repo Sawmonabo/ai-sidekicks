@@ -8,7 +8,7 @@
 .meridian-settings-page {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-5);
+  gap: var(--meridian-space-3);
   min-width: 0;
 }
 
@@ -16,11 +16,12 @@
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-3);
-  padding: var(--meridian-space-4);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
   min-width: 0;
+}
+
+.meridian-settings-page__block:not(:first-child) {
+  padding-block-start: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
 }
 
 /* The one section head every page draws: the uppercase field label's size, one tracking step
@@ -79,22 +80,36 @@
 }
 
 .meridian-settings-page__facts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: var(--meridian-space-3);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2) var(--meridian-space-4);
   margin: 0;
 }
 
 .meridian-settings-page__fact {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: baseline;
   gap: var(--meridian-space-1);
+  font-size: var(--meridian-text-sm);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-settings-page__facts--install .meridian-settings-page__fact:first-child {
+  flex-basis: 100%;
+  justify-content: space-between;
+  font-size: var(--meridian-text-md);
+}
+
+.meridian-settings-page__facts--install .meridian-settings-page__fact:first-child dt {
+  color: var(--meridian-text);
+  font-weight: 500;
 }
 
 /* A fact's label in the muted ink, its value at weight 500 in the text ink. */
 .meridian-settings-page__fact dt {
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
 }
 
 .meridian-settings-page__fact dd {
@@ -109,7 +124,7 @@
   gap: var(--meridian-space-2);
 }
 
-/* Write-only credentials and codes stay within the card on narrow pages. */
+/* Write-only credentials and codes stay within the pane on narrow pages. */
 .meridian-accounts__resupply,
 .meridian-accounts__resupply input {
   max-width: 100%;
@@ -156,7 +171,6 @@
 .meridian-settings-page__progress {
   display: block;
   width: 100%;
-  max-width: 320px;
   height: 4px;
   margin: var(--meridian-space-2) 0;
 }
@@ -237,6 +251,6 @@
 .meridian-settings-page__row-description {
   margin: 0;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
+  font-size: var(--meridian-text-sm);
   line-height: 1.5;
 }

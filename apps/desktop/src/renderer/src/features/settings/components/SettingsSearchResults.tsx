@@ -1,4 +1,5 @@
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
 import { type SettingsSearchHit } from "../search.js";
 
 /** Props for {@link SettingsSearchResults}. */
@@ -38,6 +39,7 @@ export function SettingsSearchResults(props: SettingsSearchResultsProps): React.
         <li
           key={`${hit.pageId}/${hit.controlId ?? ""}`}
           id={props.hitIdAt(hitIndex)}
+          ref={hitIndex === props.highlightedIndex ? revealHighlightedHit : undefined}
           className="meridian-settings__hit"
           role="option"
           aria-selected={hitIndex === props.highlightedIndex}
@@ -53,4 +55,11 @@ export function SettingsSearchResults(props: SettingsSearchResultsProps): React.
       ))}
     </ul>
   );
+}
+
+// Focus stays in the field, so the browser cannot scroll to the highlighted option for us.
+function revealHighlightedHit(hit: HTMLLIElement | null): void {
+  if (hit !== null && hit.parentElement !== null) {
+    revealInColumn(hit.parentElement, hit, "row-reveal");
+  }
 }

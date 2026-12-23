@@ -4,24 +4,24 @@ import { Button } from "@base-ui/react/button";
 export type ActionButtonTone = "outline" | "primary" | "raised";
 
 /**
- * The workflows screen's small action button in the shared action-button treatment, a plain
- * `type="button"` unless it submits a form. `focusableWhenDisabled` keeps a disabled button in the
- * tab order, so its reason can be reached.
+ * A workflow action uses the shared button treatment and defaults to the smaller toolbar size.
+ * `focusableWhenDisabled` keeps the action in the tab order so its reason can be reached.
  */
 export function ActionButton(
   props: Omit<React.ComponentPropsWithoutRef<"button">, "type"> & {
     readonly tone?: ActionButtonTone;
+    readonly size?: "regular" | "small";
     readonly type?: "button" | "submit";
     readonly focusableWhenDisabled?: boolean;
   },
 ): React.JSX.Element {
-  const { tone = "outline", type = "button", className, ...buttonProps } = props;
+  const { tone = "outline", type = "button", size = "small", className, ...buttonProps } = props;
   return (
     <Button
       {...buttonProps}
       type={type}
       className={
-        `meridian-action-button meridian-action-button--small ${TONE_CLASSES[tone]}` +
+        `meridian-action-button meridian-action-button--${size} ${TONE_CLASSES[tone]}` +
         (className === undefined ? "" : ` ${className}`)
       }
     />

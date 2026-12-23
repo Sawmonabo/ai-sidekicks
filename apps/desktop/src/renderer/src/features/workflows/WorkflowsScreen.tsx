@@ -1,5 +1,9 @@
 import { lazy, Suspense, useCallback, useContext, useState } from "react";
-import { Popover } from "@base-ui/react/popover";
+import { Menu } from "@base-ui/react/menu";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -8,7 +12,6 @@ import { ActionButton } from "./components/ActionButton.js";
 import { WorkflowRefusal } from "./components/WorkflowRefusal.js";
 import type { PendingRun } from "./builder/author.js";
 import type { WorkflowVersionsHandoff } from "./handoffs.js";
-import { WorkflowPopover } from "./components/WorkflowPopover.js";
 import { WorkflowLibrary } from "./definitions/WorkflowLibrary.js";
 import { useWorkflowFiles } from "./definitions/hooks/useWorkflowFiles.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -130,26 +133,25 @@ function AnsweredWorkflowsScreen(props: {
     screen.refreshDefinitions();
     edit(id);
   });
-  const ask = (): void => {
-    destinations?.openDraft(undefined, "/workflow create ");
-  };
+  const ask =
+    destinations === undefined
+      ? undefined
+      : () => destinations.openDraft(undefined, "/workflow create ");
   const actions = (
-    <WorkflowPopover label="Workflows actions">
-      <Popover.Close
-        render={<button type="button" />}
-        onClick={() => {
-          edit();
-        }}
-      >
-        New workflow
-      </Popover.Close>
-      <Popover.Close disabled={files.busy} onClick={files.importWorkflow}>
-        Import…
-      </Popover.Close>
-      {destinations !== undefined && (
-        <Popover.Close onClick={ask}>Ask a sidekick to build one</Popover.Close>
-      )}
-    </WorkflowPopover>
+    <Menu.Root>
+      <HoverLabel text="Workflows actions" textRole="name" side="bottom">
+        <Menu.Trigger className="meridian-workflows-tabs__actions">
+          <Glyph name="more" />
+        </Menu.Trigger>
+      </HoverLabel>
+      <OverlayMenuPopup className="meridian-workflow-popup meridian-workflows-actions">
+        <Menu.Item onClick={() => edit()}>New workflow</Menu.Item>
+        <Menu.Item disabled={files.busy} onClick={files.importWorkflow}>
+          Import…
+        </Menu.Item>
+        {ask !== undefined && <Menu.Item onClick={ask}>Ask a sidekick to build one</Menu.Item>}
+      </OverlayMenuPopup>
+    </Menu.Root>
   );
   const { listState, runCountState, openRunId } = screen;
   const { route } = props.context;
@@ -312,6 +314,7 @@ function WorkflowsDestination(props: {
             props.route.kind === "workflows" && props.route.tab === "builder" ? "page" : undefined
           }
         >
+          <Glyph name="workflow" size={GLYPH_SIZE_ROW} />
           Builder
         </a>
         <a
@@ -321,6 +324,7 @@ function WorkflowsDestination(props: {
             props.route.kind === "workflows" && props.route.tab === undefined ? "page" : undefined
           }
         >
+          <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
           Workflows
           {props.definitionCount !== undefined && (
             <span className="meridian-workflows-tabs__count">
@@ -333,6 +337,7 @@ function WorkflowsDestination(props: {
           href="#/workflows/runs"
           aria-current={isOnRunsTab ? "page" : undefined}
         >
+          <Glyph name="clock" size={GLYPH_SIZE_ROW} />
           Runs
           {props.runCount === undefined ? null : (
             <span className="meridian-workflows-tabs__count">
@@ -340,7 +345,6 @@ function WorkflowsDestination(props: {
             </span>
           )}
         </a>
-        <span className="meridian-workflow-spacer" />
         {props.actions}
       </nav>
       {bodyTopRaise === undefined ? null : (

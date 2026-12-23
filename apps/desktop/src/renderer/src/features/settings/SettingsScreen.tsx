@@ -19,6 +19,7 @@ import { useOpenSessionStore } from "#renderer/store/session/hooks/useOpenSessio
 import { settingsRoute, settingsSelection } from "#renderer/routing/readers.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { type SettingsPageRegistry } from "./pages/registry.js";
+import { SETTINGS_PAGE_LABELS } from "./pages/labels.js";
 import type { SettingsPageContext } from "./types.js";
 import type { SettingsSearchHit } from "./search.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
@@ -52,7 +53,6 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const requestedPage = route.kind === "settings" ? route.page : undefined;
   // The route accessor is the one reader of the selection union.
   const selection = settingsSelection(route);
-  const currentPageId = pageIdFor(requestedPage);
   // A counter, not a boolean: each search hit lands again, including a second hit on the
   // control already open, and a boolean already true would change nothing.
   const [hitOrdinal, setHitOrdinal] = useState(0);
@@ -96,7 +96,6 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   }, [frameStore]);
 
   const search = useSettingsSearch(pages, openSearchHit);
-  const restingPageId = useLastSettingsPageId(context.lastSettingsPage, currentPageId);
   const arrangement = useSettingsPaneArrangement({
     screen,
     pagePane,
@@ -104,7 +103,16 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   });
   useCommitEditedFieldOnLeave(frameStore, pagePane);
   const isOneAtATime = arrangement === "one-at-a-time";
-  const isShowingPage = requestedPage !== undefined;
+  // The rail reopens the saved page by address. The bare address shows the first page beside
+  // the list, or just the list when the two panes do not fit.
+  const visiblePage = requestedPage ?? (isOneAtATime ? undefined : SETTINGS_PAGE_IDS[0]);
+  const isShowingPage = visiblePage !== undefined;
+  const currentPageId = pageIdFor(visiblePage);
+  // Measuring the wide layout must not overwrite the last page before a narrow list opens.
+  const restingPageId = useLastSettingsPageId(
+    context.lastSettingsPage,
+    requestedPage === undefined ? undefined : currentPageId,
+  );
   useFocusShownPane({
     listPane,
     pagePane,
@@ -143,14 +151,18 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
       data-arrangement={arrangement}
       aria-label="Settings"
     >
-      {goneSessionRaise === undefined ? null : (
-        <div className="meridian-settings__gone-session">
-          <MissingTargetLine
-            target={goneSessionRaise.target}
-            raisedKey={goneSessionRaise.raisedKey}
-          />
-        </div>
-      )}
+      <header className="meridian-settings__header">
+        <h1>Settings</h1>
+        {currentPageId === undefined ? null : <span>{SETTINGS_PAGE_LABELS[currentPageId]}</span>}
+        {goneSessionRaise === undefined ? null : (
+          <div className="meridian-settings__gone-session">
+            <MissingTargetLine
+              target={goneSessionRaise.target}
+              raisedKey={goneSessionRaise.raisedKey}
+            />
+          </div>
+        )}
+      </header>
       <div
         ref={setListPane}
         className="meridian-settings__list-pane"
@@ -179,27 +191,27 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
         ) : null}
         <SettingsPageList
           currentPageId={currentPageId}
-          restingPageId={restingPageId}
+          restingPageId={currentPageId ?? restingPageId}
           onOpenPage={openPage}
           onCursorMove={isOneAtATime ? undefined : followCursorToPage}
           isCollapsed={search.isSearching}
         />
       </div>
-      <div
-        ref={setPagePane}
-        className="meridian-settings__pane"
-        hidden={isOneAtATime && !isShowingPage}
-      >
-        <SettingsPane
-          pageId={currentPageId}
-          attempted={requestedPage}
-          context={pageContext}
-          pages={pages}
-          hitOrdinal={hitOrdinal}
-          pendingSearchHit={pendingSearchHit}
-          isPageBodyDrawn={context.hasServiceAnswered}
-          onShowPageList={isOneAtATime ? showPageList : undefined}
-        />
+      <div ref={setPagePane} className="meridian-settings__pane" hidden={!isShowingPage}>
+        {isShowingPage ? (
+          <div className="meridian-settings__page-scroll" key={currentPageId}>
+            <SettingsPane
+              pageId={currentPageId}
+              attempted={visiblePage}
+              context={pageContext}
+              pages={pages}
+              hitOrdinal={hitOrdinal}
+              pendingSearchHit={pendingSearchHit}
+              isPageBodyDrawn={context.hasServiceAnswered}
+              onShowPageList={isOneAtATime ? showPageList : undefined}
+            />
+          </div>
+        ) : null}
       </div>
     </section>
   );

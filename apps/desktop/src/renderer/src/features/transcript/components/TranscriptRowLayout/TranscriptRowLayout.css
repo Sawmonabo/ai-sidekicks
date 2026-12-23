@@ -41,6 +41,7 @@
 }
 
 .meridian-transcript-row-layout__actor {
+  margin: 0;
   overflow: hidden;
   color: var(--meridian-text);
   font-size: var(--meridian-text-sm);
@@ -129,4 +130,20 @@
 
 .meridian-transcript-row-layout--full .meridian-transcript-row-layout__body {
   max-inline-size: none;
+}
+
+:root[data-screen-reader-mode] .meridian-transcript-row-layout {
+  display: block;
+}
+
+:root[data-screen-reader-mode] .meridian-transcript-row-layout__gutter {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+}
+
+:root[data-screen-reader-mode] .meridian-transcript-row-layout__actor {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

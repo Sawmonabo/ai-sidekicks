@@ -28,12 +28,7 @@ export interface SettingsPageContentProps {
   readonly isBodyDrawn: boolean;
 }
 
-/**
- * The open page under its heading and note.
- *
- * Its own component because the landing needs the page body on screen; the pane's empty-state
- * arms stay hook-free.
- */
+/** The open page under its heading and note, including the landing on a named control. */
 export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.Element {
   const { pageId, context, hitOrdinal, pendingSearchHit } = props;
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -57,7 +52,7 @@ export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.
   useSettingsControlLanding({ pageBody, pageId, controlId: landedControlId, hitOrdinal });
 
   return (
-    <article className="meridian-settings__page" aria-label={label}>
+    <article className="meridian-settings__page" data-page={pageId} aria-label={label}>
       <header className="meridian-settings__page-head">
         <h2 className="meridian-settings__page-heading" ref={headingRef} tabIndex={-1}>
           {label}
@@ -68,7 +63,7 @@ export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.
       </header>
       <div ref={setPageBody}>
         {props.isBodyDrawn ? (
-          <StandingContent key={pageId}>{descriptor?.render(context)}</StandingContent>
+          <StandingContent>{descriptor?.render(context)}</StandingContent>
         ) : null}
       </div>
     </article>

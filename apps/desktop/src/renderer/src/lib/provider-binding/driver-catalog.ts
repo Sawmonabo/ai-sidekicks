@@ -36,8 +36,10 @@ export function modelAccountRequirement(
 ): "register" | "signIn" | undefined {
   switch (failure.code) {
     case PROVIDER_ACCOUNT_NOT_REGISTERED_CODE:
+    case "provider.account.notFound":
       return "register";
     case PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE:
+    case "provider.account.credentialHome.unavailable":
       return "signIn";
     default:
       return undefined;

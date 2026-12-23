@@ -6,7 +6,7 @@ import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubj
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { providerAccountControlId } from "#renderer/routing/readers.js";
+import { providerAccountControlId, providerAccountTarget } from "#renderer/routing/readers.js";
 import { signInRequests, commandRequests } from "#renderer/registries/screens/provider-settings.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { ProviderCommands } from "./command/ProviderCommands.js";
@@ -133,16 +133,16 @@ export function ProvidersPage(props: {
   );
 
   const providerSections = useProviderSections();
-  const accountProvider = providerSections.find(
-    ({ provider }) => providerAccountControlId(provider) === props.selection,
-  )?.provider;
+  const destination = providerAccountTarget(props.selection, providerSections);
   const accountTarget =
     registry.phase === "read"
-      ? registry.accounts.find((account) =>
-          accountProvider === undefined
-            ? account.accountId === props.selection
-            : account.provider === accountProvider && account.isDefault,
-        )?.accountId
+      ? registry.accounts.find((account) => {
+          if (destination === undefined) return account.accountId === props.selection;
+          if (account.provider !== destination.provider) return false;
+          return destination.accountId === undefined
+            ? account.isDefault
+            : account.accountId === destination.accountId;
+        })
       : undefined;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useSettingsControlLanding({
@@ -150,8 +150,8 @@ export function ProvidersPage(props: {
     pageId: "providers",
     controlId:
       providerSections.find(({ provider }) => provider === props.selection)?.provider ??
-      accountTarget ??
-      (accountProvider !== undefined ? props.selection : undefined),
+      accountTarget?.accountId ??
+      (destination === undefined ? undefined : providerAccountControlId(destination.provider)),
     hitOrdinal: 0,
   });
   if (registry.phase === "reading") {
@@ -159,9 +159,10 @@ export function ProvidersPage(props: {
       <LoadingNotice clock={clock} placement="block" title={ACCOUNT_LIST_READ_WORDS.reading} />
     );
   }
-  const selectedId = selection?.accountId ?? accountTarget;
   const selected =
-    registry.accounts.find((account) => account.accountId === selectedId) ?? registry.accounts[0];
+    registry.accounts.find((account) => account.accountId === selection?.accountId) ??
+    accountTarget ??
+    (destination === undefined ? registry.accounts[0] : undefined);
   const chooseAccount = (account: ListedProviderAccount): void => {
     setSelection(account);
     // The current mark can still describe the account a pending switch is leaving.
@@ -201,8 +202,9 @@ export function ProvidersPage(props: {
         ? readiness.remedy.kind
         : undefined;
     const isRequested =
-      accountId === requested?.accountId &&
-      account.credentialGeneration === requested.credentialGeneration;
+      (accountId === requested?.accountId &&
+        account.credentialGeneration === requested.credentialGeneration) ||
+      (destination?.accountId !== undefined && accountTarget?.accountId === accountId);
     // A refreshed credential supersedes a refused switch on the old one.
     const move =
       selection?.accountId === accountId &&
@@ -348,6 +350,13 @@ export function ProvidersPage(props: {
             })}
           >
             <h4 className="meridian-settings-page__section-head">{section.name}</h4>
+            {destination?.provider === section.provider &&
+              destination.accountId !== undefined &&
+              accountTarget === undefined && (
+                <p className="meridian-settings-page__aside" role="status">
+                  The account selected for this session is no longer listed for {section.name}.
+                </p>
+              )}
             {renderSignIn({ provider: section.provider })}
             <TokenRegistrationForm
               register={operations.register}

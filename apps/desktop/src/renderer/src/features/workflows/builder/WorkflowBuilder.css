@@ -1,24 +1,38 @@
 .meridian-workflow-editor {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-2);
   flex: 1;
   min-block-size: 26rem;
   min-inline-size: 0;
   font-size: var(--meridian-text-sm);
 }
-.meridian-workflow-tag-field {
-  inline-size: 7rem;
+.meridian-workflow-editor .meridian-workflow-toolbar {
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  padding: var(--meridian-space-2) var(--meridian-space-4);
+  background: var(--meridian-surface);
+  border-block-end: 1px solid var(--meridian-edge);
 }
-.meridian-workflow-name {
-  inline-size: 18rem;
+.meridian-workflow-toolbar select {
+  field-sizing: content;
+}
+.meridian-workflow-tag-field {
+  inline-size: 10ch;
+}
+.meridian-workflow-editor .meridian-workflow-toolbar input.meridian-workflow-name {
+  font-size: var(--meridian-text-md);
+  font-weight: 600;
+  field-sizing: content;
+  min-inline-size: min(18ch, 100%);
+  max-inline-size: min(36ch, 100%);
+}
+.meridian-workflow-toolbar .meridian-workflow-name:not(:hover, :focus) {
+  border-color: transparent;
 }
 .meridian-workflow-workspace {
   display: flex;
   flex: 1;
   min-block-size: 0;
   min-inline-size: 0;
-  border: 1px solid var(--meridian-edge);
 }
 .meridian-workflow-palette,
 .meridian-workflow-inspector {
@@ -31,7 +45,9 @@
   background: var(--meridian-surface);
 }
 .meridian-workflow-palette {
-  inline-size: clamp(11rem, 18%, 20rem);
+  inline-size: max-content;
+  min-inline-size: min(18ch, 25%);
+  max-inline-size: min(34ch, 30%);
   border-inline-end: 1px solid var(--meridian-edge);
 }
 .meridian-workflow-inspector {
@@ -48,11 +64,22 @@
   font-weight: 600;
   padding-block: var(--meridian-space-2);
 }
+.meridian-workflow-palette summary {
+  font-weight: 400;
+  font-size: var(--meridian-text-xs);
+  text-transform: uppercase;
+  color: var(--meridian-text-muted);
+}
+.meridian-workflow-palette summary span {
+  float: inline-end;
+  font-variant-numeric: tabular-nums;
+}
 .meridian-workflow-kind {
   display: grid;
-  grid-template-columns: auto 1fr;
-  gap: var(--meridian-space-1) var(--meridian-space-2);
-  padding: var(--meridian-space-2);
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--meridian-space-2);
+  padding: var(--meridian-space-1);
   inline-size: 100%;
   text-align: start;
   font: inherit;
@@ -62,19 +89,28 @@
   border-radius: var(--meridian-radius-sm);
   cursor: grab;
 }
-.meridian-workflow-kind[role="menuitem"] {
+.meridian-workflow-kind:not([draggable="true"]) {
   cursor: pointer;
 }
 .meridian-workflow-kind:is(:hover, [data-highlighted]) {
   background: var(--meridian-surface-raised);
   border-color: var(--meridian-edge-strong);
 }
-.meridian-workflow-kind small {
-  grid-column: 2;
+.meridian-workflow-kind strong {
+  font-weight: 400;
   overflow-wrap: anywhere;
 }
-.meridian-workflow-kind .meridian-glyph {
-  color: var(--meridian-accent-text);
+.meridian-workflow-kind small {
+  grid-column: 2;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.meridian-workflow-kind:focus-visible small {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .meridian-workflow-editor small {
   color: var(--meridian-text-muted);
@@ -241,6 +277,11 @@
 }
 .meridian-workflow-triggers h2 {
   margin: 0;
+  font-size: var(--meridian-text-lg);
+}
+.meridian-workflow-triggers p {
+  margin: var(--meridian-space-1) 0 var(--meridian-space-3);
+  color: var(--meridian-text-muted);
 }
 .meridian-workflow-triggers > div {
   display: grid;
@@ -279,11 +320,18 @@
 }
 .meridian-workflow-validation {
   display: flex;
+  align-items: center;
   gap: var(--meridian-space-3);
   flex-wrap: wrap;
   max-block-size: 7rem;
   overflow: auto;
+  font-size: var(--meridian-text-xs);
   color: var(--meridian-text-muted);
+  background: var(--meridian-surface);
+}
+.meridian-workflow-validation:not(:empty) {
+  border-block-start: 1px solid var(--meridian-edge);
+  padding: var(--meridian-space-2) var(--meridian-space-4);
 }
 .meridian-workflow-validation strong,
 .meridian-workflow-fields [role="alert"] {

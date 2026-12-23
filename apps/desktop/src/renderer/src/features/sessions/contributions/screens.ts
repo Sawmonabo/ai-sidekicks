@@ -8,7 +8,7 @@ export function registerSessionsScreen(registry: ScreenRegistry): void {
   registry.register({
     name: "sessions",
     owner: "sessions",
-    render: (context) => createElement(SessionsScreen, { frameStore: context.frameStore }),
+    render: (context) => createElement(SessionsScreen, context),
   });
   registry.register({
     name: "draft",

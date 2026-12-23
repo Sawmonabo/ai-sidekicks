@@ -1,9 +1,6 @@
-// The page pane: two empty states, or the page the address names, with the way back to the page
-// list above it while the window shows one pane at a time.
-//
-// The page itself is `SettingsPageContent`, which holds hooks; this component may not, because
-// both empty-state arms render before any page is resolved.
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { SettingsPageContent } from "./SettingsPageContent.js";
 import type { SettingsPageRegistry } from "../pages/registry.js";
 import type { SettingsPageContext } from "../types.js";
@@ -14,7 +11,7 @@ import type { PendingSearchHit } from "../pending-search-hit.js";
 export interface SettingsPaneProps {
   readonly pageId: SettingsPageId | undefined;
   /** The address's own page part, so an unknown one can be named back. */
-  readonly attempted: string | undefined;
+  readonly attempted: string;
   readonly context: SettingsPageContext;
   readonly pages: SettingsPageRegistry;
   /** Moves on every search hit, including a second hit on what is already open. */
@@ -27,13 +24,7 @@ export interface SettingsPaneProps {
   readonly onShowPageList: (() => void) | undefined;
 }
 
-/**
- * The right-hand pane: the open page, or the reason there is none.
- *
- * Two empty states stay apart because the next move differs: no page chosen (`#/settings`
- * invites a choice rather than picking one, which would tie the choice to list order), and an
- * unknown page (an error, named back).
- */
+/** The open page or the unknown address, with a way back to the list on narrow windows. */
 export function SettingsPane(props: SettingsPaneProps): React.JSX.Element {
   const { onShowPageList } = props;
   return (
@@ -46,7 +37,7 @@ export function SettingsPane(props: SettingsPaneProps): React.JSX.Element {
           aria-label="Back to the Settings pages"
           onClick={onShowPageList}
         >
-          <span aria-hidden="true">‹</span> Settings
+          <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> Settings
         </button>
       )}
       {renderPaneBody(props)}
@@ -56,10 +47,8 @@ export function SettingsPane(props: SettingsPaneProps): React.JSX.Element {
 
 function renderPaneBody(props: SettingsPaneProps): React.JSX.Element {
   if (props.pageId !== undefined) {
-    // Keyed by page, so two pages drawn from one component never share a field or its state.
     return (
       <SettingsPageContent
-        key={props.pageId}
         pageId={props.pageId}
         context={props.context}
         pages={props.pages}
@@ -69,15 +58,12 @@ function renderPaneBody(props: SettingsPaneProps): React.JSX.Element {
       />
     );
   }
-  if (props.attempted !== undefined) {
-    return (
-      <Nothing
-        kind="error"
-        placement="block"
-        title="That settings address does not name a page"
-        detail={`Nothing in settings is called “${props.attempted}”. The page list names every page.`}
-      />
-    );
-  }
-  return <Nothing kind="empty" placement="block" title="Choose a page" />;
+  return (
+    <Nothing
+      kind="error"
+      placement="block"
+      title="That settings address does not name a page"
+      detail={`Nothing in settings is called “${props.attempted}”. The page list names every page.`}
+    />
+  );
 }

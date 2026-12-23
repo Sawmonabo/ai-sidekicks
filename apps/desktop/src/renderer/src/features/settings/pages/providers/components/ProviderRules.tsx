@@ -7,6 +7,7 @@ import type {
   ProviderStandingRuleId,
   ProviderStandingRuleListResponse,
 } from "@ai-sidekicks/contracts/provider/settings";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { providerSentences, refusedActWords } from "#renderer/lib/code-words.js";
@@ -14,6 +15,7 @@ import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 /** The provider's active rules and read-only protections, refreshed together after each edit. */
@@ -33,7 +35,9 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
       callDaemon(bridge, "provider.protectedPath.list", { provider }, { signal }),
     [bridge, provider],
   );
-  const { reply: paths } = useDaemonRead(rules === undefined ? undefined : readPaths);
+  const { reply: paths, retry: retryPaths } = useDaemonRead(
+    rules === undefined ? undefined : readPaths,
+  );
   const [confirming, setConfirming] = useState<ProviderStandingRuleId>();
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
@@ -110,7 +114,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
         </>
       )}
       {failure !== undefined && <Failure refusal={failure} action="revoke this rule" />}
-      <Notices section={section} reply={rules} />
+      <Notices section={section} reply={rules} retry={retry} />
       <h4>Protected paths</h4>
       <p className="meridian-settings-page__aside">
         The credential files this app always protects, plus the deny rules you already set in {name}
@@ -134,7 +138,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
           ))}
         </>
       )}
-      <Notices section={section} reply={paths} />
+      {rules !== undefined && <Notices section={section} reply={paths} retry={retryPaths} />}
     </>
   );
 }
@@ -166,13 +170,22 @@ function sourceOf(rule: ProviderStandingRule): string {
 function Notices({
   section,
   reply,
+  retry,
 }: {
   readonly section: ProviderSection;
   readonly reply: DaemonReply<Rules | Paths> | undefined;
+  readonly retry: () => void;
 }): ReactNode {
   const bridge = usePlatformBridge();
-  if (reply === undefined) return <span role="status">Reading {section.name} settings…</span>;
-  if (reply.status === "refused") return <Failure refusal={reply.refusal} action="read settings" />;
+  const clock = useClock();
+  if (reply === undefined) {
+    return (
+      <LoadingNotice clock={clock} placement="inline" title={`Reading ${section.name} settings…`} />
+    );
+  }
+  if (reply.status === "refused") {
+    return <Failure refusal={reply.refusal} action="read settings" retry={retry} />;
+  }
   return reply.value.ignored.map((row) => {
     const ref = row.openPath === undefined ? undefined : reply.fileRefs?.[row.openPath];
     return (
@@ -190,14 +203,17 @@ function Notices({
 function Failure({
   refusal,
   action,
+  retry,
 }: {
   readonly refusal: ExtendedRefusal;
   readonly action: string;
+  readonly retry?: () => void;
 }): ReactNode {
   return (
     <InlineRefusal
       code={refusal.code}
       attempt={refusal}
+      onTryAgain={retry}
       isQuiet
       detail={distributionRefusal(refusal) ?? refusedActWords(action, refusal)}
     />

@@ -1,7 +1,7 @@
 // Whether the page list and the page sit side by side or take the screen one at a time.
 //
 // The break is the width the two panes' own content needs, measured rather than written down:
-// side by side, the list's track is as wide as its longest page name and the page's track no
+// side by side, the list's track fits its search field and page names and the page's track is no
 // narrower than the page's own content, so a window too narrow for both pushes the page past the
 // screen's edge, and that overflow is the signal. The width it needed is kept, and one at a time
 // the screen tries side by side again when it is at least that wide, or when another page opens
@@ -38,8 +38,7 @@ export function useSettingsPaneArrangement(
   // The width side by side last needed and did not get: a try narrower than it would fail.
   const neededWidthRef = useRef(0);
 
-  // A page has its own floor, so opening one tries side by side again. The address that names
-  // no page draws no floor to measure, so it keeps the arrangement the last page settled.
+  // Opening a page tries its own floor. Stepping back to the list keeps the narrow arrangement.
   useLayoutEffect(() => {
     if (requestedPage !== undefined) {
       setArrangement("side-by-side");

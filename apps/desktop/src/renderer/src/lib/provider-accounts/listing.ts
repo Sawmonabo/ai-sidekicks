@@ -2,11 +2,16 @@
 // account's provider's section in the service's provider list. An account still signing in that
 // its provider has not named yet has no label, so it has no row until its sign-in ends.
 
+import type { AgentProviderBinding } from "@ai-sidekicks/contracts/agent/definition";
 import { accountLabel } from "@ai-sidekicks/contracts/provider/account/label";
 import type {
+  CredentialGeneration,
   ProviderAccount,
+  ProviderAccountId,
   ProviderAccountListResponse,
+  ProviderReadinessState,
 } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { SWITCH_REMOVED_ACCOUNT_LABEL } from "@ai-sidekicks/contracts/transcript/search";
 
@@ -24,6 +29,15 @@ export type PayerReading =
   | { readonly kind: "unnamed" }
   | { readonly kind: "named"; readonly label: string };
 
+/** The account facts that can change a provider's catalog or settings. */
+export interface CatalogAccount {
+  readonly provider: ProviderId;
+  readonly accountId: ProviderAccountId | undefined;
+  readonly state: ProviderReadinessState;
+  readonly credentialGeneration: CredentialGeneration | undefined;
+  readonly needsLogin: boolean;
+}
+
 /**
  * `account` as a view lists it, or `undefined` while its provider has not named it. `section` is
  * the account's provider's section, whose name and plan words the label is worded in.
@@ -36,15 +50,28 @@ export function listedAccount(
   return label === undefined ? undefined : { ...account, label };
 }
 
-/** Current-account changes require a fresh model list. A quota change does not. */
-export function accountIdentity(registry: ProviderAccountListResponse): string {
-  return JSON.stringify(
-    registry.readiness.map(({ provider, resolvedAccountId, state }) => [
+/** Only the lead's provider can have a pinned account. The rest follow their current accounts. */
+export function accountIdentity(
+  registry: ProviderAccountListResponse,
+  binding?: AgentProviderBinding,
+): readonly CatalogAccount[] {
+  return registry.readiness.map(({ provider, resolvedAccountId, state }) => {
+    const pin = binding?.providerName === provider ? binding.providerAccountId : null;
+    const id = pin ?? resolvedAccountId;
+    const account = registry.accounts.find(
+      (row) =>
+        row.provider === provider && (id === undefined ? row.isDefault : row.accountId === id),
+    );
+    const readiness = pin === null ? state : (account?.healthState ?? "noAccount");
+    return {
       provider,
-      resolvedAccountId,
-      state,
-    ]),
-  );
+      accountId: id ?? account?.accountId,
+      state: readiness,
+      credentialGeneration: account?.credentialGeneration,
+      needsLogin:
+        readiness === "noAccount" || readiness === "reauthRequired" || readiness === "homeMissing",
+    };
+  });
 }
 
 /**

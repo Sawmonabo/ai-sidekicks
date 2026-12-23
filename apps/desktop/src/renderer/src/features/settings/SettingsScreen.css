@@ -1,52 +1,52 @@
-/* The settings screen's own styles: the page list, the search above it, the page pane and the
- * light a landing leaves on a control. A page body's chrome is in `settings-page.css` and a
- * page's own controls are in that page's sibling sheet. Every value is a Meridian token but the
- * hairlines (the field's edge, the gap between rows, the accent bar), which stay a pixel at every
- * text size; no width is written down, because each pane is as wide as its own content.
- */
-
-/* Side by side, the list's track is as wide as its longest page name and the page's track no
- * narrower than the page's own content, so a window too narrow for both pushes the page past
- * the screen's edge; the screen hears that and shows one pane at a time instead. The panes
- * carry the gutters, so the page's edge is the screen's edge exactly when the two fit. */
+/* The list fits its names and the search field. The page keeps its content floor so the screen
+ * can measure when to switch to one pane. Each pane scrolls under the same header. */
 .meridian-settings {
-  position: relative;
   display: grid;
   grid-template-columns: max-content minmax(min-content, 1fr);
-  align-items: start;
-  min-height: 100%;
+  grid-template-rows: auto minmax(0, 1fr);
+  block-size: 100%;
 }
 
 .meridian-settings[data-arrangement="one-at-a-time"] {
   grid-template-columns: minmax(0, 1fr);
 }
 
-/* A step back off a gone session says so across the top of the body, drawn in the panes' top
- * gutter rather than in a row of its own, so its going at the next press moves nothing. */
-.meridian-settings__gone-session {
-  position: absolute;
-  inset-block-start: 0;
-  inset-inline: 0;
+.meridian-settings__header {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  block-size: var(--meridian-space-6);
-  padding-inline: var(--meridian-space-6);
+  gap: var(--meridian-space-3);
+  padding: var(--meridian-space-2) var(--meridian-space-4);
+  border-block-end: 1px solid var(--meridian-edge);
+  background: var(--meridian-surface);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-settings__header h1,
+.meridian-settings__page-heading {
+  margin: 0;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-lg);
+  font-weight: 600;
+}
+
+.meridian-settings__gone-session {
+  margin-inline-start: auto;
 }
 
 .meridian-settings__list-pane {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-4);
-  position: sticky;
-  top: 0;
-  padding: var(--meridian-space-6) 0 var(--meridian-space-6) var(--meridian-space-6);
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-3);
+  border-inline-end: 1px solid var(--meridian-edge);
+  background: var(--meridian-surface);
+  min-block-size: 0;
 }
 
-/* One at a time the list is the whole screen, so it neither sticks nor gives up its right
- * gutter to a page beside it. */
 .meridian-settings[data-arrangement="one-at-a-time"] .meridian-settings__list-pane {
-  position: static;
-  padding-inline-end: var(--meridian-space-6);
+  border-inline-end: 0;
 }
 
 .meridian-settings__list-pane[hidden],
@@ -56,28 +56,30 @@
 
 /* --- The search field ---------------------------------------------------- */
 
-/* Sized by the list, never sizing it: `contain` keeps the field's own width, and every hit's,
- * out of the list's track, which stays as wide as its longest page name. */
 .meridian-settings__search {
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
-  padding: var(--meridian-space-2) var(--meridian-space-3);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
+  background: var(--meridian-ground);
   color: var(--meridian-text-muted);
-  contain: inline-size;
+}
+
+.meridian-settings__search:focus-within {
+  border-color: var(--meridian-focus);
 }
 
 .meridian-settings__search-input {
   flex: 1 1 auto;
   min-width: 0;
   border: 0;
+  padding: 0;
   background: transparent;
-  color: var(--meridian-text);
   font: inherit;
   font-size: var(--meridian-text-sm);
+  color: var(--meridian-text);
 }
 
 .meridian-settings__search-input::placeholder {
@@ -90,7 +92,6 @@
 .meridian-settings__hits {
   display: flex;
   flex-direction: column;
-  gap: 1px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -99,6 +100,14 @@
 .meridian-settings__hits,
 .meridian-settings__no-match {
   contain: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.meridian-settings__page-nav,
+.meridian-settings__hits,
+.meridian-settings__no-match {
+  overflow-y: auto;
+  min-block-size: 0;
 }
 
 /* Under search hits the page list keeps only its width, so the page names still size the
@@ -111,17 +120,17 @@
 
 .meridian-settings__page-entry,
 .meridian-settings__hit {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-1);
   width: 100%;
-  padding: var(--meridian-space-2) var(--meridian-space-3);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
   border: 0;
   border-radius: var(--meridian-radius-sm);
   background: transparent;
-  color: var(--meridian-text-muted);
+  color: var(--meridian-text);
   font: inherit;
-  font-size: var(--meridian-text-sm);
   text-align: left;
   cursor: pointer;
   transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
@@ -133,23 +142,19 @@
 
 .meridian-settings__page-entry:hover,
 .meridian-settings__hit:hover {
-  background: var(--meridian-surface);
-  color: var(--meridian-text);
+  background: var(--meridian-ground);
 }
 
-/* The open page and the lit hit carry a hairline in the accent rather than a fill alone: the
-   list sits beside a pane that already has a filled background, and a filled row would read as
-   a second panel rather than as a selection. */
 .meridian-settings__page-entry[aria-current="page"],
 .meridian-settings__hit[aria-selected="true"] {
-  background: var(--meridian-surface);
-  color: var(--meridian-text);
-  box-shadow: inset 2px 0 0 0 var(--meridian-accent);
+  background: var(--meridian-surface-sunken);
+  box-shadow: inset var(--meridian-leading-edge) 0 var(--meridian-accent);
+  font-weight: 500;
 }
 
 .meridian-settings__hit-place {
   color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
+  font-size: var(--meridian-text-12);
 }
 
 .meridian-settings__no-match {
@@ -162,10 +167,21 @@
 /* --- The pane ------------------------------------------------------------ */
 
 .meridian-settings__pane {
+  min-block-size: 0;
+}
+
+.meridian-settings__page-scroll {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
-  padding: var(--meridian-space-6);
+  block-size: 100%;
+  overflow: auto;
+  padding: var(--meridian-space-5) var(--meridian-space-6);
+}
+
+.meridian-settings[data-arrangement="one-at-a-time"] .meridian-settings__page-scroll {
+  padding: var(--meridian-space-4);
 }
 
 /* The way back to the list while one pane shows at a time, above the page's title. */
@@ -190,7 +206,13 @@
 .meridian-settings__page {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-4);
+  gap: var(--meridian-space-3);
+  /* Room for the label and its note beside a choice. Split views use the full pane. */
+  max-inline-size: calc(56ch + 32ch + var(--meridian-space-4));
+}
+
+.meridian-settings__page[data-page="mcp-servers"] {
+  max-inline-size: none;
 }
 
 /* The heading and, close under it, the one line saying what the page is and where its values
@@ -201,15 +223,9 @@
   gap: var(--meridian-space-1);
 }
 
-.meridian-settings__page-heading {
-  margin: 0;
-  font-size: var(--meridian-text-xl);
-  font-weight: 500;
-  color: var(--meridian-text);
-}
-
 .meridian-settings__page-note {
   margin: 0;
+  max-inline-size: 62ch;
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
 }

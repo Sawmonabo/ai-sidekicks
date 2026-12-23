@@ -110,7 +110,6 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
 
   // Main keeps the appearance; every window applies what main kept and asks main for a change.
   const appearance = useAppearance(bridge, openWindows);
-  useScreenReaderMode(bridge, openWindows);
   useSendPaneWindowWidths(bridge);
 
   // A window opened again comes forward through main, which keeps test windows unobtrusive.
@@ -128,6 +127,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
 
   // Each window's frame store, kept here so the app's commands act on the window used last.
   const { windowStores, windows, hasServiceAnswered } = useWindowStores(openWindows, bridge);
+  useScreenReaderMode(hasServiceAnswered ? bridge : undefined, openWindows);
   // The provider list is read once the service answers, and the windows stay under their boot
   // cover until it settles, so no screen draws a provider's name before the list holds it. A list
   // that could not be read lifts the cover too: each screen naming a provider then says it failed.

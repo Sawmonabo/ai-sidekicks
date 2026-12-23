@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type {
   ProviderPlaceRequest,
   ProviderSection,
@@ -11,12 +11,15 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { scrollingAncestorOf } from "#renderer/lib/clipping-ancestors.js";
 import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { Switch } from "#renderer/components/Switch/Switch.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { ProviderLimits } from "../components/ProviderLimits.js";
 import { VoiceChoice } from "../components/VoiceChoice.js";
@@ -44,6 +47,8 @@ export function ProviderCommands({
   const focus = useRef<HTMLDivElement>(null);
   const { name, provider, places } = section;
   const available = places.some(({ installation }) => installation?.state === "installed");
+  const providerAccounts = accounts.filter((account) => account.provider === provider);
+  const current = providerAccounts.find((account) => account.isDefault);
   // A quota update or a change of compaction bound leaves the rule files untouched.
   const ruleSources = JSON.stringify([
     places.map(({ place, commandPath, installation, checkedAt }) => [
@@ -53,19 +58,17 @@ export function ProviderCommands({
       checkedAt,
     ]),
     stopped,
-    accounts
-      .filter((account) => account.provider === provider)
-      .map(({ accountId, credentialGeneration, homePlaces }) => [
-        accountId,
-        credentialGeneration,
-        homePlaces,
-      ]),
+    providerAccounts.map(({ accountId, credentialGeneration, homePlaces }) => [
+      accountId,
+      credentialGeneration,
+      homePlaces,
+    ]),
   ]);
   const first = places[0];
   const version =
     first.place === undefined && first.installation?.state === "installed"
-      ? ` ${first.installation.rawVersion}`
-      : "";
+      ? first.installation.rawVersion
+      : undefined;
   useEffect(() => {
     if (target?.provider === provider && focus.current !== null) {
       const container = scrollingAncestorOf(focus.current);
@@ -107,7 +110,12 @@ export function ProviderCommands({
     >
       <h3 className="meridian-settings-page__section-head">
         {name}
-        {version}
+        {version !== undefined && (
+          <span className="meridian-provider-command__version">
+            {" "}
+            <WireFigure value={version} />
+          </span>
+        )}
         {available ? ` · installed${isSignedIn ? " · signed in" : ""}` : ""}
       </h3>
       <h4>Command</h4>
@@ -136,23 +144,16 @@ export function ProviderCommands({
           </div>
         );
       })}
-      <label>
-        <input
-          type="checkbox"
-          role="switch"
-          disabled={!available || saving}
-          checked={section.availableForNewSessions}
-          onChange={(event) => {
-            void save({ provider, availableForNewSessions: event.target.checked });
-          }}
-        />{" "}
-        Available for new sessions
-      </label>
-      {!available && (
-        <span className="meridian-settings-page__aside">
-          Install the {name} command to turn this on.
-        </span>
-      )}
+      <PreferenceToggleRow
+        control={{ id: provider + "-available", label: "Available for new sessions" }}
+        descriptionLines={available ? [] : [`Install the ${name} command to turn this on.`]}
+        checked={section.availableForNewSessions}
+        checkedByDefault
+        isPending={!available || saving}
+        onCheckedChange={(availableForNewSessions) =>
+          void save({ provider, availableForNewSessions })
+        }
+      />
       <ProviderLimits section={section} />
       <ProviderRules key={ruleSources} section={section} />
       {section.rows.map((row) => (
@@ -163,7 +164,17 @@ export function ProviderCommands({
         </div>
       ))}
       {section.voiceKinds.map((kind) => (
-        <VoiceChoice key={kind} section={section} kind={kind} />
+        <VoiceChoice
+          key={
+            kind === "call"
+              ? JSON.stringify([kind, current?.accountId, current?.credentialGeneration])
+              : kind
+          }
+          section={section}
+          kind={kind}
+          hasAccounts={providerAccounts.length > 0}
+          hasDefault={current !== undefined}
+        />
       ))}
       {failure !== undefined && (
         <InlineRefusal
@@ -186,7 +197,9 @@ interface SettingsActions {
 function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow }): ReactNode {
   const { section, row, saving, save } = props;
   const command = { provider: section.provider, rowId: row.id };
-  if (row.kind === "status") return <span>{row.text}</span>;
+  if (row.kind === "status") {
+    return <span className="meridian-settings-page__aside">{row.text}</span>;
+  }
   if (row.kind === "action") {
     return row.places.map(({ place, isDone, progress }) => {
       const request = { ...command, ...(place === undefined ? {} : { place }) };
@@ -251,6 +264,7 @@ function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow })
       return (
         <>
           <select
+            className="meridian-form__input"
             aria-label={row.label}
             value={control.value ?? ""}
             disabled={saving}
@@ -282,6 +296,7 @@ function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow })
       return (
         <input
           key={control.value ?? ""}
+          className="meridian-form__input"
           aria-label={row.label}
           type="text"
           defaultValue={control.value ?? ""}
@@ -324,6 +339,7 @@ function PlaceSwitch({
   readonly disabled: boolean;
   readonly onChange: (enabled: boolean) => void;
 }): ReactNode {
+  const switchId = useId();
   const label = placeName(place);
   const installation = placeReading(section, place)?.installation;
   const canToggle = installation?.state === "installed";
@@ -342,17 +358,18 @@ function PlaceSwitch({
             : "Not installed.";
   const title = why === "Not installed." ? `${section.name} is not installed${where}.` : why;
   return (
-    <label title={title}>
-      <input
-        type="checkbox"
-        role="switch"
-        aria-label={`${rowLabel} ${label}`.trim()}
+    <div className="meridian-provider-command__switch" title={title}>
+      <label htmlFor={switchId}>
+        <span className="meridian-visually-hidden">{rowLabel} </span>
+        {label}
+      </label>
+      {why !== undefined && <span className="meridian-settings-page__aside">{why}</span>}
+      <Switch
+        id={switchId}
         checked={checked}
         disabled={!canToggle || disabled || saving}
-        onChange={(event) => onChange(event.target.checked)}
+        onCheckedChange={onChange}
       />
-      {label}
-      {why !== undefined && <span className="meridian-settings-page__aside"> {why}</span>}
-    </label>
+    </div>
   );
 }
