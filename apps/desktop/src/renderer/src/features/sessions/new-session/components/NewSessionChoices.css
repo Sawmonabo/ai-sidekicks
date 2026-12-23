@@ -74,7 +74,7 @@
   flex-flow: row wrap;
   justify-content: center;
   align-items: center;
-  max-inline-size: min(100%, 56ch);
+  inline-size: min(100%, 60ch);
   gap: var(--meridian-space-2);
   padding: 0;
   background: transparent;
@@ -95,6 +95,18 @@
 }
 
 .meridian-new-session__picker[data-start] > :not(.meridian-new-session__row) {
+  order: 1;
   flex-basis: 100%;
   min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-new-session__picker[data-start] > :is(.meridian-attach-confirm, .meridian-clone-form) {
+  padding-block-start: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+  margin-block-start: var(--meridian-space-2);
+}
+
+.meridian-new-session__picker[data-start] > .meridian-refusal {
+  justify-content: center;
 }

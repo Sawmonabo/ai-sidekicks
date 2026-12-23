@@ -1,11 +1,11 @@
-import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { NEW_SESSION_COMMAND } from "#renderer/registries/commands/groups.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
@@ -28,6 +28,7 @@ export function NewSessionChoices(
   const { destinations, recentProjects } = props;
   const isStart = recentProjects === undefined;
   const [isCloning, setCloning] = useState(false);
+  const cloneButton = useRef<HTMLButtonElement>(null);
   const [refusal, setRefusal] = useState<ExtendedRefusal>();
   const folder = useOpenFolder({
     bridge: props.bridge,
@@ -43,6 +44,14 @@ export function NewSessionChoices(
     },
     onRefused: setRefusal,
   });
+  // The form takes focus when it opens. Return it only after the trigger is visible again.
+  const wasCloning = useRef(false);
+  useLayoutEffect(() => {
+    if (wasCloning.current && !isCloning) {
+      cloneButton.current?.focus({ preventScroll: true });
+    }
+    wasCloning.current = isCloning;
+  }, [isCloning]);
   const isHeld = isCloning || folder.isBusy || folder.picked !== undefined;
   return (
     <div
@@ -126,7 +135,8 @@ export function NewSessionChoices(
       <button
         type="button"
         className="meridian-new-session__row"
-        hidden={isCloning}
+        ref={cloneButton}
+        hidden={isCloning && !isStart}
         disabled={isHeld}
         onClick={() => {
           setRefusal(undefined);
