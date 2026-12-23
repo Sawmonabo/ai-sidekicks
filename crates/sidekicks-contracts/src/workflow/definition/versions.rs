@@ -10,11 +10,13 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
-use crate::wire::list::BoundedVec;
+use crate::wire::list::{BoundedVec, UniqueList};
+use crate::wire::record::JsonRecord;
 use crate::wire::text::NonEmptyText;
 use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowEdge, WorkflowNode,
-    WorkflowNodeId, WorkflowTriggerNode, WorkflowVersionId,
+    WorkflowNodeId, WorkflowNodeKindId, WorkflowNodeOnError, WorkflowNodeRetry,
+    WorkflowTriggerInput, WorkflowTriggerNode, WorkflowVersionId,
 };
 
 // workflow.version.read and workflow.version.list
@@ -182,6 +184,64 @@ pub enum WorkflowVersionNode {
     Node(WorkflowNode),
     /// The trigger with the inputs it declares.
     Trigger(WorkflowTriggerNode),
+}
+
+/// The members of a node that decide what it runs, so a change to one dirties it; a rename, a notes
+/// edit or an `order` change leaves them as they were. Each is read as it behaves, so an absent
+/// member and its default compare equal.
+#[derive(PartialEq)]
+pub struct RunMembers<'node> {
+    /// Its kind.
+    kind: &'node WorkflowNodeKindId,
+    /// Its kind's version.
+    kind_version: SafeInt<1>,
+    /// Its params, an agent node's provider binding among them.
+    params: &'node JsonRecord,
+    /// Whether it is switched off.
+    pub is_disabled: bool,
+    /// What its failure does, `stop` where it names none.
+    on_error: WorkflowNodeOnError,
+    /// Its retries; `None` for one try, whether named or not.
+    retry: Option<WorkflowNodeRetry>,
+    /// Whether it runs once, over its first item only.
+    is_executed_once: bool,
+    /// Whether it outputs one empty item where it would output none.
+    always_outputs_data: bool,
+    /// The inputs a trigger declares, empty where it names none; `None` for another node.
+    inputs: Option<&'node [WorkflowTriggerInput]>,
+}
+
+/// The effective settings that determine whether a step can reuse its output.
+pub fn run_members(node: &WorkflowVersionNode) -> RunMembers<'_> {
+    macro_rules! run_members_of {
+        ($node:expr, $inputs:expr) => {
+            RunMembers {
+                kind: &$node.kind,
+                kind_version: $node.kind_version,
+                params: &$node.params,
+                is_disabled: $node.disabled == Some(true),
+                on_error: $node.on_error.unwrap_or(WorkflowNodeOnError::Stop),
+                retry: $node.retry.filter(|retry| retry.max_tries.get() > 1),
+                is_executed_once: $node.execute_once == Some(true),
+                always_outputs_data: $node.always_output_data == Some(true),
+                inputs: $inputs,
+            }
+        };
+    }
+    match node {
+        WorkflowVersionNode::Node(node) => run_members_of!(node, None),
+        WorkflowVersionNode::Trigger(trigger) => {
+            run_members_of!(
+                trigger,
+                Some(
+                    trigger
+                        .inputs
+                        .as_ref()
+                        .map_or(&[][..], UniqueList::as_slice)
+                )
+            )
+        }
+    }
 }
 
 /// One node a version changed, whole, before and after.

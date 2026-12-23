@@ -4,13 +4,16 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::methods::{
     ProviderLeadRead, ProviderLeadReadRequest, ProviderLeadReadResponse,
 };
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
@@ -86,9 +89,23 @@ async fn read_lead(
                 } else {
                     (None, None)
                 };
-                let pinned = current
-                    .as_ref()
-                    .and_then(|(binding, _)| binding.provider_account_id.clone());
+                let pinned = if session.is_none() {
+                    if let Some(id) = &request.provider_account_id
+                        && !query_registered_account(&snapshot, id)?
+                            .is_some_and(|account| account.provider == provider)
+                    {
+                        return Err(DomainError::new(
+                            "The provider account is not registered",
+                            RefusalCode::ProviderAccountNotFound,
+                        )
+                        .into());
+                    }
+                    request.provider_account_id
+                } else {
+                    current
+                        .as_ref()
+                        .and_then(|(binding, _)| binding.provider_account_id.clone())
+                };
                 let account = match pinned {
                     Some(id) => CurrentProviderAccount::Current(id),
                     None => select_current_account(&snapshot, &provider)?,

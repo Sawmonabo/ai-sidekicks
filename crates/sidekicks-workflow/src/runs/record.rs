@@ -7,13 +7,14 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::AgentResolvedConfiguration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowNodeId, WorkflowVersionId,
+    WorkflowContentHash, WorkflowDefinitionId, WorkflowNodeId, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
@@ -113,6 +114,12 @@ pub(crate) struct StoredWorkflowStep {
     pub(crate) execution_index: SafeInt<0>,
     /// Per input slot, the feed that fed it, or `None` for a slot nothing fed.
     pub(crate) source: Vec<Option<WorkflowStepSource>>,
+    /// The version whose step originally produced this reused output.
+    pub(crate) reused_version_id: Option<WorkflowVersionId>,
+    /// The hash of the pinned output, including one given by a reused step.
+    pub(crate) pin_hash: Option<WorkflowContentHash>,
+    /// The agent step's actual permission level where it differs from the workflow's.
+    pub(crate) permission_level: Option<PermissionLevel>,
     /// Where it stands.
     pub(crate) status: WorkflowStepStatus,
     /// When it started.
@@ -456,6 +463,9 @@ pub(crate) fn stored_run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkf
 pub(crate) const STEP_COLUMNS: &str = "step.node_id AS step_node_id,
   step.attempt AS step_attempt, step.execution_index AS step_execution_index,
   step.source_json AS step_source_json, step.status AS step_status,
+  json_extract(step.reused_from_json, '$.workflowVersionId') AS step_reused_version_id,
+  step.pin_hash AS step_pin_hash,
+  step.permission_level AS step_permission_level,
   step.wait_cause AS step_wait_cause, step.resume_at AS step_resume_at,
   step.wait_account_id AS step_wait_account_id, step.wait_deadline_at AS step_wait_deadline_at,
   step.started_at AS step_started_at, step.finished_at AS step_finished_at,
@@ -491,6 +501,17 @@ pub(crate) fn stored_step_from_row(
         attempt: safe_int_column(row, column(row, "step_attempt")?)?,
         execution_index: safe_int_column(row, column(row, "step_execution_index")?)?,
         source: json_column(row, "step_source_json")?,
+        reused_version_id: optional_text_column(
+            row,
+            column(row, "step_reused_version_id")?,
+            |text| WorkflowVersionId::new(&text),
+        )?,
+        pin_hash: optional_text_column(row, column(row, "step_pin_hash")?, closed_word)?,
+        permission_level: optional_text_column(
+            row,
+            column(row, "step_permission_level")?,
+            closed_word,
+        )?,
         status: text_column(row, column(row, "step_status")?, closed_word)?,
         started_at: text_column(row, column(row, "step_started_at")?, WireInstant::try_from)?,
         finished_at: optional_text_column(

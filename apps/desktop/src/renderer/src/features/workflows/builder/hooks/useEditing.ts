@@ -1,4 +1,5 @@
 import { clearMissingAgents } from "../agents.js";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { kindOf } from "../../canvas/kinds.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
 import {
@@ -13,7 +14,6 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   WorkflowDraftDocument,
-  WorkflowNodeId,
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
@@ -25,10 +25,10 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 import type { BuilderLocation, EditorStart } from "../author.js";
 import {
   blankWorkflow,
-  dirtyNodes,
   findingWords,
   graphInput,
   isToolOnly,
+  removeSelection,
   unsavedWords,
   validationIssues,
   workflowNodes,
@@ -40,13 +40,15 @@ export interface WorkflowEditing {
   readonly document: WorkflowDraftDocument;
   readonly registry: AgentDefinitionReading;
   readonly callbackTools: CallbackToolReading;
-  readonly agentNames: ReadonlyMap<string, string> | undefined;
+  readonly agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined;
   readonly saved: WorkflowDefinitionReadResponse | undefined;
+  readonly selection: Selection;
   readonly selected: WorkflowTriggerNode | undefined;
+  readonly inspectorOpen: boolean;
+  readonly setInspectorOpen: (open: boolean) => void;
   readonly isSelectionToolOnly: boolean;
   readonly graph: WorkflowGraphCheckInput;
   readonly issues: readonly string[];
-  readonly dirty: WorkflowNodeId[];
   readonly failure: string | undefined;
   readonly unsaved: string | undefined;
   readonly saving: boolean;
@@ -55,7 +57,9 @@ export interface WorkflowEditing {
   readonly discardInputs: () => void;
   readonly flush: () => Promise<boolean>;
   readonly leave: ((allow: boolean) => void) | undefined;
-  readonly select: (nodeId: string | undefined) => void;
+  readonly select: (ids: readonly string[]) => void;
+  readonly updateSelection: (part: keyof Selection, changes: readonly SelectionChange[]) => void;
+  readonly deleteSelection: () => void;
   readonly change: (
     document: WorkflowDraftDocument,
     announcement?: string,
@@ -71,7 +75,16 @@ export interface WorkflowEditing {
   readonly redo: (() => void) | undefined;
   readonly save: (then?: () => void) => void;
   readonly restore: (document: WorkflowDraftDocument, version: number) => void;
-  readonly started: () => void;
+}
+
+interface Selection {
+  readonly nodes: ReadonlySet<string>;
+  readonly edges: ReadonlySet<string>;
+}
+
+interface SelectionChange {
+  readonly id: string;
+  readonly selected: boolean;
 }
 
 interface Revision {
@@ -113,28 +126,31 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     ),
   );
   const catalog = callbackTools.state.kind === "loaded" ? callbackTools.state.value : undefined;
-  const agentNames = useMemo(
+  const agents = useMemo(
     () =>
       registry.state.status === "served"
-        ? new Map<string, string>(
+        ? new Map<string, AgentDefinitionListEntry>(
             registry.state.definitions
               .filter((row) => !row.orphaned)
-              .map((row) => [row.definitionId, row.name]),
+              .map((row) => [row.definitionId, row]),
           )
         : undefined,
     [registry.state],
   );
-  const document = useMemo(
+  const { document, issues: agentIssues } = useMemo(
     () =>
-      agentNames === undefined
-        ? current.document
-        : clearMissingAgents(current.document, start.kinds, agentNames),
-    [current.document, start.kinds, agentNames],
+      agents === undefined
+        ? { document: current.document, issues: [] }
+        : clearMissingAgents(current.document, start.kinds, agents),
+    [current.document, start.kinds, agents],
   );
   const missingAgent = current.document !== document;
-  const [selectedId, select] = useState<string>();
+  const [selection, setSelection] = useState<Selection>(() => ({
+    nodes: new Set(),
+    edges: new Set(),
+  }));
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [saved, setSaved] = useState(start.saved);
-  const [lastRunDocument, setLastRunDocument] = useState(start.saved?.document ?? blankWorkflow);
   const [saving, setSaving] = useState(false);
   const [failure, report] = useState<string>();
   const [leave, setLeave] = useState<(allow: boolean) => void>();
@@ -146,21 +162,24 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   );
   const promoted = useRef<string | undefined>(undefined);
   const graph = useMemo(() => graphInput(document, start.kinds), [document, start.kinds]);
-  const selected = workflowNodes(document).find((node) => node.id === selectedId);
+  const selected =
+    selection.nodes.size === 1 && selection.edges.size === 0
+      ? workflowNodes(document).find((node) => selection.nodes.has(node.id))
+      : undefined;
   const isSelectionToolOnly = useMemo(
     () => selected !== undefined && isToolOnly(graph, selected.id),
     [graph, selected],
   );
   const issues = useMemo(
-    () => validationIssues(graph, document, start.kinds, catalog),
-    [graph, document, start.kinds, catalog],
+    () => [...validationIssues(graph, document, start.kinds, catalog), ...agentIssues],
+    [graph, document, start.kinds, catalog, agentIssues],
   );
-  const dirty = useMemo(() => dirtyNodes(lastRunDocument, document), [lastRunDocument, document]);
   const changes = useMemo(
     () => unsavedWords(document, saved?.document ?? blankWorkflow(), saved?.versionNumber),
     [document, saved],
   );
-  const unsaved = unfinished.size > 0 ? "Finish editing JSON before saving." : changes;
+  const unsaved =
+    unfinished.size > 0 ? "Finish editing the incomplete fields before saving." : changes;
   const status = useLatestRef({ saving, unsaved, draftFailure, saved, document });
   useEffect(() => {
     if (start.keepDraft && start.saved !== undefined) {
@@ -223,10 +242,32 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       }),
     [definitionId, frameStore, status, writer],
   );
+  function select(ids: readonly string[]): void {
+    setSelection({ nodes: new Set(ids), edges: new Set() });
+    setInspectorOpen(ids.length === 1);
+  }
   function apply(next: History, announcement?: string): void {
     if (saving) return;
     setHistory(next);
     const doc = next.current.document;
+    if (unfinished.size > 0) {
+      const remaining = workflowNodes(doc);
+      setUnfinished((fields) => {
+        const kept = new Map(fields);
+        for (const path of fields.keys())
+          if (!remaining.some(({ id }) => path.startsWith(`${id}/`))) kept.delete(path);
+        return kept.size === fields.size ? fields : kept;
+      });
+    }
+    if (selection.nodes.size + selection.edges.size > 0) {
+      const nodes = new Set<string>();
+      for (const { id } of workflowNodes(doc)) if (selection.nodes.has(id)) nodes.add(id);
+      for (const { id } of doc.layout?.notes ?? []) if (selection.nodes.has(id)) nodes.add(id);
+      const edges = new Set<string>();
+      for (const { id } of doc.edges) if (selection.edges.has(id)) edges.add(id);
+      if (nodes.size !== selection.nodes.size || edges.size !== selection.edges.size)
+        setSelection({ nodes, edges });
+    }
     writer.schedule(
       saved === undefined
         ? { document: doc }
@@ -256,7 +297,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   }
   async function saveVersion(then?: () => void): Promise<void> {
     if (saving || unsaved === undefined || unfinished.size > 0) return;
-    if (hasAgent && agentNames === undefined) {
+    if (hasAgent && agents === undefined) {
       report("Load the sidekick list before saving this workflow.");
       return;
     }
@@ -326,12 +367,14 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     saved,
     registry,
     callbackTools,
-    agentNames,
+    agents,
+    selection,
     selected,
+    inspectorOpen: inspectorOpen && selected !== undefined,
+    setInspectorOpen,
     isSelectionToolOnly,
     graph,
     issues,
-    dirty,
     failure:
       draftFailure ??
       failure ??
@@ -342,6 +385,23 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     saving,
     leave,
     select,
+    updateSelection: (part, changes) => {
+      if (changes.length === 0) return;
+      setSelection((current) => {
+        const ids = new Set(current[part]);
+        for (const change of changes) {
+          if (change.selected) ids.add(change.id);
+          else ids.delete(change.id);
+        }
+        return { ...current, [part]: ids };
+      });
+      setInspectorOpen(true);
+    },
+    deleteSelection: () => {
+      if (saving || selection.nodes.size + selection.edges.size === 0) return;
+      change(removeSelection(document, selection.nodes, selection.edges), "Removed selection");
+      select([]);
+    },
     change,
     unfinished,
     flush: () => writer.flush(),
@@ -395,9 +455,6 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     },
     restore: (doc, version) => {
       commit({ document: doc, restoredVersion: version }, `Loaded version ${version}`);
-    },
-    started: () => {
-      setLastRunDocument(document);
     },
   };
 }

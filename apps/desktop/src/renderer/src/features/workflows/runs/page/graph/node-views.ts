@@ -94,7 +94,8 @@ const HAS_OWN_OUTPUT: Readonly<Record<WorkflowStepStatus, boolean>> = {
  *
  * A node's latest step is the one with the highest `executionIndex` among its steps, so a node
  * that ran in a loop shows its last pass and a retried node its last attempt. A resume instant's
- * day is counted from `nowMs`, and the instant is written in `locale`.
+ * day is counted from `nowMs`, and the instant is written in `locale`. The builder can supply its
+ * edited nodes for labels while output counts still follow the connections that ran.
  */
 export function runGraphNodeViews(
   document: WorkflowDocument,
@@ -102,10 +103,11 @@ export function runGraphNodeViews(
   edgeItemCounts: readonly WorkflowEdgeItemCount[],
   nowMs: number,
   locale: string,
+  nodes: readonly WorkflowNode[] = [document.trigger, ...document.nodes],
 ): readonly RunGraphNodeView[] {
   const latestByNode = latestStepByNode(steps);
   const firstOutputCounts = firstOutputItemCounts(document, edgeItemCounts);
-  return [document.trigger, ...document.nodes].map((node) =>
+  return nodes.map((node) =>
     nodeView(node, latestByNode.get(node.id), firstOutputCounts.get(node.id), nowMs, locale),
   );
 }
@@ -146,7 +148,8 @@ export function flowingEdgeIds(
   );
 }
 
-function latestStepByNode(steps: readonly WorkflowStep[]): Map<string, WorkflowStep> {
+/** The latest pass for each node shown on the graph, including reused steps. */
+export function latestStepByNode(steps: readonly WorkflowStep[]): Map<string, WorkflowStep> {
   const latest = new Map<string, WorkflowStep>();
   for (const step of steps) {
     if (isLaterStep(step, latest.get(step.nodeId))) {

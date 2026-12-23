@@ -7,6 +7,12 @@
   min-width: 0;
 }
 
+.meridian-axis-field > .meridian-form__label {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+}
+
 .meridian-axis-field__overridden {
   color: var(--meridian-amber-text);
 }
@@ -18,6 +24,8 @@
 }
 
 .meridian-axis-field__popup {
+  max-block-size: var(--available-height);
+  max-inline-size: var(--available-width);
   background: var(--meridian-surface-raised);
   border: 1px solid var(--meridian-edge-strong);
   border-radius: var(--meridian-radius-md);
@@ -28,6 +36,7 @@
 }
 
 .meridian-axis-field__list {
+  overflow-y: auto;
   list-style: none;
   margin: 0;
   padding: 0;

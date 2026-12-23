@@ -26,12 +26,15 @@ export interface BindingCatalog {
 }
 
 /** Read through the same model and account sources as a new conversation. */
-export function useBindingCatalog(): BindingCatalog {
+export function useBindingCatalog(enabled = true): BindingCatalog {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const sections = useProviderSections();
-  const accounts = useWindowTriggeredRead(bridge.transportReconnect, bridge, undefined, () =>
-    createProviderAccountRead(bridge, clock),
+  const accounts = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    bridge,
+    enabled ? "accounts" : undefined,
+    () => (enabled ? createProviderAccountRead(bridge, clock) : undefined),
   );
   const registry = accounts.state.kind === "loaded" ? accounts.state.value : undefined;
   const key = registry === undefined ? accounts.state.kind : accountIdentity(registry);
@@ -52,7 +55,7 @@ export function useBindingCatalog(): BindingCatalog {
       accounts.state.kind === "failed"
         ? refusedActWords("load accounts", accounts.state.refusal)
         : undefined,
-    retryAccounts: () => accounts.read.refresh("user-request"),
+    retryAccounts: () => accounts.read?.refresh("user-request"),
     retryModels: () => listing.read?.refresh("user-request"),
   };
 }

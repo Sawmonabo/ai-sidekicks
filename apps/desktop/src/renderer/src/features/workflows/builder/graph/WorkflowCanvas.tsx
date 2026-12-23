@@ -18,6 +18,7 @@ import {
 } from "@xyflow/react";
 import type {
   WorkflowCanvasPoint,
+  WorkflowDocument,
   WorkflowDraftDocument,
   WorkflowNodeId,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
@@ -39,7 +40,7 @@ import { useInViewMarks } from "../../runs/hooks/useInViewMarks.js";
 import { flowingEdgeIds, runGraphNodeViews } from "../../runs/page/graph/node-views.js";
 import type { PartialExecution } from "../../start/RunNow.js";
 import { nodeKindWords } from "../../words.js";
-import { removeSelection, replaceNode, workflowNodes } from "../document.js";
+import { removeSelection, replaceNode, sameConnection, workflowNodes } from "../document.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 import { connectionIssue, insertKind, wireEdge, type Placement } from "./connection.js";
 import { LinkEdge, type CanvasLink } from "./LinkEdge.js";
@@ -53,8 +54,10 @@ interface CanvasProps {
   readonly kinds: WorkflowNodeKindSpec[];
   readonly editing: WorkflowEditing;
   readonly run: WorkflowRunReadResponse | undefined;
+  readonly runDocument: WorkflowDocument | undefined;
+  readonly dirty: ReadonlySet<WorkflowNodeId> | undefined;
   readonly sources: WorkflowReadSources;
-  readonly startRun: (execution: PartialExecution) => void;
+  readonly startRun: ((execution: PartialExecution) => void) | undefined;
 }
 type Box = StepBox | CanvasNote;
 const NODE_TYPES: NodeTypes = { step: StepNode, note: StickyNote };
@@ -74,6 +77,8 @@ function Canvas({
   editing,
   kinds,
   run,
+  runDocument,
+  dirty,
   sources,
   startRun,
   askSave,
@@ -81,8 +86,7 @@ function Canvas({
   const { document, graph, change, selected, select, report } = editing;
   const { layout, trigger } = document;
   const [placement, setPlacement] = useState<Placement>();
-  const [selection, setSelection] = useState(new Set<string>());
-  const [links, setLinks] = useState(new Set<string>());
+  const { nodes: selection, edges: links } = editing.selection;
   const [moving, setMoving] = useState(new Map<string, WorkflowCanvasPoint>());
   const [reason, setReason] = useState<string>();
   const reconnect = useRef<string | undefined>(undefined);
@@ -94,22 +98,32 @@ function Canvas({
   const viewport = useViewport();
   const locale = useClockLocale();
   const countFigure = useMemo(() => widestCompactCount(), []);
-  const full = trigger === undefined ? undefined : { ...document, trigger };
+  const nodes = workflowNodes(document);
   const status =
-    full === undefined || run === undefined
+    runDocument === undefined || run === undefined
       ? []
-      : runGraphNodeViews(full, run.steps, run.edgeItemCounts, sources.clock.now(), locale);
+      : runGraphNodeViews(
+          runDocument,
+          run.steps,
+          run.edgeItemCounts,
+          sources.clock.now(),
+          locale,
+          nodes,
+        );
   const views = new Map(status.map((view) => [view.node.id, view]));
   const flowing =
-    full === undefined || run === undefined ? new Set<string>() : flowingEdgeIds(full, run.steps);
+    runDocument === undefined || run === undefined
+      ? new Set<string>()
+      : flowingEdgeIds(runDocument, run.steps);
+  const previousEdges = new Map(runDocument?.edges.map((edge) => [edge.id, edge]));
   const counts = new Map(run?.edgeItemCounts.map((row) => [row.edgeId, row.itemCount]));
-  const nodes = workflowNodes(document);
   const catalog = editing.callbackTools.state;
   const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
   const boxes: Box[] = nodes.map((node) => {
     const kind = kindOf(kinds, node);
     const handles = graph.nodeHandles[node.id];
     const view = views.get(node.id);
+    const stale = dirty?.has(node.id) === true && view !== undefined && view.status !== "pending";
     const size = deriveNodeBoxSize({
       kindWords: kind?.displayName ?? nodeKindWords(node.kind),
       countFigure,
@@ -122,15 +136,15 @@ function Canvas({
       ...size,
       position: moving.get(node.id) ?? layout?.nodes[node.id] ?? { x: 0, y: 0 },
       selected: selection.has(node.id),
-      ariaLabel: view?.accessibleName ?? node.name,
+      ariaLabel: `${view?.accessibleName ?? node.name}${stale ? " · Stale" : ""}`,
       data: {
         node,
         kind,
         handles,
-        agentNames: editing.agentNames,
+        agents: editing.agents,
         callbackTools: catalog.kind === "loaded" ? catalog.value : undefined,
         view,
-        stale: run !== undefined && editing.dirty.includes(node.id),
+        stale,
         pinned: document.pinData?.[node.id] !== undefined,
         rename: (name) => {
           change(replaceNode(document, { ...node, name }), `Renamed ${node.name} to ${name}`);
@@ -167,7 +181,7 @@ function Canvas({
   const edges: CanvasLink[] = document.edges.map((edge) => ({
     ...edge,
     type: "link",
-    animated: flowing.has(edge.id),
+    animated: flowing.has(edge.id) && sameConnection(previousEdges.get(edge.id), edge),
     selected: links.has(edge.id),
     className:
       disabled.has(edge.source) || disabled.has(edge.target)
@@ -175,7 +189,7 @@ function Canvas({
         : "",
     markerEnd: { type: MarkerType.ArrowClosed, color: tokenReference("edge-strong") },
     data: {
-      count: counts.get(edge.id),
+      count: sameConnection(previousEdges.get(edge.id), edge) ? counts.get(edge.id) : undefined,
       split: (point) => {
         setPlacement({ point, source: edge.source, sourceHandle: edge.sourceHandle, split: edge });
       },
@@ -215,9 +229,8 @@ function Canvas({
   function pick(spec: WorkflowNodeKindSpec, point?: WorkflowCanvasPoint): void {
     try {
       const result = insertKind(document, kinds, spec, placement ?? { point: point ?? center() });
-      change(result.document, `Added ${spec.displayName}`);
-      setSelection(new Set([result.nodeId]));
-      select(result.nodeId);
+      change(result.document, `Added ${spec.displayName}`, `${result.nodeId}/placement`);
+      select([result.nodeId]);
       setPlacement(undefined);
       setReason(undefined);
     } catch (error: unknown) {
@@ -239,22 +252,13 @@ function Canvas({
       const fragment = typeof source === "string" ? readWorkflowSelection(source) : source;
       const result = pasteSelection(document, fragment, kinds);
       change(result.document, "Pasted selection");
-      setSelection(new Set(result.ids));
-      setLinks(new Set());
+      select(result.ids);
       setPlacement(undefined);
       setReason(undefined);
-      select(result.ids[0]);
       report(undefined);
     } catch (error: unknown) {
       report(error instanceof Error ? error.message : "Couldn’t paste this selection.");
     }
-  }
-  function remove(): void {
-    if (selection.size + links.size === 0) return;
-    change(removeSelection(document, selection, links), "Removed selection");
-    setSelection(new Set());
-    setLinks(new Set());
-    select(undefined);
   }
   function move(positions: Map<string, WorkflowCanvasPoint>): void {
     const points = { ...layout?.nodes };
@@ -267,19 +271,17 @@ function Canvas({
   }
   function onNodesChange(changes: NodeChange<Box>[]): void {
     const moved = new Map(moving);
-    const next = new Set(selection);
     let commit = false;
     for (const item of changes) {
-      if (item.type === "select") {
-        if (item.selected) next.add(item.id);
-        else next.delete(item.id);
-      }
       if (item.type === "position" && item.position !== undefined) {
         moved.set(item.id, item.position);
         if (item.dragging === false) commit = true;
       }
     }
-    if (changes.some((item) => item.type === "select")) setSelection(next);
+    editing.updateSelection(
+      "nodes",
+      changes.filter((item) => item.type === "select"),
+    );
     if (commit) {
       move(moved);
       setMoving(new Map());
@@ -293,20 +295,14 @@ function Canvas({
     const id = (event.target as HTMLElement).closest<HTMLElement>(".react-flow__node")?.dataset[
       "id"
     ];
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && (placement !== undefined || reason !== undefined)) {
+      event.preventDefault();
       setPlacement(undefined);
       setReason(undefined);
-      setSelection(new Set());
-      setLinks(new Set());
       return;
     }
     if (event.key === "Enter" && id !== undefined) {
-      select(id);
-      setSelection(new Set([id]));
-    }
-    if (event.key === "Delete" || event.key === "Backspace") {
-      event.preventDefault();
-      remove();
+      select([id]);
       return;
     }
     if (
@@ -314,7 +310,7 @@ function Canvas({
       event.code === "KeyA"
     ) {
       event.preventDefault();
-      setSelection(new Set(boxes.map((box) => box.id)));
+      select(boxes.map((box) => box.id));
       return;
     }
   }
@@ -332,17 +328,11 @@ function Canvas({
     )
       return undefined;
     const id = focused.getAttribute("data-id");
-    if (id === null) return undefined;
+    const box = boxes.find((box) => box.id === id);
+    if (box === undefined) return undefined;
     return () => {
       move(
-        new Map(
-          boxes
-            .filter((box) => box.id === id || selection.has(box.id))
-            .map((box) => [
-              box.id,
-              { x: box.position.x + GRID * act.x, y: box.position.y + GRID * act.y },
-            ]),
-        ),
+        new Map([[box.id, { x: box.position.x + GRID * act.x, y: box.position.y + GRID * act.y }]]),
       );
     };
   });
@@ -407,13 +397,10 @@ function Canvas({
             fitView={layout?.viewport === undefined && boxes.length > 0}
             onNodesChange={onNodesChange}
             onEdgesChange={(changes) => {
-              const next = new Set(links);
-              for (const row of changes)
-                if (row.type === "select") {
-                  if (row.selected) next.add(row.id);
-                  else next.delete(row.id);
-                }
-              setLinks(next);
+              editing.updateSelection(
+                "edges",
+                changes.filter((item) => item.type === "select"),
+              );
             }}
             onMoveEnd={(_event, next) => {
               if (_event !== null)
@@ -427,10 +414,10 @@ function Canvas({
                 );
             }}
             onNodeClick={(_event, node) => {
-              select(node.type === "step" ? node.id : undefined);
+              if (node.type === "step") editing.setInspectorOpen(true);
             }}
             onPaneClick={() => {
-              select(undefined);
+              select([]);
               setPlacement(undefined);
               setReason(undefined);
             }}
@@ -515,8 +502,7 @@ function Canvas({
                       },
                       "Added a note",
                     );
-                    setSelection(new Set([id]));
-                    select(undefined);
+                    select([id]);
                   }}
                 >
                   Add a note
@@ -531,11 +517,12 @@ function Canvas({
                     <>
                       <ActionButton
                         tone="raised"
+                        disabled={startRun === undefined}
                         onClick={() => {
-                          startRun({
+                          startRun?.({
                             scope: "node",
                             nodeId: selected.id,
-                            dirtyNodeIds: editing.dirty,
+                            ...(dirty === undefined ? {} : { dirtyNodeIds: [...dirty] }),
                           });
                         }}
                       >
@@ -543,11 +530,12 @@ function Canvas({
                       </ActionButton>
                       <ActionButton
                         tone="raised"
+                        disabled={startRun === undefined}
                         onClick={() => {
-                          startRun({
+                          startRun?.({
                             scope: "fromHere",
                             nodeId: selected.id,
-                            dirtyNodeIds: editing.dirty,
+                            ...(dirty === undefined ? {} : { dirtyNodeIds: [...dirty] }),
                           });
                         }}
                       >
@@ -573,7 +561,17 @@ function Canvas({
                       Duplicate
                     </ActionButton>
                   )}
-                  <ActionButton tone="raised" onClick={remove}>
+                  {!editing.inspectorOpen && (
+                    <ActionButton
+                      tone="raised"
+                      onClick={() => {
+                        editing.setInspectorOpen(true);
+                      }}
+                    >
+                      Open inspector
+                    </ActionButton>
+                  )}
+                  <ActionButton tone="raised" onClick={editing.deleteSelection}>
                     Delete
                   </ActionButton>
                 </div>

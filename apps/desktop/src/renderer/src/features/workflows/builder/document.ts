@@ -2,14 +2,19 @@ import {
   checkWorkflowGraph,
   checkWorkflowNodeParams,
   deriveWorkflowHandles,
+  hasSameWorkflowExecution,
 } from "@ai-sidekicks/contracts/workflow/definition/check";
 import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
 import {
   WORKFLOW_DOCUMENT_SCHEMA_VERSION,
+  type WorkflowContentHash,
+  type WorkflowDocument,
   type WorkflowDraftDocument,
+  type WorkflowEdge,
   type WorkflowNodeId,
   type WorkflowTriggerNode,
   type WorkflowCanvasPoint,
+  type WorkflowVersionId,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { parseWorkflowHandle } from "@ai-sidekicks/contracts/workflow/definition/handle-parsing";
 import type {
@@ -17,6 +22,8 @@ import type {
   WorkflowGraphCheckInput,
 } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import { latestStepByNode } from "../runs/page/graph/node-views.js";
 import { kindOf } from "../canvas/kinds.js";
 import { layoutCanvas } from "../canvas/node-box.js";
 import { codeWords } from "#renderer/lib/code-words.js";
@@ -96,19 +103,21 @@ export function placeKind(
 ): { document: WorkflowDraftDocument; node: WorkflowTriggerNode } {
   const nodes = workflowNodes(document);
   const name = freeNodeName(spec.displayName, new Set(nodes.map((node) => node.name)));
+  const params: Record<string, unknown> = Object.fromEntries(
+    spec.params.flatMap((field) =>
+      field.type !== "collection" && field.default !== undefined ? [[field.id, field.default]] : [],
+    ),
+  );
+  // A fresh optional choice starts on General. A deleted sidekick leaves no choice at all.
+  if (spec.params.some((field) => field.type === "agent" && !field.required))
+    params["binding"] ??= {};
   const node: WorkflowTriggerNode = {
     id: crypto.randomUUID() as WorkflowNodeId,
     kind: spec.kind,
     kindVersion: spec.version,
     name,
     order: nodes.reduce((index, entry) => Math.max(index, entry.order + 1), 0),
-    params: Object.fromEntries(
-      spec.params.flatMap((field) =>
-        field.type !== "collection" && field.default !== undefined
-          ? [[field.id, field.default]]
-          : [],
-      ),
-    ),
+    params,
   };
   return {
     node,
@@ -249,53 +258,66 @@ export function unsavedWords(
     : `Unsaved changes · ${nodes} ${count === 1 ? "differs" : "differ"} from version ${version}.`;
 }
 
-/** A changed computation invalidates its consumers, including loop peers reached by a back edge. */
+/** Compare each displayed output to the version and pin that actually produced it. */
 export function dirtyNodes(
-  base: WorkflowDraftDocument,
   document: WorkflowDraftDocument,
-): WorkflowNodeId[] {
-  const prior = new Map(workflowNodes(base).map((node) => [node.id, node]));
+  run: WorkflowRunReadResponse,
+  versions: ReadonlyMap<WorkflowVersionId, WorkflowDocument>,
+  pins: ReadonlyMap<string, WorkflowContentHash>,
+): ReadonlySet<WorkflowNodeId> {
+  const latest = latestStepByNode(run.steps);
+  const nodes = workflowNodes(document);
+  const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
+  const downstream = Map.groupBy(document.edges, (edge) => edge.source);
   const dirty = new Set<WorkflowNodeId>();
-  const downstream = new Map<WorkflowNodeId, WorkflowNodeId[]>();
-  const markAfter = new Set<WorkflowNodeId>();
-  for (const node of workflowNodes(document)) {
-    const before = prior.get(node.id);
-    if (
-      before !== node &&
-      (before === undefined ||
-        JSON.stringify(computation(before)) !== JSON.stringify(computation(node)))
-    )
-      dirty.add(node.id);
-    const pin = document.pinData?.[node.id];
-    if (pin !== base.pinData?.[node.id]) {
-      if (pin === undefined) dirty.add(node.id);
-      else markAfter.add(node.id);
+  for (const [id, base] of versions) {
+    const prior = new Map(workflowNodes(base).map((node) => [node.id, node]));
+    const changed = new Set<WorkflowNodeId>();
+    for (const node of nodes) {
+      const before = prior.get(node.id);
+      if (before !== node && (before === undefined || !hasSameWorkflowExecution(before, node)))
+        changed.add(node.id);
+    }
+    const previousEdges = new Map(base.edges.map((edge) => [edge.id, edge]));
+    for (const edge of document.edges) {
+      const previous = previousEdges.get(edge.id);
+      if (!sameConnection(previous, edge)) {
+        changed.add(edge.target);
+        if (previous !== undefined) changed.add(previous.target);
+      }
+      previousEdges.delete(edge.id);
+    }
+    for (const edge of previousEdges.values()) changed.add(edge.target);
+    // A tool may have no step. Follow its callers before filtering to this version's steps.
+    for (const node of changed) {
+      if (!disabled.has(node) || prior.get(node)?.disabled !== true) {
+        for (const edge of downstream.get(node) ?? [])
+          if (parseWorkflowHandle(edge.sourceHandle).type === "tool") changed.add(edge.target);
+      }
+      if ((latest.get(node)?.reusedVersionId ?? run.workflowVersionId) === id) dirty.add(node);
     }
   }
-  const previousEdges = new Map(base.edges.map((edge) => [edge.id, edge]));
-  for (const edge of document.edges) {
-    const previous = previousEdges.get(edge.id);
-    if (previous !== edge && JSON.stringify(previous) !== JSON.stringify(edge)) {
-      dirty.add(edge.target);
-      if (previous !== undefined) dirty.add(previous.target);
+  for (const { id } of nodes) {
+    const previous = latest.get(id)?.pinHash;
+    if (previous !== pins.get(id)) {
+      if (!pins.has(id)) dirty.add(id);
+      else for (const edge of downstream.get(id) ?? []) dirty.add(edge.target);
     }
-    previousEdges.delete(edge.id);
-    const next = downstream.get(edge.source) ?? [];
-    next.push(edge.target);
-    downstream.set(edge.source, next);
-    if (markAfter.has(edge.source)) dirty.add(edge.target);
   }
-  for (const edge of previousEdges.values()) dirty.add(edge.target);
-  for (const id of dirty) for (const target of downstream.get(id) ?? []) dirty.add(target);
-  return workflowNodes(document)
-    .filter((node) => dirty.has(node.id) && document.pinData?.[node.id] === undefined)
-    .map((node) => node.id);
+  for (const id of dirty) {
+    for (const edge of downstream.get(id) ?? [])
+      if (parseWorkflowHandle(edge.sourceHandle).type !== "tool") dirty.add(edge.target);
+  }
+  return new Set(nodes.filter(({ id }) => dirty.has(id) && !pins.has(id)).map(({ id }) => id));
 }
 
-function computation({
-  name: _name,
-  notes: _notes,
-  ...node
-}: WorkflowTriggerNode): Omit<WorkflowTriggerNode, "name" | "notes"> {
-  return node;
+/** A reconnected edge retains its id but no longer carries the original run's data. */
+export function sameConnection(before: WorkflowEdge | undefined, after: WorkflowEdge): boolean {
+  return (
+    before !== undefined &&
+    before.source === after.source &&
+    before.sourceHandle === after.sourceHandle &&
+    before.target === after.target &&
+    before.targetHandle === after.targetHandle
+  );
 }

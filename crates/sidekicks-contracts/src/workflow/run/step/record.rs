@@ -14,6 +14,7 @@ use crate::provider::account::record::{PROVIDER_ACCOUNT_LABEL_MAX_LEN, ProviderA
 use crate::provider::id::ProviderId;
 use crate::question::QuestionId;
 use crate::run::control::{ProcessExitWithCode, ProcessExitWithSignal};
+use crate::session::controls::methods::PermissionLevel;
 use crate::session::cost::UsdMicros;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
@@ -21,7 +22,9 @@ use crate::wire::id::UuidTextForm;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{ComposedText, FreeFormText, NonEmptyText};
-use crate::workflow::definition::document::WorkflowNodeId;
+use crate::workflow::definition::document::{
+    WorkflowContentHash, WorkflowNodeId, WorkflowVersionId,
+};
 use crate::workflow::definition::item::{WorkflowItem, WorkflowStepError};
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
@@ -325,6 +328,30 @@ macro_rules! workflow_step {
             pub struct $name {
                 /// Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
                 pub source: Vec<Option<WorkflowStepSource>>,
+                /// The version that computed a reused output. Other steps use their run's version.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "WorkflowVersionId")]
+                pub reused_version_id: Option<WorkflowVersionId>,
+                /// The pin this step or its source actually used, independent of later pin edits.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "WorkflowContentHash")]
+                pub pin_hash: Option<WorkflowContentHash>,
+                /// The level this agent step ran at when its account required a different one.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "PermissionLevel")]
+                pub permission_level: Option<PermissionLevel>,
                 /// When it started.
                 #[garde(dive)]
                 pub started_at: WireInstant,

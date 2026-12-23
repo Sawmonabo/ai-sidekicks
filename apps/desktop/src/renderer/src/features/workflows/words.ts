@@ -49,6 +49,12 @@ export const WAITING_ON_YOU_WORDS = "Waiting on you";
 /** The chain's question on its first run's page, which a step held for it names. */
 export const CHAIN_QUESTION = "Keep going?";
 
+/** The account-specific restriction shown before a step starts and on its recorded result. */
+export function reviewedUnavailableWords(providerName: string | undefined): string {
+  const account = providerName === undefined ? "this account" : `this ${providerName} account`;
+  return `Reviewed isn't available on ${account}`;
+}
+
 /** A step's state as its node's ring and the step panel read it. */
 export const STEP_STATUS_WORDS: Readonly<Record<WorkflowStepStatus, string>> = {
   pending: "Idle",

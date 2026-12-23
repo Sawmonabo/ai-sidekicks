@@ -4,12 +4,14 @@ import type {
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { useBindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { ActionButton } from "../../components/ActionButton.js";
+import { StepPermission } from "../../components/StepPermission.js";
 import { isLaterStep } from "../../runs/steps.js";
 import { nodeKindWords } from "../../words.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { replaceNode } from "../document.js";
-import type { Inspection } from "./context.js";
+import { inspectorInput, type Inspection } from "./context.js";
 import { Parameters } from "./Parameters.js";
 import { TriggerInputs } from "./TriggerInputs.js";
 import { Webhook } from "./Webhook.js";
@@ -33,6 +35,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
     !toolOnly && step?.status === "failed" ? "Error" : "Parameters",
   );
   const tab = toolOnly && selectedTab !== "Settings" ? "Parameters" : selectedTab;
+  const bindings = useBindingCatalog(tab === "Parameters" && kind?.category === "agent");
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   function edit(next: WorkflowTriggerNode, group?: string): void {
     editing.change(
@@ -42,6 +45,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
     );
   }
   const { retry, ...withoutRetry } = node;
+  const path = `${node.id}/settings`;
   const count = editing.graph.nodeHandles[node.id]?.outputs.filter(
     (handle) => handle.type === "main",
   ).length;
@@ -49,22 +53,33 @@ export function Inspector(props: Inspection): React.JSX.Element {
     <aside className="meridian-workflow-inspector" aria-label="Node inspector">
       <div className="meridian-workflow-line">
         <strong>{kind?.displayName ?? nodeKindWords(node.kind)}</strong>
+        {props.stale && step !== undefined && <small>Stale</small>}
         <span className="meridian-workflow-spacer" />
+        <ActionButton
+          onClick={() => {
+            edit({ ...node, disabled: !node.disabled });
+          }}
+        >
+          {node.disabled ? "Enable" : "Disable"}
+        </ActionButton>
+        <ActionButton onClick={editing.deleteSelection}>Delete</ActionButton>
         <ActionButton
           aria-label="Close inspector"
           onClick={() => {
-            editing.select(undefined);
+            editing.setInspectorOpen(false);
           }}
         >
           ×
         </ActionButton>
       </div>
+      {step?.permissionLevel !== undefined && (
+        <StepPermission step={step} document={props.runDocument} />
+      )}
       <input
         aria-label="Node name"
-        value={node.name}
-        onChange={(event) => {
-          edit({ ...node, name: event.target.value }, "name");
-        }}
+        {...inspectorInput(editing, `${path}/name`, node.name, (name) => {
+          edit({ ...node, name }, "name");
+        })}
       />
       <div className="meridian-workflow-line">
         {tabs
@@ -100,6 +115,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
             )}
             {kind !== undefined ? (
               <Parameters
+                bindings={bindings}
                 inspection={props}
                 specs={kind.params}
                 params={node.params}
@@ -110,7 +126,9 @@ export function Inspector(props: Inspection): React.JSX.Element {
             ) : (
               <p role="alert">This node is unavailable.</p>
             )}
-            {node.id === document.trigger?.id && <TriggerInputs node={node} change={edit} />}
+            {node.id === document.trigger?.id && (
+              <TriggerInputs node={node} editing={editing} change={edit} />
+            )}
             {node.kind === "flow.setVars" &&
               node.params["keepForLater"] === true &&
               editing.saved !== undefined && (
@@ -123,13 +141,12 @@ export function Inspector(props: Inspection): React.JSX.Element {
             {!toolOnly && (
               <>
                 <label>
-                  Branch order
+                  Order
                   <input
                     type="number"
-                    value={node.order}
-                    onChange={(event) => {
-                      edit({ ...node, order: Number(event.target.value) }, "order");
-                    }}
+                    {...inspectorInput(editing, `${path}/order`, node.order, (order) => {
+                      edit({ ...node, order: Number(order) }, "order");
+                    })}
                   />
                 </label>
                 <label>
@@ -150,6 +167,8 @@ export function Inspector(props: Inspection): React.JSX.Element {
                     type="checkbox"
                     checked={retry !== undefined}
                     onChange={(event) => {
+                      editing.holdInput(`${path}/tries`, undefined);
+                      editing.holdInput(`${path}/wait`, undefined);
                       edit(
                         event.target.checked
                           ? { ...node, retry: { maxTries: 2, waitMs: 0 } }
@@ -166,13 +185,9 @@ export function Inspector(props: Inspection): React.JSX.Element {
                       <input
                         type="number"
                         min={1}
-                        value={retry.maxTries}
-                        onChange={(event) => {
-                          edit(
-                            { ...node, retry: { ...retry, maxTries: Number(event.target.value) } },
-                            "tries",
-                          );
-                        }}
+                        {...inspectorInput(editing, `${path}/tries`, retry.maxTries, (tries) => {
+                          edit({ ...node, retry: { ...retry, maxTries: Number(tries) } }, "tries");
+                        })}
                       />
                     </label>
                     <label>
@@ -180,13 +195,9 @@ export function Inspector(props: Inspection): React.JSX.Element {
                       <input
                         type="number"
                         min={0}
-                        value={retry.waitMs}
-                        onChange={(event) => {
-                          edit(
-                            { ...node, retry: { ...retry, waitMs: Number(event.target.value) } },
-                            "wait",
-                          );
-                        }}
+                        {...inspectorInput(editing, `${path}/wait`, retry.waitMs, (wait) => {
+                          edit({ ...node, retry: { ...retry, waitMs: Number(wait) } }, "wait");
+                        })}
                       />
                     </label>
                   </>

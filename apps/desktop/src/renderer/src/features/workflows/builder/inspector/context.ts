@@ -1,7 +1,9 @@
-import type { WorkflowTriggerNode } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type {
+  WorkflowDocument,
+  WorkflowTriggerNode,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
-import type { PartialExecution } from "../../start/RunNow.js";
 import type { BuilderLocation } from "../author.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 
@@ -11,9 +13,35 @@ export interface Inspection {
   readonly editing: WorkflowEditing;
   readonly kinds: WorkflowNodeKindSpec[];
   readonly run: WorkflowRunReadResponse | undefined;
+  readonly runDocument: WorkflowDocument | undefined;
   readonly location: BuilderLocation;
-  readonly startRun: (execution: PartialExecution) => void;
+  readonly stale: boolean;
 }
 
 /** A schema field dragged into a parameter carries the full expression. */
 export const EXPRESSION_FORMAT = "application/x-workflow-expression";
+
+/** Keep incomplete text editable without sending an unreadable node to the graph or draft store. */
+export function inspectorInput(
+  editing: WorkflowEditing,
+  path: string,
+  value: string | number,
+  change: (text: string) => void,
+  accepts?: (text: string) => boolean,
+) {
+  const incomplete = editing.unfinished.get(path);
+  return {
+    value: incomplete ?? value,
+    "aria-invalid": incomplete !== undefined,
+    onChange(event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
+      const text = event.target.value;
+      const valid =
+        text.trim() !== "" &&
+        (typeof value !== "number" ||
+          (event.target.validity.valid && Number.isSafeInteger(Number(text)))) &&
+        (accepts?.(text) ?? true);
+      editing.holdInput(path, valid ? undefined : text);
+      if (valid) change(text);
+    },
+  };
+}

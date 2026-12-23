@@ -13,6 +13,7 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::workflow::definition::content_hash::hash_canonical_json;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowContentHash, WorkflowDefinitionId, WorkflowName, WorkflowNode, WorkflowNodeId,
     WorkflowTriggerNode, WorkflowVersionId,
@@ -43,7 +44,6 @@ use super::start::{
     WorkflowStartOutcome,
 };
 use super::{WorkflowEngine, submit};
-use crate::definitions::content_hash::hash_canonical_json;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
 
 const ROUTE_SQL: &str = "SELECT definition.id, definition.name,

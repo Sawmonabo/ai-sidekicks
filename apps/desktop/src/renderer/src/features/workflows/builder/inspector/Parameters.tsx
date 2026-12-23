@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { isWorkflowConditionMet } from "@ai-sidekicks/contracts/workflow/definition/check";
 import type {
   WorkflowLeafParamSpec,
@@ -42,6 +43,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               {rows.map((row, i) => (
                 <div key={i} className="meridian-workflow-fields">
                   <Parameters
+                    bindings={props.bindings}
                     inspection={inspection}
                     path={`${path}/${i}`}
                     specs={field.fields}
@@ -82,10 +84,10 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
         if (field.type === "agent")
           return (
             <AgentField
+              reading={props.bindings}
               key={field.id}
               inspection={inspection}
               field={field}
-              value={value}
               update={update}
               params={params}
             />
@@ -129,6 +131,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
 type Params = Record<string, unknown>;
 
 interface ParameterProps {
+  readonly bindings: BindingCatalog;
   readonly inspection: Inspection;
   readonly path?: string;
   readonly specs: WorkflowParamSpec[];

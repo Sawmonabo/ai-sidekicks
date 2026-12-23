@@ -1,8 +1,9 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
+import { workflowPinHash } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -13,12 +14,14 @@ import { RunStatusChip } from "../components/RunStatusChip.js";
 import { layoutCanvas } from "../canvas/node-box.js";
 import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
 import { createRunRead } from "../reading.js";
+import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
 import { RunNow, type PartialExecution } from "../start/RunNow.js";
 import { RUN_STATUS_WORDS } from "../words.js";
 import { DefinitionSettings } from "./components/DefinitionSettings.js";
 import { Versions } from "./components/Versions.js";
 import type { BuilderLocation, EditorStart } from "./author.js";
 import { useEditing } from "./hooks/useEditing.js";
+import { dirtyNodes } from "./document.js";
 import { WorkflowCanvas } from "./graph/WorkflowCanvas.js";
 import { Inspector } from "./inspector/Inspector.js";
 
@@ -39,9 +42,20 @@ export function WorkflowEditor(props: {
     location.pendingRun ?? "manual",
   );
   const [runOpen, setRunOpen] = useState(location.pendingRun !== undefined);
-  const [startedId, setStartedId] = useState<string>(location.copy?.workflowRunId ?? "");
   const summary = location.definitions.find((row) => row.id === saved?.id);
-  const runId = (startedId || summary?.lastRun?.workflowRunId) as WorkflowRunId | undefined;
+  const latest = summary?.lastRun?.workflowRunId;
+  const [copied] = useState(location.copy?.workflowRunId);
+  const [started, setStarted] = useState<{
+    id: WorkflowRunId;
+    previous: WorkflowRunId | undefined;
+  }>();
+  // A copied run stays on screen until we start another. Then follow the list once it catches up.
+  const runId =
+    started === undefined
+      ? (copied ?? latest)
+      : latest === undefined || latest === started.previous
+        ? started.id
+        : latest;
   const { state: read, read: live } = useWindowTriggeredRead(
     sources.bridge.transportReconnect,
     sources,
@@ -49,6 +63,36 @@ export function WorkflowEditor(props: {
     () => (runId === undefined ? undefined : createRunRead(sources, runId)),
   );
   const run = read.kind === "loaded" ? read.value : undefined;
+  const { read: pinned, readAgain } = useRunDocument(
+    sources.bridge,
+    run?.definitionId,
+    run?.workflowVersionId,
+    run?.steps,
+    saved,
+  );
+  const pins = useMemo(() => {
+    const hashes = new Map<string, string>();
+    for (const [id, items] of Object.entries(document.pinData ?? {})) {
+      if (items === undefined) continue;
+      try {
+        hashes.set(id, workflowPinHash(items));
+      } catch (error: unknown) {
+        return { issue: error instanceof Error ? error.message : "Couldn’t compare pinned items." };
+      }
+    }
+    return { hashes };
+  }, [document.pinData]);
+  const dirty = useMemo(
+    () =>
+      run !== undefined && pinned.kind === "read" && pins.hashes !== undefined
+        ? dirtyNodes(document, run, pinned.versions, pins.hashes)
+        : undefined,
+    [document, run, pinned, pins],
+  );
+  const overlay =
+    run !== undefined && pinned.kind === "read" && pins.hashes !== undefined
+      ? pinned.document
+      : undefined;
   const running = run?.status === "running" || run?.status === "new" || run?.status === "waiting";
   const cancel = useWorkflowCall((workflowRunId: WorkflowRunId) =>
     callDaemon(sources.bridge, "workflow.run.cancel", { workflowRunId }),
@@ -59,8 +103,7 @@ export function WorkflowEditor(props: {
   }, [consume]);
   useAnnounceWhenChanged(run === undefined ? undefined : RUN_STATUS_WORDS[run.status], "polite");
   function afterStart(id: string): void {
-    editing.started();
-    setStartedId(id);
+    setStarted({ id: id as WorkflowRunId, previous: latest });
     setRunOpen(false);
     location.refresh();
   }
@@ -87,15 +130,16 @@ export function WorkflowEditor(props: {
   const maySave = !editing.saving && editing.unfinished.size === 0 && unsaved !== undefined;
   const trigger = document.trigger;
   const inspector =
-    selected === undefined ? undefined : (
+    selected === undefined || !editing.inspectorOpen ? undefined : (
       <Inspector
         key={selected.id}
         node={selected}
         editing={editing}
         kinds={start.kinds}
-        run={run}
+        run={overlay === undefined ? undefined : run}
+        runDocument={overlay}
         location={location}
-        startRun={startRun}
+        stale={dirty?.has(selected.id) === true}
       />
     );
   return (
@@ -103,11 +147,22 @@ export function WorkflowEditor(props: {
       className="meridian-workflow-editor"
       aria-label="Workflow builder"
       onKeyDown={(event) => {
-        if (event.defaultPrevented) return;
-        if (event.key === "Escape" && selected !== undefined) {
+        if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
+        const { nodes, edges } = editing.selection;
+        if (nodes.size + edges.size === 0) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
           event.stopPropagation();
-          editing.select(undefined);
+          if (editing.inspectorOpen) editing.setInspectorOpen(false);
+          else editing.select([]);
           return;
+        }
+        if (
+          (event.key === "Delete" || event.key === "Backspace") &&
+          (event.target as Element).closest("input,textarea,select,[contenteditable]") === null
+        ) {
+          event.preventDefault();
+          editing.deleteSelection();
         }
       }}
     >
@@ -168,7 +223,7 @@ export function WorkflowEditor(props: {
           >
             Cancel
           </ActionButton>
-        ) : saved !== undefined && unsaved === undefined ? (
+        ) : saved !== undefined && unsaved === undefined && editing.issues.length === 0 ? (
           <RunNow
             bridge={sources.bridge}
             definitionId={saved.id}
@@ -257,14 +312,25 @@ export function WorkflowEditor(props: {
             {refusedActWords("load this run", read.refusal)} · Try again
           </ActionButton>
         )}
+        {pinned.kind === "failed" && (
+          <ActionButton onClick={readAgain}>
+            {refusedActWords("load the version this run used", pinned.refusal)} · Try again
+          </ActionButton>
+        )}
       </div>
       <div className="meridian-workflow-workspace" inert={editing.saving}>
         <WorkflowCanvas
           kinds={start.kinds}
           editing={editing}
           run={run}
+          runDocument={overlay}
+          dirty={dirty}
           sources={sources}
-          startRun={startRun}
+          startRun={
+            running || editing.unfinished.size > 0 || editing.issues.length > 0
+              ? undefined
+              : startRun
+          }
           askSave={
             maySave
               ? () => {
@@ -278,9 +344,10 @@ export function WorkflowEditor(props: {
       <footer className="meridian-workflow-validation">
         {unsaved !== undefined && <span>{unsaved}</span>}
         {editing.unfinished.size > 0 && (
-          <ActionButton onClick={editing.discardInputs}>Discard incomplete JSON</ActionButton>
+          <ActionButton onClick={editing.discardInputs}>Discard incomplete edits</ActionButton>
         )}
         {editing.failure !== undefined && <strong role="alert">{editing.failure}</strong>}
+        {pins.issue !== undefined && <strong role="alert">{pins.issue}</strong>}
         {cancel.state.kind === "refused" && (
           <strong role="alert">{refusedActWords("cancel this run", cancel.state.refusal)}</strong>
         )}
@@ -311,7 +378,9 @@ export function WorkflowEditor(props: {
                   editing.leave?.(true);
                 }}
               >
-                {editing.unfinished.size > 0 ? "Leave without incomplete JSON" : "Leave with draft"}
+                {editing.unfinished.size > 0
+                  ? "Leave without incomplete edits"
+                  : "Leave with draft"}
               </ActionButton>
               <ActionButton
                 tone="primary"

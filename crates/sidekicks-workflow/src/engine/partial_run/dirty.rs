@@ -7,14 +7,10 @@ use std::iter;
 
 use fixedbitset::FixedBitSet;
 use rusqlite::Connection;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::list::UniqueList;
-use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDocumentHashedBody, WorkflowNodeId, WorkflowNodeKindId, WorkflowNodeOnError,
-    WorkflowNodeRetry, WorkflowTriggerInput, WorkflowVersionId,
+    WorkflowDocumentHashedBody, WorkflowNodeId, WorkflowVersionId,
 };
-use sidekicks_contracts::workflow::definition::versions::WorkflowVersionNode;
+use sidekicks_contracts::workflow::definition::versions::run_members;
 
 use super::{PartialRunPlanError, SettledStep};
 use crate::definitions::stored_document::parse_stored_workflow_body;
@@ -65,7 +61,7 @@ pub(super) struct SourceVersion {
 
 /// The nodes of `target_body`, whose run graph is `graph`, that a reused step cannot stand for,
 /// each version of `sources` compared with the target and its marks kept only on the nodes whose
-/// step it ran. A node whose [`RunMembers`] changed is dirty, and one switched on or off also marks
+/// step it ran. A node whose [`run_members`] changed is dirty, and one switched on or off also marks
 /// the nodes it feeds; a node inserted marks the nodes it feeds, and one deleted the nodes it fed
 /// that remain; an added connection marks its destination, and a removed one its destination where
 /// the target still holds it. Tool changes also mark the agents that can call them.
@@ -158,61 +154,4 @@ pub(super) fn dirty_nodes(
         }
     }
     dirty
-}
-
-/// The members of a node that decide what it runs, so a change to one dirties it; a rename, a notes
-/// edit or an `order` change leaves them as they were. Each is read as it behaves, so an absent
-/// member and its default compare equal.
-#[derive(PartialEq)]
-struct RunMembers<'node> {
-    /// Its kind.
-    kind: &'node WorkflowNodeKindId,
-    /// Its kind's version.
-    kind_version: SafeInt<1>,
-    /// Its params, an agent node's provider binding among them.
-    params: &'node JsonRecord,
-    /// Whether it is switched off.
-    is_disabled: bool,
-    /// What its failure does, `stop` where it names none.
-    on_error: WorkflowNodeOnError,
-    /// Its retries; `None` for one try, whether named or not.
-    retry: Option<WorkflowNodeRetry>,
-    /// Whether it runs once, over its first item only.
-    is_executed_once: bool,
-    /// Whether it outputs one empty item where it would output none.
-    always_outputs_data: bool,
-    /// The inputs a trigger declares, empty where it names none; `None` for another node.
-    inputs: Option<&'node [WorkflowTriggerInput]>,
-}
-
-fn run_members(node: &WorkflowVersionNode) -> RunMembers<'_> {
-    macro_rules! run_members_of {
-        ($node:expr, $inputs:expr) => {
-            RunMembers {
-                kind: &$node.kind,
-                kind_version: $node.kind_version,
-                params: &$node.params,
-                is_disabled: $node.disabled == Some(true),
-                on_error: $node.on_error.unwrap_or(WorkflowNodeOnError::Stop),
-                retry: $node.retry.filter(|retry| retry.max_tries.get() > 1),
-                is_executed_once: $node.execute_once == Some(true),
-                always_outputs_data: $node.always_output_data == Some(true),
-                inputs: $inputs,
-            }
-        };
-    }
-    match node {
-        WorkflowVersionNode::Node(node) => run_members_of!(node, None),
-        WorkflowVersionNode::Trigger(trigger) => {
-            run_members_of!(
-                trigger,
-                Some(
-                    trigger
-                        .inputs
-                        .as_ref()
-                        .map_or(&[][..], UniqueList::as_slice)
-                )
-            )
-        }
-    }
 }

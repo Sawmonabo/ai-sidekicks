@@ -1,16 +1,10 @@
 //! A workflow document's content hash and the canonical body it is taken over. Only the hashed
 //! members reach the preimage, so moving a node, pinning data or tagging never changes the hash.
-//! The same hash is taken over the items pinned onto a node.
 
-use serde_json::Value;
 use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, canonicalize_json};
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowContentHash, WorkflowDocumentHashedBody,
 };
-
-/// What every content hash starts with: the hash function's name.
-const CONTENT_HASH_PREFIX: &str = "b3:";
 
 /// A document's hashed body as the canonical JSON a version row stores, and the content hash over
 /// exactly those bytes.
@@ -32,28 +26,8 @@ pub(crate) fn hash_workflow_body(
         canonical_body: std::str::from_utf8(canonical_bytes.as_bytes())
             .expect("RFC 8785 writes UTF-8")
             .to_owned(),
-        content_hash: content_hash_of(canonical_bytes.as_bytes()),
+        content_hash: WorkflowContentHash::from_canonical(&canonical_bytes),
     })
-}
-
-/// Canonicalizes `value` and answers its content hash, so key order never changes the hash and
-/// array order does; refuses what the canonicalizer refuses, such as a value nesting deeper than
-/// its ceiling.
-pub(crate) fn hash_canonical_json(
-    value: &Value,
-) -> Result<WorkflowContentHash, CanonicalizationRefusal> {
-    Ok(content_hash_of(canonicalize_json(value)?.as_bytes()))
-}
-
-// `b3:` and the 64 lowercase hex digits of BLAKE3 over `canonical_bytes`.
-fn content_hash_of(canonical_bytes: &[u8]) -> WorkflowContentHash {
-    let content_hash = format!(
-        "{CONTENT_HASH_PREFIX}{}",
-        blake3::hash(canonical_bytes).to_hex()
-    );
-    WorkflowContentHash(
-        NonEmptyText::new(content_hash).expect("a content hash starts with its prefix"),
-    )
 }
 
 #[cfg(test)]

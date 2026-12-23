@@ -1,33 +1,71 @@
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type { WorkflowDraftDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type {
+  WorkflowLeafParamSpec,
   WorkflowNodeKindSpec,
   WorkflowParamSpec,
 } from "@ai-sidekicks/contracts/workflow/kind";
 import { kindOf } from "../canvas/kinds.js";
 
+/** Resolve the selected provider against this agent alone, including a team member's own setup. */
+export function agentChoice(
+  agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined,
+  field: WorkflowLeafParamSpec,
+  params: Params,
+) {
+  const value = params[field.id];
+  const selected = typeof value === "string" ? agents?.get(value) : undefined;
+  const binding = (params["binding"] ?? {}) as Params;
+  const general = field.required !== true && value === undefined && params["binding"] !== undefined;
+  const defaults = selected?.bindings.default;
+  const providerName = binding["providerName"] ?? defaults?.providerName;
+  const saved =
+    providerName === undefined
+      ? undefined
+      : defaults?.providerName === providerName
+        ? defaults
+        : selected?.bindings.overrides.find((row) => row.providerName === providerName);
+  const issue =
+    selected === undefined && !general
+      ? "Choose a sidekick."
+      : providerName === undefined
+        ? "Choose a provider."
+        : selected !== undefined && saved === undefined && !binding["modelId"]
+          ? "Choose a model for this provider."
+          : undefined;
+  return { selected, binding, general, providerName, saved, issue };
+}
+
 /** Clear missing choices only in the editor. The stored version stays intact until Save. */
 export function clearMissingAgents(
   document: WorkflowDraftDocument,
   kinds: WorkflowNodeKindSpec[],
-  names: ReadonlyMap<string, string>,
-): WorkflowDraftDocument {
-  function prune(params: Params, fields: WorkflowParamSpec[]): Params {
+  agents: ReadonlyMap<string, AgentDefinitionListEntry>,
+): { document: WorkflowDraftDocument; issues: string[] } {
+  const issues: string[] = [];
+  function prune(params: Params, fields: WorkflowParamSpec[], name: string): Params {
     let result = params;
     for (const field of fields) {
       const value = params[field.id];
-      if (field.type === "agent" && typeof value === "string" && !names.has(value)) {
-        result = { ...result };
-        delete result[field.id];
-        delete result["binding"];
+      if (field.type === "agent") {
+        const { selected, issue } = agentChoice(agents, field, params);
+        if (issue !== undefined) issues.push(`${name} · ${issue}`);
+        if (typeof value === "string" && selected === undefined) {
+          result = { ...result };
+          delete result[field.id];
+          delete result["binding"];
+        }
       }
       if (field.type !== "collection" || value === undefined) continue;
       if (Array.isArray(value)) {
         const rows = value as Params[];
-        const changed = rows.map((row) => prune(row, field.fields));
+        const changed = rows.map((row, index) =>
+          prune(row, field.fields, `${name} · ${index + 1}`),
+        );
         if (changed.some((entry, index) => entry !== rows[index]))
           result = { ...result, [field.id]: changed };
       } else if (value !== null && typeof value === "object") {
-        const next = prune(value as Params, field.fields);
+        const next = prune(value as Params, field.fields, name);
         if (next !== value) result = { ...result, [field.id]: next };
       }
     }
@@ -36,12 +74,15 @@ export function clearMissingAgents(
   const nodes = document.nodes.map((node) => {
     const spec = kindOf(kinds, node);
     if (spec === undefined || spec.category !== "agent") return node;
-    const params = prune(node.params, spec.params);
+    const params = prune(node.params, spec.params, node.name);
     return params === node.params ? node : { ...node, params };
   });
-  return nodes.every((node, index) => node === document.nodes[index])
-    ? document
-    : { ...document, nodes };
+  return {
+    document: nodes.every((node, index) => node === document.nodes[index])
+      ? document
+      : { ...document, nodes },
+    issues,
+  };
 }
 
 type Params = Record<string, unknown>;

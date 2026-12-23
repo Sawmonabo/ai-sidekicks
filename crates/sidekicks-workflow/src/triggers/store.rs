@@ -8,6 +8,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::workflow::definition::content_hash::hash_canonical_json;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowName, WorkflowTriggerNode, WorkflowVersionId,
 };
@@ -21,7 +22,6 @@ use sidekicks_store::database::stored_column::{closed_word, optional_text_column
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use super::TriggerServices;
-use crate::definitions::content_hash::hash_canonical_json;
 use crate::engine::ports::PortError;
 
 const DEFINITION_SQL: &str = "

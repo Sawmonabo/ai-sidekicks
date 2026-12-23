@@ -26,7 +26,7 @@ import { RepositoryField } from "#renderer/components/RepositoryField/Repository
 export interface PartialExecution {
   readonly nodeId: WorkflowNodeId;
   readonly scope: WorkflowNodeExecuteScope;
-  readonly dirtyNodeIds: WorkflowNodeId[];
+  readonly dirtyNodeIds?: WorkflowNodeId[];
 }
 
 /** Ask for inputs before starting a saved version. Library rows read the document only on demand. */

@@ -10,6 +10,7 @@ use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::methods;
 use crate::project::ProjectId;
+use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use crate::provider::driver::commands::ProviderCommandListResponse;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -39,13 +40,21 @@ ts_constants! {
 }
 
 /// The lead's destination and optional model pick. An existing session supplies the folder and
-/// bound account. For a draft the provider resolves the person's settings on its current account.
+/// bound account. A draft uses the named account or the provider's current account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ProviderLeadReadRequest {
     /// The provider the picker is reading.
     pub provider: ProviderId,
+    /// The account chosen for a draft, absent to follow the current account. A session uses its own.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderAccountId")]
+    pub provider_account_id: Option<ProviderAccountId>,
     /// The session whose current lead is being read, absent for a draft.
     #[serde(
         default,

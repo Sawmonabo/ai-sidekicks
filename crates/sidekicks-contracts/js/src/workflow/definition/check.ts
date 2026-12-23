@@ -7,10 +7,13 @@
 // no known state, so a new instance is started from the kept module before the trap is thrown on.
 
 import type {
+  WorkflowContentHash,
   WorkflowDraftDocument,
   WorkflowLayout,
   WorkflowNode,
+  WorkflowTriggerNode,
 } from "../../generated/workflow/definition/document.js";
+import type { WorkflowPinnedItem } from "../../generated/workflow/definition/item.js";
 import type {
   WorkflowConnectionCheckInput,
   WorkflowDefinitionFinding,
@@ -49,6 +52,21 @@ export function provideWorkflowCheckModule(module: WebAssembly.Module): void {
 /** Whether the checks hold their module, so they answer. */
 export function isWorkflowCheckModuleProvided(): boolean {
   return isProvided;
+}
+
+/** Whether two nodes have the same settings for reusing a step's data in a partial run. */
+export function hasSameWorkflowExecution(
+  before: WorkflowTriggerNode,
+  after: WorkflowTriggerNode,
+): boolean {
+  return callModule(() =>
+    workflowCheckModule.same_workflow_execution_json(JSON.stringify([before, after])),
+  );
+}
+
+/** The content hash the engine records when a step outputs these pinned items. */
+export function workflowPinHash(items: readonly WorkflowPinnedItem[]): WorkflowContentHash {
+  return callModule(() => workflowCheckModule.workflow_pin_hash_json(JSON.stringify(items)));
 }
 
 /** Calls `listener` once the module arrives; the returned function stops it. */

@@ -6,6 +6,7 @@
 pub mod builder;
 #[cfg(feature = "workflow-check-wasm")]
 pub mod check;
+pub mod content_hash;
 pub mod document;
 pub mod events;
 pub mod expression_template;

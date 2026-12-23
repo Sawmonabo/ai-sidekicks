@@ -121,7 +121,7 @@ export function DefinitionSettings(props: {
       <ActionButton
         disabled={document.trigger === undefined}
         onClick={() => {
-          editing.select(document.trigger?.id);
+          if (document.trigger !== undefined) editing.select([document.trigger.id]);
         }}
       >
         Schedule ·{" "}

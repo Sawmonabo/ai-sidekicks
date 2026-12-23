@@ -1,117 +1,153 @@
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { useEffect } from "react";
+import type { ProjectId } from "@ai-sidekicks/contracts/project";
+import type { ProviderLeadReadRequest } from "@ai-sidekicks/contracts/provider/driver/methods";
 import type { WorkflowLeafParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { AxisCombobox } from "#renderer/components/AxisField/AxisCombobox.js";
+import { Chip } from "#renderer/components/Chip/Chip.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { BILLING_MODE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import {
+  modelForBinding,
   modelKeyOf,
   modelLabel,
   modelsFor,
+  outputSpeedLevelsFor,
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
-import { useEffect } from "react";
-import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { useBindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
-import { ActionButton } from "../../components/ActionButton.js";
+import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
+import { createLeadRead } from "#renderer/services/provider-models/lead.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { reviewedUnavailableWords } from "../../words.js";
+import { agentChoice } from "../agents.js";
 import type { Inspection } from "./context.js";
 
-/** Keep only the axes changed on this step. Every other axis follows its sidekick. */
+/** Keep only the rows changed on this step. Every other row follows its sidekick. */
 export function AgentField(props: {
   readonly inspection: Inspection;
   readonly field: WorkflowLeafParamSpec;
   readonly params: Record<string, unknown>;
-  readonly value: unknown;
-  readonly update: (params: Record<string, unknown>) => void;
+  readonly reading: BindingCatalog;
+  readonly update: (params: Record<string, unknown>, key?: string) => void;
 }): React.JSX.Element {
-  const { registry } = props.inspection.editing;
-  const reading = useBindingCatalog();
+  const { registry, agents } = props.inspection.editing;
+  const { field, params, reading } = props;
   const { catalog, sections } = reading;
-  const choices =
-    registry.state.status === "served"
-      ? registry.state.definitions.filter((agent) => !agent.orphaned)
-      : [];
-  const selected = choices.find((row) => row.definitionId === props.value);
-  const { binding: raw, ...other } = props.params;
-  const binding = (raw ?? {}) as Record<string, unknown>;
-  const defaults = selected?.bindings.default;
-  const general = props.field.required !== true;
+  const { selected, binding, general, providerName, saved, issue } = agentChoice(
+    agents,
+    field,
+    params,
+  );
   const initialProvider = sections.find((section) =>
     reading.accounts?.some(
       (account) => account.provider === section.provider && account.isDefault === true,
     ),
   )?.provider;
-  const prefill =
-    general && props.value === undefined && binding["providerName"] === undefined
-      ? initialProvider
-      : undefined;
-  const latest = useLatestRef(props);
+  const defaultProvider = general ? initialProvider : selected?.bindings.default.providerName;
+  const prefill = general && providerName === undefined ? initialProvider : undefined;
+  const latest = useLatestRef({ params, binding, update: props.update });
   useEffect(() => {
     if (prefill === undefined) return;
-    const { params, update } = latest.current;
-    update({
-      ...params,
-      binding: {
-        ...(params["binding"] as Record<string, unknown> | undefined),
-        providerName: prefill,
-      },
-    });
+    const { params, binding, update } = latest.current;
+    update({ ...params, binding: { ...binding, providerName: prefill } }, "placement");
   }, [latest, prefill]);
-  const provider = sections.find(
-    (row) => row.provider === (binding["providerName"] ?? defaults?.providerName),
-  );
-  const saved =
-    selected?.bindings.overrides.find((row) => row.providerName === provider?.provider) ??
-    (defaults?.providerName === provider?.provider ? defaults : undefined);
-  function resolved(axis: "modelId" | "largerWindow" | "effort" | "providerAccountId"): unknown {
-    return Object.hasOwn(binding, axis) ? binding[axis] : saved?.[axis];
-  }
-  const models = catalog === undefined ? [] : modelsFor(catalog, provider?.provider);
+  const section = sections.find((section) => section.provider === providerName);
+  const provider = section?.provider;
+  const report = catalog?.models.providers.find((row) => row.providerName === provider);
+  const models = catalog === undefined ? [] : modelsFor(catalog, provider);
   const ids =
     provider === undefined
       ? []
-      : models.map((model) => modelKeyOf(provider.provider, model.id, model.largerWindow));
-  const chosen = models.findIndex((model) =>
-    resolved("modelId") === undefined
-      ? model.isDefault
-      : model.id === resolved("modelId") &&
-        model.largerWindow === Boolean(resolved("largerWindow")),
-  );
-  const levels = models[chosen]?.effortLevels;
-  const defaultModel = models.find((model) => model.isDefault);
-  const accounts = reading.accounts?.filter((row) => row.provider === provider?.provider) ?? [];
-  function bind(patch: Record<string, unknown>, reset = false): void {
-    const changed = reset ? patch : { ...binding, ...patch };
+      : models.map((model) => modelKeyOf(provider, model.id, model.largerWindow));
+  const inherited = general
+    ? models.find((model) => model.isDefault)
+    : modelForBinding(catalog, provider, saved?.modelId, saved?.largerWindow);
+  const changedModel = Object.hasOwn(binding, "modelId") || Object.hasOwn(binding, "largerWindow");
+  const modelId = binding["modelId"] ?? saved?.modelId;
+  const windowSize = Object.hasOwn(binding, "largerWindow")
+    ? binding["largerWindow"]
+    : saved?.largerWindow;
+  const model = changedModel
+    ? modelForBinding(
+        catalog,
+        provider,
+        typeof modelId === "string" ? modelId : inherited?.id,
+        typeof windowSize === "number" ? windowSize : undefined,
+      )
+    : inherited;
+  const levels = model?.effortLevels;
+  const speeds =
+    catalog === undefined || model === undefined
+      ? undefined
+      : outputSpeedLevelsFor(catalog, sections, provider, {
+          modelId: model.id,
+          largerWindow: model.largerWindow,
+        });
+  const accounts = reading.accounts?.filter((row) => row.provider === provider) ?? [];
+  const { binding: _binding, ...other } = params;
+  function bind(patch: Record<string, unknown>, replace = false): void {
+    const changed = replace ? patch : { ...binding, ...patch };
     const overrides = Object.fromEntries(
-      Object.entries(changed).filter(
-        ([name, value]) =>
-          value !== undefined &&
-          (name === "providerName"
-            ? value !== defaults?.providerName
-            : value !==
-              ((saved as Record<string, unknown> | undefined)?.[name] ??
-                (name === "modelId" ? defaultModel?.id : null))),
-      ),
+      Object.entries(changed).filter(([, value]) => value !== undefined),
     );
-    props.update(Object.keys(overrides).length > 0 ? { ...other, binding: overrides } : other);
+    props.update(
+      general || Object.keys(overrides).length > 0 ? { ...other, binding: overrides } : other,
+    );
   }
-  const input = typeof props.value === "string" ? props.value : "";
+  function chooseProvider(name: string | undefined): void {
+    if (name === providerName) return;
+    // Account ids, model rows and options belong to the old provider.
+    bind({ providerName: !general && name === defaultProvider ? undefined : name }, true);
+  }
+  function axis(key: NullableAxis) {
+    const edited = Object.hasOwn(binding, key);
+    const value = edited ? binding[key] : saved?.[key];
+    return {
+      value: typeof value === "string" ? value : "",
+      onReset: edited ? () => bind({ [key]: undefined }) : undefined,
+      onValueChange: (next: string | undefined) => {
+        if (next === undefined) return;
+        // A present null clears a saved choice. An absent key inherits it.
+        const choice = next || null;
+        bind({ [key]: choice === (saved?.[key] ?? null) ? undefined : choice });
+      },
+    };
+  }
+  const choice = general ? "" : selected?.definitionId;
+  const options = [...(field.required === true ? [] : [""]), ...(agents?.keys() ?? [])];
+  const ready = general || selected !== undefined;
+  const account = axis("providerAccountId");
+  const payer = accounts.find((row) =>
+    account.value === "" ? row.isDefault : row.accountId === account.value,
+  );
+  const project = props.inspection.editing.document.trigger?.params["project"];
   return (
     <fieldset>
-      <legend>{props.field.label}</legend>
+      <legend>{field.label}</legend>
       <AxisCombobox
-        label="Sidekick"
-        options={[...(general ? [""] : []), ...choices.map((agent) => agent.definitionId)]}
-        value={input === "" && !general ? undefined : input}
-        labelOf={(id) =>
-          id === ""
-            ? "General"
-            : (choices.find((agent) => agent.definitionId === id)?.name ?? "Missing sidekick")
-        }
+        label="Run as"
+        options={options}
+        value={choice}
+        labelOf={(id) => (id === "" ? "General" : (agents?.get(id)?.name ?? "Missing sidekick"))}
+        renderOption={(id) => {
+          const definition = agents?.get(id);
+          return (
+            <span className="meridian-agent-identity">
+              <AgentMark definition={definition} />
+              {definition?.name ?? "General"}
+            </span>
+          );
+        }}
         onValueChange={(id) => {
+          if (id === undefined || id === choice) return;
           const changed = { ...other };
-          delete changed[props.field.id];
-          if (id) changed[props.field.id] = id;
-          else if (general && initialProvider !== undefined)
-            changed["binding"] = { providerName: initialProvider };
+          delete changed[field.id];
+          if (id !== "") changed[field.id] = id;
+          else
+            changed["binding"] =
+              initialProvider === undefined ? {} : { providerName: initialProvider };
           props.update(changed);
         }}
       />
@@ -121,64 +157,134 @@ export function AgentField(props: {
           <TryAgainButton onPress={registry.readAgain} />
         </p>
       )}
-      {input !== "" && selected === undefined && registry.state.status === "served" && (
-        <p role="alert">This sidekick is missing. Choose another sidekick.</p>
-      )}
-      <AxisCombobox
-        label="Provider"
-        options={sections.map((section) => section.provider)}
-        value={provider?.provider}
-        labelOf={(id) => sections.find((row) => row.provider === id)?.name ?? id}
-        isOverridden={binding["providerName"] !== undefined}
-        onValueChange={(providerName) => {
-          bind({ providerName }, true);
-        }}
-      />
-      <AxisCombobox
-        label="Model"
-        options={ids}
-        value={ids[chosen]}
-        isOverridden={binding["modelId"] !== undefined}
-        labelOf={(id) => {
-          const row = models[ids.indexOf(id)];
-          return row === undefined ? id : modelLabel(row);
-        }}
-        onValueChange={(id) => {
-          const model = id === undefined ? undefined : models[ids.indexOf(id)];
-          bind({
-            modelId: model?.id,
-            largerWindow: model?.largerWindow ? model.contextWindow : null,
-            effort: undefined,
-          });
-        }}
-      />
-      {levels !== undefined && levels.length > 0 && (
+      {issue !== undefined && registry.state.status === "served" && <small>{issue}</small>}
+      {ready && (
         <AxisCombobox
-          label="Effort"
-          options={["", ...levels]}
-          labelOf={(value) => (value === "" ? "Default" : effortWord(value))}
-          value={String(resolved("effort") ?? "")}
-          isOverridden={binding["effort"] !== undefined}
-          onValueChange={(effort) => {
-            bind({ effort: effort || null });
-          }}
-        />
-      )}
-      {provider !== undefined && (
-        <AxisCombobox
-          label="Account"
-          options={["", ...accounts.map((row) => row.accountId)]}
-          value={String(resolved("providerAccountId") ?? "")}
-          isOverridden={binding["providerAccountId"] !== undefined}
-          labelOf={(id) =>
-            id === ""
-              ? "Default"
-              : (accounts.find((row) => row.accountId === id)?.label ?? "Removed account")
+          label="Provider"
+          options={sections.map((section) => section.provider)}
+          value={provider}
+          labelOf={(id) => sections.find((row) => row.provider === id)?.name ?? id}
+          onReset={
+            binding["providerName"] !== undefined && providerName !== defaultProvider
+              ? () => chooseProvider(defaultProvider)
+              : undefined
           }
-          onValueChange={(account) => {
-            bind({ providerAccountId: account || null });
+          onValueChange={(name) => {
+            if (name !== undefined) chooseProvider(name);
           }}
         />
+      )}
+      {ready && provider !== undefined && (
+        <>
+          {report?.failure !== undefined ? (
+            <p role="alert">
+              Couldn’t load models. <TryAgainButton onPress={reading.retryModels} />
+            </p>
+          ) : (
+            <div className="meridian-workflow-line">
+              <AxisCombobox
+                label="Model"
+                options={ids}
+                value={
+                  model === undefined
+                    ? undefined
+                    : modelKeyOf(provider, model.id, model.largerWindow)
+                }
+                onReset={
+                  changedModel
+                    ? () => bind({ modelId: undefined, largerWindow: undefined })
+                    : undefined
+                }
+                labelOf={(id) => {
+                  const row = models[ids.indexOf(id)];
+                  return row === undefined ? "" : modelLabel(row);
+                }}
+                advisory={
+                  model === undefined && typeof modelId === "string"
+                    ? `Stored model · ${modelId}`
+                    : undefined
+                }
+                onValueChange={(id) => {
+                  const row = id === undefined ? undefined : models[ids.indexOf(id)];
+                  if (row === undefined || row === model) return;
+                  const larger = row.largerWindow ? row.contextWindow : undefined;
+                  bind({
+                    modelId: row === inherited ? undefined : row.id,
+                    largerWindow:
+                      row === inherited
+                        ? undefined
+                        : (larger ?? (saved?.largerWindow === undefined ? undefined : null)),
+                  });
+                }}
+              />
+              {catalog !== undefined && models.length === 0 && <small>No models available</small>}
+              {speeds !== undefined && speeds.length > 0 && (
+                <AxisCombobox
+                  label="Output speed"
+                  options={["", ...speeds]}
+                  labelOf={(value) => value || "Default"}
+                  {...axis("outputSpeed")}
+                />
+              )}
+            </div>
+          )}
+          {levels !== undefined && levels.length > 0 && (
+            <AxisCombobox
+              label="Effort"
+              options={["", ...levels]}
+              labelOf={(value) => (value === "" ? "Not set" : effortWord(value))}
+              {...axis("effort")}
+            />
+          )}
+          {reading.accounts !== undefined && (
+            <AxisCombobox
+              label="Account"
+              options={["", ...accounts.map((row) => row.accountId)]}
+              {...account}
+              advisory={
+                account.value !== "" && payer === undefined
+                  ? "This account is no longer available."
+                  : undefined
+              }
+              labelOf={(id) =>
+                id === ""
+                  ? "Default"
+                  : (accounts.find((row) => row.accountId === id)?.label ?? "Removed account")
+              }
+              renderOption={(id) => {
+                const row = accounts.find((row) => row.accountId === id);
+                if (row === undefined) return "Default";
+                return (
+                  <span className="meridian-workflow-line">
+                    {row.label}
+                    <Chip label={BILLING_MODE_WORDS[row.billingMode]} />
+                    {row.isDefault && <Chip label="Default" tone="accent" glyph="check" />}
+                  </span>
+                );
+              }}
+            />
+          )}
+          {props.inspection.editing.saved?.permissionLevel === "reviewed" &&
+            section !== undefined &&
+            model !== undefined &&
+            payer !== undefined && (
+              <ReviewedAvailability
+                inspection={props.inspection}
+                name={section.name}
+                request={{
+                  provider,
+                  providerAccountId: payer.accountId,
+                  modelId: model.id,
+                  ...(model.largerWindow && model.contextWindow !== undefined
+                    ? { largerWindow: model.contextWindow }
+                    : {}),
+                  ...(typeof project === "string" && project !== "" && !project.startsWith("=")
+                    ? { projectId: project as ProjectId }
+                    : {}),
+                }}
+              />
+            )}
+        </>
       )}
       {reading.accountError !== undefined && (
         <p role="alert">
@@ -192,19 +298,31 @@ export function AgentField(props: {
           <TryAgainButton onPress={reading.retryModels} />
         </p>
       )}
-      {raw !== undefined && (
-        <ActionButton
-          onClick={() => {
-            props.update(
-              props.value === undefined && general && initialProvider !== undefined
-                ? { ...other, binding: { providerName: initialProvider } }
-                : other,
-            );
-          }}
-        >
-          Reset overrides
-        </ActionButton>
-      )}
     </fieldset>
   );
+}
+
+type NullableAxis = "effort" | "providerAccountId" | "outputSpeed";
+
+function ReviewedAvailability(props: {
+  readonly inspection: Inspection;
+  readonly request: ProviderLeadReadRequest;
+  readonly name: string;
+}): React.JSX.Element | null {
+  const { bridge, clock } = props.inspection.location.sources;
+  const { state, read } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    bridge,
+    JSON.stringify(props.request),
+    () => createLeadRead(bridge, clock, props.request),
+  );
+  if (state.kind === "failed")
+    return (
+      <p role="alert">
+        {refusedActWords("check the available permission levels", state.refusal)}
+        <TryAgainButton onPress={() => read.refresh("user-request")} />
+      </p>
+    );
+  if (state.kind !== "loaded" || state.value.modes.includes("reviewed")) return null;
+  return <small>{reviewedUnavailableWords(props.name)}. This step will use Ask.</small>;
 }

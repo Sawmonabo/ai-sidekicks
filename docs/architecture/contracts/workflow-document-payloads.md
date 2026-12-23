@@ -233,6 +233,10 @@ interface WorkflowStep {
   attempt: number;
   executionIndex: number;
   source: Array<{ nodeId: WorkflowNodeId; outputIndex: number; executionIndex: number } | null>;
+  // A reused output keeps the version that computed it. Other steps use the run's pinned version.
+  reusedVersionId?: WorkflowVersionId;
+  // The content hash of the pinned items this step or its source actually returned.
+  pinHash?: string;
   // The step status list, the values of Spec-015 §Execution semantics. `waiting` is a step waiting
   // on a person, a chain's question or a spent provider account; `waitingMemory` is a step the
   // engine's memory gate holds before it starts, which starts itself when memory frees up and is

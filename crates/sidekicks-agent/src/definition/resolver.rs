@@ -111,14 +111,31 @@ pub(super) async fn resolve_binding(
             provider_account_id: Some(account.clone()),
         })
         .await?;
+    let (model_id, default_window) = match requested_model {
+        Some(model) => (model, None),
+        None => {
+            let row = read_default_model(&provider_name, &models)?;
+            (
+                row.id.clone(),
+                if row.larger_window {
+                    row.context_window
+                } else {
+                    None
+                },
+            )
+        }
+    };
     let larger_window = request
         .larger_window
-        .unwrap_or_else(|| saved.and_then(|row| row.larger_window));
-    let model_id = match requested_model {
-        Some(model) => model,
-        None => read_default_model(&provider_name, &models)?.id.clone(),
-    };
-    if find_provider_model_row(&models, model_id.as_str(), larger_window.is_some()).is_none() {
+        .unwrap_or_else(|| saved.and_then(|row| row.larger_window).or(default_window));
+    // Some providers give a larger window its own model id and publish no token count.
+    let row = find_provider_model_row(&models, model_id.as_str(), larger_window.is_some()).or_else(
+        || {
+            find_provider_model_row(&models, model_id.as_str(), true)
+                .filter(|row| row.context_window.is_none())
+        },
+    );
+    if row.is_none() {
         return Err(AgentResolutionError::Refused(
             WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
                 definition_id,

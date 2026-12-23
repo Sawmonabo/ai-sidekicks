@@ -2,6 +2,7 @@ import { workflowHandlePlacement } from "../../canvas/handles.js";
 import { useEffect, useState } from "react";
 import { Handle, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
 import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type {
   WorkflowToolBinding,
   WorkflowTriggerNode,
@@ -23,7 +24,7 @@ export type StepBox = Node<
     readonly kind: WorkflowNodeKindSpec | undefined;
     readonly handles: WorkflowNodeHandles | undefined;
     readonly view: RunGraphNodeView | undefined;
-    readonly agentNames: ReadonlyMap<string, string> | undefined;
+    readonly agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined;
     readonly callbackTools: readonly CallbackToolEntry[] | undefined;
     readonly stale: boolean;
     readonly pinned: boolean;
@@ -55,8 +56,8 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
     if (param.type === "agent")
       return [
         typeof value === "string"
-          ? data.agentNames?.get(value)
-          : param.required === true
+          ? data.agents?.get(value)?.name
+          : param.required === true || node.params["binding"] === undefined
             ? "Choose a sidekick"
             : "General",
       ];

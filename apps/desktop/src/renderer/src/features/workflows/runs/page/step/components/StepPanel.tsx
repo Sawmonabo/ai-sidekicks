@@ -49,6 +49,7 @@ import type { StepPayloadView } from "./StepPayload.js";
 import { StepPayloadTab } from "./StepPayloadTab.js";
 import { StepRecordTab } from "./StepRecordTab.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
+import { StepPermission } from "#renderer/features/workflows/components/StepPermission.js";
 
 /** One of the step panel's tabs. */
 type StepTab = (typeof WORKFLOW_STEP_TABS)[number];
@@ -173,6 +174,9 @@ function StepBody(
       {step.status === "stopped" ? (
         <p className="meridian-workflow-step__note">{restartLabel(kind)}</p>
       ) : null}
+      {step.permissionLevel !== undefined && (
+        <StepPermission step={step} document={props.document} />
+      )}
       {sources.map((source, index) => (
         <p key={index} className="meridian-workflow-step__note">
           <FigureSentence parts={source} />

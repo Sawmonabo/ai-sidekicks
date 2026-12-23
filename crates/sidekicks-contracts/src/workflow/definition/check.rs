@@ -11,7 +11,10 @@ use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::wire::record::JsonRecord;
-use crate::workflow::definition::document::{WorkflowNode, WorkflowNodeOnError};
+use crate::workflow::definition::content_hash::hash_canonical_json;
+use crate::workflow::definition::document::{
+    WorkflowNode, WorkflowNodeOnError, WorkflowTriggerNode,
+};
 use crate::workflow::definition::layout::{WorkflowDrawing, node_box_size};
 use crate::workflow::definition::params::{
     WorkflowConditionCheckInput, WorkflowNodeParamsCheckInput, check_workflow_node_params,
@@ -21,7 +24,23 @@ use crate::workflow::definition::refusals::{
     WorkflowConnectionCheckInput, WorkflowGraphCheckInput, check_workflow_connection,
     check_workflow_graph,
 };
+use crate::workflow::definition::versions::{WorkflowVersionNode, run_members};
 use crate::workflow::kind::WorkflowNodeKindSpec;
+
+/// Compares two nodes by the partial run's rules, including any declared trigger inputs.
+#[wasm_bindgen]
+pub fn same_workflow_execution_json(input: &str) -> Result<bool, JsError> {
+    let nodes: [WorkflowTriggerNode; 2] = serde_json::from_str(input)?;
+    let [before, after] = nodes.map(WorkflowVersionNode::Trigger);
+    Ok(run_members(&before) == run_members(&after))
+}
+
+/// The content hash a manual run records on a step that returns its pin.
+#[wasm_bindgen]
+pub fn workflow_pin_hash_json(input: &str) -> Result<String, JsError> {
+    let hash = hash_canonical_json(&serde_json::from_str(input)?)?;
+    Ok(hash.0.as_str().to_owned())
+}
 
 /// The width and height of a node in canvas units.
 #[wasm_bindgen]

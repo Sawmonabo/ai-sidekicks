@@ -9,6 +9,7 @@ use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::workflow::definition::content_hash::hash_canonical_json;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::run::step::record::{
@@ -18,7 +19,6 @@ use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
 
 use super::WorkflowRunStartError;
 use super::stored_payloads::StartPayloads;
-use crate::definitions::content_hash::hash_canonical_json;
 use crate::definitions::stored_document::parse_stored_pin_data;
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::tick::RunPin;

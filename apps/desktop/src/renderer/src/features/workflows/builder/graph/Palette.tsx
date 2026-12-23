@@ -35,6 +35,12 @@ export function Palette(props: {
         aria-label="Find a node"
         placeholder="Find a node"
         value={query}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && query !== "") {
+            event.preventDefault();
+            setQuery("");
+          }
+        }}
         onChange={(event) => {
           setQuery(event.target.value);
         }}

@@ -17,14 +17,16 @@ export interface AxisComboboxProps {
   readonly options: readonly string[] | undefined;
   /** The words for a choice when its stored value is an id or a provider spelling. */
   readonly labelOf?: (value: string) => string;
+  /** An option can include identifying details beyond its searchable name. */
+  readonly renderOption?: (value: string) => React.ReactNode;
   readonly value: string | undefined;
   readonly onValueChange: (value: string | undefined) => void;
   /** Where popups portal. The frame's overlay root; `undefined` is its own window's body. */
   readonly overlayContainer?: HTMLElement | null | undefined;
   /** Shown under the control, for an advisory the caller wants beside the field. */
   readonly advisory?: string | undefined;
-  /** Marks the field as carrying a caller edit over a definition's value. */
-  readonly isOverridden?: boolean | undefined;
+  /** Remove just this override and return to the inherited value. */
+  readonly onReset?: (() => void) | undefined;
 }
 
 /** A provider axis as a combobox; renders nothing when the vocabulary is absent or empty. */
@@ -35,23 +37,34 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
   }
   const labelOf = props.labelOf ?? ((value: string) => value);
   return (
-    <label className="meridian-axis-field meridian-form__field">
+    <div className="meridian-axis-field meridian-form__field">
       <span className="meridian-form__label">
         {props.label}
-        {props.isOverridden === true ? (
-          <span className="meridian-axis-field__overridden meridian-form__label-note">
-            {" "}
-            overridden
-          </span>
-        ) : null}
+        {props.onReset !== undefined && (
+          <>
+            <span className="meridian-axis-field__overridden meridian-form__label-note">you</span>
+            <button
+              className="meridian-axis-field__clear"
+              type="button"
+              aria-label={`Reset ${props.label.toLowerCase()}`}
+              onClick={props.onReset}
+            >
+              Reset
+            </button>
+          </>
+        )}
       </span>
       <Combobox.Root
+        autoHighlight
         items={options as string[]}
         value={props.value ?? null}
         itemToStringLabel={labelOf}
         onValueChange={(next: string | null) => props.onValueChange(next ?? undefined)}
       >
-        <Combobox.Trigger className="meridian-axis-field__trigger meridian-form__input">
+        <Combobox.Trigger
+          className="meridian-axis-field__trigger meridian-form__input"
+          aria-label={props.label}
+        >
           <Combobox.Value />
         </Combobox.Trigger>
         {/* The primitive's anchored part keeps this list in the window's airspace; a field
@@ -66,17 +79,17 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
           />
           <Combobox.Empty className="meridian-axis-field__empty">No value matches</Combobox.Empty>
           <Combobox.List className="meridian-axis-field__list">
-            {options.map((option) => (
+            {(option: string) => (
               <Combobox.Item key={option} value={option} className="meridian-axis-field__option">
-                {labelOf(option)}
+                {props.renderOption?.(option) ?? labelOf(option)}
               </Combobox.Item>
-            ))}
+            )}
           </Combobox.List>
         </OverlayComboboxPopup>
       </Combobox.Root>
       {props.advisory === undefined ? null : (
         <span className="meridian-axis-field__advisory">{props.advisory}</span>
       )}
-    </label>
+    </div>
   );
 }

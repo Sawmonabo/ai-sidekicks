@@ -3,13 +3,18 @@ import type {
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { ActionButton } from "../../components/ActionButton.js";
+import type { WorkflowEditing } from "../hooks/useEditing.js";
+import { inspectorInput } from "./context.js";
 
 /** Declare the fields a manual start asks for, including their initial values. */
 export function TriggerInputs(props: {
   readonly node: WorkflowTriggerNode;
+  readonly editing: WorkflowEditing;
   readonly change: (node: WorkflowTriggerNode) => void;
 }): React.JSX.Element {
   const inputs = props.node.inputs ?? [];
+  const { editing } = props;
+  const path = `${props.node.id}/inputs`;
   function update(index: number, row: WorkflowTriggerInput): void {
     props.change({ ...props.node, inputs: inputs.map((input, i) => (i === index ? row : input)) });
   }
@@ -21,11 +26,17 @@ export function TriggerInputs(props: {
           <label>
             Name
             <input
-              value={field.name}
-              onChange={(event) => {
-                update(index, { ...field, name: event.target.value });
-              }}
+              {...inspectorInput(
+                editing,
+                `${path}/${index}/name`,
+                field.name,
+                (name) => update(index, { ...field, name }),
+                (name) => !inputs.some((item, i) => i !== index && item.name === name),
+              )}
             />
+            {editing.unfinished.has(`${path}/${index}/name`) && (
+              <small>Give each input a unique name.</small>
+            )}
           </label>
           <label>
             Type
@@ -33,6 +44,7 @@ export function TriggerInputs(props: {
               value={field.type}
               onChange={(event) => {
                 const type = event.target.value as WorkflowTriggerInput["type"];
+                editing.holdInput(`${path}/${index}/options`, undefined);
                 const shared = { name: field.name, required: field.required === true };
                 update(
                   index,
@@ -54,16 +66,21 @@ export function TriggerInputs(props: {
             <label>
               Choices, one per line
               <textarea
-                value={field.options.join("\n")}
-                onChange={(event) => {
-                  const [first = "", ...others] = event.target.value.split("\n");
-                  const options: [string, ...string[]] = [first, ...others];
-                  update(index, {
-                    ...field,
-                    options,
-                    default: options.includes(field.default) ? field.default : first,
-                  });
-                }}
+                {...inspectorInput(
+                  editing,
+                  `${path}/${index}/options`,
+                  field.options.join("\n"),
+                  (text) => {
+                    const [first = "", ...others] = text.split("\n");
+                    const options: [string, ...string[]] = [first, ...others];
+                    update(index, {
+                      ...field,
+                      options,
+                      default: options.includes(field.default) ? field.default : first,
+                    });
+                  },
+                  (text) => text.split("\n").every((word) => word.trim() !== ""),
+                )}
               />
             </label>
           )}
@@ -108,6 +125,7 @@ export function TriggerInputs(props: {
             Required
           </label>
           <ActionButton
+            disabled={editing.unfinished.size > 0}
             onClick={() => {
               props.change({ ...props.node, inputs: inputs.filter((_, i) => i !== index) });
             }}
@@ -118,9 +136,12 @@ export function TriggerInputs(props: {
       ))}
       <ActionButton
         onClick={() => {
+          const names = new Set(inputs.map((input) => input.name));
+          let next = inputs.length + 1;
+          while (names.has(`input${next}`)) next++;
           props.change({
             ...props.node,
-            inputs: [...inputs, { name: `input${inputs.length + 1}`, type: "string", default: "" }],
+            inputs: [...inputs, { name: `input${next}`, type: "string", default: "" }],
           });
         }}
       >

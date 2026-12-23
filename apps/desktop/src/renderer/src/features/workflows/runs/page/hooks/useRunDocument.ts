@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type {
   WorkflowDefinitionId,
   WorkflowDocument,
   WorkflowVersionId,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
@@ -19,6 +21,7 @@ export type RunDocumentRead =
       readonly kind: "read";
       readonly versionNumber: number;
       readonly document: WorkflowDocument;
+      readonly versions: ReadonlyMap<WorkflowVersionId, WorkflowDocument>;
     }
   | { readonly kind: "failed"; readonly refusal: Refusal };
 
@@ -29,24 +32,31 @@ export interface RunDocumentHold {
 }
 
 /**
- * The version a run pinned, read by its id: its number from the definition's version chain, then
- * the document saved under that number, which the run graph draws. A run whose definition was
- * deleted still reads, since the run pins its version. A failed read's cause goes to diagnostics,
- * since the graph's box names none.
+ * Read the pinned version even after its workflow is deleted. The builder also needs each
+ * version that supplied reused output, all from the same version list.
  */
 export function useRunDocument(
   bridge: PlatformBridge,
   definitionId: WorkflowDefinitionId | undefined,
   workflowVersionId: WorkflowVersionId | undefined,
+  steps?: readonly WorkflowStep[],
+  saved?: WorkflowDefinitionReadResponse,
 ): RunDocumentHold {
+  const ids = useMemo(() => {
+    if (workflowVersionId === undefined) return [];
+    const versions = new Set([workflowVersionId]);
+    for (const step of steps ?? [])
+      if (step.reusedVersionId !== undefined) versions.add(step.reusedVersionId);
+    return [...versions];
+  }, [workflowVersionId, steps]);
   const [readRevision, setReadRevision] = useState(0);
   const { value: read } = useSubjectRead<RunDocumentRead, RunDocumentRead>(
     bridge,
-    workflowVersionId,
+    ids.length === 0 ? undefined : JSON.stringify(ids),
     (_subject, signal) =>
       workflowVersionId === undefined || definitionId === undefined
         ? undefined
-        : readPinnedVersion(bridge, definitionId, workflowVersionId, signal),
+        : readPinnedVersions(bridge, definitionId, workflowVersionId, ids, signal, saved),
     { unsettled: () => ({ kind: "reading" }), settled: (value) => value },
     readRevision,
   );
@@ -58,12 +68,25 @@ export function useRunDocument(
   };
 }
 
-async function readPinnedVersion(
+async function readPinnedVersions(
   bridge: PlatformBridge,
   definitionId: WorkflowDefinitionId,
   workflowVersionId: WorkflowVersionId,
+  ids: readonly WorkflowVersionId[],
   signal: AbortSignal,
+  saved: WorkflowDefinitionReadResponse | undefined,
 ): Promise<RunDocumentRead> {
+  const versions = new Map<WorkflowVersionId, WorkflowDocument>();
+  if (saved !== undefined && ids.includes(saved.workflowVersionId)) {
+    versions.set(saved.workflowVersionId, saved.document);
+    if (ids.length === 1)
+      return {
+        kind: "read",
+        versions,
+        document: saved.document,
+        versionNumber: saved.versionNumber,
+      };
+  }
   const chain = await callDaemon(
     bridge,
     "workflow.version.list",
@@ -73,25 +96,34 @@ async function readPinnedVersion(
   if (chain.status === "refused") {
     return recordedReadFailure(chain.refusal);
   }
-  const pinned = chain.value.versions.find(
-    (entry) => entry.workflowVersionId === workflowVersionId,
+  const numbers = new Map(
+    chain.value.versions.map((entry) => [entry.workflowVersionId, entry.versionNumber]),
   );
-  if (pinned === undefined) {
-    return recordedReadFailure(
-      refuse(
-        "workflows",
-        "version-not-in-chain",
-        "The version this run pinned is not in its workflow's version history.",
-      ),
+  for (const id of ids) {
+    const versionNumber = numbers.get(id);
+    if (versionNumber === undefined) {
+      return recordedReadFailure(
+        refuse(
+          "workflows",
+          "version-not-in-chain",
+          "The version this run pinned is not in its workflow's version history.",
+        ),
+      );
+    }
+    if (versions.has(id)) continue;
+    const version = await callDaemon(
+      bridge,
+      "workflow.version.read",
+      { definitionId, versionNumber },
+      { signal },
     );
+    if (version.status === "refused") return recordedReadFailure(version.refusal);
+    versions.set(id, version.value.document);
   }
-  const version = await callDaemon(
-    bridge,
-    "workflow.version.read",
-    { definitionId, versionNumber: pinned.versionNumber },
-    { signal },
-  );
-  return version.status === "refused"
-    ? recordedReadFailure(version.refusal)
-    : { kind: "read", versionNumber: pinned.versionNumber, document: version.value.document };
+  return {
+    kind: "read",
+    versions,
+    document: versions.get(workflowVersionId)!,
+    versionNumber: numbers.get(workflowVersionId)!,
+  };
 }
