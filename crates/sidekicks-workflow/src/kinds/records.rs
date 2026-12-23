@@ -1,8 +1,9 @@
 //! Step results that can arrive in several reports before the step ends.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sidekicks_contracts::wire::text::ComposedText;
 
 /// A run variable a step set: its value, and whether later runs keep it.
@@ -12,6 +13,21 @@ pub(crate) struct StepRunVariable {
     pub(crate) value: Value,
     /// Whether later runs of the workflow read it too.
     pub(crate) is_kept: bool,
+}
+
+/// Applies a step's assignments to the run snapshot. Only the original completion writes kept
+/// values, so replaying a step never overwrites a later run's changes.
+pub(crate) fn apply_run_variables(
+    variables: &mut Arc<Map<String, Value>>,
+    assignments: BTreeMap<String, StepRunVariable>,
+) {
+    if !assignments.is_empty() {
+        Arc::make_mut(variables).extend(
+            assignments
+                .into_iter()
+                .map(|(name, variable)| (name, variable.value)),
+        );
+    }
 }
 
 /// What a step recorded since the step's driver last took its records, which it takes when woken

@@ -10,15 +10,16 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::{UuidText, UuidTextForm};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowContentHash;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
 use sidekicks_contracts::workflow::run::step::events::{
-    WorkflowPhaseCancellationReason, WorkflowReusedStep,
+    WorkflowPhaseCancellationReason, WorkflowStepCompletedPayload, WorkflowStepSkippedPayload,
 };
 use sidekicks_contracts::workflow::run::step::record::{
-    WorkflowCost, WorkflowPayloadRef, WorkflowStepKey, WorkflowStepProcessExit, WorkflowStepSource,
+    WorkflowPayloadRef, WorkflowStepKey, WorkflowStepProcessExit, WorkflowStepSource,
 };
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -36,10 +37,10 @@ pub(crate) const CLEAR_WAIT_COLUMNS_SQL: &str = "wait_cause = NULL, resume_at = 
 // A step the walk readied or skipped: its row is new, written at the event's instant.
 const INSERT_STEP_SQL: &str = "INSERT INTO workflow_steps (workflow_run_id, node_id, attempt,
     execution_index, source_json, status, started_at, finished_at, input_ref, output_ref, log_ref,
-    output_item_counts_json, pin_hash, reused_from_json)
+    output_item_counts_json, pin_hash, reused_from_json, run_variables_ref)
   VALUES (@workflow_run_id, @node_id, @attempt, @execution_index, @source_json, @status,
     @started_at, @finished_at, @input_ref, @output_ref, @log_ref, @output_item_counts_json,
-    @pin_hash, @reused_from_json)";
+    @pin_hash, @reused_from_json, @run_variables_ref)";
 
 static HOLD_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
     let waiting_memory = <&'static str>::from(WorkflowStepStatus::WaitingMemory);
@@ -108,7 +109,7 @@ static SUCCEED_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
   SET status = '{succeeded}', finished_at = @finished_at, output_ref = @output_ref,
       output_item_counts_json = @output_item_counts_json, log_ref = @log_ref,
       cost_usd_micros = @cost_usd_micros, cost_account_id = @cost_account_id,
-      advisories_json = @advisories,
+      advisories_json = @advisories, run_variables_ref = @run_variables_ref,
       {CLEAR_WAIT_COLUMNS_SQL}
   WHERE {STEP_KEY_SQL}"
     )
@@ -197,31 +198,24 @@ pub(crate) fn insert_pending_step(
         (started_at, None),
         [input_ref, &empty_payload(), &empty_payload()],
         &[],
-        (None, None),
+        None,
     )
 }
 
-/// The row of `step`, skipped at `at` with `sources` on `input_ref`, passing `output_ref` on: a
-/// disabled node's input, an empty list for a step whose input carried no items, or a reused
-/// step's output, which holds `output_lengths` items on each main output in output order. A
-/// reused skip stores the step it reused and the hash of that step's pin, each `None` elsewhere.
+/// Stores a skip with the data it passed on, including a reused step's origin, pin and assignments.
 pub(crate) fn insert_skipped_step(
     step: &WorkflowStepKey,
-    sources: &[Option<WorkflowStepSource>],
-    input_ref: &WorkflowPayloadRef,
-    output_ref: &WorkflowPayloadRef,
-    output_lengths: &[usize],
     at: &WireInstant,
-    (reused_from, pin_hash): (Option<&WorkflowReusedStep>, Option<&WorkflowContentHash>),
+    skipped: &WorkflowStepSkippedPayload,
 ) -> WriteStatement {
     insert_step(
         step,
-        sources,
+        &skipped.sources,
         WorkflowStepStatus::Skipped,
         (at, Some(at)),
-        [input_ref, output_ref, &empty_payload()],
-        output_lengths,
-        (reused_from, pin_hash),
+        [&skipped.input_ref, &skipped.output_ref, &empty_payload()],
+        &skipped.output_item_counts,
+        Some(skipped),
     )
 }
 
@@ -327,36 +321,37 @@ pub(crate) fn resume_step(
     )
 }
 
-/// Moves `step` to `succeeded` at `finished_at`, storing its output, joined from lists of
-/// `output_lengths` items in output order, its log and `cost`, where a provider was billed, with
-/// every wait column emptied.
+/// Stores the completed step's data and cost, clearing its wait.
 pub(crate) fn succeed_step(
     step: &WorkflowStepKey,
     finished_at: &WireInstant,
-    output_ref: &WorkflowPayloadRef,
-    output_lengths: &[usize],
-    log_ref: &WorkflowPayloadRef,
-    cost: Option<&WorkflowCost>,
-    advisories: Option<&[ComposedText]>,
+    completed: &WorkflowStepCompletedPayload,
 ) -> WriteStatement {
+    let cost = completed.cost.as_ref();
     keyed_statement(
         &SUCCEED_STEP_SQL,
         step,
         vec![
             text_binding("@finished_at", finished_at.as_str()),
-            (Cow::Borrowed("@output_ref"), payload_value(output_ref)),
+            (
+                Cow::Borrowed("@output_ref"),
+                payload_value(&completed.output_ref),
+            ),
             (
                 Cow::Borrowed("@output_item_counts_json"),
-                output_lengths_value(output_lengths),
+                output_lengths_value(&completed.output_item_counts),
             ),
-            (Cow::Borrowed("@log_ref"), payload_value(log_ref)),
+            (Cow::Borrowed("@log_ref"), payload_value(&completed.log_ref)),
+            run_variables_binding(completed.run_variables_ref.as_ref()),
             (
                 Cow::Borrowed("@cost_usd_micros"),
                 cost.map_or(Value::Null, |cost| safe_integer(cost.usd_micros.0.get())),
             ),
             nullable_text_binding(
                 "@advisories",
-                advisories
+                completed
+                    .advisories
+                    .as_deref()
                     .map(|values| serde_json::to_string(values).expect("advisories hold only text"))
                     .as_deref(),
             ),
@@ -475,18 +470,18 @@ pub(crate) fn wait_step_on_chain_or_timer(
     )
 }
 
-// The new row of `step` at `status`, started and finished at `instants`, storing `payloads`: its
-// input, output and log, the output holding `output_lengths` items on each main output, and the
-// step a reused skip reused with the hash of that step's pin.
+// A pending or skipped step. Only a reused skip carries data from an earlier run.
 fn insert_step(
     step: &WorkflowStepKey,
     sources: &[Option<WorkflowStepSource>],
     status: WorkflowStepStatus,
     (started_at, finished_at): (&WireInstant, Option<&WireInstant>),
     [input_ref, output_ref, log_ref]: [&WorkflowPayloadRef; 3],
-    output_lengths: &[usize],
-    (reused_from, pin_hash): (Option<&WorkflowReusedStep>, Option<&WorkflowContentHash>),
+    output_lengths: &[SafeInt<0>],
+    skipped: Option<&WorkflowStepSkippedPayload>,
 ) -> WriteStatement {
+    let reused_from = skipped.and_then(|step| step.reused_from.as_ref());
+    let pin_hash = skipped.and_then(|step| step.pin_hash.as_ref());
     let source_json =
         serde_json::to_string(sources).expect("a step's sources write as JSON, holding only ids");
     let reused_from_json = reused_from.map(|reused_from| {
@@ -506,6 +501,7 @@ fn insert_step(
         ),
         nullable_text_binding("@pin_hash", pin_hash.map(|pin_hash| pin_hash.0.as_str())),
         nullable_text_binding("@reused_from_json", reused_from_json.as_deref()),
+        run_variables_binding(skipped.and_then(|step| step.run_variables_ref.as_ref())),
     ];
     bindings.extend(step_key_bindings(step));
     WriteStatement {
@@ -560,7 +556,14 @@ fn payload_value(payload: &WorkflowPayloadRef) -> Value {
     )
 }
 
-fn output_lengths_value(output_lengths: &[usize]) -> Value {
+fn run_variables_binding(reference: Option<&WorkflowPayloadRef>) -> (Cow<'static, str>, Value) {
+    (
+        Cow::Borrowed("@run_variables_ref"),
+        reference.map_or(Value::Null, payload_value),
+    )
+}
+
+fn output_lengths_value(output_lengths: &[impl serde::Serialize]) -> Value {
     Value::Text(serde_json::to_string(output_lengths).expect("a list of lengths writes as JSON"))
 }
 

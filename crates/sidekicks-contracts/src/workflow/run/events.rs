@@ -76,6 +76,15 @@ pub struct WorkflowStartedReusedStep {
     /// The earlier step's output.
     #[garde(dive)]
     pub output_ref: WorkflowPayloadRef,
+    /// Assignments to replay in this run without writing the workflow's kept values again.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowPayloadRef")]
+    #[garde(dive)]
+    pub run_variables_ref: Option<WorkflowPayloadRef>,
     /// How many items each main output holds, in output order.
     pub output_item_counts: Vec<SafeInt<0>>,
     /// The hash of the pin the earlier step gave, where it gave one.

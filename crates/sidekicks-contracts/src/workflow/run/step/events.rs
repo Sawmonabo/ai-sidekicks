@@ -461,7 +461,7 @@ workflow_step_event! {
         "if" = { "properties": { "reason": { "const": "reused" } }, "required": ["reason"] },
         "then" = { "properties": { "reusedFrom": true }, "required": ["reusedFrom"] },
         "else" = { "not": { "required": ["reusedFrom"] } },
-        "dependentRequired" = { "pinHash": ["reusedFrom"] },
+        "dependentRequired" = { "pinHash": ["reusedFrom"], "runVariablesRef": ["reusedFrom"] },
     ))]
     pub struct WorkflowStepSkippedPayload {
         /// Why.
@@ -491,6 +491,15 @@ workflow_step_event! {
         #[schemars(with = "WorkflowReusedStep")]
         #[garde(dive)]
         pub reused_from: Option<WorkflowReusedStep>,
+        /// The assignments this run replayed from the reused step, where it set any.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowPayloadRef")]
+        #[garde(dive)]
+        pub run_variables_ref: Option<WorkflowPayloadRef>,
         /// Present only on a reused skip whose source step recorded one: the hash of the pin that
         /// step ran on.
         #[serde(
@@ -504,7 +513,7 @@ workflow_step_event! {
 }
 
 /// Refuses a skip that names a reused step unless it is a reused skip, a reused skip naming none,
-/// one naming a step of another node or of its own run, and a pin hash with no reused step.
+/// one naming a step of another node or of its own run, and reused data with no reused step.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "garde passes a check's context by reference"
@@ -519,6 +528,10 @@ fn names_its_reused_step_only_when_reused(
             Err(garde::Error::new("a reused skip names the step it reused"))
         } else if payload.pin_hash.is_some() {
             Err(garde::Error::new("only a reused skip carries a pin hash"))
+        } else if payload.run_variables_ref.is_some() {
+            Err(garde::Error::new(
+                "only a reused skip carries run variables",
+            ))
         } else {
             Ok(())
         };

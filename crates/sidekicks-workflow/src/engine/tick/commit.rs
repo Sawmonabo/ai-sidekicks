@@ -631,10 +631,7 @@ impl RunTurnCommit {
             .push((step, StepMove::BranchesCanceled { reason, count }));
     }
 
-    /// Writes the `skipped` row of `skip` at `at`, on `input_ref`, passing `output_ref` on, and
-    /// its `workflow.step.skipped`, each naming the step a reused skip reused and that step's pin
-    /// hash; a reused skip's refs are its earlier step's. Answers that event's index, for the steps
-    /// its write readies.
+    /// Writes the skip and any data it replays, returning the event index for steps it readies.
     pub(crate) fn skipped(
         &mut self,
         skip: &WalkSkip,
@@ -647,16 +644,6 @@ impl RunTurnCommit {
             WalkSkipReason::Disabled => (WorkflowStepSkipReason::Disabled, None),
             WalkSkipReason::Reused(reused) => (WorkflowStepSkipReason::Reused, Some(reused)),
         };
-        let pin_hash = reused.and_then(|reused| reused.pin_hash.as_ref());
-        self.statements.push(insert_skipped_step(
-            &skip.step,
-            &skip.sources,
-            input_ref,
-            output_ref,
-            &skip.output_lengths,
-            &at,
-            (reused.map(|reused| &reused.from), pin_hash),
-        ));
         // A reused step's payloads belong to the run that recorded them, or to the start that
         // copied them into this run's session, so a refused turn never deletes them.
         if reused.is_none() {
@@ -672,26 +659,30 @@ impl RunTurnCommit {
                 reason: skip_reason,
             },
         ));
+        let skipped = step_payload!(
+            WorkflowStepSkippedPayload,
+            session_id,
+            step,
+            reason: skip_reason,
+            sources: skip.sources.clone(),
+            input_ref: input_ref.clone(),
+            output_ref: output_ref.clone(),
+            output_item_counts: skip
+                .output_lengths
+                .iter()
+                .copied()
+                .map(SafeInt::from_usize)
+                .collect(),
+            readied: Vec::new(),
+            reused_from: reused.map(|reused| reused.from.clone()),
+            run_variables_ref: reused.and_then(|reused| reused.run_variables_ref.clone()),
+            pin_hash: reused.and_then(|reused| reused.pin_hash.clone()),
+        );
+        self.statements
+            .push(insert_skipped_step(step, &at, &skipped));
         self.events.push(TurnEvent {
             at,
-            event: SessionEvent::WorkflowStepSkipped(step_payload!(
-                WorkflowStepSkippedPayload,
-                session_id,
-                step,
-                reason: skip_reason,
-                sources: skip.sources.clone(),
-                input_ref: input_ref.clone(),
-                output_ref: output_ref.clone(),
-                output_item_counts: skip
-                    .output_lengths
-                    .iter()
-                    .copied()
-                    .map(SafeInt::from_usize)
-                    .collect(),
-                readied: Vec::new(),
-                reused_from: reused.map(|reused| reused.from.clone()),
-                pin_hash: pin_hash.cloned(),
-            )),
+            event: SessionEvent::WorkflowStepSkipped(skipped),
         });
         self.events.len() - 1
     }

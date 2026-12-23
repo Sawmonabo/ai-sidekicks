@@ -234,17 +234,20 @@ async fn a_reused_skip_names_its_source_and_never_drops_its_payloads() {
     };
     let reused_output = artifact_payload(artifact_id());
     let input_ref = artifact_payload(artifact_id());
+    let assignments = artifact_payload(artifact_id());
     let pin_hash = WorkflowContentHash(NonEmptyText::new("b3:pin".to_owned()).expect("a hash"));
     let skip = WalkSkip {
         step: step_key(TEST_NODE_ID, 1),
         run_index: 0,
-        reason: WalkSkipReason::Reused(ReusedStepRecord {
+        reason: WalkSkipReason::Reused(Box::new(ReusedStepRecord {
             from: from.clone(),
             input_ref: input_ref.clone(),
             output_ref: reused_output.clone(),
+            run_variables_ref: Some(assignments.clone()),
+            run_variables: BTreeMap::new(),
             pin_hash: Some(pin_hash),
             outputs: Vec::new(),
-        }),
+        })),
         sources: vec![None],
         output_lengths: vec![3],
     };
@@ -255,12 +258,13 @@ async fn a_reused_skip_names_its_source_and_never_drops_its_payloads() {
     harness.append(commit).await;
 
     let from_wire = serde_json::to_value(&from).expect("a reused step writes");
-    let row: (String, Option<String>) = harness
+    let row: (String, Option<String>, String) = harness
         .rows
         .query_row(
-            "SELECT reused_from_json, pin_hash FROM workflow_steps WHERE execution_index = 1",
+            "SELECT reused_from_json, pin_hash, run_variables_ref FROM workflow_steps
+             WHERE execution_index = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("the skipped step's row reads");
     let row_from: Value = serde_json::from_str(&row.0).expect("the stored reused step is JSON");
@@ -275,6 +279,11 @@ async fn a_reused_skip_names_its_source_and_never_drops_its_payloads() {
         .expect("the skip is recorded");
     assert_eq!(skipped_payload["reusedFrom"], from_wire);
     assert_eq!(skipped_payload["pinHash"], json!("b3:pin"));
+    assert_eq!(skipped_payload["runVariablesRef"], json!(assignments));
+    assert_eq!(
+        serde_json::from_str::<WorkflowPayloadRef>(&row.2).expect("the assignments ref reads"),
+        assignments
+    );
     assert_eq!(
         skipped_payload["outputRef"],
         serde_json::to_value(&reused_output).expect("a payload ref writes")

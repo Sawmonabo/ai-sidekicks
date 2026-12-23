@@ -432,6 +432,8 @@ CREATE TABLE workflow_steps (
                     CHECK(json_valid(output_ref)),
   log_ref           TEXT NOT NULL
                     CHECK(json_valid(log_ref)),
+  run_variables_ref TEXT
+                    CHECK(run_variables_ref IS NULL OR json_valid(run_variables_ref)),
   -- The content hash of the pinned items a step gave in place of running, from its
   -- workflow.step.started; on a reused skip, the hash its source step recorded, from its
   -- workflow.step.skipped; NULL on a step that gave no pin.

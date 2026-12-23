@@ -397,19 +397,24 @@ impl RunTurnCommit {
             Err(error) => return Err(write_failure(error, written)),
         };
         self.artifact_ids.extend(written);
-        let output_lengths: Vec<usize> = outputs.iter().map(Vec::len).collect();
-        self.statements.push(succeed_step(
-            &step,
-            at,
-            &output_ref,
-            &output_lengths,
-            &log_ref,
-            cost.as_ref(),
-            advisories.as_deref(),
-        ));
+        let session_id = self.keys.session_id;
+        let completed = step_payload!(
+            WorkflowStepCompletedPayload,
+            session_id,
+            step,
+            output_ref: output_ref,
+            log_ref: log_ref,
+            cost: cost,
+            output_item_counts: outputs.iter().map(|items| SafeInt::from_usize(items.len())).collect(),
+            run_variables_ref: run_variables_ref,
+            publication: publication,
+            advisories: advisories,
+            readied: Vec::new(),
+        );
+        self.statements.push(succeed_step(&step, at, &completed));
         self.statements.extend(summary_statement(
             step.workflow_run_id,
-            publication.as_ref(),
+            completed.publication.as_ref(),
         ));
         if let Some(kept_write) = kept_value_statements(
             self.keys.definition_id,
@@ -424,7 +429,6 @@ impl RunTurnCommit {
                 .extend_at(self.statements.len(), kept_write.reads);
             self.statements.extend(kept_write.statements);
         }
-        let session_id = self.keys.session_id;
         self.push(
             at,
             SessionEvent::WorkflowPhaseCompleted(step_payload!(
@@ -433,22 +437,7 @@ impl RunTurnCommit {
                 step,
             )),
         );
-        self.push(
-            at,
-            SessionEvent::WorkflowStepCompleted(step_payload!(
-                WorkflowStepCompletedPayload,
-                session_id,
-                step,
-                output_ref: output_ref,
-                log_ref: log_ref,
-                cost: cost,
-                output_item_counts: output_lengths.into_iter().map(SafeInt::from_usize).collect(),
-                run_variables_ref: run_variables_ref,
-                publication: publication,
-                advisories: advisories,
-                readied: Vec::new(),
-            )),
-        );
+        self.push(at, SessionEvent::WorkflowStepCompleted(completed));
         let readying_event = self.events.len() - 1;
         self.moves
             .push((step, StepMove::Settled(StepEnding::Completed)));

@@ -32,7 +32,7 @@ use crate::engine::tick::walk::{
 };
 use crate::expressions::lineage::{StepKey, StepOutput};
 use crate::kinds::PersonAsk;
-use crate::kinds::records::StepRecords;
+use crate::kinds::records::{StepRecords, apply_run_variables};
 use crate::runs::projection::{step_key, suspended_step};
 use crate::runs::step_payload::{
     read_run_variables, read_step_payload, split_step_outputs, stored_output_lengths,
@@ -98,8 +98,8 @@ struct Replay<'payloads> {
 }
 
 /// The earlier steps a node run or a retry replays, every one its started event among `events`
-/// names, each with its outputs read back through `payloads`, all from `session_id`, the run's
-/// session, where its start stored them. Fails with the reason when an output does not read.
+/// names, each with its outputs and assignments read back from the run's session. Fails with
+/// the reason when a payload does not read.
 pub(super) async fn reused_seeds(
     events: &[ReplayedEvent],
     session_id: SessionId,
@@ -118,6 +118,9 @@ pub(super) async fn reused_seeds(
     for reused in &started.reused_steps {
         let output_lengths = stored_output_lengths(&reused.output_item_counts);
         let outputs = read_outputs(payloads, &reused.output_ref, &output_lengths).await?;
+        let run_variables = read_run_variables(payloads, reused.run_variables_ref.as_ref())
+            .await
+            .map_err(|error| error.to_string())?;
         seeds.push(StartedReusedStep {
             seed: ReusedSeedStep {
                 node_id: reused.node_id.clone(),
@@ -126,6 +129,8 @@ pub(super) async fn reused_seeds(
                     from: reused.reused_from.clone(),
                     input_ref: reused.input_ref.clone(),
                     output_ref: reused.output_ref.clone(),
+                    run_variables_ref: reused.run_variables_ref.clone(),
+                    run_variables,
                     pin_hash: reused.pin_hash.clone(),
                     outputs,
                 },
@@ -232,15 +237,14 @@ impl Replay<'_> {
             }
             SessionEvent::WorkflowStepCompleted(completed) => {
                 let step = step_key!(completed);
+                let assignments =
+                    read_run_variables(self.payloads, completed.run_variables_ref.as_ref())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                // Settling can immediately replay a later assignment to the same name.
+                apply_run_variables(&mut self.run.live.run_variables, assignments);
                 self.settle(&step, &completed.output_ref, &completed.output_item_counts)
                     .await?;
-                if let Some(run_variables_ref) = &completed.run_variables_ref {
-                    let set = read_run_variables(self.payloads, run_variables_ref).await?;
-                    let variables = Arc::make_mut(&mut self.run.live.run_variables);
-                    for (name, variable) in set {
-                        variables.insert(name, variable.value);
-                    }
-                }
             }
             SessionEvent::WorkflowStepFailed(failed) => {
                 let step = step_key!(failed);
@@ -401,7 +405,7 @@ impl Replay<'_> {
                     }),
                 }
             }
-            // The walk makes each skip itself; a reused one's outputs came with its seed.
+            // The walk applied a reused step's outputs and assignments from its seed.
             SessionEvent::WorkflowStepSkipped(skipped) => {
                 self.output_lengths.insert(
                     skipped.execution_index.get(),
@@ -564,17 +568,7 @@ impl Replay<'_> {
         let live = &mut self.run.live;
         for mut skip in skipped {
             if let WalkSkipReason::Reused(reused) = &mut skip.reason {
-                let outputs = std::mem::take(&mut reused.outputs);
-                live.outputs.record(
-                    StepKey {
-                        node_id: skip.step.node_id.clone(),
-                        execution_index: skip.step.execution_index.get(),
-                    },
-                    StepOutput {
-                        sources: skip.sources.clone(),
-                        outputs,
-                    },
-                );
+                live.record_reused_step(&skip.step, &skip.sources, reused);
             }
         }
     }
@@ -641,9 +635,9 @@ async fn read_parked_records(
             records.log_lines.push(line.to_owned());
         }
     }
-    if let Some(run_variables_ref) = run_variables_ref {
-        records.run_variables = read_run_variables(payloads, run_variables_ref).await?;
-    }
+    records.run_variables = read_run_variables(payloads, run_variables_ref)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(records)
 }
 

@@ -8,6 +8,7 @@ use rstest::rstest;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowEdge, WorkflowNode, WorkflowVersionId,
 };
@@ -17,23 +18,28 @@ use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 
-use super::harness::{Harness, edge, item, large_items, node};
+use super::harness::{Harness, edge, item, large_items, node, step_column};
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::partial_run::{PartialRunPlan, plan_partial_run};
 use crate::engine::tick::RunGraph;
+use crate::engine::tick::commit::StoredRunVariable;
+use crate::engine::waits::PersonWaitAnswer;
 use crate::runs::step_payload::write_step_payload;
 use crate::test_rows::{
     EARLIER_RUN_ID, EarlierStep, TEST_SESSION_ID, earlier_key, set_payload_ref, store_earlier_run,
     test_node_id,
 };
 
-/// Each reused input and output gets a reference owned by the new run so deleting the
-/// earlier run cannot break it. Restart reclaims only the abandoned reservation.
+/// Replayed inputs, outputs and assignments survive independently of the earlier run. A downstream
+/// expression sees the assignment both live and after restart without keeping it again.
 #[rstest]
-#[case::another_session(false)]
-#[case::the_same_session(true)]
+#[case::another_session_after_restart(false, true)]
+#[case::the_same_session(true, false)]
 #[tokio::test]
-async fn a_replayed_step_has_its_own_payload_references(#[case] is_same_session: bool) {
+async fn a_replayed_step_has_its_own_payload_references(
+    #[case] is_same_session: bool,
+    #[case] restarts: bool,
+) {
     let mut harness = Harness::new(None).await;
     let version_id = harness.scope.workflow_version_id;
     let this_session = harness.scope.session_id;
@@ -43,7 +49,12 @@ async fn a_replayed_step_has_its_own_payload_references(#[case] is_same_session:
         SessionId::new(TEST_SESSION_ID).expect("the test's session id")
     };
     let mut stored = Vec::new();
-    for items in [large_items(), large_items()] {
+    let assignments = vec![item(json!(StoredRunVariable {
+        name: "report".to_owned(),
+        value: json!({ "title": "Earlier", "text": "x".repeat(70 * 1024) }),
+        is_kept: true,
+    }))];
+    for items in [large_items(), large_items(), assignments] {
         let stored_ref = write_step_payload(
             harness.payloads.as_ref(),
             earlier_session,
@@ -64,6 +75,7 @@ async fn a_replayed_step_has_its_own_payload_references(#[case] is_same_session:
             store_earlier_run(rows, version_id.text().as_str(), &steps);
             set_payload_ref(rows, "A", 1, "output_ref", &stored[0]);
             set_payload_ref(rows, "A", 1, "input_ref", &stored[1]);
+            set_payload_ref(rows, "A", 1, "run_variables_ref", &stored[2]);
             rows.execute(
                 "UPDATE workflow_runs SET session_id = ?1 WHERE id = ?2",
                 params![earlier_session.text().as_str(), EARLIER_RUN_ID],
@@ -73,41 +85,35 @@ async fn a_replayed_step_has_its_own_payload_references(#[case] is_same_session:
     )
     .await;
 
-    assert_eq!(ended(&mut harness).await, "succeeded");
-    assert_eq!(ran(&harness), ["B"]);
-    let writes = harness.payloads.writes();
-    // Past the two the test stored, a write under `A`'s earlier step is a copy.
-    let earlier_a = earlier_key("A", 1);
-    let copies: Vec<_> = writes
-        .iter()
-        .skip(2)
-        .filter(|kept| kept.step == earlier_a)
-        .collect();
-    let (output_ref, input_ref) = (
-        payload_ref(&harness, "A", "output_ref"),
-        payload_ref(&harness, "A", "input_ref"),
-    );
-    assert_eq!(copies.len(), 2);
-    for ((copy, original), copied_ref) in copies.iter().zip(&writes).zip([output_ref, input_ref]) {
-        assert_eq!(
-            (copy.session_id, copy.owner, &copy.step, &copy.bytes),
-            (
-                this_session,
-                harness.scope.run_id,
-                &earlier_a,
-                &original.bytes
-            )
-        );
-        let WorkflowPayloadRef::Artifact { artifact_id, .. } = copied_ref else {
-            panic!("the copy is an artifact");
-        };
-        assert_eq!(artifact_id, copy.artifact_id);
-        assert_ne!(artifact_id, original.artifact_id);
+    harness
+        .wait_until(|rows| step_column(rows, "W", "status").as_deref() == Some("waiting"))
+        .await;
+    if restarts {
+        harness.restart(Vec::new()).await;
     }
+    let reply = PersonWaitAnswer::Reply(NonEmptyText::new("Yes".to_owned()).expect("a reply"));
+    let answered = harness.answer(harness.wait_id("W"), reply, None).await;
+    assert_eq!(answered.expect("the loop replies"), Ok(()));
+    assert_eq!(ended(&mut harness).await, "succeeded");
+    assert_eq!(ran(&harness), ["W", "B"]);
     assert_eq!(
         column(&harness, "B", "status").as_deref(),
         Some("succeeded")
     );
+    let WorkflowPayloadRef::Inline { items } = payload_ref(&harness, "B", "output_ref") else {
+        panic!("the evaluated title fits inline");
+    };
+    assert_eq!(items[0].json.0, json!({ "title": "Earlier" }));
+    let kept: bool = harness.rows.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workflow_node_state WHERE node_id = '' AND key = 'report')",
+        [],
+        |row| row.get(0),
+    ).expect("the test reads kept values");
+    assert!(
+        !kept,
+        "replaying the assignment must leave cleared values cleared"
+    );
+    assert_copies(&harness);
 
     let stranded_key = WorkflowStepKey {
         workflow_run_id: WorkflowRunId::new("019a2b3c-0000-7000-8000-00000000c0de")
@@ -135,15 +141,53 @@ async fn a_replayed_step_has_its_own_payload_references(#[case] is_same_session:
     );
 }
 
-/// The chain `T → A → B → C`.
+fn assert_copies(harness: &Harness) {
+    let writes = harness.payloads.writes();
+    let references = ["output_ref", "input_ref", "run_variables_ref"]
+        .map(|column| payload_ref(harness, "A", column));
+    let earlier_a = earlier_key("A", 1);
+    let copies: Vec<_> = writes
+        .iter()
+        .skip(references.len())
+        .filter(|kept| kept.step == earlier_a)
+        .collect();
+    assert_eq!(copies.len(), references.len());
+    for ((copy, original), copied_ref) in copies.iter().zip(&writes).zip(references) {
+        assert_eq!(
+            (copy.session_id, copy.owner, &copy.step, &copy.bytes),
+            (
+                harness.scope.session_id,
+                harness.scope.run_id,
+                &earlier_a,
+                &original.bytes
+            )
+        );
+        let WorkflowPayloadRef::Artifact { artifact_id, .. } = copied_ref else {
+            panic!("the copy is an artifact");
+        };
+        assert_eq!(artifact_id, copy.artifact_id);
+        assert_ne!(artifact_id, original.artifact_id);
+    }
+}
+
+/// The chain `T → A → W → B → C`. The reply at W lets the test restart before B evaluates.
 fn chain() -> (Vec<WorkflowNode>, Vec<WorkflowEdge>) {
+    let mut target = node("B", "test.params", 3, None);
+    target.params = serde_json::from_value(json!({ "title": "={{ $vars.report.title }}" }))
+        .expect("the target's parameters read");
     let nodes = vec![
         node("T", "test.trigger", 0, None),
-        node("A", "test.step", 1, None),
-        node("B", "test.step", 2, None),
-        node("C", "test.step", 3, None),
+        node("A", "test.keep", 1, None),
+        node("W", "test.ask", 2, None),
+        target,
+        node("C", "test.step", 4, None),
     ];
-    let edges = vec![edge("T", "A", 0), edge("A", "B", 0), edge("B", "C", 0)];
+    let edges = vec![
+        edge("T", "A", 0),
+        edge("A", "W", 0),
+        edge("W", "B", 0),
+        edge("B", "C", 0),
+    ];
     (nodes, edges)
 }
 
@@ -152,8 +196,6 @@ fn chain_steps() -> Vec<EarlierStep> {
     vec![
         ("T", 0, &[], vec![vec![named("T")]]),
         ("A", 1, &[("T", 0)], vec![vec![named("A")]]),
-        ("B", 2, &[("A", 1)], vec![vec![named("B")]]),
-        ("C", 3, &[("B", 2)], vec![vec![named("C")]]),
     ]
 }
 

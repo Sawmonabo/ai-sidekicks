@@ -94,16 +94,7 @@ impl EngineTick {
                     (payload.clone(), payload)
                 }
                 WalkSkipReason::Reused(reused) => {
-                    live.outputs.record(
-                        StepKey {
-                            node_id: skip.step.node_id.clone(),
-                            execution_index: skip.step.execution_index.get(),
-                        },
-                        StepOutput {
-                            sources: skip.sources.clone(),
-                            outputs: std::mem::take(&mut reused.outputs),
-                        },
-                    );
+                    live.record_reused_step(&skip.step, &skip.sources, reused);
                     (reused.input_ref.clone(), reused.output_ref.clone())
                 }
                 WalkSkipReason::NoItems => (

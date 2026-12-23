@@ -81,7 +81,8 @@ const NODE_STEPS_SQL: &str = "SELECT step.workflow_run_id, step.attempt, step.ex
     step.status,
     COALESCE(json_extract(step.reused_from_json, '$.workflowVersionId'), run.workflow_version_id),
     run.session_id, step.source_json, step.input_ref, step.output_ref,
-    step.output_item_counts_json, step.pin_hash, step.reused_from_json, step.cancellation_reason
+    step.output_item_counts_json, step.pin_hash, step.reused_from_json, step.cancellation_reason,
+    step.run_variables_ref
   FROM workflow_runs AS run
   JOIN workflow_steps AS step ON step.workflow_run_id = run.id
   WHERE run.id = @run_id AND step.node_id = @node_id
@@ -198,6 +199,8 @@ pub(crate) struct SettledStep {
     pub(crate) input_ref: WorkflowPayloadRef,
     /// Its output, every main output's items joined into one list.
     pub(crate) output_ref: WorkflowPayloadRef,
+    /// Assignments the step made or replayed, where it had any.
+    pub(crate) run_variables_ref: Option<WorkflowPayloadRef>,
     /// How many items each main output holds, in output order.
     pub(crate) output_item_counts: Vec<SafeInt<0>>,
     /// The hash of the pin it ran on, or for a reused skip the hash its source step recorded;
@@ -304,6 +307,7 @@ fn settled_step_from_row(node_id: &WorkflowNodeId, row: &Row<'_>) -> rusqlite::R
         pin_hash: optional_text_column(row, 10, closed_word)?,
         reused_from: optional_text_column(row, 11, |text| serde_json::from_str(&text))?,
         cancellation_reason: optional_text_column(row, 12, closed_word)?,
+        run_variables_ref: optional_text_column(row, 13, |text| serde_json::from_str(&text))?,
     })
 }
 

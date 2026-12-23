@@ -557,6 +557,7 @@ interface WorkflowStartedReusedStep {
   inputRef: WorkflowPayloadRef;
   outputRef: WorkflowPayloadRef;
   outputItemCounts: number[];
+  runVariablesRef?: WorkflowPayloadRef; // assignments to replay within this run
   pinHash?: string; // only where the earlier step recorded a pin
 }
 // The node a node run targets and what it covers, as its started event and its run row name it.
@@ -811,6 +812,7 @@ interface WorkflowStepSkippedPayload extends WorkflowStepEventPayload {
   outputItemCounts: number[];
   readied: WorkflowReadiedStep[];
   reusedFrom?: { step: WorkflowStepKey; workflowVersionId: string }; // only on `reused`
+  runVariablesRef?: WorkflowPayloadRef; // only beside reusedFrom, where assignments were replayed
   pinHash?: string; // only beside reusedFrom, where the reused step recorded a pin
 }
 // workflow.phase.retried — a failed phase was retried; the step it names is the new attempt, whose

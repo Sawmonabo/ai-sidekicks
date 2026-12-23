@@ -283,6 +283,8 @@ CREATE TABLE workflow_steps (
                     CHECK(json_valid(output_ref)),
   log_ref           TEXT NOT NULL
                     CHECK(json_valid(log_ref)),
+  run_variables_ref TEXT                           -- assignments a completed step made or a reused skip replayed
+                    CHECK(run_variables_ref IS NULL OR json_valid(run_variables_ref)),
   pin_hash          TEXT                           -- a step that gave its node's pinned items in a manual run: the content hash of that pin, from its workflow.step.started, so a later partial run tells a pin added, changed or removed; on a reused skip, the hash its source step recorded, from its workflow.step.skipped; NULL on every other step
                     CHECK(pin_hash IS NULL OR status <> 'pending'),
   reused_from_json  TEXT                           -- JSON: on a skip a partial run reused, the step whose data it carries and the version that step's run executed (`$.workflowVersionId`), as its workflow.step.skipped names them; NULL on every other step

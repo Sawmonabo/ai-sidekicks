@@ -60,6 +60,8 @@ pub(crate) struct InputSlot {
 pub(crate) struct RunGraphNode {
     /// The node.
     pub(crate) id: WorkflowNodeId,
+    /// Whether the node's own output can be replaced with test data.
+    pub(crate) can_pin: bool,
     /// Whether the node is switched off, so its rounds are skipped and pass their first input on.
     pub(crate) is_disabled: bool,
     /// For a node of the loop kind, each of whose steps starts a pass of its loop, the main output
@@ -144,6 +146,7 @@ impl RunGraph {
             let kind = kinds.kind_of(node);
             graph_nodes.push(RunGraphNode {
                 id: node.id.clone(),
+                can_pin: rules.handles.can_pin,
                 is_disabled,
                 loop_output: kind.and_then(|kind| kind.loop_output),
                 keeps_batches: node.kind.0.as_str() == "flow.loopItems"
@@ -258,6 +261,12 @@ impl RunGraph {
     /// The place of the node `node_id`, `None` where the graph holds no such node.
     pub(crate) fn find_place(&self, node_id: &WorkflowNodeId) -> Option<usize> {
         self.places.get(node_id).copied()
+    }
+
+    /// Whether a pin has an eligible destination in this version.
+    pub(crate) fn can_pin(&self, node_id: &WorkflowNodeId) -> bool {
+        self.find_place(node_id)
+            .is_some_and(|place| self.node(place).can_pin)
     }
 
     /// Whether the trigger can reach this node along main edges, making it a node run target.

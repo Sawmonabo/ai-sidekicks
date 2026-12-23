@@ -298,15 +298,7 @@ impl SessionProjectionFold for WorkflowRunsFold {
             SessionEvent::WorkflowStepCompleted(completed) => {
                 let step = step_key!(completed);
                 self.steps.remove(&fold_key(&step));
-                statements.push(succeed_step(
-                    &step,
-                    &at,
-                    &completed.output_ref,
-                    &stored_output_lengths(&completed.output_item_counts),
-                    &completed.log_ref,
-                    completed.cost.as_ref(),
-                    completed.advisories.as_deref(),
-                ));
+                statements.push(succeed_step(&step, &at, completed));
                 statements.extend(summary_statement(
                     step.workflow_run_id,
                     completed.publication.as_ref(),
@@ -360,15 +352,7 @@ impl SessionProjectionFold for WorkflowRunsFold {
             }
             SessionEvent::WorkflowStepSkipped(skipped) => {
                 let step = step_key!(skipped);
-                statements.push(insert_skipped_step(
-                    &step,
-                    &skipped.sources,
-                    &skipped.input_ref,
-                    &skipped.output_ref,
-                    &stored_output_lengths(&skipped.output_item_counts),
-                    &at,
-                    (skipped.reused_from.as_ref(), skipped.pin_hash.as_ref()),
-                ));
+                statements.push(insert_skipped_step(&step, &at, skipped));
                 ready(step.workflow_run_id, &skipped.readied, &at, statements);
             }
             // These move no run or step row.

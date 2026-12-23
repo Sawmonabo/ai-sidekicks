@@ -27,7 +27,7 @@ use super::dispatch::StepDispatch;
 use super::run_status::{RunPersonWait, RunStepCounts};
 use super::step_failure::RunStop;
 use super::turns::{RunCancelIntake, RunCancelReply, RunResumeIntake};
-use super::walk::{RunWalk, WalkReady};
+use super::walk::{ReusedStepRecord, RunWalk, WalkReady};
 use super::{ParkedAgentRun, RunScope, StepReport};
 use crate::engine::deadlines::EngineDeadlines;
 use crate::engine::event_record::{EngineDeadline, EngineDecision, RunEngineRecord};
@@ -35,8 +35,9 @@ use crate::engine::ports::StepAdmissionTicket;
 use crate::engine::under_way::RunUnderWay;
 use crate::engine::waits::OpenedPersonWait;
 use crate::engine::waits::answers::PersonWaitIntake;
-use crate::expressions::lineage::StepOutputs;
+use crate::expressions::lineage::{StepKey, StepOutput, StepOutputs};
 use crate::kinds::PersonAsk;
+use crate::kinds::records::apply_run_variables;
 use crate::runs::gate_resolution::RunEventKeys;
 
 /// A run the tick drives: its scope, its record, its walk, each node's executions so far, the
@@ -228,6 +229,29 @@ impl LiveStep {
 }
 
 impl LiveRun {
+    /// Makes a reused step's data visible to later steps as the walk reaches it.
+    pub(crate) fn record_reused_step(
+        &mut self,
+        step: &WorkflowStepKey,
+        sources: &[Option<WorkflowStepSource>],
+        reused: &mut ReusedStepRecord,
+    ) {
+        apply_run_variables(
+            &mut self.run_variables,
+            std::mem::take(&mut reused.run_variables),
+        );
+        self.outputs.record(
+            StepKey {
+                node_id: step.node_id.clone(),
+                execution_index: step.execution_index.get(),
+            },
+            StepOutput {
+                sources: sources.to_vec(),
+                outputs: std::mem::take(&mut reused.outputs),
+            },
+        );
+    }
+
     /// Decides `ending` for the run where none is decided yet, recorded at `at` in `commit`, so a
     /// restart finishes the run on it; an ending already decided stands.
     pub(crate) fn decide_ending(

@@ -37,6 +37,7 @@ use crate::engine::tick::step_failure::{
 };
 use crate::engine::tick::{ParkedAgentRun, StepReport, StepReportKind, StepSettlement};
 use crate::engine::waits::withdraw_cards;
+use crate::kinds::records::apply_run_variables;
 use crate::kinds::{PersonAsk, StepFailure};
 
 impl EngineTick {
@@ -293,10 +294,7 @@ impl EngineTick {
                 outputs,
                 run_variables,
             } => {
-                let variables = Arc::make_mut(&mut live.run_variables);
-                for (name, variable) in run_variables {
-                    variables.insert(name, variable.value);
-                }
+                apply_run_variables(&mut live.run_variables, run_variables);
                 self.settle_step(live, turn, step, (readying_event, at), outputs)
                     .await;
             }

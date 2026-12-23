@@ -140,7 +140,7 @@ impl RunWalk {
         turn.skipped.push(WalkSkip {
             step: step.clone(),
             run_index,
-            reason: WalkSkipReason::Reused(reused.record),
+            reason: WalkSkipReason::Reused(Box::new(reused.record)),
             sources: self.output_sources(step, &reused.output_lengths, sources.to_vec()),
             output_lengths: reused.output_lengths.clone(),
         });

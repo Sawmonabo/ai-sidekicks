@@ -49,6 +49,7 @@ use crate::definitions::library::WorkflowLibrary;
 use crate::expressions::bindings::ExpressionBindings;
 use crate::expressions::evaluator::{ExpressionEvaluator, ParamTemplate};
 use crate::expressions::lineage::{StepKey, StepOutput, StepOutputs};
+use crate::kinds::records::apply_run_variables;
 use crate::runs::step_payload::{
     read_run_variables, read_step_payload, split_step_outputs, stored_output_lengths,
 };
@@ -178,7 +179,8 @@ impl PreviewSource {
              LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
              LEFT JOIN run_execution_contexts AS context ON context.run_id = run.id
              LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
-             WHERE version.definition_id = ?1 AND step.node_id = ?2 AND step.status NOT IN (?3, ?4, ?5)
+             WHERE version.definition_id = ?1 AND step.node_id = ?2
+               AND (step.status NOT IN (?3, ?4, ?5) OR step.reused_from_json IS NOT NULL)
              ORDER BY run.started_at DESC, run.id DESC, step.execution_index DESC LIMIT 1",
             (id.text().as_str(), node.as_str(), <&str>::from(WorkflowStepStatus::Skipped), <&str>::from(WorkflowStepStatus::Pending), <&str>::from(WorkflowStepStatus::WaitingMemory)),
             |row| Ok((text_column(row, 0, |text| WorkflowRunId::new(&text))?,
@@ -225,13 +227,15 @@ impl PreviewSource {
             .into_values()
             .flatten()
             .filter_map(|event| {
-                if let SessionEvent::WorkflowStepCompleted(completed) = event.event
-                    && completed.execution_index.get() < execution_index
-                {
-                    completed.run_variables_ref
-                } else {
-                    None
-                }
+                let (index, assignments) =
+                    if let SessionEvent::WorkflowStepCompleted(step) = event.event {
+                        (step.execution_index, step.run_variables_ref)
+                    } else if let SessionEvent::WorkflowStepSkipped(step) = event.event {
+                        (step.execution_index, step.run_variables_ref)
+                    } else {
+                        return None;
+                    };
+                assignments.filter(|_| index.get() < execution_index)
             })
             .collect();
         Ok(Some(Self {
@@ -287,7 +291,8 @@ impl PreviewSource {
             };
             if key.execution_index != step.execution_index
                 && key.node_id == step.node_id
-                && record.status == WorkflowStepStatus::Succeeded
+                && (record.status == WorkflowStepStatus::Succeeded
+                    || record.reused_version_id.is_some())
             {
                 run_index += 1;
             }
@@ -299,11 +304,10 @@ impl PreviewSource {
                 },
             );
         }
-        let mut variables = Map::new();
+        let mut variables = Arc::new(Map::new());
         for payload in self.variables {
-            for (name, variable) in read_run_variables(payloads, &payload).await? {
-                variables.insert(name, variable.value);
-            }
+            let assignments = read_run_variables(payloads, Some(&payload)).await?;
+            apply_run_variables(&mut variables, assignments);
         }
         let run = self.run.run;
         Ok(ExpressionBindings {
@@ -318,7 +322,7 @@ impl PreviewSource {
                 .ok_or("the run's start is not an instant")?,
             time_zone: TimeZone::system(),
             environment_rows: self.environment_rows.into(),
-            run_variables: Arc::new(variables),
+            run_variables: variables,
             kept_values: preview.kept.read(run.definition_id).await?.into(),
             run_id: run.workflow_run_id,
             run_trigger: self.trigger,

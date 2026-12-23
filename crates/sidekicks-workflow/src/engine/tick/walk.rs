@@ -28,6 +28,7 @@ use self::lineage::StepLineage;
 use self::round::{NodeRounds, Round, RoundSlot, SlotOpenings};
 use crate::expressions::lineage::StepOutputs;
 use crate::kinds::flow::loop_items::LoopPass;
+use crate::kinds::records::StepRunVariable;
 
 mod first_to_arrive;
 mod graph;
@@ -87,7 +88,7 @@ pub(crate) enum WalkSkipReason {
     /// Its node is disabled, so its input passes on.
     Disabled,
     /// An earlier step's data stands in for it.
-    Reused(ReusedStepRecord),
+    Reused(Box<ReusedStepRecord>),
 }
 
 /// The earlier step a reused skip carries the data of, as its row and event record it, with the
@@ -100,6 +101,10 @@ pub(crate) struct ReusedStepRecord {
     pub(crate) input_ref: WorkflowPayloadRef,
     /// That step's output, which the skip passes on.
     pub(crate) output_ref: WorkflowPayloadRef,
+    /// The stored assignments, which another run can reuse from this skip.
+    pub(crate) run_variables_ref: Option<WorkflowPayloadRef>,
+    /// The assignments to apply when this step is reached.
+    pub(crate) run_variables: BTreeMap<String, StepRunVariable>,
     /// The hash of the pin that step ran on, where it recorded one.
     pub(crate) pin_hash: Option<WorkflowContentHash>,
     /// Its main outputs' items, in output order, which move into the run's outputs as it replays.

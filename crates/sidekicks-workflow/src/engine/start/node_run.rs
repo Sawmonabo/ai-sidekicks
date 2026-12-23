@@ -25,7 +25,8 @@ use crate::engine::payload_reservations::ReservedPayloadError;
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::tick::{ReusedSeedStep, ReusedStepRecord, RunGraph};
 use crate::runs::step_payload::{
-    StepPayloadReadError, mint_payload_artifact_id, read_step_payload, split_step_outputs,
+    StepPayloadReadError, mint_payload_artifact_id, read_run_variables, read_step_payload,
+    split_step_outputs,
 };
 
 /// A node run's start: how it ended, and the nodes its run executes and reuses, as the node run's
@@ -178,10 +179,9 @@ impl WorkflowRunStarter {
 impl StartedNodeRun {
     /// The node run of `plan` over `graph`, the graph the plan was made on, sealing nothing:
     /// covering every node the plan names, and replaying each settled step of the nodes it reuses
-    /// or reads as the target's prior input, its output read back through `payloads` and split by
-    /// its counts. A step the walk skips on its own is left out, since the walk never readies it to
-    /// replay: every step of a node `graph` disables, and a skip that passed no items on. Fails as
-    /// [`StepPayloadReadError`] says when an output cannot be read back.
+    /// or reads as the target's prior input, including the recorded assignments and split outputs.
+    /// Leaves out skips the walk handles itself. Fails with [`StepPayloadReadError`] if a payload
+    /// cannot be read.
     pub(crate) async fn from_plan(
         graph: &RunGraph,
         plan: PartialRunPlan,
@@ -197,6 +197,8 @@ impl StartedNodeRun {
         {
             let items = read_step_payload(payloads, &settled.output_ref).await?;
             let outputs = split_step_outputs(items, &output_lengths)?;
+            let run_variables =
+                read_run_variables(payloads, settled.run_variables_ref.as_ref()).await?;
             let from = settled.origin();
             reused.push(StartedReusedStep {
                 seed: ReusedSeedStep {
@@ -206,6 +208,8 @@ impl StartedNodeRun {
                         from,
                         input_ref: settled.input_ref,
                         output_ref: settled.output_ref,
+                        run_variables_ref: settled.run_variables_ref,
+                        run_variables,
                         pin_hash: settled.pin_hash,
                         outputs,
                     },
@@ -231,6 +235,7 @@ impl StartedNodeRun {
                     reused_from: record.from.clone(),
                     input_ref: record.input_ref.clone(),
                     output_ref: record.output_ref.clone(),
+                    run_variables_ref: record.run_variables_ref.clone(),
                     output_item_counts: reused
                         .seed
                         .output_lengths
@@ -255,7 +260,10 @@ impl StartedNodeRun {
         let mut copies = Vec::new();
         for step in &mut self.reused {
             let record = &mut step.seed.record;
-            for reference in [&mut record.output_ref, &mut record.input_ref] {
+            for reference in [&mut record.output_ref, &mut record.input_ref]
+                .into_iter()
+                .chain(record.run_variables_ref.iter_mut())
+            {
                 if let WorkflowPayloadRef::Artifact {
                     artifact_id,
                     item_count,

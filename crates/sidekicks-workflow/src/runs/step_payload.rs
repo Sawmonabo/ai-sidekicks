@@ -268,19 +268,20 @@ pub(crate) async fn read_step_payload(
     }
 }
 
-/// The run variables `run_variables_ref` stores, one item each, read through `payloads`. Fails
-/// with the reason when they do not read.
+/// Reads the assignments a step recorded. A missing reference means the step set no variables.
 pub(crate) async fn read_run_variables(
     payloads: &dyn StepPayloadArtifacts,
-    run_variables_ref: &WorkflowPayloadRef,
-) -> Result<BTreeMap<String, StepRunVariable>, String> {
+    run_variables_ref: Option<&WorkflowPayloadRef>,
+) -> Result<BTreeMap<String, StepRunVariable>, StepPayloadReadError> {
+    let Some(run_variables_ref) = run_variables_ref else {
+        return Ok(BTreeMap::new());
+    };
     read_step_payload(payloads, run_variables_ref)
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
         .into_iter()
         .map(|item| {
             let stored: StoredRunVariable =
-                serde_json::from_value(item.json.0).map_err(|error| error.to_string())?;
+                serde_json::from_value(item.json.0).map_err(StepPayloadReadError::Json)?;
             Ok((
                 stored.name,
                 StepRunVariable {

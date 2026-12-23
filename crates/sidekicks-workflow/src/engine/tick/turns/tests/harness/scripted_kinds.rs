@@ -62,6 +62,8 @@ enum Script {
     /// Keeps the run variable `report`, above the inline cap, for later runs, then passes its
     /// inputs on.
     Keep,
+    /// Emits the parameters evaluated for the first input item.
+    Params,
     /// The loop: one pass of its body on an item marked `pass`, done once that item comes back.
     Loop,
 }
@@ -143,6 +145,12 @@ impl NodeExecutor for ScriptedExecutor {
                     ))));
                 }
                 Script::Empty => vec![Vec::new()],
+                Script::Params => {
+                    let params = context.item_params(0).await.map_err(|error| {
+                        StepFailure::Failed(Box::new(uncoded_step_error(error.to_string())))
+                    })?;
+                    vec![vec![item(Value::Object(Arc::unwrap_or_clone(params)))]]
+                }
                 Script::Loop => match inputs.concat() {
                     back if back.iter().any(|item| item.json.0.get("pass").is_some()) => {
                         vec![back, Vec::new()]
@@ -284,6 +292,7 @@ pub(super) fn kinds(signal: &Arc<Signals>) -> Arc<NodeKindTable> {
             scripted("test.form", 1, Script::Form),
             scripted("test.agent", 1, Script::Agent),
             scripted("test.keep", 1, Script::Keep),
+            scripted("test.params", 1, Script::Params),
             NodeKind {
                 loop_output: Some(1),
                 ..scripted("test.batches", 1, Script::Batches)
