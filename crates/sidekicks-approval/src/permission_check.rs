@@ -65,8 +65,8 @@ use tokio_util::sync::CancellationToken;
 
 use self::step_action::{StepActionAsk, StepGate};
 use crate::ask_description::{
-    ProviderAskDescription, bounded_wire_text, derive_ask_rule_subject, describe_provider_ask,
-    may_allow_stand, may_allow_stand_over, read_command_line,
+    ProviderAskDescription, bounded_wire_text, describe_provider_ask, may_allow_stand_over,
+    read_command_line,
 };
 use crate::callback_tool_approvals::decided_outcome;
 use crate::permission_asks::REMOVED_SERVER_REFUSAL;
@@ -217,8 +217,6 @@ struct DaemonCardAsk {
 // What one read of an ask's command line answers, for every step that reads it.
 struct AskReading {
     command_refusal: Option<&'static str>,
-    subject: Option<String>,
-    may_allow_stand: bool,
     description: ProviderAskDescription,
 }
 
@@ -253,8 +251,6 @@ impl PermissionCheck {
                 AskReading {
                     command_refusal: line
                         .and_then(|line| refuse_shell_command(&background_work, &[], reader, line)),
-                    subject: derive_ask_rule_subject(line, &read_ask),
-                    may_allow_stand: may_allow_stand(reader, line, &read_ask),
                     description: describe_provider_ask(reader, line, &read_ask),
                 }
             })
@@ -273,7 +269,8 @@ impl PermissionCheck {
             }
             None => {}
         }
-        let rule = match reading.subject.as_ref() {
+        let description = reading.description;
+        let rule = match description.rule_subject.as_ref() {
             Some(subject) => {
                 self.deps
                     .rules
@@ -281,7 +278,7 @@ impl PermissionCheck {
                         ask.session_id,
                         ask.action.rule_kind(),
                         subject,
-                        reading.description.resource_descriptor.tool_server.as_ref(),
+                        description.resource_descriptor.tool_server.as_ref(),
                         false,
                     )
                     .await?
@@ -317,13 +314,12 @@ impl PermissionCheck {
             }
         }
         if let Some(rule) = rule
-            && reading.may_allow_stand
+            && description.may_allow_stand
             && decision != Some(McpToolDecision::Ask)
         {
             return Ok(ProviderAskVerdict::AnsweredByRule(rule));
         }
         refuse_withdrawn(withdrawal)?;
-        let description = reading.description;
         let card = self
             .deps
             .approvals

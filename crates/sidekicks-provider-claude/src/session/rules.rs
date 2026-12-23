@@ -9,9 +9,8 @@
 //! the rule out of every file it sits in that the person keeps, the person's own settings, a
 //! project's shared and local ones; a rule the managed settings keep is refused, since the daemon
 //! never edits the administrator's files. A file is edited in place, every other byte kept, and a
-//! file that is not a strict JSON object is refused, never overwritten. A command allow a prefix
-//! rule would stretch over a force push or a branch delete is never handed over: the daemon answers
-//! each ask it covers.
+//! file that is not a strict JSON object is refused, never overwritten. A prefix that could allow
+//! destructive Git stays with the daemon, which checks each command when Claude Code asks.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

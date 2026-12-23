@@ -348,7 +348,7 @@ enum AskCase {
 #[case::removal_at_reviewed(AskCase::RemovalAtReviewed, &["card offering a rule: false"])]
 #[case::correction_twice(AskCase::CorrectionTwice, &["allowed", "card offering a rule: true"])]
 #[case::flagged(AskCase::FlaggedUnderAllow, &["card offering a rule: false"])]
-#[case::allowed_by_rule(AskCase::AllowedByRule, &["rule git push"])]
+#[case::allowed_by_rule(AskCase::AllowedByRule, &["rule git reset", "card offering a rule: false"])]
 #[case::unterminated_quote(AskCase::UnterminatedQuote, &["card offering a rule: false"])]
 #[tokio::test]
 async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
@@ -422,13 +422,16 @@ async fn a_provider_ask_is_answered_by_the_first_step_that_settles_it(
         AskCase::AllowedByRule => {
             fixture
                 .remember(
-                    command("git push"),
-                    "git push",
+                    command("git reset"),
+                    "git reset",
                     RememberedRuleSense::Allow,
                     false,
                 )
                 .await;
-            vec![fixture.ask("ask-1", command("git push"))]
+            vec![
+                fixture.ask("ask-1", command("git reset file.txt")),
+                fixture.ask("ask-2", command("git reset --hard")),
+            ]
         }
         AskCase::UnterminatedQuote => {
             vec![fixture.ask("ask-1", command("git push \"unterminated"))]

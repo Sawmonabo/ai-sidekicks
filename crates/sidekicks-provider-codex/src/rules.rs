@@ -7,8 +7,8 @@
 //! rule, takes a rule out of each home or project file that holds it, never out of a system file.
 //! Codex drops every rule file's rules when one rule file does not load, so a rule Codex would
 //! refuse is refused before anything is written, and a revoke that would leave a file Codex refuses
-//! is refused with the file untouched. A command allow a prefix rule would stretch over a force
-//! push or a branch delete is never written: the daemon answers each ask it covers. The rules in
+//! is refused with the file untouched. A prefix that could allow destructive Git stays with the
+//! daemon, which checks each command when Codex asks. The rules in
 //! force are read by evaluating every rule file Codex loads, the system's and the person's own
 //! among them, as Codex's own loader evaluates them.
 

@@ -44,6 +44,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{RevokeRuleParams, RuleFileChange};
@@ -581,6 +582,11 @@ impl ApprovalRules {
         rule: &KeptRule,
         project_folder: Option<PathBuf>,
     ) -> Result<(), ApprovalRuleError> {
+        // A prefix withheld from the provider has no file entry to revoke. Any identical
+        // entry in a provider file belongs to the person.
+        if covers_destructive_git(&rule.rule) {
+            return Ok(());
+        }
         (self.revoke_at_provider)(RevokeRuleParams {
             file_change: RuleFileChange::Revoke,
             session_id,

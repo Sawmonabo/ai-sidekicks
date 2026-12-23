@@ -9,8 +9,8 @@
 //! steered into the same turn after the decline; and a command or path the person corrected as a
 //! decline, a steer asking the agent to use the corrected one, and Codex's next ask for exactly
 //! that one in the same turn naming the card it was approved on. The decision always goes first, so
-//! a rule that cannot be kept never leaves the call waiting. A command allow Codex would keep as a
-//! prefix that also lets a force push through is never handed over: the daemon answers each ask.
+//! a rule that cannot be kept never leaves the call waiting. The daemon handles each ask for a
+//! command prefix that could also allow destructive Git.
 //! Codex keeps one pending question per turn, so a second question on a turn takes the first's
 //! card back.
 

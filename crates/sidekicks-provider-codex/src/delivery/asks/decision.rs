@@ -8,10 +8,8 @@ use sidekicks_provider::port::permission_ask::{
 use crate::app_server_protocol::{COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE};
 use crate::server_requests::{CodexRoutedMethod, CodexServerRequestAnswer};
 
-/// The approval pipeline's answer as Codex's own decision: an allow a rule made or answered is
-/// kept for the conversation, unless Codex could keep it only as a prefix that also lets a force
-/// push through; a corrected one is a decline that the steer after it carries, and a refusal is a
-/// decline.
+/// Translates a card answer into Codex's decision. The daemon retains rules that could allow
+/// destructive Git. A correction declines the original command before the steer carries the edit.
 pub(super) fn compose_codex_answer(answer: &ProviderPermissionAnswer) -> CodexServerRequestAnswer {
     match answer {
         ProviderPermissionAnswer::Refuse { reason, .. } => CodexServerRequestAnswer::Refuse {

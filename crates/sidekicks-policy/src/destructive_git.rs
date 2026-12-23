@@ -1,8 +1,5 @@
-//! Which git commands are destructive, a force push or a branch delete, read wherever a line runs
-//! them, the strings its shells run and the lines a git command's settings run included; the
-//! subcommand a git command runs, past git's own options; what its settings for its own run make
-//! it run; and which standing rules a provider keeps as a prefix that would also let a destructive
-//! one through, which no provider can narrow and so is never handed to one.
+//! Recognizes Git commands that can discard work, including commands in nested shells and
+//! settings passed to Git. An allow that could reach such a command stays with the daemon.
 
 use std::sync::Arc;
 
@@ -15,6 +12,8 @@ use crate::shell_commands::{
     PositionedByte, ShellCommand, ShellLineReader, ShellLineReading, ShellWord, WordText,
     folded_program_name, is_option,
 };
+
+mod operations;
 
 // The options before git's subcommand that take the next word as their value.
 const GIT_OPTIONS_WITH_VALUE: &[&str] = &[
@@ -31,31 +30,17 @@ const GIT_OPTIONS_WITH_VALUE: &[&str] = &[
 // The options before git's subcommand that can change what it runs, alone or with `=<value>`.
 const GIT_OPTIONS_CHANGING_WHAT_RUNS: &[&str] = &["-c", "--config-env", "--exec-path"];
 
-// The subcommands that can push with force, delete a remote branch or delete a local one.
-const DESTRUCTIVE_GIT_SUBCOMMANDS: &[&str] = &["push", "branch"];
-
-// The long options of `git push` that force or delete, by any prefix, alone or with `=<value>`.
-const PUSH_DESTRUCTIVE_OPTIONS: &[&str] = &[
-    "--force",
-    "--force-with-lease",
-    "--force-if-includes",
-    "--delete",
-    "--mirror",
-    "--prune",
-];
-
-// The short options of `git push` that force (`f`) or delete (`d`), alone or in a cluster.
-const PUSH_DESTRUCTIVE_LETTERS: &[char] = &['f', 'd'];
-
-// The long option of `git branch` that deletes, and its short ones (`d`, `D`).
-const BRANCH_DELETE_OPTIONS: &[&str] = &["--delete"];
-const BRANCH_DELETE_LETTERS: &[char] = &['d', 'D'];
-
 // The short options of git's subcommands that take a value, as git's `-h` option tables and its
 // manual pages list them: in a cluster, the rest of the word past such a letter is its value.
 const GIT_VALUE_LETTERS: &[(&str, &[char])] = &[
     ("push", &['o']),
     ("branch", &['u']),
+    ("reset", &['U']),
+    ("checkout", &['b', 'B', 'U']),
+    ("switch", &['c', 'C']),
+    ("restore", &['s', 'U']),
+    ("clean", &['e']),
+    ("update-ref", &['m']),
     ("rebase", &['x', 'X', 's', 'S', 'C']),
     ("grep", &['e', 'f', 'm', 'A', 'B', 'C', 'O']),
     ("difftool", &['x', 't']),
@@ -73,14 +58,8 @@ pub struct GitSubcommandReading<W> {
     pub changes_what_runs: bool,
 }
 
-/// Whether the line `reading` holds runs a force push or a branch delete anywhere, the lines its
-/// listed programs hand a shell, the here-document or here-string a shell reads as its input on
-/// its own statement and the lines its git settings hand a shell included, each reread on
-/// `reader`. Each command is read by the words its text spells, so one whose program only the run
-/// decides counts as none; a shell fed by a pipe or a file is not read; a line not read whole
-/// counts as one when the words it still shows name one, its listed shells' `-c` strings and
-/// `eval`'s words reread; a string the reader leaves unread holds no command, so it reads as no
-/// destructive git.
+/// Whether the line runs destructive Git, including commands in shell strings, here-documents
+/// and Git settings. An incomplete line counts only where its visible words name a command.
 pub fn runs_destructive_git(reader: &mut ShellLineReader, reading: &ShellLineReading) -> bool {
     // The strings still to judge, so a nesting depth costs a list entry and never a stack frame.
     let mut rereads = Vec::new();
@@ -102,12 +81,8 @@ pub fn read_git_subcommand<W: WordText>(
     take_git_subcommand(&mut argument_words.into_iter(), |_, _| {})
 }
 
-/// Whether a provider keeping `rule` as a prefix over its subject's words would also let a force
-/// push or a branch delete through: a command allow on `git` alone, `git push` or `git branch`,
-/// git named by its name, a path ending in it (`./git`) or zsh's `=git`, in any case and with a
-/// trailing `.exe` or none, as a file system that ignores case or Windows runs it. The subject's
-/// words are split as the providers split them, on any whitespace. Such a rule is the daemon's
-/// alone, which answers each ask it covers and sends a destructive one to the card.
+/// Whether a command allow could also let destructive Git through as a provider prefix.
+/// The daemon keeps such rules and checks the full command each time the provider asks.
 pub fn covers_destructive_git(rule: &ProviderAskRule) -> bool {
     if rule.action != ToolCallActionKind::Command || rule.sense != RememberedRuleSense::Allow {
         return false;
@@ -116,13 +91,17 @@ pub fn covers_destructive_git(rule: &ProviderAskRule) -> bool {
         .subject
         .split(is_ecmascript_whitespace)
         .filter(|word| !word.is_empty());
-    let is_git = words
+    if !words
         .next()
-        .is_some_and(|word| names_git(program_name_of(word)));
-    let subcommand = words.next();
-    is_git
-        && words.next().is_none()
-        && subcommand.is_none_or(|subcommand| DESTRUCTIVE_GIT_SUBCOMMANDS.contains(&subcommand))
+        .is_some_and(|word| names_git(program_name_of(word)))
+    {
+        return false;
+    }
+    let reading = read_git_subcommand(&mut words);
+    reading.changes_what_runs
+        || reading
+            .subcommand
+            .is_none_or(|subcommand| operations::can_discard_work(subcommand, words, true))
 }
 
 /// The short options of git's `subcommand` that take a value, read from git's `-h` option tables
@@ -173,10 +152,9 @@ pub fn is_git_option_among(
     false
 }
 
-// The name of the program a subject's first word, as written, runs, as the list matches it: the
-// text past its last `/`, or with no `/` the name zsh's `=name` names.
+// Rule text can name a path in either spelling, or zsh's `=name`.
 fn program_name_of(written: &str) -> &str {
-    match written.rsplit_once('/') {
+    match written.rsplit_once(['/', '\\']) {
         Some((_, name)) => name,
         None => written.strip_prefix('=').unwrap_or(written),
     }
@@ -224,8 +202,7 @@ fn runs_git_words(run: &[String]) -> bool {
     })
 }
 
-// A push that forces or deletes, or a branch delete, of a git command, its aliases' words put in
-// place of the subcommand each names, as git runs them.
+// Expand aliases defined by the command itself before judging what it runs.
 fn is_destructive_git(command: ShellCommand<'_>, settings: &GitRunSettings) -> bool {
     if !command.program().is("git") {
         return false;
@@ -268,11 +245,8 @@ fn is_destructive_git(command: ShellCommand<'_>, settings: &GitRunSettings) -> b
     }
 }
 
-// A push that forces or deletes, or a branch delete, of git's `arguments`, read by the words
-// their text spells: a word that spells alternatives, a brace expansion's or an ANSI-C string's
-// the shells decode apart, counts as a match wherever a word is read, since one of them may be
-// git's own option, its value, the subcommand or an option of a push; a word only the run decides,
-// a parameter, a substitution or a pattern, is none of them.
+// Brace alternatives can spell a subcommand, option or value. A parameter alone tells us
+// nothing about the word the shell will supply.
 fn is_destructive_git_arguments<W: WordText>(arguments: impl Iterator<Item = W>) -> bool {
     let mut rest = arguments;
     let mut takes_alternatives = false;
@@ -285,32 +259,7 @@ fn is_destructive_git_arguments<W: WordText>(arguments: impl Iterator<Item = W>)
     let Some(subcommand) = reading.subcommand else {
         return false;
     };
-    if subcommand.is("push") {
-        return rest.any(|word| {
-            word.spells_alternatives()
-                || is_git_option_among(
-                    word,
-                    PUSH_DESTRUCTIVE_OPTIONS,
-                    PUSH_DESTRUCTIVE_LETTERS,
-                    git_value_letters("push"),
-                )
-                // A refspec that forces (`+main`) or deletes (`:main`) the branch it names.
-                || word.starts_with("+")
-                || word.starts_with(":")
-        });
-    }
-    if subcommand.is("branch") {
-        return rest.any(|word| {
-            word.spells_alternatives()
-                || is_git_option_among(
-                    word,
-                    BRANCH_DELETE_OPTIONS,
-                    BRANCH_DELETE_LETTERS,
-                    git_value_letters("branch"),
-                )
-        });
-    }
-    false
+    operations::can_discard_work(subcommand, rest, false)
 }
 
 /// What a git command's settings for its own run make it run: the aliases it defines, through

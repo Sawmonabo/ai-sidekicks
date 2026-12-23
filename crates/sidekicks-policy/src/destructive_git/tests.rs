@@ -7,7 +7,7 @@ use super::*;
 const LIMIT: usize = 4096;
 
 #[rstest]
-// The shell's own grammar, including the static words of a line that could not be read whole.
+// A rule can cover the ordinary use of a subcommand without covering a loss of work.
 #[case::force_push("git push --force", true)]
 #[case::plain_push("git push origin main", false)]
 #[case::forcing_refspec("git push origin +main", true)]
@@ -16,6 +16,48 @@ const LIMIT: usize = 4096;
 #[case::branch_delete("git branch -D x", true)]
 #[case::push_cluster("git push -qf", true)]
 #[case::dry_run("git push --dry-run origin main", false)]
+#[case::push_option_value("git push -o --force origin", false)]
+#[case::push_matching("git push origin :", false)]
+#[case::push_after_options("git push -- origin +main", true)]
+#[case::hard_reset("git -C repo reset --hard HEAD", true)]
+#[case::shortened_hard_reset("git --git-dir=.git reset --har", true)]
+#[case::reset_file("git reset file.txt", false)]
+#[case::reset_option_as_path("git reset -- --hard", false)]
+#[case::checkout_path("git checkout HEAD -- one.txt", true)]
+#[case::checkout_branch("git checkout main", false)]
+#[case::checkout_new_branch("git checkout -bfix", false)]
+#[case::forced_checkout("git checkout -qf main", true)]
+#[case::restore_path("git restore one.txt", true)]
+#[case::restore_index("git restore --staged one.txt", false)]
+#[case::restore_source("git restore -sSOURCE one.txt", true)]
+#[case::restore_option_as_path("git restore -- --staged", true)]
+#[case::restore_both("git restore -SW one.txt", true)]
+#[case::clean_files("git clean -fdx", true)]
+#[case::clean_preview("git clean -nfd", false)]
+#[case::clean_exclusion("git clean -e -f", false)]
+#[case::drop_stash("git stash drop", true)]
+#[case::clear_stashes("git stash clear", true)]
+#[case::save_stash("git stash", false)]
+#[case::stash_message("git stash push -m drop", false)]
+#[case::discard_changes("git switch --discard-changes main", true)]
+#[case::force_switch("git switch -f main", true)]
+#[case::switch_new_branch("git switch --force-create fix", false)]
+#[case::remove_worktree("git worktree remove --force ../topic", true)]
+#[case::other_worktree("git worktree add -f ../topic", false)]
+#[case::expire_reflog("git reflog expire --all", true)]
+#[case::delete_reflog("git reflog delete HEAD@{1}", true)]
+#[case::read_reflog("git reflog show", false)]
+#[case::collect_now("git gc --prune=now", true)]
+#[case::ordinary_collection("git gc", false)]
+#[case::prune("git prune", true)]
+#[case::forced_branch_delete("git branch --delete --force x", true)]
+#[case::clustered_branch_delete("git branch -fd x", true)]
+#[case::merged_branch_delete("git branch -d x", false)]
+#[case::delete_reference("git update-ref -d refs/heads/topic", true)]
+#[case::reference_message("git update-ref -m -d refs/heads/topic HEAD", false)]
+#[case::amend("git commit --amend", false)]
+#[case::filter_branch("git filter-branch --force", false)]
+// The shell's own grammar, including the static words of a line that could not be read whole.
 #[case::chain("git fetch && git push --force", true)]
 #[case::pipeline("echo x | git push --force", true)]
 #[case::subshell("( git push --force )", true)]
@@ -183,7 +225,7 @@ const LIMIT: usize = 4096;
 // git reads a long option of a push or a branch by prefix, and names a program by the last
 // segment of its path.
 #[case::push_delete_by_prefix("git push --dele origin main", true)]
-#[case::branch_delete_by_prefix("git branch --dele x", true)]
+#[case::branch_delete_by_prefix("git branch --dele x", false)]
 #[case::git_named_by_an_absolute_path("/usr/bin/git push --force", true)]
 // A here-string on xargs's statement is xargs's own input, the words it appends, never the line
 // of the shell it runs; a here-string a `<` file redirect follows stays the shell's line, as zsh
@@ -222,6 +264,18 @@ fn a_line_reads_destructive_git(#[case] line: &str, #[case] is_destructive: bool
     RememberedRuleSense::Allow,
     ToolCallActionKind::Command,
     "git push origin",
+    true
+)]
+#[case::reset(
+    RememberedRuleSense::Allow,
+    ToolCallActionKind::Command,
+    "git -C repo reset",
+    true
+)]
+#[case::stash_listing(
+    RememberedRuleSense::Allow,
+    ToolCallActionKind::Command,
+    "git stash list",
     false
 )]
 #[case::other_subcommand(

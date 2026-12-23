@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::port::permission_ask::{McpToolAsk, ProviderAskAction};
 use sidekicks_provider::port::session_rules::{RecordedTool, SessionRuleCheck, SessionRulePort};
 
@@ -79,7 +80,11 @@ impl SessionRulePort for ApprovalRules {
                 })
                 .await?;
             // A provider can retain a grant by spelling after the effective binding changes.
-            let matches = |row: &RuleRow| row.action == kind && provider_subject(row) == subject;
+            let matches = |row: &RuleRow| {
+                row.action == kind
+                    && provider_subject(row) == subject
+                    && !covers_destructive_git(&provider_rule_of(row))
+            };
             let has_server_grant = || {
                 in_force
                     .iter()

@@ -14,9 +14,8 @@
 //!   option before its script word, over a command run through another (`sudo`, `env`, `xargs`),
 //!   or over a git command whose options change what it runs or run a line of their own
 //!   (`git -c …`, `git rebase -x …`), would answer commands the card never named.
-//! - A force push or a branch delete, wherever the line runs it, is `destructiveGit` and takes no
-//!   standing allow, and no rule in force answers it: it always reaches the card. So does an ask
-//!   the provider's own safety check flagged.
+//! - An ask about destructive Git or one a provider flagged always reaches the card. No standing
+//!   allow answers it or is offered on it.
 //! - A change to one file names its path, as does a read; a change to several files names none.
 //! - A search names the folder it searches, as a read of that folder, or where it names none its
 //!   tool, every use of which the rule covers.
@@ -54,6 +53,10 @@ pub(crate) struct ProviderAskDescription {
     pub(crate) category: ApprovalCategory,
     /// The target as free text, else the tool's name, else the action's kind.
     pub(crate) scope: ApprovalScope,
+    /// The full subject for matching a rule, even when it cannot fit on the wire.
+    pub(crate) rule_subject: Option<String>,
+    /// Whether a standing allow may answer this ask.
+    pub(crate) may_allow_stand: bool,
     /// What the card draws.
     pub(crate) resource_descriptor: ApprovalResourceDescriptor,
 }
@@ -98,10 +101,14 @@ pub(crate) fn describe_provider_ask(
     // A subject the wire bound had to change no longer says exactly what the rule would cover.
     let is_subject_exact =
         subject.as_ref().map(ApprovalScope::as_str) == derived_subject.as_deref();
-    let standing_allow_offered =
-        may_allow_stand_on(ask, category, derived_subject.as_deref()) && is_subject_exact;
+    let may_allow_stand = !ask.rule_scopes.is_empty()
+        && allows_replay(ask)
+        && may_allow_stand_over(category, derived_subject.as_deref());
+    let standing_allow_offered = may_allow_stand && is_subject_exact;
     ProviderAskDescription {
         category,
+        rule_subject: derived_subject,
+        may_allow_stand,
         resource_descriptor: ApprovalResourceDescriptor {
             subject: subject.unwrap_or_else(|| scope.clone()),
             standing_allow_offered,
@@ -119,24 +126,11 @@ pub(crate) fn describe_provider_ask(
     }
 }
 
-/// Whether a standing allow may stand on `ask`, made on its card or answering it while in force:
-/// the provider keeps a rule on it, neither the daemon nor the provider's own safety check flagged
-/// it, and it has a subject to name. `reading` is as [`describe_provider_ask`] takes it.
-pub(crate) fn may_allow_stand(
-    reader: &mut ShellLineReader,
-    reading: Option<&ShellLineReading>,
-    ask: &ProviderPermissionAsk,
-) -> bool {
-    let category = category_of(reader, reading, &ask.action);
-    let subject = derive_ask_rule_subject(reading, ask);
-    may_allow_stand_on(ask, category, subject.as_deref())
-}
-
 /// The subject a standing rule on `ask` names, of the kind [`ProviderAskAction::rule_kind`] gives:
 /// as [`derive_rule_subject`] derives it from the ask's action, and for a search that names no
 /// folder the tool's own name, which every use of the tool matches. `reading` is as
 /// [`describe_provider_ask`] takes it.
-pub(crate) fn derive_ask_rule_subject(
+fn derive_ask_rule_subject(
     reading: Option<&ShellLineReading>,
     ask: &ProviderPermissionAsk,
 ) -> Option<String> {
@@ -247,14 +241,6 @@ pub(crate) fn allows_replay(ask: &ProviderPermissionAsk) -> bool {
     !ask.is_provider_flagged
         && !ask.is_asked_by_rule
         && ask.mcp_tool.as_ref().is_none_or(McpToolAsk::can_remember)
-}
-
-fn may_allow_stand_on(
-    ask: &ProviderPermissionAsk,
-    category: ApprovalCategory,
-    subject: Option<&str>,
-) -> bool {
-    !ask.rule_scopes.is_empty() && allows_replay(ask) && may_allow_stand_over(category, subject)
 }
 
 fn command_subject_of(command: ShellCommand<'_>) -> Option<String> {

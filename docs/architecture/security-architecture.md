@@ -242,7 +242,7 @@ A session has exactly one owner and no other people, so the matrix is not a grid
 
 - `fileWrite` outside the bound workspace
 - `networkAccess` unless the active policy explicitly allows it
-- `destructiveGit` operations (force push, branch delete)
+- [`destructiveGit` operations](../specs/010-approvals-permissions-and-trust-boundaries.md#required-behavior) always reach the person at Read-only and Ask, even with a standing allow.
 
 **Unconditional actions (no approval needed):**
 
