@@ -15,8 +15,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::callback_tool::BROWSER_CALL_PAGE_TOOL;
 use sidekicks_contracts::preview::page::{
-    PreviewNavigationTarget, PreviewPage, PreviewPageId, PreviewPageNavigateRequest,
-    PreviewPageRequest,
+    PreviewNavigationTarget, PreviewPage, PreviewPageNavigateRequest, PreviewPageRequest,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -303,9 +302,9 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         if name == "browser_navigate" {
             let url = pages::address(field(&args, "url")?)?;
-            let page_id = current(&session).map_or_else(new_id, |tab| tab.page_id);
+            let page_id = current(&session).map_or_else(pages::new_id, |tab| tab.page_id);
             let loaded = self.load(id, page_id, url, OpenPage::Tool).await?;
-            output.code(format!(
+            output.code(format_args!(
                 "await page.goto({});",
                 output::quoted(loaded.address.as_str())
             ));
@@ -317,7 +316,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 to: PreviewNavigationTarget::Back {},
             })
             .await?;
-            output.code("await page.goBack();".to_owned());
+            output.code("await page.goBack();");
         }
         let mut live = session.live.lock().await;
         let mut tab = current(&session).ok_or("No page is open. Open a web address first.")?;
@@ -325,7 +324,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let events = page.events();
         match name {
             BROWSER_LIST_PAGE_TOOLS => {
-                output.result(serde_json::to_string_pretty(&page_tools(page))?)
+                output.result(serde_json::to_string_pretty(&page_tools(page))?);
             }
             BROWSER_CALL_PAGE_TOOL => {
                 let name = field(&args, "name")?;
@@ -339,29 +338,28 @@ impl<L: PageLink + 'static> Browser<L> {
             "browser_console_messages" => {
                 output
                     .text_or_file(&args, events.messages(field(&args, "level")?))
-                    .await?
+                    .await?;
             }
             "browser_network_requests" => {
-                output.text_or_file(&args, events.requests(&args)?).await?
+                output.text_or_file(&args, events.requests(&args)?).await?;
             }
             "browser_network_request" => {
                 output
                     .text_or_file(&args, events.request(page, &args).await?)
-                    .await?
+                    .await?;
             }
             "browser_take_screenshot" => output.screenshot(page, &args).await?,
             "browser_evaluate" => {
                 output
                     .text_or_file(&args, actions::evaluate(page, &args).await?)
-                    .await?
+                    .await?;
             }
             "browser_find" => {
                 output
                     .text_or_file(&args, actions::find(page, &args).await?)
-                    .await?
+                    .await?;
             }
-            "browser_snapshot" => {}
-            "browser_navigate" | "browser_navigate_back" => {}
+            "browser_snapshot" | "browser_navigate" | "browser_navigate_back" => {}
             _ => {
                 let paths = if args["paths"].is_array() {
                     self.uploads(id, &args["paths"]).await?
@@ -402,7 +400,7 @@ impl<L: PageLink + 'static> Browser<L> {
             if let Some(modal) = events.modal() {
                 output.modal(&modal);
             } else {
-                page.refresh(&mut tab).await?;
+                page.refresh(&mut tab, None).await?;
                 output.page(&tab);
                 output
                     .snapshot(page, &args, name == "browser_snapshot")
@@ -410,7 +408,7 @@ impl<L: PageLink + 'static> Browser<L> {
             }
         }
         for path in session.saved.take() {
-            output.result(format!("Downloaded file saved to {}", path.display()));
+            output.result(format_args!("Downloaded file saved to {}", path.display()));
         }
         Ok(output.finish())
     }
@@ -455,10 +453,15 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         if action == "new" {
             if let Some(url) = args["url"].as_str() {
-                self.load(session.id, new_id(), pages::address(url)?, OpenPage::Tool)
-                    .await?;
+                self.load(
+                    session.id,
+                    pages::new_id(),
+                    pages::address(url)?,
+                    OpenPage::Tool,
+                )
+                .await?;
             } else {
-                self.blank(session, new_id()).await?;
+                self.blank(session, pages::new_id()).await?;
             }
             return Ok(());
         }
@@ -476,8 +479,4 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         Ok(())
     }
-}
-
-fn new_id() -> PreviewPageId {
-    PreviewPageId::new(uuid::Uuid::now_v7().to_string()).expect("a page UUID")
 }

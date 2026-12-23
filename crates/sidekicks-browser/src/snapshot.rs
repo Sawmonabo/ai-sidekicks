@@ -67,7 +67,7 @@ struct Script {
 
 /// An object handle in the target where the referenced element lives.
 pub(crate) struct ResolvedRef {
-    /// DevTools id of the element.
+    /// `DevTools` id of the element.
     pub(crate) object_id: String,
     /// The session in which to use the handle.
     pub(crate) session: String,
@@ -346,7 +346,7 @@ impl Page {
                             stitch(&mut tree, &reference, &mut Some(nodes));
                         }
                         Err(error) => {
-                            tracing::debug!(%error,"an embedded frame closed before its snapshot")
+                            tracing::debug!(%error,"an embedded frame closed before its snapshot");
                         }
                     }
                 }

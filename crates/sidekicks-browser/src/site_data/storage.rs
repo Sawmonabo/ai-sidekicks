@@ -1,11 +1,12 @@
 //! A hidden page at the exact origin, intercepted before the network, gives the utility world
-//! access to local storage and IndexedDB. No site script or service worker runs during a carry.
+//! access to local storage and `IndexedDB`. No site script or service worker runs during a carry.
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use crate::cdp::{Connection, Page, Result, field};
 use crate::host::Browser;
@@ -60,7 +61,7 @@ impl Inspector {
     async fn desktop<L: PageLink + 'static>(browser: &Browser<L>, owner: u64) -> Result<Self> {
         let request = PreviewPageRequest {
             session_id: SessionId::try_from(uuid::Uuid::nil())?,
-            page_id: PreviewPageId::new(format!("storage-{}", uuid::Uuid::now_v7()))
+            page_id: PreviewPageId::new(format!("storage-{}", mint_uuid_v7()))
                 .expect("a storage page"),
         };
         let (page, _) = browser.inner.relay.open(owner, &request).await?;

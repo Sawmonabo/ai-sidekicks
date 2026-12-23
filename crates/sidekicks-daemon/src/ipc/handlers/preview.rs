@@ -174,7 +174,7 @@ pub(crate) fn register(
         service.target(owner, request).await.map_err(failure)?;
     });
     report!(PreviewPageDebuggerReport, |service, owner, request| {
-        service.report(owner, request).map_err(failure)?;
+        service.report(owner, &request).map_err(failure)?;
     });
     report!(PreviewPageLocalInputReport, |service, owner, request| {
         service.local_input(owner, &request.page_id);

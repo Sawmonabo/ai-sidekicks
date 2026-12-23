@@ -34,7 +34,7 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::SendGate;
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
-use sidekicks_platforms::PinnedProcess;
+use sidekicks_platforms::{PinnedProcess, this_process};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::damage::DatabaseDamageWatch;
 use tokio::io::{AsyncWriteExt as _, DuplexStream};
@@ -215,7 +215,7 @@ impl Harness {
             daemon_side,
             Arc::clone(&outbox),
             transport,
-            None,
+            Some(this_process()),
             false,
             Arc::clone(&self.services),
             stop.clone(),

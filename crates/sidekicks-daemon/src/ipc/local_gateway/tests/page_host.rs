@@ -17,9 +17,6 @@ use sidekicks_contracts::preview::page_host::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::super::connection::serve_connection;
-use super::super::next_transport_id;
-use super::super::writer::Outbox;
 use super::{Connection, SESSION_TOKEN, assert_refusal, call, harness, settle, within};
 
 const TARGET_REPORT: &str = <PreviewPageTargetReport as Method>::DESCRIPTOR.method;
@@ -29,16 +26,7 @@ const DEBUGGER_SEND: &str = <PreviewPageDebuggerSend as Method>::DESCRIPTOR.meth
 #[tokio::test]
 async fn a_stand_in_main_on_the_client_answers_a_daemon_request_and_the_daemon_reads_it() {
     let harness = harness();
-    let (client_side, daemon_side) = tokio::io::duplex(1 << 20);
-    tokio::spawn(serve_connection(
-        daemon_side,
-        Outbox::new(),
-        next_transport_id(),
-        None,
-        false,
-        Arc::clone(&harness.services),
-        CancellationToken::new(),
-    ));
+    let client_side = harness.connect(1 << 20).client.frames.into_inner();
     let main = JsonRpcClient::new();
     main.answer_daemon_requests::<PreviewPageDebuggerSend, _, _>(
         |params: PreviewPageDebuggerMessageRequest| async move {
@@ -137,6 +125,12 @@ async fn a_second_page_host_is_refused_while_the_first_holds_the_role_and_taken_
     let harness = harness();
     let mut first = harness.connect(1 << 20);
     take_page_host(&mut first).await;
+    let lifetime = harness
+        .services
+        .page_host
+        .page_lifetime(first.transport.0)
+        .expect("the first connection holds the page host");
+    assert!(!lifetime.is_cancelled());
     let mut second = harness.connect(1 << 20);
 
     second
@@ -156,6 +150,7 @@ async fn a_second_page_host_is_refused_while_the_first_holds_the_role_and_taken_
     within(first.serving)
         .await
         .expect("the first connection ends");
+    assert!(lifetime.is_cancelled());
     settle().await;
     take_page_host(&mut second).await;
 }

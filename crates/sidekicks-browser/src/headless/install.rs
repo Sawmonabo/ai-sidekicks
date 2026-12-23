@@ -24,37 +24,37 @@ struct Build {
 const BUILDS: &[Build] = &[
     Build {
         platform: "linux64",
-        bytes: 125797539,
+        bytes: 125_797_539,
         md5: "dD2se6+Z6qcuIhM16pZvBw==",
         sha256: "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20",
     },
     Build {
         platform: "linux-arm64",
-        bytes: 125711061,
+        bytes: 125_711_061,
         md5: "Y7JjEbYwKEdpZANoezVM1Q==",
         sha256: "81ab9d4d3c301dc5fdfb6c541b9e6632b16fc819a6a854460f40a76fe2b2c476",
     },
     Build {
         platform: "mac-arm64",
-        bytes: 103778487,
+        bytes: 103_778_487,
         md5: "DlFzouaq+2z7axsdckdo9w==",
         sha256: "94e4337b70cbc5638f0935fbc46b9f242bc7416f657e3fbe924baf348404b53d",
     },
     Build {
         platform: "mac-x64",
-        bytes: 109130614,
+        bytes: 109_130_614,
         md5: "2vblUheITDgX4Tt+CgtAGQ==",
         sha256: "8a9e4a32ba5b1a796f8b16d01896e355cf6662544d9743296394fd999d782331",
     },
     Build {
         platform: "win64",
-        bytes: 123826519,
+        bytes: 123_826_519,
         md5: "rT33sBjoEAhkmSHMEEwqdA==",
         sha256: "5af4c82cf4b351ec4bad4c71dcf938af14fccea8a0eb0d5c2a7b49ccc922698c",
     },
     Build {
         platform: "win32",
-        bytes: 118995069,
+        bytes: 118_995_069,
         md5: "LQ3VxhLS3OOXT4PvrXMhbQ==",
         sha256: "ece13c20d22e1ac9d09ffaee898c98af9018a7bebcf28dd655f0026d9f792f88",
     },

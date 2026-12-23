@@ -15,6 +15,7 @@ use sidekicks_contracts::wire::attachment::{self, parse_received};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::TransportId;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use super::outbound::{OutboundCallError, OutboundCalls};
 
@@ -30,11 +31,18 @@ pub(crate) struct PageHostRole {
 /// The connection holding the role and its outbound calls.
 struct PageHostHolder {
     transport: TransportId,
+    closed: CancellationToken,
     calls: Arc<OutboundCalls>,
     /// The connection's claiming calls still running.
     claims_running: usize,
     /// Whether one of the connection's claiming calls succeeded, which keeps the role.
     has_claim_succeeded: bool,
+}
+
+impl Drop for PageHostHolder {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
 }
 
 impl PageHostRole {
@@ -67,6 +75,7 @@ impl PageHostRole {
             None => {
                 *holder = Some(PageHostHolder {
                     transport,
+                    closed: CancellationToken::new(),
                     calls: Arc::clone(calls),
                     claims_running: 1,
                     has_claim_succeeded: false,
@@ -105,6 +114,14 @@ impl PageHostRole {
 impl PageLink for PageHostRole {
     fn transport_id(&self) -> Option<u64> {
         lock(&self.holder).as_ref().map(|held| held.transport.0)
+    }
+
+    fn page_lifetime(&self, owner: u64) -> Result<CancellationToken, PageLinkError> {
+        lock(&self.holder)
+            .as_ref()
+            .filter(|held| held.transport.0 == owner)
+            .map(|held| held.closed.child_token())
+            .ok_or(PageLinkError::ConnectionClosed)
     }
 
     fn call<M>(

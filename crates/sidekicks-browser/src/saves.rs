@@ -11,6 +11,7 @@ use sidekicks_contracts::preview::staging::{
     PreviewPageDownloadReportRequest, PreviewPageDownloadReportResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{create_missing_private_folders, volume_free_bytes};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
@@ -175,7 +176,7 @@ async fn finish(data: &Path, id: &str, download: &Download) -> Result<()> {
         };
         let mut target = folder.join(&name);
         if target.try_exists()? {
-            target = folder.join(format!("{}-{name}", uuid::Uuid::now_v7()));
+            target = folder.join(format!("{}-{name}", mint_uuid_v7()));
         }
         std::fs::hard_link(&source, &target)?;
         std::fs::remove_file(source)?;

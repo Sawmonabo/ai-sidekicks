@@ -233,11 +233,7 @@ impl Discovery {
     }
 
     fn scope(&self, session: &Session, folder: SessionWorkingFolder) -> (Option<WslPlace>, Scope) {
-        let (terminals, roots) = self
-            .roots
-            .get()
-            .map(|roots| roots(&session.id))
-            .unwrap_or_default();
+        let (terminals, roots) = self.roots.get().map_or_default(|roots| roots(&session.id));
         let place = match folder.place {
             Some(Place::Wsl(place)) => Some(place),
             Some(Place::Windows(_)) | None => None,
@@ -567,7 +563,7 @@ fn local_address(url: &Url) -> Option<(Option<IpAddr>, Port)> {
         Host::Domain(domain) if domain.trim_end_matches('.') == "localhost" => None,
         Host::Ipv4(ip) if ip.is_loopback() || ip.is_unspecified() => Some(IpAddr::V4(ip)),
         Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => Some(IpAddr::V6(ip)),
-        _ => return None,
+        Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_) => return None,
     };
     Some((ip, Port::new(url.port_or_known_default()?)?))
 }

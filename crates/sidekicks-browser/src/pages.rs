@@ -15,6 +15,7 @@ use sidekicks_contracts::preview::page::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::web_address::web_address_fault;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::{Port, SafeInt};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -25,6 +26,11 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::cdp::{Page, Result, field};
+
+/// Mints the identifier shared by a new tab and its debugger.
+pub(crate) fn new_id() -> PreviewPageId {
+    PreviewPageId::new(mint_uuid_v7().to_string()).expect("a page UUID")
+}
 
 /// A refusal the caller can report without including the address entered.
 #[derive(Debug, thiserror::Error)]
@@ -166,7 +172,7 @@ impl Store {
             page.released = true;
         }
         Ok(Arc::new(Session {
-            servers: Default::default(),
+            servers: crate::dev_servers::Servers::default(),
             saved: Arc::default(),
             network: Arc::default(),
             id,
@@ -345,12 +351,10 @@ impl Page {
     }
 
     /// Reads Chromium's own entry id and the guest port that served it, if any.
-    pub(crate) async fn history(&self, offset: i64) -> Result<(i64, Url, Option<Port>)> {
-        let history = self.send("Page.getNavigationHistory", json!({})).await?;
-        let index = history["currentIndex"]
-            .as_i64()
-            .and_then(|value| value.checked_add(offset))
-            .and_then(|value| usize::try_from(value).ok())
+    pub(crate) async fn history(&self, offset: isize) -> Result<(i64, Url, Option<Port>)> {
+        let (history, current) = self.navigation_history(None).await?;
+        let index = current
+            .checked_add_signed(offset)
             .ok_or("No history in this direction.")?;
         let entry = &history["entries"][index];
         let id = entry["id"]
@@ -361,35 +365,31 @@ impl Page {
         Ok((id, url, port))
     }
 
-    /// Waits for the actual entry change before the previous URL can discard the new route.
-    pub(crate) async fn go_to_entry(&self, id: i64) -> Result<()> {
-        let mut changes = self.changes();
-        self.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
-            .await?;
-        tokio::time::timeout(crate::cdp::CALL_TIMEOUT, async {
-            loop {
-                let history = self.send("Page.getNavigationHistory", json!({})).await?;
-                let index = history["currentIndex"]
-                    .as_u64()
-                    .and_then(|at| usize::try_from(at).ok())
-                    .ok_or("No current history entry.")?;
-                if history["entries"][index]["id"] == id {
-                    return Ok(());
-                }
-                changes.changed().await?;
-            }
-        })
-        .await?
+    /// Resolve the tab even when its navigation succeeded but its final history read failed.
+    pub(crate) async fn finish_navigation(
+        &self,
+        page: &mut PreviewPage,
+        navigation: Result<()>,
+        expected_entry: Option<i64>,
+    ) -> Result<()> {
+        let result = match navigation {
+            Ok(()) => self.refresh(page, expected_entry).await,
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            page.load_state = PreviewPageLoadState::Failed {};
+        }
+        result
     }
 
-    /// Reads the actual address, title and history depths after navigation.
-    pub(crate) async fn refresh(&self, page: &mut PreviewPage) -> Result<()> {
-        let history = self.send("Page.getNavigationHistory", json!({})).await?;
+    /// Read the address, title and history depths once Back or Forward reaches its entry.
+    pub(crate) async fn refresh(
+        &self,
+        page: &mut PreviewPage,
+        expected_entry: Option<i64>,
+    ) -> Result<()> {
+        let (history, current) = self.navigation_history(expected_entry).await?;
         let entries = history["entries"].as_array().ok_or("No page history.")?;
-        let current = history["currentIndex"]
-            .as_u64()
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or("The page has no current entry.")?;
         let entry = entries.get(current).ok_or("No current page.")?;
         let url = field(entry, "url")?;
         if url == "about:blank" {
@@ -405,9 +405,11 @@ impl Page {
         {
             ports.insert(id, port);
         }
-        page.host = url.host_str().unwrap_or_default().to_owned();
+        url.host_str()
+            .unwrap_or_default()
+            .clone_into(&mut page.host);
         page.address = public_address(url)?;
-        page.title = field(entry, "title")?.to_owned();
+        field(entry, "title")?.clone_into(&mut page.title);
         let blank = entries
             .first()
             .is_some_and(|entry| entry["url"] == "about:blank");

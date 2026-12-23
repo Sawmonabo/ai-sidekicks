@@ -20,6 +20,7 @@ use sidekicks_contracts::preview::page_host::{
     PreviewPageSiteDataCarryResponse, PreviewPageSiteDataClear, PreviewPageSiteDataClearRequest,
     PreviewSignInPageOpen, PreviewSignInPageOpenRequest, PreviewSiteDomain,
 };
+use sidekicks_contracts::wire::BoolLiteral;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -327,7 +328,7 @@ impl<L: PageLink + 'static> Browser<L> {
             storage::desktop(self, owner, &connection, false, Vec::new()).await?;
         }
         Ok(PreviewPageSiteDataCarryResponse {
-            carried: Default::default(),
+            carried: BoolLiteral,
         })
     }
 
@@ -412,7 +413,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.clear_sites(Some(&request.origin), true).await?;
         Ok(BrowserCookieClearResponse {
             origin: request.origin,
-            cleared: Default::default(),
+            cleared: BoolLiteral,
         })
     }
 
@@ -424,7 +425,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.clear_sites(Some(&request.origin), false).await?;
         Ok(BrowserSiteDataForgetResponse {
             origin: request.origin,
-            forgotten: Default::default(),
+            forgotten: BoolLiteral,
         })
     }
 
@@ -432,7 +433,7 @@ impl<L: PageLink + 'static> Browser<L> {
     pub async fn clear(&self) -> Result<BrowserSiteDataClearResponse> {
         self.clear_sites(None, false).await?;
         Ok(BrowserSiteDataClearResponse {
-            cleared: Default::default(),
+            cleared: BoolLiteral,
         })
     }
 
@@ -495,7 +496,7 @@ impl<L: PageLink + 'static> Browser<L> {
 
     /// Opens a sign-in page on the shared profile, outside any session.
     pub async fn sign_in(&self, request: BrowserSiteRequest) -> Result<BrowserSiteSignInResponse> {
-        let page_id = PreviewPageId::new(uuid::Uuid::now_v7().to_string()).expect("a page UUID");
+        let page_id = crate::pages::new_id();
         self.inner
             .pages
             .visit(vec![request.origin.as_str().to_owned()])

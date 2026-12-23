@@ -18,6 +18,7 @@ use sidekicks_contracts::preview::page_host::{
     PreviewPageDebuggerMessageRequest, PreviewPageTargetReportRequest,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::BoolLiteral;
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -76,7 +77,12 @@ pub(crate) enum OpenPage<'a> {
     /// An agent waits for the load event and receives a navigation failure directly.
     Tool,
     /// A workflow pins its sandbox and chooses the load milestone.
-    Workflow { wait: &'a str, sandboxed: bool },
+    Workflow {
+        /// The navigation milestone requested by the step.
+        wait: &'a str,
+        /// Whether the workflow requires a sandboxed browser.
+        sandboxed: bool,
+    },
 }
 
 impl<L: PageLink + 'static> Browser<L> {
@@ -102,7 +108,7 @@ impl<L: PageLink + 'static> Browser<L> {
             discovery,
             release,
             tools,
-            data: Default::default(),
+            data: crate::site_data::SiteData::default(),
             pages,
             relay: Relay::new(link),
             browsers,
@@ -140,7 +146,7 @@ impl<L: PageLink + 'static> Browser<L> {
     pub async fn fetch(&self) -> Result<BrowserChromiumFetchResponse> {
         self.inner.browsers.fetch(None).await?;
         Ok(BrowserChromiumFetchResponse {
-            started: Default::default(),
+            started: BoolLiteral,
         })
     }
 
@@ -176,12 +182,12 @@ impl<L: PageLink + 'static> Browser<L> {
         let page = self
             .ensure(&session, &mut live, &frame.pages[at], None, false)
             .await?;
-        page.refresh(&mut frame.pages[at]).await?;
+        page.refresh(&mut frame.pages[at], None).await?;
         self.inner.pages.save(&session, frame).await
     }
 
     /// Accepts one event or reply only from the connection owning this page.
-    pub fn report(&self, owner: u64, request: PreviewPageDebuggerMessageRequest) -> Result<()> {
+    pub fn report(&self, owner: u64, request: &PreviewPageDebuggerMessageRequest) -> Result<()> {
         self.inner.relay.report(owner, request)
     }
 
@@ -204,7 +210,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 Some(port),
             ),
         };
-        let id = PreviewPageId::new(uuid::Uuid::now_v7().to_string()).expect("a page UUID");
+        let id = pages::new_id();
         let page = self
             .load(request.session_id, id, url, OpenPage::Preview(server))
             .await?;
@@ -268,18 +274,17 @@ impl<L: PageLink + 'static> Browser<L> {
         destination.keep(&session, &id, &self.inner.discovery);
         self.inner.pages.save(&session, frame.clone()).await?;
         self.selection_changed(session.id);
-        match destination.navigate(page, wait).await {
-            Ok(()) => page.refresh(&mut frame.pages[at]).await?,
-            Err(error) => {
-                frame.pages[at].load_state = PreviewPageLoadState::Failed {};
-                if !matches!(source, OpenPage::Preview(_)) {
-                    self.inner.pages.save(&session, frame).await?;
-                    return Err(error);
-                }
-                tracing::debug!("Preview couldn't load the page");
-            }
-        }
+        let navigation = destination.navigate(page, wait).await;
+        let result = page
+            .finish_navigation(&mut frame.pages[at], navigation, None)
+            .await;
         self.inner.pages.save(&session, frame).await?;
+        if let Err(error) = result {
+            if !matches!(source, OpenPage::Preview(_)) {
+                return Err(error);
+            }
+            tracing::debug!(error = error.as_ref(), "Preview couldn't load the page");
+        }
         Ok(session.updates.borrow().pages[at].clone())
     }
 
@@ -299,7 +304,7 @@ impl<L: PageLink + 'static> Browser<L> {
         if frame.pages[at].released
             || !matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {})
         {
-            page.refresh(&mut frame.pages[at]).await?;
+            page.refresh(&mut frame.pages[at], None).await?;
         }
         frame.active_index = pages::active(Some(at));
         self.inner.pages.save(&session, frame).await?;
@@ -326,12 +331,17 @@ impl<L: PageLink + 'static> Browser<L> {
         let at = pages::index(&frame, &request.page_id)?;
         if stopped.is_some_and(|endpoint| !session.servers.stopped(&frame.pages[at], endpoint)) {
             return Ok(PreviewPageCloseResponse {
-                closed: Default::default(),
+                closed: BoolLiteral,
             });
         }
-        if let Some(view) = live.get(&request.page_id) {
+        if let Some(view) = live
+            .get(&request.page_id)
+            .filter(|view| view.owner.is_none())
+        {
             self.dispose(&request, view).await?;
-        } else if self.inner.relay.link.transport_id().is_some() {
+        }
+        // A surviving desktop view can rejoin before its old session handle is replaced.
+        if self.inner.relay.link.transport_id().is_some() {
             self.inner.relay.close(&request).await?;
         }
         live.remove(&request.page_id);
@@ -348,7 +358,7 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.pages.save(&session, frame).await?;
         self.selection_changed(session.id);
         Ok(PreviewPageCloseResponse {
-            closed: Default::default(),
+            closed: BoolLiteral,
         })
     }
 
@@ -435,21 +445,25 @@ impl<L: PageLink + 'static> Browser<L> {
             frame.pages[at] = opening;
             destination.keep(&session, &request.page_id, &self.inner.discovery);
             self.inner.pages.save(&session, frame.clone()).await?;
-            let result = if let Some(id) = history.filter(|_| destination.reaches(&url)) {
-                page.go_to_entry(id).await
+            let expected = history.filter(|_| destination.reaches(&url));
+            let navigation = if let Some(id) = expected {
+                page.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
+                    .await
+                    .map(|_| ())
             } else if reload && destination.reaches(&url) {
                 page.send("Page.reload", json!({})).await.map(|_| ())
             } else {
                 destination.navigate(page, "load").await
             };
-            if let Err(error) = result {
-                frame.pages[at].load_state = PreviewPageLoadState::Failed {};
-                self.inner.pages.save(&session, frame).await?;
-                return Err(error);
-            }
+            let result = page
+                .finish_navigation(&mut frame.pages[at], navigation, expected)
+                .await;
+            self.inner.pages.save(&session, frame).await?;
+            result?;
+        } else {
+            page.refresh(&mut frame.pages[at], None).await?;
+            self.inner.pages.save(&session, frame).await?;
         }
-        page.refresh(&mut frame.pages[at]).await?;
-        self.inner.pages.save(&session, frame).await?;
         let tab = &session.list().pages[at];
         let answer = PreviewPageNavigateResponse {
             page_id: request.page_id,
@@ -579,7 +593,8 @@ impl<L: PageLink + 'static> Browser<L> {
         view: &LivePage,
     ) -> Result<()> {
         if let Some(owner) = view.owner {
-            if Some(owner) == self.inner.relay.link.transport_id() {
+            if !view.page.connection.closed() && Some(owner) == self.inner.relay.link.transport_id()
+            {
                 self.inner.relay.close(request).await?;
             }
         } else if !view.page.connection.closed() {
@@ -618,7 +633,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 if matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {}) {
                     continue;
                 }
-                if let Err(error) = view.page.refresh(&mut frame.pages[at]).await {
+                if let Err(error) = view.page.refresh(&mut frame.pages[at], None).await {
                     tracing::debug!(error = error.as_ref(), "Couldn't read the changed page");
                     continue;
                 }

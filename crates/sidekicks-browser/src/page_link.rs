@@ -3,11 +3,15 @@
 //! [`PageLink`], which the daemon implements over the connection main dialed.
 
 use sidekicks_contracts::method::Method;
+use tokio_util::sync::CancellationToken;
 
 /// Sends one daemon-to-main request to the page host and awaits its typed answer.
 pub trait PageLink: Send + Sync {
     /// The current page-host connection. A replacement must never receive the previous host's calls.
     fn transport_id(&self) -> Option<u64>;
+
+    /// A child token canceled when the named desktop gives up its role.
+    fn page_lifetime(&self, owner: u64) -> Result<CancellationToken, PageLinkError>;
 
     /// Sends `M` with `params` to the connection holding the page-host role and reads its answer
     /// to `M`'s contract. Fails when no connection holds the role, the connection closes before

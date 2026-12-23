@@ -343,39 +343,36 @@ impl Browsers {
                 ),
             }
         }
-        let browser = match launched {
-            Some(browser) => browser,
-            None => {
-                let program = self.fetch(session).await?;
-                match self
-                    .start(program.clone(), sandboxed, primary.is_some(), true)
-                    .await
-                {
-                    Ok(browser) => browser,
-                    Err(error) => {
-                        match self
-                            .launch
-                            .spawner
-                            .run(move || {
-                                sidekicks_platforms::browser_launch_issue(&program, sandboxed)
-                            })
-                            .await?
-                        {
-                            Ok(Some(issue)) => {
-                                if let Some(reason) = diagnosis(issue) {
-                                    *sidekicks_std::mutex_lock::lock(&self.failure) =
-                                        Some(reason.clone());
-                                    return Err(crate::pages::Refusal::CannotStart(reason).into());
-                                }
+        let browser = if let Some(browser) = launched {
+            browser
+        } else {
+            let program = self.fetch(session).await?;
+            match self
+                .start(program.clone(), sandboxed, primary.is_some(), true)
+                .await
+            {
+                Ok(browser) => browser,
+                Err(error) => {
+                    match self
+                        .launch
+                        .spawner
+                        .run(move || sidekicks_platforms::browser_launch_issue(&program, sandboxed))
+                        .await?
+                    {
+                        Ok(Some(issue)) => {
+                            if let Some(reason) = diagnosis(issue) {
+                                *sidekicks_std::mutex_lock::lock(&self.failure) =
+                                    Some(reason.clone());
+                                return Err(crate::pages::Refusal::CannotStart(reason).into());
                             }
-                            Ok(None) => {}
-                            Err(cause) => tracing::warn!(
-                                error = &cause as &dyn std::error::Error,
-                                "Couldn't diagnose the browser launch"
-                            ),
                         }
-                        return Err(error);
+                        Ok(None) => {}
+                        Err(cause) => tracing::warn!(
+                            error = &cause as &dyn std::error::Error,
+                            "Couldn't diagnose the browser launch"
+                        ),
                     }
+                    return Err(error);
                 }
             }
         };

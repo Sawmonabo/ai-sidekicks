@@ -201,7 +201,7 @@ fn loopback(address: SocketAddr) -> Option<SocketAddr> {
         IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
             IpAddr::V6(Ipv6Addr::LOCALHOST)
         }
-        _ => return None,
+        IpAddr::V4(_) | IpAddr::V6(_) => return None,
     };
     Some(SocketAddr::new(ip, address.port()))
 }

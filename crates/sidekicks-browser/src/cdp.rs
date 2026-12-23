@@ -1,4 +1,4 @@
-//! Flat DevTools sessions over either wire. The reader only routes frames, so decoding one
+//! Flat `DevTools` sessions over either wire. The reader only routes frames, so decoding one
 //! command's result or dropping a caller cannot stop any other page.
 
 use std::collections::{HashMap, VecDeque};
@@ -53,7 +53,7 @@ impl Drop for Pending<'_> {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.routing.closed.cancel();
+        self.close();
     }
 }
 
@@ -224,10 +224,13 @@ impl Routing {
 
 impl Connection {
     /// Routes writes through a native debugger. Reports come back through receive.
-    pub(crate) fn new(write: Box<SendFrame>) -> Arc<Self> {
+    pub(crate) fn new(write: Box<SendFrame>, closed: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             write,
-            routing: Arc::default(),
+            routing: Arc::new(Routing {
+                closed,
+                ..Routing::default()
+            }),
             next: AtomicU64::new(1),
             available: Semaphore::new(32),
         })
@@ -236,15 +239,18 @@ impl Connection {
     /// A single writer completes each NUL frame even when its caller is canceled.
     pub(crate) fn pipe(reader: PipeChildReader, mut writer: PipeChildWriter) -> Arc<Self> {
         let (outbound, mut messages) = mpsc::channel::<String>(8);
-        let connection = Self::new(Box::new(move |message| {
-            let outbound = outbound.clone();
-            Box::pin(async move {
-                outbound
-                    .send(message)
-                    .await
-                    .map_err(|_closed| "The browser closed.".into())
-            })
-        }));
+        let connection = Self::new(
+            Box::new(move |message| {
+                let outbound = outbound.clone();
+                Box::pin(async move {
+                    outbound
+                        .send(message)
+                        .await
+                        .map_err(|_closed| "The browser closed.".into())
+                })
+            }),
+            CancellationToken::new(),
+        );
         let routing = Arc::clone(&connection.routing);
         tokio::spawn(async move {
             let write = async move {
@@ -274,6 +280,11 @@ impl Connection {
                 Arc::new(crate::saves::Downloads::new(data)),
             )
         });
+    }
+
+    /// Wake pending calls and history reads as soon as their debugger disappears.
+    pub(crate) fn close(&self) {
+        self.routing.closed.cancel();
     }
 
     /// Receives the native debugger's unmodified JSON.
@@ -331,7 +342,7 @@ impl Connection {
             .await?;
         let session = field(&answer, "sessionId")?.to_owned();
         let load = Arc::new(Signals {
-            snapshots: Default::default(),
+            snapshots: crate::snapshot::Snapshots::default(),
             events: crate::tools::events::Events::new(Arc::downgrade(self), session.clone()),
             loads: watch::channel(VecDeque::new()).0,
             changed: watch::channel(()).0,
@@ -443,6 +454,47 @@ impl Page {
             .await
     }
 
+    /// Chromium can acknowledge a navigation while its old document is already inactive.
+    /// Wait for the next page event and repeat only the read, never the navigation itself.
+    pub(crate) async fn navigation_history(&self, expected: Option<i64>) -> Result<(Value, usize)> {
+        let mut changes = self.changes();
+        let read = async {
+            loop {
+                match self.send("Page.getNavigationHistory", json!({})).await {
+                    Ok(history) => {
+                        let current = history["currentIndex"]
+                            .as_u64()
+                            .and_then(|at| usize::try_from(at).ok())
+                            .ok_or("The page has no current entry.")?;
+                        let id = history["entries"][current]["id"]
+                            .as_i64()
+                            .ok_or("The page has no current entry.")?;
+                        if expected.is_none_or(|wanted| wanted == id) {
+                            return Ok((history, current));
+                        }
+                    }
+                    Err(error) => {
+                        if error.to_string() != "Not attached to an active page" {
+                            return Err(error);
+                        }
+                    }
+                }
+                changes.changed().await?;
+            }
+        };
+        self.wait_for_page(read).await?
+    }
+
+    async fn wait_for_page<T>(&self, event: impl Future<Output = T>) -> Result<T> {
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.connection.routing.closed.run_until_cancelled(event),
+        )
+        .await
+        .map_err(|_elapsed| "The page took too long to load.")?
+        .ok_or_else(|| "The browser closed.".into())
+    }
+
     /// Waits for the requested milestone on the loader that accepted navigation.
     pub(crate) async fn navigate(&self, address: &str, wait: &str) -> Result<()> {
         let reply = self.send("Page.navigate", json!({"url":address})).await?;
@@ -461,9 +513,7 @@ impl Page {
                         }
                 })
             });
-            let _loaded = tokio::time::timeout(CALL_TIMEOUT, waiting)
-                .await
-                .map_err(|_elapsed| "The page took too long to load.")??;
+            let _loaded = self.wait_for_page(waiting).await??;
         }
         if !matches!(wait, "" | "load" | "domcontentloaded" | "networkidle") {
             self.wait_for_selector(wait).await?;
@@ -472,7 +522,7 @@ impl Page {
     }
 }
 
-/// A mandatory string in a DevTools response.
+/// A mandatory string in a `DevTools` response.
 pub(crate) fn field<'a>(object: &'a Value, name: &str) -> Result<&'a str> {
     object[name]
         .as_str()

@@ -22,6 +22,14 @@ struct NativeView {
     local_input: bool,
 }
 
+impl Drop for NativeView {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.upgrade() {
+            connection.close();
+        }
+    }
+}
+
 /// Routes the native debuggers by unique page id and transport.
 pub(crate) struct Relay<L> {
     /// The daemon’s connection to the current page host.
@@ -41,6 +49,9 @@ impl<L: PageLink + 'static> Relay<L> {
     /// Registers a re-announced target only under its current owner.
     pub(crate) fn target(&self, owner: u64, request: PreviewPageTargetReportRequest) {
         let mut views = lock(&self.views);
+        if self.link.transport_id() != Some(owner) {
+            return;
+        }
         views.retain(|_, view| view.owner == owner);
         if views
             .get(&request.page_id)
@@ -64,7 +75,7 @@ impl<L: PageLink + 'static> Relay<L> {
     pub(crate) fn report(
         &self,
         owner: u64,
-        request: PreviewPageDebuggerMessageRequest,
+        request: &PreviewPageDebuggerMessageRequest,
     ) -> Result<()> {
         let connection = lock(&self.views)
             .get(&request.page_id)
@@ -121,21 +132,24 @@ impl<L: PageLink + 'static> Relay<L> {
             target
         };
         let link = Arc::clone(&self.link);
-        let connection = Connection::new(Box::new(move |message| {
-            let link = Arc::clone(&link);
-            let page_id = id.clone();
-            Box::pin(async move {
-                if link.transport_id() != Some(owner) {
-                    return Err(PageLinkError::ConnectionClosed.into());
-                }
-                link.call::<PreviewPageDebuggerSend>(&PreviewPageDebuggerMessageRequest {
-                    page_id,
-                    message,
+        let connection = Connection::new(
+            Box::new(move |message| {
+                let link = Arc::clone(&link);
+                let page_id = id.clone();
+                Box::pin(async move {
+                    if link.transport_id() != Some(owner) {
+                        return Err(PageLinkError::ConnectionClosed.into());
+                    }
+                    link.call::<PreviewPageDebuggerSend>(&PreviewPageDebuggerMessageRequest {
+                        page_id,
+                        message,
+                    })
+                    .await?;
+                    Ok(())
                 })
-                .await?;
-                Ok(())
-            })
-        }));
+            }),
+            self.link.page_lifetime(owner)?,
+        );
         {
             let mut views = lock(&self.views);
             let view = views

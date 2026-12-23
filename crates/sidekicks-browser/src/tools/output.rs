@@ -6,6 +6,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 use sidekicks_contracts::preview::page::PreviewPage;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::cdp::{Page, Result, field};
@@ -40,11 +41,11 @@ impl Output {
         }
     }
 
-    pub(super) fn result(&mut self, text: String) {
+    pub(super) fn result(&mut self, text: impl std::fmt::Display) {
         self.sections.push(format!("### Result\n{text}"));
     }
 
-    pub(super) fn code(&mut self, text: String) {
+    pub(super) fn code(&mut self, text: impl std::fmt::Display) {
         self.acted = true;
         self.sections
             .push(format!("### Ran Playwright code\n```js\n{text}\n```"));
@@ -103,7 +104,7 @@ impl Output {
             }
             name.to_owned()
         } else {
-            format!("page-{}.{extension}", uuid::Uuid::now_v7())
+            format!("page-{}.{extension}", mint_uuid_v7())
         };
         let path = self.folder.join(name);
         let mut file = tokio::fs::OpenOptions::new()
@@ -119,7 +120,7 @@ impl Output {
     pub(super) async fn text_or_file(&mut self, args: &Value, text: String) -> Result<()> {
         if let Some(name) = args["filename"].as_str() {
             let path = self.save(Some(name), "txt", text.as_bytes()).await?;
-            self.result(format!("[Result]({path})"));
+            self.result(format_args!("[Result]({path})"));
         } else {
             self.result(text);
         }
@@ -167,7 +168,7 @@ impl Output {
         let data = field(&screenshot, "data")?;
         let bytes = BASE64_STANDARD.decode(data)?;
         let path = self.save(args["filename"].as_str(), kind, &bytes).await?;
-        self.result(format!("- [Screenshot]({path})"));
+        self.result(format_args!("- [Screenshot]({path})"));
         self.image = Some(serde_json::from_value(
             json!({"type":"image","data":data,"mimeType":format!("image/{kind}")}),
         )?);

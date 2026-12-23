@@ -6,7 +6,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Map, Value, json};
 use sidekicks_workflow::engine::ports::browser::PageAction;
 
-const WAIT: &str = r#"async function(selector) {
+const WAIT: &str = r"async function(selector) {
     if (document.querySelector(selector)) return true;
     return await new Promise(resolve => {
         const observer = new MutationObserver(() => {
@@ -16,9 +16,9 @@ const WAIT: &str = r#"async function(selector) {
         function finish(found) { observer.disconnect(); clearTimeout(timer); resolve(found); }
         observer.observe(document, { childList:true, subtree:true, attributes:true });
     });
-}"#;
+}";
 
-const EXTRACT: &str = r#"function({selector,fields}) {
+const EXTRACT: &str = r"function({selector,fields}) {
     const options = Object.entries(fields);
     return Array.from(document.querySelectorAll(selector), match => {
         if (!options.length) return {text: match.textContent.trim()};
@@ -29,9 +29,9 @@ const EXTRACT: &str = r#"function({selector,fields}) {
             return [key, spec.attribute ? node.getAttribute(spec.attribute) : node.textContent.trim()];
         }));
     });
-}"#;
+}";
 
-const LOCATE: &str = r#"async function(selector) {
+const LOCATE: &str = r"async function(selector) {
     const at = performance.now();
     while (performance.now()-at < 25000) {
         const element = document.querySelector(selector);
@@ -48,9 +48,9 @@ const LOCATE: &str = r#"async function(selector) {
         await new Promise(resolve=>setTimeout(resolve,50));
     }
     return null;
-}"#;
+}";
 
-const FOCUS: &str = r#"function(selector) {
+const FOCUS: &str = r"function(selector) {
     const element = document.querySelector(selector);
     if (!element || element.readOnly || element.disabled) return false;
     element.focus();
@@ -64,16 +64,16 @@ const FOCUS: &str = r#"function(selector) {
         element.select();
     } else return false;
     return document.activeElement === element;
-}"#;
+}";
 
-const SUBMIT: &str = r#"function(selector) {
+const SUBMIT: &str = r"function(selector) {
     const element = document.querySelector(selector);
     const form = element?.form || element?.closest('form');
     if (!form) return false;
     const submitter = ['submit','image'].includes(element.type) ? element : undefined;
     HTMLFormElement.prototype.requestSubmit.call(form, submitter);
     return true;
-}"#;
+}";
 
 impl Page {
     /// Runs a fixed function in an isolated world with its own structured argument.
@@ -115,8 +115,8 @@ impl Page {
         fields: &Map<String, Value>,
     ) -> Result<Vec<Value>> {
         if fields.values().any(|value| {
-            !value.is_string()
-                && !(value.is_object()
+            !(value.is_string()
+                || value.is_object()
                     && value.get("selector").is_none_or(Value::is_string)
                     && value.get("attribute").is_none_or(Value::is_string))
         }) {

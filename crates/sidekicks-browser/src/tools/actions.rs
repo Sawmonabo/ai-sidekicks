@@ -1,5 +1,5 @@
 //! Resolve a snapshot reference in its original frame or an unambiguous selector in the main
-//! document. Only browser_evaluate runs a supplied function, in the page's own JavaScript world.
+//! document. Only `browser_evaluate` runs a supplied function, in the page's own JavaScript world.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::output::quoted;
 use crate::cdp::{Connection, Page, Result, field};
 
-const HIT_TARGET: &str = r#"async function(){
+const HIT_TARGET: &str = r"async function(){
     if (!this.isConnected || this.matches(':disabled,[aria-disabled=true]')) return null;
     this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const before=this.getBoundingClientRect();
@@ -21,9 +21,9 @@ const HIT_TARGET: &str = r#"async function(){
     const y=(Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2;
     if (!this.contains(this.getRootNode().elementFromPoint(x,y))) return null;
     return {x,y,width:rect.width,height:rect.height,left:rect.left+scrollX,top:rect.top+scrollY};
-}"#;
+}";
 
-const FILL: &str = r#"function(value){
+const FILL: &str = r"function(value){
     if(!this.isConnected || this.disabled || this.readOnly) throw Error('Field is not editable');
     this.focus();
     if(this.isContentEditable){
@@ -38,16 +38,16 @@ const FILL: &str = r#"function(value){
         return false;
     } else this.select();
     return true;
-}"#;
+}";
 
-const SELECT: &str = r#"function(values){
+const SELECT: &str = r"function(values){
     const wanted=new Set(values);
     const options=Array.from(this.options).filter(item=>wanted.has(item.value)||wanted.has(item.label));
     if (!options.length) throw Error('No matching option');
     for(const item of this.options)item.selected=options.includes(item);
     this.dispatchEvent(new Event('input',{bubbles:true}));
     this.dispatchEvent(new Event('change',{bubbles:true}));
-}"#;
+}";
 
 static LAYOUT: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
@@ -237,6 +237,8 @@ pub(super) async fn find(page: &Page, args: &Value) -> Result<String> {
         .join("\n"))
 }
 
+const SHIFT: u8 = 8;
+
 fn modifier(key: &str) -> u8 {
     match key {
         "Alt" => 1,
@@ -249,7 +251,7 @@ fn modifier(key: &str) -> u8 {
             }
         }
         "Meta" => 4,
-        "Shift" => 8,
+        "Shift" => SHIFT,
         _ => 0,
     }
 }
@@ -274,14 +276,14 @@ async fn key(page: &Page, chord: &str) -> Result<()> {
         page.send("Input.insertText", json!({"text":key})).await?;
         return Ok(());
     };
-    let character = if modifiers & 8 != 0 {
+    let character = if modifiers & SHIFT != 0 {
         item["shiftKey"].as_str()
     } else {
         None
     }
     .or_else(|| item["key"].as_str())
     .unwrap_or(key);
-    let text = if modifiers & 7 == 0 {
+    let text = if matches!(modifiers, 0 | SHIFT) {
         item["text"]
             .as_str()
             .unwrap_or(if character.chars().count() == 1 {

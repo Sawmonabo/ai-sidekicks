@@ -1,5 +1,5 @@
 //! Windows can share one local listener among several tabs viewing the same guest server.
-//! The final tab drops the listener and every connection, including long-lived WebSockets.
+//! The final tab drops the listener and every connection, including long-lived `WebSockets`.
 
 use std::collections::HashMap;
 use std::io;
