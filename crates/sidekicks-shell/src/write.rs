@@ -17,7 +17,6 @@ use futures::future::BoxFuture;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::NullPayload;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::terminal::{TERMINAL_WRITES_WAITING_LIMIT, TerminalId};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
@@ -29,7 +28,8 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::control_lease::{
-    ShellConnection, ShellControlLease, ShellLeaseCaller, ShellWriter, WriteAdmission,
+    ShellConnection, ShellControlLease, ShellLeaseCaller, ShellLeaseRun, ShellWriter,
+    WriteAdmission,
 };
 use crate::paste::{
     HeldWrite, HolderAfterChange, PasteInput, ReleasedWrite, ShellPastePart, ShellPastes,
@@ -175,15 +175,15 @@ impl ShellInput {
         })
     }
 
-    /// Admits typed `text` from the run `run_id` without waiting, in line with every other write;
+    /// Admits typed `text` for the command in `run` without waiting, in line with every other write;
     /// refuses a run not holding the shell `terminal.control.notHeld`, at once or once in line.
     pub(crate) fn admit_run_write(
         self: &Arc<Self>,
-        run_id: RunId,
+        run: ShellLeaseRun,
         text: String,
     ) -> Result<AdmittedShellWrite, DomainError> {
         let shell = Arc::clone(self);
-        let admission = self.lease.admit_write(&ShellWriter::Run(run_id), move || {
+        let admission = self.lease.admit_write(&ShellWriter::Run(run), move || {
             shell.hand_over(ShellWriteInput::Keys(text), None, None)
         })?;
         Ok(AdmittedShellWrite {

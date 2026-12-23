@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_agent::tools::group::AgentTool;
 use sidekicks_agent::tools::listener::port_file_path;
-use sidekicks_agent::tools::session::{list, options, read, search};
+use sidekicks_agent::tools::{bridge, session, shell};
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -43,13 +43,14 @@ use crate::provider_table::PROVIDER_REGISTRATIONS;
 /// The handshake revision both routes are spoken at.
 const REVISION: &str = "2025-06-18";
 
-/// The session tools a started daemon answers, in listing order.
-const ANSWERED_TOOLS: [&str; 4] = [
-    list::DESCRIPTION.name,
-    search::DESCRIPTION.name,
-    options::DESCRIPTION.name,
-    read::DESCRIPTION.name,
-];
+// The tools the daemon answers before deferred tools, in listing order.
+fn answered_tools() -> impl Iterator<Item = &'static str> {
+    session::TOOLS
+        .into_iter()
+        .chain(bridge::TOOLS)
+        .chain(shell::TOOLS)
+        .map(|tool| tool.description.name)
+}
 
 /// Whether the tool servers' listener accepted a connection when the first driver was built.
 static LISTENER_AT_FIRST_BUILD: OnceLock<bool> = OnceLock::new();
@@ -139,7 +140,9 @@ async fn a_started_daemon_lists_the_tools_it_answers_on_both_routes() {
     )
     .await;
     // This route marks deferred tools instead of listing them on a separate server.
-    let mut expected = ANSWERED_TOOLS.to_vec();
+    let mut expected: Vec<_> = answered_tools()
+        .filter(|name| *name != session::remind::DESCRIPTION.name)
+        .collect();
     expected.extend(crate::agent_tools::workflow::tools().map(|tool| tool.description.name));
     assert_eq!(listed_names(&listed), expected);
 
@@ -192,7 +195,10 @@ async fn a_started_daemon_lists_the_tools_it_answers_on_both_routes() {
     .text()
     .await
     .expect("the answer reads");
-    assert_eq!(listed_names(&reply_of(&listed)), ANSWERED_TOOLS);
+    assert_eq!(
+        listed_names(&reply_of(&listed)),
+        answered_tools().collect::<Vec<_>>()
+    );
 
     drop((opened, in_process, claude, codex));
     process

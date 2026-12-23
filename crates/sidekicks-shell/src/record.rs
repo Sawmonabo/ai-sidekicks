@@ -32,6 +32,7 @@ use sidekicks_terminal::{
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::command::ShellCommand;
 use crate::control_lease::{
     EndedCallerCheck, LeaseBroadcast, LeaseReading, ShellControlLease, ShellLeaseCaller,
 };
@@ -76,6 +77,8 @@ pub(crate) struct ShellMarksSeen {
     pub(crate) prompts: u64,
     /// Its command start marks.
     pub(crate) command_starts: u64,
+    /// A marked command is in progress, whichever holder started it.
+    pub(crate) is_running: bool,
     /// Its command end marks.
     pub(crate) command_ends: u64,
     /// The exit code the last end mark carried, `None` for one with none.
@@ -86,7 +89,12 @@ pub(crate) struct ShellMarksSeen {
 /// mark, the marks it reported and its last command's end; the read loop's mark filter sets them.
 #[derive(Default)]
 pub(crate) struct ShellMarkState {
+    /// The command whose output is being read between marks.
+    pub(crate) command: Mutex<Option<Arc<ShellCommand>>>,
+    /// Covers the take and capture too, before the shell has reported a start mark.
+    pub(crate) reserved: AtomicBool,
     is_reporting: AtomicBool,
+    no_command_marks: AtomicBool,
     has_input_since_prompt: AtomicBool,
     last_command_end: Mutex<Option<TerminalCommandEnd>>,
     seen: watch::Sender<ShellMarksSeen>,
@@ -341,6 +349,11 @@ impl ShellRecord {
         self.progress.send_modify(|_| {});
     }
 
+    /// The terminal service that owns this shell's program.
+    pub(crate) fn terminals(&self) -> &Terminals {
+        &self.deps.terminals
+    }
+
     /// Records a new size from the holding pane, for the terminal, the screen's answers and every
     /// later opening frame; answers the terminal's resize.
     pub(crate) fn resize(
@@ -349,6 +362,9 @@ impl ShellRecord {
     ) -> BoxFuture<'static, Result<(), ShellResizeError>> {
         self.lock_state().size = size;
         self.listener.record_size(size);
+        if let Some(command) = lock(&self.marks.command).as_ref() {
+            command.resize(size);
+        }
         self.resize_queue.request(size).boxed()
     }
 
@@ -467,7 +483,12 @@ impl ShellMarkState {
     /// Whether the shell reports its prompt and command marks: false until its first prompt mark
     /// carrying its nonce arrives.
     pub(crate) fn is_reporting(&self) -> bool {
-        self.is_reporting.load(Ordering::SeqCst)
+        self.is_reporting.load(Ordering::SeqCst) && !self.no_command_marks.load(Ordering::SeqCst)
+    }
+
+    /// A prompt without a start mark cannot be followed until the first real start arrives.
+    pub(crate) fn no_command_marks(&self) {
+        self.no_command_marks.store(true, Ordering::SeqCst);
     }
 
     /// Whether something was typed into the shell since its last prompt mark, so a run takes only
@@ -572,6 +593,9 @@ impl OutputFilter for ShellMarkFilter {
     fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
         self.marks.clear();
         self.reader.read(chunk, kept, &mut self.marks);
+        if let Some(command) = lock(&self.state.command).as_ref() {
+            command.read(kept, &self.marks);
+        }
         if self.marks.is_empty() {
             return;
         }
@@ -609,9 +633,17 @@ impl OutputFilter for ShellMarkFilter {
         self.state.seen.send_modify(|seen| {
             for mark in marks {
                 match *mark {
-                    ShellMark::Prompt { .. } => seen.prompts += 1,
-                    ShellMark::CommandStart { .. } => seen.command_starts += 1,
+                    ShellMark::Prompt { .. } => {
+                        seen.is_running = false;
+                        seen.prompts += 1;
+                    }
+                    ShellMark::CommandStart { .. } => {
+                        self.state.no_command_marks.store(false, Ordering::SeqCst);
+                        seen.is_running = true;
+                        seen.command_starts += 1;
+                    }
                     ShellMark::CommandEnd { exit_code, .. } => {
+                        seen.is_running = false;
                         seen.command_ends += 1;
                         seen.last_exit_code = exit_code;
                     }
@@ -622,6 +654,9 @@ impl OutputFilter for ShellMarkFilter {
 
     fn finish(&mut self, kept: &mut Vec<u8>) {
         self.reader.finish(kept);
+        if let Some(command) = lock(&self.state.command).as_ref() {
+            command.read(kept, &[]);
+        }
     }
 }
 

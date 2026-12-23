@@ -54,6 +54,7 @@ pub(super) struct ReadLoop<L: ScreenListener, F> {
     /// Set while the terminal refuses a waiting write, so a waiting key may go as its signal.
     pub(super) input_refusal: TerminalInputRefusal,
     pub(super) resizes: mpsc::Receiver<ResizeCommand>,
+    pub(super) foreground: mpsc::Receiver<super::control::ForegroundCommand>,
     pub(super) processor: Processor,
     pub(super) queue: WriteQueue,
     /// As large as the output's budget, so one read never outgrows the room it found.
@@ -258,6 +259,18 @@ where
     /// key's cut comes before the signal keys and the writes, so a paste's writes waiting in either
     /// queue are dropped ahead of the key.
     fn take_commands(&mut self, watch: &mut TerminalWatch) {
+        use super::control::ForegroundCommand;
+        while let Ok(command) = self.foreground.try_recv() {
+            let answered = match command {
+                ForegroundCommand::Read(answer) => answer.send(watch.input_terminal()).is_ok(),
+                ForegroundCommand::Stop(group, answer) => {
+                    answer.send(watch.stop_foreground(group)).is_ok()
+                }
+            };
+            if !answered {
+                tracing::debug!("the foreground job's caller stopped waiting");
+            }
+        }
         while let Ok(ResizeCommand {
             rows,
             columns,

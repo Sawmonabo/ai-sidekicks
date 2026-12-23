@@ -143,7 +143,7 @@ impl OutputRing {
     }
 
     // The output from `cursor` on; a cursor that fell off the tail's start resumes there.
-    fn read_from(&self, cursor: u64) -> &str {
+    pub(super) fn read_from(&self, cursor: u64) -> &str {
         let from = cursor
             .saturating_sub(self.start)
             .min(self.tail.len() as u64);

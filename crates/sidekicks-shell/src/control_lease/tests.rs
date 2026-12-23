@@ -337,7 +337,7 @@ async fn force_moves_a_device_but_nothing_moves_a_run_which_hands_the_shell_back
         RefusalCode::TerminalControlHeldByOther
     );
     under_test
-        .write(&ShellWriter::Run(command_a.run_id))
+        .write(&ShellWriter::Run(command_a.clone()))
         .await
         .expect("the run writes");
 

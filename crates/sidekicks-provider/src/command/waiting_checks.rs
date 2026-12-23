@@ -92,9 +92,9 @@ pub struct SystemInputWaitReader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WaitingState {
     /// Whether the command waits for input.
-    pub(crate) is_waiting: bool,
+    pub is_waiting: bool,
     /// Whether the terminal's echo is off.
-    pub(crate) is_echo_off: bool,
+    pub is_echo_off: bool,
 }
 
 /// What the checks read from: how many outputs came, and the terminal and output tail the
@@ -107,9 +107,16 @@ struct CheckInputs {
 }
 
 /// One command's checks, run as a task until it drops.
-pub(crate) struct WaitingChecks {
+pub struct WaitingChecks {
     inputs: watch::Sender<CheckInputs>,
     checking: JoinHandle<()>,
+}
+
+type ShellRead = dyn Fn(bool) -> BoxFuture<'static, io::Result<InputWaitReading>> + Send + Sync;
+
+enum ReadSource {
+    Wrapper(Arc<dyn InputWaitReader>),
+    Shell(Box<ShellRead>),
 }
 
 impl WaitingChecks {
@@ -119,13 +126,36 @@ impl WaitingChecks {
         reader: Arc<dyn InputWaitReader>,
         on_state: impl Fn(WaitingState) + Send + 'static,
     ) -> Self {
+        Self::spawn(ReadSource::Wrapper(reader), move |reading, tail| {
+            on_state(WaitingState {
+                is_waiting: is_marked_waiting(reading, tail),
+                is_echo_off: reading.is_echo_off,
+            })
+        })
+    }
+
+    /// Reads a shared terminal on the same quiet-output schedule as a wrapper's terminal.
+    /// The reader samples the live foreground group on every check, cheap or full.
+    pub fn start_shell(
+        read: impl Fn(bool) -> BoxFuture<'static, io::Result<InputWaitReading>> + Send + Sync + 'static,
+        on_state: impl Fn(InputWaitReading) + Send + 'static,
+    ) -> Self {
+        Self::spawn(ReadSource::Shell(Box::new(read)), move |reading, _| {
+            on_state(reading)
+        })
+    }
+
+    fn spawn(
+        reader: ReadSource,
+        on_state: impl Fn(InputWaitReading, &str) + Send + 'static,
+    ) -> Self {
         let (inputs, followed) = watch::channel(CheckInputs::default());
         let checking = tokio::spawn(run_checks(reader, followed, on_state));
         Self { inputs, checking }
     }
 
     /// Starts the schedule over: the command printed output.
-    pub(crate) fn output_printed(&self) {
+    pub fn output_printed(&self) {
         self.inputs.send_modify(|inputs| inputs.outputs += 1);
     }
 
@@ -224,12 +254,13 @@ impl InputWaitReader for SystemInputWaitReader {
 
 // Runs one command's checks on their schedule until the inputs' sender drops.
 async fn run_checks(
-    reader: Arc<dyn InputWaitReader>,
+    reader: ReadSource,
     mut followed: watch::Receiver<CheckInputs>,
-    on_state: impl Fn(WaitingState),
+    on_state: impl Fn(InputWaitReading, &str),
 ) {
     let mut schedule = CheckSchedule::new(Instant::now());
     let mut outputs_seen = 0;
+    let mut mask_input = matches!(reader, ReadSource::Shell(_));
     loop {
         let (due, kind) = schedule.next_check();
         tokio::select! {
@@ -242,53 +273,56 @@ async fn run_checks(
                 if inputs.outputs != outputs_seen {
                     outputs_seen = inputs.outputs;
                     schedule.output_printed(Instant::now());
-                    on_state(WaitingState {
-                        is_waiting: false,
-                        is_echo_off: inputs
-                            .terminal
-                            .is_some_and(|terminal| !terminal.master.is_echo_on),
-                    });
+                    on_state(InputWaitReading {
+                        is_echo_off: inputs.terminal.map_or(mask_input, |terminal| !terminal.master.is_echo_on),
+                        ..InputWaitReading::default()
+                    }, &inputs.output_tail);
                 }
                 continue;
             }
         }
         let inputs = followed.borrow().clone();
         let now = Instant::now();
-        let Some(terminal) = inputs.terminal else {
-            schedule.cheap_checked(now, false);
-            continue;
+        let reading = match &reader {
+            ReadSource::Shell(read) => read(kind == CheckKind::Full).await,
+            ReadSource::Wrapper(reader) => {
+                let Some(terminal) = inputs.terminal else {
+                    schedule.cheap_checked(now, false);
+                    continue;
+                };
+                match kind {
+                    CheckKind::Cheap => {
+                        reader
+                            .may_wait(&terminal)
+                            .await
+                            .map(|possible| InputWaitReading {
+                                accepts_input: possible,
+                                is_echo_off: !terminal.master.is_echo_on,
+                                ..InputWaitReading::default()
+                            })
+                    }
+                    CheckKind::Full => reader.read(&terminal).await,
+                }
+            }
         };
-        let is_echo_off = !terminal.master.is_echo_on;
         match kind {
-            CheckKind::Cheap => {
-                let passed = reader.may_wait(&terminal).await.unwrap_or_else(|error| {
-                    tracing::debug!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "a command's input wait could not be read"
-                    );
-                    false
-                });
-                schedule.cheap_checked(now, passed);
-                if !passed {
-                    on_state(WaitingState {
-                        is_waiting: false,
-                        is_echo_off,
-                    });
+            CheckKind::Cheap => schedule.cheap_checked(
+                now,
+                reading.as_ref().is_ok_and(|reading| reading.accepts_input),
+            ),
+            CheckKind::Full => schedule.full_read(now),
+        }
+        match reading {
+            Ok(reading) => {
+                mask_input = reading.is_echo_off;
+                if !followed.has_changed().unwrap_or(true) {
+                    on_state(reading, &inputs.output_tail);
                 }
             }
-            CheckKind::Full => {
-                schedule.full_read(now);
-                match reader.read(&terminal).await {
-                    Ok(reading) => on_state(WaitingState {
-                        is_waiting: is_marked_waiting(reading, &inputs.output_tail),
-                        is_echo_off: reading.is_echo_off,
-                    }),
-                    Err(error) => tracing::debug!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "a command's input wait could not be read"
-                    ),
-                }
-            }
+            Err(error) => tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "a command's input wait could not be read"
+            ),
         }
     }
 }
@@ -311,7 +345,7 @@ fn reads_as_prompt(line: &str) -> bool {
 /// Whether a command whose wait reads `reading`, its output ending in `output_tail`, waits for
 /// input: blocked reading its terminal, or waiting in `select` or `poll` with a prompt for its
 /// last line.
-fn is_marked_waiting(reading: InputWaitReading, output_tail: &str) -> bool {
+pub(crate) fn is_marked_waiting(reading: InputWaitReading, output_tail: &str) -> bool {
     reading.is_waiting || (reading.is_waiting_in_select && reads_as_prompt(&last_line(output_tail)))
 }
 

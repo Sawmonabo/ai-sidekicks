@@ -270,12 +270,15 @@ impl DaemonProcess {
             .map_err(DaemonStartError::WorktreesFolder)?;
         let missed_since =
             read_managed_writes_watermark(&managed_writes_watermark_path(home_folder)).await;
+        let history = Arc::clone(&status);
         let list_feed = Arc::new(SessionListFeed::new(
             Arc::clone(&reads),
             &followers,
             Arc::clone(&scheduler),
             &StoredPlanHolds,
+            move |id| history.list_damage(id),
         ));
+        status.refresh_directory_on_damage(&list_feed);
         self.repo = Some(build_repo_services(RepoServiceStart {
             home_folder: home_folder.to_path_buf(),
             run_folder: run_folder.folder_path.clone(),
@@ -595,6 +598,11 @@ impl DaemonProcess {
             listener_stop: tool_server_stop,
             key: tool_server_key.expect("the tool-server key's read does not panic"),
             offered: inputs.offered_session_tools,
+            shells: crate::agent_tools::shell::ShellTools::new(
+                Arc::clone(&inputs.shells),
+                Arc::clone(&session.running_commands),
+                &followers,
+            ),
             workflows: crate::agent_tools::workflow::WorkflowExecutor {
                 device_id: machine_device_id.clone(),
                 tools: self

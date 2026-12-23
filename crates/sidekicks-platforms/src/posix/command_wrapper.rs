@@ -32,6 +32,23 @@ use crate::posix::terminal::posix_signal;
 use crate::posix::terminal::pty::Pty;
 use crate::terminal::TerminalSignal;
 
+/// A terminal on this system has a master. No console helper is needed.
+#[derive(Default)]
+pub struct ShellConsole {}
+
+impl ShellConsole {
+    /// Returns no console observation so the caller reads the PTY.
+    pub fn read(
+        &self,
+        _spawner: &crate::Spawner,
+        _program: &str,
+        _process_id: u32,
+        _full: bool,
+    ) -> impl std::future::Future<Output = io::Result<Option<crate::InputWaitReading>>> + Send {
+        std::future::ready(Ok(None))
+    }
+}
+
 /// Whether the wrapper leads a separate process group for each piped command.
 pub const USES_COMMAND_GROUPS: bool = true;
 

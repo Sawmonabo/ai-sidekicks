@@ -67,6 +67,7 @@ struct Channels<L: ScreenListener> {
     signal_keys: mpsc::UnboundedReceiver<control::SignalKey>,
     paste_cuts: mpsc::UnboundedReceiver<control::PasteCutCommand>,
     resizes: mpsc::Receiver<control::ResizeCommand>,
+    foreground: mpsc::Receiver<control::ForegroundCommand>,
     output: mpsc::UnboundedSender<output::OutputChunk>,
 }
 
@@ -83,7 +84,10 @@ fn channels<L: ScreenListener>(
     let (signal_keys, signal_key_receiver) = mpsc::unbounded_channel();
     let (paste_cuts, paste_cut_receiver) = mpsc::unbounded_channel();
     let (resizes, resize_receiver) = mpsc::channel(RESIZE_CAPACITY);
+    let (foreground, foreground_receiver) = mpsc::channel(2);
     let control = Arc::new(TerminalControl {
+        has_agent_input: AtomicBool::new(false),
+        foreground,
         remote,
         writes,
         signal_keys,
@@ -115,6 +119,7 @@ fn channels<L: ScreenListener>(
             signal_keys: signal_key_receiver,
             paste_cuts: paste_cut_receiver,
             resizes: resize_receiver,
+            foreground: foreground_receiver,
             output: output_sender,
         },
         output,
@@ -156,6 +161,7 @@ where
             signal_keys: signal_key_receiver,
             paste_cuts: paste_cut_receiver,
             resizes: resize_receiver,
+            foreground: foreground_receiver,
             output: output_sender,
         },
         output,
@@ -171,6 +177,7 @@ where
         waiting_keys: Vec::new(),
         input_refusal: TerminalInputRefusal::new(),
         resizes: resize_receiver,
+        foreground: foreground_receiver,
         processor: Processor::new(),
         queue: WriteQueue::new(),
         read_buffer: vec![0; OUTPUT_BYTES].into_boxed_slice(),

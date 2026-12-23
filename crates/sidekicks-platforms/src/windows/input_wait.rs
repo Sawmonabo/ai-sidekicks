@@ -39,11 +39,25 @@ pub(crate) fn read_console_input_mode(pid: u32) -> io::Result<ConsoleInputMode> 
 /// Reads a command's input mode and pending reads on its own Windows console. Only call in a
 /// dedicated helper process which the wrapper can stop if a native console call blocks.
 pub(crate) fn read_console_input_wait(pid: u32) -> io::Result<ConsoleInputObservation> {
+    read_wait(pid, false)
+}
+
+/// Reads the shell's console, excluding its own editor's persistent input thread.
+pub(crate) fn read_shell_input_wait(pid: u32) -> io::Result<ConsoleInputObservation> {
+    read_wait(pid, true)
+}
+
+fn read_wait(pid: u32, exclude_shell: bool) -> io::Result<ConsoleInputObservation> {
     read_owned_console(pid, |command| {
         let mode = read_mode()?;
         let wait = (|| {
             let members = command.pin_members(console_process_ids(None)?)?;
-            let waiting = thread::has_pending_console_read(command, &members)?;
+            let readers = if exclude_shell {
+                &members[1..]
+            } else {
+                &members[..]
+            };
+            let waiting = thread::has_pending_console_read(command, readers)?;
             command::OwnedCommand::check_members(&members, &console_process_ids(None)?)?;
             Ok(waiting)
         })();

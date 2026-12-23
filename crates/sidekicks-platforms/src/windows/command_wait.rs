@@ -30,6 +30,7 @@ use crate::windows::pinned_process::PinnedProcess;
 const COMMAND_CONSOLE_WAIT_ARGUMENT: &str = "--console-wait";
 const READ_MODE: u8 = 0;
 const READ_WAIT: u8 = 1;
+const READ_SHELL_WAIT: u8 = 2;
 const IS_WAITING: u8 = 1;
 const HAS_MODE: u8 = 2;
 const IS_ECHO_OFF: u8 = 4;
@@ -342,7 +343,7 @@ fn inspect_console(
         let response = helper
             .as_mut()
             .expect("the observer has started")
-            .read(observed, reads_wait);
+            .read(observed, if reads_wait { READ_WAIT } else { READ_MODE });
         let next = match response {
             Ok(Some(reading)) => reading,
             Ok(None) => return Ok(()),
@@ -421,11 +422,7 @@ impl ConsoleObserver {
         }
     }
 
-    fn read(
-        &mut self,
-        observed: &Observation,
-        reads_wait: bool,
-    ) -> io::Result<Option<ProbeReading>> {
+    fn read(&mut self, observed: &Observation, request: u8) -> io::Result<Option<ProbeReading>> {
         let mut activity = observed
             .activity
             .lock()
@@ -437,7 +434,7 @@ impl ConsoleObserver {
             .stdin
             .as_mut()
             .expect("the observer input is piped")
-            .write_all(&[if reads_wait { READ_WAIT } else { READ_MODE }])?;
+            .write_all(&[request])?;
         let deadline = Instant::now() + HELPER_PROGRAM_TIME_LIMIT;
         loop {
             if activity.has_ended {
@@ -508,7 +505,11 @@ fn write_readings(process_id: u32) -> io::Result<()> {
                 Ok(mode) => (mode_flags(mode.accepts_input, mode.is_echo_off), None),
                 Err(error) => (0, Some(error)),
             },
-            READ_WAIT => match read_console_input_wait(process_id) {
+            READ_WAIT | READ_SHELL_WAIT => match if request[0] == READ_SHELL_WAIT {
+                crate::windows::input_wait::read_shell_input_wait(process_id)
+            } else {
+                read_console_input_wait(process_id)
+            } {
                 Ok(reading) => {
                     let mode = mode_flags(reading.mode.accepts_input, reading.mode.is_echo_off);
                     match reading.wait {
@@ -539,4 +540,72 @@ fn write_readings(process_id: u32) -> io::Result<()> {
 
 fn mode_flags(accepts_input: bool, is_echo_off: bool) -> u8 {
     HAS_MODE | (u8::from(!accepts_input || is_echo_off) * IS_ECHO_OFF)
+}
+
+/// A single detached observer for the life of a command in a shared shell. Its child exits
+/// when the command drops the request pipe.
+#[derive(Default)]
+pub struct ShellConsole {
+    observer: tokio::sync::OnceCell<Arc<Mutex<ShellObserver>>>,
+}
+
+struct ShellObserver {
+    helper: ConsoleObserver,
+    observed: Arc<Observation>,
+}
+
+impl Drop for ShellObserver {
+    fn drop(&mut self) {
+        self.observed.end();
+        // A native probe may be blocked and unable to read EOF on its pipe.
+        if let Err(error) = self.helper.child.kill() {
+            tracing::warn!(%error, "the shell console observer could not be stopped");
+        }
+    }
+}
+
+impl ShellConsole {
+    /// Reads the shell console mode, and the job's pending reads for a full check. The same
+    /// helper protocol and ownership checks protect both wrapper and shared shell commands.
+    pub async fn read(
+        &self,
+        spawner: &crate::Spawner,
+        program: &str,
+        process_id: u32,
+        full: bool,
+    ) -> io::Result<Option<crate::InputWaitReading>> {
+        let observer = self
+            .observer
+            .get_or_try_init(|| async {
+                let program = std::path::PathBuf::from(program);
+                spawner
+                    .run(move || {
+                        let observed = Arc::new(Observation::new());
+                        let helper = ConsoleObserver::start(&program, process_id, &observed)?;
+                        Ok::<_, io::Error>(Arc::new(Mutex::new(ShellObserver { helper, observed })))
+                    })
+                    .await?
+            })
+            .await?;
+        let observer = Arc::clone(observer);
+        tokio::task::spawn_blocking(move || {
+            let mut observer = observer.lock().unwrap_or_else(PoisonError::into_inner);
+            let ShellObserver { helper, observed } = &mut *observer;
+            let request = if full { READ_SHELL_WAIT } else { READ_MODE };
+            let reading = helper
+                .read(observed, request)?
+                .ok_or_else(|| io::Error::other("the shell console observer ended"))?;
+            if let Some(error) = reading.error {
+                tracing::debug!(%error, "a shell console wait could not be confirmed");
+            }
+            Ok(Some(crate::InputWaitReading {
+                accepts_input: true,
+                is_echo_off: reading.should_mask_input.unwrap_or(true),
+                is_waiting: reading.is_waiting,
+                is_waiting_in_select: false,
+            }))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
 }

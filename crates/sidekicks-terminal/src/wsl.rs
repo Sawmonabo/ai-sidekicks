@@ -12,6 +12,7 @@ use sidekicks_std::error_description::describe_error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
+use crate::foreground::{Job, JobAnswer};
 use crate::raw::NoListener;
 use crate::{
     PasteCut, PastePart, SpawnedTerminal, TerminalError, TerminalEvent, TerminalExit,
@@ -33,6 +34,7 @@ pub(crate) enum Command {
     Cut(u8),
     Pause(bool),
     Signal(TerminalSignal),
+    Job(Job),
     Close,
 }
 
@@ -40,6 +42,7 @@ pub(crate) enum Command {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Report {
     Output(usize),
+    Job(u64, Result<JobAnswer, String>),
     Answer(u64, Result<Option<PasteCut>, Failure>),
     Exit(TerminalExit),
     Closed,
@@ -125,28 +128,41 @@ async fn read_commands(
     // A full input queue must still admit interrupt keys, paste cuts and resizes.
     let mut pending = FuturesUnordered::new();
     loop {
-        tokio::select! {
-            biased;
-            Some(reply)=pending.next()=>{
-                replies.send(reply).await.map_err(io::Error::other)?;
-            }
-            frame=receiver.read_reply::<(u64,Command)>()=>{
-                let (id,command)=frame?;
-                if matches!(command,Command::Close){
-                    replies.send(Report::Closed).await.map_err(io::Error::other)?;
-                    return Ok(());
-                }
-                let bytes=if let Command::Write{length,..}=&command{
-                    if *length>sidekicks_platforms::wsl::MAX_FRAME_BYTES{
-                        return Err(io::Error::new(io::ErrorKind::InvalidData,"the terminal write exceeded its frame"));
+        // A completed write may overtake a partly read frame. Keep that read alive.
+        let (id, command) = {
+            let next = receiver.read_reply::<(u64, Command)>();
+            tokio::pin!(next);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(reply)=pending.next()=>{
+                        replies.send(reply).await.map_err(io::Error::other)?;
                     }
-                    let mut bytes=vec![0;*length];
-                    receiver.read_exact(&mut bytes).await?;
-                    Bytes::from(bytes)
-                }else{Bytes::new()};
-                pending.push(apply(terminals,handle,id,command,bytes));
+                    frame=&mut next=>break frame?,
+                }
             }
+        };
+        if matches!(command, Command::Close) {
+            replies
+                .send(Report::Closed)
+                .await
+                .map_err(io::Error::other)?;
+            return Ok(());
         }
+        let bytes = if let Command::Write { length, .. } = &command {
+            if *length > sidekicks_platforms::wsl::MAX_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the terminal write exceeded its frame",
+                ));
+            }
+            let mut bytes = vec![0; *length];
+            receiver.read_exact(&mut bytes).await?;
+            Bytes::from(bytes)
+        } else {
+            Bytes::new()
+        };
+        pending.push(apply(terminals, handle, id, command, bytes));
     }
 }
 
@@ -159,6 +175,13 @@ async fn apply(
 ) -> Report {
     let result = async {
         match command {
+            Command::Job(job) => {
+                let result = terminals
+                    .job(handle, job, &sidekicks_platforms::ShellConsole::default())
+                    .await
+                    .map_err(|error| describe_error(&error));
+                return Ok(Report::Job(id, result));
+            }
             Command::Write {
                 part: Some(part), ..
             } => {
@@ -173,14 +196,23 @@ async fn apply(
             } => terminals.entry(handle)?.control.write(bytes).await?,
             Command::Write { .. } => terminals.queue_write(handle, bytes)?.taken().await?,
             Command::Signal(signal) => terminals.kill(handle, signal).await?,
-            Command::Cut(key) => return terminals.cut_paste(handle, key).await.map(Some),
+            Command::Cut(key) => {
+                return Ok(Report::Answer(
+                    id,
+                    terminals
+                        .cut_paste(handle, key)
+                        .await
+                        .map(Some)
+                        .map_err(Failure::from),
+                ));
+            }
             Command::Resize { rows, columns } => terminals.resize(handle, rows, columns).await?,
             Command::Pause(true) => terminals.pause(handle)?,
             Command::Pause(false) => terminals.resume(handle)?,
             Command::Close => {}
         }
-        Ok::<_, TerminalError>(None)
+        Ok::<_, TerminalError>(Report::Answer(id, Ok(None)))
     }
     .await;
-    Report::Answer(id, result.map_err(Failure::from))
+    result.unwrap_or_else(|error| Report::Answer(id, Err(Failure::from(error))))
 }

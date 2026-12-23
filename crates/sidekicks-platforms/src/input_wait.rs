@@ -42,7 +42,7 @@ pub struct InputTerminal {
 
 /// Whether a command waits on its terminal's input, whether it takes input at all, and whether
 /// what is typed to it is echoed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each is a separate fact the command's line reads: its two waits, its input and its \

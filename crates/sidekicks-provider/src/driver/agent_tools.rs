@@ -7,6 +7,13 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use strum::{IntoStaticStr, VariantArray};
 
+/// Tool that runs a command in a terminal the person can see.
+pub const SHELL_RUN: &str = "shell_run";
+/// Tool that collects output after the first wait.
+pub const SHELL_WAIT: &str = "shell_wait";
+/// Maximum number of rendered characters returned by either shell tool.
+pub const SHELL_ANSWER_CHARACTERS: usize = 30_000;
+
 /// How a provider loads the daemon's tools up front rather than behind its own tool search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentToolLoading {

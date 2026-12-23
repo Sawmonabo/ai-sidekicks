@@ -50,6 +50,7 @@ use self::refusals::not_in_foreground;
 mod drawing;
 mod feed;
 mod refusals;
+pub mod shell;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 mod wrappers;
@@ -128,6 +129,7 @@ struct SessionCommands {
 }
 
 struct CommandRow {
+    shell: Option<Arc<dyn shell::ShellCommandControl>>,
     start: CommandStart,
     started: Instant,
     state: RowState,
@@ -196,6 +198,8 @@ struct UnpairedWrapper {
 
 // Why a row ends.
 enum RowEnd {
+    // The terminal reported the end of a shared shell command.
+    Shell(Option<ExitCode>, String),
     // The provider's own end of it.
     Provider(ProviderCommandEnd),
     // The provider's list of its commands no longer names it.
@@ -284,21 +288,29 @@ impl RunningCommandSets {
                     let (answer, answered) = watch::channel(None);
                     row.state = RowState::Stopping { was_foreground };
                     row.stop_answer = Some(answered);
+                    let shell = row.shell.clone();
                     commands.publish_commands();
-                    Ok(answer)
+                    Ok((answer, shell))
                 }
             }
         };
-        let answer = match sent {
+        let (answer, shell) = match sent {
             Ok(sent) => sent,
             Err(answered) => return Self::answered_stop(answered, command_id).await,
         };
-        let stopped = match self.command_params(session_id, command_id) {
-            Ok(command) => driver
-                .stop_command(StopCommandParams { command, cause })
+        let stopped = if let Some(shell) = shell {
+            shell
+                .stop()
                 .await
-                .map_err(HandlerError::from),
-            Err(refusal) => Err(refusal.into()),
+                .map(|()| StoppedCommandParties::default())
+        } else {
+            match self.command_params(session_id, command_id) {
+                Ok(command) => driver
+                    .stop_command(StopCommandParams { command, cause })
+                    .await
+                    .map_err(HandlerError::from),
+                Err(refusal) => Err(refusal.into()),
+            }
         };
         let error = match stopped {
             Ok(parties) => {
@@ -365,7 +377,7 @@ impl RunningCommandSets {
         session_id: SessionId,
         command_id: &CommandId,
     ) -> Result<(), HandlerError> {
-        {
+        let shell = {
             let sessions = self.lock();
             let row = sessions
                 .get(&session_id)
@@ -375,10 +387,15 @@ impl RunningCommandSets {
             if !row.start.can_move_to_background {
                 return Err(command_act_unsupported(command_id).into());
             }
-        }
-        let params = self.command_params(session_id, command_id)?;
-        if !driver.move_command_to_background(params).await? {
-            return Err(not_in_foreground(command_id).into());
+            row.shell.clone()
+        };
+        if let Some(shell) = shell {
+            shell.background();
+        } else {
+            let params = self.command_params(session_id, command_id)?;
+            if !driver.move_command_to_background(params).await? {
+                return Err(not_in_foreground(command_id).into());
+            }
         }
         self.update_row(session_id, command_id, |row| {
             if row.state == RowState::Foreground {
@@ -399,7 +416,7 @@ impl RunningCommandSets {
         command_id: &CommandId,
         input: CommandInput,
     ) -> Result<(), HandlerError> {
-        {
+        let shell = {
             let mut sessions = self.lock();
             let Some(commands) = sessions.get_mut(&session_id) else {
                 return Err(takes_no_input(command_id).into());
@@ -416,6 +433,10 @@ impl RunningCommandSets {
             if !row.start.accepts_input {
                 return Err(takes_no_input(command_id).into());
             }
+            row.shell.clone()
+        };
+        if let Some(shell) = shell {
+            return shell.write(input).await;
         }
         let command = self.command_params(session_id, command_id)?;
         driver
@@ -509,6 +530,7 @@ impl RunningCommandSets {
     // output then starts.
     fn add_row(commands: &mut SessionCommands, start: CommandStart, state: RowState) {
         let mut row = CommandRow {
+            shell: None,
             start,
             started: Instant::now(),
             state,
@@ -523,12 +545,12 @@ impl RunningCommandSets {
     }
 
     // Removes the row at `index` and appends its ending: the person's stop ends it by the person;
-    // a row the provider stopped itself, or no longer lists, fails; else its exit code decides,
-    // the wrapper's where the provider gave none, a summary riding only on a failed ending.
+    // an unlisted or provider-stopped row fails. A shell carries its output on any ending.
     fn end_row(&self, commands: &mut SessionCommands, index: usize, end: RowEnd) {
         let row = commands.rows.remove(index);
         let wrapper_code = row.facts.exit.and_then(|exit| exit.code);
         let (exit_code, is_failed, summary) = match end {
+            RowEnd::Shell(code, output) => (code, false, Some(output)),
             RowEnd::Provider(end) => (
                 end.exit_code.or(wrapper_code),
                 end.is_stopped_by_provider,
@@ -561,7 +583,7 @@ impl RunningCommandSets {
             content_length: None,
             content_encoding: None,
         };
-        let summary = summary.filter(|_| ending == CommandEnding::Failed);
+        let summary = summary.filter(|_| row.shell.is_some() || ending == CommandEnding::Failed);
         let binding_id = row.start.binding_id;
         let endings = Arc::clone(&self.endings);
         tokio::spawn(async move { endings.append(binding_id, payload, summary).await });
@@ -657,6 +679,9 @@ impl RunningCommandPublisher for RunningCommandSets {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
         if let Some(index) = commands.index(&start.command_id) {
+            if commands.rows[index].shell.is_some() {
+                return;
+            }
             // A row the background list showed first takes what only the start names: its line
             // and process, so its wrapper can pair with it, and its call, which its ending names.
             // The set is sent again only when the row changed.
@@ -688,6 +713,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
         match commands.row_mut(&start.command_id) {
+            Some(row) if row.shell.is_some() => {}
             Some(row) => {
                 if row.move_to_background() {
                     commands.publish_commands();
@@ -702,7 +728,9 @@ impl RunningCommandPublisher for RunningCommandSets {
         let Some(commands) = sessions.get_mut(&session_id) else {
             return;
         };
-        if let Some(index) = commands.index(&command_id) {
+        if let Some(index) = commands.index(&command_id)
+            && commands.rows[index].shell.is_none()
+        {
             self.end_row(commands, index, RowEnd::Provider(end));
         }
     }
@@ -717,7 +745,8 @@ impl RunningCommandPublisher for RunningCommandSets {
         let commands = sessions.entry(session_id).or_default();
         let mut index = 0;
         while let Some(row) = commands.rows.get(index) {
-            let is_covered = !commands.apart_runs.contains(&row.start.run_id)
+            let is_covered = row.shell.is_none()
+                && !commands.apart_runs.contains(&row.start.run_id)
                 && match scope {
                     ReseedScope::EveryCommand => true,
                     ReseedScope::BackgroundCommands => matches!(
@@ -739,6 +768,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         }
         for start in listed {
             match commands.row_mut(&start.command_id) {
+                Some(row) if row.shell.is_some() => {}
                 // A list of the background commands puts a listed one the agent waited on there.
                 Some(row) => {
                     let is_linked =
@@ -764,7 +794,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         };
         let mut index = 0;
         while let Some(row) = commands.rows.get(index) {
-            if commands.apart_runs.contains(&row.start.run_id) {
+            if row.shell.is_some() || commands.apart_runs.contains(&row.start.run_id) {
                 index += 1;
             } else {
                 self.end_row(commands, index, RowEnd::ProviderExited);

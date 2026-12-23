@@ -5,9 +5,13 @@
 //! next prompt mark or its exit does, and the shell goes back to whoever held it before. One task
 //! runs every step, so a caller that stops waiting leaves no hold and no window behind.
 
+use crate::command::ShellCommand;
+use sidekicks_std::mutex_lock::lock;
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use sidekicks_contracts::command::CommandId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -52,6 +56,8 @@ pub enum ShellRunStart {
     /// The shell has marked no prompt, so neither whether it sits idle nor the command's end can be
     /// read; nothing was taken or written.
     ReportsNoMarks,
+    /// A command is already running or awaiting its write.
+    Busy,
     /// Something was typed at the shell's prompt since it was drawn, or a command runs in it;
     /// nothing was taken or written.
     NotIdle,
@@ -86,6 +92,8 @@ pub enum ShellCommandEnd {
 
 /// The parts of one shell a run's command goes through.
 pub(crate) struct CommandShell {
+    /// The running command and its callback, if followed.
+    pub(crate) tracking: Option<Arc<ShellCommand>>,
     /// Who holds the shell.
     pub(crate) lease: Arc<ShellControlLease>,
     /// Its input, which the command is written to.
@@ -141,6 +149,7 @@ async fn run_command(
     start: oneshot::Sender<Result<ShellRunStart, HandlerError>>,
 ) {
     let CommandShell {
+        tracking,
         lease,
         input,
         marks,
@@ -148,6 +157,13 @@ async fn run_command(
     } = shell;
     if !marks.is_reporting() {
         return answer_start(start, Ok(ShellRunStart::ReportsNoMarks));
+    }
+    if marks.reserved.swap(true, Ordering::AcqRel) {
+        return answer_start(start, Ok(ShellRunStart::Busy));
+    }
+    let _reservation = Reservation(&marks);
+    if marks.subscribe().borrow().is_running {
+        return answer_start(start, Ok(ShellRunStart::Busy));
     }
     let run = ShellLeaseRun {
         run_id: request.run_id,
@@ -162,7 +178,10 @@ async fn run_command(
         Err(failure) => return answer_start(start, Err(failure.into())),
     }
     let (written, written_answer) = oneshot::channel();
-    let (end, ended) = watch::channel(None);
+    let end = tracking
+        .as_ref()
+        .map_or_else(|| watch::Sender::new(None), |command| command.ended.clone());
+    let ended = end.subscribe();
     let command = ShellRunCommand {
         written: written_answer,
         end: ended,
@@ -170,37 +189,106 @@ async fn run_command(
     if start.send(Ok(ShellRunStart::Started(command))).is_err() {
         return hand_back(&lease, &run, &request).await;
     }
-    let window = open_window(&capture, &request).await;
-    let mut seen = marks.subscribe();
-    let at_write = *seen.borrow_and_update();
-    let write = match input.admit_run_write(request.run_id, format!("{}\r", request.command)) {
-        Ok(admitted) => admitted.answered().await.map(|_answered| ()),
-        Err(refusal) => Err(refusal.into()),
-    };
-    if let Err(error) = write {
-        if let Some((capture, window)) = window {
-            capture.close_window(window, CommandWindowEnd::Unrun).await;
+    let mut idle = tracking.as_ref().map(|command| command.idle());
+    let write = async {
+        let window = open_window(&capture, &request).await;
+        let prepared = match &tracking {
+            Some(command) => command.prepare_write().await,
+            None => Ok(()),
+        };
+        let mut seen = marks.subscribe();
+        let at_write = *seen.borrow_and_update();
+        let write = match prepared.and_then(|()| {
+            *lock(&marks.command) = tracking.clone();
+            input
+                .admit_run_write(run.clone(), format!("{}\r", request.command))
+                .map_err(HandlerError::from)
+        }) {
+            Ok(admitted) => admitted.answered().await.map(|_answered| ()),
+            Err(refusal) => Err(refusal),
+        };
+        if let Err(error) = write {
+            if let Some((capture, window)) = window {
+                capture.close_window(window, CommandWindowEnd::Unrun).await;
+            }
+            hand_back(&lease, &run, &request).await;
+            end.send_replace(Some(ShellCommandEnd::NotStarted));
+            return answer_written(written, Err(error));
         }
-        hand_back(&lease, &run, &request).await;
-        return answer_written(written, Err(error));
-    }
-    answer_written(written, Ok(()));
-    if let Some((capture, window)) = &window {
-        capture.command_began(window, true).await;
-    }
-    let is_marked = tokio::select! {
-        biased;
-        marked = seen.wait_for(|now| {
-            now.command_ends > at_write.command_ends || now.prompts > at_write.prompts
-        }) => marked.is_ok(),
-        _ended = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
+        answer_written(written, Ok(()));
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        if let Some((capture, window)) = &window {
+            capture.command_began(window, true).await;
+        }
+        let did_not_start = tokio::select! {
+            biased;
+            _ = seen.wait_for(|now| now.command_starts > at_write.command_starts ||
+                now.command_ends > at_write.command_ends || now.prompts > at_write.prompts) => false,
+            _ = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
+            () = tokio::time::sleep_until(start_deadline) => true,
+        };
+        if did_not_start {
+            let cleared = match input.admit_run_write(run.clone(), "\x03".to_owned()) {
+                Ok(write) => write.answered().await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = cleared {
+                tracing::warn!(
+                    ?error,
+                    "a shell did not accept the interrupt for its unfinished line"
+                );
+            }
+        }
+        let is_marked = did_not_start
+            || tokio::select! {
+                biased;
+                marked = seen.wait_for(|now| {
+                    now.command_ends > at_write.command_ends || now.prompts > at_write.prompts
+                }) => marked.is_ok(),
+                _ended = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
+            };
+        let (command_end, window_end) = read_end(*seen.borrow(), at_write, is_marked);
+        if command_end == ShellCommandEnd::NotStarted && at_write.command_starts == 0 {
+            marks.no_command_marks();
+        }
+        let close = async {
+            if let Some((capture, window)) = window {
+                capture.close_window(window, window_end).await;
+            }
+        };
+        tokio::join!(close, hand_back(&lease, &run, &request));
+        if let Some(command) = &tracking {
+            command.finish(command_end);
+        } else {
+            end.send_replace(Some(command_end));
+        }
     };
-    let (command_end, window_end) = read_end(*seen.borrow(), at_write, is_marked);
-    if let Some((capture, window)) = window {
-        capture.close_window(window, window_end).await;
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        _ = async {
+            if let Some(ref mut idle) = idle {
+                let _ended = idle.wait_for(|idle| *idle).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            if let Err(error) = lease.release_run(request.run_id).await {
+                tracing::warn!(?error, "a shell's hand-back when its run became idle failed");
+            }
+            write.await;
+        }
+        () = &mut write => {}
     }
-    hand_back(&lease, &run, &request).await;
-    end.send_replace(Some(command_end));
+}
+
+struct Reservation<'shell>(&'shell ShellMarkState);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.command) = None;
+        self.0.reserved.store(false, Ordering::Release);
+    }
 }
 
 // The command's end from the marks `now` against those `at_write`: an end or a prompt with no
@@ -448,7 +536,7 @@ mod tests {
         ) -> ShellRunCommand {
             match self.start(capture).await.expect("the start answers") {
                 ShellRunStart::Started(command) => command,
-                ShellRunStart::ReportsNoMarks | ShellRunStart::NotIdle => {
+                ShellRunStart::ReportsNoMarks | ShellRunStart::Busy | ShellRunStart::NotIdle => {
                     panic!("the run takes the shell")
                 }
             }
@@ -456,6 +544,7 @@ mod tests {
 
         fn parts(&self) -> CommandShell {
             CommandShell {
+                tracking: None,
                 lease: Arc::clone(&self.lease.lease),
                 input: Arc::clone(&self.input),
                 marks: Arc::clone(&self.marks),

@@ -20,12 +20,14 @@ use sidekicks_provider::driver::agent_tools::{AgentToolChanges, AgentToolLongCal
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, ask, remind, send, start, wait};
 
-/// The session tools whose calls wait on another session, so a cancel stops them.
+/// The session tools whose calls can stop waiting when their caller cancels.
 const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     send::DESCRIPTION.name,
     start::DESCRIPTION.name,
     ask::DESCRIPTION.name,
     wait::DESCRIPTION.name,
+    super::shell::RUN,
+    super::shell::WAIT,
     super::tasks::OUTPUT,
     super::bridge::ATTACHED_TOOL.description.name,
 ];

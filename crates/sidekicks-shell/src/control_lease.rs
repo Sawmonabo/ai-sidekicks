@@ -83,8 +83,8 @@ pub(crate) struct ShellLeaseRun {
 pub(crate) enum ShellWriter {
     /// A device's pane.
     Device(ShellLeaseCaller),
-    /// An agent's run.
-    Run(RunId),
+    /// An agent's lease for this command only.
+    Run(ShellLeaseRun),
 }
 
 /// Records one change of holder; a failure fails the act that made the change.
@@ -381,13 +381,6 @@ impl ShellControlLease {
     /// Ends a run's hold when the run leaves its running state. The shell goes back to the device
     /// hold kept aside, or to nobody. Fails with the hand-back broadcast's failure, nobody
     /// holding.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the run's write path, which holds the shell for an agent's command"
-        )
-    )]
     pub(crate) async fn release_run(&self, run_id: RunId) -> Result<(), DomainError> {
         self.release_run_hold(
             |hold| hold.run_id == run_id,

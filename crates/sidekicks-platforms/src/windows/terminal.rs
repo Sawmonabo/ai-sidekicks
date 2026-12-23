@@ -348,6 +348,19 @@ pub fn release_terminal(pty: Pty, mark_exited: impl FnOnce()) {
 }
 
 impl TerminalWatch {
+    /// A console's input is read by the detached helper, never from a PTY master.
+    pub fn input_terminal(&self) -> io::Result<crate::InputTerminal> {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "a console has no master",
+        ))
+    }
+
+    /// The console has no foreground process group. Its interrupt goes through input.
+    pub fn stop_foreground(&self, _interrupted: Option<u32>) -> io::Result<Option<u32>> {
+        Ok(None)
+    }
+
     /// Reads no master, which a pseudo console has not. Always fails with `Unsupported`.
     pub fn read_master(&self) -> io::Result<TerminalMasterReading> {
         read_terminal_master(&self.pty, &Once::new())

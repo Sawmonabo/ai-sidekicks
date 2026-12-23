@@ -23,6 +23,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::terminal::TerminalOpenRequest;
 use sidekicks_contracts::terminal::control::TerminalFlowControlUpdateRequest;
 use sidekicks_contracts::terminal::{
     TerminalAppearanceReportRequest, TerminalColors, TerminalId, TerminalListEntry,
@@ -30,11 +31,14 @@ use sidekicks_contracts::terminal::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
+use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::port::command_capture::CommandCapture;
+use sidekicks_provider::port::running_command_publisher::CommandStart;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_terminal::{CommandLine, TerminalHandle, Terminals};
@@ -42,6 +46,7 @@ use sidekicks_workspace::working_folder::SessionWorkingFolder;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::command::ShellCommand;
 use crate::control_lease::{
     LeaseBroadcast, LeaseReading, ShellConnection, ShellControlLease, ShellLeaseCaller,
 };
@@ -269,6 +274,60 @@ impl ShellTable {
         Ok(())
     }
 
+    /// Lists the session's live shells in tab order with their command mark support.
+    pub async fn command_list(&self, session: SessionId) -> Vec<(TerminalListEntry, bool)> {
+        let list = read_list(Arc::downgrade(&self.shared), session).await;
+        list.terminals
+            .as_slice()
+            .iter()
+            .filter_map(|entry| {
+                let shell = self.shared.held_shell(&session, &entry.terminal_id)?;
+                shell.handle()?;
+                Some((entry.clone(), shell.marks.is_reporting()))
+            })
+            .collect()
+    }
+
+    /// Finds the named shell or opens the session's first shell. Returns no command if an
+    /// unspecified shell would be ambiguous. A fresh shell gets time to draw its first prompt.
+    pub async fn prepare_command(
+        &self,
+        start: CommandStart,
+        terminal: Option<TerminalId>,
+        running: &Arc<RunningCommandSets>,
+    ) -> Result<Option<Arc<ShellCommand>>, HandlerError> {
+        let session = start.session_id;
+        let is_new = terminal.is_none();
+        let terminal = match terminal {
+            Some(terminal) => terminal,
+            None => {
+                let request = TerminalOpenRequest {
+                    session_id: session,
+                    client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
+                        .expect("a minted UUID"),
+                };
+                let Some(opened) = self.open_if(request, true).await? else {
+                    return Ok(None);
+                };
+                opened.terminal_id
+            }
+        };
+        let shell = self.shared.requested_shell(&session, &terminal).await?;
+        if shell.handle().is_none() {
+            return Err(terminal_not_found(&terminal).into());
+        }
+        if is_new {
+            let mut seen = shell.marks.subscribe();
+            let mut progress = shell.progress.subscribe();
+            tokio::select! {
+                _ = seen.wait_for(|marks| marks.prompts > 0) => {}
+                _ = progress.wait_for(|state| *state != ShellOutputEnd::Running) => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        }
+        Ok(Some(ShellCommand::new(start, &shell, running)))
+    }
+
     /// Runs an agent's command in one of the session's shells: takes the shell for the run, opens
     /// the command's capture window before writing the command, and at the command's end closes the
     /// window and hands the shell back. Refuses a session this daemon does not hold
@@ -277,14 +336,23 @@ impl ShellTable {
     /// broadcast failure.
     pub async fn run_command(
         &self,
-        request: ShellRunRequest,
+        command: Arc<ShellCommand>,
     ) -> Result<ShellRunStart, HandlerError> {
+        let request = ShellRunRequest {
+            session_id: command.start.session_id,
+            run_id: command.run_id(),
+            command_id: command.id().clone(),
+            tool_call_id: command.start.tool_call_id.clone(),
+            terminal_id: command.terminal_id.clone(),
+            command: command.start.name.as_str().to_owned(),
+        };
         let shell = self
             .shared
             .requested_shell(&request.session_id, &request.terminal_id)
             .await?;
         start_run_command(
             CommandShell {
+                tracking: Some(command),
                 lease: Arc::clone(&shell.lease),
                 input: Arc::clone(&shell.input),
                 marks: Arc::clone(&shell.marks),

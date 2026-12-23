@@ -645,12 +645,7 @@ impl ClaudeRunControls {
         command: &ClaudeHeldCommand,
         apart: Option<&dyn ClaudeProcessChannel>,
     ) {
-        let named = command
-            .start
-            .line
-            .clone()
-            .unwrap_or_else(|| command.start.name.as_str().to_owned());
-        let sentence = format!("The user stopped `{named}`.");
+        let sentence = command.start.stopped_message();
         if let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(command.start.run_id)
         {
             lock(&self.helper_steers).push(

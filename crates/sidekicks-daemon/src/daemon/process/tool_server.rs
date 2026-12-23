@@ -96,6 +96,8 @@ pub(crate) struct ToolServerStart<'start> {
     pub(crate) branches: Arc<BranchListReader>,
     /// The sessions' transcripts.
     pub(crate) sessions: Arc<SessionService>,
+    /// Commands run through the same terminals as the desktop.
+    pub(crate) shells: crate::agent_tools::shell::ShellTools,
     /// Workflow calls, using the engine serving the socket.
     pub(crate) workflows: crate::agent_tools::workflow::WorkflowExecutor,
     /// The gate every sensitive action passes, which adjudicates each call.
@@ -189,6 +191,7 @@ pub(crate) fn register_tool_server(
         related,
         branches,
         sessions,
+        shells,
         workflows,
         approvals,
     } = start;
@@ -242,6 +245,7 @@ pub(crate) fn register_tool_server(
         related,
         branches,
         sessions,
+        shells,
         workflows,
         cursor_key: key.as_ref().map(LineCursorKey::of),
     };

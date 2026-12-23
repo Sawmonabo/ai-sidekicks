@@ -327,6 +327,30 @@ impl TerminalWatch {
         })
     }
 
+    /// Reads the device and foreground group of the terminal that owns this job.
+    pub fn input_terminal(&self) -> io::Result<crate::InputTerminal> {
+        let master = self.read_master()?;
+        let device = self.pty.as_ref().expect("a master was just read").device;
+        Ok(crate::InputTerminal { device, master })
+    }
+
+    /// Interrupts the foreground job or kills the original group if it still owns the
+    /// terminal. The shell's own group is never signaled.
+    pub fn stop_foreground(&self, interrupted: Option<u32>) -> io::Result<Option<u32>> {
+        let master = self.read_master()?;
+        let group = master.foreground_group;
+        if group == master.session_leader || interrupted.is_some_and(|first| first != group) {
+            return Ok(None);
+        }
+        let signal = if interrupted.is_some() {
+            TerminalSignal::Kill
+        } else {
+            TerminalSignal::Interrupt
+        };
+        signal_process_group(group, signal)?;
+        Ok(Some(group))
+    }
+
     /// What the terminal's master shows of it now, as [`read_terminal_master`] reads it. Fails
     /// with `NotFound` once the program is reaped and its PTY gone, and otherwise as that read
     /// fails.

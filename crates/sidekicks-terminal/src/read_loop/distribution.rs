@@ -19,6 +19,7 @@ use vte::ansi::Processor;
 use super::control::{PasteCutCommand, ResizeCommand, TerminalControl};
 use super::output::OutputChunk;
 use super::{Channels, OUTPUT_BYTES, StartedLoop, channels};
+use crate::foreground::{Job, JobAnswer};
 use crate::input::answers::AnswerBytes;
 use crate::input::queue::{WriteAnswer, answer_write};
 use crate::wsl::{Command, Failure, Report};
@@ -34,11 +35,13 @@ enum Waiting {
     Cut(PasteCutCommand),
     Resize(ResizeCommand),
     Signal(oneshot::Sender<io::Result<()>>),
+    Job(oneshot::Sender<io::Result<JobAnswer>>),
     Pause,
 }
 
 enum Stop {
     Signal(TerminalSignal, oneshot::Sender<io::Result<()>>),
+    Job(Job, oneshot::Sender<io::Result<JobAnswer>>),
     Close,
 }
 
@@ -50,6 +53,15 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    /// Sends a command operation to the owner of the terminal's foreground process group.
+    pub(crate) async fn job(&self, job: Job) -> io::Result<JobAnswer> {
+        let (answer, receiver) = oneshot::channel();
+        self.stop
+            .send(Stop::Job(job, answer))
+            .map_err(io::Error::other)?;
+        receiver.await.map_err(io::Error::other)?
+    }
+
     /// Apply the final pause state even when the transport was temporarily full.
     pub(crate) fn pause(&self, paused: bool) {
         self.paused.send_replace(paused);
@@ -165,6 +177,7 @@ async fn write_commands(
         let (command, waiting, bytes) = tokio::select! {
             biased;
             Some(stop)=inputs.stops.recv()=>match stop {
+                Stop::Job(job,answer)=>(Command::Job(job),Waiting::Job(answer),None),
                 Stop::Signal(signal,answer)=>(Command::Signal(signal),Waiting::Signal(answer),None),
                 Stop::Close=>{
                     sender.reply(&(id,Command::Close)).await?;
@@ -174,12 +187,12 @@ async fn write_commands(
             Ok(())=inputs.pauses.changed()=>(Command::Pause(*inputs.pauses.borrow_and_update()),Waiting::Pause,None),
             Some(resize)=inputs.resizes.recv()=>(Command::Resize{rows:resize.rows,columns:resize.columns},
                 Waiting::Resize(resize),None),
-            Some(cut)=inputs.paste_cuts.recv()=>(Command::Cut(cut.key),Waiting::Cut(cut),None),
             Some(write)=inputs.writes.recv()=>{
                 let delivery=write.into_delivery();
                 let command=Command::Write{length:delivery.bytes.len(),part:delivery.part,wait_until_written:delivery.wait_until_written};
                 (command,Waiting::Write(delivery.answer,delivery.held),Some(delivery.bytes))
             }
+            Some(cut)=inputs.paste_cuts.recv()=>(Command::Cut(cut.key),Waiting::Cut(cut),None),
         };
         lock(pending).insert(id, waiting);
         sender.reply(&(id, command)).await?;
@@ -203,6 +216,15 @@ async fn read_reports<L: ScreenListener, F: OutputFilter>(
     let mut bytes = Vec::new();
     loop {
         let (count, exit) = match receiver.read_reply::<Report>().await? {
+            Report::Job(id, result) => {
+                let Some(Waiting::Job(answer)) = lock(pending).remove(&id) else {
+                    return Err(io::Error::other("unknown PTY job response"));
+                };
+                if answer.send(result.map_err(io::Error::other)).is_err() {
+                    tracing::debug!("the foreground job's caller stopped waiting");
+                }
+                continue;
+            }
             Report::Answer(id, result) => {
                 let waiting = lock(pending)
                     .remove(&id)
@@ -277,6 +299,7 @@ impl Waiting {
                     tracing::debug!("resize caller left");
                 }
             }
+            Self::Job(_) => return Err(io::Error::other("missing PTY job answer")),
             Self::Signal(answer) => {
                 if answer
                     .send(result.map(|_| ()).map_err(io::Error::other))

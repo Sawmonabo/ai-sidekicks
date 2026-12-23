@@ -27,7 +27,9 @@ use crate::input::answers::ConsoleInputRead;
 use crate::kill::{ChildEnding, Escalation};
 use crate::read_loop::control::TerminalControl;
 
+pub mod command_output;
 mod exit;
+mod foreground;
 mod input;
 mod kill;
 mod osc_limit;
@@ -401,11 +403,11 @@ impl Terminals {
             .await
     }
 
-    /// The process ids of the programs the live terminals started whose exit has not come, a
-    /// terminal whose close failed among them; every program a terminal runs descends from one.
+    /// Live terminal roots that have received only the person's input.
     pub fn process_ids(&self) -> Vec<u32> {
         lock_live(&self.live)
             .values()
+            .filter(|entry| !entry.control.has_agent_input.load(Ordering::Acquire))
             .filter_map(|entry| running_process_id(entry))
             .collect()
     }

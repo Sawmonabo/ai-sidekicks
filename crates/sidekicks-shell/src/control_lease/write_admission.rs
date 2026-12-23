@@ -167,13 +167,15 @@ impl LeaseShared {
 }
 
 /// Whether `writer` holds the shell `holder` holds: a device through a connection bound to its
-/// hold, a run as itself.
+/// hold, a run for the same command.
 fn is_held_by(writer: &ShellWriter, holder: Option<&LeaseHolder>) -> bool {
     match (writer, holder) {
         (ShellWriter::Device(caller), Some(LeaseHolder::Device(hold))) => {
             hold.is_bound_to(&caller.connection)
         }
-        (ShellWriter::Run(run_id), Some(LeaseHolder::Run(hold))) => hold.run_id == *run_id,
+        (ShellWriter::Run(run), Some(LeaseHolder::Run(hold))) => {
+            hold.run_id == run.run_id && hold.command_id == run.command_id
+        }
         (ShellWriter::Device(_) | ShellWriter::Run(_), _) => false,
     }
 }

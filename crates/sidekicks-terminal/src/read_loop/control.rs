@@ -14,6 +14,14 @@ use crate::input::queue::{
 };
 use crate::read_loop::run::LoopEnd;
 
+/// The read loop owns the master, so it samples and signals the foreground group itself.
+pub(crate) enum ForegroundCommand {
+    /// Read a snapshot for this command's waiting check.
+    Read(oneshot::Sender<io::Result<sidekicks_platforms::InputTerminal>>),
+    /// Interrupt the job or escalate on the same process group.
+    Stop(Option<u32>, oneshot::Sender<io::Result<Option<u32>>>),
+}
+
 /// A caller's resize the loop carries out on the terminal and its screen copy.
 pub(super) struct ResizeCommand {
     pub(super) rows: u16,
@@ -48,6 +56,9 @@ pub(super) struct ChildState {
 
 /// One shell's controls, shared by the terminals and the shell's read loop.
 pub(crate) struct TerminalControl {
+    /// A shell that has taken agent input cannot stand for the person.
+    pub(crate) has_agent_input: AtomicBool,
+    pub(super) foreground: mpsc::Sender<ForegroundCommand>,
     /// Delivers signals to the same PTY as the shell, including across a distribution stream.
     pub(crate) remote: Option<super::distribution::Remote>,
     pub(super) writes: WriteIntake,
@@ -79,6 +90,16 @@ pub struct WriteTaken {
 }
 
 impl TerminalControl {
+    /// Wakes the owner of the terminal master for a command operation.
+    pub(crate) async fn foreground(&self, command: ForegroundCommand) -> io::Result<()> {
+        self.foreground
+            .send(command)
+            .await
+            .map_err(|_| loop_ended_error())?;
+        self.waker.wake();
+        Ok(())
+    }
+
     /// The process id of the program the terminal started, where the system gives one.
     pub(crate) fn process_id(&self) -> Option<u32> {
         self.process_id

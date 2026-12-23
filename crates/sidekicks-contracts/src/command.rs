@@ -288,23 +288,12 @@ pub enum CommandEnding {
 
 with_machine_content_descriptor! {
     /// The `agent.command.ended` payload: one command's ending, which takes the epoch stamp. A
-    /// provider's summary of a command it stopped itself is the event's body, only on a `failed`
-    /// ending.
+    /// shared shell supplies the rendered output as the body. A provider may supply its own
+    /// summary when it stopped the command.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[garde(allow_unvalidated)]
-    #[garde(custom(|payload: &Self, (): &()| {
-        if payload.content_length.is_none() || payload.ending == CommandEnding::Failed {
-            Ok(())
-        } else {
-            Err(garde::Error::new("only a failed ending carries the provider's summary"))
-        }
-    }))]
-    #[schemars(extend(
-        "dependentRequired" = epoch_stamp_dependent_required(),
-        "if" = { "properties": { "contentLength": true }, "required": ["contentLength"] },
-        "then" = { "properties": { "ending": { "const": "failed" } } },
-    ))]
+    #[schemars(extend("dependentRequired" = epoch_stamp_dependent_required()))]
     pub struct AgentCommandEndedPayload {
         /// The session.
         pub session_id: SessionId,

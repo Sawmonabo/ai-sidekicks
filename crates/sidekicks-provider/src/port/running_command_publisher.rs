@@ -47,6 +47,14 @@ pub struct CommandStart {
     pub accepts_input: bool,
 }
 
+impl CommandStart {
+    /// The notice the initiating agent reads when the person stops this command.
+    pub fn stopped_message(&self) -> String {
+        let named = self.line.as_deref().unwrap_or_else(|| self.name.as_str());
+        format!("The user stopped `{named}`.")
+    }
+}
+
 /// How the provider reports a command ended: its exit code where it gave one, whether the
 /// provider stopped it itself, and its summary of that stop.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -34,6 +34,7 @@ static ANSWERED_SESSION_TOOLS: LazyLock<Vec<AgentTool>> = LazyLock::new(|| {
     session::TOOLS
         .into_iter()
         .chain(bridge::TOOLS)
+        .chain(sidekicks_agent::tools::shell::TOOLS)
         .chain(super::workflow::tools())
         .collect()
 });
@@ -108,6 +109,8 @@ pub(crate) struct SessionToolExecutor {
     pub(crate) branches: Arc<BranchListReader>,
     /// The sessions' transcripts.
     pub(crate) sessions: Arc<SessionService>,
+    /// Commands run in the session's shared terminals.
+    pub(crate) shells: super::shell::ShellTools,
     /// Workflow tools for the calling turn.
     pub(crate) workflows: super::workflow::WorkflowExecutor,
     /// The key `session_read`'s line cursors are drawn under; `None` where the tool-server key
@@ -207,6 +210,23 @@ impl SessionToolExecutor {
     ) -> Result<String, AgentToolError> {
         let caller = &call.session_id;
         let name = call.tool_name.as_str();
+        use sidekicks_agent::tools::shell;
+        if call.terminal.is_some() && matches!(name, shell::LIST | shell::RUN | shell::WAIT) {
+            return Err(AgentToolError::Refused(
+                "Only a hosted session has shared shells.".to_owned(),
+            ));
+        }
+        match name {
+            shell::LIST => return self.shells.list(&self.pool, *caller).await,
+            shell::RUN => {
+                return self
+                    .shells
+                    .run(&self.pool, &self.providers, call, arguments_of(arguments)?)
+                    .await;
+            }
+            shell::WAIT => return self.shells.wait(*caller, arguments_of(arguments)?).await,
+            _ => {}
+        }
         if name == options::DESCRIPTION.name {
             return list_session_options(&self.pool, &self.branches, &self.providers, row).await;
         }

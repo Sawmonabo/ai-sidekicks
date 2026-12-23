@@ -53,20 +53,45 @@ impl ShellTable {
         &self,
         request: TerminalOpenRequest,
     ) -> Result<TerminalOpenResponse, HandlerError> {
+        Ok(self
+            .open_if(request, false)
+            .await?
+            .expect("an unconditional open starts or fails"))
+    }
+
+    /// Checks for a first shell under the lock that reserves the open, so two concurrent
+    /// commands cannot each open their own first shell.
+    pub(super) async fn open_if(
+        &self,
+        request: TerminalOpenRequest,
+        only_if_empty: bool,
+    ) -> Result<Option<TerminalOpenResponse>, HandlerError> {
         let session_id = request.session_id;
         let key = request.client_idempotency_key.clone();
         let (opening, open_sequence) = loop {
             let mut waiting = {
                 let mut sessions = self.shared.lock_sessions();
                 let session = self.shared.session_of(&mut sessions, &session_id);
+                if session.close_holds > 0 {
+                    return Err(session_not_found(&session_id).into());
+                }
+                if only_if_empty
+                    && (!session.opening.is_empty()
+                        || session
+                            .shells
+                            .values()
+                            .any(|shell| shell.handle().is_some()))
+                {
+                    return Ok(None);
+                }
                 if let Some(shell) = session
                     .shells
                     .values()
                     .find(|shell| shell.client_idempotency_key == key)
                 {
-                    return Ok(TerminalOpenResponse {
+                    return Ok(Some(TerminalOpenResponse {
                         terminal_id: shell.terminal_id.clone(),
-                    });
+                    }));
                 }
                 if let Some(waiting) = session.opening.get(&key) {
                     waiting.clone()
@@ -94,7 +119,7 @@ impl ShellTable {
                 }
                 drop(opening);
                 table.forget_if_idle(&session_id);
-                started
+                started.map(Some)
             })
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?

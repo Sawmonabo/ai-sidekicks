@@ -49,7 +49,7 @@ pub(crate) async fn retire(id: &TerminalId, nonce: String) -> io::Result<()> {
 pub fn terminal_process_ids() -> HashSet<u32> {
     lock(&SHELLS)
         .values()
-        .filter_map(|shell| shell.terminals.upgrade()?.process_id(shell.handle))
+        .filter_map(|shell| shell.terminals.upgrade()?.person_process_id(shell.handle))
         .collect()
 }
 

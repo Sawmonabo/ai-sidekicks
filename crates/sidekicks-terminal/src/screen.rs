@@ -57,8 +57,10 @@ pub struct TerminalScreen<L: EventListener> {
 
 /// A screen's size in cells, with no lines beyond the visible ones.
 pub(crate) struct TerminalSize {
-    rows: u16,
-    columns: u16,
+    /// Lines visible in the terminal.
+    pub(crate) rows: u16,
+    /// Character cells per line.
+    pub(crate) columns: u16,
 }
 
 /// Refuses a screen size the terminal cannot take: rows below one or columns below two, or either

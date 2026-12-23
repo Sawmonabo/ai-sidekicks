@@ -12,6 +12,7 @@ use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpa
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
+use sidekicks_provider::driver::agent_tools::{SHELL_ANSWER_CHARACTERS, SHELL_RUN, SHELL_WAIT};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::native_helpers::BridgeListing;
@@ -29,7 +30,7 @@ use crate::hooks::tools::CodexHookTools;
 use crate::mcp::config::server_entry::{
     CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
     HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER, REQUIRED_MEMBER,
-    TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, URL_MEMBER,
+    TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
 };
 use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 use crate::service::supervisor::CodexService;
@@ -222,6 +223,12 @@ pub(crate) fn insert_codex_daemon_tool_servers(
         });
         if entry.server_name == DAEMON_TOOL_SERVER_NAME {
             members[OMIT_TOOLS_FROM_MEMBER] = json!([DEFERRED_SURFACE]);
+            // Codex budgets four bytes per token. Allow four UTF-8 bytes per rendered
+            // character, even for output made entirely of supplementary characters.
+            for tool in [SHELL_RUN, SHELL_WAIT] {
+                members[TOOLS_MEMBER][tool] =
+                    json!({"output_token_limit": SHELL_ANSWER_CHARACTERS});
+            }
         }
         if entry.server_name == DAEMON_HOOKS_TOOL_SERVER_NAME {
             // A hook that cannot reach the daemon lets its call through, so none starts without.
