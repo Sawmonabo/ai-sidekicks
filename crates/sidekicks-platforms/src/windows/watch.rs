@@ -1,5 +1,5 @@
-//! Directory arrival wakes from one nonrecursive overlapped read. Callers list the directory on a
-//! wake, including after an overflow. The async watch waits on the system thread pool.
+//! One overlapped directory read wakes a folder listing or a read of an open file.
+//! An overflow also wakes the reader, which always reads from its own last offset.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -11,12 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, FALSE, TRUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+    ERROR_NOTIFY_ENUM_DIR, FALSE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, ReadDirectoryChangesW,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -24,11 +25,19 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, WaitForSingleObject,
 };
 
+use crate::windows::descriptor_path::read_descriptor_path;
+use crate::windows::entry_identity::is_marked_for_deletion;
 use crate::windows::error_codes::win32_code;
 use crate::windows::handle_wait::HandleWait;
 
-/// The wake an async folder arrival watch waits on.
-pub(crate) struct ChangeWake {
+// Windows can defer size notifications until a flush. A moved or unlinked file can also
+// keep growing outside the watched directory. Recheck its open handle only while awaiting data.
+const APPEND_RECHECK: Duration = Duration::from_millis(500);
+
+/// The wake for a folder listing or an append. An unlinked file has only its open handle.
+pub(crate) struct ChangeWake(Option<DirectoryWake>);
+
+struct DirectoryWake {
     wait: HandleWait,
     read: DirectoryRead,
 }
@@ -37,9 +46,10 @@ pub(crate) struct ChangeWake {
 pub(crate) struct BlockingChangeWake(DirectoryRead);
 
 // The buffer and OVERLAPPED stay at fixed addresses until the kernel completes each operation.
-// The notifications themselves need no parsing because a wake always causes a directory listing.
+// The reader gets the current names or bytes directly, so the notification needs no parsing.
 struct DirectoryRead {
     directory: File,
+    filter: FILE_NOTIFY_CHANGE,
     event: Arc<OwnedHandle>,
     overlapped: Box<OVERLAPPED>,
     buffer: Box<[u32; 1024]>,
@@ -54,24 +64,59 @@ unsafe impl Send for DirectoryRead {}
 impl ChangeWake {
     /// Arms a watch on immediate file name changes in the folder. Fails with the system's error.
     pub(crate) fn on_folder_renames(folder: &Path) -> io::Result<Self> {
-        let read = DirectoryRead::new(folder)?;
+        Self::for_directory(folder, FILE_NOTIFY_CHANGE_FILE_NAME)
+    }
+
+    /// Wakes on writes beside the open file. Fails if the directory cannot be watched.
+    pub(crate) fn on_file_appends(file: &File) -> io::Result<Self> {
+        let watch = read_descriptor_path(file).and_then(|path| {
+            let folder = path
+                .parent()
+                .ok_or_else(|| io::Error::other("no parent for the watched file"))?;
+            Self::for_directory(
+                folder,
+                FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        });
+        match watch {
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || win32_code(&error) == Some(ERROR_DELETE_PENDING) =>
+            {
+                Ok(Self(None))
+            }
+            result => result,
+        }
+    }
+
+    fn for_directory(folder: &Path, filter: FILE_NOTIFY_CHANGE) -> io::Result<Self> {
+        let read = DirectoryRead::new(folder, filter)?;
         let wait = HandleWait::new(Arc::clone(&read.event))?;
-        Ok(Self { wait, read })
+        Ok(Self(Some(DirectoryWake { wait, read })))
     }
 
-    /// Windows has no file append watch. Always fails with `Unsupported`.
-    pub(crate) fn on_file_appends(_file: &File) -> io::Result<Self> {
-        Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "Windows has no file append watch here",
-        ))
-    }
-
-    /// Takes the next wake and rearms the directory watch. Fails with the system's error.
+    /// Wakes the reader and rearms a completed notification. Fails with the system's error.
     pub(crate) async fn changed(&mut self) -> io::Result<()> {
-        self.wait.notified().await;
-        self.read.take_change()?;
-        self.wait.set();
+        let Some(wake) = &mut self.0 else {
+            tokio::time::sleep(APPEND_RECHECK).await;
+            return Ok(());
+        };
+        let is_folder_watch = wake.read.filter == FILE_NOTIFY_CHANGE_FILE_NAME;
+        if is_folder_watch {
+            wake.wait.notified().await;
+        } else if tokio::time::timeout(APPEND_RECHECK, wake.wait.notified())
+            .await
+            .is_err()
+        {
+            // Leave the pending read armed. The notification remains available on the next wait.
+            return Ok(());
+        }
+        match wake.read.take_change() {
+            Ok(()) => wake.wait.set(),
+            // The writer may still be appending through its handle in another directory.
+            Err(error) if !is_folder_watch && error.kind() == ErrorKind::NotFound => self.0 = None,
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 }
@@ -79,7 +124,7 @@ impl ChangeWake {
 impl BlockingChangeWake {
     /// Arms a watch on immediate file name changes in the folder. Fails with the system's error.
     pub(crate) fn on_folder_renames(folder: &Path) -> io::Result<Self> {
-        DirectoryRead::new(folder).map(Self)
+        DirectoryRead::new(folder, FILE_NOTIFY_CHANGE_FILE_NAME).map(Self)
     }
 
     /// Takes the next wake and rearms the watch. Returns false on timeout, leaving the same
@@ -101,7 +146,7 @@ impl BlockingChangeWake {
 }
 
 impl DirectoryRead {
-    fn new(folder: &Path) -> io::Result<Self> {
+    fn new(folder: &Path, filter: FILE_NOTIFY_CHANGE) -> io::Result<Self> {
         let directory = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -118,6 +163,7 @@ impl DirectoryRead {
         let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_event) });
         let mut read = Self {
             directory,
+            filter,
             event,
             overlapped: Box::default(),
             buffer: Box::new([0; 1024]),
@@ -146,7 +192,7 @@ impl DirectoryRead {
                 self.buffer.as_mut_ptr().cast(),
                 capacity,
                 FALSE,
-                FILE_NOTIFY_CHANGE_FILE_NAME,
+                self.filter,
                 ptr::null_mut(),
                 &raw mut *self.overlapped,
                 None,
@@ -163,8 +209,18 @@ impl DirectoryRead {
     }
 
     fn take_change(&mut self) -> io::Result<()> {
-        self.finish(false)?;
-        self.arm()
+        if let Err(error) = self.finish(false).and_then(|()| self.arm()) {
+            // Deleting a watched directory can complete the read with access denied. Keep a
+            // genuine loss of access distinct from the directory disappearing.
+            let code = win32_code(&error);
+            if code == Some(ERROR_DELETE_PENDING)
+                || (code == Some(ERROR_ACCESS_DENIED) && is_marked_for_deletion(&self.directory)?)
+            {
+                return Err(io::Error::new(ErrorKind::NotFound, error));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn finish(&mut self, wait: bool) -> io::Result<()> {

@@ -1,7 +1,7 @@
 //! A terminal session's replies read from a transcript its watch follows as it is written: each
 //! awaited message delivered as its record lands, and at its idle notice answered by the turn it
 //! started, given nothing more where it joined a turn under way, or not delivered where it left no
-//! record. The case runs only where the system's watches report arrivals and appends.
+//! record.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sidekicks_platforms::WATCHES_ARRIVALS_AND_APPENDS;
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -19,8 +18,7 @@ use super::ClaudePeerReplies;
 use crate::live_sessions::ClaudeLiveSession;
 use crate::session::scripted::daemon_services::RecordingPorts;
 
-// How long the watch's task is given to act before the test goes on.
-const WRITE_GAP: Duration = Duration::from_millis(50);
+const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
 
 const PROMPT: &str = "6f1c1e0a-0000-4000-8000-000000000001";
 const PROMPT_REPLY: &str = "6f1c1e0a-0000-4000-8000-000000000002";
@@ -107,9 +105,6 @@ fn answered(message_id: &str, turn_record: &str, answer: &str) -> SessionMessage
 // joined ("s" alone), and by a notice no wait awaits being taken.
 #[tokio::test]
 async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other() {
-    if !WATCHES_ARRIVALS_AND_APPENDS {
-        return;
-    }
     let scratch = tempfile::tempdir().expect("a scratch folder is made");
     let config_folder = scratch.path().join("config");
     let project_folder = config_folder.join("projects").join("-work-app");
@@ -137,7 +132,9 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
     }
 
     append(&transcript, &[peer_start(MESSAGE_M, PROMPT_REPLY, &[])]);
-    tokio::time::sleep(WRITE_GAP).await;
+    tokio::time::timeout(DELIVERY_WINDOW, recording.wait_for_message_readings(1))
+        .await
+        .expect("the first message arrives while the turn is running");
     append(
         &transcript,
         &[
@@ -145,7 +142,9 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
                  "attachment": {"type": "queued_command", "source_uuid": MESSAGE_B}}),
         ],
     );
-    tokio::time::sleep(WRITE_GAP).await;
+    tokio::time::timeout(DELIVERY_WINDOW, recording.wait_for_message_readings(2))
+        .await
+        .expect("both deliveries arrive before the idle notices");
     // One assistant message in two records, the second split across two writes.
     let last = reply(OUR_LAST, OUR_FIRST, "msg-ours", "s").to_string();
     let (last_head, last_tail) = last.split_at(last.len() / 2);
@@ -158,7 +157,8 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
         .open(&transcript)
         .and_then(|mut file| file.write_all(last_head.as_bytes()))
         .expect("half a record is written");
-    tokio::time::sleep(WRITE_GAP).await;
+    // The idle notice for C drains the transcript while the last record is incomplete.
+    assert!(replies.take_idle_notice("n-c").await);
     std::fs::OpenOptions::new()
         .append(true)
         .open(&transcript)
@@ -173,7 +173,7 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
     );
 
     assert!(!replies.take_idle_notice("n-unknown").await);
-    for notice_id in ["n-m", "n-b", "n-c"] {
+    for notice_id in ["n-m", "n-b"] {
         assert!(replies.take_idle_notice(notice_id).await);
     }
     assert_eq!(
@@ -181,10 +181,10 @@ async fn a_watched_transcript_answers_the_turn_each_message_started_and_no_other
         vec![
             delivered(MESSAGE_M, Some(MESSAGE_M)),
             delivered(MESSAGE_B, None),
-            answered(MESSAGE_M, MESSAGE_M, "ours"),
             SessionMessageReading::NotDelivered {
                 message_id: MESSAGE_C.to_owned(),
             },
+            answered(MESSAGE_M, MESSAGE_M, "ours"),
         ]
     );
 }

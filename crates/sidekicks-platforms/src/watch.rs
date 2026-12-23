@@ -1,16 +1,16 @@
 //! A folder's arrival watch, which hands back the records renamed into it, on a runtime or, for a
 //! caller with no runtime, on the calling thread, and a file's append watch, which hands back the
-//! bytes appended to it, and whether this system has them. Each platform's module supplies the
+//! bytes appended to it. Each platform's module supplies the
 //! wake a change raises; the folder's listing and the file's reads are shared.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{self, ErrorKind, SeekFrom};
+use std::io::{self, ErrorKind, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 
 use crate::atomic_write::TEMPORARY_SUFFIX;
 #[cfg(target_os = "linux")]
@@ -19,10 +19,6 @@ use crate::linux::watch::{BlockingChangeWake, ChangeWake};
 use crate::macos::watch::{BlockingChangeWake, ChangeWake};
 #[cfg(target_os = "windows")]
 use crate::windows::watch::{BlockingChangeWake, ChangeWake};
-
-/// Whether this system has both the folder arrival watch and the file append watch. Windows
-/// supplies the folder watch only.
-pub const WATCHES_ARRIVALS_AND_APPENDS: bool = !cfg!(target_os = "windows");
 
 // The most bytes one read of an appended file hands back, so a burst of output is read in bounded
 // pieces.
@@ -61,13 +57,18 @@ impl FolderArrivalWatch {
     /// Watches `folder`; the records it already holds are not arrivals. Fails with the system's
     /// error when the folder cannot be opened, watched or listed.
     pub async fn watch(folder: &Path) -> io::Result<Self> {
-        let wake = ChangeWake::on_folder_renames(folder)?;
-        let known = list_names_off_runtime(folder).await?;
-        Ok(Self {
-            folder: folder.to_path_buf(),
-            known,
-            wake,
+        let folder = folder.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let wake = ChangeWake::on_folder_renames(&folder)?;
+            let known = list_names(&folder)?;
+            Ok(Self {
+                folder,
+                known,
+                wake,
+            })
         })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// The paths of the records that arrived since the last call in name order, waiting until one
@@ -136,17 +137,22 @@ impl FileAppendWatch {
     /// Watches the file at `path` from byte `offset`, the bytes before it never read, so a caller
     /// that measured the file gets every byte written since. Fails with the system's error when
     /// the file cannot be opened, watched or moved to `offset`, `NotFound` when its name is
-    /// already gone, and with `Unsupported` on Windows; a file shorter than `offset` fails the
-    /// first read with `InvalidData`.
+    /// already gone. A file shorter than `offset` fails the first read with `InvalidData`.
     pub async fn watch_from(path: &Path, offset: u64) -> io::Result<Self> {
-        // Opened once and watched through that descriptor, so the wakes and the reads follow one
-        // file whatever is renamed over its name meanwhile; a file no read has used yet hands its
-        // descriptor back at once.
-        let file = File::open(path).await?.into_std().await;
-        let wake = ChangeWake::on_file_appends(&file)?;
-        let mut file = File::from_std(file);
-        file.seek(SeekFrom::Start(offset)).await?;
-        Ok(Self { file, offset, wake })
+        // Watch and read the same open file even if something replaces its name during setup.
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::open(path)?;
+            let wake = ChangeWake::on_file_appends(&file)?;
+            file.seek(SeekFrom::Start(offset))?;
+            Ok(Self {
+                file: File::from_std(file),
+                offset,
+                wake,
+            })
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// The bytes appended since the last call, at most 64 KiB, waiting until there are some. Fails
@@ -241,7 +247,7 @@ async fn list_names_off_runtime(folder: &Path) -> io::Result<HashSet<OsString>> 
         .map_err(io::Error::other)?
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::io::{ErrorKind, Seek, Write};
@@ -266,6 +272,12 @@ mod tests {
     #[case::renamed_away(|path: &Path| {
         fs::rename(path, path.with_extension("moved")).expect("the file is renamed away");
     })]
+    #[case::removed_parent(|path: &Path| {
+        let parent = path.parent().expect("the original folder");
+        let moved = parent.parent().expect("the scratch folder").join("moved");
+        fs::rename(path, moved).expect("the file moves out of its original folder");
+        fs::remove_dir(parent).expect("the original folder is removed");
+    })]
     #[case::renamed_over(|path: &Path| {
         let other = path.with_extension("other");
         fs::write(&other, b"other").expect("another file is written");
@@ -274,7 +286,9 @@ mod tests {
     #[tokio::test]
     async fn file_append_watch_follows_its_file_past_its_name(#[case] lose_name: fn(&Path)) {
         let folder = tempfile::tempdir().expect("a scratch folder");
-        let path = folder.path().join("output");
+        let original = folder.path().join("original");
+        fs::create_dir(&original).expect("the original folder is made");
+        let path = original.join("output");
         let mut writer = fs::File::create(&path).expect("the file is made");
         let mut watch = FileAppendWatch::watch(&path)
             .await

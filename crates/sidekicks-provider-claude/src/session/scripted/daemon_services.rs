@@ -69,6 +69,7 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::watch;
 
 use super::binding_id;
 use super::driver::create_params;
@@ -110,7 +111,7 @@ pub(crate) type ScriptedProcessOpener =
 pub(crate) struct RecordingPorts {
     calls: Mutex<Vec<PortCall>>,
     taken: Mutex<Vec<(String, RunId)>>,
-    message_readings: Mutex<Vec<SessionMessageReading>>,
+    message_readings: watch::Sender<Vec<SessionMessageReading>>,
     process_opener: Mutex<Option<ScriptedProcessOpener>>,
     refuses_daemon_turn_bindings: AtomicBool,
     has_let_processes_go: AtomicBool,
@@ -179,7 +180,16 @@ impl RecordingPorts {
 
     /// The session message readings published so far, in order.
     pub(crate) fn message_readings(&self) -> Vec<SessionMessageReading> {
-        lock(&self.message_readings).clone()
+        self.message_readings.borrow().clone()
+    }
+
+    /// Waits until the publisher has recorded at least `count` readings.
+    pub(crate) async fn wait_for_message_readings(&self, count: usize) {
+        self.message_readings
+            .subscribe()
+            .wait_for(|readings| readings.len() >= count)
+            .await
+            .expect("the recording port still holds its sender");
     }
 
     fn record(&self, call: PortCall) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
@@ -280,7 +290,8 @@ impl SessionMessageReadingPublisher for RecordingPorts {
     }
 
     fn publish(&self, reading: SessionMessageReading) {
-        lock(&self.message_readings).push(reading);
+        self.message_readings
+            .send_modify(|readings| readings.push(reading));
     }
 }
 

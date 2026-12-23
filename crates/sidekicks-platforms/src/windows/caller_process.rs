@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::AsRawHandle as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,45 +84,23 @@ pub fn unix_domain_peer_process(stream: &UnixDomainStream) -> io::Result<Option<
     if process_id == 0 {
         return Err(io::Error::other("the socket names no peer process"));
     }
-    match open_process(
-        process_id,
-        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-    ) {
-        Ok(process) => Ok(Some(PinnedProcess {
-            id: process_id,
-            process: Some(Arc::new(process)),
-            job: None,
-            job_handle: None,
-        })),
-        Err(error) if win32_code(&error) == Some(ERROR_INVALID_PARAMETER) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Reads no listener of a socket path: Windows has no pinned listener read yet. Always fails with
-/// `Unsupported`.
-pub fn unix_domain_listener_process(
-    _socket_path: &Path,
-) -> impl Future<Output = io::Result<Option<PinnedProcess>>> {
-    std::future::ready(Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "Windows reads no socket path's listening process yet",
-    )))
+    pin_live_process(process_id)
 }
 
 /// Pins a running process with only the rights to read it and wait for its exit. Answers
 /// `None` for an ended or inaccessible process, or the system's error for another failure.
 pub fn pin_process_for_inspection(id: u32) -> io::Result<Option<PinnedProcess>> {
+    match pin_live_process(id) {
+        Err(error) if win32_code(&error) == Some(ERROR_ACCESS_DENIED) => Ok(None),
+        result => result,
+    }
+}
+
+// A socket query must distinguish a listener we cannot inspect from an absent one.
+fn pin_live_process(id: u32) -> io::Result<Option<PinnedProcess>> {
     let handle = match open_process(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
         Ok(handle) => handle,
-        Err(error)
-            if matches!(
-                win32_code(&error),
-                Some(ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED)
-            ) =>
-        {
-            return Ok(None);
-        }
+        Err(error) if win32_code(&error) == Some(ERROR_INVALID_PARAMETER) => return Ok(None),
         Err(error) => return Err(error),
     };
     let pinned = PinnedProcess {

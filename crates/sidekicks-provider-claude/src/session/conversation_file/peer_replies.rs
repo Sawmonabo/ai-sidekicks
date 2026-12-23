@@ -412,9 +412,8 @@ async fn drain_watch(drains: Option<mpsc::Sender<oneshot::Sender<()>>>) -> bool 
     drains.send(drained).await.is_ok() && answer.await.is_ok()
 }
 
-// Follows one transcript from byte `start` while a message is awaited in it. A transcript or
-// config folder not there when its watch is set and a platform with no append watch end it
-// quietly, any other failure is logged; its messages are then read once at their notices.
+// A missing transcript or config folder can be read again at idle. Report other watch failures
+// before falling back to that same read.
 async fn watch_transcript(
     replies: Weak<ClaudePeerReplies>,
     key: TranscriptKey,
@@ -423,10 +422,7 @@ async fn watch_transcript(
     mut drain_requests: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
     if let Err(error) = follow_transcript(&replies, &key, source, start, &mut drain_requests).await
-        && !matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-        )
+        && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(
             session_id = %key.session_id,

@@ -3,12 +3,11 @@
 //! a Unix-domain socket path, read through a connection to it.
 
 use std::io;
-#[cfg(unix)]
 use std::path::Path;
 
-use crate::PinnedProcess;
-#[cfg(unix)]
-use crate::{connect_unix_domain_socket, found_no_listener, read_peer_process};
+use crate::{
+    PinnedProcess, connect_unix_domain_socket, found_no_listener, unix_domain_peer_process,
+};
 
 /// How many times a parent read starts over when the parent it pinned was no longer the process's
 /// parent by the time it checked; a process re-parented that often during one read is refused.
@@ -55,7 +54,6 @@ pub fn read_responsible_process(_process: &PinnedProcess) -> io::Result<Responsi
 /// connected to and asked for its peer, since no system names a listener without a connection.
 /// `None` when nothing listens there (no socket, a refused connect) or the listener has ended;
 /// fails with the connect's other errors and the peer read's.
-#[cfg(unix)]
 pub async fn unix_domain_listener_process(socket_path: &Path) -> io::Result<Option<PinnedProcess>> {
     let stream = match connect_unix_domain_socket(socket_path).await {
         Ok(stream) => stream,
@@ -63,14 +61,14 @@ pub async fn unix_domain_listener_process(socket_path: &Path) -> io::Result<Opti
         Err(error) => return Err(error),
     };
     // The read can touch the process table, so it runs on the blocking pool.
-    tokio::task::spawn_blocking(move || read_peer_process(&stream))
+    tokio::task::spawn_blocking(move || unix_domain_peer_process(&stream))
         .await
         .map_err(io::Error::other)?
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use crate::{bind_socket_listener, pin_running_process, short_socket_folder};
+    use crate::{pin_running_process, short_socket_folder};
 
     use super::unix_domain_listener_process;
 
@@ -80,7 +78,10 @@ mod tests {
     async fn the_listener_of_a_socket_path_is_read_as_its_pinned_process() {
         let folder = short_socket_folder().expect("a scratch folder");
         let socket = folder.path().join("listening.sock");
-        let _listener = bind_socket_listener(&socket).expect("the listener binds");
+        #[cfg(unix)]
+        let _listener = crate::bind_socket_listener(&socket).expect("the listener binds");
+        #[cfg(target_os = "windows")]
+        let _listener = uds_windows::UnixListener::bind(&socket).expect("the listener binds");
 
         let listener = unix_domain_listener_process(&socket)
             .await

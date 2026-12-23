@@ -192,9 +192,7 @@ pub use bash_start::{BashStart, BashStartInput, start_bash};
 pub use c_string_array::null_terminated_pointers;
 #[cfg(not(target_os = "macos"))]
 pub use caller_process::read_responsible_process;
-#[cfg(unix)]
-pub use caller_process::unix_domain_listener_process;
-pub use caller_process::{ParentProcess, ResponsibleProcess};
+pub use caller_process::{ParentProcess, ResponsibleProcess, unix_domain_listener_process};
 #[cfg(not(target_os = "linux"))]
 pub use child_command::leave_daemon_scope;
 pub use child_command::{
@@ -640,9 +638,7 @@ pub use wake_helper::{WakeHelper, wake_helper};
 pub use wake_helper::{WakeHelperError, WakeHelperStatus};
 pub use wake_watch::WakeWatchError;
 pub use wall_clock::{WallClock, WallClockWait};
-pub use watch::{
-    FileAppendWatch, FolderArrivalWait, FolderArrivalWatch, WATCHES_ARRIVALS_AND_APPENDS,
-};
+pub use watch::{FileAppendWatch, FolderArrivalWait, FolderArrivalWatch};
 pub use windowless_app::WindowlessLaunch;
 #[cfg(target_os = "windows")]
 pub use windows::address_opening::open_address;
@@ -655,7 +651,7 @@ pub use windows::askpass::askpass_listener;
 #[cfg(target_os = "windows")]
 pub use windows::caller_process::{
     pin_process_for_inspection, read_parent_process, read_peer_process, read_program_path,
-    unix_domain_listener_process, unix_domain_peer_process,
+    unix_domain_peer_process,
 };
 #[cfg(target_os = "windows")]
 pub use windows::child_command::{
