@@ -525,6 +525,18 @@ export class DaemonSupervisor implements ClientHelperListener {
       if (started !== undefined) this.#watchService(started);
     }
     const waited = await waitForStartedService(this.#helper, started);
+    // A scheduled launch has no child to watch. Give the accepted task one more handshake
+    // while its pipe is being created, without asking the scheduler to start it again.
+    if (
+      started === undefined &&
+      "error" in waited &&
+      isNoService(waited.error) &&
+      waited.cannotStart === undefined &&
+      (await this.#readCannotStart()) === undefined &&
+      !this.#isLettingGo()
+    ) {
+      return this.#linkedOrThrow(await this.#helper.connect(true));
+    }
     if ("error" in waited && started !== undefined) this.#endStartedService();
     return this.#linkedOrThrow(waited);
   }

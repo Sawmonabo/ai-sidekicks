@@ -1,27 +1,31 @@
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { formatRoute, type AppRoute } from "#renderer/routing/routes.js";
+
+/** The window decides whether to leave the current screen or focus another window. */
+export interface RouteNavigation {
+  navigate(route: AppRoute): void;
+}
 
 /** Follow a console address in the window displaying the link. */
 export function RouteLink({
+  navigation,
   route,
   ...props
 }: Pick<
   React.ComponentPropsWithoutRef<"a">,
   "aria-current" | "children" | "className" | "title"
 > & {
+  readonly navigation: RouteNavigation;
   readonly route: AppRoute;
 }): React.JSX.Element {
-  const ownerWindow = useOwnerWindow();
-  const hash = formatRoute(route);
   return (
     <a
       {...props}
-      href={hash}
+      href={formatRoute(route)}
       onClick={(event) => {
-        // A blank window resolves a bare fragment against its opener and reloads the console.
+        // The window publishes its address only after accepting the move.
         event.preventDefault();
         event.stopPropagation();
-        ownerWindow.location.hash = hash;
+        navigation.navigate(route);
       }}
     />
   );

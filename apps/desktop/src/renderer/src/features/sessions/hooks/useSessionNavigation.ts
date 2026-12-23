@@ -6,13 +6,17 @@ import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { sessionNavigation } from "../contributions/navigation.js";
 import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
-import type { SessionStart } from "../start.js";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
 
 /** Numbered presses use visible rows. Next and previous use the entire unfiltered directory. */
-export function useSessionNavigation({ frameStore, bridge }: SessionStart["context"]): void {
+export function useSessionNavigation({
+  frameStore,
+  bridge,
+  hasServiceAnswered,
+}: Pick<ScreenContext, "frameStore" | "bridge" | "hasServiceAnswered">): void {
   const owner = useOwnerWindow();
   const { directory } = useAttention();
-  const projects = useProjectList(projectListFeedFor(bridge));
+  const projects = useProjectList(projectListFeedFor(bridge), hasServiceAnswered);
   const { isOnScreen } = useSessionViews();
   useEffect(
     () =>

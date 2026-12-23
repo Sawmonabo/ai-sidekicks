@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useMemo, useState } from "react";
 import { parseAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 
@@ -6,17 +6,27 @@ import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selecti
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { navigationRoute } from "#renderer/routing/readers.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
-import { RouteLink } from "../RouteLink/RouteLink.js";
+import { RouteLink, type RouteNavigation } from "../RouteLink/RouteLink.js";
 
 import { renderWorkspaceFiles } from "./WorkspaceFile.js";
 import "./WebLink.css";
 
-type WebLinkOpener = (address: URL, inPreview?: boolean) => Promise<Refusal | undefined>;
+interface LinkActions {
+  readonly open: (address: URL, inPreview?: boolean) => Promise<Refusal | undefined>;
+  readonly navigation: RouteNavigation;
+}
+
+const LinkContext = createContext<LinkActions | undefined>(undefined);
 
 /** The transcript supplies a session-bound opener. Other markdown stays inert. */
-export const OpenWebLink: React.Context<WebLinkOpener | undefined> = createContext<
-  WebLinkOpener | undefined
->(undefined);
+export function WebLinkProvider({
+  open,
+  navigation,
+  children,
+}: React.PropsWithChildren<LinkActions>): React.JSX.Element {
+  const actions = useMemo(() => ({ open, navigation }), [open, navigation]);
+  return <LinkContext value={actions}>{children}</LinkContext>;
+}
 
 /** Only checked app links navigate locally. The session opens web links. */
 export function WebLink(props: {
@@ -24,13 +34,14 @@ export function WebLink(props: {
   readonly isOutput?: boolean;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
-  const open = useContext(OpenWebLink);
+  const links = useContext(LinkContext);
   const [refusal, setRefusal] = useState<Refusal | undefined>(undefined);
-  if (!open) return <span className="meridian-markdown__link--inert">{props.children}</span>;
+  if (!links) return <span className="meridian-markdown__link--inert">{props.children}</span>;
   const target = parseAppLink(props.address);
   if (target) {
     return (
       <RouteLink
+        navigation={links.navigation}
         className="meridian-web-link"
         route={navigationRoute(target)}
         title={props.address}
@@ -60,7 +71,7 @@ export function WebLink(props: {
           event.stopPropagation();
           const modifier =
             HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? event.metaKey : event.ctrlKey;
-          void open(address, props.isOutput ? undefined : modifier).then(setRefusal);
+          void links.open(address, props.isOutput ? undefined : modifier).then(setRefusal);
         }}
       >
         {props.children}

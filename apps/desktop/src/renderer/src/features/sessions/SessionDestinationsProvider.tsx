@@ -8,6 +8,7 @@ import { sessionDestinationActs, type CloneDraft } from "./destination-acts.js";
 import { SessionActionsContext, useWindowSessionActions } from "./hooks/useSessionActions.js";
 import { useSessionNavigation } from "./hooks/useSessionNavigation.js";
 import { useDraftStart } from "./hooks/useDraftStart.js";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { SessionStart } from "./start.js";
 
 /** The list can reopen a clone even before the service knows its session. */
@@ -20,7 +21,7 @@ export function SessionDestinationsProvider({
   context,
   children,
 }: {
-  readonly context: SessionStart["context"];
+  readonly context: SessionStart["context"] & Pick<ScreenContext, "hasServiceAnswered">;
   readonly children: ReactNode;
 }): React.JSX.Element {
   const { frameStore, draftStore } = context;

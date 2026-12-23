@@ -2,7 +2,7 @@ import { ChatArtifacts } from "#renderer/services/artifacts/hooks/useSessionArti
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useMemo } from "react";
 
-import { OpenWebLink } from "#renderer/components/Markdown/WebLink.js";
+import { WebLinkProvider } from "#renderer/components/Markdown/WebLink.js";
 import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
 import { transcriptBodyReadThroughDaemon } from "#renderer/services/daemon/transcript/body.js";
 import { transcriptPageReadThroughDaemon } from "#renderer/services/daemon/transcript/page.js";
@@ -62,7 +62,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       kind="transcript"
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
-      <OpenWebLink value={openLink}>
+      <WebLinkProvider open={openLink} navigation={context.frameStore}>
         <ConversationFiles session={context.sessionStore} frameStore={context.frameStore}>
           <WorkflowWindow value={context.frameStore}>
             <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
@@ -80,7 +80,7 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
             </CloudTasksProvider>
           </WorkflowWindow>
         </ConversationFiles>
-      </OpenWebLink>
+      </WebLinkProvider>
     </PaneFrame>
   );
 }
@@ -92,7 +92,7 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
   const { connection } = useMainProcessState(frameStore);
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
   return (
-    <OpenWebLink value={openLink}>
+    <WebLinkProvider open={openLink} navigation={frameStore}>
       <ChatArtifacts value={undefined}>
         <ConversationFiles session={props.sessionStore} frameStore={frameStore}>
           <WorkflowWindow value={frameStore}>
@@ -113,7 +113,7 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
           </WorkflowWindow>
         </ConversationFiles>
       </ChatArtifacts>
-    </OpenWebLink>
+    </WebLinkProvider>
   );
 }
 

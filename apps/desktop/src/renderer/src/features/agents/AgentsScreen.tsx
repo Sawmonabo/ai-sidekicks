@@ -33,7 +33,7 @@ export function Body(context: ScreenContext): React.JSX.Element {
   if (route.kind === "sidekicks-plugins")
     return (
       <Suspense fallback={<PendingScreenBody />}>
-        <Plugins />
+        <Plugins navigation={frameStore} />
       </Suspense>
     );
   return (

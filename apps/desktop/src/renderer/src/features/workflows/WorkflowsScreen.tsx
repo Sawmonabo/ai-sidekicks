@@ -305,6 +305,7 @@ function WorkflowsDestination(props: {
       <nav className="meridian-workflows-tabs" aria-label="Workflows">
         <h1>Workflows</h1>
         <RouteLink
+          navigation={props.frameStore}
           className="meridian-workflows-tabs__tab"
           route={
             props.route.kind === "workflows" && props.route.tab === "builder"
@@ -319,6 +320,7 @@ function WorkflowsDestination(props: {
           Builder
         </RouteLink>
         <RouteLink
+          navigation={props.frameStore}
           className="meridian-workflows-tabs__tab"
           route={{ kind: "workflows" }}
           aria-current={
@@ -334,6 +336,7 @@ function WorkflowsDestination(props: {
           )}
         </RouteLink>
         <RouteLink
+          navigation={props.frameStore}
           className="meridian-workflows-tabs__tab"
           route={{ kind: "workflows", tab: "runs" }}
           aria-current={isOnRunsTab ? "page" : undefined}
