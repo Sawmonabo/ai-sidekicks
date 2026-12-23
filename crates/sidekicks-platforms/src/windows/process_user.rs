@@ -8,7 +8,7 @@ use std::os::windows::io::{
     AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
 };
 
-use windows_sys::Win32::Foundation::{FALSE, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -17,8 +17,9 @@ use windows_sys::Win32::Security::{
     CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, TOKEN_ACCESS_MASK, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenRestrictedSids, TokenUser,
+    EqualSid, GetTokenInformation, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_ACCESS_MASK, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    TokenRestrictedSids, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -116,6 +117,50 @@ pub(crate) fn sid_text(sid: PSID) -> io::Result<String> {
 /// token cannot be read.
 pub(crate) fn read_user_sid_text() -> io::Result<String> {
     sid_text(ProcessUser::of_this_process()?.sid())
+}
+
+/// Resolve the account name Windows reports to the same SID form as the process token.
+/// Fails for an embedded NUL or if Windows cannot resolve the name or format the SID.
+pub(crate) fn account_sid_text(name: &OsStr) -> io::Result<String> {
+    let mut name = wide_text(name)?;
+    name.push(0);
+    let mut bytes = 0;
+    let mut units = 0;
+    let mut kind = 0;
+    // SAFETY: the name is terminated. Null outputs with zero sizes request the buffer lengths.
+    unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut bytes,
+            std::ptr::null_mut(),
+            &raw mut units,
+            &raw mut kind,
+        );
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.cast_signed()) {
+        return Err(error);
+    }
+    let mut sid = vec![0_u32; (bytes as usize).div_ceil(size_of::<u32>())];
+    let mut domain = vec![0_u16; units as usize];
+    // SAFETY: the SID buffer is DWORD-aligned and the domain length counts UTF-16 units.
+    if unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            name.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &raw mut bytes,
+            domain.as_mut_ptr(),
+            &raw mut units,
+            &raw mut kind,
+        )
+    } == FALSE
+    {
+        return Err(io::Error::last_os_error());
+    }
+    sid_text(sid.as_mut_ptr().cast())
 }
 
 impl UserOnlyDescriptor {

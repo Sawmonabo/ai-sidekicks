@@ -1,7 +1,9 @@
 //! Task Scheduler owns both launches. Only its console tool sees a password.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
+use std::os::windows::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,7 +29,7 @@ use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 use crate::service::{BANNERS_MODE, ScheduledService, ScheduledStartup, WhileSignedOut};
 use crate::windows::address_opening::can_reach_display;
 use crate::windows::known_folder::{native_account_home, system_folder};
-use crate::windows::process_user::read_user_sid_text;
+use crate::windows::process_user::{account_sid_text, read_user_sid_text};
 use crate::windows::volume::is_local_drive_path;
 use crate::{
     ServiceOwner, check_private_run_folder, create_private_run_folder, daemon_run_folder, real_path,
@@ -313,9 +315,9 @@ impl Account {
             } else {
                 TASK_LOGON_PASSWORD
             };
-            let owner = if source.to_string() == registration_source(ServiceOwner::App) {
+            let owner = if source == registration_source(ServiceOwner::App) {
                 ServiceOwner::App
-            } else if source.to_string() == registration_source(ServiceOwner::CommandLine) {
+            } else if source == registration_source(ServiceOwner::CommandLine) {
                 ServiceOwner::CommandLine
             } else {
                 ServiceOwner::None
@@ -323,12 +325,13 @@ impl Account {
             let actions = definition.Actions()?;
             let mut count = 0;
             actions.Count(&raw mut count)?;
+            // Task Scheduler can return a different account alias from ConnectedUser even
+            // when registration used the token SID. Verify the identity behind that name.
             if owner == ServiceOwner::None
                 || level != TASK_RUNLEVEL_LUA
                 || logon != expected_logon
                 || count != 1
-                || !(user.to_string() == self.sid
-                    || user.to_string().eq_ignore_ascii_case(&self.user))
+                || (user != self.sid && account_sid_text(&OsString::from_wide(&user))? != self.sid)
             {
                 return Err(foreign_task(name));
             }
@@ -337,10 +340,9 @@ impl Account {
             let mut arguments = BSTR::new();
             action.Path(&raw mut path)?;
             action.Arguments(&raw mut arguments)?;
-            let program = PathBuf::from(path.to_string());
+            let program = PathBuf::from(OsString::from_wide(&path));
             if !is_local_drive_path(&program)
-                || (!arguments.is_empty()
-                    && (name != LOGIN || arguments.to_string() != BANNERS_MODE))
+                || (!arguments.is_empty() && (name != LOGIN || arguments != BANNERS_MODE))
             {
                 return Err(foreign_task(name));
             }
