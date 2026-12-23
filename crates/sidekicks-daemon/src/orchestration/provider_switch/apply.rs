@@ -395,8 +395,11 @@ mod tests {
     use sidekicks_provider::driver::test_registry::{
         first_provider, new_run_id, registry_of_first_providers, second_provider,
     };
+    use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
+    use sidekicks_queue::agent_switch::{AgentSwitchBoundary as _, RunTarget};
     use sidekicks_session::agents::projection::test_fixture::run_statements;
     use sidekicks_session::agents::projection::write_pending_switch;
+    use sidekicks_session::run::agent::SessionLead;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
     use sidekicks_workspace::git::process::test_repository::make_test_repository;
 
@@ -610,10 +613,11 @@ mod tests {
                 .returning(|_| async { Ok(Vec::new()) }.boxed());
             driver
                 .expect_export_handover_brief()
-                .times(usize::from(!matches!(
-                    action,
-                    Move::Speed | Move::FirstOpening
-                )))
+                .times(match action {
+                    Move::Speed | Move::FirstOpening => 0_usize,
+                    Move::ExportFailed => 2,
+                    Move::SendFailed | Move::Delivered => 1,
+                })
                 .returning(move |params| {
                     assert_eq!(params.resume.model.as_str(), MODEL);
                     assert_eq!(params.resume.provider_account_id.as_str(), "account-2");
@@ -678,7 +682,7 @@ mod tests {
         };
         let (switch_id, _) = pending_ids(
             fixture
-                .accept(choice)
+                .accept(choice.clone())
                 .await
                 .expect("the switch is accepted"),
         );
@@ -762,6 +766,41 @@ mod tests {
             )
             .expect("the leg reads");
         assert_eq!(speed.as_deref(), (action == Move::Speed).then_some("fast"));
+        if action == Move::ExportFailed {
+            // A deferred attempt must tell the queue to keep the opening for the person.
+            let (retry, _) = pending_ids(fixture.accept(choice).await.expect("a second request"));
+            let admitted = RunTarget {
+                is_fresh: false,
+                lead: SessionLead {
+                    agent_id: fixture.agent_id,
+                    binding: fixture.row().binding,
+                },
+                account: test_provider_account_id(),
+            };
+            let switches = Arc::new(fixture.switches);
+            // The queue sees the same refusal whether it settles the move or reads a
+            // switch id that already failed while it waited for the interrupt.
+            for request in [retry.clone(), retry] {
+                let result = Arc::clone(&switches)
+                    .settle_before_run(fixture.agent_id, request, admitted.clone())
+                    .await;
+                assert!(result.is_err(), "a failed switch must keep the opening");
+            }
+            let canceled = switches
+                .settle_before_run(fixture.agent_id, mint_switch_id(), admitted.clone())
+                .await
+                .expect("a cancellation uses the current binding despite an earlier failure");
+            assert_eq!(canceled.target, admitted);
+            assert!(canceled.hand_over.is_none());
+            assert_eq!(
+                logged_types(&reader, fixture.session_id),
+                [
+                    "agent.run.queued",
+                    "agent.providerBinding.changeFailed",
+                    "agent.providerBinding.changeFailed",
+                ]
+            );
+        }
     }
 
     // A re-check refused for no account registered, or for the account named not found, fails the

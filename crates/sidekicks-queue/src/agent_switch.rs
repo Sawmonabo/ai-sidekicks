@@ -51,7 +51,8 @@ pub trait AgentSwitchBoundary: Send + Sync {
     /// Serializes the final check and delivery of a brief with cancellation and replacement.
     fn switch_locks(&self) -> &KeyedLock<AgentId>;
 
-    /// Checks the pending switch and resolves the account. Fails as a read or a write fails.
+    /// Resolves the destination after a change or cancellation. A failed switch or storage
+    /// error returns the opening to the draft without sending it on the previous binding.
     fn settle_before_run(
         self: Arc<Self>,
         agent_id: AgentId,

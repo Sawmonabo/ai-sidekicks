@@ -22,16 +22,14 @@ use sidekicks_provider::hand_over::brief::frame::{
     BriefCoverage, BriefFrame, BriefFrameParts, BriefHistory, ComposedBrief, WorkingDiff,
 };
 use sidekicks_provider::hand_over::canonical_transcript::CanonicalTranscriptFoldError;
-use sidekicks_provider::hand_over::session_transcript::{
-    SessionTranscriptError, stream_session_transcript,
-};
+use sidekicks_provider::hand_over::session_transcript::SessionTranscriptError;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 use sidekicks_workspace::git::process::{GitCall, GitError, GitOutput, GitRunner, background_read};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
-use crate::hand_over::{TranscriptFileError, TranscriptFileWriter};
+use crate::hand_over::{TranscriptFileError, TranscriptFileWriter, stream_conversation};
 
 /// How a hand-over transcript's file name starts, before the export's own part.
 pub(crate) const HAND_OVER_TRANSCRIPT_FILE_STEM: &str = "hand-over-transcript";
@@ -87,8 +85,8 @@ pub(crate) enum HandOverBriefComposeError {
 }
 
 impl TranscriptFileWriter {
-    /// Returns the last readable move off this provider, excluding changes on the same provider.
-    /// A failed log read prevents the move from exporting a misleading transcript.
+    /// Returns the exclusive start of the work done away from this provider. A switch before
+    /// the first conversation has no history to resume and needs the whole transcript.
     pub(crate) async fn last_move_from(
         &self,
         session_id: SessionId,
@@ -98,14 +96,23 @@ impl TranscriptFileWriter {
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
         self.reads
             .read(ReadLength::Short, move |connection| {
+                // The switch commits after the new provider takes its first turn. Include
+                // that run, even when a helper also started before the settlement landed.
                 let query = format!(
-                    "SELECT MAX(changed.sequence) FROM session_events AS changed
-                   WHERE changed.session_id = @session_id AND changed.type = @type
-                     AND json_extract(changed.payload, '$.agentId') = @agent_id
-                     AND json_extract(changed.payload, '$.from.providerName') = @provider
-                     AND json_extract(changed.payload, '$.to.providerName') <> @provider
-                     AND {}",
-                    readable_event_sql("changed"),
+                    "SELECT MAX(queued.sequence) - 1 FROM session_events AS queued
+                      WHERE queued.session_id = @session_id AND queued.type = @queued
+                        AND json_extract(queued.payload, '$.agentId') = @agent_id
+                        AND {readable_run}
+                        AND queued.sequence < (
+                           SELECT MAX(changed.sequence) FROM session_events AS changed
+                            WHERE changed.session_id = @session_id AND changed.type = @changed
+                              AND json_extract(changed.payload, '$.agentId') = @agent_id
+                              AND json_extract(changed.payload, '$.from.providerName') = @provider
+                              AND json_extract(changed.payload, '$.to.providerName') <> @provider
+                              AND json_extract(changed.payload, '$.continuity') = 'brief'
+                              AND {readable_change})",
+                    readable_run = readable_event_sql("queued"),
+                    readable_change = readable_event_sql("changed"),
                 );
                 Ok(connection.query_row(
                     &query,
@@ -113,7 +120,8 @@ impl TranscriptFileWriter {
                         "@session_id": session_id.text().as_str(),
                         "@agent_id": agent_id.text().as_str(),
                         "@provider": provider.as_str(),
-                        "@type": SessionEventType::AgentProviderBindingChanged.as_str(),
+                        "@changed": SessionEventType::AgentProviderBindingChanged.as_str(),
+                        "@queued": SessionEventType::AgentRunQueued.as_str(),
                         "@read_bound": bound,
                     },
                     |row| row.get(0),
@@ -215,7 +223,7 @@ pub(crate) async fn compose_hand_over_brief(
         .reads
         .read(ReadLength::Long, move |connection| {
             let mut history = BriefHistory::new(summary);
-            stream_session_transcript(
+            stream_conversation(
                 connection,
                 &*read_damaged_from_sequence,
                 &session_id,
@@ -292,12 +300,14 @@ pub(crate) mod tests {
         DriverHandoverBriefResult, ExportHandoverBriefParams, HandoverSummaryKind,
         ResumeSessionParams,
     };
+    use sidekicks_provider::driver::test_registry::{first_provider, new_run_id, second_provider};
     use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
     use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
+    use sidekicks_session::agents::projection::test_fixture::binding;
     use sidekicks_store::data_folder::session_storage_folder;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
-    use sidekicks_store::events::test_log::SessionTestLog;
+    use sidekicks_store::events::test_log::{AT, SessionTestLog};
     use sidekicks_workspace::git::process::test_git_runner;
     use sidekicks_workspace::git::process::test_repository::{
         commit_empty, git_in, make_test_repository,
@@ -350,17 +360,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_transcript_file_lands_beside_the_brief_in_the_sessions_storage() {
         let log = SessionTestLog::new(crate::daemon::schema::schema_parts());
-        log.write(
-            json!({ "type": "agent.run.queued", "payload": {
-                "sessionId": log.session_id,
-                "runId": log.run_id,
-                "runVersion": 0,
-                "newState": "queued",
-                "agentId": mint_uuid_v7().to_string(),
-                "admittedProviderAccountId": "account-1",
-            }}),
-            None,
-        );
+        log.run_queued(log.run_id, None);
         log.reply("m1", None, "Here is the plan.");
         let data_folder = tempfile::tempdir().expect("the data folder is made");
         let writer = TranscriptFileWriter::new(
@@ -410,19 +410,21 @@ pub(crate) mod tests {
         assert_ne!(first.transcript_file, second.transcript_file);
     }
 
-    // A run of the session, `run_id`, with one completed `read` call `tool_call_id`.
-    fn run_with_call(log: &SessionTestLog, run_id: RunId, tool_call_id: &str) {
+    fn queue_run(log: &SessionTestLog, agent_id: AgentId, run_id: RunId) {
         log.write(
             json!({ "type": "agent.run.queued", "payload": {
                 "sessionId": log.session_id,
                 "runId": run_id,
                 "runVersion": 0,
                 "newState": "queued",
-                "agentId": mint_uuid_v7().to_string(),
+                "agentId": agent_id,
                 "admittedProviderAccountId": "account-1",
             }}),
             None,
         );
+    }
+
+    fn read_call(log: &SessionTestLog, run_id: RunId, tool_call_id: &str) {
         for (event_type, body) in [
             ("agent.toolCall.invoked", "{\"path\":\"a.txt\"}"),
             ("agent.toolCall.completed", "file text"),
@@ -437,6 +439,49 @@ pub(crate) mod tests {
                 Some(body),
             );
         }
+    }
+
+    fn message(
+        log: &SessionTestLog,
+        sent_to: RunId,
+        target: RunId,
+        state: &str,
+        words: &str,
+    ) -> String {
+        let id = mint_uuid_v7().to_string();
+        log.writer
+            .execute(
+                "INSERT INTO queue_items (id, session_id, state, target_run_id, payload,
+                                          position, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                params![
+                    id,
+                    log.session_id.text().as_str(),
+                    state,
+                    target.text().as_str(),
+                    json!({ "kind": "message", "content": words }).to_string(),
+                    AT,
+                ],
+            )
+            .expect("the queue holds the message");
+        let (sequence, _) = log.write(
+            json!({ "type": "user.message.sent", "payload": {
+                "sessionId": log.session_id,
+                "queueItemId": id,
+                "runId": sent_to,
+                "actor": "person",
+                "message": words,
+                "firstWords": words,
+            }}),
+            None,
+        );
+        log.writer
+            .execute(
+                "UPDATE session_events SET correlation_id = ?1 WHERE sequence = ?2",
+                params![id, sequence],
+            )
+            .expect("the send carries the queue item id");
+        id
     }
 
     /// Binds a session to a local repository so the composer reads the branch and changes.
@@ -468,10 +513,10 @@ pub(crate) mod tests {
             .expect("the workspace is stored");
     }
 
-    // Killed by the diff or the branch read from anything but the folder on disk, by the
-    // transcript file left out of section 5, and by the start ignored.
+    // The return brief carries the new provider's only turn, even when the person's message
+    // moved from the previous run. The next opening goes under the brief, outside history.
     #[tokio::test]
-    async fn the_brief_carries_the_folders_changes_and_starts_where_it_is_told() {
+    async fn the_return_brief_carries_the_folders_changes_and_the_first_turn_away() {
         let log = SessionTestLog::new(crate::daemon::schema::schema_parts());
         insert_session_row(&log.writer, log.session_id.text().as_str(), None, None);
         let git = test_git_runner();
@@ -482,13 +527,49 @@ pub(crate) mod tests {
         commit_empty(&git, &repository, "add a.txt").await;
         fs::write(repository.join("a.txt"), "two\n").expect("the file is changed");
         store_repository(&log.writer, log.session_id, &repository);
-        run_with_call(&log, log.run_id, "call-before");
-        let (start, _) = log.reply("m1", None, "Done before the move.");
-        run_with_call(
-            &log,
-            RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
-            "call-after",
+        let lead = AgentId::new(&mint_uuid_v7().to_string()).expect("an agent id");
+        let away = new_run_id();
+        let returning = new_run_id();
+        queue_run(&log, lead, log.run_id);
+        read_call(&log, log.run_id, "call-before");
+        log.reply("m1", None, "Done before the move.");
+        let opening = message(&log, log.run_id, away, "admitted", "Keep the old key.");
+        queue_run(&log, lead, away);
+        log.write(
+            json!({ "type": "user.message.moved", "payload": {
+                "sessionId": log.session_id,
+                "queueItemId": opening,
+                "runId": away,
+            }}),
+            None,
         );
+        log.run_queued(new_run_id(), Some(away));
+        log.write(
+            json!({ "type": "agent.providerBinding.changed", "payload": {
+                "sessionId": log.session_id,
+                "agentId": lead,
+                "actor": "device-1",
+                "switchId": mint_uuid_v7().to_string(),
+                "from": binding(first_provider().as_str(), "first"),
+                "to": binding(second_provider().as_str(), "second"),
+                "continuity": "brief",
+                "declaredLosses": ["conversationHistorySummarized", "providerPrivateReasoning"],
+                "landedProviderAccountId": "account-1",
+            }}),
+            None,
+        );
+        read_call(&log, away, "call-after");
+        log.piece(
+            "agent.message.sent",
+            away,
+            "m2",
+            None,
+            "I kept strictKeys.",
+            AT,
+        );
+        queue_run(&log, lead, returning);
+        message(&log, returning, returning, "canceled", "Withdrawn opening.");
+        message(&log, returning, returning, "queued", "Check the result.");
         let data_folder = tempfile::tempdir().expect("the data folder is made");
         let writer = TranscriptFileWriter::new(
             Arc::new(DatabaseReadPool::new(
@@ -510,11 +591,27 @@ pub(crate) mod tests {
         let whole = compose_hand_over_brief(&writer, &git, log.session_id, &export, 200_000, None)
             .await
             .expect("the brief composes");
-        let since =
-            compose_hand_over_brief(&writer, &git, log.session_id, &export, 200_000, Some(start))
-                .await
-                .expect("the brief composes");
+        let start = writer
+            .last_move_from(log.session_id, lead, first_provider())
+            .await
+            .expect("the move reads");
+        let path = writer
+            .write_file(log.session_id, log.session_id, "return.txt", start)
+            .await
+            .expect("the return transcript exports");
+        let transcript = fs::read_to_string(&path).expect("the transcript reads");
+        let since = compose_hand_over_brief(&writer, &git, log.session_id, &export, 200_000, start)
+            .await
+            .expect("the brief composes");
 
+        for text in [&whole.text, &since.text, &transcript] {
+            assert_eq!(text.matches("Keep the old key.").count(), 1, "{text}");
+            assert_eq!(text.matches("I kept strictKeys.").count(), 1, "{text}");
+            assert!(!text.contains("Withdrawn opening."), "{text}");
+            assert!(!text.contains("Check the result."), "{text}");
+        }
+        assert!(!since.text.contains("Done before the move."));
+        assert!(!transcript.contains("Done before the move."));
         assert!(whole.text.contains("Branch: `main`"), "{}", whole.text);
         assert!(
             whole.text.contains("`git status --short`:\n\n M a.txt"),

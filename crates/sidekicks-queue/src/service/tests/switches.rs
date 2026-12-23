@@ -184,10 +184,10 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         .expect("the opening settles");
     if preparation != Preparation::Ready {
         assert_eq!(driver.starts(), []);
+        assert_eq!(fixture.stored_state(item), RecordedQueueItemState::Canceled);
+        assert_eq!(fixture.draft_text().as_deref(), Some("Look again"));
         if preparation == Preparation::MissingDriver {
             assert_eq!(*lock(&boundary.settlements), [(false, 0)]);
-            assert_eq!(fixture.stored_state(item), RecordedQueueItemState::Canceled);
-            assert_eq!(fixture.draft_text().as_deref(), Some("Look again"));
         } else {
             assert!(lock(&boundary.settlements).is_empty());
         }

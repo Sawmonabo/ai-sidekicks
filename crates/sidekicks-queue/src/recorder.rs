@@ -464,7 +464,16 @@ impl QueueRecorder {
         now: &WireInstant,
     ) -> Result<(), QueueRecordError> {
         let (draft, statement) = outcome_draft_of(item, &outcome, now)?;
-        self.append_all(vec![draft], vec![statement]).await?;
+        let mut drafts = vec![draft];
+        let mut statements = vec![statement];
+        if let QueueItemOutcome::Admitted { run_id } = outcome
+            && item.target_run_id != Some(run_id)
+        {
+            // A provider-started turn can take a message queued for a different run.
+            statements.insert(0, retarget_statement(item, &run_id, now));
+            drafts.extend(moved_message_drafts(std::slice::from_ref(item), run_id)?);
+        }
+        self.append_all(drafts, statements).await?;
         self.raise_committed(std::slice::from_ref(item), false);
         Ok(())
     }
@@ -515,8 +524,11 @@ impl QueueRecorder {
             &admitted_event(item, run_id),
         )?];
         drafts.extend(moved_message_drafts(std::slice::from_ref(item), run_id)?);
-        self.append_all(drafts, vec![admit_undelivered_statement(&item.id, now)])
-            .await?;
+        self.append_all(
+            drafts,
+            vec![admit_undelivered_statement(&item.id, &run_id, now)],
+        )
+        .await?;
         self.raise_committed(std::slice::from_ref(item), false);
         Ok(())
     }

@@ -16,9 +16,10 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_artifact::attachment_resolver::read_manifest_file_name;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::hand_over::canonical_transcript::{
@@ -37,7 +38,9 @@ use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::read::{
+    DamagedFromSequenceReader, SessionLogReadError, readable_event_sql, session_read_bound,
+};
 
 pub(crate) mod brief;
 
@@ -299,7 +302,7 @@ fn render_transcript(
         run: RunHeader::default(),
         turn_role: None,
     };
-    stream_session_transcript(
+    stream_conversation(
         connection,
         read_damaged_from_sequence,
         &session_id,
@@ -316,6 +319,64 @@ fn render_transcript(
         .map_err(io::IntoInnerError::into_error)?
         .sync_all()?;
     Ok(())
+}
+
+// A send is logged while still queued. Only an admitted message belongs in history, at its
+// last move if it changed runs. Read its original words, never the queue's provider instructions.
+fn stream_conversation<Sink: SessionTranscriptSink>(
+    connection: &Connection,
+    read_damaged_from_sequence: &DamagedFromSequenceReader,
+    session_id: &SessionId,
+    after_sequence: Option<i64>,
+    sink: &mut Sink,
+) -> Result<(), SessionTranscriptError<Sink::Error>> {
+    let bound = session_read_bound(read_damaged_from_sequence, session_id, None);
+    let query = format!(
+        "SELECT item.state = @admitted,
+                (SELECT MAX(moved.sequence) FROM session_events AS moved
+                  WHERE moved.session_id = item.session_id AND moved.type = @moved
+                    AND moved.run_id = item.target_run_id
+                    AND json_extract(moved.payload, '$.queueItemId') = item.id
+                    AND {readable_move}),
+                CASE WHEN @is_move THEN (
+                   SELECT json_extract(sent.payload, '$.message') FROM session_events AS sent
+                    WHERE sent.session_id = item.session_id AND sent.type = @sent
+                      AND sent.correlation_id = item.id AND {readable_send}) END
+           FROM queue_items AS item WHERE item.session_id = @session_id AND item.id = @id",
+        readable_move = readable_event_sql("moved"),
+        readable_send = readable_event_sql("sent"),
+    );
+    let mut messages = connection
+        .prepare(&query)
+        .map_err(SessionLogReadError::from)?;
+    stream_session_transcript(
+        connection,
+        read_damaged_from_sequence,
+        session_id,
+        after_sequence,
+        &mut |id, sequence, original| {
+            let item = messages
+                .query_row(
+                    named_params! {
+                        "@session_id": session_id.text().as_str(),
+                        "@id": id.text().as_str(),
+                        "@admitted": <&'static str>::from(QueueItemState::Admitted),
+                        "@moved": SessionEventType::UserMessageMoved.as_str(),
+                        "@sent": SessionEventType::UserMessageSent.as_str(),
+                        "@read_bound": bound,
+                        "@is_move": original.is_none(),
+                    },
+                    |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match item {
+                None | Some((true, None, _)) => Ok(original),
+                Some((true, Some(last_move), words)) if last_move == sequence => Ok(words),
+                _ => Ok(None),
+            }
+        },
+        sink,
+    )
 }
 
 impl RunHeader {

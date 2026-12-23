@@ -27,7 +27,8 @@ use sidekicks_store::events::session::read::{
 
 use crate::hand_over::canonical_transcript::{
     CanonicalTranscriptFoldError, CanonicalTranscriptRole, CanonicalTranscriptSegment,
-    TRANSCRIPT_EVENT_TYPES, TurnFold, TurnFoldStep, read_payload, read_run_close,
+    QueuedMessageReader, TRANSCRIPT_EVENT_TYPES, TurnFold, TurnFoldStep, read_payload,
+    read_run_close,
 };
 
 /// Receives a session's transcript in log order: a run's opening before its first turn, a turn's
@@ -123,14 +124,14 @@ struct SessionLogPages<'reads, 'reader, DamagedFrom> {
 
 /// Hands session `session_id`'s transcript to `sink`, read on `connection` under one snapshot:
 /// the whole of it, or with `after_sequence` only the runs created after that sequence;
-/// `read_damaged_from_sequence` answers where a damaged session's reads stop. Fails when the log
-/// cannot be read, a row is not its type's, or the sink refuses a piece, having handed on what
-/// came before.
+/// `read_message` decides where each queued message belongs in this snapshot. Fails on a read
+/// error, a malformed row or a sink refusal.
 pub fn stream_session_transcript<DamagedFrom, Sink>(
     connection: &Connection,
     read_damaged_from_sequence: DamagedFrom,
     session_id: &SessionId,
     after_sequence: Option<i64>,
+    read_message: &mut QueuedMessageReader<'_>,
     sink: &mut Sink,
 ) -> Result<(), SessionTranscriptError<Sink::Error>>
 where
@@ -147,6 +148,7 @@ where
         },
         session_id,
         after_sequence.unwrap_or(START_OF_LOG_POSITION),
+        read_message,
         sink,
     )?;
     snapshot.commit().map_err(SessionLogReadError::from)?;
@@ -236,6 +238,7 @@ fn walk_session<Sink: SessionTranscriptSink>(
     pages: &impl TranscriptPageSource,
     session_id: &SessionId,
     mut after_position: i64,
+    read_message: &mut QueuedMessageReader<'_>,
     sink: &mut Sink,
 ) -> Result<(), SessionTranscriptError<Sink::Error>> {
     let mut number = 0;
@@ -244,7 +247,7 @@ fn walk_session<Sink: SessionTranscriptSink>(
         number += 1;
         let queued: AgentRunQueuedPayload =
             read_payload(queued_row.sequence.get(), &queued_row.payload)?;
-        walk_run(pages, session_id, number, &queued, sink)?;
+        walk_run(pages, session_id, number, &queued, read_message, sink)?;
     }
     Ok(())
 }
@@ -257,10 +260,14 @@ fn walk_run<Sink: SessionTranscriptSink>(
     session_id: &SessionId,
     number: u64,
     queued: &AgentRunQueuedPayload,
+    read_message: &mut QueuedMessageReader<'_>,
     sink: &mut Sink,
 ) -> Result<(), SessionTranscriptError<Sink::Error>> {
     let run_id = queued.run_id();
-    let mut fold = TurnFold::new(pages.read_run_tool_call_closes(session_id, &run_id)?);
+    let mut fold = TurnFold::new(
+        pages.read_run_tool_call_closes(session_id, &run_id)?,
+        read_message,
+    );
     let mut run = RunPieces {
         sink,
         number,
@@ -322,7 +329,7 @@ impl<Sink: SessionTranscriptSink> RunPieces<'_, Sink> {
 /// `first`'s place, its body whole or a frame at a time.
 fn fold_close<Sink: SessionTranscriptSink>(
     pages: &impl TranscriptPageSource,
-    fold: &mut TurnFold,
+    fold: &mut TurnFold<'_, '_>,
     run: &mut RunPieces<'_, Sink>,
     first: &EventEnvelope,
     close: HydratedPage,
@@ -343,7 +350,7 @@ fn fold_close<Sink: SessionTranscriptSink>(
 /// frame at a time as it is read.
 fn stream_row<Sink: SessionTranscriptSink>(
     pages: &impl TranscriptPageSource,
-    fold: &mut TurnFold,
+    fold: &mut TurnFold<'_, '_>,
     run: &mut RunPieces<'_, Sink>,
     place: &EventEnvelope,
     unloaded: &UnloadedBodyEvent,
@@ -604,8 +611,14 @@ mod tests {
             streamed_body: String::new(),
             streamed_frames: 0,
         };
-        walk_session(&pages, &log.session_id, START_OF_LOG_POSITION, &mut sink)
-            .expect("the session's transcript reads");
+        walk_session(
+            &pages,
+            &log.session_id,
+            START_OF_LOG_POSITION,
+            &mut |_, _, words| Ok(words),
+            &mut sink,
+        )
+        .expect("the session's transcript reads");
 
         assert!(
             sink.streamed_frames > 1,
@@ -695,8 +708,14 @@ mod tests {
             streamed_body: String::new(),
             streamed_frames: 0,
         };
-        walk_session(&pages, &log.session_id, START_OF_LOG_POSITION, &mut sink)
-            .expect("the session's transcript reads");
+        walk_session(
+            &pages,
+            &log.session_id,
+            START_OF_LOG_POSITION,
+            &mut |_, _, words| Ok(words),
+            &mut sink,
+        )
+        .expect("the session's transcript reads");
 
         let pieces: Vec<Piece> = sink.pieces.into_iter().map(|(_, piece)| piece).collect();
         assert_eq!(

@@ -130,7 +130,8 @@ static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
 
 static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now, payload = COALESCE(@followup, payload)
+        "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now,
+      payload = COALESCE(@followup, payload)
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -566,21 +567,25 @@ pub fn leave_queued_statement(
     }
 }
 
-/// The statement that admits an item read not delivered; refused unless it reads not delivered.
-pub fn admit_undelivered_statement(id: &QueueItemId, now: &WireInstant) -> WriteStatement {
-    item_change_statement(&ADMIT_UNDELIVERED_SQL, id, now)
+/// Admits an item to the run that actually took it, only while it still reads not delivered.
+pub fn admit_undelivered_statement(
+    id: &QueueItemId,
+    run_id: &RunId,
+    now: &WireInstant,
+) -> WriteStatement {
+    item_change_statement(&ADMIT_UNDELIVERED_SQL, id, Some(run_id), now)
 }
 
 /// The statement that marks an item read not delivered superseded by its retry; refused unless it
 /// reads not delivered.
 pub fn supersede_undelivered_statement(id: &QueueItemId, now: &WireInstant) -> WriteStatement {
-    item_change_statement(&SUPERSEDE_UNDELIVERED_SQL, id, now)
+    item_change_statement(&SUPERSEDE_UNDELIVERED_SQL, id, None, now)
 }
 
 /// The statement that cancels an item read not delivered, so no retry sends it again; refused
 /// unless it reads not delivered.
 pub fn cancel_undelivered_statement(id: &QueueItemId, now: &WireInstant) -> WriteStatement {
-    item_change_statement(&CANCEL_UNDELIVERED_SQL, id, now)
+    item_change_statement(&CANCEL_UNDELIVERED_SQL, id, None, now)
 }
 
 /// The statement that points a waiting item at the run it now goes to; refused once it has left.
@@ -822,18 +827,23 @@ pub fn record_of(row: &Row<'_>) -> rusqlite::Result<QueueItemRecord> {
     })
 }
 
-// A statement on one item that changes only its time besides what its text sets.
+// Only a late admission knows which run took the item.
 fn item_change_statement(
     sql: &'static LazyLock<String>,
     id: &QueueItemId,
+    admitted_run: Option<&RunId>,
     now: &WireInstant,
 ) -> WriteStatement {
+    let mut bindings = vec![
+        text_binding("@id", id.text().as_str()),
+        text_binding("@now", now.as_str()),
+    ];
+    if let Some(run_id) = admitted_run {
+        bindings.push(text_binding("@run_id", run_id.text().as_str()));
+    }
     WriteStatement {
         sql: Cow::Borrowed(sql.as_str()),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@id", id.text().as_str()),
-            text_binding("@now", now.as_str()),
-        ]),
+        bindings: StatementBindings::Named(bindings),
         expected_row_count: Some(1),
     }
 }
@@ -856,9 +866,14 @@ fn session_statement(
 
 // Moves an item read not delivered to `to`, clearing its reason.
 fn leave_not_delivered_sql(to: QueueItemState) -> String {
+    let destination = if to == QueueItemState::Admitted {
+        "target_run_id = @run_id,"
+    } else {
+        ""
+    };
     format!(
         "UPDATE queue_items
-    SET state = '{}', not_delivered_reason = NULL, not_delivered_words = NULL,
+    SET state = '{}', {destination} not_delivered_reason = NULL, not_delivered_words = NULL,
       not_compacted = NULL, not_delivered_cause = NULL, updated_at = @now
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(to),

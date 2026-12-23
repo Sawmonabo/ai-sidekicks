@@ -71,10 +71,11 @@ async fn a_removal_answers_by_what_the_item_reads(#[case] removed: Removed) {
         // The cancel's own write, from the not-delivered read it was given, after the admission.
         Removed::AdmittedFirst => {
             let not_delivered = fixture.stored_item(item_id);
+            let recipient = fixture.insert_run("completed").await;
             fixture
                 .queue
                 .recorder
-                .record_late_admission(&not_delivered, run_id, &WireInstant::now())
+                .record_late_admission(&not_delivered, recipient, &WireInstant::now())
                 .await
                 .expect("the late admission lands");
             let taken = fixture
@@ -86,6 +87,11 @@ async fn a_removal_answers_by_what_the_item_reads(#[case] removed: Removed) {
             assert_eq!(
                 fixture.stored_state(item_id),
                 RecordedQueueItemState::Admitted
+            );
+            assert_eq!(fixture.stored_item(item_id).target_run_id, Some(recipient));
+            assert_eq!(
+                fixture.count_events(Some("user.message.moved"), Some(item_id)),
+                1
             );
             assert_eq!(
                 fixture.count_events(Some("agent.queueItem.canceled"), None),

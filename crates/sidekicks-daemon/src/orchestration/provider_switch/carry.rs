@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use rusqlite::named_params;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingContinuity, AgentBindingSwitchDisposition, AgentBindingSwitchFailureReason,
     AgentProviderBindingChangedPayload, BriefContinuity, SwitchId,
 };
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::AgentRunRecoveryRequestedPayload;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -24,6 +26,7 @@ use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
 use super::apply::SwitchSettlement;
 use super::{ProviderSwitchError, ProviderSwitches};
@@ -217,6 +220,42 @@ impl ProviderSwitches {
             }),
         })
     }
+
+    // An immediate switch may have settled while admission waited for its interrupt. A
+    // cancellation clears the pending choice without recording a failed switch.
+    async fn failed_before_admission(
+        &self,
+        row: &AgentRow,
+        switch_id: SwitchId,
+    ) -> Result<bool, ProviderSwitchError> {
+        let session_id = row.session_id;
+        let agent_id = row.agent_id;
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                let query = format!(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM session_events AS failed
+                        WHERE failed.session_id = @session_id AND failed.type = @failed
+                          AND json_extract(failed.payload, '$.agentId') = @agent_id
+                          AND json_extract(failed.payload, '$.switchId') = @switch_id
+                          AND {})",
+                    readable_event_sql("failed"),
+                );
+                Ok(reader.query_row(
+                    &query,
+                    named_params! {
+                        "@session_id": session_id.text().as_str(),
+                        "@agent_id": agent_id.text().as_str(),
+                        "@switch_id": switch_id.as_str(),
+                        "@failed": SessionEventType::AgentProviderBindingChangeFailed.as_str(),
+                        "@read_bound": bound,
+                    },
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
 }
 
 impl AgentSwitchBoundary for ProviderSwitches {
@@ -233,11 +272,11 @@ impl AgentSwitchBoundary for ProviderSwitches {
         async move {
             let interrupt = self.interrupts.acquire(agent_id).await;
             loop {
-                return match self.settle(agent_id, switch_id).await? {
+                let target = match self.settle(agent_id, switch_id.clone()).await? {
                     SwitchSettlement::Brief(hand_over) => {
                         drop(interrupt);
                         let hand_over = Arc::<PendingHandOver>::from(hand_over);
-                        Ok(SettledRunBinding {
+                        return Ok(SettledRunBinding {
                             target: hand_over.target.clone(),
                             hand_over: Some(Arc::new(RunHandOver::new(
                                 hand_over.pending.switch.switch_id.clone(),
@@ -252,31 +291,34 @@ impl AgentSwitchBoundary for ProviderSwitches {
                                     .boxed()
                                 }),
                             ))),
-                        })
+                        });
                     }
-                    SwitchSettlement::Settled { target, .. } => Ok(SettledRunBinding {
-                        target: target.map_or(admitted, |target| *target),
-                        hand_over: None,
-                    }),
+                    SwitchSettlement::Settled { target, .. } => target.map(|target| *target),
                     SwitchSettlement::Abandoned => {
+                        let _hold = self.locks.acquire(agent_id).await;
                         let row = self.read_row(agent_id).await?;
                         if let Some(replacement) = row.pending_switch {
                             switch_id = replacement.switch.switch_id;
                             continue;
                         }
-                        let before = &admitted.lead.binding;
-                        if row.binding.provider_name != before.provider_name
-                            || row.binding.provider_account_id != before.provider_account_id
-                        {
-                            admitted.account = self.landing(&row, &row.binding).await?.1;
+                        if self.failed_before_admission(&row, switch_id).await? {
+                            None
+                        } else {
+                            let before = &admitted.lead.binding;
+                            if row.binding.provider_name != before.provider_name
+                                || row.binding.provider_account_id != before.provider_account_id
+                            {
+                                admitted.account = self.landing(&row, &row.binding).await?.1;
+                            }
+                            admitted.lead.binding = row.binding;
+                            Some(admitted)
                         }
-                        admitted.lead.binding = row.binding;
-                        Ok(SettledRunBinding {
-                            target: admitted,
-                            hand_over: None,
-                        })
                     }
                 };
+                return Ok(SettledRunBinding {
+                    target: target.ok_or("the requested switch could not be applied")?,
+                    hand_over: None,
+                });
             }
         }
         .boxed()

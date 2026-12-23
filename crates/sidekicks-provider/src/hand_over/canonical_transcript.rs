@@ -25,6 +25,7 @@ use sidekicks_contracts::event::envelope::{
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::moved::UserMessageMovedPayload;
 use sidekicks_contracts::run::queue::{QueueItemId, UserMessageSentPayload};
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
@@ -223,7 +224,7 @@ pub enum CanonicalTranscriptFoldError {
 }
 
 /// Folds run `run_id`'s transcript under `bound` from the session log. It reads only the run's
-/// rows of the eight transcript types, at or below the bound, with the calls whose result folds,
+/// rows of the transcript types, at or below the bound, with the calls whose result folds,
 /// and then the session's head, all in one read transaction; nothing is kept between calls. Fails
 /// when the log cannot be read or a row's payload is not its type's.
 #[cfg_attr(
@@ -243,7 +244,8 @@ where
     // it is read and the head is the one the rows were read under.
     let snapshot = reads.snapshot().map_err(SessionLogReadError::from)?;
     let closes = reads.read_run_tool_call_closes(session_id, run_id, bound.before_sequence())?;
-    let mut fold = TurnFold::new(closes);
+    let mut original = |_: &QueueItemId, _, words| Ok(words);
+    let mut fold = TurnFold::new(closes, &mut original);
     let mut turns: Vec<CanonicalTranscriptTurn> = Vec::new();
     let mut collect = |step| {
         match step {
@@ -346,6 +348,7 @@ where
 enum TranscriptEventKind {
     TurnStarted,
     UserMessage,
+    MessageMoved,
     AgentMessage,
     AgentThinking,
     ToolCallInvoked,
@@ -355,9 +358,10 @@ enum TranscriptEventKind {
 }
 
 impl TranscriptEventKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::TurnStarted,
         Self::UserMessage,
+        Self::MessageMoved,
         Self::AgentMessage,
         Self::AgentThinking,
         Self::ToolCallInvoked,
@@ -370,6 +374,7 @@ impl TranscriptEventKind {
         match self {
             Self::TurnStarted => SessionEventType::AgentTurnStarted,
             Self::UserMessage => SessionEventType::UserMessageSent,
+            Self::MessageMoved => SessionEventType::UserMessageMoved,
             Self::AgentMessage => SessionEventType::AgentMessageSent,
             Self::AgentThinking => SessionEventType::AgentThinkingUpdated,
             Self::ToolCallInvoked => SessionEventType::AgentToolCallInvoked,
@@ -401,11 +406,17 @@ pub(crate) enum TurnFoldStep {
     Segment(CanonicalTranscriptSegment),
 }
 
+/// Resolves a queue item's text at a log position. The original send provides the words,
+/// a move provides none. Return text only at the position where the message belongs.
+pub type QueuedMessageReader<'reader> =
+    dyn FnMut(&QueueItemId, i64, Option<String>) -> rusqlite::Result<Option<String>> + 'reader;
+
 /// One run's turn boundaries as its rows are folded: it holds only the open turn's author and the
 /// run's calls whose result folds, and hands each turn opening and each segment on as its row is
 /// read. A call's result stands once: a moved call's stand-in only while no close follows, and of
 /// several closes the last one's, which its reader folds in place of the first.
-pub(crate) struct TurnFold {
+pub(crate) struct TurnFold<'fold, 'reader> {
+    read_message: &'fold mut QueuedMessageReader<'reader>,
     open_role: Option<CanonicalTranscriptRole>,
     /// The run's calls with a stand-in or several closes, by call id.
     folded_calls: HashMap<String, ToolCallCloses>,
@@ -444,10 +455,13 @@ struct ToolResultRow {
     end_cause: Option<ToolCallEndCause>,
 }
 
-impl TurnFold {
+impl<'fold, 'reader> TurnFold<'fold, 'reader> {
     /// A fold of a run whose calls with a stand-in or several closes are `closes`, as the run's
     /// read of them answers under the bound its pages are read under.
-    pub(crate) fn new(closes: Vec<ToolCallCloses>) -> Self {
+    pub(crate) fn new(
+        closes: Vec<ToolCallCloses>,
+        read_message: &'fold mut QueuedMessageReader<'reader>,
+    ) -> Self {
         let last_closes = closes
             .iter()
             .filter_map(|call| {
@@ -456,6 +470,7 @@ impl TurnFold {
             })
             .collect();
         Self {
+            read_message,
             open_role: None,
             folded_calls: closes
                 .into_iter()
@@ -568,7 +583,7 @@ impl TurnFold {
     /// What the row `event` adds placed at `position`, its body `body`; `None` for a result that
     /// does not stand there. Fails when its payload is not its type's.
     fn read_row(
-        &self,
+        &mut self,
         position: u64,
         event: &EventEnvelope,
         body: RowBody,
@@ -582,20 +597,36 @@ impl TurnFold {
         Ok(Some(
             match TranscriptEventKind::of(event.event_type.as_str()) {
                 TranscriptEventKind::TurnStarted => RowFold::CloseTurn,
-                TranscriptEventKind::UserMessage => {
-                    let sent = read_payload::<UserMessageSentPayload>(sequence, &event.payload)?;
-                    if sent.cloud_task.is_some() {
+                kind @ (TranscriptEventKind::UserMessage | TranscriptEventKind::MessageMoved) => {
+                    let is_send = matches!(kind, TranscriptEventKind::UserMessage);
+                    let (queue_item_id, words) = if is_send {
+                        let sent: UserMessageSentPayload = read_payload(sequence, &event.payload)?;
+                        if sent.cloud_task.is_some() {
+                            return Ok(None);
+                        }
+                        (sent.queue_item_id, Some(sent.message.into_string()))
+                    } else {
+                        let moved: UserMessageMovedPayload =
+                            read_payload(sequence, &event.payload)?;
+                        (Some(moved.queue_item_id), None)
+                    };
+                    let words = match &queue_item_id {
+                        Some(id) => (self.read_message)(id, i64::from(event.sequence), words)
+                            .map_err(SessionLogReadError::from)?,
+                        None => words,
+                    };
+                    let Some(words) = words else {
                         return Ok(None);
-                    }
-                    // A message of files alone opens the person's row with no words to carry.
-                    let words = (!is_blank(sent.message.as_str())).then_some(sent.message);
+                    };
+                    // Keep a message of files alone so the transcript can name its files.
+                    let has_content = !is_blank(&words) || queue_item_id.is_some();
                     RowFold::Append {
                         role: CanonicalTranscriptRole::User,
-                        segment: words.map(|words| CanonicalTranscriptSegment::Text {
+                        segment: has_content.then_some(CanonicalTranscriptSegment::Text {
                             position,
-                            text: words.into_string(),
+                            text: words,
                             is_content_unavailable: false,
-                            queue_item_id: sent.queue_item_id,
+                            queue_item_id,
                         }),
                         is_body: false,
                     }

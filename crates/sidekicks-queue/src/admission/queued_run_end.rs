@@ -45,8 +45,8 @@ static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_
     });
 
 impl QueueAdmission {
-    /// Settles a rejected destination under the caller's switch lock. The run's end
-    /// returns an unsent opening to the draft and leaves held compactions queued.
+    /// Settles a rejected destination under the caller's switch lock if still pending.
+    /// A failed switch returns an unsent opening to the draft and leaves compactions queued.
     pub(super) async fn fail_admission(
         &self,
         session_id: SessionId,
@@ -55,7 +55,8 @@ impl QueueAdmission {
         hand_over: Option<&RunHandOver>,
         error: Option<QueueError>,
     ) -> Result<(), QueueError> {
-        if let Some(hand_over) = hand_over {
+        let switch_failed = hand_over.is_some() || matches!(error, Some(QueueError::Switch(_)));
+        if switch_failed {
             self.deps.provider_sessions.refuse_stopping(session_id)?;
             if read_run_through::<QueueError>(&self.deps.pool, run_id)
                 .await?
@@ -63,7 +64,9 @@ impl QueueAdmission {
             {
                 return Ok(());
             }
-            if !read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+            if let Some(hand_over) = hand_over
+                && !read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await?
+            {
                 hand_over.settle(false).await?;
             }
         } else if let Some(error) = error {
@@ -74,7 +77,7 @@ impl QueueAdmission {
             return self.yield_queued_run(&hold, run_id).await;
         }
         let (_, messages) = self.partition_held_compactions(run_id).await?;
-        let returned = if hand_over.is_some() {
+        let returned = if switch_failed {
             self.deps
                 .openings
                 .take_unsent(pending, &messages)

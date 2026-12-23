@@ -459,7 +459,16 @@ impl QueueAdmission {
                 let hold = self.deps.session_lock.hold_session(session_id).await;
                 return self.yield_queued_run(&hold, run_id).await;
             }
-            let (binding, goal) = self.settle_before_run(session_id, run_id).await?;
+            let (binding, goal) = match self.settle_before_run(session_id, run_id).await {
+                Err(error @ QueueError::Switch(_))
+                    if !DaemonStopRefusal::is_among_causes(&error) =>
+                {
+                    return self
+                        .fail_admission(session_id, run_id, pending, None, Some(error))
+                        .await;
+                }
+                result => result?,
+            };
             let provider = binding.target.lead.binding.provider_name.clone();
             let placement = self
                 .admit_lead(
