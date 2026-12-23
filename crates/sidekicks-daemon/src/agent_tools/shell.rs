@@ -10,11 +10,13 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
+use sidekicks_provider::run::posture::{ExecutionPostureService, SharedShellAccess};
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::stored_state_change::read_stored_run_state_change;
@@ -32,6 +34,7 @@ type Answers = Mutex<HashMap<(SessionId, CommandId), Arc<ShellCommand>>>;
 
 /// Commands remain collectible until their last answer or the end of the initiating run.
 pub(crate) struct ShellTools {
+    postures: Arc<ExecutionPostureService>,
     shells: Arc<ShellTable>,
     running: Arc<RunningCommandSets>,
     answers: Arc<Answers>,
@@ -42,6 +45,7 @@ impl ShellTools {
     /// Follows committed run transitions. A command continues in the shell after the run
     /// lets go, even when the provider is gone.
     pub(crate) fn new(
+        postures: Arc<ExecutionPostureService>,
         shells: Arc<ShellTable>,
         running: Arc<RunningCommandSets>,
         followers: &Arc<SessionEventFollowers>,
@@ -71,6 +75,7 @@ impl ShellTools {
             Ok(())
         });
         Self {
+            postures,
             shells,
             running,
             answers,
@@ -131,19 +136,13 @@ impl ShellTools {
         pool: &DatabaseReadPool,
         providers: &ProviderRegistry,
         call: &CallbackToolInvocation,
+        basis: CallbackToolApprovalBasis,
         arguments: ShellRunArguments,
     ) -> Result<String, AgentToolError> {
-        let text = arguments.command.as_str();
-        if text.contains(['\n', '\r']) {
-            return Err(AgentToolError::Refused("Not run: the command has a line break, and the shell would run each line as its own command. Join the lines with ; or &&, or pass them to bash -c.".to_owned()));
-        }
-        if text.chars().any(char::is_control) {
-            return Err(AgentToolError::Refused(
-                "Not run: use one line of text without terminal control keys.".to_owned(),
-            ));
-        }
         let session = call.session_id;
         let run = call.run_id;
+        let access = SharedShellAccess::new(Arc::clone(&self.postures), run, basis)
+            .ok_or_else(|| AgentToolError::Refused(SharedShellAccess::REFUSAL.to_owned()))?;
         let inactive =
             || AgentToolError::Refused("Not run: the calling run is no longer active.".to_owned());
         let provider = pool
@@ -183,12 +182,13 @@ impl ShellTools {
             process_id: None,
             is_backgrounded: false,
             can_move_to_background,
+            holds_output_while_waiting: false,
             accepts_input: true,
         };
         let terminal = arguments.terminal_id;
         let prepared = self
             .shells
-            .prepare_command(start, terminal.clone(), &self.running)
+            .prepare_command(start, terminal.clone(), &self.running, access)
             .await;
         let command = match prepared {
             Ok(Some(command)) => command,

@@ -5,6 +5,8 @@ use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::terminal::TerminalStartFailure;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -24,6 +26,13 @@ pub const SHELL_START_CONFIRMATION: &str = "SIDEKICKS_SHELL_START_CONFIRMATION";
 /// shell its child started in the shell's folder: on Windows; on macOS and Linux the mode enters
 /// the shell's folder and becomes the shell.
 pub const DOES_SHELL_MODE_KEEP_ITS_FOLDER: bool = cfg!(target_os = "windows");
+
+/// Reads the file system location the shell encoded as UTF-8 and base64 in its prompt mark.
+pub fn shell_prompt_folder(encoded: &[u8]) -> Option<PathBuf> {
+    let path = String::from_utf8(STANDARD.decode(encoded).ok()?).ok()?;
+    (crate::PathRules::NATIVE.names_complete_location(&path) && !path.contains('\0'))
+        .then(|| PathBuf::from(path))
+}
 
 /// The most bytes one shell launch frame holds, so a reader never allocates past it: far above one
 /// launch with the largest environment a system lets a program start with.

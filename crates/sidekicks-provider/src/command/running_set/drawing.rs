@@ -26,7 +26,8 @@ pub(super) fn drawn_row(row: &CommandRow) -> RunningCommand {
         waiting_in_foreground: is_foreground,
         can_move_to_background: row.state == RowState::Foreground
             && row.start.can_move_to_background,
-        accepts_input: row.start.accepts_input,
+        output_held: is_foreground && row.start.holds_output_while_waiting,
+        accepts_input: row.start.accepts_input && !matches!(row.state, RowState::Stopping { .. }),
         waiting_for_input: waiting.is_waiting || prompt.is_some(),
         echo_off: waiting.is_echo_off || prompt.is_some_and(|prompt| prompt.is_masked),
         prompt: prompt.map(|prompt| CommandPrompt {

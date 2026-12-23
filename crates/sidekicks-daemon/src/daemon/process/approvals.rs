@@ -76,6 +76,8 @@ pub(crate) struct Approvals {
     pub(crate) run_holds: Arc<ApprovalRunHolds>,
     /// The setup gate that lets go of a run's asks at its end.
     pub(crate) run_end: Arc<ApprovalRunEnd>,
+    /// Live permissions for commands waiting on a terminal lease.
+    pub(crate) postures: Arc<ExecutionPostureService>,
     /// One approval check for callback tools and workflow steps.
     pub(crate) callbacks: Arc<CallbackToolApprovals>,
     /// The provider asks, the permission-ask port.
@@ -163,6 +165,7 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
         Arc::clone(&deps.providers),
     ));
     Approvals {
+        postures: Arc::clone(&deps.postures),
         service,
         run_holds,
         run_end,

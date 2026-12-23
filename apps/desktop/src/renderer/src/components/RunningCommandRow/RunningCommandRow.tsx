@@ -63,10 +63,10 @@ export function RunningCommandRow(props: {
         </button>
       </div>
       {opened ? (
-        command.canMoveToBackground ? (
+        command.outputHeld ? (
           <div>
             Output lands when the command ends
-            {!hasTranscriptControls ? null : (
+            {!hasTranscriptControls || !command.canMoveToBackground ? null : (
               <>
                 {" "}
                 ·{" "}
@@ -77,7 +77,14 @@ export function RunningCommandRow(props: {
             )}
           </div>
         ) : (
-          <OutputTail tail={row.tail} />
+          <>
+            <OutputTail tail={row.tail} />
+            {hasTranscriptControls && command.canMoveToBackground ? (
+              <button type="button" onClick={row.move}>
+                Move to background
+              </button>
+            ) : null}
+          </>
         )
       ) : null}
       {hasTranscriptControls && (command.acceptsInput || command.prompt !== undefined) ? (

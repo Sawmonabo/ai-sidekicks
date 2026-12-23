@@ -6,9 +6,8 @@
 //! before the person's `config.fish`. The scripts live in the program and are written into the
 //! startup folder, which only this account may open, before each shell starts, a copy whose
 //! contents differ replaced in one rename. The nonce goes to the shell in a file of its own, which
-//! the script reads and deletes before any login file runs, so it never sits in the shell's
-//! environment, where any program of the account could read it. Every other shell starts with no
-//! script and reports no marks, as a login shell where the system has one.
+//! the script reads and deletes. PowerShell installs its hooks inline after loading the person's
+//! profiles. No shell receives the nonce itself in its environment or its command line.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,7 +18,8 @@ use sidekicks_contracts::machine::settings::{
 };
 use sidekicks_platforms::{
     BashStartInput, LOGIN_SHELL_ARGUMENTS, PathRules, RUN_FOLDER_FILE_MODE,
-    XDG_DEFAULT_DATA_FOLDERS, create_new_file, create_private_folder, remove_tree, start_bash,
+    XDG_DEFAULT_DATA_FOLDERS, create_new_file, create_private_folder, remove_tree,
+    shell_integration_arguments, start_bash,
 };
 use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_file_atomically_if_changed};
@@ -237,14 +237,20 @@ pub(crate) async fn prepare_shell_launch(
             (shell_path.to_owned(), vec!["-l".to_owned()], pairs)
         }
         _ => {
-            let arguments = LOGIN_SHELL_ARGUMENTS
+            let integration = shell_integration_arguments(shell_path);
+            let arguments = integration
+                .unwrap_or(LOGIN_SHELL_ARGUMENTS)
                 .iter()
                 .map(|argument| (*argument).to_owned())
                 .collect();
             return Ok(ShellLaunch {
                 program: shell_path.to_owned(),
                 arguments,
-                environment,
+                environment: if integration.is_some() {
+                    laid_over(environment, vec![nonce_pair], rules)
+                } else {
+                    environment
+                },
             });
         }
     };

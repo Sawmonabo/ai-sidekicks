@@ -14,9 +14,11 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_ipc::registry::TransportId;
 use sidekicks_platforms::{InputTerminal, InputWaitReading, pin_running_process};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -163,6 +165,7 @@ fn row_start(id: &str) -> CommandStart {
         process_id: None,
         is_backgrounded: false,
         can_move_to_background: false,
+        holds_output_while_waiting: false,
         accepts_input: false,
     }
 }
@@ -421,6 +424,8 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
         until_prompt_shown(&mut feed, row, true).await;
         if is_answered {
             let answer = CommandInput {
+                device_id: DeviceId::new("device".to_owned()).expect("a device id"),
+                transport_id: TransportId(1),
                 text: Some("secret".to_owned()),
                 is_end_of_input: false,
             };

@@ -75,9 +75,10 @@ pub struct RunningCommand {
     pub started_at: WireInstant,
     /// True only while the provider holds the agent's turn on this command.
     pub waiting_in_foreground: bool,
-    /// True while the session's provider offers to move this waited-on command to the background,
-    /// its output held until the command ends; only then does the row carry `Move to background`.
+    /// Whether the person can release the agent's wait on this command.
     pub can_move_to_background: bool,
+    /// Whether the provider holds this command's output until it ends or moves to the background.
+    pub output_held: bool,
     /// True when the command can take typed input for its whole run, so its row has an input line.
     pub accepts_input: bool,
     /// True while the daemon reads from the system that the command is blocked reading its input.
@@ -399,6 +400,8 @@ methods! {
             refusals: [
                 SessionNotFound,
                 AgentCommandTakesNoInput,
+                TerminalControlNotHeld,
+                TerminalWriteLimitReached,
                 ProviderUnavailable,
                 ProviderTimeout,
             ],

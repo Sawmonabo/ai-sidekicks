@@ -103,6 +103,7 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         process_id: Some(EXECUTOR_PROCESS.to_owned()),
         is_backgrounded: false,
         can_move_to_background: false,
+        holds_output_while_waiting: false,
         accepts_input: false,
     });
     // The wrapper: a process under the executor's, whose start names the executor's process.

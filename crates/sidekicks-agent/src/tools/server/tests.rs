@@ -66,6 +66,7 @@ impl CallbackToolExecutor for Ports {
     fn execute(
         &self,
         invocation: CallbackToolInvocation,
+        _basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         self.executed.fetch_add(1, Ordering::SeqCst);
         if invocation.tool_name.as_str() == wait::DESCRIPTION.name {

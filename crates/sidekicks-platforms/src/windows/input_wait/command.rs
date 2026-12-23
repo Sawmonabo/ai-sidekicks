@@ -1,6 +1,6 @@
 //! The live command and the processes this wrapper may observe on its attached console.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::os::windows::io::BorrowedHandle;
 use std::time::Duration;
@@ -99,6 +99,42 @@ impl OwnedCommand {
             check_descendants(&parents, anchor.id, anchor.start)?;
         }
         Ok(members)
+    }
+
+    /// The shell mode's one child, then the console branches it started for this command.
+    /// A new child of an older background program belongs to that background program.
+    pub(super) fn shell_members(
+        &self,
+        members: &[PinnedProcess],
+        started: u64,
+    ) -> io::Result<Vec<PinnedProcess>> {
+        let mut children = Vec::new();
+        let mut shell = None;
+        for member in &members[1..] {
+            let parent = read_parent_id(member)?.ok_or_else(scope_error)?;
+            if parent == self.anchor.id() {
+                if shell.replace(member).is_some() {
+                    return Err(scope_error());
+                }
+            } else {
+                let created = member.record()?.ok_or_else(scope_error)?.start;
+                if created >= started {
+                    children.push((created, parent, member));
+                }
+            }
+        }
+        let shell = shell.ok_or_else(scope_error)?;
+        let mut foreground = vec![shell.clone()];
+        let mut parents = HashSet::from([shell.id()]);
+        // pin_members established strict creation order along each branch.
+        children.sort_unstable_by_key(|&(created, _, _)| created);
+        for (_, parent, child) in children {
+            if parents.contains(&parent) {
+                parents.insert(child.id());
+                foreground.push(child.clone());
+            }
+        }
+        Ok(foreground)
     }
 
     pub(super) fn check_members(members: &[PinnedProcess], process_ids: &[u32]) -> io::Result<()> {

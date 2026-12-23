@@ -85,6 +85,11 @@ pub(crate) enum ShellWriter {
     Device(ShellLeaseCaller),
     /// An agent's lease for this command only.
     Run(ShellLeaseRun),
+    /// One input from the command row, scoped to the job and the calling connection.
+    Command {
+        run: ShellLeaseRun,
+        connection: ShellConnection,
+    },
 }
 
 /// Records one change of holder; a failure fails the act that made the change.

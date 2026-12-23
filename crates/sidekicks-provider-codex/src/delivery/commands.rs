@@ -69,6 +69,7 @@ impl CodexFrameDelivery {
             // Codex offers no request that moves a running command.
             is_backgrounded: false,
             can_move_to_background: false,
+            holds_output_while_waiting: false,
             // Only the relay writes to a command, one whose start keeps its input.
             accepts_input: relayed.is_some_and(|command| command.accepts_input),
         };

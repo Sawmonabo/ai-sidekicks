@@ -21,8 +21,10 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::core::BOOL;
 
+use crate::shell_folder_start::windows::program_name;
 use crate::shell_start::{ShellStart, ShellStartError};
 use crate::windows::child_command::exit_with_child_status;
+use crate::windows::known_folder::{program_files_folder, system_folder};
 use crate::windows::shell_start_confirmation::receive_launch;
 
 /// The arguments that start a shell as a login shell: none, since Windows' shells have no login
@@ -35,6 +37,29 @@ pub fn default_shell() -> PathBuf {
     env::var_os("ComSpec")
         .filter(|path| !path.is_empty())
         .map_or_else(|| PathBuf::from("cmd.exe"), PathBuf::from)
+}
+
+/// Interactive tabs use the installed PowerShell 7 or the system's Windows PowerShell. Neither
+/// executable is resolved against a project's working directory or search path.
+pub fn default_terminal_shell() -> PathBuf {
+    let modern = program_files_folder().join(r"PowerShell\7\pwsh.exe");
+    if modern.is_file() {
+        modern
+    } else {
+        system_folder().join(r"WindowsPowerShell\v1.0\powershell.exe")
+    }
+}
+
+/// Loads the console hooks after the normal profiles, in this runspace alone. The command is
+/// fixed text so the nonce and any project data stay out of the command line.
+pub fn shell_integration_arguments(program: &str) -> Option<&'static [&'static str]> {
+    const ARGUMENTS: &[&str] = &[
+        "-NoLogo",
+        "-NoExit",
+        "-Command",
+        include_str!("powershell.ps1"),
+    ];
+    matches!(program_name(program).as_str(), "pwsh" | "powershell").then_some(ARGUMENTS)
 }
 
 /// Whether a shell's end with the daemon follows the thread that started it: never on Windows,

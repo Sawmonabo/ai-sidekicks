@@ -22,6 +22,9 @@ pub enum PathRules {
     Windows,
 }
 
+/// The end-of-input keystrokes for a local command terminal.
+pub const COMMAND_TERMINAL_END_OF_INPUT: &str = PathRules::NATIVE.terminal_end_of_input();
+
 /// A word the system's command shell cannot be given exactly: on Windows a `\r` or `\n`, where
 /// `cmd.exe` ends the line.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +38,14 @@ impl PathRules {
     } else {
         Self::Posix
     };
+
+    /// Ends a console line with Ctrl+Z and Enter, or a POSIX terminal read with Ctrl+D.
+    pub const fn terminal_end_of_input(self) -> &'static str {
+        match self {
+            Self::Windows => "\u{1a}\r",
+            Self::Posix => "\u{4}",
+        }
+    }
 
     /// The noninteractive shell a provider's published installer script expects.
     pub fn installer_shell(self) -> (&'static str, &'static [&'static str]) {

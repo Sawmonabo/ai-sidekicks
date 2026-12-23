@@ -159,7 +159,7 @@ impl LeaseShared {
                 ));
                 WriteDecision::TakeStarted
             }
-            (ShellWriter::Device(_) | ShellWriter::Run(_), _) => {
+            (ShellWriter::Device(_) | ShellWriter::Run(_) | ShellWriter::Command { .. }, _) => {
                 WriteDecision::Refuse(self.not_held())
             }
         }
@@ -173,9 +173,16 @@ fn is_held_by(writer: &ShellWriter, holder: Option<&LeaseHolder>) -> bool {
         (ShellWriter::Device(caller), Some(LeaseHolder::Device(hold))) => {
             hold.is_bound_to(&caller.connection)
         }
-        (ShellWriter::Run(run), Some(LeaseHolder::Run(hold))) => {
-            hold.run_id == run.run_id && hold.command_id == run.command_id
+        (
+            ShellWriter::Run(run) | ShellWriter::Command { run, .. },
+            Some(LeaseHolder::Run(hold)),
+        ) => hold.run_id == run.run_id && hold.command_id == run.command_id,
+        (ShellWriter::Command { connection, .. }, Some(LeaseHolder::Device(hold))) => {
+            hold.is_bound_to(connection)
         }
-        (ShellWriter::Device(_) | ShellWriter::Run(_), _) => false,
+        // A person answering a job without an open pane holds only this write, under the
+        // lease lock. It gives no right to type at the prompt or into the next job.
+        (ShellWriter::Command { .. }, None) => true,
+        (ShellWriter::Device(_) | ShellWriter::Run(_) | ShellWriter::Command { .. }, _) => false,
     }
 }

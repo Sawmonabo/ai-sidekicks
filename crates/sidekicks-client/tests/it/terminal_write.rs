@@ -40,7 +40,7 @@ async fn keys_past_the_window_join_and_an_interrupt_goes_at_once() {
     input.type_keys("b");
     daemon.assert_no_message_within(QUIET).await;
 
-    daemon.answer(&waiting.remove(0), json!(null)).await;
+    daemon.answer(&waiting.remove(0), json!("accepted")).await;
     let joined = daemon.next_message().await;
     assert_eq!(
         joined["params"]["data"], "ab",
@@ -49,9 +49,10 @@ async fn keys_past_the_window_join_and_an_interrupt_goes_at_once() {
 
     input.type_keys("c");
     input.type_keys("\u{3}");
+    assert_eq!(daemon.next_message().await["params"]["data"], "c");
     let interrupt = daemon.next_message().await;
     assert_eq!(
-        interrupt["params"]["data"], "c\u{3}",
+        interrupt["params"]["data"], "\u{3}",
         "an interrupt goes at once, after the keys typed before it"
     );
 }
@@ -76,7 +77,7 @@ async fn two_panes_on_one_shell_share_the_window_and_keep_their_order() {
 
     let mut sent = Vec::new();
     for _ in 0..3 {
-        daemon.answer(&waiting.remove(0), json!(null)).await;
+        daemon.answer(&waiting.remove(0), json!("accepted")).await;
         let write = daemon.next_message().await;
         sent.push((
             write["params"]["data"].clone(),
@@ -109,7 +110,7 @@ async fn a_paste_s_parts_leave_whole_and_unjoined_with_keys() {
 
     let mut sent = Vec::new();
     for _ in 0..4 {
-        daemon.answer(&waiting.remove(0), json!(null)).await;
+        daemon.answer(&waiting.remove(0), json!("accepted")).await;
         sent.push(daemon.next_message().await["params"].clone());
     }
     let paste_id = &sent[1]["pasteId"];
@@ -148,7 +149,7 @@ async fn a_refused_write_reaches_only_the_pane_that_typed_it() {
     daemon
         .refuse(&refused["id"], RefusalCode::TerminalWriteLimitReached)
         .await;
-    daemon.answer(&taken["id"], json!(null)).await;
+    daemon.answer(&taken["id"], json!("accepted")).await;
 
     let notice = tokio::time::timeout(PATIENCE, first_notices.recv()).await;
     assert!(
@@ -169,7 +170,7 @@ async fn a_refused_write_reaches_only_the_pane_that_typed_it() {
 
     first.type_keys("c");
     let again = daemon.next_message().await;
-    daemon.answer(&again["id"], json!(null)).await;
+    daemon.answer(&again["id"], json!("accepted")).await;
     let notice = tokio::time::timeout(PATIENCE, first_notices.recv()).await;
     assert!(
         matches!(notice, Ok(Some(WriteNotice::Taken))),
@@ -185,7 +186,7 @@ async fn a_closed_pane_hands_back_its_unsent_writes_whole_and_in_order() {
     let (second, _second_notices) = ShellInput::open(&client, target(SECOND_PANE));
 
     let mut waiting = fill_the_window(&first, &mut daemon).await;
-    daemon.answer(&waiting.remove(0), json!(null)).await;
+    daemon.answer(&waiting.remove(0), json!("accepted")).await;
     first.type_keys(&"k".repeat(TERMINAL_WRITE_MAX_BYTES + 3));
     let sent_in_part = daemon.next_message().await;
     assert_eq!(
@@ -206,7 +207,7 @@ async fn a_closed_pane_hands_back_its_unsent_writes_whole_and_in_order() {
     second.type_keys("kept");
     let mut left = Vec::new();
     for _ in 0..3 {
-        daemon.answer(&waiting.remove(0), json!(null)).await;
+        daemon.answer(&waiting.remove(0), json!("accepted")).await;
         left.push(daemon.next_message().await);
     }
     assert_eq!(
@@ -222,7 +223,7 @@ async fn a_closed_pane_hands_back_its_unsent_writes_whole_and_in_order() {
     );
 
     let closing = tokio::spawn(first.close());
-    daemon.answer(&waiting.remove(0), json!(null)).await;
+    daemon.answer(&waiting.remove(0), json!("accepted")).await;
     let kept = daemon.next_message().await;
     assert_eq!(
         (
@@ -244,7 +245,7 @@ async fn a_closed_pane_hands_back_its_unsent_writes_whole_and_in_order() {
         .drain(..)
         .chain([left[0]["id"].clone(), left[1]["id"].clone()])
     {
-        daemon.answer(&id, json!(null)).await;
+        daemon.answer(&id, json!("accepted")).await;
     }
     let unsent = tokio::time::timeout(PATIENCE, closing)
         .await
@@ -319,7 +320,7 @@ async fn a_finished_pane_sends_the_rest_of_its_paste_in_order_and_is_done_once_a
     let whole_part = "p".repeat(TERMINAL_WRITE_MAX_BYTES);
     first.paste(format!("{whole_part}tail"));
     first.type_keys("z");
-    daemon.answer(&waiting.remove(0), json!(null)).await;
+    daemon.answer(&waiting.remove(0), json!("accepted")).await;
     let first_part = daemon.next_message().await;
     assert_eq!(
         first_part["params"]["isLastPart"], false,
@@ -330,7 +331,7 @@ async fn a_finished_pane_sends_the_rest_of_its_paste_in_order_and_is_done_once_a
     let mut finished = tokio::spawn(first.finish());
     let mut sent = Vec::new();
     for _ in 0..2 {
-        daemon.answer(&waiting.remove(0), json!(null)).await;
+        daemon.answer(&waiting.remove(0), json!("accepted")).await;
         let write = daemon.next_message().await;
         sent.push(write["params"].clone());
         waiting.push(write["id"].clone());
@@ -356,7 +357,7 @@ async fn a_finished_pane_sends_the_rest_of_its_paste_in_order_and_is_done_once_a
             tokio::time::timeout(QUIET, &mut finished).await.is_err(),
             "the pane is not done while a write of it waits for its answer"
         );
-        daemon.answer(&id, json!(null)).await;
+        daemon.answer(&id, json!("accepted")).await;
     }
     tokio::time::timeout(PATIENCE, finished)
         .await

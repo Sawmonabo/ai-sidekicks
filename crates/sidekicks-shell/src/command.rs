@@ -8,22 +8,23 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::command::{CommandId, ExitCode};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::terminal::TerminalId;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::ShellConsole;
 use sidekicks_provider::command::running_set::shell::ShellCommandControl;
 use sidekicks_provider::command::running_set::{CommandInput, RunningCommandSets, takes_no_input};
 use sidekicks_provider::command::waiting_checks::WaitingChecks;
 use sidekicks_provider::driver::agent_tools::SHELL_ANSWER_CHARACTERS;
 use sidekicks_provider::port::running_command_publisher::{CommandStart, RunningCommandPublisher};
+use sidekicks_provider::run::posture::SharedShellAccess;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
+use sidekicks_terminal::ShellConsole;
 use sidekicks_terminal::command_output::{CommandOutput, CommandOutputRead};
 use tokio::sync::watch;
 
-use crate::control_lease::ShellLeaseRun;
+use crate::control_lease::ShellConnection;
 use crate::integration::marks::ShellMark;
 use crate::output::stream::ShellOutputSource as _;
 use crate::record::ShellRecord;
@@ -49,6 +50,8 @@ pub struct ShellCommand {
     pub(crate) start: CommandStart,
     /// The shell that received this line.
     pub terminal_id: TerminalId,
+    /// The level and run under which the caller was allowed to send this command.
+    pub(crate) access: SharedShellAccess,
     shell: Weak<ShellRecord>,
     running: Weak<RunningCommandSets>,
     output: Mutex<Output>,
@@ -62,6 +65,7 @@ pub struct ShellCommand {
 #[derive(Default)]
 struct Output {
     screen: Option<CommandOutput>,
+    console: Option<Arc<ShellConsole>>,
     checks: Option<WaitingChecks>,
     decoder: Utf8StreamDecoder,
     last: Option<String>,
@@ -76,9 +80,11 @@ impl ShellCommand {
         start: CommandStart,
         shell: &Arc<ShellRecord>,
         running: &Arc<RunningCommandSets>,
+        access: SharedShellAccess,
     ) -> Arc<Self> {
         Arc::new(Self {
             start,
+            access,
             terminal_id: shell.terminal_id.clone(),
             shell: Arc::downgrade(shell),
             running: Arc::downgrade(running),
@@ -110,15 +116,44 @@ impl ShellCommand {
         self.idle.subscribe()
     }
 
+    /// Registers the lease line's Stop target before the take is announced.
+    pub(crate) fn reserve(self: &Arc<Self>) -> bool {
+        self.running
+            .upgrade()
+            .is_some_and(|running| running.reserve_shell(self.start.clone(), self.clone()))
+    }
+
+    /// Commits a pending line to the shell at write admission, unless Stop or an idle
+    /// transition got there first.
+    pub(crate) fn begin_write(&self) -> Result<(), HandlerError> {
+        if *self.idle.borrow()
+            || !self
+                .running
+                .upgrade()
+                .is_some_and(|running| running.submit_shell(self.start.session_id, self.id()))
+        {
+            return Err(HandlerError::Canceled);
+        }
+        Ok(())
+    }
+
+    /// Keeps the end mark and a write to this job ordered, even after a paste held the write.
+    pub(crate) fn write_if_live<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let output = lock(&self.output);
+        (output.screen.is_some() && !output.is_closed).then(write)
+    }
+
     /// Agent input can leave aliases, processes and environment behind in a shared shell.
     /// Retire its local-person exemption before letting the terminal accept the first byte.
     pub(crate) async fn prepare_write(&self) -> Result<(), HandlerError> {
         let missing = || crate::refusals::terminal_not_found(&self.terminal_id);
         let shell = self.shell.upgrade().ok_or_else(missing)?;
         let handle = shell.handle().ok_or_else(missing)?;
+        let console = Arc::new(ShellConsole::default());
+        lock(&self.output).console = Some(Arc::clone(&console));
         shell
             .terminals()
-            .mark_agent(handle)
+            .mark_agent(handle, &console)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))
     }
@@ -171,6 +206,7 @@ impl ShellCommand {
                  Call shell_wait {} to wait again.",
                 serde_json::json!({ "command_id": command })
             ),
+            Some(_) if output.stopped => self.start.stopped_message(),
             Some(ShellCommandEnd::NotStarted) => {
                 failed = true;
                 format!(
@@ -178,7 +214,6 @@ impl ShellCommand {
                          waiting for more input, such as a closing quote. Its line was cleared."
                 )
             }
-            Some(_) if output.stopped => self.start.stopped_message(),
             Some(ShellCommandEnd::Exited {
                 exit_code: Some(code),
             }) => {
@@ -217,7 +252,7 @@ impl ShellCommand {
 
     /// Reads in step with the filter to exclude the command echo and the next prompt,
     /// even when a single chunk contains both marks.
-    pub(crate) fn read(self: &Arc<Self>, bytes: &[u8], marks: &[ShellMark]) {
+    pub(crate) fn read(&self, bytes: &[u8], marks: &[ShellMark]) {
         let Some(running) = self.running.upgrade() else {
             return;
         };
@@ -234,11 +269,12 @@ impl ShellCommand {
                     };
                     let size = shell.size();
                     output.screen = Some(CommandOutput::new(size.rows, size.columns));
-                    let mut start = self.start.clone();
-                    start.is_backgrounded = !self.foreground.load(Ordering::Acquire);
-                    start.started_at = WireInstant::now();
-                    running.shell_started(start, self.clone());
-                    output.checks = Some(self.checks());
+                    running.shell_started(self.start.session_id, self.id());
+                    let console = output
+                        .console
+                        .clone()
+                        .expect("the write prepared this console");
+                    output.checks = Some(self.checks(console));
                     cursor = offset;
                 }
                 ShellMark::CommandStart { .. } => {}
@@ -246,6 +282,7 @@ impl ShellCommand {
                     self.draw(&mut output, &running, &bytes[cursor..offset]);
                     output.is_closed = true;
                     output.checks = None;
+                    output.console = None;
                     return;
                 }
             }
@@ -253,9 +290,8 @@ impl ShellCommand {
         self.draw(&mut output, &running, &bytes[cursor..]);
     }
 
-    fn checks(&self) -> WaitingChecks {
+    fn checks(&self, console: Arc<ShellConsole>) -> WaitingChecks {
         let shell = self.shell.clone();
-        let console = Arc::new(ShellConsole::default());
         let running = self.running.clone();
         let session = self.start.session_id;
         let id = self.id().clone();
@@ -301,28 +337,34 @@ impl ShellCommand {
     }
 
     /// Publishes the final rendered body before the last answer becomes collectible.
-    pub(crate) fn finish(&self, end: ShellCommandEnd) {
+    /// Reports whether the person stopped the command, including one stopped before submission.
+    pub(crate) fn finish(&self, end: ShellCommandEnd) -> bool {
         let mut output = lock(&self.output);
         output.is_closed = true;
         output.checks = None;
-        if let Some(mut screen) = output.screen.take()
-            && let Some(running) = self.running.upgrade()
-        {
+        output.console = None;
+        if let Some(running) = self.running.upgrade() {
             let session = self.start.session_id;
             std::mem::take(&mut output.decoder).finish(|text| {
                 running.publish_output(session, self.id().clone(), text.to_owned());
             });
-            let read = screen.read();
+            let text = if let Some(mut screen) = output.screen.take() {
+                let read = screen.read();
+                output.last = Some(answer_text(&read));
+                read.text
+            } else {
+                String::new()
+            };
             let code = match end {
                 ShellCommandEnd::Exited { exit_code } => exit_code.and_then(ExitCode::new),
                 ShellCommandEnd::NotStarted
                 | ShellCommandEnd::PromptWithoutEnd
                 | ShellCommandEnd::ShellEnded => None,
             };
-            output.last = Some(answer_text(&read));
-            output.stopped = running.shell_ended(session, self.id(), code, read.text);
+            output.stopped = running.shell_ended(session, self.id(), code, text);
         }
         self.ended.send_replace(Some(end));
+        output.stopped
     }
 }
 
@@ -341,15 +383,33 @@ impl ShellCommandControl for ShellCommand {
             let Some(shell) = self.shell.upgrade() else {
                 return Ok(());
             };
-            if lock(&self.output).is_closed {
-                return Ok(());
-            }
+            // A submitted line can still be queued. Wait for its own job before signaling.
+            let mut marks = shell.marks.subscribe();
+            let mut ended = self.ended.subscribe();
+            let console = loop {
+                {
+                    let output = lock(&self.output);
+                    if output.is_closed {
+                        return Ok(());
+                    }
+                    if output.screen.is_some() {
+                        break output
+                            .console
+                            .clone()
+                            .expect("a running job has its console");
+                    }
+                }
+                tokio::select! {
+                    _ = ended.wait_for(Option::is_some) => return Ok(()),
+                    changed = marks.changed() => if changed.is_err() { return Ok(()); },
+                }
+            };
             let Some(handle) = shell.handle() else {
                 return Ok(());
             };
             if let Some(group) = shell
                 .terminals()
-                .stop_foreground(handle, None)
+                .stop_foreground(handle, None, &console)
                 .await
                 .map_err(|error| HandlerError::Internal(Box::new(error)))?
             {
@@ -358,9 +418,15 @@ impl ShellCommandControl for ShellCommand {
                     if lock(&self.output).is_closed {
                         return;
                     }
-                    if let Err(error) = shell.terminals().stop_foreground(handle, Some(group)).await
+                    if let Err(error) = shell
+                        .terminals()
+                        .stop_foreground(handle, Some(group), &console)
+                        .await
                     {
-                        tracing::warn!(%error, "a shell's foreground job could not be killed");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "a shell's foreground job could not be killed"
+                        );
                     }
                 });
             }
@@ -369,25 +435,35 @@ impl ShellCommandControl for ShellCommand {
         .boxed()
     }
 
-    fn write(&self, input: CommandInput) -> BoxFuture<'_, Result<(), HandlerError>> {
+    fn write(self: Arc<Self>, input: CommandInput) -> BoxFuture<'static, Result<(), HandlerError>> {
         async move {
-            let shell = self
-                .shell
-                .upgrade()
-                .ok_or_else(|| takes_no_input(self.id()))?;
+            let missing = || takes_no_input(self.id());
+            let shell = self.shell.upgrade().ok_or_else(missing)?;
             let mut text = input.text.unwrap_or_default();
             if input.is_end_of_input {
-                text.push('\x04');
+                let handle = shell.handle().ok_or_else(missing)?;
+                let eof = shell
+                    .terminals()
+                    .end_of_input(handle)
+                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                text.push_str(eof);
             }
-            if lock(&self.output).is_closed {
-                return Err(takes_no_input(self.id()).into());
-            }
-            let run = ShellLeaseRun {
-                run_id: self.run_id(),
-                command_id: self.id().clone(),
+            let connection = ShellConnection {
+                device_id: input.device_id,
+                transport_id: input.transport_id,
             };
-            let write = shell.input.admit_run_write(run, text)?;
-            write.answered().await.map(|_| ())
+            let write = shell
+                .input
+                .admit_command_input(Arc::clone(&self), connection, text)?;
+            match write.answered().await {
+                Ok(_) => Ok(()),
+                Err(HandlerError::Refused(error))
+                    if error.code == RefusalCode::TerminalNotFound =>
+                {
+                    Err(missing().into())
+                }
+                Err(error) => Err(error),
+            }
         }
         .boxed()
     }

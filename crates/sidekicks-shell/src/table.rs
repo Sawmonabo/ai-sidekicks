@@ -295,6 +295,7 @@ impl ShellTable {
         start: CommandStart,
         terminal: Option<TerminalId>,
         running: &Arc<RunningCommandSets>,
+        access: sidekicks_provider::run::posture::SharedShellAccess,
     ) -> Result<Option<Arc<ShellCommand>>, HandlerError> {
         let session = start.session_id;
         let is_new = terminal.is_none();
@@ -325,7 +326,7 @@ impl ShellTable {
                 () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
             }
         }
-        Ok(Some(ShellCommand::new(start, &shell, running)))
+        Ok(Some(ShellCommand::new(start, &shell, running, access)))
     }
 
     /// Runs an agent's command in one of the session's shells: takes the shell for the run, opens

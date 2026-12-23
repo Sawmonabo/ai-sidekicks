@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use sidekicks_platforms::TerminalWaker;
 use sidekicks_platforms::wsl::{WslReceiver, WslSender, WslStream};
+use sidekicks_platforms::{PathRules, TerminalWaker};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::runtime::Handle;
@@ -41,12 +41,15 @@ enum Waiting {
 
 enum Stop {
     Signal(TerminalSignal, oneshot::Sender<io::Result<()>>),
-    Job(Job, oneshot::Sender<io::Result<JobAnswer>>),
+    Job(u64, Job, oneshot::Sender<io::Result<JobAnswer>>),
+    Release(u64),
     Close,
 }
 
 /// Controls that must reach the PTY's own process group in the distribution.
 pub(crate) struct Remote {
+    /// The platform owning the terminal interprets its input.
+    pub(crate) rules: PathRules,
     stop: mpsc::UnboundedSender<Stop>,
     paused: watch::Sender<bool>,
     budget: Arc<Semaphore>,
@@ -54,12 +57,19 @@ pub(crate) struct Remote {
 
 impl Remote {
     /// Sends a command operation to the owner of the terminal's foreground process group.
-    pub(crate) async fn job(&self, job: Job) -> io::Result<JobAnswer> {
+    pub(crate) async fn job(&self, command: u64, job: Job) -> io::Result<JobAnswer> {
         let (answer, receiver) = oneshot::channel();
         self.stop
-            .send(Stop::Job(job, answer))
+            .send(Stop::Job(command, job, answer))
             .map_err(io::Error::other)?;
         receiver.await.map_err(io::Error::other)?
+    }
+
+    /// Ends the guest observer unless the terminal already closed with it.
+    pub(crate) fn release(&self, command: u64) {
+        if self.stop.send(Stop::Release(command)).is_err() {
+            tracing::debug!("the terminal closed before its last command");
+        }
     }
 
     /// Apply the final pause state even when the transport was temporarily full.
@@ -96,6 +106,7 @@ impl Terminals {
     pub fn attach<L: ScreenListener, F: OutputFilter>(
         &self,
         stream: WslStream,
+        rules: PathRules,
         rows: u16,
         columns: u16,
         listen: impl FnOnce(TerminalAnswers) -> L,
@@ -109,6 +120,7 @@ impl Terminals {
         let (paused, pauses) = watch::channel(false);
         let budget = Arc::new(Semaphore::new(OUTPUT_BYTES));
         let remote = Remote {
+            rules,
             stop,
             paused,
             budget: Arc::clone(&budget),
@@ -177,7 +189,12 @@ async fn write_commands(
         let (command, waiting, bytes) = tokio::select! {
             biased;
             Some(stop)=inputs.stops.recv()=>match stop {
-                Stop::Job(job,answer)=>(Command::Job(job),Waiting::Job(answer),None),
+                Stop::Job(command,job,answer)=>(Command::Job(command,job),Waiting::Job(answer),None),
+                Stop::Release(command)=>{
+                    sender.reply(&(id,Command::Release(command))).await?;
+                    id += 1;
+                    continue;
+                }
                 Stop::Signal(signal,answer)=>(Command::Signal(signal),Waiting::Signal(answer),None),
                 Stop::Close=>{
                     sender.reply(&(id,Command::Close)).await?;

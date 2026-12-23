@@ -206,14 +206,24 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     let home = tempfile::tempdir().expect("a scratch home");
     let git_folder = home.path().join("repo.git");
     std::fs::create_dir(&git_folder).expect("the git folder is made");
-    let service = ExecutionPostureService::new(home.path(), home.path().join("daemon.token"));
+    use crate::callback_tools::host::CallbackToolApprovalBasis;
+    let service = Arc::new(ExecutionPostureService::new(
+        home.path(),
+        home.path().join("daemon.token"),
+    ));
     let session = new_session_id();
     let sandboxed = moved_sandboxed(&git_folder).await;
     let yolo = compose_execution_posture(PermissionLevel::Yolo, None);
 
     let live = run_context(session, readonly());
     pass_gate(&service, &live).await;
+    let shell_access = |basis| SharedShellAccess::new(Arc::clone(&service), live.run_id, basis);
+    assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
+    let approved =
+        shell_access(CallbackToolApprovalBasis::UserGrant).expect("one approved command");
+    assert_eq!(approved.admit(|| ()), Some(()));
     service.move_session(&session, sandboxed.clone());
+    assert!(approved.admit(|| ()).is_none());
     assert_eq!(
         service.resolved_posture_for(&live.run_id),
         Some(sandboxed.clone())
@@ -243,6 +253,10 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
         );
     }
 
+    assert!(approved.admit(|| ()).is_none());
+    let automatic = shell_access(CallbackToolApprovalBasis::Policy).expect("YOLO permits commands");
+    assert_eq!(automatic.admit(|| ()), Some(()));
+
     // The session's runs all end; the session is still open at the moved level.
     for run in [&live, &after, &across] {
         service
@@ -250,6 +264,7 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
             .await
             .expect("the run's posture is released");
     }
+    assert!(automatic.admit(|| ()).is_none());
     let next = run_context(session, readonly());
     pass_gate(&service, &next).await;
     assert_eq!(service.resolved_posture_for(&next.run_id), Some(yolo));

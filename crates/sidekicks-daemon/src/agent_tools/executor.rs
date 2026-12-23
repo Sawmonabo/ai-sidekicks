@@ -136,6 +136,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
     fn execute(
         &self,
         invocation: CallbackToolInvocation,
+        basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         async move {
             if let Some(call) = invocation.browser {
@@ -164,7 +165,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
             let arguments = std::mem::take(&mut invocation.arguments);
             let mut links = Vec::new();
             let result = self
-                .session_call(&invocation, arguments, &mut links, row.as_mut())
+                .session_call(&invocation, basis, arguments, &mut links, row.as_mut())
                 .await;
             if let Some(row) = row {
                 self.end_row(&invocation, row, &result).await?;
@@ -204,6 +205,7 @@ impl SessionToolExecutor {
     async fn session_call(
         &self,
         call: &CallbackToolInvocation,
+        basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
         arguments: Map<String, Value>,
         links: &mut Vec<CallbackToolSessionLink>,
         row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
@@ -221,7 +223,13 @@ impl SessionToolExecutor {
             shell::RUN => {
                 return self
                     .shells
-                    .run(&self.pool, &self.providers, call, arguments_of(arguments)?)
+                    .run(
+                        &self.pool,
+                        &self.providers,
+                        call,
+                        basis,
+                        arguments_of(arguments)?,
+                    )
                     .await;
             }
             shell::WAIT => return self.shells.wait(*caller, arguments_of(arguments)?).await,

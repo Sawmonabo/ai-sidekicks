@@ -19,10 +19,11 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::registry::HandlerError;
+use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_std::elapsed::elapsed_ms_since;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -37,9 +38,8 @@ use crate::command::waiting_checks::WaitingState;
 use crate::driver::contract::ProviderDriver;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::running_command_publisher::{
-    CommandStart, CommandStopCause, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope,
-    RunningCommandParams, RunningCommandPublisher, RunningCommandStart, StopCommandParams,
-    WriteCommandInputParams, command_act_unsupported,
+    CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandParams,
+    RunningCommandPublisher, RunningCommandStart, WriteCommandInputParams, command_act_unsupported,
 };
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 
@@ -51,6 +51,7 @@ mod drawing;
 mod feed;
 mod refusals;
 pub mod shell;
+mod stop;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 mod wrappers;
@@ -94,6 +95,10 @@ pub(crate) enum WrapperCommand {
 /// What the person writes to a command: its text, and whether its input then ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandInput {
+    /// The calling device, stamped by the gateway.
+    pub device_id: DeviceId,
+    /// The authenticated connection the person wrote through, for a shared shell's lease.
+    pub transport_id: TransportId,
     /// The typed text.
     pub text: Option<String>,
     /// Whether the input ends after the text.
@@ -129,7 +134,7 @@ struct SessionCommands {
 }
 
 struct CommandRow {
-    shell: Option<Arc<dyn shell::ShellCommandControl>>,
+    shell: Option<shell::ShellJob>,
     start: CommandStart,
     started: Instant,
     state: RowState,
@@ -258,115 +263,6 @@ impl RunningCommandSets {
             .is_some_and(|commands| !commands.rows.is_empty() || !commands.unpaired.is_empty())
     }
 
-    /// A stop for `cause`, carried out by the session's `driver`: answered once the provider
-    /// acknowledged it, with the parties of the command's wrapper it reached; at once and with no
-    /// parties for a command that is not running; and for a command whose stop was already sent
-    /// as that stop is answered, with the parties it reached. Fails with the provider's refusal,
-    /// the row then drawn as it was.
-    pub async fn stop(
-        &self,
-        driver: &dyn ProviderDriver,
-        session_id: SessionId,
-        command_id: &CommandId,
-        cause: CommandStopCause,
-    ) -> Result<StoppedCommandParties, HandlerError> {
-        let sent = {
-            let mut sessions = self.lock();
-            let Some(commands) = sessions.get_mut(&session_id) else {
-                return Ok(StoppedCommandParties::default());
-            };
-            let Some(row) = commands.row_mut(command_id) else {
-                return Ok(StoppedCommandParties::default());
-            };
-            match row.state {
-                RowState::Stopping { .. } => Err(row
-                    .stop_answer
-                    .clone()
-                    .expect("a stopping row holds its stop's answer")),
-                RowState::Foreground | RowState::Background => {
-                    let was_foreground = row.state == RowState::Foreground;
-                    let (answer, answered) = watch::channel(None);
-                    row.state = RowState::Stopping { was_foreground };
-                    row.stop_answer = Some(answered);
-                    let shell = row.shell.clone();
-                    commands.publish_commands();
-                    Ok((answer, shell))
-                }
-            }
-        };
-        let (answer, shell) = match sent {
-            Ok(sent) => sent,
-            Err(answered) => return Self::answered_stop(answered, command_id).await,
-        };
-        let stopped = if let Some(shell) = shell {
-            shell
-                .stop()
-                .await
-                .map(|()| StoppedCommandParties::default())
-        } else {
-            match self.command_params(session_id, command_id) {
-                Ok(command) => driver
-                    .stop_command(StopCommandParams { command, cause })
-                    .await
-                    .map_err(HandlerError::from),
-                Err(refusal) => Err(refusal.into()),
-            }
-        };
-        let error = match stopped {
-            Ok(parties) => {
-                answer.send_replace(Some(Ok(parties.clone())));
-                return Ok(parties);
-            }
-            Err(error) => error,
-        };
-        answer.send_replace(Some(Err(match &error {
-            HandlerError::Refused(refusal) => (refusal.code, refusal.message.clone()),
-            HandlerError::Internal(_) | HandlerError::Canceled => (
-                RefusalCode::ProviderUnavailable,
-                "The provider did not take the stop.".to_owned(),
-            ),
-        })));
-        // Restored to where the row stands now, which a move while the stop was out may have
-        // changed.
-        self.update_row(session_id, command_id, |row| {
-            if let RowState::Stopping { was_foreground } = row.state {
-                row.state = if was_foreground {
-                    RowState::Foreground
-                } else {
-                    RowState::Background
-                };
-                row.stop_answer = None;
-            }
-        });
-        Err(error)
-    }
-
-    // A later stop of a command whose stop was sent: answered as that stop is, once it is, with
-    // the parties it reached.
-    async fn answered_stop(
-        mut answered: watch::Receiver<Option<StopAnswer>>,
-        command_id: &CommandId,
-    ) -> Result<StoppedCommandParties, HandlerError> {
-        let answer = answered
-            .wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|answer| answer.clone());
-        match answer {
-            Some(Ok(parties)) => Ok(parties),
-            Some(Err((code, message))) => Err(DomainError::new(message, code)
-                .with_detail(json!({ "commandId": command_id }))
-                .into()),
-            // The first stop's caller went away before the provider answered.
-            None => Err(DomainError::new(
-                "The provider did not answer the stop.",
-                RefusalCode::ProviderUnavailable,
-            )
-            .with_detail(json!({ "commandId": command_id }))
-            .into()),
-        }
-    }
-
     /// The person's move to the background, carried out by the session's `driver`, for a command
     /// the agent waits on. Refused with `agent.command.notInForeground` for any other, with
     /// `provider.capability.unsupported` where the provider cannot move it, and with the
@@ -382,12 +278,12 @@ impl RunningCommandSets {
             let row = sessions
                 .get(&session_id)
                 .and_then(|commands| commands.row(command_id))
-                .filter(|row| row.state == RowState::Foreground)
+                .filter(|row| row.is_started() && row.state == RowState::Foreground)
                 .ok_or_else(|| not_in_foreground(command_id))?;
             if !row.start.can_move_to_background {
                 return Err(command_act_unsupported(command_id).into());
             }
-            row.shell.clone()
+            row.shell.as_ref().map(|job| Arc::clone(&job.control))
         };
         if let Some(shell) = shell {
             shell.background();
@@ -430,10 +326,13 @@ impl RunningCommandSets {
                 commands.publish_commands();
                 return Ok(());
             }
-            if !row.start.accepts_input {
+            if !row.is_started()
+                || !row.start.accepts_input
+                || matches!(row.state, RowState::Stopping { .. })
+            {
                 return Err(takes_no_input(command_id).into());
             }
-            row.shell.clone()
+            row.shell.as_ref().map(|job| Arc::clone(&job.control))
         };
         if let Some(shell) = shell {
             return shell.write(input).await;
@@ -529,16 +428,7 @@ impl RunningCommandSets {
     // Adds a row for `start` in `state`, paired with a wrapper already waiting for it, whose
     // output then starts.
     fn add_row(commands: &mut SessionCommands, start: CommandStart, state: RowState) {
-        let mut row = CommandRow {
-            shell: None,
-            start,
-            started: Instant::now(),
-            state,
-            wrapper: RowWrapper::Waiting,
-            facts: WrapperFacts::default(),
-            output: OutputRing::default(),
-            stop_answer: None,
-        };
+        let mut row = CommandRow::new(start, state);
         commands.pair_waiting_wrapper(&mut row);
         commands.rows.push(row);
         commands.publish_commands();
@@ -593,6 +483,23 @@ impl RunningCommandSets {
 }
 
 impl CommandRow {
+    fn new(start: CommandStart, state: RowState) -> Self {
+        Self {
+            shell: None,
+            start,
+            started: Instant::now(),
+            state,
+            wrapper: RowWrapper::Waiting,
+            facts: WrapperFacts::default(),
+            output: OutputRing::default(),
+            stop_answer: None,
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        self.shell.as_ref().is_none_or(shell::ShellJob::is_started)
+    }
+
     // Moves the row to the background, a stop under way included so a refused stop leaves it
     // there; `false` when it already ran there.
     fn move_to_background(&mut self) -> bool {
@@ -876,7 +783,11 @@ impl SessionCommands {
     }
 
     fn running_commands(&self) -> Vec<RunningCommand> {
-        self.rows.iter().map(drawn_row).collect()
+        self.rows
+            .iter()
+            .filter(|row| row.is_started())
+            .map(drawn_row)
+            .collect()
     }
 }
 

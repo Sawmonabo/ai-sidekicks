@@ -37,6 +37,17 @@ use crate::terminal::TerminalSignal;
 pub struct ShellConsole {}
 
 impl ShellConsole {
+    /// Leaves signaling to the PTY's foreground process group.
+    pub fn stop(
+        &self,
+        _spawner: &crate::Spawner,
+        _program: &str,
+        _process_id: u32,
+        _previous: Option<u32>,
+    ) -> impl std::future::Future<Output = io::Result<Option<u32>>> + Send {
+        std::future::ready(Ok(None))
+    }
+
     /// Returns no console observation so the caller reads the PTY.
     pub fn read(
         &self,
@@ -57,9 +68,6 @@ pub const EXECUTOR_STOPS_RELAYED_COMMAND_TREE: bool = false;
 
 /// Whether the wrapper runs provider login-shell lines in an ordinary non-login shell instead.
 pub const WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN: bool = true;
-
-/// The terminal's explicit end-of-input control character.
-pub const COMMAND_TERMINAL_END_OF_INPUT: &str = "\u{4}";
 
 /// The key the master is registered under, the only source the watch's poller holds.
 const MASTER_KEY: usize = 0;

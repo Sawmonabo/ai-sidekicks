@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    LocaleCategory, ShellLaunchFailure, default_shell, login_shell, stable_working_folder,
+    LocaleCategory, ShellLaunchFailure, default_terminal_shell, login_shell, stable_working_folder,
     system_locale,
 };
 use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
@@ -87,19 +87,21 @@ pub(crate) enum ShellStartPlanError {
 
 /// Reads the local account's login program at each open.
 pub(crate) async fn read_program() -> ShellInspection {
-    let login = tokio::task::spawn_blocking(login_shell).await;
-    let (program, failure) = match login {
-        Ok(Ok(path)) => (
+    let login = tokio::task::spawn_blocking(|| {
+        login_shell().map(|path| {
             path.filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(default_shell),
-            None,
-        ),
+                .unwrap_or_else(default_terminal_shell)
+        })
+    })
+    .await;
+    let (program, failure) = match login {
+        Ok(Ok(path)) => (path, None),
         Ok(Err(error)) => (
-            default_shell(),
+            default_terminal_shell(),
             Some(ShellLaunchFailure::from_error(&error)),
         ),
         Err(error) => (
-            default_shell(),
+            default_terminal_shell(),
             Some(ShellLaunchFailure::from_error(&error)),
         ),
     };

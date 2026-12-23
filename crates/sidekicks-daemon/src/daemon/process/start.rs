@@ -600,6 +600,7 @@ impl DaemonProcess {
             key: tool_server_key.expect("the tool-server key's read does not panic"),
             offered: inputs.offered_session_tools,
             shells: crate::agent_tools::shell::ShellTools::new(
+                Arc::clone(&session.approvals.postures),
                 Arc::clone(&inputs.shells),
                 Arc::clone(&session.running_commands),
                 &followers,

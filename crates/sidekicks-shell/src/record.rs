@@ -96,6 +96,7 @@ pub(crate) struct ShellMarkState {
     is_reporting: AtomicBool,
     no_command_marks: AtomicBool,
     has_input_since_prompt: AtomicBool,
+    prompt_folder: Mutex<Option<PathBuf>>,
     last_command_end: Mutex<Option<TerminalCommandEnd>>,
     seen: watch::Sender<ShellMarksSeen>,
 }
@@ -480,6 +481,11 @@ impl ShellRecord {
 }
 
 impl ShellMarkState {
+    /// The latest file system location the shell reported with its prompt.
+    pub(crate) fn prompt_folder(&self) -> Option<PathBuf> {
+        lock(&self.prompt_folder).clone()
+    }
+
     /// Whether the shell reports its prompt and command marks: false until its first prompt mark
     /// carrying its nonce arrives.
     pub(crate) fn is_reporting(&self) -> bool {
@@ -593,6 +599,9 @@ impl OutputFilter for ShellMarkFilter {
     fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
         self.marks.clear();
         self.reader.read(chunk, kept, &mut self.marks);
+        if let Some(folder) = self.reader.take_prompt_folder() {
+            *lock(&self.state.prompt_folder) = Some(folder);
+        }
         if let Some(command) = lock(&self.state.command).as_ref() {
             command.read(kept, &self.marks);
         }

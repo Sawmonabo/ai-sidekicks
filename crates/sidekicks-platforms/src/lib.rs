@@ -373,7 +373,7 @@ pub use own_root::run_test_as_own_root;
 pub use path::program_output::path_from_program_output;
 pub use path::relative::relative_path;
 pub use path::resolution::{resolve_path, resolve_path_against};
-pub use path::rules::{PathRules, ShellWordRefused};
+pub use path::rules::{COMMAND_TERMINAL_END_OF_INPUT, PathRules, ShellWordRefused};
 pub use pinned_process::{ProcessRecord, SurvivorsEnd, UnendedProcess};
 pub use pipe_child::{PipeChild, PipeChildProcess, PipeChildReader, PipeChildWriter};
 pub use pipe_reader::async_pipe_reader;
@@ -395,12 +395,11 @@ pub use posix::child_command::{
 pub use posix::clone_refusal::read_clone_refusal;
 #[cfg(unix)]
 pub use posix::command_wrapper::{
-    COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, ShellConsole,
-    USES_COMMAND_GROUPS, WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master,
-    command_party_monitor, end_as_child_ended, end_by_stop_signal, exec_command,
-    handle_wrapper_signals, name_program, protect_command_party, restart_with_secret,
-    run_command_console_helper, run_foreground_job, signal_command_group, start_in_own_group,
-    stop_signal_number, take_inherited_secret,
+    EXECUTOR_STOPS_RELAYED_COMMAND_TREE, ShellConsole, USES_COMMAND_GROUPS,
+    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, blocking_terminal_master, command_party_monitor,
+    end_as_child_ended, end_by_stop_signal, exec_command, handle_wrapper_signals, name_program,
+    protect_command_party, restart_with_secret, run_command_console_helper, run_foreground_job,
+    signal_command_group, start_in_own_group, stop_signal_number, take_inherited_secret,
 };
 #[cfg(unix)]
 pub use posix::ctrl_c::{CtrlCListener, ctrl_c, end_as_ctrl_c, wait_through_ctrl_c};
@@ -472,7 +471,10 @@ pub use posix::shell_start::{
     run_shell_start_stand_in,
 };
 #[cfg(unix)]
-pub use posix::shell_start::{LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, run_shell_start};
+pub use posix::shell_start::{
+    LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, default_shell as default_terminal_shell,
+    run_shell_start, shell_integration_arguments,
+};
 #[cfg(unix)]
 pub use posix::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -580,7 +582,7 @@ pub use shell_line_command::{
     command_from_argv, command_shell, shell_line_argv, shell_line_command,
 };
 pub use shell_start::{DOES_SHELL_MODE_KEEP_ITS_FOLDER, SHELL_START_CONFIRMATION};
-pub use shell_start::{ShellLaunchFailure, ShellStart, ShellStartError};
+pub use shell_start::{ShellLaunchFailure, ShellStart, ShellStartError, shell_prompt_folder};
 pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignInMoveError};
 #[cfg(not(target_os = "macos"))]
 pub use sign_in_move::{SignInMove, sign_in_move};
@@ -671,9 +673,8 @@ pub use windows::command_party::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wait::{
-    COMMAND_TERMINAL_END_OF_INPUT, EXECUTOR_STOPS_RELAYED_COMMAND_TREE, ShellConsole,
-    USES_COMMAND_GROUPS, WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, run_command_console_helper,
-    run_relayed_terminal,
+    EXECUTOR_STOPS_RELAYED_COMMAND_TREE, ShellConsole, USES_COMMAND_GROUPS,
+    WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN, run_command_console_helper, run_relayed_terminal,
 };
 #[cfg(target_os = "windows")]
 pub use windows::command_wrapper::{
@@ -781,7 +782,8 @@ pub use windows::shell_start::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::shell_start::{
-    LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, run_shell_start,
+    LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, default_terminal_shell, run_shell_start,
+    shell_integration_arguments,
 };
 #[cfg(target_os = "windows")]
 pub use windows::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};

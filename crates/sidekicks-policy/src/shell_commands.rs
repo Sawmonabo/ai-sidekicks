@@ -306,6 +306,11 @@ impl<'r> ShellCommand<'r> {
         self.entry.has_leading_assignments
     }
 
+    /// Whether the named program directly removes files, including a find deletion action.
+    pub fn removes_files(self) -> bool {
+        listed_programs::removes_files(self.program(), self.argument_words())
+    }
+
     /// What a standing rule on this command may name, as the list's entry for its program gives
     /// it; a program off the list takes its name and its first subcommand word, unless its name
     /// folds to a listed one.

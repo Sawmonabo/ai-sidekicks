@@ -44,6 +44,8 @@ pub struct CommandStart {
     pub is_backgrounded: bool,
     /// Whether the provider can move it to the background while the agent waits on it.
     pub can_move_to_background: bool,
+    /// Whether the foreground command returns output only when it ends.
+    pub holds_output_while_waiting: bool,
     /// Whether it takes typed input for its whole run.
     pub accepts_input: bool,
 }

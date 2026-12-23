@@ -296,7 +296,9 @@ async fn keys_from_another_connection_mid_paste_go_in_after_its_one_end_mark() {
 
 #[tokio::test]
 async fn an_interrupt_key_mid_paste_goes_in_after_its_end_mark_and_its_rest_is_refused() {
-    let (input, lease, input_bytes) = recording_shell(PasteCut::Cut { is_begun: true });
+    let (input, lease, input_bytes) = recording_shell(PasteCut::Cut {
+        needs_end_mark: Some(true),
+    });
     lease
         .take(&caller(1, FIRST_PANE), false)
         .await

@@ -5,6 +5,8 @@
 //! - A tool that acts, such as messaging another session or driving the browser, is gated by the
 //!   calling session's level alone: at a level that asks, the person's card, and at Sandboxed and
 //!   YOLO no card.
+//! - A shared terminal is outside the provider process. Its command is checked separately,
+//!   even where the provider already approved the tool.
 //! - A workflow change takes that same gate first. Once the tool resolves its target, the
 //!   workflow policy checks the exact action under the asking run's posture.
 //!
@@ -12,9 +14,8 @@
 //! run's level instead, and hears its settlement whole: a decline reaches the step with its words
 //! and its instant, apart from a refusal.
 //!
-//! The card is the daemon's to raise only where the provider runs the tool without asking first;
-//! a provider whose driver has it ask before each of the app's own tools has asked already. A tool
-//! with no declared gate is refused, so no tool runs unadjudicated.
+//! For ordinary tools the daemon asks only where the provider runs the tool without asking first.
+//! A tool with no declared gate is refused, so no tool runs unadjudicated.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -114,6 +115,12 @@ impl CallbackToolApprovals {
                 basis: CallbackToolApprovalBasis::Policy,
             }),
             CallbackToolGate::Level => self.apply_level(invocation, provider).await,
+            CallbackToolGate::SharedShell => {
+                match self.check.check_shared_shell(invocation, provider).await? {
+                    ToolCallVerdict::Settled(outcome) => Ok(outcome),
+                    ToolCallVerdict::CardRaised(card) => settle_card(card).await,
+                }
+            }
         }
     }
 
@@ -264,7 +271,8 @@ async fn settle_card(
     })
 }
 
-fn deny_by_policy(reason: &str) -> CallbackToolApprovalOutcome {
+/// A refusal before the call can open a card or reach its executor.
+pub(crate) fn deny_by_policy(reason: &str) -> CallbackToolApprovalOutcome {
     CallbackToolApprovalOutcome::Deny {
         basis: CallbackToolApprovalBasis::Policy,
         reason: reason.to_owned(),

@@ -1,13 +1,10 @@
 //! The writes to a shell over one client, in one queue per shell that every pane typing into it
 //! shares. At most `TERMINAL_WRITES_WAITING_PER_SHELL` of them wait for an answer; a pane's keys
 //! typed past that are joined into later writes of at most `TERMINAL_WRITE_MAX_BYTES`, never with
-//! another pane's, and every pane's writes leave in the order they were typed, but an interrupt,
-//! quit or suspend key: it goes at once and alone, ahead of the unsent parts of a paste on its
-//! way, while fewer than `TERMINAL_WRITES_WAITING_LIMIT` wait, so the daemon decides whether the
-//! key is a signal and whether it cuts that paste. A paste waits as its one text and goes in parts
-//! of at most the byte cap, each cut as the one before leaves, whole and never joined with keys;
-//! once the daemon refuses a part as `terminal.paste.ended` or `terminal.paste.interrupted`, that
-//! paste having ended or been cut there, its unsent rest is dropped. What the daemon answers a
+//! another pane's. A signal key can pass queued pastes only when the daemon confirms the
+//! terminal treats it as a signal. Until then its place in line separates everything the key
+//! would cancel from what was typed after it. A plain key stays where it was typed. Each paste
+//! waits as one text and goes in parts of at most the byte cap. What the daemon answers a
 //! write is told to the pane that typed it. A pane's handle closed hands back,
 //! once each write it sent is answered, those the daemon refused because the pane's subscription
 //! had ended and then what it had not sent, for the pane to send again on its next handle; a
@@ -24,9 +21,10 @@ use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::{
     TERMINAL_WRITE_MAX_BYTES, TERMINAL_WRITES_WAITING_LIMIT, TERMINAL_WRITES_WAITING_PER_SHELL,
-    TerminalId, TerminalWrite, TerminalWriteRequest,
+    TerminalId, TerminalWrite, TerminalWriteRequest, TerminalWriteResponse,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_std::mutex_lock::lock;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -102,6 +100,10 @@ struct QueueState {
     queued: VecDeque<QueuedWrite>,
     /// How many writes were sent, which numbers each one.
     sent_count: u64,
+    /// Nothing passes the first potential signal until the daemon decides how to deliver it.
+    checking_signal: bool,
+    /// A pane closing during that check waits to learn which writes survived.
+    closing: Vec<Arc<Pane>>,
 }
 
 /// What waits to be sent, and the pane that typed it.
@@ -114,6 +116,10 @@ struct QueuedWrite {
 /// before leaves.
 enum QueuedText {
     Keys(String),
+    Signal {
+        key: u8,
+        is_plain: bool,
+    },
     Paste {
         text: String,
         /// Where the parts sent so far end, a character boundary.
@@ -159,6 +165,8 @@ struct PaneSent {
     refused: BTreeMap<u64, PaneWrite>,
     /// Whether the handle was finished, so no close will hand back what is refused.
     is_finished: bool,
+    /// The surviving writes returned by close, once any outstanding signal check is settled.
+    unsent: Option<Vec<PaneWrite>>,
 }
 
 /// Where the answers told to a pane stand.
@@ -246,13 +254,22 @@ impl ShellInput {
     /// end with it.
     pub fn close(self) -> impl Future<Output = Vec<PaneWrite>> + Send + 'static {
         let Self { queue, pane } = self;
-        let unsent = queue.take_unsent(&pane);
+        {
+            let mut state = queue.lock();
+            if state.checking_signal {
+                state.closing.push(Arc::clone(&pane));
+            } else {
+                state.return_unsent(&pane);
+            }
+        }
         async move {
             let mut answered = queue.answered.subscribe();
             loop {
                 {
                     let mut sent = lock(&pane.sent);
-                    if sent.unanswered.is_empty() {
+                    if sent.unanswered.is_empty()
+                        && let Some(unsent) = sent.unsent.take()
+                    {
                         let mut handed_back: Vec<PaneWrite> =
                             mem::take(&mut sent.refused).into_values().collect();
                         handed_back.extend(unsent);
@@ -286,6 +303,32 @@ impl ShellInput {
 
     /// Queues `text` behind everything queued, keys joining this pane's last run of keys.
     fn push(&self, state: &mut QueueState, text: QueuedText) {
+        if let QueuedText::Keys(keys) = &text
+            && keys.contains(SIGNAL_KEYS)
+        {
+            let mut from = 0;
+            for (index, key) in keys.match_indices(SIGNAL_KEYS) {
+                if index > from {
+                    self.enqueue(state, QueuedText::Keys(keys[from..index].to_owned()));
+                }
+                self.enqueue(
+                    state,
+                    QueuedText::Signal {
+                        key: key.as_bytes()[0],
+                        is_plain: false,
+                    },
+                );
+                from = index + 1;
+            }
+            if from < keys.len() {
+                self.enqueue(state, QueuedText::Keys(keys[from..].to_owned()));
+            }
+            return;
+        }
+        self.enqueue(state, text);
+    }
+
+    fn enqueue(&self, state: &mut QueueState, text: QueuedText) {
         if let QueuedText::Keys(keys) = &text
             && let Some(typed) = state
                 .queued
@@ -322,39 +365,47 @@ impl ShellQueues {
 }
 
 impl ShellQueue {
-    /// Sends queued writes in order while the window has room: through the last run of keys
-    /// carrying a signal key while fewer than the daemon's limit wait, the rest while fewer than
-    /// the client's own figure wait. Each write is cut off the front of what waits: keys and a
-    /// paste's next part at most `TERMINAL_WRITE_MAX_BYTES`, at a character boundary, and each
-    /// signal key alone. A run of keys carrying a signal key moves ahead of every paste's unsent
-    /// parts queued before it, so a paste on its way never holds an interrupt back.
+    // A possible signal gets room beyond the ordinary window so a blocked paste cannot trap it.
     fn send_what_fits(self: &Arc<Self>, state: &mut QueueState) {
-        loop {
-            state.move_signal_keys_ahead_of_pastes();
-            let urgent = state
-                .queued
-                .iter()
-                .rposition(QueuedWrite::carries_signal_key);
-            let room = if urgent.is_some() {
+        while !state.checking_signal {
+            let signal = state.queued.iter().find_map(QueuedWrite::signal);
+            let room = if signal.is_some() {
                 TERMINAL_WRITES_WAITING_LIMIT
             } else {
                 TERMINAL_WRITES_WAITING_PER_SHELL
             };
-            if state.waiting >= room {
+            if state.waiting >= room || state.queued.is_empty() {
                 return;
-            }
-            let Some(next) = state.queued.front_mut() else {
-                return;
-            };
-            let pane = Arc::clone(&next.pane);
-            let is_urgent = next.carries_signal_key();
-            let (write, is_done) = next.text.cut_next(is_urgent);
-            if is_done {
-                state.queued.pop_front();
             }
             state.waiting += 1;
             state.sent_count += 1;
-            self.send(&pane, write, state.sent_count);
+            if state.queued[0].is_paste()
+                && let Some((pane, key)) = signal
+            {
+                state.checking_signal = true;
+                self.send(
+                    pane,
+                    TerminalWriteRequest::Interrupt {
+                        session_id: self.key.0,
+                        terminal_id: self.key.1.clone(),
+                        output_subscription_id: pane.output_subscription_id,
+                        key: BoundedInt::new(i64::from(key)).expect("signal keys are ASCII"),
+                    },
+                    state.sent_count,
+                );
+                return;
+            }
+            let next = &mut state.queued[0];
+            let pane = Arc::clone(&next.pane);
+            let (write, is_done) = next.text.cut_next();
+            if is_done {
+                state.queued.pop_front();
+            }
+            self.send(
+                &pane,
+                write.into_request(&self.key, pane.output_subscription_id),
+                state.sent_count,
+            );
         }
     }
 
@@ -362,54 +413,38 @@ impl ShellQueue {
     /// until answered, and awaits its answer on its own task; the answer is told to the pane that
     /// typed it, but a refusal for the pane's ended subscription, which keeps the write for the
     /// close to hand back.
-    fn send(self: &Arc<Self>, pane: &Arc<Pane>, write: PaneWrite, sequence: u64) {
-        let session_id = self.key.0;
-        let terminal_id = self.key.1.clone();
-        let output_subscription_id = pane.output_subscription_id;
-        let request = match write {
-            PaneWrite::Keys(data) => TerminalWriteRequest::Keys {
-                session_id,
-                terminal_id,
-                output_subscription_id,
-                data,
-            },
-            PaneWrite::PastePart {
-                data,
-                paste_id,
-                is_last_part,
-            } => TerminalWriteRequest::Paste {
-                session_id,
-                terminal_id,
-                output_subscription_id,
-                data,
-                paste_id,
-                is_last_part,
-            },
-        };
+    fn send(self: &Arc<Self>, pane: &Arc<Pane>, request: TerminalWriteRequest, sequence: u64) {
         // The call writes its request at once, so the text moves back to wait for the answer.
         let answer = self.client.call::<TerminalWrite>(&request);
         let sent = match request {
-            TerminalWriteRequest::Keys { data, .. } => PaneWrite::Keys(data),
+            TerminalWriteRequest::Keys { data, .. } => Some(PaneWrite::Keys(data)),
+            // The checked key stays in the queue until its answer.
+            TerminalWriteRequest::Interrupt { .. } => None,
             TerminalWriteRequest::Paste {
                 data,
                 paste_id,
                 is_last_part,
                 ..
-            } => PaneWrite::PastePart {
+            } => Some(PaneWrite::PastePart {
                 data,
                 paste_id,
                 is_last_part,
-            },
+            }),
         };
+        let is_check = sent.is_none();
         let paste_id = match &sent {
-            PaneWrite::PastePart { paste_id, .. } => Some(paste_id.clone()),
-            PaneWrite::Keys(_) => None,
+            Some(PaneWrite::PastePart { paste_id, .. }) => Some(paste_id.clone()),
+            _ => None,
         };
-        lock(&pane.sent).unanswered.insert(sequence, sent);
+        if let Some(sent) = sent {
+            lock(&pane.sent).unanswered.insert(sequence, sent);
+        }
         let queue = Arc::clone(self);
         let pane = Arc::downgrade(pane);
         self.runtime.spawn(async move {
-            let failure = answer.await.err();
+            let answer = answer.await;
+            let is_plain = matches!(answer, Ok(TerminalWriteResponse::InOrder));
+            let failure = answer.err();
             let pane = pane.upgrade();
             let is_kept = {
                 let mut state = queue.lock();
@@ -427,9 +462,16 @@ impl ShellQueue {
                         .queued
                         .retain(|queued| !queued.text.is_part_of(paste_id));
                 }
-                let is_kept = pane
-                    .as_ref()
-                    .is_some_and(|pane| pane.note_answer(sequence, failure.as_ref()));
+                let is_kept = if is_check {
+                    // A stale subscription never reached the terminal. Keep its key in
+                    // order so close can return it with the paste for the next subscription.
+                    let keep = is_plain || subscription_ended(failure.as_ref());
+                    state.settle_signal(keep);
+                    keep
+                } else {
+                    pane.as_ref()
+                        .is_some_and(|pane| pane.note_answer(sequence, failure.as_ref()))
+                };
                 queue.send_what_fits(&mut state);
                 is_kept
             };
@@ -449,19 +491,6 @@ impl ShellQueue {
                 }
             }
         });
-    }
-
-    /// Takes `pane`'s writes out of the queue, oldest first, leaving every other pane's.
-    fn take_unsent(&self, pane: &Arc<Pane>) -> Vec<PaneWrite> {
-        let mut state = self.lock();
-        let (unsent, others): (VecDeque<_>, VecDeque<_>) = mem::take(&mut state.queued)
-            .into_iter()
-            .partition(|queued| Arc::ptr_eq(&queued.pane, pane));
-        state.queued = others;
-        unsent
-            .into_iter()
-            .map(|queued| queued.text.into_unsent())
-            .collect()
     }
 
     /// Whether a write of `pane` is queued or waits for its answer.
@@ -493,31 +522,69 @@ impl Drop for ShellQueue {
 }
 
 impl QueueState {
-    /// Moves each run of keys carrying a signal key, with the keys queued between, ahead of the
-    /// unsent rest of the first paste begun before it and of every paste after that, keeping the
-    /// order among the keys and among the pastes. A paste not yet begun ahead of that rest keeps
-    /// its place, so its first part opens it on the daemon before the key can cut it.
-    fn move_signal_keys_ahead_of_pastes(&mut self) {
-        let Some(first_paste) = self.queued.iter().position(QueuedWrite::is_begun_paste) else {
-            return;
-        };
-        let Some(last_signal) = self
+    /// Takes `pane`'s writes out of the queue, oldest first, leaving every other pane's.
+    fn return_unsent(&mut self, pane: &Arc<Pane>) {
+        let (unsent, others): (VecDeque<_>, VecDeque<_>) = mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|queued| Arc::ptr_eq(&queued.pane, pane));
+        self.queued = others;
+        lock(&pane.sent).unsent = Some(
+            unsent
+                .into_iter()
+                .map(|queued| queued.text.into_unsent())
+                .collect(),
+        );
+    }
+
+    fn settle_signal(&mut self, keep: bool) {
+        self.checking_signal = false;
+        let index = self
             .queued
             .iter()
-            .rposition(QueuedWrite::carries_signal_key)
-            .filter(|last_signal| *last_signal > first_paste)
-        else {
-            return;
-        };
-        let after = self.queued.split_off(last_signal + 1);
-        let (keys, pastes): (VecDeque<_>, VecDeque<_>) = self
-            .queued
-            .split_off(first_paste)
-            .into_iter()
-            .partition(|queued| !queued.is_paste());
-        self.queued.extend(keys);
-        self.queued.extend(pastes);
-        self.queued.extend(after);
+            .position(|queued| queued.signal().is_some())
+            .expect("the checked signal stays queued until answered");
+        if keep {
+            if let QueuedText::Signal { is_plain, .. } = &mut self.queued[index].text {
+                *is_plain = true;
+            }
+        } else {
+            // A transport failure can leave delivery uncertain. Never replay a canceled line.
+            self.queued.drain(..=index);
+        }
+        for pane in mem::take(&mut self.closing) {
+            self.return_unsent(&pane);
+        }
+    }
+}
+
+impl PaneWrite {
+    fn into_request(
+        self,
+        key: &ShellKey,
+        output_subscription_id: SubscriptionId,
+    ) -> TerminalWriteRequest {
+        let session_id = key.0;
+        let terminal_id = key.1.clone();
+        match self {
+            PaneWrite::Keys(data) => TerminalWriteRequest::Keys {
+                session_id,
+                terminal_id,
+                output_subscription_id,
+                data,
+            },
+            PaneWrite::PastePart {
+                data,
+                paste_id,
+                is_last_part,
+            } => TerminalWriteRequest::Paste {
+                session_id,
+                terminal_id,
+                output_subscription_id,
+                data,
+                paste_id,
+                is_last_part,
+            },
+        }
     }
 }
 
@@ -527,23 +594,22 @@ impl QueuedWrite {
         matches!(&self.text, QueuedText::Paste { .. })
     }
 
-    /// Whether this is the unsent rest of a paste whose first part was sent.
-    fn is_begun_paste(&self) -> bool {
-        matches!(&self.text, QueuedText::Paste { sent, .. } if *sent > 0)
-    }
-
     /// The keys of a run `pane` typed, which its next keys join.
     fn keys_of(&mut self, pane: &Arc<Pane>) -> Option<&mut String> {
         match &mut self.text {
             QueuedText::Keys(typed) if Arc::ptr_eq(&self.pane, pane) => Some(typed),
-            QueuedText::Keys(_) | QueuedText::Paste { .. } => None,
+            QueuedText::Keys(_) | QueuedText::Paste { .. } | QueuedText::Signal { .. } => None,
         }
     }
 
-    /// Whether this is a run of keys holding an interrupt, quit or suspend key; a paste's text is
-    /// never sent as a signal.
-    fn carries_signal_key(&self) -> bool {
-        matches!(&self.text, QueuedText::Keys(typed) if typed.contains(SIGNAL_KEYS))
+    fn signal(&self) -> Option<(&Arc<Pane>, u8)> {
+        match self.text {
+            QueuedText::Signal {
+                key,
+                is_plain: false,
+            } => Some((&self.pane, key)),
+            _ => None,
+        }
     }
 }
 
@@ -554,27 +620,16 @@ impl QueuedText {
             Self::Paste {
                 paste_id: queued, ..
             } => queued == paste_id,
-            Self::Keys(_) => false,
+            Self::Keys(_) | Self::Signal { .. } => false,
         }
     }
 
-    /// Cuts the next write off the front, at most the byte cap at a character boundary: when
-    /// `is_urgent`, a signal key alone or the keys up to the first one, otherwise as many keys as
-    /// fit, or a paste's next part. Answers the write and whether nothing is left.
-    fn cut_next(&mut self, is_urgent: bool) -> (PaneWrite, bool) {
+    // Each signal key leaves alone so the terminal can recognize it.
+    fn cut_next(&mut self) -> (PaneWrite, bool) {
         match self {
+            Self::Signal { key, .. } => (PaneWrite::Keys(char::from(*key).to_string()), true),
             Self::Keys(typed) => {
-                // Every signal key is one byte and goes alone, so the daemon reads it as one key.
-                let end = if is_urgent {
-                    match typed.find(SIGNAL_KEYS) {
-                        Some(0) => 1,
-                        Some(index) => index,
-                        None => typed.len(),
-                    }
-                } else {
-                    typed.len()
-                };
-                let cut = typed.floor_char_boundary(end.min(TERMINAL_WRITE_MAX_BYTES));
+                let cut = typed.floor_char_boundary(TERMINAL_WRITE_MAX_BYTES);
                 let rest = typed.split_off(cut);
                 let is_done = rest.is_empty();
                 (PaneWrite::Keys(mem::replace(typed, rest)), is_done)
@@ -602,6 +657,7 @@ impl QueuedText {
     fn into_unsent(self) -> PaneWrite {
         match self {
             Self::Keys(typed) => PaneWrite::Keys(typed),
+            Self::Signal { key, .. } => PaneWrite::Keys(char::from(key).to_string()),
             Self::Paste {
                 mut text,
                 sent,
@@ -648,12 +704,7 @@ impl Pane {
             .unanswered
             .remove(&sequence)
             .expect("each sent write is answered once");
-        let is_kept = !sent.is_finished
-            && matches!(
-                failure,
-                Some(ClientError::Remote(refusal))
-                    if refusal.is_refusal(RefusalCode::TerminalOutputSubscriptionNotFound)
-            );
+        let is_kept = !sent.is_finished && subscription_ended(failure);
         if is_kept {
             sent.refused.insert(sequence, write);
         }
@@ -698,6 +749,11 @@ impl Pane {
             ),
         }
     }
+}
+
+fn subscription_ended(failure: Option<&ClientError>) -> bool {
+    matches!(failure, Some(ClientError::Remote(refusal))
+        if refusal.is_refusal(RefusalCode::TerminalOutputSubscriptionNotFound))
 }
 
 /// A paste's id, minted once where the paste is cut into parts.

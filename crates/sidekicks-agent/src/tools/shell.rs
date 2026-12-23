@@ -35,13 +35,14 @@ pub const TOOLS: [AgentTool; 3] = [
                 and for a server, a watcher or anything meant to keep running until someone stops it.",
             body: "{\"terminal_id\": \"t-2\", \"command\": \"pnpm dev\"}\n\n\
                 The command runs in that shell as if the person typed it, so it changes the shell: \
-                a cd, an export or an alias holds for the next command. Pick the shell with \
+                a cd, an export or an alias holds for the next command. When sandboxed use your \
+                native command tool instead. Pick the shell with \
                 shell_list. When the session has none open, leave terminal_id out and one is \
                 opened for the command, as the person would open it. The call waits up to 120 \
                 seconds. A command still running then answers with its output so far and its \
                 command_id, and shell_wait waits on it again.",
         },
-        CallbackToolGate::Level,
+        CallbackToolGate::SharedShell,
     ),
     AgentTool::of::<ShellWaitArguments>(
         ToolDescription {
@@ -73,6 +74,22 @@ pub struct ShellRunArguments {
         To run several commands, join them with ; or &&, or pass them to bash -c."
     )]
     pub command: NonEmptyText,
+}
+
+impl ShellRunArguments {
+    /// Prevent an embedded return, interrupt or cursor key from changing the approved line.
+    pub fn validate_line(&self) -> Result<(), &'static str> {
+        let text = self.command.as_str();
+        if text.contains(['\n', '\r']) {
+            return Err(
+                "Not run: the command has a line break, and the shell would run each line as its own command. Join the lines with ; or &&, or pass them to bash -c.",
+            );
+        }
+        if text.chars().any(char::is_control) {
+            return Err("Not run: use one line of text without terminal control keys.");
+        }
+        Ok(())
+    }
 }
 
 /// The command to wait on in this session.

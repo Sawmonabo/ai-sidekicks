@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_std::output_tail::OutputTail;
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
@@ -78,7 +79,14 @@ impl CloudTerminal {
             let process_id = stream.read_reply().await.map_err(internal)?;
             let terminal = self
                 .terminals
-                .attach(stream, ROWS, COLUMNS, |_| NoListener, KeepAllOutput)
+                .attach(
+                    stream,
+                    PathRules::Posix,
+                    ROWS,
+                    COLUMNS,
+                    |_| NoListener,
+                    KeepAllOutput,
+                )
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
             (terminal, process_id)
         } else {

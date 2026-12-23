@@ -6,8 +6,10 @@
 //! integration, is ordinary output.
 
 use std::mem;
+use std::path::PathBuf;
 
 use memchr::memchr;
+use sidekicks_platforms::shell_prompt_folder;
 
 const ESCAPE: u8 = 0x1b;
 const BELL: u8 = 0x07;
@@ -16,6 +18,10 @@ const BACKSLASH: u8 = b'\\';
 const MARK_INTRODUCER: &[u8] = b"\x1b]133;";
 /// The named option each of the daemon's marks carries the shell's nonce in, with its `;` and `=`.
 const NONCE_OPTION: &[u8] = b";nonce=";
+const FOLDER_OPTION: &[u8] = b";cwd=";
+// A UTF-16 path of 32,767 code units takes at most three UTF-8 bytes and four base64
+// characters per unit. Only a prompt already carrying this shell's nonce gets this allowance.
+const LONGEST_ENCODED_FOLDER: usize = 32_767 * 4;
 /// The string terminator, `ESC \`, the longer of the two terminators a mark may end with.
 const STRING_TERMINATOR_LENGTH: usize = 2;
 /// The longest exit code a shell reports: a signed 32-bit integer.
@@ -71,6 +77,7 @@ pub(crate) struct ShellMarkReader {
     longest_mark_length: usize,
     /// The start of a mark the last read ended inside.
     held: Vec<u8>,
+    prompt_folder: Option<PathBuf>,
 }
 
 impl ShellMarkReader {
@@ -86,7 +93,13 @@ impl ShellMarkReader {
             nonce: nonce.as_bytes().into(),
             longest_mark_length,
             held: Vec::new(),
+            prompt_folder: None,
         }
+    }
+
+    /// The last location a prompt reported since the previous take.
+    pub(crate) fn take_prompt_folder(&mut self) -> Option<PathBuf> {
+        self.prompt_folder.take()
     }
 
     /// Appends to `kept` what stays of `chunk`, after any prefix the previous read held, with this
@@ -138,7 +151,7 @@ impl ShellMarkReader {
 
     /// Whether the bytes from `start`, an escape, are one of this shell's marks, the start of one
     /// the input ends inside, or neither. Holding stops at the longest mark's length.
-    fn match_at(&self, input: &[u8], start: usize) -> MarkMatch {
+    fn match_at(&mut self, input: &[u8], start: usize) -> MarkMatch {
         for (index, &expected) in MARK_INTRODUCER.iter().enumerate() {
             match input.get(start + index) {
                 None => return MarkMatch::Incomplete,
@@ -147,8 +160,13 @@ impl ShellMarkReader {
             }
         }
         let body_start = start + MARK_INTRODUCER.len();
+        let limit = if self.folder_option(&input[body_start..]).is_some() {
+            self.longest_mark_length + LONGEST_ENCODED_FOLDER
+        } else {
+            self.longest_mark_length
+        };
         let mut index = body_start;
-        while index - start < self.longest_mark_length {
+        while index - start < limit {
             let Some(&byte) = input.get(index) else {
                 return MarkMatch::Incomplete;
             };
@@ -169,10 +187,24 @@ impl ShellMarkReader {
         MarkMatch::NotAMark
     }
 
-    /// The mark whose body is `body`, ending just before `end`, when it is this shell's: `A`, `C`
-    /// or `D` with an optional exit code of up to ten digits, then the nonce option holding
-    /// exactly this shell's nonce.
-    fn mark_from(&self, body: &[u8], end: usize) -> MarkMatch {
+    fn folder_option<'a>(&self, body: &'a [u8]) -> Option<&'a [u8]> {
+        body.strip_prefix(b"A")?
+            .strip_prefix(NONCE_OPTION)?
+            .strip_prefix(&*self.nonce)?
+            .strip_prefix(FOLDER_OPTION)
+    }
+
+    fn mark_from(&mut self, body: &[u8], end: usize) -> MarkMatch {
+        if let Some(encoded) = self.folder_option(body) {
+            let Some(folder) = shell_prompt_folder(encoded) else {
+                return MarkMatch::NotAMark;
+            };
+            self.prompt_folder = Some(folder);
+            return MarkMatch::Mark {
+                kind: MarkKind::Prompt,
+                end,
+            };
+        }
         let (kind, rest) = match body.split_first() {
             Some((b'A', rest)) => (MarkKind::Prompt, rest),
             Some((b'C', rest)) => (MarkKind::CommandStart, rest),

@@ -95,9 +95,8 @@ impl WallClock for WallClockTimer {
     }
 }
 
-// `instant` as a `FILETIME` count, rounded up so the timer never fires before it; an instant before
-// 1970 reads as 1970, which is past, and one past the count's range as its last, which never comes.
-fn file_time(instant: SystemTime) -> i64 {
+/// A Windows file time rounded up to the next 100 ns tick, clamped from 1970 to the last tick.
+pub(crate) fn file_time(instant: SystemTime) -> i64 {
     let since_epoch = instant.duration_since(UNIX_EPOCH).unwrap_or_default();
     let intervals = since_epoch.as_nanos().div_ceil(NANOSECONDS_PER_INTERVAL);
     i64::try_from(intervals)

@@ -4,9 +4,12 @@
 
 use std::io::{self, ErrorKind};
 
+use windows_sys::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
+
 use crate::input_wait::{InputTerminal, InputWaitReading};
 use crate::spawner::Spawner;
 use crate::terminal::ConsoleReading;
+use crate::windows::pinned_process::{PinnedProcess, pin_child_process};
 use crate::windows::terminal::{ConsoleAttachment, console_process_ids, is_console_echo_off};
 
 mod command;
@@ -39,21 +42,23 @@ pub(crate) fn read_console_input_mode(pid: u32) -> io::Result<ConsoleInputMode> 
 /// Reads a command's input mode and pending reads on its own Windows console. Only call in a
 /// dedicated helper process which the wrapper can stop if a native console call blocks.
 pub(crate) fn read_console_input_wait(pid: u32) -> io::Result<ConsoleInputObservation> {
-    read_wait(pid, false)
+    read_wait(pid, None)
 }
 
-/// Reads the shell's console, excluding its own editor's persistent input thread.
-pub(crate) fn read_shell_input_wait(pid: u32) -> io::Result<ConsoleInputObservation> {
-    read_wait(pid, true)
+/// Reads only this line's console programs, including the shell for a built-in input prompt.
+pub(crate) fn read_shell_input_wait(pid: u32, started: u64) -> io::Result<ConsoleInputObservation> {
+    read_wait(pid, Some(started))
 }
 
-fn read_wait(pid: u32, exclude_shell: bool) -> io::Result<ConsoleInputObservation> {
+fn read_wait(pid: u32, started: Option<u64>) -> io::Result<ConsoleInputObservation> {
     read_owned_console(pid, |command| {
         let mode = read_mode()?;
         let wait = (|| {
             let members = command.pin_members(console_process_ids(None)?)?;
-            let readers = if exclude_shell {
-                &members[1..]
+            let foreground;
+            let readers = if let Some(started) = started {
+                foreground = command.shell_members(&members, started)?;
+                &foreground[..]
             } else {
                 &members[..]
             };
@@ -62,6 +67,49 @@ fn read_wait(pid: u32, exclude_shell: bool) -> io::Result<ConsoleInputObservatio
             Ok(waiting)
         })();
         Ok(ConsoleInputObservation { mode, wait })
+    })
+}
+
+/// Saves the command's live console processes before interrupting it. The helper retains their
+/// handles across the grace period, so a later command cannot inherit an escalation.
+pub(crate) fn interrupt_shell(pid: u32, started: u64) -> io::Result<Vec<PinnedProcess>> {
+    read_owned_console(pid, |command| {
+        let members = command.pin_members(console_process_ids(None)?)?;
+        let foreground = command.shell_members(&members, started)?;
+        for member in &foreground {
+            command.check_access(member)?;
+        }
+        let programs = foreground[1..].to_vec();
+        command::OwnedCommand::check_members(&members, &console_process_ids(None)?)?;
+        // Windows broadcasts Ctrl+C even to other console groups. If a previous command
+        // still has programs attached, only the targeted escalation can safely reach this one.
+        if foreground.len() + 1 == members.len() {
+            // SAFETY: the helper is attached to the verified command's console and ignores
+            // its own event. Both arguments are plain values.
+            if unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if programs.is_empty() {
+            return Err(io::Error::other(
+                "a console interrupt would reach a background program",
+            ));
+        }
+        Ok(programs)
+    })
+}
+
+/// Ends only programs pinned at the interrupt that still belong to this console.
+pub(crate) fn kill_shell_programs(pid: u32, programs: &[PinnedProcess]) -> io::Result<()> {
+    read_owned_console(pid, |command| {
+        let attached = console_process_ids(None)?;
+        for program in programs.iter().rev() {
+            if attached.contains(&program.id()) && program.record()?.is_some() {
+                command.check_access(program)?;
+                // The inspection handle prevents reuse while opening for termination.
+                pin_child_process(program.id())?.kill()?;
+            }
+        }
+        Ok(())
     })
 }
 

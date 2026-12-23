@@ -15,6 +15,7 @@ use sidekicks_contracts::command::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
+use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::NullPayload;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -173,11 +174,13 @@ pub(crate) fn register_command_methods(
         .boxed()
     })?;
     let write_sources = Arc::clone(sources);
-    registry.register::<AgentCommandWrite, _>(move |request, _context: HandlerContext| {
+    registry.register::<AgentCommandWrite, _>(move |request, context: HandlerContext| {
         let sources = Arc::clone(&write_sources);
         async move {
             let (_, driver) = sources.session_driver(request.session_id).await?;
             let input = CommandInput {
+                device_id: context.calling_device(AgentCommandWrite::DESCRIPTOR.method)?,
+                transport_id: context.transport_id,
                 text: request.text.map(|text| text.as_str().to_owned()),
                 is_end_of_input: request.end_of_input == Some(true),
             };

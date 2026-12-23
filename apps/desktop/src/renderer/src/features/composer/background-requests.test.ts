@@ -55,6 +55,7 @@ function commandRunning(
     startedAt: "2026-11-09T10:00:00.000Z" as RunningCommand["startedAt"],
     waitingInForeground: true,
     canMoveToBackground,
+    outputHeld: canMoveToBackground,
     acceptsInput: false,
     waitingForInput: false,
     echoOff: false,

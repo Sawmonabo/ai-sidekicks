@@ -209,6 +209,19 @@ fn admit_write(
             *output_subscription_id,
             ShellWriteInput::Keys(data.clone()),
         ),
+        TerminalWriteRequest::Interrupt {
+            session_id,
+            terminal_id,
+            output_subscription_id,
+            key,
+        } => (
+            session_id,
+            terminal_id,
+            *output_subscription_id,
+            ShellWriteInput::Interrupt(
+                u8::try_from(key.get()).expect("an ASCII key fits one byte"),
+            ),
+        ),
         TerminalWriteRequest::Paste {
             session_id,
             terminal_id,

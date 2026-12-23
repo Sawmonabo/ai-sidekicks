@@ -5,9 +5,11 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
+use tokio::time::Instant;
 
-use super::{CommandInput, RowEnd, RowState, RunningCommandSets};
+use super::{CommandInput, CommandRow, RowEnd, RowState, RunningCommandSets};
 use crate::command::waiting_checks::{WaitingState, is_marked_waiting};
 use crate::port::running_command_publisher::CommandStart;
 
@@ -16,27 +18,90 @@ pub trait ShellCommandControl: Send + Sync {
     /// Sends a stop to the command's foreground job. Fails if the terminal refuses it.
     fn stop(self: Arc<Self>) -> BoxFuture<'static, Result<(), HandlerError>>;
     /// Hands input to the job while it is still running. Fails if the job ended.
-    fn write(&self, input: CommandInput) -> BoxFuture<'_, Result<(), HandlerError>>;
+    fn write(self: Arc<Self>, input: CommandInput) -> BoxFuture<'static, Result<(), HandlerError>>;
     /// Returns the running command's handle to the waiting agent.
     fn background(&self);
 }
 
+/// The shell's Stop target from reservation through the end mark.
+pub(super) struct ShellJob {
+    /// The command held until its ending is collected.
+    pub(super) control: Arc<dyn ShellCommandControl>,
+    phase: Phase,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Pending,
+    Submitted,
+    Started,
+}
+
+impl ShellJob {
+    /// Whether Stop can still cancel the line before submission.
+    pub(super) fn is_pending(&self) -> bool {
+        self.phase == Phase::Pending
+    }
+
+    /// Whether the shell has reported the start mark for this command.
+    pub(super) fn is_started(&self) -> bool {
+        self.phase == Phase::Started
+    }
+}
+
 impl RunningCommandSets {
-    /// Begins the command at its shell's start mark, with actions sent to that shell.
-    pub fn shell_started(&self, start: CommandStart, control: Arc<dyn ShellCommandControl>) {
+    /// Registers Stop before the terminal announces the lease. The row stays out of the
+    /// subscription until the shell marks the start. Returns false for a duplicate command.
+    pub fn reserve_shell(
+        &self,
+        start: CommandStart,
+        control: Arc<dyn ShellCommandControl>,
+    ) -> bool {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
-        let state = if start.is_backgrounded {
-            RowState::Background
-        } else {
-            RowState::Foreground
+        if commands.row(&start.command_id).is_some() {
+            return false;
+        }
+        let mut row = CommandRow::new(start, RowState::Foreground);
+        row.shell = Some(ShellJob {
+            control,
+            phase: Phase::Pending,
+        });
+        commands.rows.push(row);
+        true
+    }
+
+    /// Commits the line to the terminal under the same lock as Stop. A canceled command
+    /// never reaches the shell.
+    pub fn submit_shell(&self, session: SessionId, command: &CommandId) -> bool {
+        let mut sessions = self.lock();
+        let Some(row) = sessions
+            .get_mut(&session)
+            .and_then(|commands| commands.row_mut(command))
+        else {
+            return false;
         };
-        Self::add_row(commands, start, state);
-        let row = commands.rows.last_mut().expect("the command was added");
-        row.shell = Some(control);
-        row.facts.waiting = Some(WaitingState {
-            is_waiting: false,
-            is_echo_off: true,
+        if matches!(row.state, RowState::Stopping { .. }) {
+            return false;
+        }
+        let Some(job) = row.shell.as_mut().filter(|job| job.is_pending()) else {
+            return false;
+        };
+        job.phase = Phase::Submitted;
+        true
+    }
+
+    /// Publishes a reserved command at the shell's start mark, preserving an in-flight stop.
+    pub fn shell_started(&self, session: SessionId, command: &CommandId) {
+        self.update_row(session, command, |row| {
+            let Some(job) = &mut row.shell else { return };
+            job.phase = Phase::Started;
+            row.start.started_at = WireInstant::now();
+            row.started = Instant::now();
+            row.facts.waiting = Some(WaitingState {
+                is_waiting: false,
+                is_echo_off: true,
+            });
         });
     }
 
@@ -97,7 +162,12 @@ impl RunningCommandSets {
             return false;
         };
         let stopped = matches!(commands.rows[index].state, RowState::Stopping { .. });
-        self.end_row(commands, index, RowEnd::Shell(code, output));
+        if stopped || commands.rows[index].is_started() {
+            self.end_row(commands, index, RowEnd::Shell(code, output));
+        } else {
+            // An unstarted line has no command ending or output to append.
+            commands.rows.remove(index);
+        }
         stopped
     }
 }

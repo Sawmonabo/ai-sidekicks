@@ -70,6 +70,11 @@ pub fn default_shell() -> PathBuf {
     PathBuf::from(DEFAULT_SHELL)
 }
 
+/// The shell's own startup files install its hooks on these systems.
+pub fn shell_integration_arguments(_program: &str) -> Option<&'static [&'static str]> {
+    None
+}
+
 /// Arms the process to end with the daemon `daemon_pid`, checks the daemon is still its parent and
 /// clears the huge-page switch the daemon set for itself. Async-signal-safe and allocation-free, so
 /// a `Command`'s `pre_exec` calls it. Fails with `ESRCH` when the daemon is no longer the parent,

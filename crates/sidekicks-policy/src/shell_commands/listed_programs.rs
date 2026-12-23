@@ -142,6 +142,20 @@ pub(crate) fn folded_program_name(name: &str) -> String {
     }
 }
 
+/// A direct removal in a login shell bypasses the provider's own command prompt.
+pub(super) fn removes_files<W: WordText>(
+    program: W,
+    mut arguments: impl Iterator<Item = W>,
+) -> bool {
+    let name: String = program.chars().collect();
+    let name = folded_program_name(name.rsplit(['/', '\\']).next().unwrap_or_default());
+    match listed_program(name.as_str()) {
+        Some(ListedProgram::FileRemover) => true,
+        Some(ListedProgram::Find) => arguments.any(|word| word.is("-delete") || word.is("-rm")),
+        _ => false,
+    }
+}
+
 // Whether `name`, folded, is a listed name folded or an interpreter's versioned one.
 fn is_listed_when_folded(name: &str) -> bool {
     let folded = folded_program_name(name);
@@ -669,6 +683,13 @@ const LISTED_PROGRAMS: &[(&str, ListedProgram)] = &[
     ("nawk", ListedProgram::Interpreter),
     ("git", ListedProgram::Git),
     ("rm", ListedProgram::FileRemover),
+    ("rmdir", ListedProgram::FileRemover),
+    ("unlink", ListedProgram::FileRemover),
+    ("del", ListedProgram::FileRemover),
+    ("erase", ListedProgram::FileRemover),
+    ("rd", ListedProgram::FileRemover),
+    ("remove-item", ListedProgram::FileRemover),
+    ("ri", ListedProgram::FileRemover),
     ("npm", ListedProgram::ScriptRunner),
     ("pnpm", ListedProgram::ScriptRunner),
     ("yarn", ListedProgram::ScriptRunner),

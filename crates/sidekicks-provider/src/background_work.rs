@@ -74,12 +74,44 @@ pub fn refuse_shell_command(
     reader: &mut ShellLineReader,
     reading: &ShellLineReading,
 ) -> Option<&'static str> {
+    inspect_lines(forms, denied_programs, reader, reading, |_| {})
+}
+
+/// Inspect nested shell commands too. An unresolved program cannot be cleared for
+/// unattended execution in the person's terminal.
+pub fn check_shared_shell_line(
+    forms: &BackgroundWorkForms,
+    reader: &mut ShellLineReader,
+    reading: &ShellLineReading,
+) -> Result<bool, &'static str> {
+    let mut needs_confirmation = false;
+    let refusal = inspect_lines(forms, &[], reader, reading, |line| {
+        needs_confirmation |= !line.is_whole()
+            || line
+                .commands()
+                .any(|command| command.is_program_undecided() || command.removes_files());
+    });
+    match refusal {
+        Some(reason) => Err(reason),
+        None => Ok(needs_confirmation),
+    }
+}
+
+fn inspect_lines(
+    forms: &BackgroundWorkForms,
+    denied_programs: &[(&str, &'static str)],
+    reader: &mut ShellLineReader,
+    reading: &ShellLineReading,
+    mut inspect: impl FnMut(&ShellLineReading),
+) -> Option<&'static str> {
+    inspect(reading);
     // The strings still to judge, so a nesting depth costs a list entry and never a stack frame.
     let mut rereads: Vec<Arc<ShellLineReading>> = Vec::new();
     if let Some(refusal) = refusal_in(forms, denied_programs, reader, reading, &mut rereads) {
         return Some(refusal);
     }
     while let Some(reread) = rereads.pop() {
+        inspect(&reread);
         if let Some(refusal) = refusal_in(forms, denied_programs, reader, &reread, &mut rereads) {
             return Some(refusal);
         }

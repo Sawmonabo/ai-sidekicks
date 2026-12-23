@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -25,6 +25,7 @@ use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
 };
 use tokio::sync::{SetOnce, SetOnceError};
+use tokio_util::sync::CancellationToken;
 
 /// The reference every run's posture carries; it names the daemon's one curated credential list.
 pub const CURATED_CREDENTIAL_POLICY_REF: &str = "curated-credentials";
@@ -68,6 +69,72 @@ pub struct ResolvedCredentialPolicy {
     pub deny_env_vars: &'static [&'static str],
 }
 
+/// Authority for one command in an ordinary login shell. Only an explicit grant can
+/// authorize execution below YOLO, and no grant can turn a login shell into a sandbox.
+#[derive(Clone)]
+pub struct SharedShellAccess {
+    revoked: CancellationToken,
+    service: Arc<ExecutionPostureService>,
+    run: RunId,
+    level: PermissionLevel,
+}
+
+impl SharedShellAccess {
+    /// A waiting command must ask again after its run changes permissions or ends.
+    pub const REFUSAL: &str = "The run no longer has permission to write to this terminal.";
+
+    /// Bind approval to the run before opening a terminal or taking its lease.
+    pub fn new(
+        service: Arc<ExecutionPostureService>,
+        run: RunId,
+        basis: crate::callback_tools::host::CallbackToolApprovalBasis,
+    ) -> Option<Self> {
+        use crate::callback_tools::host::CallbackToolApprovalBasis;
+        let (level, revoked) = {
+            let mut postures = service.postures();
+            let live = postures.by_run.get_mut(&run)?;
+            (
+                live.posture.permission_level(),
+                live.shell_access
+                    .get_or_insert_with(CancellationToken::new)
+                    .clone(),
+            )
+        };
+        match (level, basis) {
+            (PermissionLevel::Sandboxed, _)
+            | (
+                _,
+                CallbackToolApprovalBasis::UserRefusal | CallbackToolApprovalBasis::RememberedRule,
+            ) => None,
+            (PermissionLevel::Yolo, _) | (_, CallbackToolApprovalBasis::UserGrant) => Some(Self {
+                service,
+                run,
+                level,
+                revoked,
+            }),
+            (_, CallbackToolApprovalBasis::Policy) => None,
+        }
+    }
+
+    /// Whether only a terminal contained by this run's provider may receive this command.
+    pub fn is_sandboxed(&self) -> bool {
+        self.level == PermissionLevel::Sandboxed
+    }
+
+    /// Wake a private terminal owner even if permissions changed back before the next check.
+    pub async fn revoked(&self) {
+        self.revoked.cancelled().await;
+    }
+
+    /// Serialize the synchronous admission point with permission changes and run teardown.
+    pub fn admit<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
+        let live = self.service.postures();
+        (!self.revoked.is_cancelled()
+            && live.by_run.get(&self.run)?.posture.permission_level() == self.level)
+            .then(submit)
+    }
+}
+
 /// Checks and resolves every run's posture as a run setup gate, keeps the resolved posture for the
 /// run's `agent.run.running` stamp until the run ends, follows a session's level move onto its
 /// runs, and resolves the curated credential list.
@@ -99,8 +166,23 @@ struct ResolvedPostures {
 }
 
 struct LiveRunPosture {
+    shell_access: Option<CancellationToken>,
     follows_session: Option<SessionId>,
     posture: ExecutionPosture,
+}
+
+impl LiveRunPosture {
+    fn revoke_shell_access(&mut self) {
+        if let Some(token) = self.shell_access.take() {
+            token.cancel();
+        }
+    }
+}
+
+impl Drop for LiveRunPosture {
+    fn drop(&mut self) {
+        self.revoke_shell_access();
+    }
 }
 
 /// Why a posture was refused; the run or the level move it belongs to is refused, never carried on
@@ -349,7 +431,10 @@ impl ExecutionPostureService {
         let mut postures = self.postures();
         for live in postures.by_run.values_mut() {
             if live.follows_session == Some(*session_id) {
-                live.posture = resolved.clone();
+                if live.posture != resolved {
+                    live.revoke_shell_access();
+                    live.posture = resolved.clone();
+                }
             }
         }
         postures.moved_by_session.insert(*session_id, resolved);
@@ -424,6 +509,7 @@ impl RunSetupGate for ExecutionPostureService {
                 self.postures().by_run.insert(
                     context.run_id,
                     LiveRunPosture {
+                        shell_access: None,
                         follows_session: None,
                         posture,
                     },
@@ -462,6 +548,7 @@ impl RunSetupGate for ExecutionPostureService {
                 postures.by_run.insert(
                     context.run_id,
                     LiveRunPosture {
+                        shell_access: None,
                         follows_session: Some(context.session_id),
                         posture: resolved,
                     },

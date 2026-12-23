@@ -12,7 +12,7 @@ use sidekicks_std::error_description::describe_error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
-use crate::foreground::{Job, JobAnswer};
+use crate::foreground::{Job, JobAnswer, ShellConsole};
 use crate::raw::NoListener;
 use crate::{
     PasteCut, PastePart, SpawnedTerminal, TerminalError, TerminalEvent, TerminalExit,
@@ -34,7 +34,8 @@ pub(crate) enum Command {
     Cut(u8),
     Pause(bool),
     Signal(TerminalSignal),
-    Job(Job),
+    Job(u64, Job),
+    Release(u64),
     Close,
 }
 
@@ -127,6 +128,7 @@ async fn read_commands(
 ) -> io::Result<()> {
     // A full input queue must still admit interrupt keys, paste cuts and resizes.
     let mut pending = FuturesUnordered::new();
+    let mut active: Option<(u64, Arc<ShellConsole>)> = None;
     loop {
         // A completed write may overtake a partly read frame. Keep that read alive.
         let (id, command) = {
@@ -149,6 +151,28 @@ async fn read_commands(
                 .map_err(io::Error::other)?;
             return Ok(());
         }
+        // The owner may release a command after the shell has already accepted another.
+        // A delayed check or escalation must never attach to that later command.
+        if let Command::Release(previous) = command {
+            if active
+                .as_ref()
+                .is_some_and(|(current, _)| *current == previous)
+            {
+                active = None;
+            }
+            continue;
+        }
+        let console = if let Command::Job(number, ref job) = command {
+            if matches!(job, Job::Agent) {
+                active = Some((number, Arc::new(ShellConsole::default())));
+            }
+            active
+                .as_ref()
+                .filter(|(current, _)| *current == number)
+                .map(|(_, console)| Arc::clone(console))
+        } else {
+            None
+        };
         let bytes = if let Command::Write { length, .. } = &command {
             if *length > sidekicks_platforms::wsl::MAX_FRAME_BYTES {
                 return Err(io::Error::new(
@@ -162,7 +186,7 @@ async fn read_commands(
         } else {
             Bytes::new()
         };
-        pending.push(apply(terminals, handle, id, command, bytes));
+        pending.push(apply(terminals, handle, id, command, bytes, console));
     }
 }
 
@@ -172,12 +196,19 @@ async fn apply(
     id: u64,
     command: Command,
     bytes: Bytes,
+    console: Option<Arc<ShellConsole>>,
 ) -> Report {
     let result = async {
         match command {
-            Command::Job(job) => {
+            Command::Job(_, job) => {
+                let Some(console) = console else {
+                    return Ok(Report::Job(
+                        id,
+                        Err("the shell command has ended".to_owned()),
+                    ));
+                };
                 let result = terminals
-                    .job(handle, job, &sidekicks_platforms::ShellConsole::default())
+                    .job(handle, job, &console)
                     .await
                     .map_err(|error| describe_error(&error));
                 return Ok(Report::Job(id, result));
@@ -209,7 +240,7 @@ async fn apply(
             Command::Resize { rows, columns } => terminals.resize(handle, rows, columns).await?,
             Command::Pause(true) => terminals.pause(handle)?,
             Command::Pause(false) => terminals.resume(handle)?,
-            Command::Close => {}
+            Command::Release(_) | Command::Close => {}
         }
         Ok::<_, TerminalError>(Report::Answer(id, Ok(None)))
     }

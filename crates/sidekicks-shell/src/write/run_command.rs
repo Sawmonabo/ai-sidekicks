@@ -5,8 +5,6 @@
 //! next prompt mark or its exit does, and the shell goes back to whoever held it before. One task
 //! runs every step, so a caller that stops waiting leaves no hold and no window behind.
 
-use crate::command::ShellCommand;
-use sidekicks_std::mutex_lock::lock;
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
@@ -24,10 +22,12 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId, CommandWindowOpenError, CommandWindowStart,
 };
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
+use crate::command::ShellCommand;
 use crate::control_lease::{ShellControlLease, ShellLeaseRun};
 use crate::output::stream::ShellOutputEnd;
 use crate::record::{ShellMarkState, ShellMarksSeen};
@@ -161,9 +161,18 @@ async fn run_command(
     if marks.reserved.swap(true, Ordering::AcqRel) {
         return answer_start(start, Ok(ShellRunStart::Busy));
     }
-    let _reservation = Reservation(&marks);
+    let mut reservation = Reservation {
+        marks: &marks,
+        command: None,
+    };
     if marks.subscribe().borrow().is_running {
         return answer_start(start, Ok(ShellRunStart::Busy));
+    }
+    if let Some(command) = &tracking {
+        if !command.reserve() {
+            return answer_start(start, Ok(ShellRunStart::Busy));
+        }
+        reservation.command = Some(command);
     }
     let run = ShellLeaseRun {
         run_id: request.run_id,
@@ -199,9 +208,19 @@ async fn run_command(
         let mut seen = marks.subscribe();
         let at_write = *seen.borrow_and_update();
         let write = match prepared.and_then(|()| {
-            *lock(&marks.command) = tracking.clone();
+            let pending = tracking.clone();
+            let reports = Arc::clone(&marks);
             input
-                .admit_run_write(run.clone(), format!("{}\r", request.command))
+                .admit_run_write(run.clone(), format!("{}\r", request.command), move || {
+                    if let Some(command) = pending {
+                        command
+                            .access
+                            .admit(|| command.begin_write())
+                            .ok_or(HandlerError::Canceled)??;
+                        *lock(&reports.command) = Some(command);
+                    }
+                    Ok(())
+                })
                 .map_err(HandlerError::from)
         }) {
             Ok(admitted) => admitted.answered().await.map(|_answered| ()),
@@ -212,8 +231,14 @@ async fn run_command(
                 capture.close_window(window, CommandWindowEnd::Unrun).await;
             }
             hand_back(&lease, &run, &request).await;
-            end.send_replace(Some(ShellCommandEnd::NotStarted));
-            return answer_written(written, Err(error));
+            let stopped = if let Some(command) = &tracking {
+                command.finish(ShellCommandEnd::NotStarted)
+            } else {
+                end.send_replace(Some(ShellCommandEnd::NotStarted));
+                false
+            };
+            // The caller collects the person's stop from the same answer as a running job's.
+            return answer_written(written, if stopped { Ok(()) } else { Err(error) });
         }
         answer_written(written, Ok(()));
         let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -228,7 +253,7 @@ async fn run_command(
             () = tokio::time::sleep_until(start_deadline) => true,
         };
         if did_not_start {
-            let cleared = match input.admit_run_write(run.clone(), "\x03".to_owned()) {
+            let cleared = match input.admit_run_write(run.clone(), "\x03".to_owned(), || Ok(())) {
                 Ok(write) => write.answered().await,
                 Err(error) => Err(error.into()),
             };
@@ -282,12 +307,21 @@ async fn run_command(
     }
 }
 
-struct Reservation<'shell>(&'shell ShellMarkState);
+struct Reservation<'shell> {
+    marks: &'shell ShellMarkState,
+    command: Option<&'shell ShellCommand>,
+}
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.command) = None;
-        self.0.reserved.store(false, Ordering::Release);
+        *lock(&self.marks.command) = None;
+        if let Some(command) = self
+            .command
+            .filter(|command| command.ended.borrow().is_none())
+        {
+            command.finish(ShellCommandEnd::NotStarted);
+        }
+        self.marks.reserved.store(false, Ordering::Release);
     }
 }
 

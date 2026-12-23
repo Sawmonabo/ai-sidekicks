@@ -142,6 +142,7 @@ mod tests {
         fn execute(
             &self,
             _invocation: CallbackToolInvocation,
+            _basis: crate::callback_tools::host::CallbackToolApprovalBasis,
         ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
             async {
                 Ok(CallbackToolResult::Completed {

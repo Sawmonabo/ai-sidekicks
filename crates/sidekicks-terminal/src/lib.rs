@@ -41,6 +41,7 @@ mod scrollback;
 pub mod wsl;
 
 pub use exit::TerminalExit;
+pub use foreground::ShellConsole;
 pub use input::answers::{ANSWER_BYTES_LIMIT, TerminalAnswers};
 pub use input::queue::{PASTE_END_MARK, PasteCut, PastePart, TerminalWriteError};
 pub use kill::KillError;

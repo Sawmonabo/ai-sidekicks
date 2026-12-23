@@ -105,6 +105,7 @@ impl RunningCommandSets {
             process_id: None,
             is_backgrounded: true,
             can_move_to_background: false,
+            holds_output_while_waiting: false,
             accepts_input: false,
         };
         let mut sessions = self.lock();

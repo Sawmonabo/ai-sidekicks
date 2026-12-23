@@ -417,6 +417,7 @@ impl ClaudeCommandTasks {
             process_id: None,
             is_backgrounded,
             can_move_to_background: !is_backgrounded,
+            holds_output_while_waiting: true,
             accepts_input: false,
         };
         self.tasks.insert(
@@ -474,6 +475,7 @@ impl ClaudeCommandTasks {
                     process_id: None,
                     is_backgrounded: true,
                     can_move_to_background: false,
+                    holds_output_while_waiting: true,
                     accepts_input: false,
                 })
             }) else {

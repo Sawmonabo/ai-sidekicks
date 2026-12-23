@@ -78,13 +78,14 @@ pub trait CallbackToolApprovalSeam: Send + Sync {
     ) -> BoxFuture<'a, Result<CallbackToolApprovalOutcome, CallbackToolPortError>>;
 }
 
-/// Runs a call the seam allowed, so it never checks authorization again.
+/// Executes an approved call, retaining whether a person granted it or it ran on policy.
 pub trait CallbackToolExecutor: Send + Sync {
     /// Runs `invocation` and answers it; a completed answer names the session links its call made.
     /// An error when it could not run, which the host answers `failed`.
     fn execute(
         &self,
         invocation: CallbackToolInvocation,
+        basis: CallbackToolApprovalBasis,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>>;
 }
 
@@ -536,7 +537,7 @@ impl CallbackToolHost {
             CallbackToolActivityDisposition::FailedInExecution,
             Some(basis),
         );
-        let result = match self.executor.execute(invocation).await {
+        let result = match self.executor.execute(invocation, basis).await {
             Ok(result) => result,
             Err(error) => CallbackToolResult::Failed {
                 error: Some(error.to_string()),

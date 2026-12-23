@@ -29,7 +29,7 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::attachment::Bytes;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::SafeInt;
+use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::list::{BoundedVec, ListKey, UniqueList};
 use crate::wire::text::{BoundedText, NonEmptyText, branded_text};
 use crate::wire::{NullableSchema, True, nullable};
@@ -376,8 +376,9 @@ pub struct TerminalOutputFrame {
 /// `keys` is typed text. A `paste` is pasted text sent in one or more parts, each under the wire's
 /// message cap, all naming the client-minted `pasteId` and the last one `isLastPart`; when the
 /// program in the shell asked for pasted text to be marked as pasted, the daemon marks the whole
-/// paste once around all its parts. Each pane has one paste open at a time: a part naming a new
-/// `pasteId` closes the pane's earlier paste first. Each write's `data` is at most
+/// paste once around all its parts. Other writes wait for that paste to finish. An interrupt
+/// can pass queued paste text only if the terminal turns it into a signal. Each write's `data`
+/// is at most
 /// `TERMINAL_WRITE_MAX_BYTES` of UTF-8. The daemon answers a write once the shell's write queue
 /// takes it, which it does while the queue holds less than 64 KiB, so typing into a program that
 /// is not reading holds no call open and a paste past the queue's bound is paced by the shell. A
@@ -407,6 +408,17 @@ pub enum TerminalWriteRequest {
         #[schemars(extend("maxUtf8Bytes" = TERMINAL_WRITE_MAX_BYTES))]
         data: String,
     },
+    /// A key sent ahead of queued paste text. Deliver it only if it is a signal key.
+    Interrupt {
+        /// The session.
+        session_id: SessionId,
+        /// The shell.
+        terminal_id: TerminalId,
+        /// The writing pane's output subscription.
+        output_subscription_id: SubscriptionId,
+        /// The key's ASCII byte.
+        key: BoundedInt<0, 127>,
+    },
     /// One part of a paste.
     Paste {
         /// The session.
@@ -424,6 +436,19 @@ pub enum TerminalWriteRequest {
         /// Whether this is the paste's last part.
         is_last_part: bool,
     },
+}
+
+/// Whether the terminal took the write or needs a plain key in its original place.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase")]
+#[garde(allow_unvalidated)]
+pub enum TerminalWriteResponse {
+    /// The terminal took the write, cutting earlier pastes for an interrupt.
+    Accepted,
+    /// The attempted interrupt was a plain key. Send it in order with ordinary keys.
+    InOrder,
 }
 
 /// `terminal.resize`: a shell's new size in character cells. Only a connection holding it sets it;
@@ -544,7 +569,7 @@ methods! {
             mutating: true,
             takes_call_slot: false,
             params: TerminalWriteRequest,
-            result: NullPayload,
+            result: TerminalWriteResponse,
             refusals: [
                 SessionNotFound,
                 TerminalNotFound,
@@ -605,6 +630,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<TerminalOutputChange>(),
         Definition::read::<TerminalOutputFrame>().checked(),
         Definition::read::<TerminalWriteRequest>(),
+        Definition::read::<TerminalWriteResponse>(),
         Definition::read::<TerminalResizeRequest>(),
         Definition::read::<TerminalColors>(),
         Definition::read::<TerminalCellSize>(),

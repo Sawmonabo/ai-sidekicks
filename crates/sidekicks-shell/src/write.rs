@@ -16,8 +16,9 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::method_descriptor::NullPayload;
-use sidekicks_contracts::terminal::{TERMINAL_WRITES_WAITING_LIMIT, TerminalId};
+use sidekicks_contracts::terminal::{
+    TERMINAL_WRITES_WAITING_LIMIT, TerminalId, TerminalWriteResponse,
+};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
@@ -27,6 +28,7 @@ use sidekicks_terminal::{PasteCut, PastePart, TerminalError, TerminalWriteError}
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+use crate::command::ShellCommand;
 use crate::control_lease::{
     ShellConnection, ShellControlLease, ShellLeaseCaller, ShellLeaseRun, ShellWriter,
     WriteAdmission,
@@ -71,6 +73,8 @@ pub struct ShellInputHooks {
 pub enum ShellWriteInput {
     /// Typed text.
     Keys(String),
+    /// A key offered ahead of queued input, to be taken only if it interrupts.
+    Interrupt(u8),
     /// One part of a paste.
     Paste(ShellPastePart),
 }
@@ -94,11 +98,13 @@ pub struct ShellInput {
     pub(crate) hand_over_pause: PausePoint,
 }
 
+type WriteReceipt = BoxFuture<'static, Result<TerminalWriteResponse, TerminalWriteError>>;
+
 /// A write past its admission step, a connection's counted as waiting until its bytes reach the
 /// terminal's write queue, whether or not its call still waits.
 pub struct AdmittedShellWrite {
     terminal_id: TerminalId,
-    admission: WriteAdmission<BoxFuture<'static, Result<(), TerminalWriteError>>>,
+    admission: WriteAdmission<Result<WriteReceipt, HandlerError>>,
     /// For a paste's part, its shell and its paste, so a refusal met in line can say the paste
     /// ended.
     paste_part: Option<(Arc<ShellInput>, ClientUuid)>,
@@ -148,7 +154,7 @@ impl ShellInput {
     ) -> Result<AdmittedShellWrite, DomainError> {
         let paste_id = match &input {
             ShellWriteInput::Paste(part) => Some(part.paste_id.clone()),
-            ShellWriteInput::Keys(_) => None,
+            ShellWriteInput::Keys(_) | ShellWriteInput::Interrupt(_) => None,
         };
         if let Some(paste_id) = &paste_id {
             let pastes = self.lock_pastes();
@@ -165,7 +171,7 @@ impl ShellInput {
         let admission = self
             .lease
             .admit_write(&ShellWriter::Device(caller), move || {
-                shell.hand_over(input, Some(writer), Some(waiting))
+                Ok(shell.hand_over(input, Some(writer), Some(waiting), None))
             })
             .map_err(|refusal| self.refuse_ended_paste(paste_id.as_ref(), refusal))?;
         Ok(AdmittedShellWrite {
@@ -175,16 +181,51 @@ impl ShellInput {
         })
     }
 
+    /// Orders one command-row write with the shell's other input. After the run lets go,
+    /// only the holding connection may write to a held shell. Fails at the connection's
+    /// write limit or with the lease's refusal.
+    pub(crate) fn admit_command_input(
+        self: &Arc<Self>,
+        command: Arc<ShellCommand>,
+        connection: ShellConnection,
+        text: String,
+    ) -> Result<AdmittedShellWrite, DomainError> {
+        let waiting = self.count_waiting(connection.transport_id)?;
+        let writer = ShellWriter::Command {
+            run: ShellLeaseRun {
+                run_id: command.run_id(),
+                command_id: command.id().clone(),
+            },
+            connection,
+        };
+        let shell = Arc::clone(self);
+        let admission = self.lease.admit_write(&writer, move || {
+            Ok(shell.hand_over(
+                ShellWriteInput::Keys(text),
+                None,
+                Some(waiting),
+                Some(command),
+            ))
+        })?;
+        Ok(AdmittedShellWrite {
+            terminal_id: self.terminal_id.clone(),
+            admission,
+            paste_part: None,
+        })
+    }
+
     /// Admits typed `text` for the command in `run` without waiting, in line with every other write;
     /// refuses a run not holding the shell `terminal.control.notHeld`, at once or once in line.
     pub(crate) fn admit_run_write(
         self: &Arc<Self>,
         run: ShellLeaseRun,
         text: String,
+        before_write: impl FnOnce() -> Result<(), HandlerError> + Send + 'static,
     ) -> Result<AdmittedShellWrite, DomainError> {
         let shell = Arc::clone(self);
         let admission = self.lease.admit_write(&ShellWriter::Run(run), move || {
-            shell.hand_over(ShellWriteInput::Keys(text), None, None)
+            before_write()?;
+            Ok(shell.hand_over(ShellWriteInput::Keys(text), None, None, None))
         })?;
         Ok(AdmittedShellWrite {
             terminal_id: self.terminal_id.clone(),
@@ -327,13 +368,27 @@ impl ShellInput {
     /// caller the take; called under the pastes' lock.
     fn queue_released(&self, released: Vec<ReleasedWrite>) {
         for write in released {
-            let taken = self.queue_input(write.input);
-            if write.taken.send(taken).is_err() {
+            let taken = self.queue_write(write.input, write.command.as_deref());
+            if write.taken.send(Some(taken)).is_err() {
                 tracing::debug!(
                     terminal = self.terminal_id.as_str(),
                     "a held shell write's caller stopped waiting for its take"
                 );
             }
+        }
+    }
+
+    // The job may have ended while a change of holder or an open paste held the write.
+    fn queue_write(
+        &self,
+        input: PasteInput,
+        command: Option<&ShellCommand>,
+    ) -> BoxFuture<'static, Result<(), TerminalWriteError>> {
+        match command {
+            Some(command) => command
+                .write_if_live(|| self.queue_input(input))
+                .unwrap_or_else(|| async { Err(TerminalWriteError::Closed) }.boxed()),
+            None => self.queue_input(input),
         }
     }
 
@@ -357,7 +412,8 @@ impl ShellInput {
         input: ShellWriteInput,
         writer: Option<ShellConnection>,
         waiting: Option<WaitingWrite>,
-    ) -> BoxFuture<'static, Result<(), TerminalWriteError>> {
+        command: Option<Arc<ShellCommand>>,
+    ) -> WriteReceipt {
         // Read from the screen before the pastes' lock, which the screen's answers take under its.
         let is_bracketed = matches!(input, ShellWriteInput::Paste(_))
             && (self.hooks.is_bracketed_paste_requested)();
@@ -371,6 +427,7 @@ impl ShellInput {
                 is_bracketed,
                 writer,
                 waiting,
+                command,
                 taken,
             });
             if let Some(key) = key {
@@ -378,7 +435,8 @@ impl ShellInput {
             }
             return async move {
                 match held_take.await {
-                    Ok(taken) => taken.await,
+                    Ok(Some(taken)) => taken.await.map(|()| TerminalWriteResponse::Accepted),
+                    Ok(None) => Ok(TerminalWriteResponse::InOrder),
                     // The shell's input went away with the write still held, as a closed
                     // terminal's would.
                     Err(_input_dropped) => Err(TerminalWriteError::Closed),
@@ -387,14 +445,14 @@ impl ShellInput {
             .boxed();
         }
         let encoded = pastes.encode(input, is_bracketed, writer);
-        let taken = self.queue_input(encoded);
+        let taken = self.queue_write(encoded, command.as_deref());
         let released = pastes.release_held();
         self.queue_released(released);
         async move {
             let answer = taken.await;
             // Counted until the terminal's write queue takes its bytes.
             drop(waiting);
-            answer
+            answer.map(|()| TerminalWriteResponse::Accepted)
         }
         .boxed()
     }
@@ -475,9 +533,9 @@ impl AdmittedShellWrite {
     /// `terminal.paste.interrupted` for one of a paste an interrupt key cut),
     /// `terminal.notFound` once the shell closed, and as a fault when the system refused
     /// the write; a write to a shell whose program has exited goes nowhere and is answered.
-    pub async fn answered(self) -> Result<NullPayload, HandlerError> {
+    pub async fn answered(self) -> Result<TerminalWriteResponse, HandlerError> {
         let taken = match self.admission.admitted().await {
-            Ok(taken) => taken,
+            Ok(taken) => taken?,
             Err(refusal) => {
                 return Err(match &self.paste_part {
                     Some((shell, paste_id)) => shell.refuse_ended_paste(Some(paste_id), refusal),
@@ -487,14 +545,14 @@ impl AdmittedShellWrite {
             }
         };
         match taken.await {
-            Ok(()) => Ok(NullPayload),
+            Ok(response) => Ok(response),
             Err(TerminalWriteError::Closed) => Err(terminal_not_found(&self.terminal_id).into()),
             Err(TerminalWriteError::Ended) => {
                 tracing::debug!(
                     terminal = self.terminal_id.as_str(),
                     "a write came after the shell's program exited, so it goes nowhere"
                 );
-                Ok(NullPayload)
+                Ok(TerminalWriteResponse::Accepted)
             }
             Err(error @ TerminalWriteError::Failed(_)) => Err(HandlerError::Internal(
                 Box::new(error) as Box<dyn Error + Send + Sync>,

@@ -374,8 +374,8 @@ fn fits_command_line(start: &ShellFolderStart) -> bool {
     line.len() + tail_units <= COMMAND_LINE_UNITS
 }
 
-// The program's file name without case and without its `.exe`: `C:\…\PwSh.EXE` reads `pwsh`.
-fn program_name(program: &str) -> String {
+/// The executable name without case or a trailing .exe.
+pub(crate) fn program_name(program: &str) -> String {
     let name = program
         .rsplit(['\\', '/'])
         .next()

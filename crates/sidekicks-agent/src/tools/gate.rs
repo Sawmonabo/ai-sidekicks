@@ -12,6 +12,8 @@ pub enum CallbackToolGate {
     Read,
     /// It acts, gated first by the calling session's level.
     Level,
+    /// It writes an exact command to a shared login shell outside the provider process.
+    SharedShell,
 }
 
 /// Every agent tool's gate by the tool's name, collected from each tool's own declaration; a tool

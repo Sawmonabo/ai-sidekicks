@@ -333,6 +333,7 @@ impl TableShared {
                 let filter = record.marks.mark_filter(&nonce, list);
                 let started = self.deps.terminals.attach(
                     stream,
+                    PathRules::Posix,
                     INITIAL_SHELL_SIZE.rows,
                     INITIAL_SHELL_SIZE.columns,
                     listen,

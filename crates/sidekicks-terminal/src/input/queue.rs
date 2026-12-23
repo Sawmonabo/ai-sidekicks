@@ -55,8 +55,9 @@ pub enum PasteCut {
     Kept,
     /// Every paste write not yet begun was dropped.
     Cut {
-        /// Whether the oldest paste had started, so a bracketed paste still needs its end mark.
-        is_begun: bool,
+        /// Whether the oldest dropped part owes an end mark. With nothing dropped the shell
+        /// knows whether it had an open bracketed paste.
+        needs_end_mark: Option<bool>,
     },
 }
 
@@ -310,7 +311,7 @@ impl WriteQueue {
             }
         }
         PasteCut::Cut {
-            is_begun: oldest_dropped.is_none_or(|part| !part.is_first),
+            needs_end_mark: oldest_dropped.map(|part| !part.is_first && part.is_bracketed),
         }
     }
 

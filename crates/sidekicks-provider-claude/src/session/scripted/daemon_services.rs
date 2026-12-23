@@ -560,6 +560,7 @@ impl CallbackToolExecutor for NoCallbackTools {
     fn execute(
         &self,
         _invocation: CallbackToolInvocation,
+        _basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         async {
             Ok(CallbackToolResult::Completed {

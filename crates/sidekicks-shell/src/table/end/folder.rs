@@ -2,7 +2,8 @@
 //! started is judged by its own working folder: a shell working inside is ended with its tree, and
 //! under a shell outside each process working inside is ended with every process under it, while
 //! the shell lives. A shell whose program the `shell` mode starts as its child, keeping its own
-//! folder, is judged by the folder it was told to start in. A process that left its shell's tree,
+//! folder, is judged by its last reported location or, before then, its starting folder.
+//! A process that left its shell's tree,
 //! as a daemonized server does, is found by the shell's nonce in its environment and judged the
 //! same way, and so is one an ended shell left behind, its nonce kept while a process carries it.
 //! The close holds back the opens of the sessions working in the folder until its hold
@@ -191,8 +192,12 @@ impl ShellTable {
         let roots = shells
             .iter()
             .map(|(shell, process_id)| {
-                let told_folder =
-                    DOES_SHELL_MODE_KEEP_ITS_FOLDER.then(|| shell.start_folder.clone());
+                let told_folder = DOES_SHELL_MODE_KEEP_ITS_FOLDER.then(|| {
+                    shell
+                        .marks
+                        .prompt_folder()
+                        .unwrap_or_else(|| shell.start_folder.clone())
+                });
                 (*process_id, told_folder)
             })
             .collect();
