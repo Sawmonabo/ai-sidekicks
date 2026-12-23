@@ -103,6 +103,7 @@ impl StagedAttachmentStore {
                 .cover(
                     spool.to_path_buf(),
                     size_bytes,
+                    natural_size.ok_or_else(refused)?,
                     content_hash,
                     cover.boxes.into_vec(),
                     Arc::clone(&pipeline.admission),

@@ -10,6 +10,7 @@ use first_page::{FirstPageError, render_first_page};
 mod child;
 mod cover;
 mod first_page;
+mod webp;
 
 pub(crate) use child::DrawnFirstPage;
 pub use child::IngestWorker;

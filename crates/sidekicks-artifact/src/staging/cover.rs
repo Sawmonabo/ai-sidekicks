@@ -101,14 +101,15 @@ impl StagedAttachmentStore {
             .cover(
                 pipeline.payloads.object_path_of(&source),
                 length.get(),
+                size,
                 source.clone(),
                 request.boxes.into_vec(),
                 Arc::clone(&pipeline.admission),
             )
             .await?;
-        let media_type = detect_media_type(&covered.leading_bytes)
-            .expect("the worker's output was checked as a picture")
-            .media_type();
+        let format = detect_media_type(&covered.leading_bytes)
+            .expect("the worker's output was checked as a picture");
+        let media_type = format.media_type();
         if let Some(sentence) =
             limit.and_then(|limit| (limit.refusal)(media_type, covered.size_bytes.get()))
         {

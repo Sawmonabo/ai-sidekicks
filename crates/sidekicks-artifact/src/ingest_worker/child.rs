@@ -2,7 +2,7 @@
 //! and its memory until the child has been stopped and reaped.
 
 use std::error::Error;
-use std::io::{self, BufReader, Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -25,12 +25,13 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::first_page::pixel_length;
+use super::webp;
 use super::{COVER_STEP, DRAW_STEP, INGEST_MODE, MEASURE_STEP};
 use crate::admission::UploadAdmission;
 use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::payload_store::ContentHash;
-use crate::picture_size::{PictureFormat, read_generated_png, read_picture_size};
+use crate::picture_size::{PictureFormat, PictureHeader, read_generated_png, read_picture_header};
 use crate::publish::open_spool;
 use crate::refusals::ArtifactError;
 use crate::validation::keep_leading_bytes;
@@ -53,8 +54,6 @@ enum IngestChildError {
     TooLarge,
     #[error("the ingest worker was canceled")]
     Canceled,
-    #[error("the WebP header could not be decoded")]
-    Webp(#[from] image_webp::DecodingError),
     #[error("the ingest worker's answer could not be read")]
     UnreadableAnswer,
     #[error("the ingest worker ended {status}: {error_output}")]
@@ -68,6 +67,11 @@ enum Step {
     Measure,
     Draw,
     Cover(ContentHash, Vec<SessionAttachmentCoverBox>),
+}
+
+enum Output {
+    Complete { limit: u64 },
+    AnimatedWebp,
 }
 
 /// A generated file on the spool volume, released when the pipeline takes it or the call ends.
@@ -132,6 +136,7 @@ impl IngestWorker {
         self: &Arc<Self>,
         source: PathBuf,
         file_bytes: u64,
+        size: ArtifactPictureSize,
         expected: ContentHash,
         boxes: Vec<SessionAttachmentCoverBox>,
         admission: Arc<UploadAdmission>,
@@ -147,7 +152,18 @@ impl IngestWorker {
         tokio::spawn(async move {
             let _permit = permit;
             let path = source.clone();
-            let (size, planes) = tokio::task::spawn_blocking(move || cover_size(&path)).await??;
+            let (format, header) =
+                tokio::task::spawn_blocking(move || cover_header(&path)).await??;
+            if header.size != size {
+                return Err(IngestChildError::UnreadableAnswer);
+            }
+            // Budget the current canvas and codec scratch. A WebP animation also needs the
+            // previous covered frame, the changed rectangle and libwebp's lossless workspace.
+            let (planes, output) = if header.webp_animation.is_some() {
+                (8, Output::AnimatedWebp)
+            } else {
+                (4, Output::Complete { limit: u64::MAX })
+            };
             let pixels = size
                 .width
                 .get()
@@ -160,14 +176,15 @@ impl IngestWorker {
                     Step::Cover(expected, boxes),
                     pixels,
                     &stop,
-                    |stdout| read_file(stdout, &admission, u64::MAX),
+                    |stdout| read_file(stdout, &admission, output),
                 )
                 .await?;
-            let format = detect_media_type(&answer.leading_bytes)
-                .and_then(PictureFormat::from_file_format)
-                .ok_or(IngestChildError::UnreadableAnswer)?;
             tokio::task::spawn_blocking(move || {
-                if read_picture_size(&answer.spool, format)? != Some(size) {
+                if detect_media_type(&answer.leading_bytes)
+                    .and_then(PictureFormat::from_file_format)
+                    != Some(format)
+                    || read_picture_header(&answer.spool, format)? != Some(header)
+                {
                     return Err(IngestChildError::UnreadableAnswer);
                 }
                 Ok(answer)
@@ -317,6 +334,10 @@ impl IngestWorker {
         }
         let (answer, error_output) = result?;
         let status = child.wait().await?;
+        // A disk refusal closes stdout and can also make the child report a broken pipe.
+        if let Err(error @ IngestChildError::Spool(_)) = answer {
+            return Err(error);
+        }
         if !status.success() {
             return Err(IngestChildError::Failed {
                 status,
@@ -342,9 +363,7 @@ fn cover_failure(error: IngestChildError) -> ArtifactError {
     }
 }
 
-// Charge for the current frame, canvas, and encoder workspace. libwebp retains both the
-// submitted RGBA images and its frame pictures until it assembles the animation.
-fn cover_size(path: &Path) -> Result<(ArtifactPictureSize, u64), IngestChildError> {
+fn cover_header(path: &Path) -> Result<(PictureFormat, PictureHeader), IngestChildError> {
     let mut prefix = Vec::new();
     std::fs::File::open(path)?
         .take(DETECTION_PREFIX_BYTES as u64)
@@ -352,15 +371,8 @@ fn cover_size(path: &Path) -> Result<(ArtifactPictureSize, u64), IngestChildErro
     let format = detect_media_type(&prefix)
         .and_then(PictureFormat::from_file_format)
         .ok_or(IngestChildError::UnreadableAnswer)?;
-    let size = read_picture_size(path, format)?.ok_or(IngestChildError::UnreadableAnswer)?;
-    let mut planes = 4;
-    if format == PictureFormat::Webp {
-        let decoder = image_webp::WebPDecoder::new(BufReader::new(std::fs::File::open(path)?))?;
-        if decoder.is_animated() {
-            planes += u64::from(decoder.num_frames()).saturating_mul(2);
-        }
-    }
-    Ok((size, planes))
+    let header = read_picture_header(path, format)?.ok_or(IngestChildError::UnreadableAnswer)?;
+    Ok((format, header))
 }
 
 async fn stop_worker(child: &mut ChildTree) -> io::Result<()> {
@@ -417,7 +429,7 @@ async fn read_draw(
         content_hash,
         size_bytes,
         ..
-    } = read_file(stdout, admission, limit).await?;
+    } = read_file(stdout, admission, Output::Complete { limit }).await?;
     tokio::task::spawn_blocking(move || {
         if read_generated_png(&spool)?.as_ref() != Some(&measure.size) {
             return Err(IngestChildError::UnreadableAnswer);
@@ -436,8 +448,12 @@ async fn read_draw(
 async fn read_file(
     mut stdout: ChildStdout,
     admission: &UploadAdmission,
-    limit: u64,
+    output: Output,
 ) -> Result<WorkerFile, IngestChildError> {
+    let limit = match output {
+        Output::Complete { limit } => limit,
+        Output::AnimatedWebp => webp::MAX_BYTES,
+    };
     let (spool, mut file) = open_spool(admission.spool_folder()).await?;
     let mut leading_bytes = Vec::new();
     let mut hash = Sha256::new();
@@ -456,9 +472,24 @@ async fn read_file(
         if size > limit {
             return Err(IngestChildError::UnreadableAnswer);
         }
-        hash.update(&chunk);
+        if matches!(output, Output::Complete { .. }) {
+            hash.update(&chunk);
+        }
         keep_leading_bytes(&mut leading_bytes, &chunk);
         admission.write_preview_chunk(&mut file, &chunk).await?;
+    }
+    if matches!(output, Output::AnimatedWebp) {
+        webp::finish_animation(&mut file, &mut leading_bytes, size).await?;
+        // The digest covers the final RIFF length. Read only the admitted spool in fixed chunks.
+        let mut reader = tokio::fs::File::open(&spool).await?;
+        chunk.resize(COPY_BUFFER_BYTES, 0);
+        loop {
+            let count = reader.read(&mut chunk).await?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&chunk[..count]);
+        }
     }
     drop(file);
     let size_bytes = SafeInt::new(size).ok_or(IngestChildError::UnreadableAnswer)?;

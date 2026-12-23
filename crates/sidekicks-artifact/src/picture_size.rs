@@ -51,6 +51,23 @@ pub(crate) enum PictureFormat {
     Jpeg,
 }
 
+/// The displayed size and the timing a covered WebP must retain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PictureHeader {
+    /// The size after applying the orientation.
+    pub(crate) size: ArtifactPictureSize,
+    /// Present only on animated WebP images.
+    pub(crate) webp_animation: Option<WebpAnimation>,
+}
+
+/// The WebP chunk scan counts frames and their total duration without decoding any pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebpAnimation {
+    frames: u32,
+    duration_ms: u64,
+    loops: image_webp::LoopCount,
+}
+
 /// The size of the `format` picture stored at `path`, or `None` when its header cannot be read
 /// within [`PICTURE_METADATA_MAX_BYTES`]. Blocks while it reads the file; fails only when the file
 /// cannot be opened or read.
@@ -58,13 +75,25 @@ pub(crate) fn read_picture_size(
     path: &Path,
     format: PictureFormat,
 ) -> io::Result<Option<ArtifactPictureSize>> {
+    Ok(read_picture_header(path, format)?.map(|header| header.size))
+}
+
+/// Reads the header once, including the animation data needed by the cover worker.
+pub(crate) fn read_picture_header(
+    path: &Path,
+    format: PictureFormat,
+) -> io::Result<Option<PictureHeader>> {
     let file = File::open(path)?;
-    Ok(match format {
+    let size = match format {
         PictureFormat::Png => read_png_size(read_prefix(file)?),
         PictureFormat::Gif => read_gif_size(read_prefix(file)?),
-        PictureFormat::Webp => read_webp_size(BufReader::new(file)),
+        PictureFormat::Webp => return Ok(read_webp_header(BufReader::new(file))),
         PictureFormat::Jpeg => read_jpeg_size(read_prefix(file)?),
-    })
+    };
+    Ok(size.map(|size| PictureHeader {
+        size,
+        webp_animation: None,
+    }))
 }
 
 impl PictureFormat {
@@ -161,7 +190,7 @@ fn read_gif_size(prefix: Cursor<Vec<u8>>) -> Option<ArtifactPictureSize> {
 
 // A WebP's size from its header, oriented by its EXIF chunk when it has one. The chunk scan seeks
 // through the file reading only chunk headers, and only the EXIF read holds bytes, under the limit.
-fn read_webp_size(reader: BufReader<File>) -> Option<ArtifactPictureSize> {
+fn read_webp_header(reader: BufReader<File>) -> Option<PictureHeader> {
     let mut decoder = WebPDecoder::new(reader).ok()?;
     decoder.set_memory_limit(PICTURE_METADATA_MAX_BYTES);
     let (width, height) = decoder.dimensions();
@@ -173,7 +202,14 @@ fn read_webp_size(reader: BufReader<File>) -> Option<ArtifactPictureSize> {
         .as_deref()
         .and_then(Orientation::from_exif_chunk)
         .unwrap_or(Orientation::NoTransforms);
-    oriented_size(u64::from(width), u64::from(height), orientation)
+    Some(PictureHeader {
+        size: oriented_size(u64::from(width), u64::from(height), orientation)?,
+        webp_animation: decoder.is_animated().then(|| WebpAnimation {
+            frames: decoder.num_frames(),
+            duration_ms: decoder.loop_duration(),
+            loops: decoder.loop_count(),
+        }),
+    })
 }
 
 // A JPEG's size from its frame header, oriented by its EXIF chunk when it has one.

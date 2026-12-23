@@ -2,15 +2,15 @@
 
 use std::io::{self, Cursor, Read, Write};
 
-use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::codecs::webp::{WebPDecoder, WebPEncoder};
-use image::metadata::{LoopCount, Orientation};
-use image::{AnimationDecoder, DynamicImage, Frame, GenericImage, ImageDecoder, Rgba};
+use image::metadata::Orientation;
+use image::{AnimationDecoder, DynamicImage, GenericImage, ImageDecoder, Rgba, RgbaImage};
 use sidekicks_contracts::session::draft::SessionAttachmentCoverBox;
-use webp::{AnimEncoder, AnimFrame, WebPConfig};
 
+use super::webp::write_animation;
 use crate::detection::detect_media_type;
 use crate::picture_size::PictureFormat;
 
@@ -30,10 +30,14 @@ pub(super) enum CoverError {
     Header(#[from] png::DecodingError),
     #[error("the animation could not be written")]
     Animation(#[from] png::EncodingError),
+    #[error("the GIF header could not be read")]
+    GifHeader(#[from] gif::DecodingError),
+    #[error("the GIF could not be written")]
+    Gif(#[from] gif::EncodingError),
     #[error("the WebP animation could not be written")]
     Webp,
     #[error("WebP encoding failed: {0:?}")]
-    AnimationFrame(webp::AnimEncodeError),
+    AnimationFrame(webp::WebPEncodingError),
     #[error("the animation timing is invalid")]
     Timing(#[from] std::num::TryFromIntError),
     #[error("the selection could not be read")]
@@ -65,7 +69,7 @@ pub(super) fn rewrite(
             let mut decoder = PngDecoder::new(source)?;
             let orientation = decoder.orientation()?;
             if decoder.is_apng()? {
-                let control = png::Decoder::new(source)
+                let control = png::Decoder::new(Cursor::new(bytes))
                     .read_info()?
                     .info()
                     .animation_control
@@ -78,6 +82,7 @@ pub(super) fn rewrite(
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.set_depth(png::BitDepth::Eight);
                 encoder.set_animated(control.num_frames, control.num_plays)?;
+                encoder.validate_sequence(true);
                 let mut writer = encoder.write_header()?;
                 write_png_frame(&mut writer, &picture, delay)?;
                 drop(picture);
@@ -94,30 +99,48 @@ pub(super) fn rewrite(
             }
         }
         Some(PictureFormat::Gif) => {
+            // The image wrapper treats an absent repeat extension as an infinite loop.
+            let repeat = gif::DecodeOptions::new()
+                .read_info(source.clone())?
+                .repeat();
             let decoder = GifDecoder::new(source)?;
-            let mut encoder = GifEncoder::new(output);
-            match decoder.loop_count() {
-                LoopCount::Infinite => encoder.set_repeat(Repeat::Infinite)?,
-                LoopCount::Finite(count) => {
-                    encoder.set_repeat(Repeat::Finite(count.get().try_into()?))?
-                }
-            }
+            let (width, height) = decoder.dimensions();
+            let mut encoder =
+                gif::Encoder::new(output, width.try_into()?, height.try_into()?, &[])?;
+            encoder.set_repeat(repeat)?;
+            let mut wrote_frame = false;
             for frame in decoder.into_frames() {
                 let frame = frame?;
-                let delay = frame.delay();
+                let (delay, _) = frame.delay().numer_denom_ms();
                 let image = covered(
                     frame.into_buffer().into(),
                     Orientation::NoTransforms,
                     &boxes,
                 )?;
-                encoder.encode_frame(Frame::from_parts(image.into_rgba8(), 0, 0, delay))?;
+                let mut frame = gif_frame(image.into_rgba8())?;
+                frame.delay = (delay / 10).try_into()?;
+                encoder.write_frame(&frame)?;
+                wrote_frame = true;
             }
+            if !wrote_frame {
+                return Err(CoverError::Format);
+            }
+            encoder.into_inner()?;
         }
         Some(PictureFormat::Webp) => {
             let mut decoder = WebPDecoder::new(source)?;
             let orientation = decoder.orientation()?;
             if decoder.has_animation() {
-                write_webp(decoder, orientation, &boxes, output)?;
+                let loops = decoder.loop_count();
+                let has_alpha = decoder.color_type().has_alpha();
+                let frames = decoder.into_frames().map(|frame| {
+                    let frame = frame?;
+                    // WebP durations are whole milliseconds.
+                    let (delay, _) = frame.delay().numer_denom_ms();
+                    let image = covered(frame.into_buffer().into(), orientation, &boxes)?;
+                    Ok((image.into_rgba8(), delay))
+                });
+                write_animation(frames, loops, has_alpha, output)?;
             } else {
                 covered(DynamicImage::from_decoder(decoder)?, orientation, &boxes)?
                     .write_with_encoder(WebPEncoder::new_lossless(output))?;
@@ -126,6 +149,30 @@ pub(super) fn rewrite(
         None => return Err(CoverError::Format),
     }
     Ok(())
+}
+
+// A composited GIF frame can have more colors than its palette holds. Keep the cover
+// opaque black even when the encoder approximates colors or picks a transparent index.
+fn gif_frame(mut image: RgbaImage) -> Result<gif::Frame<'static>, CoverError> {
+    let mut frame = gif::Frame::from_rgba(
+        image.width().try_into()?,
+        image.height().try_into()?,
+        &mut image,
+    );
+    frame.dispose = gif::DisposalMethod::Background;
+    let palette = frame.palette.as_mut().ok_or(CoverError::Format)?;
+    let (black, color) = (0_u8..=u8::MAX)
+        .zip(palette.chunks_exact_mut(3))
+        .filter(|(index, _)| Some(*index) != frame.transparent)
+        .min_by_key(|(_, color)| color.iter().copied().map(u16::from).sum::<u16>())
+        .ok_or(CoverError::Format)?;
+    color.fill(0);
+    for (pixel, index) in image.pixels().zip(frame.buffer.to_mut()) {
+        if *pixel == BLACK {
+            *index = black;
+        }
+    }
+    Ok(frame)
 }
 
 fn write_png_frame(
@@ -164,43 +211,4 @@ fn covered(
         }
     }
     Ok(image)
-}
-
-fn write_webp(
-    decoder: WebPDecoder<Cursor<&[u8]>>,
-    orientation: Orientation,
-    boxes: &[SessionAttachmentCoverBox],
-    output: &mut impl Write,
-) -> Result<(), CoverError> {
-    let mut config = WebPConfig::new().map_err(|()| CoverError::Webp)?;
-    config.lossless = 1;
-    config.exact = 1;
-    let loops = decoder.loop_count();
-    let mut frames = Vec::new();
-    let mut duration: i32 = 0;
-    for frame in decoder.into_frames() {
-        let frame = frame?;
-        let (delay, _) = frame.delay().numer_denom_ms();
-        let image = covered(frame.into_buffer().into(), orientation, boxes)?;
-        frames.push((duration, image.into_rgba8()));
-        duration = duration.wrapping_add(i32::try_from(delay)?);
-    }
-    let (_, first) = frames.first().ok_or(CoverError::Format)?;
-    let mut encoder = AnimEncoder::new(first.width(), first.height(), &config);
-    if let LoopCount::Finite(count) = loops {
-        encoder.set_loop_count(count.get().try_into()?);
-    }
-    // The wrapper submits its end marker at zero. libwebp computes wrapping differences,
-    // so count from minus the duration to preserve the last frame's own delay too.
-    for (start, image) in &frames {
-        encoder.add_frame(AnimFrame::from_rgba(
-            image,
-            image.width(),
-            image.height(),
-            start.wrapping_sub(duration),
-        ));
-    }
-    let encoded = encoder.try_encode().map_err(CoverError::AnimationFrame)?;
-    output.write_all(&encoded)?;
-    Ok(())
 }
