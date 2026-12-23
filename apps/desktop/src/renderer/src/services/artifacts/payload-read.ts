@@ -101,9 +101,8 @@ async function completePayload(
   };
 }
 
-// The next window starts three bytes before the requested end. A UTF-8 scalar crossing
-// that boundary belongs to the earlier window, including its last three bytes at most.
-const PAGE_BYTES = ARTIFACT_CHUNK_MAX_BYTES - 3;
+/** Overlap the next window by up to three bytes to preserve a split UTF-8 character. */
+export const PAGE_BYTES = ARTIFACT_CHUNK_MAX_BYTES - 3;
 
 /** Read only the displayed page. Subsequent pages pin the first reply's version. */
 export async function readArtifactPage(
@@ -137,21 +136,27 @@ export async function readArtifactPage(
     }
     return { status: "served", value: { reply, body: { kind: "picture", bytes: picture } } };
   }
-  const start = page === 0 ? 0 : boundary(bytes, 0);
+  return {
+    status: "served",
+    value: { reply, body: readFileWindow(bytes, offset, reply.manifest.size) },
+  };
+}
+
+/** Read one stored file or local pick, including a character that straddles this page's end. */
+export function readFileWindow(
+  bytes: Uint8Array,
+  offset: number,
+  size: number,
+): Extract<ArtifactPage["body"], { kind: "page" }> {
+  const start = offset === 0 ? 0 : boundary(bytes, 0);
   const end = boundary(bytes, PAGE_BYTES);
   const visible = bytes.subarray(start, end);
   const content = decodeArtifactPayloadText(visible);
   return {
-    status: "served",
-    value: {
-      reply,
-      body: {
-        kind: "page",
-        text: content.status === "text" ? content.text : visible.join(" "),
-        isBinary: content.status === "opaque",
-        hasNext: offset + end < reply.manifest.size,
-      },
-    },
+    kind: "page",
+    text: content.status === "text" ? content.text : visible.join(" "),
+    isBinary: content.status === "opaque",
+    hasNext: offset + end < size,
   };
 }
 

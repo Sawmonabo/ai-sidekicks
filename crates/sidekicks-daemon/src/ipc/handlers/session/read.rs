@@ -59,8 +59,16 @@ async fn read_session(
         live_runs,
         standing_events,
     } = sources.sessions.read_session(request).await?;
-    let held_draft = sources.drafts.read(session_id).await?;
-    let attachments = sources.attachments.read(&session_id).await?;
+    let mut held_draft = sources.drafts.read(session_id).await?;
+    let named = held_draft
+        .draft
+        .extras
+        .attachments
+        .as_ref()
+        .map_or(&[][..], |files| files.0.as_slice());
+    let files = sources.attachments.read(&session_id, named).await?;
+    held_draft.returned_attachments = files.returned;
+    let attachments = files.staged;
     let SessionReadRecord {
         workflow_definition_id,
         id,
@@ -115,11 +123,12 @@ mod tests {
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
     use serde_json::{Value, json};
+    use sidekicks_contracts::artifacts::id::ArtifactId;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::method::Method as _;
     use sidekicks_contracts::place::{Place, WindowsPlace};
     use sidekicks_contracts::provider::id::ProviderId;
-    use sidekicks_contracts::session::draft::{SessionAttachmentSummary, SessionDraftUpdate};
+    use sidekicks_contracts::session::draft::SessionDraftUpdate;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::session::methods::SessionRead;
     use sidekicks_ipc::call_fixtures::{context, request};
@@ -138,7 +147,9 @@ mod tests {
         SESSION_DRAFT_STORE_STATEMENT_CAPACITY, SessionDraftStore,
     };
     use sidekicks_session::service::{SESSION_SERVICE_STATEMENT_CAPACITY, SessionService};
-    use sidekicks_session::staged_attachments::{StagedAttachments, StagedAttachmentsError};
+    use sidekicks_session::staged_attachments::{
+        DraftAttachments, StagedAttachments, StagedAttachmentsError,
+    };
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
     use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
@@ -222,8 +233,9 @@ mod tests {
         fn read(
             &self,
             _session_id: &SessionId,
-        ) -> BoxFuture<'_, Result<Vec<SessionAttachmentSummary>, StagedAttachmentsError>> {
-            async { Ok(Vec::new()) }.boxed()
+            _named: &[ArtifactId],
+        ) -> BoxFuture<'_, Result<DraftAttachments, StagedAttachmentsError>> {
+            async { Ok(DraftAttachments::default()) }.boxed()
         }
     }
 

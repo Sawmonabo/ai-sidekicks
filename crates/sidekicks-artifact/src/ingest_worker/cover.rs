@@ -32,6 +32,8 @@ pub(super) enum CoverError {
     Animation(#[from] png::EncodingError),
     #[error("the WebP animation could not be written")]
     Webp,
+    #[error("WebP encoding failed: {0:?}")]
+    AnimationFrame(webp::AnimEncodeError),
     #[error("the animation timing is invalid")]
     Timing(#[from] std::num::TryFromIntError),
     #[error("the selection could not be read")]
@@ -198,7 +200,7 @@ fn write_webp(
             start.wrapping_sub(duration),
         ));
     }
-    let encoded = encoder.try_encode().map_err(|_encoding| CoverError::Webp)?;
+    let encoded = encoder.try_encode().map_err(CoverError::AnimationFrame)?;
     output.write_all(&encoded)?;
     Ok(())
 }

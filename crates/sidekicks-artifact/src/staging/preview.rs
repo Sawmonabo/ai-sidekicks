@@ -18,7 +18,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use tempfile::TempPath;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use super::{StagedAttachmentStore, open_file};
 use crate::admission::AdmittedUpload;
@@ -41,12 +41,11 @@ struct Preview {
     page_count: Option<SafeInt<1>>,
 }
 
-fn refused() -> ArtifactError {
+fn refused() -> DomainError {
     DomainError::new(
         "Couldn't read the selected file. Pick it again.",
         RefusalCode::SessionAttachmentRefused,
     )
-    .into()
 }
 
 impl StagedAttachmentStore {
@@ -58,7 +57,7 @@ impl StagedAttachmentStore {
         let path = PathBuf::from(request.path.as_str());
         let source = tokio::task::spawn_blocking(move || open_file(&path))
             .await?
-            .map_err(|_| refused())?;
+            .map_err(|cause| refused().with_detail(cause))?;
         let pipeline = &self.ingest.pipeline;
         let upload = pipeline.admission.admit(source.size_bytes, None).await?;
         let (spool, file) = open_spool(pipeline.admission.spool_folder()).await?;
@@ -68,14 +67,15 @@ impl StagedAttachmentStore {
             (spool, copy)
         })
         .await?;
-        let Spooled::Whole {
-            mut content_hash,
-            leading_bytes,
-            is_utf8,
-            mut size_bytes,
-        } = copy?
-        else {
-            return Err(refused());
+        let (mut content_hash, leading_bytes, is_utf8, mut size_bytes) = match copy? {
+            Spooled::Whole {
+                content_hash,
+                leading_bytes,
+                is_utf8,
+                size_bytes,
+            } => (content_hash, leading_bytes, is_utf8, size_bytes),
+            Spooled::SourceFailed(error) => return Err(refused().with_source(error).into()),
+            Spooled::SourceGrew => return Err(refused().into()),
         };
         upload.set_remaining_bytes(0);
         let format = detect_media_type(&leading_bytes);
@@ -96,7 +96,7 @@ impl StagedAttachmentStore {
         let mut page_count = None;
         if let Some(cover) = request.cover {
             if cover.digest.as_str() != content_hash.as_str() {
-                return Err(refused());
+                return Err(refused().into());
             }
             let result = pipeline
                 .worker
@@ -126,11 +126,21 @@ impl StagedAttachmentStore {
                 size_bytes = 0;
             }
         }
+        let mut reader = tokio::fs::File::open(&spool).await?;
+        let remaining = if natural_size.is_some() || mime_type == "application/pdf" {
+            size_bytes
+        } else {
+            let offset = request.offset.unwrap_or(SafeInt::ZERO).get();
+            reader.seek(std::io::SeekFrom::Start(offset)).await?;
+            size_bytes
+                .saturating_sub(offset)
+                .min(u64::try_from(ARTIFACT_CHUNK_MAX_BYTES).expect("a chunk fits in u64"))
+        };
         Ok(Box::new(Preview {
-            reader: tokio::fs::File::open(&spool).await?,
+            reader,
             _path: spool,
             _upload: upload,
-            remaining: Some(size_bytes),
+            remaining: Some(remaining),
             size_bytes: SafeInt::new(size_bytes).ok_or_else(refused)?,
             mime_type: NonEmptyText::new(mime_type).expect("a detected media type is non-empty"),
             digest: NonEmptyText::new(content_hash.as_str().to_owned())

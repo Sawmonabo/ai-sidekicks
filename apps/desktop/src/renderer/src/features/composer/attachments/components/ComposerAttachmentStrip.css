@@ -43,3 +43,32 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.meridian-session-screen__conversation:has(> .meridian-composer-attachments__pane) {
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.meridian-composer-attachments__pane {
+  position: relative;
+  grid-area: 1 / 2 / -1 / 3;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: var(--meridian-space-3);
+  border-inline-start: 1px solid var(--meridian-edge);
+  font-size: var(--meridian-text-sm);
+}
+.meridian-composer-attachments__pane[data-resizing="true"] {
+  user-select: none;
+}
+.meridian-composer-attachments__pane > :is(header, footer) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+}
+.meridian-composer-attachments__pane header span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

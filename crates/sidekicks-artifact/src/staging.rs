@@ -33,7 +33,10 @@ use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::attachments::PictureRefusal;
 use sidekicks_session::directory::lookups::{SessionWriteError, write_while_session_exists};
-use sidekicks_session::staged_attachments::{StagedAttachments, StagedAttachmentsError};
+use sidekicks_session::queue_store::summary::read_attachment_summaries;
+use sidekicks_session::staged_attachments::{
+    DraftAttachments, StagedAttachments, StagedAttachmentsError,
+};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -42,7 +45,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::DatabaseWriter;
 
-use crate::attachment_resolver::StoredTextUnfit;
+use crate::attachment_resolver::{ArtifactAttachmentResolver, StoredTextUnfit};
 use crate::ingest::service::ArtifactIngestService;
 use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy};
 use crate::refusals::ArtifactError;
@@ -421,12 +424,29 @@ impl StagedAttachments for StagedAttachmentStore {
     fn read(
         &self,
         session_id: &SessionId,
-    ) -> BoxFuture<'_, Result<Vec<SessionAttachmentSummary>, StagedAttachmentsError>> {
+        named: &[ArtifactId],
+    ) -> BoxFuture<'_, Result<DraftAttachments, StagedAttachmentsError>> {
         let session_id = *session_id;
+        let mut named = named.to_vec();
         Box::pin(async move {
-            self.staged_set(session_id)
+            let staged = self
+                .staged_set(session_id)
                 .await
-                .map_err(StagedAttachmentsError::new)
+                .map_err(StagedAttachmentsError::new)?;
+            let editable: std::collections::HashSet<_> =
+                staged.iter().map(|file| file.artifact_id).collect();
+            named.retain(|id| !editable.contains(id));
+            let resolver = ArtifactAttachmentResolver::new(
+                Arc::clone(&self.reads),
+                Arc::clone(&self.ingest.pipeline.payloads),
+            );
+            let returned = read_attachment_summaries(&resolver, &session_id, &named)
+                .await
+                .map_err(StagedAttachmentsError::new)?
+                .into_iter()
+                .map(|(_, file)| file)
+                .collect();
+            Ok(DraftAttachments { staged, returned })
         })
     }
 }

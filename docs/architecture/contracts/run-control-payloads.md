@@ -30,7 +30,8 @@ interface AgentQueueItemCreateRequest {
   // `2 attached images`, `Attached file` or `3 attached files`. After `Before` and `Restored to
   // before` those labels read in lower case. A person's first words always read as written.
   content: string;
-  // in staging order; how many a message carries is what the daemon and the provider accept
+  // In staging order, as many as the daemon and the provider accept. The sent row carries
+  // `attachments?: MessageAttachmentSummary[]` in this order, with no local paths.
   attachments?: ArtifactId[];
   // Each skill the person picked from the composer's `/` and `$` list, in the order picked: the
   // row's front-matter name and its folder, both as `skill.list` gives them. The composer inserts

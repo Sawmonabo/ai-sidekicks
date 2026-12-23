@@ -17,6 +17,7 @@ export async function readPick(
   file: PendingCopy,
   signal?: AbortSignal,
   cover?: SessionAttachmentPreviewCover,
+  offset?: number,
 ): Promise<DaemonReply<Preview>> {
   const source = await file.source();
   if (source.status === "refused") {
@@ -35,17 +36,22 @@ export async function readPick(
   try {
     return await new Promise<DaemonReply<Preview>>((resolve) => {
       let preview: Preview | undefined;
-      let offset = 0;
+      let received = 0;
       const abort = (): void => resolve(failure("Preview closed"));
       const stop = bridge.daemon.subscribe(
         SESSION_ATTACHMENT_PREVIEW_STREAM,
-        { path: ref, ...(cover === undefined ? {} : { cover }) },
+        {
+          path: ref,
+          ...(cover === undefined ? {} : { cover }),
+          ...(offset === undefined ? {} : { offset }),
+        },
         (payload, attachments) => {
           const frame = withBytesPlaced(payload, attachments) as SessionAttachmentPreviewChunk;
           try {
-            preview ??= { ...frame, ref, bytes: new Uint8Array(frame.sizeBytes) };
-            preview.bytes.set(frame.bytes, offset);
-            offset += frame.bytes.length;
+            const length = frame.naturalSize !== undefined ? frame.sizeBytes : frame.bytes.length;
+            preview ??= { ...frame, ref, bytes: new Uint8Array(length) };
+            preview.bytes.set(frame.bytes, received);
+            received += frame.bytes.length;
           } catch (error) {
             resolve({
               status: "refused",
@@ -57,7 +63,7 @@ export async function readPick(
           if (
             end.reason === "completed" &&
             preview !== undefined &&
-            offset === preview.bytes.length
+            received === preview.bytes.length
           ) {
             resolve({ status: "served", value: preview });
           } else {

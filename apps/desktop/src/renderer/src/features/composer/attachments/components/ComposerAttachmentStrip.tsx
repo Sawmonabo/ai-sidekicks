@@ -11,7 +11,7 @@ import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtif
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { PickedFileReader } from "./PickedFileReader.js";
-import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
+import type { DraftFile } from "#renderer/services/daemon/session-draft.js";
 
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
@@ -39,7 +39,7 @@ export interface ComposerAttachmentStripProps extends Pick<ComposerProps, "bridg
   readonly region: React.RefObject<HTMLElement | null>;
   readonly sessionStore?: SessionStore | undefined;
   readonly review?: ComposerProps | undefined;
-  readonly files: readonly MessageAttachmentSummary[];
+  readonly files: readonly DraftFile[];
   readonly staging: ComposerStaging;
   readonly snapshot: ComposerStagingSnapshot;
   /** Whether a file drag is over the composer, which tints the strip. */
@@ -60,11 +60,12 @@ export function ComposerAttachmentStrip(
     if (region.current) draftLineIn(region.current)?.focus({ preventScroll: true });
   }, [region]);
   const session = props.sessionStore;
-  function openFile(file: MessageAttachmentSummary): void {
+  function openFile(file: DraftFile): void {
     if (session === undefined || file.fileName === undefined) return;
     const { artifactId, fileName, mimeType } = file;
     const editing = session.composerRequests.editSnapshot();
-    const sent = editing?.attachments.some((item) => item.artifactId === artifactId);
+    const sent =
+      file.returned === true || editing?.attachments.some((item) => item.artifactId === artifactId);
     openArtifact({
       sessionId: session.sessionId,
       artifactId,
@@ -118,7 +119,8 @@ export function ComposerAttachmentStrip(
                 const edit = props.sessionStore?.composerRequests.editSnapshot();
                 staging.unstage(
                   file.artifactId,
-                  edit?.attachments.some((item) => item.artifactId === file.artifactId) === true,
+                  file.returned === true ||
+                    edit?.attachments.some((item) => item.artifactId === file.artifactId) === true,
                 );
               }}
             />
@@ -147,7 +149,10 @@ export function ComposerAttachmentStrip(
               copying={pending.copy === undefined ? undefined : clock}
               remove={
                 pending.copy === undefined
-                  ? () => staging.discard(pending.clientStagingId)
+                  ? () => {
+                      if (picked?.file === pending) close();
+                      staging.discard(pending.clientStagingId);
+                    }
                   : undefined
               }
             />
@@ -157,6 +162,7 @@ export function ComposerAttachmentStrip(
       {picked !== undefined &&
         createPortal(
           <PickedFileReader
+            key={picked.file.clientStagingId}
             bridge={props.bridge}
             staging={staging}
             file={picked.file}

@@ -53,6 +53,8 @@ enum IngestChildError {
     TooLarge,
     #[error("the ingest worker was canceled")]
     Canceled,
+    #[error("the WebP header could not be decoded")]
+    Webp(#[from] image_webp::DecodingError),
     #[error("the ingest worker's answer could not be read")]
     UnreadableAnswer,
     #[error("the ingest worker ended {status}: {error_output}")]
@@ -353,8 +355,7 @@ fn cover_size(path: &Path) -> Result<(ArtifactPictureSize, u64), IngestChildErro
     let size = read_picture_size(path, format)?.ok_or(IngestChildError::UnreadableAnswer)?;
     let mut planes = 4;
     if format == PictureFormat::Webp {
-        let decoder = image_webp::WebPDecoder::new(BufReader::new(std::fs::File::open(path)?))
-            .map_err(|_invalid| IngestChildError::UnreadableAnswer)?;
+        let decoder = image_webp::WebPDecoder::new(BufReader::new(std::fs::File::open(path)?))?;
         if decoder.is_animated() {
             planes += u64::from(decoder.num_frames()).saturating_mul(2);
         }

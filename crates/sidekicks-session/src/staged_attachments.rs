@@ -4,9 +4,20 @@
 use std::error::Error;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::session::draft::SessionAttachmentSummary;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
+
+/// A staged file is still editable. A returned message carries its original, read-only copies.
+#[derive(Default)]
+pub struct DraftAttachments {
+    /// Files still in the session's staged set.
+    pub staged: Vec<SessionAttachmentSummary>,
+    /// Other files named by the draft, including the markers for unreadable copies.
+    pub returned: Vec<MessageAttachmentSummary>,
+}
 
 /// Reads the files staged for a session's next message, answered by the staged-attachments store.
 pub trait StagedAttachments: Send + Sync {
@@ -15,7 +26,8 @@ pub trait StagedAttachments: Send + Sync {
     fn read(
         &self,
         session_id: &SessionId,
-    ) -> BoxFuture<'_, Result<Vec<SessionAttachmentSummary>, StagedAttachmentsError>>;
+        named: &[ArtifactId],
+    ) -> BoxFuture<'_, Result<DraftAttachments, StagedAttachmentsError>>;
 }
 
 /// Why the files staged for a session could not be read.

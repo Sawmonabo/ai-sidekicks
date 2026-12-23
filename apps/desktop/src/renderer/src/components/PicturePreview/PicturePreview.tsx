@@ -66,7 +66,9 @@ export function PicturePreview({
                 const end = pixelAt(event);
                 if (end !== undefined) setDrag({ ...drag, box: rectangle(drag.origin, end) });
               }}
-              onLostPointerCapture={() => setDrag(undefined)}
+              onLostPointerCapture={(event) => {
+                if (drag?.pointerId === event.pointerId) setDrag(undefined);
+              }}
               onPointerUp={(event) => {
                 if (drag?.pointerId !== event.pointerId) return;
                 const end = pixelAt(event);

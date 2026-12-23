@@ -340,6 +340,7 @@ fn read_held_draft(
             named_params! { "@sessionId": session_id.text().as_str() },
             |row| {
                 Ok(HeldSessionDraft {
+                    returned_attachments: Vec::new(),
                     draft: SessionDraft {
                         text: row.get(0)?,
                         extras: optional_text_column(row, 1, |text| {
@@ -354,6 +355,7 @@ fn read_held_draft(
         )
         .optional()?;
     Ok(held.unwrap_or_else(|| HeldSessionDraft {
+        returned_attachments: Vec::new(),
         draft: SessionDraft::default(),
         revision: SafeInt::from_usize(0),
     }))

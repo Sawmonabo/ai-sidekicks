@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::binding::ProviderToken;
-use crate::artifacts::attachment_reference::AttachmentReferenceList;
+use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::artifacts::id::ArtifactId;
 use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use crate::artifacts::operations::ArtifactPictureSize;
@@ -148,6 +148,9 @@ pub struct SessionDraftSubscribeRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct HeldSessionDraft {
+    /// Files of messages handed back to this draft, resolved alongside the staged set on session.read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned_attachments: Vec<MessageAttachmentSummary>,
     /// The draft, whole.
     pub draft: SessionDraft,
     /// Its revision.
@@ -470,6 +473,14 @@ pub struct SessionAttachmentPreviewCover {
 pub struct SessionAttachmentPreviewRequest {
     /// Only a caller on this machine can name a file on it.
     pub path: FilesystemPath,
+    /// Start of a text or binary file window. Pictures and PDF previews always begin at zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub offset: Option<SafeInt<0>>,
     /// When present, return only the covered picture.
     #[serde(
         default,
@@ -480,7 +491,7 @@ pub struct SessionAttachmentPreviewRequest {
     pub cover: Option<SessionAttachmentPreviewCover>,
 }
 
-/// One ordered part of the preview, including one zero-length part for an empty file.
+/// An ordered part of a picture, or a single window of a file. An empty file sends one empty window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

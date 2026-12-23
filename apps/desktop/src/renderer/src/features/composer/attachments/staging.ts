@@ -302,14 +302,14 @@ export class ComposerStaging {
   public replaceFile(previous: ArtifactId, replacement: SessionAttachmentSummary): void {
     const { extras, files } = this.#heldDraft.snapshot();
     if (!extras.attachments?.includes(previous)) return;
+    const attachments = [
+      ...new Set(extras.attachments.map((id) => (id === previous ? replacement.artifactId : id))),
+    ];
+    const summaries = new Map(files.map((file) => [file.artifactId, file]));
+    summaries.set(replacement.artifactId, replacement);
     this.#heldDraft.replaceExtras(
-      {
-        ...extras,
-        attachments: extras.attachments.map((id) =>
-          id === previous ? replacement.artifactId : id,
-        ),
-      },
-      files.map((file) => (file.artifactId === previous ? replacement : file)),
+      { ...extras, attachments },
+      attachments.flatMap((id) => summaries.get(id) ?? []),
     );
     this.#heldDraft.saveNow();
   }
