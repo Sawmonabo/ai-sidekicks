@@ -4,6 +4,7 @@
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::requests::McpConfigFile;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::mcp_server::read::{McpFailedAccount, McpFailedRoot};
@@ -110,7 +111,16 @@ impl McpInventoryService {
         if unread.accounts.is_empty() || matches!(binding, McpServerBindingRef::Connector { .. }) {
             return unread.check_binding(binding, None);
         }
-        let provider = binding.provider().clone();
+        let account = self.current_account(binding.provider()).await?;
+        unread.check_binding(binding, account.as_ref())
+    }
+
+    /// The account whose policy applies to a new call, or a refusal when it cannot be read.
+    pub(super) async fn current_account(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Option<ProviderAccountId>, McpRefusal> {
+        let provider = provider.clone();
         let selected = self
             .sources
             .reads
@@ -123,10 +133,9 @@ impl McpInventoryService {
                 cause: None,
                 source: Some(error),
             })?;
-        let account = match &selected {
+        Ok(match selected {
             CurrentProviderAccount::Current(account) => Some(account),
             CurrentProviderAccount::NoneRegistered => None,
-        };
-        unread.check_binding(binding, account)
+        })
     }
 }

@@ -83,6 +83,8 @@ pub enum McpResourceReadSource {
 /// The context for a driver to resolve one granted server, including its provider environment.
 /// The environment stays in memory, never in the inventory, command receipt or logs.
 pub struct McpServerLaunch {
+    /// Whether the workflow needs the driver's own sandbox settings for a local server.
+    pub sandboxed: bool,
     /// The Linux home and placement for a session or workflow running in a distribution.
     pub guest: Option<std::sync::Arc<crate::wsl::GuestHome>>,
     /// The exact provider, scope and name selected for this call.
@@ -101,6 +103,8 @@ pub struct McpServerLaunch {
 pub enum McpServerReach {
     /// A program the daemon starts and talks to over its standard input and output.
     Stdio {
+        /// Personal sandbox profiles the driver applies at launch, in inheritance order.
+        sandbox_profiles: Vec<Value>,
         /// The distribution that owns the child's paths and process group, if any.
         distribution: Option<WslPlace>,
         /// The program, as the server's entry names it.

@@ -119,7 +119,11 @@ impl WorkflowNodeKindSpec {
         } else {
             self.outputs.as_slice().to_vec()
         };
-        if on_error == Some(WorkflowNodeOnError::ContinueErrorOutput) {
+        // A tool with no main handles never runs as a step, so it cannot route a failure.
+        if on_error == Some(WorkflowNodeOnError::ContinueErrorOutput)
+            && (inputs.iter().any(|input| !input.is_tool())
+                || outputs.iter().any(|output| !output.is_tool()))
+        {
             outputs.push(labeled_output(
                 main_output_count(&outputs),
                 "Error".to_owned(),

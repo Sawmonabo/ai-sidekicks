@@ -85,13 +85,15 @@ pub struct WorkflowConditionCheckInput {
 /// form, an id that is not one, a tool binding carrying a nested node or a policy), a collection
 /// of the wrong shape, a `secret://` value in a parameter the kind does not mark sensitive, an
 /// expression naming `secret://`, a required parameter left empty while it is drawn, and a member
-/// the kind does not list.
+/// the kind does not list. The daemon supplies `offers_callback` to check app tool names against
+/// the machine's catalog.
 pub fn check_workflow_node_params(
     params: &Map<String, Value>,
     specs: &[WorkflowParamSpec],
+    offers_callback: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<WorkflowParamIssue> {
     let mut issues = Vec::new();
-    check_field_list(params, specs, &[], &mut issues);
+    check_field_list(params, specs, &[], offers_callback, &mut issues);
     issues
 }
 
@@ -108,6 +110,7 @@ fn check_field_list(
     values: &Map<String, Value>,
     specs: &[WorkflowParamSpec],
     path_prefix: &[IssuePathSegment],
+    offers_callback: Option<&dyn Fn(&str) -> bool>,
     issues: &mut Vec<WorkflowParamIssue>,
 ) {
     for spec in specs {
@@ -124,9 +127,12 @@ fn check_field_list(
                         message: "A required parameter is left empty.".to_owned(),
                         rule: Some(WorkflowDefinitionRule::ParamMissing),
                     });
+                    if leaf.param_type == WorkflowParamType::CallbackTool {
+                        continue;
+                    }
                 }
                 if let Some(value) = value {
-                    check_leaf(leaf, value, &place, issues);
+                    check_leaf(leaf, value, &place, offers_callback, issues);
                 }
             }
             WorkflowParamSpec::Collection(collection) => {
@@ -135,6 +141,7 @@ fn check_field_list(
                     collection,
                     values.get(collection.id.0.as_str()),
                     &place,
+                    offers_callback,
                     issues,
                 );
             }
@@ -204,6 +211,7 @@ fn check_leaf(
     spec: &WorkflowLeafParamSpec,
     value: &Value,
     place: &[IssuePathSegment],
+    offers_callback: Option<&dyn Fn(&str) -> bool>,
     issues: &mut Vec<WorkflowParamIssue>,
 ) {
     let is_sensitive = spec.sensitive == Some(true);
@@ -220,11 +228,11 @@ fn check_leaf(
         }
     } else {
         check_secret_text(value, is_sensitive, place, issues);
-        // No expression resolves a secret, so only a secret parameter refuses a template; every
-        // other reference type also takes one. Text whose part never closes is read as a reference.
-        if value
-            .as_str()
-            .is_some_and(|text| matches!(read_template(text), Ok(TemplateText::Expression(_))))
+        // An app tool grants a named callback to the agent without ever executing a step.
+        if spec.param_type != WorkflowParamType::CallbackTool
+            && value
+                .as_str()
+                .is_some_and(|text| matches!(read_template(text), Ok(TemplateText::Expression(_))))
         {
             return;
         }
@@ -252,7 +260,17 @@ fn check_leaf(
         }
         WorkflowParamType::McpTool => check_tool_binding(value, place, issues),
         WorkflowParamType::CallbackTool => {
-            check_reference::<ToolName>(value, "expected an app tool name", place, issues)
+            let is_offered = ToolName::deserialize(value).is_ok_and(|name| {
+                !name.as_str().starts_with('=')
+                    && offers_callback.is_none_or(|offers| offers(name.as_str()))
+            });
+            if !is_offered {
+                issues.push(WorkflowParamIssue {
+                    path: place.to_vec(),
+                    message: "Choose an app tool from the list.".to_owned(),
+                    rule: Some(WorkflowDefinitionRule::ParamMissing),
+                });
+            }
         }
         WorkflowParamType::String
         | WorkflowParamType::Text
@@ -410,6 +428,7 @@ fn check_collection(
     spec: &WorkflowCollectionParamSpec,
     value: Option<&Value>,
     place: &[IssuePathSegment],
+    offers_callback: Option<&dyn Fn(&str) -> bool>,
     issues: &mut Vec<WorkflowParamIssue>,
 ) {
     if spec.required == Some(true) && is_left_empty(value) {
@@ -426,7 +445,13 @@ fn check_collection(
                 for (index, entry) in entries.iter().enumerate() {
                     let entry_place = step_into(place, IssuePathSegment::index(index));
                     if let Value::Object(fields) = entry {
-                        check_field_list(fields, &spec.fields, &entry_place, issues);
+                        check_field_list(
+                            fields,
+                            &spec.fields,
+                            &entry_place,
+                            offers_callback,
+                            issues,
+                        );
                     } else {
                         issues.push(not_a_record_issue(entry_place));
                     }
@@ -442,10 +467,10 @@ fn check_collection(
     } else {
         match value {
             Some(Value::Object(fields)) => {
-                check_field_list(fields, &spec.fields, place, issues);
+                check_field_list(fields, &spec.fields, place, offers_callback, issues);
             }
             None | Some(Value::Null) => {
-                check_field_list(&Map::new(), &spec.fields, place, issues);
+                check_field_list(&Map::new(), &spec.fields, place, offers_callback, issues);
             }
             Some(_) => issues.push(not_a_record_issue(place.to_vec())),
         }
@@ -538,7 +563,7 @@ mod tests {
         #[case] expected: &[(Value, &str)],
     ) {
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs());
+        let issues = check_workflow_node_params(params, &specs(), None);
         assert_eq!(issues.len(), expected.len(), "{issues:?}");
         for (issue, (path, message)) in issues.iter().zip(expected) {
             assert_eq!(path_of(issue), *path, "{issue:?}");
@@ -565,7 +590,7 @@ mod tests {
     ) {
         let params = params.as_object().expect("the params are an object");
         assert_eq!(
-            check_workflow_node_params(params, &specs()),
+            check_workflow_node_params(params, &specs(), None),
             vec![WorkflowParamIssue {
                 path: serde_json::from_value(path).expect("the path reads"),
                 message: "No expression resolves a secret.".to_owned(),
@@ -584,7 +609,7 @@ mod tests {
         specs: &[WorkflowParamSpec],
     ) -> Vec<(Value, WorkflowDefinitionRule)> {
         let params = params.as_object().expect("the params are an object");
-        check_workflow_node_params(params, specs)
+        check_workflow_node_params(params, specs, None)
             .iter()
             .filter_map(|issue| issue.rule.map(|rule| (path_of(issue), rule)))
             .collect()
@@ -668,7 +693,7 @@ mod tests {
         ]))
         .expect("the specs read");
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs);
+        let issues = check_workflow_node_params(params, &specs, None);
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(path_of(&issues[0]), path, "{issues:?}");
         assert_eq!(issues[0].rule, None, "{issues:?}");
@@ -680,7 +705,7 @@ mod tests {
     fn a_number_in_a_secret_param_is_refused_without_its_digits() {
         let params = json!({ "headers": [{ "token": 48_213_377 }] });
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs());
+        let issues = check_workflow_node_params(params, &specs(), None);
         assert_eq!(issues.len(), 1, "{issues:?}");
         let issue = &issues[0];
         assert_eq!(path_of(issue), json!(["headers", 0, "token"]));
@@ -721,7 +746,7 @@ mod tests {
         ]))
         .expect("the specs read");
         let params = params.as_object().expect("the params are an object");
-        let issues = check_workflow_node_params(params, &specs);
+        let issues = check_workflow_node_params(params, &specs, None);
         assert_eq!(issues.len(), 1, "{issues:?}");
         let issue = &issues[0];
         assert_eq!(path_of(issue), path, "{issue:?}");

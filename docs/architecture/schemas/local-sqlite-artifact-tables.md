@@ -43,6 +43,9 @@ CREATE TABLE artifact_manifests (
 CREATE INDEX idx_artifact_manifests_workflow_output
   ON artifact_manifests(json_extract(metadata, '$.workflowOutput.workflowRunId'), created_at, id)
   WHERE created_by IS NULL AND json_extract(metadata, '$.saved') = 1;
+CREATE INDEX idx_artifact_manifests_workflow_step
+  ON artifact_manifests(json_extract(metadata, '$.workflowRunId'))
+  WHERE created_by IS NULL AND json_type(metadata, '$.workflowStep') = 'object';
 CREATE INDEX idx_artifact_manifests_session ON artifact_manifests(session_id);
 CREATE INDEX idx_artifact_manifests_run ON artifact_manifests(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX idx_artifact_manifests_hash ON artifact_manifests(content_hash);

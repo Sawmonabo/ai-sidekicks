@@ -308,6 +308,7 @@ async fn a_run_kept_since_its_page_was_read_is_left_and_the_rest_go() {
             RunGuard::StillRemovable {
                 older_than: Some(&cutoff),
             },
+            &mut super::RunDeletionFailures::default(),
         )
         .await
         .expect("the runs still removable are deleted");
@@ -342,6 +343,7 @@ async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connect
             event_log,
             data_folder,
             super::test_snapshot_service(pool),
+            Arc::new(crate::engine::ports::RefusingPorts),
         ),
         rows,
     )

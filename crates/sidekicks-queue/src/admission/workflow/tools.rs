@@ -48,7 +48,11 @@ pub(super) async fn prepare(
     let mut grants = Vec::new();
     let mut targets = Vec::new();
     let mut descriptions = String::new();
-    for tool in tools.map_or_else(Vec::new, AgentStepTools::list) {
+    for tool in tools
+        .map(AgentStepTools::list)
+        .transpose()?
+        .unwrap_or_default()
+    {
         match tool {
             AttachedTool::Callback(name) => {
                 if !callbacks.iter().flatten().any(|tool| tool.name == name) {

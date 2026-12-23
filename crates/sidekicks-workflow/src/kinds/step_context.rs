@@ -218,7 +218,8 @@ fn value_at<'params>(
     value
 }
 
-fn process_failure(error: PortError) -> StepFailure {
+/// Keeps a launch refusal's workflow code and details when a step reports it.
+pub(super) fn process_failure(error: PortError) -> StepFailure {
     if let Some(declined) = error.downcast_ref::<StepDeclined>() {
         return StepFailure::Declined {
             words: declined.words.clone(),

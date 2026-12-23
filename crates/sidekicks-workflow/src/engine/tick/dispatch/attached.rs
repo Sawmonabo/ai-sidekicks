@@ -99,21 +99,21 @@ impl StepDispatch {
 }
 
 impl AgentStepTools for AttachedNodes {
-    fn list(&self) -> Vec<AttachedTool> {
+    fn list(&self) -> Result<Vec<AttachedTool>, PortError> {
         self.scope.tools[&self.step.node_id]
             .iter()
-            .filter_map(|id| {
+            .map(|id| {
                 let node = &self.scope.nodes[id];
                 if node.kind.0.as_str() == callback_tool::KIND {
-                    return node
+                    let name = node
                         .params
                         .as_map()
-                        .get("tool")?
-                        .0
-                        .as_str()
-                        .map(|name| AttachedTool::Callback(name.to_owned()));
+                        .get(callback_tool::TOOL_PARAM)
+                        .and_then(|value| value.0.as_str())
+                        .ok_or("Choose an app tool for this sidekick.")?;
+                    return Ok(AttachedTool::Callback(name.to_owned()));
                 }
-                Some(AttachedTool::Node {
+                Ok(AttachedTool::Node {
                     id: id.clone(),
                     name: node.name.as_str().to_owned(),
                     kind: node.kind.0.as_str().to_owned(),

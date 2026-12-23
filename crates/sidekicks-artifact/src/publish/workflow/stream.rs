@@ -1,6 +1,7 @@
 //! A step's file outputs use the same admission, private spools and store as uploads. A
 //! reference to an existing artifact skips the spool and acquires the same content lock.
 
+use std::borrow::Cow;
 use std::io::{self, Cursor};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -14,6 +15,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::artifacts::{ArtifactSource, ArtifactStream, StepArtifact};
 use tempfile::TempPath;
@@ -23,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
 use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
-use crate::manifest_write::{check_artifact_owner, write_published_manifest};
+use crate::manifest_write::{check_artifact_owner, published_manifest_write};
 use crate::payload_store::ContentHash;
 use crate::publish::{ArtifactPublishService, DaemonPayload, open_spool, produced_media_type};
 use crate::read::read_step_attachment;
@@ -105,13 +107,14 @@ impl ArtifactPublishService {
         let file_name = normalize_file_name(&output.name);
         let mime_type =
             NonEmptyText::new(output.media_type).ok_or("An attachment needs a media type.")?;
+        let is_tab = matches!(output.source, ArtifactSource::Tab(_));
         let (hash, size, spool, mime_type) = match output.source {
             ArtifactSource::Stored(id) => {
                 let (hash, size, media_type) =
                     read_step_attachment(&self.reads, session_id, id).await?;
                 (hash, size, None, media_type)
             }
-            ArtifactSource::Bytes(bytes) => {
+            ArtifactSource::Bytes(bytes) | ArtifactSource::Tab(bytes) => {
                 let size = Some(bytes.len() as u64);
                 self.spool_stream(
                     Box::new(Cursor::new(bytes)),
@@ -134,18 +137,42 @@ impl ArtifactPublishService {
             artifact_type: ArtifactType::WorkflowOutput,
             payload: (),
             media_type: mime_type.as_str().to_owned(),
-            metadata: serde_json::from_value(json!({
-                (FILE_NAME_MEMBER): file_name,
-                "workflowOutput": step,
-                "saved": output.saved,
-            }))?,
+            metadata: serde_json::from_value(if is_tab {
+                json!({
+                    (FILE_NAME_MEMBER): file_name,
+                    "workflowRunId": step.workflow_run_id,
+                    "workflowStep": step,
+                })
+            } else {
+                json!({
+                    (FILE_NAME_MEMBER): file_name,
+                    "workflowOutput": step,
+                    "saved": output.saved,
+                })
+            })?,
         };
         let manifest = self.daemon_manifest(payload, &hash, size);
         self.pipeline
             .store(
                 spool.as_ref().map(|path| path.to_path_buf()),
                 manifest,
-                |manifest| write_published_manifest(&self.appender, manifest),
+                |manifest| {
+                    let mut publication = published_manifest_write(manifest);
+                    if is_tab {
+                        // A deletion may have committed while the tab was being spooled.
+                        publication.statements.push(WriteStatement {
+                            sql: Cow::Borrowed(
+                                "SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2",
+                            ),
+                            bindings: StatementBindings::Positional(vec![
+                                step.workflow_run_id.to_string().into(),
+                                session_id.to_string().into(),
+                            ]),
+                            expected_row_count: Some(1),
+                        });
+                    }
+                    publication.append(&self.appender)
+                },
             )
             .await?;
         if let Some(mut path) = spool {

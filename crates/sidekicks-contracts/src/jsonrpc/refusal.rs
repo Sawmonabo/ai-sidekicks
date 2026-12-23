@@ -758,9 +758,9 @@ refusal_codes! {
     /// A retry requires a failed or stopped step, a results post requires a finished run,
     /// and a fix session requires a failed step.
     WorkflowInvalidTransition = "workflow.invalidTransition" (FailedPrecondition, 409);
-    /// A node run naming a node its version does not hold.
+    /// A node run whose target is missing from the version's main flow.
     WorkflowNodeNotFound = "workflow.node.notFound" (NotFound, 404);
-    /// An edge names a main handle its node kind does not declare, blocking the run.
+    /// An edge names a main or tool handle its node kind does not declare, blocking the run.
     WorkflowRunHandleUndeclared = "workflow.run.handleUndeclared" (FailedPrecondition, 409);
     /// A start, retry, rerun or node execution reused a `clientIdempotencyKey` with a different
     /// payload. Resending the original payload returns the original run unchanged.

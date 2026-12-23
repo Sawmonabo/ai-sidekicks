@@ -1,5 +1,5 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useId, useState } from "react";
+import { useContext, useId, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type {
@@ -13,6 +13,7 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { HeldStartContext } from "./held.js";
 import { WorkflowPopover } from "../components/WorkflowPopover.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { ParamLeafField } from "../param-form/ParamLeafField.js";
@@ -99,6 +100,7 @@ function RunForm(props: {
   readonly onStarted: (id: string) => void;
 }): React.JSX.Element {
   const { definition, execution, bridge } = props;
+  const followHeldStart = useContext(HeldStartContext);
   const trigger = definition.document.trigger;
   const fields = trigger.inputs ?? [];
   const asksRepository =
@@ -121,9 +123,12 @@ function RunForm(props: {
         ...(repository === "" ? {} : { projectId: repository as ProjectId }),
         ...(fields.length === 0 ? {} : { input: [{ json: values }] }),
       };
-      if (execution !== undefined)
-        return callDaemon(bridge, "workflow.node.execute", { ...common, ...execution });
-      return callDaemon(bridge, "workflow.run.start", { ...common, mode: "manual" });
+      const reply =
+        execution === undefined
+          ? callDaemon(bridge, "workflow.run.start", { ...common, mode: "manual" })
+          : callDaemon(bridge, "workflow.node.execute", { ...common, ...execution });
+      followHeldStart?.(definition.document.name, reply);
+      return reply;
     },
     (result: { workflowRunId: string }) => {
       props.onStarted(result.workflowRunId);

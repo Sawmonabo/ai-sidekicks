@@ -1,36 +1,45 @@
 //! The workflow step's tool call: a step calls a tool server's tool over its session's standing
 //! connection through the daemon's one dispatch, and its end is written inline.
 
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::{PathRules, Spawner};
-use sidekicks_provider::driver::mcp_server::resources::McpServerLaunch;
+use sidekicks_provider::driver::child_records::DaemonChildRecords;
+use sidekicks_provider::driver::mcp_server::resources::{McpServerLaunch, McpServerReach};
+use sidekicks_provider::run::posture::{CURATED_CREDENTIAL_POLICY_REF, ExecutionPostureService};
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
     build_conversation_command_environment,
 };
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::tool_call::{
-    StepToolApproval, StepToolCall, StepToolCallEnd, StepToolCaller, StepToolTarget, ToolCommandId,
+    StepToolCall, StepToolCallEnd, StepToolCaller, StepToolPreparation, StepToolTarget,
+    ToolCommandId,
 };
+use sidekicks_workflow::runs::step_action::StepAction;
 use sidekicks_workflow::secrets::redaction::RunRedaction;
+use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::watch;
 
 use crate::binding::declared_root;
-use crate::client::McpClient;
+use crate::binding::store::McpBindingKey;
 use crate::client::connection::McpServerConnection;
-use crate::client::connection::standing::{McpConnectionAbsence, McpStandingConnection};
+use crate::client::connection::standing::McpStandingConnection;
 use crate::client::dispatch::{
-    McpCallCompletionError, McpDispatchedCall, McpToolDispatch, McpToolDispatchError,
+    DispatchTool, McpCallCompletionError, McpDispatchedCall, McpToolDispatch, McpToolDispatchError,
 };
+use crate::client::stdio::McpServerSandbox;
 use crate::client::tasks::{McpTaskContact, McpTaskDispatchIdentity, McpToolCall, McpToolCallEnd};
+use crate::client::{ConnectionOwner, McpClient, StandingKey};
 use crate::command_receipts::read_step_receipt;
 use crate::inventory_service::McpInventoryService;
+use crate::inventory_service::tool::WorkflowServer;
 use crate::sign_in::service::SignInService;
 
 /// Calls the tools workflow steps call: each over its session's standing connection to the
@@ -49,67 +58,37 @@ impl McpStepToolCaller {
 
     /// Dispatches `call` and writes its end; a cancel before the call was sent ends it canceled,
     /// and the client's stop ends it stopping, writing nothing.
-    pub async fn call_tool(&self, call: StepToolCall) -> Result<StepToolCallEnd, PortError> {
-        self.dispatch_call(call, None).await
-    }
-
-    /// Adds the inventory and receipt reads a workflow uses to check and resume calls.
-    pub fn for_workflows(
-        &self,
-        inventory: Arc<McpInventoryService>,
-        reads: Arc<DatabaseReadPool>,
-        sign_ins: Arc<SignInService>,
-        spawner: Spawner,
-        environment: sidekicks_platforms::LoginEnvironment,
-    ) -> Arc<dyn StepToolCaller> {
-        let providers = inventory.providers();
-        let descriptors = providers
-            .drivers()
-            .map(|(id, _)| providers.descriptor(id).expect("a registered driver"))
-            .collect::<Vec<_>>();
-        Arc::new(WorkflowTools {
-            sign_ins,
-            spawner,
-            environment,
-            reserved: ReservedEnvironmentNames::of_providers(&descriptors),
-            openings: KeyedLock::new(),
-            caller: self.clone(),
-            inventory,
-            reads,
-        })
-    }
-
-    async fn dispatch_call(
-        &self,
-        call: StepToolCall,
-        redaction: Option<&RunRedaction>,
-    ) -> Result<StepToolCallEnd, PortError> {
-        let StepToolCall {
-            session_id,
-            run_id,
-            server,
-            tool,
-            arguments,
-            command_id,
-            cancel,
-        } = call;
-        let standing = self.client.standing_connection(session_id, &server);
-        // No workflow surface shows a task's contact, so the call publishes into its own.
+    pub async fn call_tool(&self, mut call: StepToolCall) -> Result<StepToolCallEnd, PortError> {
+        let standing = self
+            .client
+            .standing_connection(call.session_id, &call.server);
         let contact = watch::Sender::new(McpTaskContact::Reached);
-        let tool_call = McpToolCall {
-            claimed: None,
-            dispatch: McpTaskDispatchIdentity {
-                command_id: command_id.to_string(),
-                tool_name: tool.as_str().to_owned(),
-            },
-            arguments,
-            run_id,
-        };
         let answer = self
             .dispatch
-            .call(&standing, tool_call, &contact, &cancel)
+            .call(&standing, take_call(&mut call), &contact, &call.cancel)
             .await;
-        finish(answer, &command_id, redaction).await
+        finish(answer, &call.command_id, None).await
+    }
+
+    /// Adds the services for checking a workflow's binding and starting its server.
+    pub fn for_workflows(&self, services: WorkflowToolServices) -> Arc<dyn StepToolCaller> {
+        Arc::new(WorkflowTools {
+            caller: self.clone(),
+            services,
+            openings: KeyedLock::new(),
+        })
+    }
+}
+
+fn take_call(call: &mut StepToolCall) -> McpToolCall {
+    McpToolCall {
+        claimed: None,
+        dispatch: McpTaskDispatchIdentity {
+            command_id: call.command_id.to_string(),
+            tool_name: call.tool.as_str().to_owned(),
+        },
+        arguments: call.arguments.take(),
+        run_id: call.run_id,
     }
 }
 
@@ -139,64 +118,92 @@ async fn finish(
     Ok(end?.into())
 }
 
+/// The services for resolving and launching a workflow's selected binding.
+pub struct WorkflowToolServices {
+    /// The current declarations, settings and provider registry.
+    pub inventory: Arc<McpInventoryService>,
+    /// Supplies the daemon's authorization for a signed-in server.
+    pub sign_ins: Arc<SignInService>,
+    /// Starts program servers and resolves distribution homes.
+    pub spawner: Spawner,
+    /// Base environment for a native program.
+    pub environment: sidekicks_platforms::LoginEnvironment,
+    /// Environment names the provider owns.
+    pub reserved: Arc<ReservedEnvironmentNames>,
+    /// Resolves a distribution's own provider command.
+    pub settings: Arc<dyn MachineSettingsReader>,
+    /// Tracks launched children across daemon restarts.
+    pub records: Arc<dyn DaemonChildRecords>,
+    /// Resolves the credential policy for a launch.
+    pub execution_postures: Arc<ExecutionPostureService>,
+}
+
 struct WorkflowTools {
     caller: McpStepToolCaller,
-    inventory: Arc<McpInventoryService>,
-    reads: Arc<DatabaseReadPool>,
-    sign_ins: Arc<SignInService>,
-    spawner: Spawner,
-    environment: sidekicks_platforms::LoginEnvironment,
-    reserved: ReservedEnvironmentNames,
-    openings: KeyedLock<(SessionId, String)>,
+    services: WorkflowToolServices,
+    openings: KeyedLock<StandingKey>,
+}
+
+fn workflow_key(call: &StepToolCall, target: StepToolTarget<'_>) -> StandingKey {
+    let owner = ConnectionOwner::Workflow {
+        binding: Box::new(McpBindingKey::of(target.binding)),
+        sandboxed: target.permission_level == PermissionLevel::Sandboxed,
+        place: target.place.cloned(),
+        working_folder: target.working_folder.to_owned(),
+    };
+    (call.session_id, call.server.as_str().to_owned(), owner)
 }
 
 impl WorkflowTools {
-    // Serialize startup for a session and name, releasing the lock before the call itself.
-    async fn open(&self, call: &StepToolCall, target: StepToolTarget<'_>) -> Result<(), PortError> {
-        let client = &self.caller.client;
-        let binding = &target.binding.binding;
-        let _hold = self
-            .openings
-            .acquire((call.session_id, call.server.as_str().to_owned()))
-            .await;
-        let standing = client.standing_connection(call.session_id, &call.server);
-        let _tracked = standing.track();
-        let distribution = sidekicks_workspace::wsl::distribution_place(target.place);
-        if standing.is_closed() || standing.is_stopping() {
-            return Ok(());
-        }
+    // Serialize startup on one feed. Approval and the call never hold the launch lock.
+    async fn open(
+        &self,
+        key: StandingKey,
+        standing: &McpStandingConnection,
+        target: StepToolTarget<'_>,
+        server: Arc<WorkflowServer>,
+    ) -> Result<Arc<McpServerConnection>, PortError> {
+        let _hold = self.openings.acquire(key.clone()).await;
         if let Some(connection) = standing.current()
             && !connection.service.is_closed()
+            && connection.scope.workflow.as_ref() == Some(&server)
         {
-            if connection.scope.binding.as_ref() != Some(binding)
-                || connection
-                    .scope
-                    .distribution
-                    .as_ref()
-                    .map(|(place, _)| place)
-                    != distribution
-            {
-                return Err(
-                    "A different MCP binding is active under this name in the session.".into(),
-                );
-            }
-            return Ok(());
+            return Ok(connection);
         }
-        let providers = self.inventory.providers();
+        let services = &self.services;
+        let binding = target.binding;
+        let providers = &services.inventory.sources.providers;
         let driver = providers.lookup(binding.provider())?;
         let descriptor = providers.descriptor(binding.provider())?;
-        let guest = match distribution {
-            Some(place) => Some(Arc::new(
-                sidekicks_provider::wsl::prepare_home(&self.spawner, place, descriptor, None)
-                    .await?,
-            )),
+        let guest = match sidekicks_workspace::wsl::distribution_place(target.place) {
+            Some(place) => {
+                let mut home = sidekicks_provider::wsl::prepare_home(
+                    &services.spawner,
+                    place,
+                    descriptor,
+                    None,
+                )
+                .await?;
+                let settings = services.settings.read_machine_settings().await?;
+                home.command = sidekicks_provider::installation::command_override(
+                    &settings.provider_command_paths,
+                    binding.provider(),
+                    target.place,
+                )
+                .map(|path| path.as_str().to_owned());
+                Some(Arc::new(home))
+            }
             None => None,
         };
+        let policy = services
+            .execution_postures
+            .resolve_credential_policy(CURATED_CREDENTIAL_POLICY_REF)
+            .await?;
         let native;
         let (base, rules) = match &guest {
             Some(guest) => (guest.environment.as_slice(), PathRules::Posix),
             None => {
-                native = self.environment.snapshot();
+                native = services.environment.snapshot();
                 (native.as_ref(), PathRules::NATIVE)
             }
         };
@@ -205,68 +212,130 @@ impl WorkflowTools {
                 base,
                 every_project_rows: &[],
                 project_rows: target.environment_rows,
-                reserved_names: &self.reserved,
+                reserved_names: &services.reserved,
                 rules,
             },
             descriptor,
-            deny_env_vars: &[],
+            deny_env_vars: policy.deny_env_vars,
             credential_homes: &[],
         })?;
         let reach = driver
             .read_mcp_server_reach(McpServerLaunch {
+                sandboxed: target.permission_level == PermissionLevel::Sandboxed,
                 binding: binding.clone(),
                 root_folder: declared_root(binding).map(|root| root.path.as_str().into()),
-                guest,
+                guest: guest.clone(),
                 working_folder: target.working_folder.to_owned(),
                 environment,
             })
             .await?;
-        let mut scope = client.connection_scope(call.session_id, call.server.clone());
+        let client = &self.caller.client;
+        let mut scope = client.connection_scope(key.0, binding.server_name().clone());
         scope.binding = Some(binding.clone());
+        if target.permission_level == PermissionLevel::Sandboxed
+            && matches!(reach, McpServerReach::Stdio { .. })
+        {
+            scope.sandbox = Some(McpServerSandbox {
+                driver,
+                provider: binding.provider().clone(),
+                working_folder: target.working_folder.to_owned(),
+                records: Arc::clone(&services.records),
+                guest_command: guest.as_ref().and_then(|home| home.command.clone()),
+                deny_paths: guest.map_or(policy.deny_paths, |home| home.deny_paths.clone()),
+            });
+        }
+        if !server.lifetime.is_current() {
+            return Err("The MCP server was removed.".into());
+        }
+        scope.workflow = Some(server);
         let connection =
-            McpServerConnection::reach(scope, reach, &self.spawner, Some(&self.sign_ins)).await?;
-        client.add_connection(connection).await;
-        Ok(())
+            McpServerConnection::reach(scope, reach, &services.spawner, Some(&services.sign_ins))
+                .await?;
+        Ok(client.publish_connection(key, connection).await)
     }
 
-    // Do not open a process that outlives a canceled launch or a closed session.
-    async fn ensure_open(
+    // Before a claim, a cancellation can drop the entire read, including a partial tool listing.
+    async fn before_dispatch<T>(
         &self,
+        standing: &McpStandingConnection,
         call: &StepToolCall,
-        target: StepToolTarget<'_>,
-    ) -> Result<Option<StepToolCallEnd>, PortError> {
-        let client = &self.caller.client;
-        let standing = client.standing_connection(call.session_id, &call.server);
+        work: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<ControlFlow<StepToolCallEnd, T>, PortError> {
         tokio::select! {
             biased;
-            ()=client.stopping.cancelled()=>Ok(Some(StepToolCallEnd::Stopping)),
-            ()=standing.closed()=>Ok(Some(StepToolCallEnd::Unknown)),
-            ()=call.cancel.cancelled()=>Ok(Some(StepToolCallEnd::Canceled)),
-            answer=self.open(call,target)=>answer.map(|()|None)
+            () = self.caller.client.stopping.cancelled() => Ok(Break(StepToolCallEnd::Stopping)),
+            () = standing.closed() => Ok(Break(StepToolCallEnd::Unknown)),
+            () = call.cancel.cancelled() => Ok(Break(StepToolCallEnd::Canceled)),
+            answer = work => answer.map(Continue),
         }
     }
 }
 
 impl StepToolCaller for WorkflowTools {
-    fn read_approval<'call>(
+    fn prepare<'call>(
         &'call self,
+        call: &'call mut StepToolCall,
         target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<StepToolApproval, PortError>> {
-        self.inventory.workflow_tool_approval(target).boxed()
-    }
-
-    fn call_tool<'call>(
-        &'call self,
-        call: StepToolCall,
-        target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<StepToolCallEnd, PortError>> {
+    ) -> BoxFuture<'call, Result<StepToolPreparation<'call>, PortError>> {
         async move {
-            if let Some(end) = self.ensure_open(&call, target).await? {
-                return Ok(end);
+            let key = workflow_key(call, target);
+            let standing = self.caller.client.standing_for(key.clone());
+            let _tracked = standing.track();
+            let inventory = &self.services.inventory;
+            let selection = self
+                .before_dispatch(&standing, call, async {
+                    let approval = inventory.workflow_tool_approval(target, &call.tool).await?;
+                    let connection = self
+                        .open(key, &standing, target, Arc::clone(&approval.server))
+                        .await?;
+                    let (metadata, revision) = connection.tool(call.tool.as_str()).await?;
+                    let tool = DispatchTool {
+                        connection,
+                        is_task_tool: metadata.is_task_tool,
+                        approval_revision: Some(revision),
+                    };
+                    Ok((approval, metadata.annotations, tool))
+                })
+                .await?;
+            let (approval, annotations, tool) = match selection {
+                Break(end) => return Ok(StepToolPreparation::Ended(end)),
+                Continue(selected) => selected,
+            };
+            let action = StepAction::McpCall {
+                binding: target.binding.clone(),
+                tool: call.tool.clone(),
+                approval_mode: approval.mode,
+                annotations,
+                lifetime: approval.server.lifetime.clone(),
+            };
+            let dispatch = async move {
+                let _tracked = standing.track();
+                let check = inventory.hold_workflow_tool(target, &call.tool, &approval);
+                let hold = match self.before_dispatch(&standing, call, check).await? {
+                    Break(end) => return Ok(Some(end)),
+                    Continue(Some(hold)) if tool.is_current(&standing) => hold,
+                    // Only this path can ask the step to prepare again. No receipt exists yet.
+                    Continue(_) => return Ok(None),
+                };
+                let contact = watch::Sender::new(McpTaskContact::Reached);
+                let answer = self
+                    .caller
+                    .dispatch
+                    .call_on(
+                        &standing,
+                        tool,
+                        take_call(call),
+                        &contact,
+                        &call.cancel,
+                        Some(hold),
+                    )
+                    .await;
+                finish(answer, &call.command_id, Some(target.redaction))
+                    .await
+                    .map(Some)
             }
-            self.caller
-                .dispatch_call(call, Some(target.redaction))
-                .await
+            .boxed();
+            Ok(StepToolPreparation::Ready { action, dispatch })
         }
         .boxed()
     }
@@ -278,7 +347,9 @@ impl StepToolCaller for WorkflowTools {
     ) -> BoxFuture<'call, Result<Option<StepToolCallEnd>, PortError>> {
         async move {
             let command = call.command_id.clone();
-            let recovered = self
+            let inventory = &self.services.inventory;
+            let recovered = inventory
+                .sources
                 .reads
                 .read(ReadLength::Short, move |connection| {
                     let answer = command.read_answer(connection)?;
@@ -292,31 +363,25 @@ impl StepToolCaller for WorkflowTools {
                 (None, Some((_, true))) => return Ok(Some(StepToolCallEnd::Unknown)),
                 (None, Some((receipt, false))) => receipt,
             };
-            if receipt
-                .task
-                .as_ref()
-                .is_some_and(|task| task.endpoint.is_address())
+            let client = &self.caller.client;
+            let mut standing = McpStandingConnection::already_closed(client.stopping.clone());
+            if let Some(task) = &receipt.task
+                && task.endpoint.is_address()
             {
-                self.read_approval(target).await?;
-                if let Some(end) = self.ensure_open(call, target).await? {
-                    return Ok(Some(end));
+                let key = workflow_key(call, target);
+                let feed = client.standing_for(key.clone());
+                let _tracked = feed.track();
+                let open = async {
+                    let approval = inventory.workflow_tool_approval(target, &call.tool).await?;
+                    self.open(key, &feed, target, approval.server).await
+                };
+                match self.before_dispatch(&feed, call, open).await? {
+                    Break(end) => return Ok(Some(end)),
+                    // Never send the saved task id to a different address.
+                    Continue(_) if feed.live(&task.endpoint).is_ok() => standing = feed,
+                    Continue(_) => {}
                 }
             }
-            let standing = self
-                .caller
-                .client
-                .standing_connection(call.session_id, &call.server);
-            // The session now reaches another address. Never send the old task id there.
-            let standing = if receipt.task.as_ref().is_some_and(|task| {
-                matches!(
-                    standing.live(&task.endpoint),
-                    Err(McpConnectionAbsence::Reconfigured)
-                )
-            }) {
-                McpStandingConnection::already_closed(self.caller.client.stopping.clone())
-            } else {
-                standing
-            };
             let contact = watch::Sender::new(McpTaskContact::Reached);
             let answer = self
                 .caller

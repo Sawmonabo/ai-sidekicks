@@ -10,6 +10,7 @@ import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { MCP_SCOPE_WORDS } from "#renderer/lib/mcp/scope-words.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -19,7 +20,6 @@ import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 import { HeldPairValues } from "../held-pair-values.js";
 import { addServerRefusalLine, type McpMutationOutcome } from "../mutation.js";
 import {
-  MCP_SCOPE_WORDS,
   NO_ATTACHED_PROJECT_WORDS,
   WRITABLE_MCP_SCOPES,
   type McpWritableScope,

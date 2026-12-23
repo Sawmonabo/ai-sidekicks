@@ -30,7 +30,9 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::test_fixture::{TestPermissionCheck, test_permission_check};
-use super::{PermissionCheck, PermissionCheckError, ProviderAskVerdict, ToolCallVerdict};
+use super::{
+    PermissionCheck, PermissionCheckError, ProviderAskVerdict, ToolCallVerdict, card_input_digest,
+};
 use crate::request_create::{ApprovalRequestCreateRequest, ApprovalRequestOrigin};
 use crate::rules::ApprovalRules;
 use crate::service::tests::{ApprovalFixture, from_json, held_by_a_live_call};
@@ -242,7 +244,7 @@ impl CheckFixture {
         let ask_id: NonEmptyText = from_json(json!(mint_uuid_v7()));
         let verdict = match self
             .check
-            .check_provider_ask(ask, &ask_id, withdrawal)
+            .check_provider_ask(ask, &ask_id, card_input_digest(ask), withdrawal)
             .await
         {
             Ok(verdict) => verdict,

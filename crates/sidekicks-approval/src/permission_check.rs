@@ -59,7 +59,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::machine::registry::{MachineRegistry, MachineRegistryReadError};
-use sidekicks_workflow::runs::step_action::StepActionCheck;
+use sidekicks_workflow::runs::step_action::{StepAction, StepActionCheck};
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -69,6 +69,7 @@ use crate::ask_description::{
     may_allow_stand, may_allow_stand_over, read_command_line,
 };
 use crate::callback_tool_approvals::decided_outcome;
+use crate::permission_asks::REMOVED_SERVER_REFUSAL;
 use crate::provider_ask_answers::{ProviderAskAnswer, answer_provider_ask};
 use crate::request_create::{
     ApprovalRequestCreateRequest, ApprovalRequestOrigin, ApprovalResourceDescriptor,
@@ -236,6 +237,7 @@ impl PermissionCheck {
         &self,
         ask: &ProviderPermissionAsk,
         ask_id: &NonEmptyText,
+        input_digest: Option<Sha256Hex>,
         withdrawal: &CancellationToken,
     ) -> Result<ProviderAskVerdict, PermissionCheckError> {
         let decision = ask.mcp_tool.as_ref().map(McpToolAsk::decision);
@@ -337,7 +339,7 @@ impl PermissionCheck {
                 ApprovalRequestOrigin {
                     ask_id: Some(ask_id.clone()),
                     tool_call_id: card_tool_call_id(ask),
-                    input_digest: card_input_digest(ask),
+                    input_digest,
                 },
             )
             .await?;
@@ -423,6 +425,21 @@ impl PermissionCheck {
         check: StepActionCheck,
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
         let action = &check.action;
+        // The delete either retires the prepared call first or sees its pending card.
+        let _hold = if let StepAction::McpCall { lifetime, .. } = action {
+            let hold = self.deps.rules.hold_write().await;
+            if !lifetime.is_current() {
+                return Ok(ToolCallVerdict::Settled(
+                    CallbackToolApprovalOutcome::Deny {
+                        basis: CallbackToolApprovalBasis::Policy,
+                        reason: REMOVED_SERVER_REFUSAL.to_owned(),
+                    },
+                ));
+            }
+            Some(hold)
+        } else {
+            None
+        };
         let reading = action
             .read(
                 &self.deps.shell_lines,
@@ -481,12 +498,6 @@ impl PermissionCheck {
         &self,
         ask: DaemonCardAsk,
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
-        // A concurrent server removal must see and cancel this workflow's pending card.
-        let _hold = if ask.tool_server.is_some() {
-            Some(self.deps.rules.hold_write().await)
-        } else {
-            None
-        };
         let rule = match &ask.rule_subject {
             Some(rule_subject) => {
                 self.deps
@@ -603,6 +614,7 @@ impl PermissionCheck {
         let approvals = &self.deps.approvals;
         let is_same_call = |card: &StoredApprovalRequest| {
             card.ask_id.is_none()
+                && card.input_digest == ask.input_digest
                 && card.resource_descriptor.action.as_ref() == Some(&ask.action)
                 && card.resource_descriptor.tool_server == ask.tool_server
         };

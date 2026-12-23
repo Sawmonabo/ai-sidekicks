@@ -12,6 +12,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { readWorkflowPayloadItems } from "#renderer/services/artifacts/workflow-payload-items.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { stepTabKey } from "../address.js";
 import { recordedReadFailure } from "../../read-failure.js";
 
 /** Where a payload's items were kept: inline on the step's row, or as an artifact of its size. */
@@ -50,12 +51,9 @@ export function useStepPayloadRead(
 ): StepPayloadReadHold {
   const [readRevision, setReadRevision] = useState(0);
   const { workflowRunId, nodeId, attempt, executionIndex } = step;
-  const subject =
-    `${workflowRunId}/${nodeId}/${String(attempt)}/${String(executionIndex)}/${which}/` +
-    `${step.status}/${step.finishedAt ?? ""}`;
   const { value: read } = useSubjectRead<StepPayloadRead, StepPayloadRead>(
     bridge,
-    subject,
+    stepTabKey(step, which),
     async (_subject, signal) => {
       const items: WorkflowItem[] = [];
       let cursor: WorkflowStepReadCursor | undefined;

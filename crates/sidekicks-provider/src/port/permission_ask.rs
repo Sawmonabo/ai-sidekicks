@@ -17,7 +17,9 @@ use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_policy::tool_call_approval::{McpToolAnnotations, requires_tool_call_approval};
+use sidekicks_policy::tool_call_approval::{
+    McpBindingLifetime, McpToolAnnotations, requires_tool_call_approval,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_port;
@@ -84,6 +86,8 @@ pub enum ProviderAskAction {
 pub struct McpToolAsk {
     /// The effective declaration in the calling conversation.
     pub binding: Option<McpServerBindingRef>,
+    /// The lifetime captured when the leg read its server settings.
+    pub lifetime: Option<McpBindingLifetime>,
     /// The server as the provider named it.
     pub server_name: McpServerName,
     /// The tool as its server named it, if the provider supplied it.
@@ -113,6 +117,15 @@ pub enum McpToolDecision {
 pub const DISABLED_TOOL_REFUSAL: &str = "This tool is switched off.";
 
 impl McpToolAsk {
+    /// A resolved binding can only authorize calls made during its original lifetime.
+    pub fn is_current(&self) -> bool {
+        self.binding.is_none()
+            || self
+                .lifetime
+                .as_ref()
+                .is_some_and(McpBindingLifetime::is_current)
+    }
+
     /// Whether the provider identified both the active binding and the tool on it.
     pub fn is_resolved(&self) -> bool {
         self.binding.is_some() && self.tool_name.is_some()
@@ -126,7 +139,7 @@ impl McpToolAsk {
     /// Applies the effective binding's settings. An unknown binding or an unresolved override
     /// can never grant approval.
     pub fn decision(&self) -> McpToolDecision {
-        if self.enabled == Some(false) {
+        if !self.is_current() || self.enabled == Some(false) {
             return McpToolDecision::Disabled;
         }
         match self.approval_mode {

@@ -12,24 +12,31 @@
 //!   kill of the group; a connection dropped unclosed kills it at once.
 
 use std::error::Error;
-use std::io;
+use std::io::{self, BufRead as _, Write as _};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
     ChildEnd, PathRules, Spawner, ask_child_to_stop, find_executables, read_child_exit,
     wrap_group_child_command,
 };
 use sidekicks_provider::child_ending::ChildEnds;
+use sidekicks_provider::driver::child_records::DaemonChildRecords;
+pub use sidekicks_provider::driver::command_sandbox::stdio::STDIO_SERVER_MODE;
+use sidekicks_provider::driver::command_sandbox::stdio::{StdioSandbox, apply_server_environment};
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::names_windows_program;
 use sidekicks_provider::process_exit::compose_process_exit;
+use sidekicks_provider::run::posture::CredentialDenyPath;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SpawnEnvironmentError, build_conversation_command_environment,
     remove_environment_names,
@@ -37,14 +44,16 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_provider::wsl::{self, GuestCommand};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
+use sidekicks_std::standard_error::write_error_line;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
 use sidekicks_workflow::secrets::redaction::{RunRedaction, StreamScrubber};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::client::connection::{
-    McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
+    DEFAULT_STARTUP_TIMEOUT, McpConnectionError, McpConnectionScope, McpConnectionStart,
+    McpServerConnection, end_failed_start,
 };
 use crate::client::raw_copy::{RawLineTee, RawReplyCopy};
 
@@ -66,6 +75,7 @@ type ErrorOutputTail = OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>;
 pub(crate) type ProcessEnd = Result<ProcessExit, Arc<io::Error>>;
 
 /// A tool server the daemon starts as a child and talks to over its standard input and output.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct McpStdioServer {
     /// The program: an absolute path, or a name or relative path found as a shell finds it.
     pub(crate) program: PathBuf,
@@ -76,7 +86,139 @@ pub(crate) struct McpStdioServer {
     /// The folder it starts in, where the entry names one.
     pub(crate) working_folder: Option<PathBuf>,
     /// How long its start may take, `None` for the 30 s default.
+    #[serde(skip)]
     pub(crate) startup_timeout: Option<Duration>,
+}
+
+/// The sandbox required by this workflow connection, in the run's own place.
+#[derive(Clone)]
+pub(super) struct McpServerSandbox {
+    /// The binding's driver, used for native starts.
+    pub(super) driver: Arc<dyn ProviderDriver>,
+    /// The run's writable root, independent of the entry's starting directory.
+    pub(super) working_folder: PathBuf,
+    /// Which driver to use in the distribution and whose sandbox to name in a refusal.
+    pub(super) provider: ProviderId,
+    /// The provider program configured for the distribution.
+    pub(super) guest_command: Option<String>,
+    /// Tracks native server trees for shutdown and recovery.
+    pub(super) records: Arc<dyn DaemonChildRecords>,
+    /// The credential paths of the machine where the server runs.
+    pub(super) deny_paths: Vec<CredentialDenyPath>,
+}
+
+struct SandboxPipes {
+    input: Box<dyn AsyncWrite + Unpin + Send>,
+    output: Box<dyn AsyncRead + Unpin + Send>,
+    process: StdioProcess,
+}
+
+impl McpServerSandbox {
+    async fn start(
+        self,
+        spawner: &Spawner,
+        scope: &McpConnectionScope,
+        scrubber: StreamScrubber,
+        profiles: Vec<serde_json::Value>,
+    ) -> io::Result<SandboxPipes> {
+        let sandbox = StdioSandbox {
+            working_folder: self.working_folder,
+            guest_command: self.guest_command,
+            deny_paths: self.deny_paths,
+            profiles,
+        };
+        if let Some((place, _)) = scope.distribution.as_ref() {
+            let request = sidekicks_workflow::wsl::Request::LaunchStdio(self.provider);
+            let mut stream = sidekicks_platforms::wsl::open(spawner, place, &request).await?;
+            stream.reply(&sandbox).await?;
+            let child = wsl::receive_child(stream).await?;
+            Ok(SandboxPipes {
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                process: StdioProcess::observed(
+                    child.ends,
+                    Some(child.error),
+                    scope,
+                    scrubber,
+                    async move { child.exit.await.map_err(io::Error::other)? },
+                ),
+            })
+        } else {
+            let child = sandbox
+                .launch(self.driver.as_ref(), spawner, &self.records)
+                .await?;
+            Ok(SandboxPipes {
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                process: StdioProcess::observed(
+                    child.ends,
+                    Some(child.error),
+                    scope,
+                    scrubber,
+                    async move { child.exit.await.map_err(io::Error::other)? },
+                ),
+            })
+        }
+    }
+}
+
+// Do not send the server's private values until the helper has started. Wait for the second
+// marker so the helper's buffered input cannot consume any of the protocol's first request.
+const HELPER_READY: u8 = 0;
+
+impl SandboxPipes {
+    async fn send_server(&mut self, server: McpStdioServer) -> io::Result<()> {
+        self.read_ready().await?;
+        let mut frame = serde_json::to_vec(&server)?;
+        frame.push(b'\n');
+        self.input.write_all(&frame).await?;
+        self.input.flush().await?;
+        self.read_ready().await
+    }
+
+    async fn read_ready(&mut self) -> io::Result<()> {
+        if self.output.read_u8().await? != HELPER_READY {
+            return Err(io::Error::other(
+                "The sandbox did not start the tool server helper.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Runs inside the provider sandbox, replacing the helper with the configured server.
+/// Fails without launching it if the private startup frame was interrupted.
+pub fn run_stdio_server() -> ExitCode {
+    let error = match read_server_command() {
+        Ok(mut command) => sidekicks_platforms::exec_command(&mut command),
+        Err(error) => error,
+    };
+    write_error_line(&format!("Could not start the tool server. {error}"));
+    ExitCode::FAILURE
+}
+
+fn read_server_command() -> io::Result<std::process::Command> {
+    let ready = || {
+        let mut output = io::stdout().lock();
+        output.write_all(&[HELPER_READY])?;
+        output.flush()
+    };
+    ready()?;
+    let mut frame = Vec::new();
+    io::stdin().lock().read_until(b'\n', &mut frame)?;
+    if frame.pop() != Some(b'\n') {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let server: McpStdioServer = serde_json::from_slice(&frame)?;
+    let program = find_server_program(&server, &server.environment)?;
+    let mut command = std::process::Command::new(program);
+    command.args(server.arguments);
+    apply_server_environment(&mut command, server.environment);
+    if let Some(folder) = server.working_folder {
+        command.current_dir(folder);
+    }
+    ready()?;
+    Ok(command)
 }
 
 /// The environment a stdio server's own values are laid over.
@@ -109,7 +251,8 @@ impl McpServerConnection {
         spawner: &Spawner,
         server: McpStdioServer,
         base: McpServerBaseEnvironment<'_>,
-        scope: McpConnectionScope,
+        mut scope: McpConnectionScope,
+        sandbox_profiles: Vec<serde_json::Value>,
     ) -> Result<Self, McpConnectionError> {
         let mut start = McpConnectionStart::stdio(server.startup_timeout, None);
         let rules = if scope.distribution.is_some() {
@@ -129,13 +272,45 @@ impl McpServerConnection {
                 .collect::<Vec<_>>(),
         )
         .stream();
-        if let Some((place, _)) = scope.distribution.as_ref() {
-            if names_windows_program(&server.program.to_string_lossy(), &server.arguments) {
-                return Err(McpConnectionError::Start(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "The tool server names a Windows program.",
-                )));
+        if scope.distribution.is_some()
+            && names_windows_program(&server.program.to_string_lossy(), &server.arguments)
+        {
+            return Err(McpConnectionError::Start(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The tool server names a Windows program.",
+            )));
+        }
+        if let Some(sandbox) = scope.sandbox.take() {
+            let timeout = server.startup_timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut pipes = tokio::time::timeout_at(
+                deadline,
+                sandbox.start(spawner, &scope, scrubber, sandbox_profiles),
+            )
+            .await
+            .map_err(|_elapsed| McpConnectionError::StartupTimedOut { timeout })?
+            .map_err(McpConnectionError::Start)?;
+            let server = McpStdioServer {
+                environment,
+                ..server
+            };
+            let handshake = tokio::time::timeout_at(deadline, pipes.send_server(server)).await;
+            if let Err(error) = handshake
+                .map_err(|_elapsed| McpConnectionError::StartupTimedOut { timeout })
+                .and_then(|result| result.map_err(McpConnectionError::Start))
+            {
+                drop((pipes.input, pipes.output));
+                return Err(end_failed_start(error, Some(pipes.process)).await);
             }
+            start.hold(pipes.process);
+            let raw = RawReplyCopy::default();
+            let transport = AsyncRwTransport::new_client(
+                RawLineTee::new(pipes.output, raw.clone()),
+                pipes.input,
+            );
+            return Self::open(transport, raw, scope, start).await;
+        }
+        if let Some((place, _)) = scope.distribution.as_ref() {
             let working_folder = server.working_folder.ok_or_else(|| {
                 McpConnectionError::Start(io::Error::new(
                     io::ErrorKind::InvalidInput,

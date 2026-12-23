@@ -7,23 +7,25 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::workflow::definition::document::WorkflowToolBinding;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_policy::tool_call_approval::McpToolAnnotations;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::ports::PortError;
+use crate::runs::step_action::StepAction;
 use crate::secrets::redaction::RunRedaction;
 
 /// What the client needs to reach exactly the server this workflow was granted.
 #[derive(Clone, Copy)]
 pub struct StepToolTarget<'step> {
-    /// The server and tool named by the workflow author.
-    pub binding: &'step WorkflowToolBinding,
+    /// The exact server selected by the workflow author.
+    pub binding: &'step McpServerBindingRef,
+    /// The run's level determines which sandbox the server needs.
+    pub permission_level: PermissionLevel,
     /// The workflow project that limits which declarations the server may use.
     pub project: Option<sidekicks_contracts::project::ProjectId>,
     /// The working folder's native location or distribution.
@@ -36,21 +38,29 @@ pub struct StepToolTarget<'step> {
     pub redaction: &'step RunRedaction,
 }
 
-/// The approval settings and latest tool hints for the exact binding a workflow will call.
-pub struct StepToolApproval {
-    /// The effective setting after per-tool overrides.
-    pub mode: McpApprovalMode,
-    /// Only the hints the server actually reported.
-    pub annotations: McpToolAnnotations,
+/// The result of opening a workflow's tool before asking for approval.
+pub enum StepToolPreparation<'call> {
+    /// The server supplied the facts for this check. Only poll the dispatch after approval.
+    Ready {
+        /// The action on the connection that will receive the call.
+        action: StepAction,
+        /// A changed connection, tool list or approval mode returns `None` before any claim.
+        /// Prepare the same call again in that case. A claimed call can never return `None`.
+        dispatch: BoxFuture<'call, Result<Option<StepToolCallEnd>, PortError>>,
+    },
+    /// The caller canceled, the session closed or the service stopped before approval.
+    Ended(StepToolCallEnd),
 }
 
 /// Calls a tool server's tool for a step and records the call's receipt.
 pub trait StepToolCaller: Send + Sync {
-    /// Reads this exact binding's policy, refusing unavailable or disabled tools.
-    fn read_approval<'call>(
+    /// Checks the binding and reads the tool on its live connection. Fails on a disabled or
+    /// unavailable target. The dispatch takes the arguments only once the call is authorized.
+    fn prepare<'call>(
         &'call self,
+        call: &'call mut StepToolCall,
         target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<StepToolApproval, PortError>>;
+    ) -> BoxFuture<'call, Result<StepToolPreparation<'call>, PortError>>;
 
     /// Recovers an earlier dispatch by its receipt. None means nothing was sent for this item.
     fn reattach<'call>(
@@ -58,15 +68,6 @@ pub trait StepToolCaller: Send + Sync {
         call: &'call StepToolCall,
         target: StepToolTarget<'call>,
     ) -> BoxFuture<'call, Result<Option<StepToolCallEnd>, PortError>>;
-
-    /// Calls `call`'s tool and returns how the call ended. Fails when the call was not sent for a
-    /// reason other than its cancel or the daemon's stop, when its end was not recorded, or when
-    /// the call ended without an end the client could read, its receipt recorded failed or unknown.
-    fn call_tool<'call>(
-        &'call self,
-        call: StepToolCall,
-        target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<StepToolCallEnd, PortError>>;
 }
 
 /// The receipt namespace recovered with the workflow's session and redaction context.
@@ -236,10 +237,11 @@ pub enum StepToolCallEnd {
 
 #[cfg(test)]
 impl StepToolCaller for super::RefusingPorts {
-    fn read_approval<'call>(
+    fn prepare<'call>(
         &'call self,
+        _call: &'call mut StepToolCall,
         _target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<StepToolApproval, PortError>> {
+    ) -> BoxFuture<'call, Result<StepToolPreparation<'call>, PortError>> {
         Box::pin(async { Err(super::REFUSED_PORT_CALL.into()) })
     }
     fn reattach<'call>(
@@ -247,13 +249,6 @@ impl StepToolCaller for super::RefusingPorts {
         _call: &'call StepToolCall,
         _target: StepToolTarget<'call>,
     ) -> BoxFuture<'call, Result<Option<StepToolCallEnd>, PortError>> {
-        Box::pin(async { Err(super::REFUSED_PORT_CALL.into()) })
-    }
-    fn call_tool<'call>(
-        &'call self,
-        _call: StepToolCall,
-        _target: StepToolTarget<'call>,
-    ) -> BoxFuture<'call, Result<StepToolCallEnd, PortError>> {
         Box::pin(async { Err(super::REFUSED_PORT_CALL.into()) })
     }
 }

@@ -1,5 +1,4 @@
-//! `agent.callbackTool.list`: the daemon's callback tools as the allowlist picker reads them, the
-//! session tools this daemon's life offers. The machine's own catalog: no session is read.
+//! The machine's callback tools for the agent and workflow editors.
 
 use futures::FutureExt as _;
 use sidekicks_agent::tools::group::AgentTool;
@@ -11,6 +10,8 @@ use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+
+use crate::agent_tools::executor::callback_tools;
 
 /// Registers `agent.callbackTool.list` over `offered`, the session tools this daemon's life offers,
 /// which the start registers once the tool server has fixed them. Fails the start when the method
@@ -27,23 +28,14 @@ pub(crate) fn register_callback_tool_list(
     )
 }
 
-// Each of `tools` as the picker lists it: its name, its summary line, and no label, since no
-// session tool carries words of its own beyond its name.
 fn callback_tool_entries(tools: &[AgentTool]) -> Vec<CallbackToolEntry> {
-    tools
-        .iter()
-        .map(|tool| (tool.description.name, tool.description.summary))
-        .chain(
-            crate::agent_tools::browser::BROWSER_TOOLS
-                .iter()
-                .map(|tool| (tool.name.as_str(), tool.description.as_str())),
-        )
+    callback_tools(tools)
         .map(|(name, description)| CallbackToolEntry {
             name: FreeFormText::new(name.to_owned())
-                .expect("a session tool's name fits a provider tool name"),
+                .expect("a callback tool's name fits a provider tool name"),
             label: None,
             description: BoundedText::new(description.to_owned())
-                .expect("a session tool's summary fits a provider tool description"),
+                .expect("a callback tool's summary fits a provider tool description"),
         })
         .collect()
 }

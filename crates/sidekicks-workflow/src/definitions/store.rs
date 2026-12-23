@@ -213,6 +213,7 @@ pub(crate) struct WorkflowDefinitionStore {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     node_kinds: Arc<NodeKindTable>,
+    offers_callback: Box<dyn Fn(&str) -> bool + Send + Sync>,
     shell_line_bound: Arc<ShellLineReadingBound>,
     /// The store a deleted workflow's kept artifacts are deleted through.
     payloads: Arc<dyn StepPayloadArtifacts>,
@@ -239,14 +240,13 @@ struct SavedVersion {
 }
 
 impl WorkflowDefinitionStore {
-    /// The store reading through `pool`, writing through `writer`, checking each save against the
-    /// rules `node_kinds` gives each node's kind, reading command lines inside `shell_line_bound`,
-    /// the daemon's one bound on shell-line reads, and deleting a deleted workflow's kept artifacts
-    /// through `payloads`.
+    /// Checks saves against the node kinds, the machine's callback tools and the shell line
+    /// bound. Deleting a workflow removes its kept artifacts through `payloads`.
     pub(crate) fn new(
         pool: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
         node_kinds: Arc<NodeKindTable>,
+        offers_callback: Box<dyn Fn(&str) -> bool + Send + Sync>,
         shell_line_bound: Arc<ShellLineReadingBound>,
         payloads: Arc<dyn StepPayloadArtifacts>,
         packages: Arc<CodePackages>,
@@ -255,6 +255,7 @@ impl WorkflowDefinitionStore {
             pool,
             writer,
             node_kinds,
+            offers_callback,
             shell_line_bound,
             payloads,
             packages,
@@ -752,7 +753,12 @@ impl WorkflowDefinitionStore {
                 }
             }
             if let Some(kind) = self.node_kinds.kind_of(node) {
-                let faults = check_node_params(node, &node_place, &kind.spec.params)?;
+                let faults = check_node_params(
+                    node,
+                    &node_place,
+                    &kind.spec.params,
+                    self.offers_callback.as_ref(),
+                )?;
                 param_findings.extend(faults.findings);
                 unreadable.extend(faults.unreadable);
             }

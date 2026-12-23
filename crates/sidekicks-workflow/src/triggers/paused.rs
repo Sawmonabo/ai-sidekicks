@@ -10,7 +10,9 @@ use sidekicks_store::database::stored_column::{optional_text_column, text_column
 
 use super::delivery::Occurrence;
 use super::{Armed, TriggerServices, Worker};
+use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
+use crate::engine::start::WorkflowRunStartError;
 use crate::engine::start::hold::PendingStart;
 
 fn key(position: u64) -> String {
@@ -75,11 +77,12 @@ impl TriggerServices {
     }
 }
 
-impl Worker {
-    /// Rebuilds the count and endpoints after recovery and changes that may withdraw triggers.
-    pub(super) async fn refresh_starts(&self) -> Result<(), PortError> {
+impl WorkflowEngine {
+    /// Restores the trigger queue before other starts can enter and after triggers change.
+    /// A read failure leaves the queue untouched.
+    pub async fn restore_starts(&self) -> Result<(), PortError> {
         let (count, first, last) = self
-            .services
+            .reloader
             .pool
             .read(ReadLength::Short, |reader| {
                 let mut statement = reader.prepare_cached(
@@ -95,18 +98,17 @@ impl Worker {
                 })?)
             })
             .await?;
-        self.services
-            .engine
-            .starts
-            .restore(usize::try_from(count)?, first, last);
+        self.starts.restore(usize::try_from(count)?, first, last);
         Ok(())
     }
+}
 
+impl Worker {
     /// Replays one occurrence, allowing commands and a second pause between releases.
     pub(super) async fn release_start(&mut self, number: u64) -> Result<(), PortError> {
         let services = &self.services;
         let Some(waiting) = services.waiting_fire(number).await? else {
-            return self.refresh_starts().await;
+            return services.engine.restore_starts().await;
         };
         let Some(armed) = self.armed.get_mut(&waiting.id) else {
             return Err("A paused workflow trigger was not rearmed.".into());
@@ -139,16 +141,19 @@ impl Worker {
                 // An approval can arrive while the gate opens and put this fire at the
                 // back of the line. Read the new head before releasing the next start.
                 armed.hold(services, &fire, Some(&key)).await?;
-                return self.refresh_starts().await;
+                return services.engine.restore_starts().await;
             }
             Err(error) => {
-                // A policy refusal ends this occurrence. A database fault or shutdown
-                // leaves it queued for the next release.
-                if !matches!(
-                    error.downcast_ref::<HandlerError>(),
-                    Some(HandlerError::Refused(_))
-                ) {
-                    return Err(error);
+                // A refused start or a deleted chain root ends only this occurrence.
+                // Database faults and shutdown leave it queued for the next release.
+                match error.downcast_ref::<HandlerError>() {
+                    Some(HandlerError::Refused(_)) => {}
+                    Some(HandlerError::Internal(fault))
+                        if matches!(
+                            fault.downcast_ref::<WorkflowRunStartError>(),
+                            Some(WorkflowRunStartError::ChainRootMissing { .. })
+                        ) => {}
+                    _ => return Err(error),
                 }
                 let guard = definition.advance(last, definition.next.as_ref(), None);
                 services

@@ -24,11 +24,13 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use rmcp::service::ServiceError;
 use sidekicks_std::bounded_wait::wait_within;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::binding::store::McpBindingKey;
 use crate::client::connection::McpServerConnection;
 use crate::client::connection::standing::{McpReplacement, McpStandingConnection};
 use crate::client::poll::{PollError as _, PollFailure};
@@ -144,6 +146,32 @@ struct CallHandleSink<'recorder> {
     handle: Mutex<Option<(McpTaskGeneration, String)>>,
 }
 
+// A workflow approval belongs to one listing of this exact transport.
+struct DispatchTool {
+    connection: Arc<McpServerConnection>,
+    is_task_tool: bool,
+    approval_revision: Option<u64>,
+}
+
+impl DispatchTool {
+    fn is_current(&self, standing: &McpStandingConnection) -> bool {
+        let Some(revision) = self.approval_revision else {
+            return true;
+        };
+        !self.connection.service.is_closed()
+            && self.connection.has_tool_revision(revision)
+            && self
+                .connection
+                .scope
+                .workflow
+                .as_ref()
+                .is_some_and(|server| server.lifetime.is_current())
+            && standing
+                .current()
+                .is_some_and(|live| Arc::ptr_eq(&live, &self.connection))
+    }
+}
+
 impl McpToolDispatch {
     /// A dispatch recording each call's receipt and each accepted task's handle through
     /// `writer`.
@@ -189,7 +217,25 @@ impl McpToolDispatch {
                 read.map_err(McpToolDispatchError::ToolsRead)?
             }
         };
-        // The tools read can take a whole request's wait, so the marks are read again.
+        let tool = DispatchTool {
+            connection,
+            is_task_tool,
+            approval_revision: None,
+        };
+        self.call_on(standing, tool, call, contact, cancellation, None)
+            .await
+    }
+
+    // The caller tracks this work on the feed throughout selection and dispatch.
+    async fn call_on(
+        &self,
+        standing: &McpStandingConnection,
+        tool: DispatchTool,
+        call: McpToolCall,
+        contact: &watch::Sender<McpTaskContact>,
+        cancellation: &CancellationToken,
+        binding_hold: Option<KeyHold<'_, McpBindingKey>>,
+    ) -> Result<McpDispatchedCall, McpToolDispatchError> {
         read_marks(standing, cancellation)?;
         let receipt_id = match &call.claimed {
             Some(claimed) => claimed.receipt_id,
@@ -199,6 +245,33 @@ impl McpToolDispatch {
                 .await
                 .map_err(McpToolDispatchError::Receipt)?,
         };
+        // The claim orders this call before any waiting edit. No transport waits hold this lock.
+        drop(binding_hold);
+        // A withdrawal while the claim was queued must never send or replay the call.
+        if tool.approval_revision.is_some() {
+            let race = if standing.is_stopping() {
+                Some(CallRace::ClientStopping)
+            } else if standing.is_closed() {
+                Some(CallRace::Settled(
+                    Ok(McpToolCallEnd::Canceled),
+                    CommandOutcome::Unknown,
+                ))
+            } else if cancellation.is_cancelled() {
+                Some(CallRace::Canceled)
+            } else if !tool.is_current(standing) {
+                Some(CallRace::Ended(Ok(McpToolCallEnd::ConnectionClosed)))
+            } else {
+                None
+            };
+            if let Some(race) = race {
+                return self.end_dispatch(standing, receipt_id, race).await;
+            }
+        }
+        let DispatchTool {
+            connection,
+            is_task_tool,
+            ..
+        } = tool;
         let wait = if call.claimed.is_some() {
             CancellationToken::new()
         } else {

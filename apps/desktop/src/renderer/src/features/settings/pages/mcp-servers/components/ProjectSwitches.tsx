@@ -13,7 +13,7 @@ import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import type { McpMutationOutcome } from "../mutation.js";
-import { isProjectRoot } from "../project-roots.js";
+import { isProjectRoot, isSwitchedOffIn } from "#renderer/lib/mcp/project-roots.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import {
   attachedProjectsOf,
@@ -105,13 +105,6 @@ const PROJECT_ROOTS_UNREAD_CODE = "mcp-project-roots-unread";
 const ROOT_READ_FAILURE_CAUSE_WORDS: Readonly<Record<McpRootReadFailureCause, string>> = {
   noAccess: "No access",
 };
-
-/** Whether the server is switched off in `project`'s root, in that project's distribution. */
-function isSwitchedOffIn(entry: McpServerInventoryEntry, project: ProjectListEntry): boolean {
-  return (entry.disabledIn ?? []).some(
-    (origin) => "path" in origin && isProjectRoot(project, origin),
-  );
-}
 
 /** `Couldn't load <N> projects`, with the cause after ` · ` where every unread root shares it. */
 function unreadProjectsWords(failures: readonly McpRootReadFailure[]): string {

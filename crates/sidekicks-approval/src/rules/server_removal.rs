@@ -30,7 +30,7 @@ use super::{
     NOT_REVOKED_SQL, RULE_SELECT_LIST_SQL, RULE_SOURCE_SQL, RuleRow, RuleWriteHold,
     SELECT_RULES_IN_FORCE_SQL, is_project_rule, provider_rule_of, revoked_payload, rule_row_of,
 };
-use crate::permission_asks::PermissionAsks;
+use crate::permission_asks::{PermissionAsks, REMOVED_SERVER_REFUSAL};
 use crate::refusals::approval_rule_revoke_not_kept;
 
 // Narrow the read by server name. The typed comparison below also checks provider and scope.
@@ -242,7 +242,7 @@ impl McpRuleRemoval for ServerRemoval<'_> {
             let mut failures = Vec::new();
             for (run_id, request_id) in &self.refusals {
                 let refusal = ProviderPermissionAnswer::Refuse {
-                    reason: Some("This tool's server was removed.".to_owned()),
+                    reason: Some(REMOVED_SERVER_REFUSAL.to_owned()),
                     made_rule: None,
                 };
                 let params = RespondToRequestParams {

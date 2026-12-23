@@ -85,6 +85,9 @@ pub(crate) enum McpRequestError {
         /// The request's method.
         method: String,
     },
+    /// The list kept changing before any complete revision could be read.
+    #[error("the tool server's listing changed while reading its tools")]
+    ListingChanged,
     /// The answer does not read as the result the request asks for, or as a JSON-RPC error.
     #[error("the tool server's answer to {method} does not read as its result")]
     Malformed {
@@ -112,6 +115,15 @@ struct PendingRequest<'requests> {
 }
 
 impl PageCursors {
+    /// A changed listing starts over with fresh cursors and the original read's remaining pages.
+    pub(super) fn restart(&mut self) -> Result<(), McpRequestError> {
+        if self.pages >= MAX_LIST_PAGES {
+            return Err(McpRequestError::ListingChanged);
+        }
+        self.seen.clear();
+        Ok(())
+    }
+
     /// The cursor to read the page after one whose `nextCursor` is `next` at; `None` once the
     /// list ends, repeats a cursor or reaches the page cap, the last two logged.
     pub(super) fn follow(&mut self, method: &str, next: Option<String>) -> Option<String> {
@@ -430,8 +442,8 @@ mod tests {
     };
 
     // Mutations: in `PageCursors::follow`, leave out the repeated-cursor stop or the page cap,
-    // and either list never ends and the test times out; or replace `extend` with assignment in
-    // `list_all_prompts` or `read_task_tools`, which keeps only the last page read.
+    // and either list never ends and the test times out. Keeping only the final page loses the
+    // first prompt and the task tool.
     #[rstest]
     #[case::a_repeated_cursor(false, 2)]
     #[case::a_list_that_never_ends(true, MAX_LIST_PAGES)]

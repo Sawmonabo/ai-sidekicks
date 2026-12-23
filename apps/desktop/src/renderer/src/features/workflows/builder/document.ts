@@ -3,6 +3,7 @@ import {
   checkWorkflowNodeParams,
   deriveWorkflowHandles,
 } from "@ai-sidekicks/contracts/workflow/definition/check";
+import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
 import {
   WORKFLOW_DOCUMENT_SCHEMA_VERSION,
   type WorkflowDraftDocument,
@@ -10,6 +11,7 @@ import {
   type WorkflowTriggerNode,
   type WorkflowCanvasPoint,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
+import { parseWorkflowHandle } from "@ai-sidekicks/contracts/workflow/definition/handle-parsing";
 import type {
   WorkflowDefinitionFinding,
   WorkflowGraphCheckInput,
@@ -144,6 +146,32 @@ export function graphInput(
   return { ...(trigger === undefined ? {} : { trigger }), nodes, edges, nodeHandles };
 }
 
+/** An attached tool has a step of its own only if a main path leads to it from the trigger. */
+export function isToolOnly(graph: WorkflowGraphCheckInput, id: WorkflowNodeId): boolean {
+  const handles = graph.nodeHandles[id];
+  if (!handles?.outputs.some((output) => output.type === "tool")) return false;
+  if (handles.inputs.length === 0) return true;
+  const attached = graph.edges.some(
+    (edge) =>
+      edge.source === id &&
+      handles.outputs.some((output) => output.type === "tool" && output.id === edge.sourceHandle),
+  );
+  if (!attached) return false;
+  const incoming = Map.groupBy(graph.edges, (edge) => edge.target);
+  const ancestors = new Set([id]);
+  for (const node of ancestors) {
+    if (node === graph.trigger?.id) return false;
+    for (const edge of incoming.get(node) ?? []) {
+      if (
+        parseWorkflowHandle(edge.sourceHandle).type === "main" &&
+        parseWorkflowHandle(edge.targetHandle).type === "main"
+      )
+        ancestors.add(edge.source);
+    }
+  }
+  return true;
+}
+
 /** The refusal with its node names in place of wire ids. */
 export function findingWords(
   finding: WorkflowDefinitionFinding,
@@ -168,6 +196,7 @@ export function validationIssues(
   input: WorkflowGraphCheckInput,
   document: WorkflowDraftDocument,
   kinds: readonly WorkflowNodeKindSpec[],
+  catalog: readonly CallbackToolEntry[] | undefined,
 ): string[] {
   const messages = checkWorkflowGraph(input).map((finding) => findingWords(finding, document));
   if (document.name.trim() === "") messages.unshift("Give the workflow a name.");
@@ -177,8 +206,17 @@ export function validationIssues(
       messages.push(`${node.name} · This node is unavailable.`);
       continue;
     }
-    for (const issue of checkWorkflowNodeParams({ params: node.params, specs: spec.params })) {
+    const issues = checkWorkflowNodeParams({ params: node.params, specs: spec.params });
+    for (const issue of issues) {
       messages.push(`${node.name} · ${issue.path.join(".")} ${issue.message}`);
+    }
+    if (catalog === undefined) continue;
+    for (const field of spec.params) {
+      if (field.type !== "callbackTool" || issues.some((issue) => issue.path[0] === field.id))
+        continue;
+      const name = node.params[field.id];
+      if (typeof name === "string" && !catalog.some((tool) => tool.name === name))
+        messages.push(`${node.name} · Choose an available app tool.`);
     }
   }
   return messages;

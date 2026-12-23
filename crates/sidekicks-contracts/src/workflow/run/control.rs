@@ -51,7 +51,7 @@ ts_constants! {
     /// A start of a version holding nodes whose kind the daemon does not list at the version each
     /// records. Nothing runs.
     WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE = RefusalCode::WorkflowRunNodeKindUnavailable;
-    /// A start of a version with edges naming main handles their nodes' kinds do not declare.
+    /// A start of a version with undeclared main or tool handles.
     /// Nothing runs.
     WORKFLOW_RUN_HANDLE_UNDECLARED_CODE = RefusalCode::WorkflowRunHandleUndeclared;
     /// A start that leaves a required input of the workflow unfilled, or gives an input a value
@@ -654,8 +654,7 @@ pub struct WorkflowRunNodeKindUnavailableDetails {
     pub node_ids: BoundedVec<WorkflowNodeId, 1, { usize::MAX }>,
 }
 
-/// The undeclared-handle refusal's details: each edge end naming a main handle its node's kind
-/// does not declare, as a node and its handle at one index of the two lists.
+/// Each undeclared main or tool handle shares its index with its node in the two lists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkflowRunHandleUndeclaredDetails {

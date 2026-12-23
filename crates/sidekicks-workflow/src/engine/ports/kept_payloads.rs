@@ -9,11 +9,12 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::Notify;
 
-use super::artifacts::{ArtifactSource, ArtifactStream, StepArtifact};
+use super::artifacts::{ArtifactSource, ArtifactStream, StepArtifact, StepPayloadSource};
 
 use crate::engine::ports::{PortError, REFUSED_PORT_CALL, StepPayloadArtifacts};
 
@@ -22,6 +23,8 @@ use crate::engine::ports::{PortError, REFUSED_PORT_CALL, StepPayloadArtifacts};
 pub(crate) struct KeptPayload {
     /// The session the payload was written in.
     pub(crate) session_id: SessionId,
+    /// The run that owns the reference, even when the step was replayed.
+    pub(crate) owner: WorkflowRunId,
     /// The step that wrote it.
     pub(crate) step: WorkflowStepKey,
     /// The bytes written.
@@ -133,7 +136,7 @@ impl StepPayloadArtifacts for KeptPayloads {
     ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>> {
         Box::pin(async move {
             let bytes = match output.source {
-                ArtifactSource::Bytes(bytes) => bytes,
+                ArtifactSource::Bytes(bytes) | ArtifactSource::Tab(bytes) => bytes,
                 ArtifactSource::Stored(id) => self.read(&id).await?,
                 ArtifactSource::Stream { mut reader, size } => {
                     let mut bytes = Vec::new();
@@ -151,7 +154,14 @@ impl StepPayloadArtifacts for KeptPayloads {
                 file_name: BoundedText::new(output.name).ok_or(REFUSED_PORT_CALL)?,
                 size: SafeInt::new(bytes.len() as u64).ok_or(REFUSED_PORT_CALL)?,
             };
-            self.write(session_id, step, artifact_id, bytes, 1).await?;
+            self.write(
+                session_id,
+                step,
+                artifact_id,
+                StepPayloadSource::Bytes(bytes),
+                1,
+            )
+            .await?;
             Ok(reference)
         })
     }
@@ -161,7 +171,7 @@ impl StepPayloadArtifacts for KeptPayloads {
         session_id: SessionId,
         step: &'call WorkflowStepKey,
         artifact_id: ArtifactId,
-        bytes: Vec<u8>,
+        source: StepPayloadSource,
         item_count: u64,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         let limit = *self.write_limit.lock().expect("the test's payloads lock");
@@ -170,8 +180,25 @@ impl StepPayloadArtifacts for KeptPayloads {
         if limit.is_some_and(|limit| writes.len() >= limit) {
             return Box::pin(async { Err(REFUSED_PORT_CALL.into()) });
         }
+        let (bytes, owner) = match source {
+            StepPayloadSource::Bytes(bytes) => (bytes, step.workflow_run_id),
+            StepPayloadSource::Reused {
+                session_id,
+                artifact_id,
+                owner,
+            } => {
+                let Some(original) = writes
+                    .iter()
+                    .find(|kept| kept.artifact_id == artifact_id && kept.session_id == session_id)
+                else {
+                    return Box::pin(async { Err(REFUSED_PORT_CALL.into()) });
+                };
+                (original.bytes.clone(), owner)
+            }
+        };
         writes.push(KeptPayload {
             session_id,
+            owner,
             step: step.clone(),
             bytes,
             item_count,

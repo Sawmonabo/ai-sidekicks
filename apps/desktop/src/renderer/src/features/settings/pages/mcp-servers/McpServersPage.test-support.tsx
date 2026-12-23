@@ -77,6 +77,7 @@ export const FILESYSTEM: McpServerInventoryEntry = {
   tools: [
     {
       toolName: "write_file",
+      isListed: true,
       enabled: { value: true, source: "server" },
       approvalMode: { value: "prompt", source: "override", serverValue: "auto" },
       idempotencyClass: {

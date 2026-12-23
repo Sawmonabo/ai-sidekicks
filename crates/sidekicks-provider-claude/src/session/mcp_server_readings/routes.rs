@@ -15,7 +15,7 @@ use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::mcp_server::resources::{McpServerReach, not_a_session_server};
 use sidekicks_provider::driver::mcp_server::status::{
     FAILURE_TEXT_MAX_CODE_POINTS, McpServerReading, McpServerStatusIngestResult,
-    McpServerStatusProducer, McpToolOverrides,
+    McpServerStatusProducer, McpToolSettings,
 };
 use sidekicks_provider::port::tool_server_route::FrontedServer;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -99,16 +99,20 @@ impl LiveClaudeSession {
                     .collect()
             }
         };
-        let overrides = if bindings.is_empty() {
-            Some(McpToolOverrides::new())
+        let settings = if bindings.is_empty() {
+            Some(McpToolSettings::default())
         } else {
             match sink.read_tool_overrides(bindings.clone()).await {
-                Ok(overrides) => Some(overrides),
+                Ok(settings) => Some(settings),
                 Err(error) => {
                     self.route_failure("the tool settings read", &io::Error::other(error));
                     None
                 }
             }
+        };
+        let (mut lifetimes, overrides) = match settings {
+            Some(settings) => (settings.lifetimes, Some(settings.overrides)),
+            None => (HashMap::new(), None),
         };
         {
             let mut readings = lock(&self.mcp_server_readings);
@@ -116,6 +120,19 @@ impl LiveClaudeSession {
                 return;
             }
             sink.replace_reported_bindings(bindings.clone());
+            // A status refresh keeps the same process and its original native connections.
+            for (name, lifetime) in &readings.lifetimes {
+                if bindings
+                    .get(name)
+                    .is_some_and(|binding| Some(binding) == readings.bindings.get(name))
+                {
+                    lifetimes.insert(name.clone(), lifetime.clone());
+                    if !lifetime.is_current() {
+                        blocked.insert(name.clone());
+                    }
+                }
+            }
+            readings.lifetimes = lifetimes;
             readings.bindings.clone_from(&bindings);
             blocked.extend(readings.blocked_until_relaunch.iter().cloned());
             readings.blocked_for_runs.clone_from(&blocked);

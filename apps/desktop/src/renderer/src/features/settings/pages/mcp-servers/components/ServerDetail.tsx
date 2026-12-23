@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { bindingOf } from "#renderer/lib/mcp/binding.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
@@ -28,7 +29,7 @@ import { ProjectSwitches } from "./ProjectSwitches.js";
 import { MutationOutcomeLine } from "./MutationOutcomeLine.js";
 import { RemoveServerConfirm } from "./RemoveServerConfirm.js";
 import { ServerLegs } from "./ServerLegs.js";
-import type { ServerPolicy } from "../override-origins.js";
+import type { ServerPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { ToolSettingList } from "./ToolSettingList.js";
 import {
   isSignInUnsupported,
@@ -393,34 +394,4 @@ export function ServerDetail(props: {
       )}
     </section>
   );
-}
-
-/**
- * The binding identity carried inside one inventory entry.
- *
- * Rebuilt per arm rather than spread, so the discriminated union stays discriminated and no
- * cast is needed to keep a `scopeRef` off the arms that have none.
- */
-function bindingOf(entry: McpServerInventoryEntry): McpServerBindingRef {
-  const { provider, serverName } = entry;
-  switch (entry.scope) {
-    case "user":
-    case "managed":
-      return { provider, scope: entry.scope, serverName };
-    case "project":
-    case "local":
-      return entry.place === undefined
-        ? { provider, scope: entry.scope, scopeRef: entry.scopeRef, serverName }
-        : {
-            provider,
-            scope: entry.scope,
-            scopeRef: entry.scopeRef,
-            place: entry.place,
-            serverName,
-          };
-    case "plugin":
-      return { provider, scope: "plugin", scopeRef: entry.scopeRef, serverName };
-    case "connector":
-      return { provider, scope: "connector", scopeRef: entry.scopeRef, serverName };
-  }
 }

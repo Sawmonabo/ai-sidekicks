@@ -2,8 +2,8 @@
 //! was started by and then from its arguments. A link named for the clone's askpass, the command
 //! wrapper or the command askpass runs that, before any runtime starts; otherwise the first words
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
-//! <marker>`, `banners`, `wsl [stop <process>]`, `index`, `minidump <socket>`, `database copy`,
-//! `database backups [folder]`, `database restore <folder> [id]`,
+//! <marker>`, `banners`, `wsl [stop <process>]`, `mcp-stdio`, `index`, `minidump <socket>`,
+//! `database copy`, `database backups [folder]`, `database restore <folder> [id]`,
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
 //! `ingest measure|draw <file bytes>` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
 //! With no words it runs in the person's login session. `system-service` runs the Mac's system
@@ -21,6 +21,7 @@ use sidekicks_contracts::daemon::backup::{DATABASE_BACKUPS_MODE, DATABASE_RESTOR
 use sidekicks_contracts::daemon::data::DATA_ERASE_MODE;
 use sidekicks_contracts::daemon::lifecycle::{SYSTEM_SERVICE_MODE, WSL_UNINSTALL_MODE};
 use sidekicks_contracts::daemon::secrets_place::{SECRETS_KEYCHAIN_CHECK_MODE, SECRETS_MOVE_MODE};
+use sidekicks_mcp::client::{STDIO_SERVER_MODE, run_stdio_server};
 #[cfg(feature = "test-support")]
 use sidekicks_platforms::ISOLATED_HOME_OPTION;
 use sidekicks_platforms::{DaemonInstance, ISOLATED_SERVICE_MODE, run_command_console_helper};
@@ -111,6 +112,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [sidekicks_platforms::service::BANNERS_MODE] => crate::daemon::banners::run(),
         [SYSTEM_SERVICE_MODE] => run_service(&ServiceStart::SystemService),
         [SHELL_MODE, daemon_pid] => run_shell_mode(daemon_pid),
+        [STDIO_SERVER_MODE] => run_stdio_server(),
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
         [ENVIRONMENT_MODE, marker] => run_environment_mode(marker),
         [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(),

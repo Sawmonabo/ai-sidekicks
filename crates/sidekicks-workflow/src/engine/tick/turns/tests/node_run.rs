@@ -1,6 +1,6 @@
 //! A node run in the tick's loop: its walk seeded with the earlier steps it reuses, their skips
 //! and the steps they ready in one write, kept to the places it covers with its target sealed, and
-//! a reused payload that lives in another session stored again in this run's.
+//! a reused payload given its own manifest in this run.
 
 use std::collections::HashMap;
 
@@ -27,20 +27,13 @@ use crate::test_rows::{
     test_node_id,
 };
 
-/// `A`'s earlier input and output, each stored as an artifact, are stored again under `A`'s
-/// earlier step in this run's session when the earlier run lives in another session, and its refs
-/// kept as they are when both share the session; `A`'s skip records them and `B` runs on its
-/// items either way, with no other payload written. A restart then deletes only the payload a
-/// start reserved under a run a stop left with no row, never a copy or an original a row names.
-/// Mutations: in `store_in_session`, keep the earlier refs whatever their session (no copy is
-/// written); store no input copy (`A`'s input stays the other session's); the run's write keeping
-/// its reservations (the copies are deleted); the reload's payload sweep dropped (the stranded
-/// payload stays).
+/// Each reused input and output gets a reference owned by the new run so deleting the
+/// earlier run cannot break it. Restart reclaims only the abandoned reservation.
 #[rstest]
 #[case::another_session(false)]
 #[case::the_same_session(true)]
 #[tokio::test]
-async fn a_reused_payload_of_another_session_is_stored_again(#[case] is_same_session: bool) {
+async fn a_replayed_step_has_its_own_payload_references(#[case] is_same_session: bool) {
     let mut harness = Harness::new(None).await;
     let version_id = harness.scope.workflow_version_id;
     let this_session = harness.scope.session_id;
@@ -61,8 +54,6 @@ async fn a_reused_payload_of_another_session_is_stored_again(#[case] is_same_ses
         .expect("the earlier payload is stored");
         stored.push(stored_ref);
     }
-    let (earlier_output, earlier_input) = (stored[0].clone(), stored[1].clone());
-    let (output_ref, input_ref) = (earlier_output.clone(), earlier_input.clone());
     start_node_run(
         &harness,
         chain(),
@@ -71,8 +62,8 @@ async fn a_reused_payload_of_another_session_is_stored_again(#[case] is_same_ses
             let mut steps = chain_steps();
             steps[1].3 = vec![large_items()];
             store_earlier_run(rows, version_id.text().as_str(), &steps);
-            set_payload_ref(rows, "A", 1, "output_ref", &output_ref);
-            set_payload_ref(rows, "A", 1, "input_ref", &input_ref);
+            set_payload_ref(rows, "A", 1, "output_ref", &stored[0]);
+            set_payload_ref(rows, "A", 1, "input_ref", &stored[1]);
             rows.execute(
                 "UPDATE workflow_runs SET session_id = ?1 WHERE id = ?2",
                 params![earlier_session.text().as_str(), EARLIER_RUN_ID],
@@ -96,22 +87,22 @@ async fn a_reused_payload_of_another_session_is_stored_again(#[case] is_same_ses
         payload_ref(&harness, "A", "output_ref"),
         payload_ref(&harness, "A", "input_ref"),
     );
-    if is_same_session {
-        assert_eq!((output_ref, input_ref), (earlier_output, earlier_input));
-        assert_eq!(copies.len(), 0);
-    } else {
-        assert_eq!(copies.len(), 2);
-        let copied_refs = [output_ref, input_ref];
-        for ((copy, original), copied_ref) in copies.iter().zip(&writes).zip(copied_refs) {
-            assert_eq!(
-                (copy.session_id, &copy.step, &copy.bytes),
-                (this_session, &earlier_a, &original.bytes)
-            );
-            let WorkflowPayloadRef::Artifact { artifact_id, .. } = copied_ref else {
-                panic!("the copy is an artifact");
-            };
-            assert_eq!(artifact_id, copy.artifact_id);
-        }
+    assert_eq!(copies.len(), 2);
+    for ((copy, original), copied_ref) in copies.iter().zip(&writes).zip([output_ref, input_ref]) {
+        assert_eq!(
+            (copy.session_id, copy.owner, &copy.step, &copy.bytes),
+            (
+                this_session,
+                harness.scope.run_id,
+                &earlier_a,
+                &original.bytes
+            )
+        );
+        let WorkflowPayloadRef::Artifact { artifact_id, .. } = copied_ref else {
+            panic!("the copy is an artifact");
+        };
+        assert_eq!(artifact_id, copy.artifact_id);
+        assert_ne!(artifact_id, original.artifact_id);
     }
     assert_eq!(
         column(&harness, "B", "status").as_deref(),

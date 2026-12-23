@@ -12,10 +12,10 @@
 //!   and with none in flight it is answered `cancel`, since nobody saw it. While it is open, the
 //!   connection's tool calls' idle window stands still.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rmcp::model::{
@@ -28,18 +28,21 @@ use rmcp::service::{
     RequestContext, RunningService, serve_client_with_lifecycle,
 };
 use rmcp::{ClientHandler, RoleClient};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
-use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::mcp_server::status::McpToolAnnotations;
 use sidekicks_provider::mcp::elicitation_form::{
     compose_elicitation_result, is_supported_elicitation,
 };
 use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_provider::spawn_environment::SpawnEnvironmentError;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -50,9 +53,10 @@ use crate::client::raw_copy::{
     DetachedRequests, INITIALIZE_METHOD, RawCopyTransport, RawReplyCopy,
 };
 use crate::client::requests::{McpRequestError, PageCursors, RequestWait, ServerRequests};
-use crate::client::stdio::StdioProcess;
+use crate::client::stdio::{McpServerSandbox, StdioProcess};
 use crate::client::tasks::watches::{QuestionOutcome, TaskWatches};
 use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
+use crate::inventory_service::tool::WorkflowServer;
 use crate::sign_in::address_digest::ServerAddressDigest;
 
 mod reach;
@@ -117,6 +121,10 @@ pub(crate) struct McpConnectionScope {
     pub(crate) server_name: McpServerName,
     /// The exact binding of a standing connection, so a same-named entry cannot take its calls.
     pub(crate) binding: Option<sidekicks_contracts::mcp::server::McpServerBindingRef>,
+    /// A workflow must still be using the declaration under which it opened this connection.
+    pub(super) workflow: Option<Arc<WorkflowServer>>,
+    /// The provider's protection for a workflow server launched at Sandboxed.
+    pub(super) sandbox: Option<McpServerSandbox>,
     /// A guest connection stays in the distribution in which the session opened it.
     pub(crate) distribution: Option<(
         sidekicks_contracts::place::WslPlace,
@@ -161,10 +169,9 @@ pub(crate) struct McpServerConnection {
     pub(super) can_cancel_tasks: bool,
     /// The tool calls in flight, with their runs.
     pub(super) calls: Arc<CallsInFlight>,
-    /// On a 2025-11-25 server, each tool whose `execution.taskSupport` takes a task.
-    task_tools: Mutex<HashSet<String>>,
-    /// Set when the server says its tools changed, so the next task call reads them again.
-    are_tools_stale: Arc<AtomicBool>,
+    /// All readers share one refresh. A canceled refresh leaves the last revision untouched.
+    tools: Mutex<ToolListing>,
+    tool_revision: Arc<AtomicU64>,
     /// A stdio server's process, ended when the connection closes or drops.
     pub(super) process: Option<StdioProcess>,
     /// Canceled as the connection starts to close, before its service, so a 2025-11-25 task's
@@ -176,7 +183,7 @@ pub(crate) struct McpServerConnection {
 /// notifications it takes.
 pub(crate) struct McpClientHandler {
     scope: McpConnectionScope,
-    are_tools_stale: Arc<AtomicBool>,
+    tool_revision: Arc<AtomicU64>,
     calls: Arc<CallsInFlight>,
     activity: Arc<ToolCallActivity>,
     /// The connection's closing mark.
@@ -185,11 +192,19 @@ pub(crate) struct McpClientHandler {
     detached: DetachedRequests,
 }
 
-/// Marks a connection's tools changed again when dropped before their read succeeded: the read
-/// failed, or its caller stopped waiting.
-struct StaleToolsMark<'connection> {
-    are_tools_stale: &'connection AtomicBool,
-    is_read: bool,
+/// Only the facts used at dispatch, from a single connection's bounded listing.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ToolMetadata {
+    /// The hints used only for the approval check.
+    pub(super) annotations: McpToolAnnotations,
+    /// Whether the call needs to request a task on this server.
+    pub(super) is_task_tool: bool,
+}
+
+#[derive(Default)]
+struct ToolListing {
+    revision: u64,
+    tools: HashMap<String, ToolMetadata>,
 }
 
 impl McpConnectionStart {
@@ -268,14 +283,14 @@ impl McpServerConnection {
             process,
             endpoint,
         } = start;
-        let are_tools_stale = Arc::new(AtomicBool::new(false));
+        let tool_revision = Arc::new(AtomicU64::new(1));
         let calls = Arc::new(CallsInFlight::default());
         let activity = Arc::new(ToolCallActivity::new());
         let closing = CancellationToken::new();
         let detached = DetachedRequests::default();
         let handler = McpClientHandler {
             scope: scope.clone(),
-            are_tools_stale: Arc::clone(&are_tools_stale),
+            tool_revision: Arc::clone(&tool_revision),
             calls: Arc::clone(&calls),
             activity: Arc::clone(&activity),
             closing: closing.clone(),
@@ -338,13 +353,13 @@ impl McpServerConnection {
             task_generation,
             can_cancel_tasks,
             calls,
-            task_tools: Mutex::new(HashSet::new()),
-            are_tools_stale,
+            tools: Mutex::default(),
+            tool_revision,
             process: None,
             closing,
         };
         if task_generation == Some(McpTaskGeneration::V1)
-            && let Err(error) = connection.read_task_tools().await
+            && let Err(error) = connection.list_tools().await
         {
             connection.service.cancellation_token().cancel();
             return Err(end_failed_start(McpConnectionError::Tools(error), process).await);
@@ -364,32 +379,57 @@ impl McpServerConnection {
         }
     }
 
-    /// Whether `tool_name` takes a task on this server. On a 2025-11-25 server, the answer comes
-    /// from its tools' `execution.taskSupport`, read again first when the server said they
-    /// changed; on any other server it is false, since that server decides per call or takes no
-    /// task. Fails as that read fails; the tools then stay marked changed, as they do when the
-    /// caller stops waiting for the read, so the next task call reads them again.
+    /// Whether this server requires the client to request a task for this tool. Other
+    /// generations decide per call, so only a workflow needs to list those tools here.
     pub(super) async fn is_task_tool(&self, tool_name: &str) -> Result<bool, McpRequestError> {
-        if self.task_generation != Some(McpTaskGeneration::V1) {
-            return Ok(false);
-        }
-        if self.are_tools_stale.swap(false, Ordering::AcqRel) {
-            let mut unread = StaleToolsMark {
-                are_tools_stale: &self.are_tools_stale,
-                is_read: false,
-            };
-            self.read_task_tools().await?;
-            unread.is_read = true;
-        }
-        Ok(lock(&self.task_tools).contains(tool_name))
+        Ok(self.task_generation == Some(McpTaskGeneration::V1)
+            && self.tool(tool_name).await?.0.is_task_tool)
     }
 
-    /// Re-reads, page by page from the raw `tools/list` replies as [`PageCursors`] bounds them,
-    /// which tools take a task: those whose `execution.taskSupport` is `required` or `optional`.
-    /// Fails as a page's request fails.
-    pub(super) async fn read_task_tools(&self) -> Result<(), McpRequestError> {
-        let mut task_tools = HashSet::new();
+    /// The latest tool hints and task support on this connection. A missing tool makes no
+    /// promises. A failed listing propagates its request error and leaves the refresh due.
+    pub(super) async fn tool(&self, name: &str) -> Result<(ToolMetadata, u64), McpRequestError> {
+        let listing = self.list_tools().await?;
+        Ok((
+            listing.tools.get(name).copied().unwrap_or_default(),
+            listing.revision,
+        ))
+    }
+
+    /// A tool-list change during approval invalidates the reading, even if another caller has
+    /// already refreshed it.
+    pub(super) fn has_tool_revision(&self, revision: u64) -> bool {
+        self.tool_revision.load(Ordering::Acquire) == revision
+    }
+
+    async fn list_tools(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ToolListing>, McpRequestError> {
+        let mut listing = self.tools.lock().await;
+        let mut revision = self.tool_revision.load(Ordering::Acquire);
+        if listing.revision == revision {
+            return Ok(listing);
+        }
         let mut cursors = PageCursors::default();
+        loop {
+            let tools = self.read_tools(&mut cursors, revision).await?;
+            let current = self.tool_revision.load(Ordering::Acquire);
+            if current == revision {
+                *listing = ToolListing { revision, tools };
+                return Ok(listing);
+            }
+            // A notification between pages invalidates the whole read.
+            cursors.restart()?;
+            revision = current;
+        }
+    }
+
+    async fn read_tools(
+        &self,
+        cursors: &mut PageCursors,
+        revision: u64,
+    ) -> Result<HashMap<String, ToolMetadata>, McpRequestError> {
+        let mut readings = HashMap::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = cursor.map(|cursor| json!({ "cursor": cursor }));
@@ -402,30 +442,42 @@ impl McpServerConnection {
                     method: "tools/list".to_owned(),
                 }
             })?;
-            task_tools.extend(tools.iter().filter_map(|tool| {
-                let support = tool.pointer("/execution/taskSupport")?.as_str()?;
-                matches!(support, "required" | "optional")
-                    .then(|| tool.get("name")?.as_str().map(str::to_owned))?
-            }));
+            for tool in tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let is_task_tool = self.task_generation == Some(McpTaskGeneration::V1)
+                    && matches!(
+                        tool.pointer("/execution/taskSupport")
+                            .and_then(Value::as_str),
+                        Some("required" | "optional")
+                    );
+                let annotations = tool
+                    .get("annotations")
+                    .and_then(|value| McpToolAnnotations::deserialize(value).ok())
+                    .unwrap_or_default();
+                if !is_task_tool && annotations == McpToolAnnotations::default() {
+                    readings.remove(name);
+                } else if let Ok(name) = McpToolName::new(name.to_owned()) {
+                    readings.insert(
+                        name.into_string(),
+                        ToolMetadata {
+                            annotations,
+                            is_task_tool,
+                        },
+                    );
+                }
+            }
             let next = page
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             cursor = cursors.follow("tools/list", next);
-            if cursor.is_none() {
+            if cursor.is_none() || !self.has_tool_revision(revision) {
                 break;
             }
         }
-        *lock(&self.task_tools) = task_tools;
-        Ok(())
-    }
-}
-
-impl Drop for StaleToolsMark<'_> {
-    fn drop(&mut self) {
-        if !self.is_read {
-            self.are_tools_stale.store(true, Ordering::Release);
-        }
+        Ok(readings)
     }
 }
 
@@ -511,7 +563,7 @@ impl ClientHandler for McpClientHandler {
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        self.are_tools_stale.store(true, Ordering::Release);
+        self.tool_revision.fetch_add(1, Ordering::Release);
         if !self
             .scope
             .retired
@@ -564,7 +616,7 @@ fn compose_elicit_result(params: &Value, reply: &QuestionReply) -> Result<Elicit
 }
 
 /// `error`, with the stdio server's exit beside it once its process was ended.
-async fn end_failed_start(
+pub(super) async fn end_failed_start(
     error: McpConnectionError,
     process: Option<StdioProcess>,
 ) -> McpConnectionError {

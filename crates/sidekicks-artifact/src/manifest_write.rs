@@ -322,31 +322,32 @@ fn append_manifest_rows(
     }
 }
 
-/// Writes `manifest`'s row and its payload reference with its `artifact.published` through
-/// `appender`, and answers the manifest as the wire carries it. Fails as
-/// [`manifest_write_failure`] says, writing nothing.
-pub(crate) async fn write_published_manifest(
-    appender: &SessionEventAppender,
-    manifest: PublishedManifest,
-) -> Result<ArtifactManifest, ArtifactError> {
-    let PublishedManifestWrite {
-        statements,
-        event,
-        manifest,
-    } = published_manifest_write(manifest);
-    let appended = appender
-        .append(
+impl PublishedManifestWrite {
+    /// Writes the manifest and its references with its publication event. A failed check
+    /// rolls back the whole write, including any extra statements the producer supplied.
+    pub(crate) async fn append(
+        self,
+        appender: &SessionEventAppender,
+    ) -> Result<ArtifactManifest, ArtifactError> {
+        let PublishedManifestWrite {
+            statements,
             event,
-            SessionEventLinkage {
-                occurred_at: Some(manifest.created_at.clone()),
-                transactional_prelude: statements,
-                ..SessionEventLinkage::default()
-            },
-        )
-        .await;
-    match appended {
-        Ok(_receipt) => Ok(manifest),
-        Err(failure) => Err(manifest_write_failure(&manifest, failure)),
+            manifest,
+        } = self;
+        let appended = appender
+            .append(
+                event,
+                SessionEventLinkage {
+                    occurred_at: Some(manifest.created_at.clone()),
+                    transactional_prelude: statements,
+                    ..SessionEventLinkage::default()
+                },
+            )
+            .await;
+        match appended {
+            Ok(_receipt) => Ok(manifest),
+            Err(failure) => Err(manifest_write_failure(&manifest, failure)),
+        }
     }
 }
 
@@ -483,7 +484,7 @@ mod tests {
     use sidekicks_store::database::writer::test_file::test_session_id;
 
     use super::{
-        PublishedManifest, check_artifact_owner, manifest_created_at, write_published_manifest,
+        PublishedManifest, check_artifact_owner, manifest_created_at, published_manifest_write,
     };
     use crate::id::mint_artifact_id;
     use crate::payload_store::ContentHash;
@@ -513,26 +514,24 @@ mod tests {
         let clock = WallClockTimer::new().expect("the test arms a wall clock");
 
         let checked = check_artifact_owner(&store.reads, store.session_id, Some(run_id)).await;
-        let written = write_published_manifest(
-            &store.appender,
-            PublishedManifest {
-                artifact_id: mint_artifact_id(),
-                session_id: store.session_id,
-                run_id: Some(run_id),
-                created_by: None,
-                client_idempotency_key: None,
-                artifact_type: ArtifactType::WorkflowOutput,
-                content_hash: ContentHash::of_sha256(&[0; 32]),
-                size_bytes: SafeInt::ZERO,
-                media_type: "text/plain".to_owned(),
-                natural_size: None,
-                preview: None,
-                metadata: JsonRecord::new(BTreeMap::new()).expect("an empty record"),
-                workspace_path: None,
-                plan_id: None,
-                created_at: manifest_created_at(&clock),
-            },
-        )
+        let written = published_manifest_write(PublishedManifest {
+            artifact_id: mint_artifact_id(),
+            session_id: store.session_id,
+            run_id: Some(run_id),
+            created_by: None,
+            client_idempotency_key: None,
+            artifact_type: ArtifactType::WorkflowOutput,
+            content_hash: ContentHash::of_sha256(&[0; 32]),
+            size_bytes: SafeInt::ZERO,
+            media_type: "text/plain".to_owned(),
+            natural_size: None,
+            preview: None,
+            metadata: JsonRecord::new(BTreeMap::new()).expect("an empty record"),
+            workspace_path: None,
+            plan_id: None,
+            created_at: manifest_created_at(&clock),
+        })
+        .append(&store.appender)
         .await;
 
         let expected = Some(RefusalCode::AgentRunNotFound);

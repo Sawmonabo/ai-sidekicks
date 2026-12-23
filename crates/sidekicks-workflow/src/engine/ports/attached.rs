@@ -42,8 +42,8 @@ pub enum AttachedToolResult {
 
 /// The pinned tools and expression bindings of one agent step.
 pub trait AgentStepTools: Send + Sync {
-    /// The tools available to this caller, excluding disabled nodes.
-    fn list(&self) -> Vec<AttachedTool>;
+    /// Lists this caller's enabled tools. A pinned callback without a name blocks the launch.
+    fn list(&self) -> Result<Vec<AttachedTool>, PortError>;
 
     /// Runs one listed node on this step's snapshot. A call never settles a main-flow step.
     fn call(

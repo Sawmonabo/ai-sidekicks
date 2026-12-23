@@ -45,6 +45,7 @@ export function useRunPage(options: {
   readonly sources: WorkflowReadSources;
   readonly workflowRunId: string;
   readonly onRunMissing: () => void;
+  readonly onShowGraph: () => void;
   readonly onAnswered: () => void;
 }): RunPageHold {
   const { sources, workflowRunId, onRunMissing, onAnswered } = options;
@@ -104,6 +105,7 @@ export function useRunPage(options: {
               : undefined,
       take: () => {
         if (answerNode !== undefined) {
+          options.onShowGraph();
           setPicked({ nodeId: answerNode.nodeId });
         }
       },

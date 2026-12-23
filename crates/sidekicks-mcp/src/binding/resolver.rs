@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
@@ -18,6 +18,7 @@ use sidekicks_contracts::wire::text::TextError;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountServers, McpServerDeclaration, McpSessionConfig, ProviderMcpServersReading,
 };
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::project::records::{AttachedProjectRoot, DetachedProjectRoot};
 use tokio::sync::Notify;
@@ -84,6 +85,8 @@ struct McpWaitingLegs(Mutex<Vec<Weak<dyn McpUnresolvedReports>>>);
 /// The table's bindings, per provider, root and server name.
 #[derive(Debug, Default)]
 struct McpAttributionRoots {
+    /// Only live legs and workflow calls need an identity across successive reads.
+    lifetimes: HashMap<McpBindingKey, Arc<()>>,
     /// What the provider loads at each root by its own config, as its last inventory read said.
     provider_loaded:
         HashMap<ProviderId, HashMap<PlacedPath, HashMap<McpServerName, McpServerBindingRef>>>,
@@ -181,6 +184,28 @@ pub(crate) fn detached_root_path(root: &DetachedProjectRoot) -> Result<PlacedPat
 }
 
 impl McpAttributionTable {
+    /// Captures the declaration before reading the settings or opening its connection.
+    pub(crate) fn binding_lifetime(&self, binding: &McpServerBindingRef) -> McpBindingLifetime {
+        let mut roots = lock(&self.roots);
+        let lifetimes = &mut roots.lifetimes;
+        let key = McpBindingKey::of(binding);
+        if let Some(owner) = lifetimes.get(&key) {
+            return McpBindingLifetime::new(owner);
+        }
+        // Failed workflow lookups also take a lifetime, even if inventory never refreshes.
+        if lifetimes.len() == lifetimes.capacity() {
+            lifetimes.retain(|_, owner| Arc::weak_count(owner) != 0);
+        }
+        McpBindingLifetime::new(lifetimes.entry(key).or_default())
+    }
+
+    /// Retires pending calls before the removal releases the approval writer.
+    pub(crate) fn retire_binding(&self, binding: &McpServerBindingRef) {
+        lock(&self.roots)
+            .lifetimes
+            .remove(&McpBindingKey::of(binding));
+    }
+
     /// The stamp of a read about to start, later than every stamp handed out before it.
     pub(crate) fn stamp_read(&self) -> u64 {
         self.next_read_stamp.fetch_add(1, Ordering::SeqCst)

@@ -289,6 +289,7 @@ impl Worker {
                         Err(error) => {
                             tracing::error!(id=%change.id,%error,"the workflow file watch could not be reopened");
                             self.disable(change.id).await;
+                            self.refresh_starts().await;
                         }
                     }
                 }

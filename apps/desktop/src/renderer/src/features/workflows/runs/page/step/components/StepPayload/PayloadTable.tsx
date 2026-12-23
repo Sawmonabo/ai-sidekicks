@@ -3,7 +3,7 @@ import "./PayloadTable.css";
 import type { WorkflowItem } from "@ai-sidekicks/contracts/workflow/definition/item";
 
 import { MarkdownDocumentRow } from "./MarkdownDocumentRow.js";
-import { ArtifactViewer } from "#renderer/features/workflows/components/ArtifactViewer.js";
+import { ArtifactViewer } from "#renderer/features/workflows/components/ArtifactViewer/ArtifactViewer.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { useLastRowReadAhead } from "./hooks/useLastRowReadAhead.js";

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::iter;
 
+use fixedbitset::FixedBitSet;
 use rusqlite::Connection;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
@@ -67,7 +68,7 @@ pub(super) struct SourceVersion {
 /// step it ran. A node whose [`RunMembers`] changed is dirty, and one switched on or off also marks
 /// the nodes it feeds; a node inserted marks the nodes it feeds, and one deleted the nodes it fed
 /// that remain; an added connection marks its destination, and a removed one its destination where
-/// the target still holds it.
+/// the target still holds it. Tool changes also mark the agents that can call them.
 pub(super) fn dirty_nodes(
     target_body: &WorkflowDocumentHashedBody,
     graph: &RunGraph,
@@ -78,6 +79,14 @@ pub(super) fn dirty_nodes(
         for &feeder in graph.forward_feeders(place) {
             fed_places[feeder].push(place);
         }
+    }
+    // Include disabled sources so switching a tool off also invalidates the caller's output.
+    let mut callers = HashMap::<usize, Vec<usize>>::new();
+    for edge in target_body.edges.iter().filter(|edge| edge.is_tool()) {
+        callers
+            .entry(graph.place(&edge.source))
+            .or_default()
+            .push(graph.place(&edge.target));
     }
     let target_node_ids: HashSet<&WorkflowNodeId> = iter::once(&target_body.trigger.id)
         .chain(target_body.nodes.iter().map(|node| &node.id))
@@ -95,6 +104,11 @@ pub(super) fn dirty_nodes(
             marked.push(place);
             if before.is_disabled != after.is_disabled {
                 marked.extend(&fed_places[place]);
+                if after.is_disabled
+                    && let Some(agents) = callers.get(&place)
+                {
+                    marked.extend(agents);
+                }
             }
         }
         for added in &difference.nodes_added {
@@ -125,13 +139,23 @@ pub(super) fn dirty_nodes(
                 .filter(|edge| target_node_ids.contains(&edge.target))
                 .map(|edge| graph.place(&edge.target)),
         );
-        dirty.extend(
-            marked
-                .into_iter()
-                .map(|place| &graph.node(place).id)
-                .filter(|node_id| source.node_ids.contains(*node_id))
-                .cloned(),
-        );
+        // Attached nodes have no step of their own. Follow their callers through nested peers
+        // before filtering to the steps computed by this version.
+        let mut visited = FixedBitSet::with_capacity(graph.node_count());
+        while let Some(place) = marked.pop() {
+            if visited.put(place) {
+                continue;
+            }
+            let node = graph.node(place);
+            if !node.is_disabled
+                && let Some(agents) = callers.get(&place)
+            {
+                marked.extend(agents);
+            }
+            if source.node_ids.contains(&node.id) {
+                dirty.insert(node.id.clone());
+            }
+        }
     }
     dirty
 }

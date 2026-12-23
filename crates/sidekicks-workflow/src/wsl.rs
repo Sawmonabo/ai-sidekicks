@@ -64,6 +64,8 @@ pub enum Request {
     Quick,
     /// Start a process through the selected provider.
     Launch,
+    /// Open a workflow tool server under its binding's provider sandbox.
+    LaunchStdio(ProviderId),
 }
 
 impl Operation for Request {
@@ -122,7 +124,9 @@ pub async fn serve(
         Request::Install => code::full::serve(packages, stream).await,
         Request::Http => crate::kinds::developer::http::serve(stream).await,
         Request::Quick => code::quick::serve(stream).await,
-        Request::Launch => unreachable!("the daemon handles process launches"),
+        Request::Launch | Request::LaunchStdio(_) => {
+            unreachable!("the daemon handles process launches")
+        }
     }
 }
 

@@ -23,7 +23,7 @@ use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::driver::mcp_server::project_servers::ReportedToolServer;
 
-pub use sidekicks_policy::tool_call_approval::McpToolAnnotations;
+pub use sidekicks_policy::tool_call_approval::{McpBindingLifetime, McpToolAnnotations};
 
 /// The most code points of a provider's error text a reading keeps: room past the error-message
 /// cap a notice applies when it sends the text.
@@ -41,6 +41,15 @@ pub enum McpServerReading {
 
 /// Stored settings keyed by the provider's effective server names for a single leg.
 pub type McpToolOverrides = HashMap<McpServerName, Vec<McpToolOverride>>;
+
+/// A leg's tool settings, each tied to the declaration read before fetching overrides.
+#[derive(Clone, Debug, Default)]
+pub struct McpToolSettings {
+    /// The stored changes, only for servers with overrides.
+    pub overrides: McpToolOverrides,
+    /// The lifetime of each effective binding, including those using server defaults.
+    pub lifetimes: HashMap<McpServerName, McpBindingLifetime>,
+}
 
 /// One tool as a server lists it: its name, and its description in the server's words where the
 /// server gives one.
@@ -141,8 +150,8 @@ pub trait McpServerStatusSink: Send + Sync {
     fn read_tool_overrides(
         &self,
         _bindings: HashMap<McpServerName, McpServerBindingRef>,
-    ) -> BoxFuture<'static, Result<McpToolOverrides, String>> {
-        ready(Ok(HashMap::new())).boxed()
+    ) -> BoxFuture<'static, Result<McpToolSettings, String>> {
+        ready(Ok(McpToolSettings::default())).boxed()
     }
 
     /// Reports what the provider said about one server on the sink's leg.

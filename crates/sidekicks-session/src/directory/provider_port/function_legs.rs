@@ -26,7 +26,7 @@ use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolOverrides,
+    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolSettings,
     SessionSwitchOffs,
 };
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
@@ -230,7 +230,7 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
     fn read_tool_overrides(
         &self,
         bindings: HashMap<McpServerName, McpServerBindingRef>,
-    ) -> BoxFuture<'static, Result<McpToolOverrides, String>> {
+    ) -> BoxFuture<'static, Result<McpToolSettings, String>> {
         let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
         async move {
             tool_servers

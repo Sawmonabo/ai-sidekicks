@@ -8,7 +8,9 @@ import { ActionButton } from "../../components/ActionButton.js";
 import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
 import { EXPRESSION_FORMAT, type Inspection } from "./context.js";
 import { AgentField } from "./AgentField.js";
+import { CallbackToolField } from "./CallbackToolField.js";
 import { ExpressionPreview } from "./ExpressionPreview.js";
+import { McpToolField } from "./McpToolField.js";
 import { SecretField } from "./SecretField.js";
 
 /** Conditional parameters are checked against their current siblings, including nested rows. */
@@ -90,6 +92,16 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
           );
         if (field.id === "binding" && specs.some((candidate) => candidate.type === "agent"))
           return null;
+        if (field.type === "callbackTool")
+          return (
+            <CallbackToolField
+              key={field.id}
+              inspection={inspection}
+              field={field}
+              value={value}
+              set={set}
+            />
+          );
         if (field.sensitive === true || field.type === "secret")
           return (
             <SecretField
@@ -137,17 +149,20 @@ function Parameter({
   readonly value: unknown;
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
-  const [fixed, setFixed] = useState<unknown>(value);
+  const [fixed, setFixed] = useState<unknown>();
   const [mode, setMode] = useState(
     field.type === "expression" || (typeof value === "string" && value.startsWith("=")),
   );
   const [source, setSource] = useState<{ raw: string; parsed: unknown }>();
   const invalid = inspection.editing.unfinished.get(path);
-  const expression = mode || (typeof value === "string" && value.startsWith("="));
+  const expression =
+    (mode && (field.type !== "mcpTool" || typeof value === "string")) ||
+    (typeof value === "string" && value.startsWith("="));
   const text = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
   const choices = field.options ?? [];
-  const label = field.label + (field.required === true ? " *" : "");
-  const object = field.type === "json" || field.type === "mcpTool" || field.type === "callbackTool";
+  const required = field.required === true ? " *" : "";
+  const label = field.label + required;
+  const heading = field.type === "mcpTool" && !expression ? "Server" + required : label;
   function control(): React.ReactNode {
     if (expression)
       return (
@@ -161,6 +176,16 @@ function Parameter({
           />
           <ExpressionPreview inspection={inspection} value={text} />
         </>
+      );
+    if (field.type === "mcpTool")
+      return (
+        <McpToolField
+          inspection={inspection}
+          serverLabel={heading}
+          toolLabel={label}
+          value={value}
+          set={set}
+        />
       );
     if (field.type === "project")
       return (
@@ -221,7 +246,7 @@ function Parameter({
           </label>
         );
       });
-    if (object)
+    if (field.type === "json")
       return (
         <textarea
           aria-label={label}
@@ -275,7 +300,7 @@ function Parameter({
     <div
       className="meridian-workflow-fields"
       onKeyDown={(event) => {
-        if (event.key === "=" && !expression && text === "") {
+        if (event.key === "=" && !expression && (value === undefined || value === "")) {
           event.preventDefault();
           setFixed(value);
           setMode(true);
@@ -289,13 +314,13 @@ function Parameter({
         const next = event.dataTransfer.getData(EXPRESSION_FORMAT);
         if (next === "") return;
         event.preventDefault();
-        setFixed(value);
+        if (!expression) setFixed(value);
         setMode(true);
         set(next);
       }}
     >
       <div className="meridian-workflow-line">
-        <span>{label}</span>
+        <span>{heading}</span>
         <ActionButton
           disabled={invalid !== undefined}
           aria-pressed={expression}

@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolAnnotations,
-    McpToolOverrides, SessionSwitchOffs,
+    McpToolOverrides, McpToolSettings, SessionSwitchOffs,
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_control::SessionToolServer;
@@ -48,8 +48,8 @@ pub(crate) struct CodexProxy {
     pub(super) listed: Mutex<ToolHintsByServer>,
     /// Enabled declarations keyed by their original name.
     pub(crate) bindings: Mutex<HashMap<McpServerName, McpServerBindingRef>>,
-    /// This leg’s exact overrides by declared name.
-    pub(super) overrides: Mutex<McpToolOverrides>,
+    /// The current leg’s settings and the lifetime of each enabled binding.
+    pub(super) tool_settings: Mutex<McpToolSettings>,
     /// Reconnects waiting for a new conversation.
     pub(super) reconnecting: Mutex<HashSet<McpServerName>>,
     /// Open items and the hook names observed for this configuration only.
@@ -94,11 +94,21 @@ impl CodexProxy {
     pub(crate) fn leave_account(&self) {
         let mut bindings = lock(&self.bindings);
         bindings.retain(|_, binding| !matches!(binding, McpServerBindingRef::Connector { .. }));
-        lock(&self.overrides).retain(|name, _| bindings.contains_key(name));
+        self.retain_tool_settings(&bindings);
         lock(&self.listed).clear();
         *lock(&self.identities) = Default::default();
         drop(bindings);
         self.report_bindings();
+    }
+
+    fn retain_tool_settings(&self, bindings: &HashMap<McpServerName, McpServerBindingRef>) {
+        let mut settings = lock(&self.tool_settings);
+        settings
+            .overrides
+            .retain(|name, _| bindings.contains_key(name));
+        settings
+            .lifetimes
+            .retain(|name, _| bindings.contains_key(name));
     }
 
     /// Read only settings for the exact binding in the session. Two projects can select
@@ -114,7 +124,7 @@ impl CodexProxy {
         .map(|binding| (binding.server_name().clone(), binding.clone()))
         .collect();
         let sink = lock(&self.status).clone();
-        let overrides = if let Some(sink) = sink
+        let tools = if let Some(sink) = sink
             && !bindings.is_empty()
         {
             sink.read_tool_overrides(bindings.clone())
@@ -124,13 +134,14 @@ impl CodexProxy {
                     cause: None,
                 })?
         } else {
-            HashMap::new()
+            McpToolSettings::default()
         };
         let mut current = lock(&self.bindings);
         *lock(&self.identities) = Default::default();
         lock(&self.listed).clear();
         *current = bindings;
-        *lock(&self.overrides) = overrides.clone();
+        let overrides = tools.overrides.clone();
+        *lock(&self.tool_settings) = tools;
         Ok(overrides)
     }
 
@@ -305,7 +316,7 @@ impl RoutingPolicy {
             .map(|proxy| {
                 let mut bindings = lock(&proxy.bindings);
                 bindings.retain(|_, binding| loaded.is_active(binding, servers));
-                lock(&proxy.overrides).retain(|name, _| bindings.contains_key(name));
+                proxy.retain_tool_settings(&bindings);
                 bindings.clone()
             })
             .unwrap_or_default();

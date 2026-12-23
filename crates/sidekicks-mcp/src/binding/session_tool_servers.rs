@@ -10,7 +10,7 @@ use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
-use sidekicks_provider::driver::mcp_server::status::McpToolOverrides;
+use sidekicks_provider::driver::mcp_server::status::McpToolSettings;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
@@ -158,15 +158,23 @@ impl McpSessionToolServers {
         &self,
         provider: &ProviderId,
         bindings: HashMap<McpServerName, McpServerBindingRef>,
-    ) -> Result<McpToolOverrides, McpSessionToolServersError> {
+    ) -> Result<McpToolSettings, McpSessionToolServersError> {
+        let lifetimes = bindings
+            .iter()
+            .map(|(name, binding)| (name.clone(), self.table.binding_lifetime(binding)))
+            .collect();
         let stored = self.store.read_provider_bindings(provider).await?;
-        Ok(bindings
+        let overrides = bindings
             .into_iter()
             .filter_map(|(name, binding)| {
                 let row = stored.bindings.get(&McpBindingKey::of(&binding))?;
                 (!row.tool_overrides.is_empty()).then(|| (name, row.tool_overrides.clone()))
             })
-            .collect())
+            .collect();
+        Ok(McpToolSettings {
+            overrides,
+            lifetimes,
+        })
     }
 
     /// Reads the current attached root so a stored leg uses the same project as an opening.

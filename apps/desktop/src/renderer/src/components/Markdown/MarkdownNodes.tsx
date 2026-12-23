@@ -1,7 +1,5 @@
-// Maps mdast nodes to React elements; own-built because the libraries considered render raw HTML
-// by default. `html` nodes render as literal text (nothing is parsed as markup, so no sanitizer
-// is on this path), only a web link can open, and math, inline or display, and
-// mermaid diagrams show their source until `isSettled`, then draw as a formula or a picture.
+// HTML nodes stay literal. Checked app links and web links open in transcripts only.
+// Math and diagrams show their source until the block settles.
 
 import "./MarkdownNodes.css";
 

@@ -271,8 +271,8 @@ interface WorkflowNodeExecuteRequest {
 // Refused as a start of the version is (workflow.version.notFound, workflow.run.startDenied,
 // workflow.run.repositoryRequired, workflow.run.inputRequired, workflow.run.idempotencyConflict,
 // workspace.executionRoot.unresolved for a project session's node run that cannot be bound to that
-// session's working folder, and the rest), and with workflow.node.notFound for a nodeId the version
-// does not hold.
+// session's working folder, and the rest), and with workflow.node.notFound for a target missing
+// from the version's main flow, including a node wired only as a tool.
 interface WorkflowNodeExecuteResponse {
   workflowRunId: WorkflowRunId;
   // The nodes the daemon actually executed, in execution order — the authoritative answer to what the

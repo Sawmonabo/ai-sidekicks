@@ -43,8 +43,8 @@ use tempfile::TempPath;
 use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{
-    PublishedManifest, check_artifact_owner, manifest_created_at, read_manifest_by_publish_key,
-    write_published_manifest,
+    PublishedManifest, check_artifact_owner, manifest_created_at, published_manifest_write,
+    read_manifest_by_publish_key,
 };
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::{ArtifactError, file_publish_refused, publish_idempotency_conflict};
@@ -221,7 +221,7 @@ impl ArtifactPublishService {
                     media_type: request.media_type.as_str().to_owned(),
                     metadata: request.metadata.unwrap_or_else(empty_metadata),
                 },
-                |manifest| write_published_manifest(&self.appender, manifest),
+                |manifest| published_manifest_write(manifest).append(&self.appender),
             )
             .await?;
         Ok(ArtifactPublishResponse { manifest })

@@ -468,7 +468,7 @@ pub trait StepPayloadArtifacts: Send + Sync {
         output: artifacts::StepArtifact,
     ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>>;
 
-    /// Stores `bytes`, a payload of `item_count` items `step` wrote in `session_id`, as
+    /// Stores `source`, a payload of `item_count` items from `step`, in `session_id` as
     /// `artifact_id`, an id the caller minted, so a reservation can name it before the write.
     /// Fails when the artifact cannot be written, with part of it possibly stored.
     fn write<'call>(
@@ -476,7 +476,7 @@ pub trait StepPayloadArtifacts: Send + Sync {
         session_id: SessionId,
         step: &'call WorkflowStepKey,
         artifact_id: ArtifactId,
-        bytes: Vec<u8>,
+        source: artifacts::StepPayloadSource,
         item_count: u64,
     ) -> BoxFuture<'call, Result<(), PortError>>;
 
@@ -774,7 +774,7 @@ impl StepPayloadArtifacts for RefusingPorts {
         _session_id: SessionId,
         _step: &'call WorkflowStepKey,
         _artifact_id: ArtifactId,
-        _bytes: Vec<u8>,
+        _source: artifacts::StepPayloadSource,
         _item_count: u64,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })

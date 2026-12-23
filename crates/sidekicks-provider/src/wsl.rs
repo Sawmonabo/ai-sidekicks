@@ -28,7 +28,9 @@ pub use home::{
     session_distribution, session_guest,
 };
 pub use loopback::ProviderLoopback;
-pub use process::{GuestChild, GuestCommand, GuestFile, launch};
+pub use process::{
+    GuestChild, GuestCommand, GuestFile, launch, receive_child, serve_sandboxed_stdio,
+};
 
 /// Starts a driver-owned loopback endpoint for a local measurement. It lives until the
 /// caller finishes or the private stream closes.

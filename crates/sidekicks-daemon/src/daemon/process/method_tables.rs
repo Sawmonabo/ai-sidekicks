@@ -19,7 +19,6 @@ use sidekicks_recovery::damaged_history::DamagedHistory;
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_recovery::write_gate::RecoveryWriteGate;
 use sidekicks_session::addresses::SessionInboxAddresses;
-use sidekicks_session::agent_tree::controls::ChildRunControls;
 use sidekicks_session::attention::delivery::digest::EmailDigest;
 use sidekicks_session::attention::delivery::web_address::sender::WebAddressSender;
 use sidekicks_session::attention::service::AttentionService;
@@ -68,12 +67,12 @@ use crate::daemon::process::workspace_services::{RepoMountMethods, WorktreeMetho
 use crate::daemon::retention_methods::{RetentionMethodsDeps, register_retention_methods};
 use crate::daemon::status_methods::{StatusMethodsDeps, register_status_methods};
 use crate::highlight::colorer::CodeHighlighter;
-use crate::ipc::handlers::agent::command::{CommandMethodSources, register_command_methods};
+use crate::ipc::handlers::agent::command::register_command_methods;
 use crate::ipc::handlers::agent::config::register_agent_config_update;
 use crate::ipc::handlers::agent::subscribe::register_agent_subscribe;
 use crate::ipc::handlers::agent::tool_call_status::register_tool_call_status_subscribe;
 use crate::ipc::handlers::agent::turn::register_turn_methods;
-use crate::ipc::handlers::approval::{ApprovalMethodSources, register_approval_methods};
+use crate::ipc::handlers::approval::register_approval_methods;
 use crate::ipc::handlers::attention::register_attention_methods;
 use crate::ipc::handlers::driver::lead::register_lead_read;
 use crate::ipc::handlers::driver::settings::register_provider_settings;
@@ -92,8 +91,8 @@ use crate::ipc::handlers::repo::branches::register_repo_branches;
 use crate::ipc::handlers::repo::hosting::{GitHosts, register_git_hosts};
 use crate::ipc::handlers::repo::mount::register_repo_mounts;
 use crate::ipc::handlers::run::child::register_child_run_controls;
-use crate::ipc::handlers::run::control::{RunControlServices, register_run_control};
-use crate::ipc::handlers::run::queue::{RunQueueMethods, register_run_queue};
+use crate::ipc::handlers::run::control::register_run_control;
+use crate::ipc::handlers::run::queue::register_run_queue;
 use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
 use crate::ipc::handlers::run::state::register_run_state_subscribe;
 use crate::ipc::handlers::session::attachments::{
@@ -156,20 +155,12 @@ pub(crate) struct MethodTableServices {
     pub(crate) data_folder: PathBuf,
     /// The driver methods' sources.
     pub(crate) driver_methods: Arc<DriverMethodSources>,
-    /// The approval methods' sources.
-    pub(crate) approval_methods: Arc<ApprovalMethodSources>,
+    /// Run admission, approvals and control methods.
+    pub(crate) runs: crate::daemon::process::method_inputs::RunMethods,
     /// Saved agent edits and subscriptions.
     pub(crate) definitions: crate::ipc::handlers::agent::definition::DefinitionMethods,
     /// The agent switches shared by live updates and run admission.
     pub(crate) switches: Arc<ProviderSwitches>,
-    /// The run control methods' services.
-    pub(crate) run_control: RunControlServices,
-    /// A person's controls on one helper of a run.
-    pub(crate) child_run_controls: Arc<ChildRunControls>,
-    /// The run queue methods' inputs.
-    pub(crate) run_queue: RunQueueMethods,
-    /// The command methods' sources.
-    pub(crate) command_methods: Arc<CommandMethodSources>,
     /// Each run's latest turn readings, which the turn subscriptions follow.
     pub(crate) turn_readings: Arc<TurnReadings>,
     /// The status line under each running tool call, which the tool call status subscription
@@ -338,19 +329,19 @@ pub(crate) fn register_method_tables(
         &services.context_readings,
     )?;
     register_provider_account_methods(builder, services.provider_accounts)?;
-    register_approval_methods(builder, &services.approval_methods)?;
+    register_approval_methods(builder, &services.runs.approvals)?;
     crate::ipc::handlers::agent::definition::register_definitions(builder, services.definitions)?;
     register_agent_subscribe(builder, &services.switches, &services.event_log)?;
     register_agent_config_update(
         builder,
         services.switches,
-        Arc::clone(&services.run_control.interventions),
-        services.run_queue.queue.admission(),
+        Arc::clone(&services.runs.controls.interventions),
+        services.runs.queue.queue.admission(),
     )?;
-    register_run_control(builder, &services.run_control)?;
-    register_child_run_controls(builder, services.child_run_controls, &services.run_queue)?;
-    register_run_queue(builder, &services.run_queue)?;
-    register_command_methods(builder, &services.command_methods)?;
+    register_run_control(builder, &services.runs.controls)?;
+    register_child_run_controls(builder, services.runs.children, &services.runs.queue)?;
+    register_run_queue(builder, &services.runs.queue)?;
+    register_command_methods(builder, &services.runs.commands)?;
     register_turn_methods(builder, &services.turn_readings)?;
     register_tool_call_status_subscribe(builder, &services.tool_call_statuses)?;
     register_run_state_subscribe(
@@ -378,7 +369,7 @@ pub(crate) fn register_method_tables(
     let mcp_servers = Arc::new(services.mcp_servers);
     let attachments = Arc::new(SessionAttachmentMethods {
         turns: Default::default(),
-        signals: Arc::clone(&services.run_queue.signals),
+        signals: Arc::clone(&services.runs.queue.signals),
         store: services.staged_attachments,
         servers: Arc::clone(&mcp_servers),
         approvals: services.approvals,
@@ -426,7 +417,7 @@ pub(crate) fn register_method_tables(
     register_questions(
         builder,
         services.questions,
-        Arc::clone(&services.run_queue.queue),
+        Arc::clone(&services.runs.queue.queue),
     )?;
     register_highlight_read(builder, services.highlighter)?;
     register_terminal_write(builder, services.shells.input_lookup())?;

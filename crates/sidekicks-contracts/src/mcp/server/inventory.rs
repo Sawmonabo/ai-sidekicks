@@ -282,15 +282,17 @@ pub enum McpToolSetting<OverrideValue, ServerValue> {
     },
 }
 
-/// One tool a binding's server offers, each setting in force and where it came from. The daemon
-/// resolves each from the server's own declaration and the person's override, so a client draws
-/// them and works none out: an unset approval mode reads the provider's default in the normalized
-/// vocabulary, and an unset interrupted-call class reads `manualReconcileOnly`.
+/// The daemon resolves each tool's settings from the server's declaration and any saved override.
+/// An unset approval mode reads the provider's default and an unset interrupted-call class reads
+/// `manualReconcileOnly`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpToolReading {
     /// The tool.
     pub tool_name: McpToolName,
+    /// Whether the server's latest tool list includes this tool. Settings retains unlisted tools
+    /// with a saved override so the person can still clear it.
+    pub is_listed: bool,
     /// The tool's description in its server's words, from the newest list of the server's tools,
     /// cut to its cap; absent where the server gives none or only blank text, or where that list
     /// does not name the tool.
@@ -466,7 +468,7 @@ inventory_entry! {
         binding_store_unavailable: Option<Never>,
         /// Whether the binding is on.
         enabled: bool,
-        /// Its server's tools.
+        /// The server's listed tools followed by any unlisted tools with saved overrides.
         tools: Vec<McpToolReading>,
     }
 }

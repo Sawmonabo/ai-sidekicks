@@ -1,11 +1,16 @@
 import { workflowHandlePlacement } from "../../canvas/handles.js";
 import { useEffect, useState } from "react";
 import { Handle, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
-import type { WorkflowTriggerNode } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
+import type {
+  WorkflowToolBinding,
+  WorkflowTriggerNode,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeHandles } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { formatCompactCount } from "#renderer/lib/wire/figures.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
 import { nodeKindWords } from "../../words.js";
@@ -19,6 +24,7 @@ export type StepBox = Node<
     readonly handles: WorkflowNodeHandles | undefined;
     readonly view: RunGraphNodeView | undefined;
     readonly agentNames: ReadonlyMap<string, string> | undefined;
+    readonly callbackTools: readonly CallbackToolEntry[] | undefined;
     readonly stale: boolean;
     readonly pinned: boolean;
     readonly rename: (name: string) => void;
@@ -37,6 +43,15 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
   }, [update, id, key]);
   const summary = kind?.params.flatMap((param) => {
     const value = node.params[param.id];
+    if (param.type === "callbackTool") {
+      if (typeof value !== "string" || value === "") return ["Choose a tool"];
+      const tool = data.callbackTools?.find((entry) => entry.name === value);
+      return [callbackToolLabel(value, tool?.label)];
+    }
+    if (param.type === "mcpTool" && typeof value !== "string") {
+      const name = (value as WorkflowToolBinding | undefined)?.toolName;
+      return [typeof name === "string" ? callbackToolLabel(name) : "Choose a tool"];
+    }
     if (param.type === "agent")
       return [
         typeof value === "string"

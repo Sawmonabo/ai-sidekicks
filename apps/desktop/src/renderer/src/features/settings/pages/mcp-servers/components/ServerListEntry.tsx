@@ -6,9 +6,13 @@ import { formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figu
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import { ServerStatusChip } from "./ServerStatusChip.js";
-import { originName, placedOrigins, type ServerPolicy } from "../override-origins.js";
-import { isProjectRoot } from "../project-roots.js";
-import { MCP_SCOPE_WORDS } from "../scope-words.js";
+import {
+  originName,
+  placedOrigins,
+  type ServerPolicy,
+} from "#renderer/lib/mcp/override-origins.js";
+import { isSwitchedOffIn } from "#renderer/lib/mcp/project-roots.js";
+import { MCP_SCOPE_WORDS } from "#renderer/lib/mcp/scope-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 
@@ -34,9 +38,7 @@ export function ServerListEntry(props: {
 }): ReactNode {
   const { entry, isSelected, onSelect, attachedProjects, nowMilliseconds } = props;
   // An origin no attached project holds draws nothing: no session of the app runs there.
-  const switchedOffProjects = attachedProjects.filter((project) =>
-    placedOrigins(entry.disabledIn).some((origin) => isProjectRoot(project, origin)),
-  );
+  const switchedOffProjects = attachedProjects.filter((project) => isSwitchedOffIn(entry, project));
   const clockLocale = useClockLocale();
   const providerName = useProviderName(entry.provider);
   const displayName = entry.displayName ?? entry.serverName;

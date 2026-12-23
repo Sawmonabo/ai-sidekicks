@@ -3,7 +3,6 @@
 //! `tool` input runs only when its agent calls it.
 
 use std::collections::{BTreeSet, HashMap};
-
 use std::sync::Arc;
 
 use fixedbitset::FixedBitSet;
@@ -14,7 +13,7 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowEdge, WorkflowNode, WorkflowNodeId,
 };
 use sidekicks_contracts::workflow::definition::handle::{
-    WorkflowHandleMode, WorkflowHandleType, main_output_count, parse_workflow_handle,
+    WorkflowHandleMode, main_output_count, parse_workflow_handle,
 };
 use sidekicks_contracts::workflow::definition::refusals::WorkflowNodeHandles;
 
@@ -170,10 +169,7 @@ impl RunGraph {
         }
         let mut tools = HashMap::<WorkflowNodeId, Vec<WorkflowNodeId>>::new();
         for edge in edges {
-            let is_tool = |handle: &NonEmptyText| {
-                parse_workflow_handle(handle.as_str()).handle_type == WorkflowHandleType::Tool
-            };
-            if is_tool(&edge.source_handle) || is_tool(&edge.target_handle) {
+            if edge.is_tool() {
                 if nodes[&edge.source].disabled != Some(true) {
                     let sources = tools.entry(edge.target.clone()).or_default();
                     if !sources.contains(&edge.source) {
@@ -262,6 +258,13 @@ impl RunGraph {
     /// The place of the node `node_id`, `None` where the graph holds no such node.
     pub(crate) fn find_place(&self, node_id: &WorkflowNodeId) -> Option<usize> {
         self.places.get(node_id).copied()
+    }
+
+    /// Whether the trigger can reach this node along main edges, making it a node run target.
+    pub(crate) fn is_on_main_flow(&self, node_id: &WorkflowNodeId) -> bool {
+        self.find_place(node_id).is_some_and(|place| {
+            place == self.trigger || self.ancestors[place].contains(self.trigger)
+        })
     }
 
     /// The places of the nodes that precede the node at `place` along forward main edges, lowest

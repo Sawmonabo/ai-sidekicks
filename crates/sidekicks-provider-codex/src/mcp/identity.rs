@@ -282,10 +282,10 @@ impl CodexProxy {
         binding: Option<McpServerBindingRef>,
         tool_name: Option<McpToolName>,
     ) -> McpToolAsk {
-        let overrides = lock(&self.overrides);
+        let tools = lock(&self.tool_settings);
         let settings = binding
             .as_ref()
-            .and_then(|_| overrides.get(&server_name))
+            .and_then(|_| tools.overrides.get(&server_name))
             .and_then(|changes| {
                 changes
                     .iter()
@@ -302,6 +302,10 @@ impl CodexProxy {
             })
             .unwrap_or_default();
         McpToolAsk {
+            lifetime: binding
+                .as_ref()
+                .and_then(|_| tools.lifetimes.get(&server_name))
+                .cloned(),
             server_name,
             tool_name,
             binding,

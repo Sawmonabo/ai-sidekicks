@@ -3,6 +3,7 @@
 //! step.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use rstest::rstest;
 use serde_json::json;
@@ -12,7 +13,9 @@ use sidekicks_contracts::mcp::server::{
 };
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_policy::tool_call_approval::{ASKING_TOOL_REFUSAL, McpToolAnnotations};
+use sidekicks_policy::tool_call_approval::{
+    ASKING_TOOL_REFUSAL, McpBindingLifetime, McpToolAnnotations,
+};
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_workflow::runs::step_action::StepAction;
 
@@ -42,7 +45,9 @@ fn mcp_call(
     approval_mode: McpApprovalMode,
     annotations: McpToolAnnotations,
 ) -> StepAction {
+    static SERVER: LazyLock<Arc<()>> = LazyLock::new(Arc::default);
     StepAction::McpCall {
+        lifetime: McpBindingLifetime::new(&SERVER),
         binding: McpServerBindingRef::User {
             provider: STAND_IN_PROVIDERS[0].provider_id(),
             server_name: McpServerName::new(server.to_owned()).expect("a short server name"),

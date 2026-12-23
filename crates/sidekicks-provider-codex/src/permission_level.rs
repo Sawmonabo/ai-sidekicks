@@ -239,7 +239,8 @@ pub(crate) fn compose_codex_profile_name(
     profile_name(level, &folders.profile_id)
 }
 
-fn profile_name(level: PermissionLevel, id: &CodexProfileId) -> String {
+/// A private profile name that a project's own settings cannot redefine ahead of the launch.
+pub(crate) fn profile_name(level: PermissionLevel, id: &CodexProfileId) -> String {
     match level {
         PermissionLevel::Yolo => CODEX_FULL_ACCESS_PROFILE.to_owned(),
         PermissionLevel::Readonly
@@ -458,9 +459,8 @@ fn apply_denies(
     }
 }
 
-// Writes `deny` over its path's entry: a plain deny replaces the entry, and a scoped one joins its
-// sub-paths, a plain entry's access kept for the path itself.
-fn insert_personal_deny(
+/// Writes `deny` over its path's entry. A scoped deny preserves the path's own access.
+pub(crate) fn insert_personal_deny(
     filesystem: &mut BTreeMap<String, CodexFilesystemPermission>,
     deny: &CodexPersonalDeny,
 ) {

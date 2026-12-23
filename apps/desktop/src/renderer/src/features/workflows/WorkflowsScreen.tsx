@@ -2,6 +2,10 @@ import { lazy, Suspense, useCallback, useContext, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { HeldStartContext, type FollowHeldStart } from "./start/held.js";
+import { ActionButton } from "./components/ActionButton.js";
+import { WorkflowRefusal } from "./components/WorkflowRefusal.js";
 import type { PartialExecution } from "./start/RunNow.js";
 import type { WorkflowVersionsHandoff } from "./handoffs.js";
 import { WorkflowPopover } from "./components/WorkflowPopover.js";
@@ -86,6 +90,23 @@ function AnsweredWorkflowsScreen(props: {
     versionFilter,
     clearFilter,
   );
+  const [heldFailure, setHeldFailure] = useState<{
+    readonly name: string;
+    readonly refusal: ExtendedRefusal;
+  }>();
+  const { backToList } = screen;
+  const followHeldStart = useCallback<FollowHeldStart>(
+    (name, reply) => {
+      backToList();
+      void reply.then((answer) => {
+        if (answer.status === "refused") {
+          setHeldFailure({ name, refusal: answer.refusal });
+        }
+      });
+    },
+    [backToList],
+  );
+  const isPaused = screen.feedState.kind === "open" && screen.feedState.pause?.held === true;
   function edit(
     definitionId?: string,
     selected?: WorkflowVersionsHandoff,
@@ -138,6 +159,7 @@ function AnsweredWorkflowsScreen(props: {
         route={route}
         frameStore={props.context.frameStore}
         actions={actions}
+        followHeldStart={isPaused ? followHeldStart : undefined}
         definitionCount={
           screen.definitionsState.kind === "loaded" ? screen.definitions.length : undefined
         }
@@ -145,6 +167,19 @@ function AnsweredWorkflowsScreen(props: {
       >
         {route === missingRoute && <p role="status">That workflow is not here.</p>}
         {files.failure !== undefined && <p role="alert">{files.failure}</p>}
+        {heldFailure !== undefined && (
+          <div className="meridian-workflow-line">
+            <strong>{heldFailure.name}</strong>
+            <WorkflowRefusal action="start this run" refusal={heldFailure.refusal} />
+            <ActionButton
+              onClick={() => {
+                setHeldFailure(undefined);
+              }}
+            >
+              Dismiss
+            </ActionButton>
+          </div>
+        )}
         {route.kind === "workflows" && route.tab === "builder" ? (
           <Suspense
             fallback={<LoadingNotice clock={screen.sources.clock} title="Loading workflow…" />}
@@ -249,6 +284,7 @@ function WorkflowsDestination(props: {
   readonly runCount: number | undefined;
   readonly definitionCount: number | undefined;
   readonly actions?: React.ReactNode;
+  readonly followHeldStart?: FollowHeldStart | undefined;
   readonly children?: React.ReactNode;
 }): React.JSX.Element {
   const isOnRunsTab = props.route.kind === "workflows" && props.route.tab === "runs";
@@ -309,7 +345,9 @@ function WorkflowsDestination(props: {
         </div>
       )}
       <GoneSessionStepBackContext.Provider value={stepBack}>
-        {props.children}
+        <HeldStartContext.Provider value={props.followHeldStart}>
+          {props.children}
+        </HeldStartContext.Provider>
       </GoneSessionStepBackContext.Provider>
     </div>
   );

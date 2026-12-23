@@ -14,7 +14,7 @@ import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayP
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
+import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp/server-status-words.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { useSessionMcpServers } from "../hooks/useSessionMcpServers.js";

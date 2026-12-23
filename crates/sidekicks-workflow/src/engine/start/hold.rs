@@ -2,9 +2,10 @@
 //! Interactive starts wait in their callers. The trigger worker persists occurrences and keeps
 //! just their count and the next position here, so a paused webhook never blocks another source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::run::new_run_hold::WorkflowNewRunHoldState;
 use sidekicks_std::mutex_lock::lock;
@@ -19,6 +20,10 @@ struct Line {
     held: bool,
     last: u64,
     live: BTreeMap<u64, Arc<Notify>>,
+    // A resend occupies its own position in case the first caller cancels, but it
+    // requests the same run and counts only once.
+    requests: HashMap<ClientUuid, usize>,
+    unkeyed: usize,
     first_fire: Option<u64>,
     fires: usize,
     releasing: bool,
@@ -41,7 +46,9 @@ impl Line {
     fn state(&self) -> WorkflowNewRunHoldState {
         WorkflowNewRunHoldState {
             held: self.held,
-            waiting_start_count: SafeInt::from_usize(self.live.len() + self.fires),
+            waiting_start_count: SafeInt::from_usize(
+                self.requests.len() + self.unkeyed + self.fires,
+            ),
         }
     }
 }
@@ -58,6 +65,8 @@ pub(crate) struct StartQueue {
 pub(crate) struct PendingStart {
     queue: Arc<StartQueue>,
     ready: Arc<Notify>,
+    key: Option<ClientUuid>,
+    counted: bool,
     /// The place recorded with a trigger's durable occurrence.
     pub(crate) position: u64,
 }
@@ -113,7 +122,7 @@ impl StartQueue {
     }
 
     /// An ordinary start bypasses the line unless something is held or releasing.
-    pub(crate) fn pending(self: &Arc<Self>) -> Option<PendingStart> {
+    pub(crate) fn pending(self: &Arc<Self>, key: Option<&ClientUuid>) -> Option<PendingStart> {
         let mut line = lock(&self.line);
         if !line.held && !line.releasing && line.fires == 0 && line.live.is_empty() {
             return None;
@@ -122,11 +131,18 @@ impl StartQueue {
         let position = line.last;
         let ready = Arc::new(Notify::new());
         line.live.insert(position, Arc::clone(&ready));
-        self.status.send_replace(line.state());
+        // A socket call first checks whether it is asking for an existing receipt.
+        // Reserve its order now, but count it only if it really waits for a new run.
+        if key.is_none() {
+            line.unkeyed += 1;
+            self.status.send_replace(line.state());
+        }
         Some(PendingStart {
             queue: Arc::clone(self),
             position,
             ready,
+            key: key.cloned(),
+            counted: key.is_none(),
         })
     }
 
@@ -134,28 +150,10 @@ impl StartQueue {
     pub(crate) async fn enter(
         self: &Arc<Self>,
     ) -> Result<Option<ReleasedStart>, WorkflowRunControlError> {
-        if self.stop.is_cancelled() {
-            return Err(WorkflowRunControlError::EngineGone);
-        }
-        let Some(pending) = self.pending() else {
-            return Ok(None);
-        };
-        loop {
-            let admitted = self.edit(|line| {
-                if line.first() != Some(pending.position) {
-                    return false;
-                }
-                line.live.remove(&pending.position);
-                line.releasing = true;
-                true
-            });
-            if admitted {
-                return Ok(Some(ReleasedStart(Arc::clone(self))));
-            }
-            tokio::select! {
-                () = self.stop.cancelled() => return Err(WorkflowRunControlError::EngineGone),
-                () = pending.ready.notified() => {}
-            }
+        match self.pending(None) {
+            Some(pending) => pending.wait().await.map(Some),
+            None if self.stop.is_cancelled() => Err(WorkflowRunControlError::EngineGone),
+            None => Ok(None),
         }
     }
 
@@ -204,10 +202,57 @@ impl StartQueue {
 }
 
 impl PendingStart {
+    fn withdraw(&self, line: &mut Line) {
+        if line.live.remove(&self.position).is_none() || !self.counted {
+            return;
+        }
+        if let Some(key) = &self.key {
+            if let Some(callers) = line.requests.get_mut(key) {
+                *callers -= 1;
+                if *callers == 0 {
+                    line.requests.remove(key);
+                }
+            }
+        } else {
+            line.unkeyed -= 1;
+        }
+    }
+
+    /// Waits for this position without holding a run slot or an idempotency key.
+    pub(crate) async fn wait(mut self) -> Result<ReleasedStart, WorkflowRunControlError> {
+        let queue = Arc::clone(&self.queue);
+        loop {
+            if queue.stop.is_cancelled() {
+                return Err(WorkflowRunControlError::EngineGone);
+            }
+            let admitted = queue.edit(|line| {
+                if line.first() != Some(self.position) {
+                    if let Some(key) = &self.key
+                        && !self.counted
+                    {
+                        *line.requests.entry(key.clone()).or_default() += 1;
+                        self.counted = true;
+                    }
+                    return false;
+                }
+                self.withdraw(line);
+                line.releasing = true;
+                true
+            });
+            if admitted {
+                return Ok(ReleasedStart(queue));
+            }
+            tokio::select! {
+                () = queue.stop.cancelled() => return Err(WorkflowRunControlError::EngineGone),
+                () = self.ready.notified() => {}
+            }
+        }
+    }
+
     /// Transfers this position to the worker once its occurrence and cursor commit.
     pub(crate) fn stored(self) {
         self.queue.edit(|line| {
-            line.live.remove(&self.position);
+            self.withdraw(line);
             line.first_fire.get_or_insert(self.position);
             line.fires += 1;
         });
@@ -217,7 +262,7 @@ impl PendingStart {
 impl Drop for PendingStart {
     fn drop(&mut self) {
         self.queue.edit(|line| {
-            line.live.remove(&self.position);
+            self.withdraw(line);
         });
     }
 }

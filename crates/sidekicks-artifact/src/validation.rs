@@ -31,7 +31,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
 use crate::admission::UploadAdmission;
 use crate::detection::DETECTION_PREFIX_BYTES;
 use crate::ingest_worker::{DrawnFirstPage, IngestWorker};
-use crate::manifest_write::{PublishedManifest, write_published_manifest};
+use crate::manifest_write::{PublishedManifest, published_manifest_write};
 use crate::payload_store::PayloadStore;
 use crate::picture_size::{PictureFormat, read_picture_size};
 use crate::refusals::ArtifactError;
@@ -161,7 +161,7 @@ impl ArtifactPipeline {
                 tokio::task::spawn_blocking(move || read_picture_size(&path, picture)).await??;
         }
         self.store(Some(payload.spool_path), manifest, |manifest| {
-            write_published_manifest(appender, manifest)
+            published_manifest_write(manifest).append(appender)
         })
         .await
     }

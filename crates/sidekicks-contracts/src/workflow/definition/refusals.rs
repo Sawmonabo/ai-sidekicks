@@ -96,7 +96,7 @@ macro_rules! workflow_definition_findings {
 }
 
 workflow_definition_findings! {
-    /// A cycle among `main` edges that no loop closes.
+    /// A self-edge or a cycle among `main` edges that no loop closes.
     Cycle,
     /// A node the trigger does not reach.
     Orphan,
@@ -121,7 +121,7 @@ workflow_definition_findings! {
     /// An edge joining the same two handles an earlier edge joins, which would hand its target
     /// the same items twice.
     EdgeDuplicate,
-    /// A required parameter left empty.
+    /// A required parameter left empty or an app tool outside the machine's callback catalog.
     ParamMissing,
     /// An expression naming a node the document does not hold.
     ExpressionUnknownNode,
@@ -341,9 +341,7 @@ pub fn enabled_nodes_needing(
 /// dragged: the edge's own rules, the cycle it closes (the edge closing a loop body excepted) and
 /// the input limit it passes. One graph is built over the document's edges and the connection,
 /// which takes the place of the edge the document holds under its id, so it is never its own
-/// repeat; a cycle is the connection's when the connection is a `main` edge whose two ends it
-/// holds, and an input past its limit when it is the connection's target handle and the connection
-/// is not refused for its own fault. Empty when the connection is accepted.
+/// repeat. Only a main edge or a self-edge can close a cycle. Empty when accepted.
 pub fn check_workflow_connection<S: BuildHasher>(
     trigger: Option<&WorkflowNode>,
     document_nodes: &[WorkflowNode],
@@ -370,7 +368,7 @@ pub fn check_workflow_connection<S: BuildHasher>(
         .expect("the connection is the last edge");
     let is_refused = !findings.is_empty();
     let connection = graph.edges.last().expect("the connection is the last edge");
-    if connection.is_main() && !is_refused {
+    if connection.can_close_cycle() && !is_refused {
         findings.extend(
             graph
                 .cycles()
@@ -460,11 +458,22 @@ impl<'a> ParsedEdge<'a> {
             && self.target.handle_type == WorkflowHandleType::Tool
     }
 
+    fn can_close_cycle(&self) -> bool {
+        self.is_main() || (self.is_tool() && self.edge.source == self.edge.target)
+    }
+
     // A `main` end joined to a `tool` end, each naming a type the grammar knows.
     fn is_type_mismatch(&self) -> bool {
         self.source.is_type_known
             && self.target.is_type_known
             && self.source.handle_type != self.target.handle_type
+    }
+}
+
+impl WorkflowEdge {
+    /// Whether both ends of this edge name tool handles.
+    pub fn is_tool(&self) -> bool {
+        ParsedEdge::new(self).is_tool()
     }
 }
 
@@ -537,7 +546,7 @@ impl<'a, S: BuildHasher> GraphFacts<'a, S> {
                     target_handle.as_str(),
                 ));
                 let mut findings = self.edge_findings(parsed_edge, is_repeat);
-                if !findings.is_empty() {
+                if !findings.is_empty() || source == target {
                     return findings;
                 }
                 // The requested connection is last. Whichever way a person wires the node,
@@ -711,9 +720,8 @@ impl<'a, S: BuildHasher> GraphFacts<'a, S> {
         Some(WorkflowDefinitionFinding::InputConnectionsExceeded { node_ids: marked })
     }
 
-    /// Every cycle among `main` edges as its nodes in document order, found as the strongly
-    /// connected components of more than one node or with a self-edge. An edge into a loop node's
-    /// input closes the loop body and is left out, unless it is the loop node's own self-edge.
+    // Each main cycle and each self-edge in document order. An edge into a loop node's input
+    // closes the loop body unless it is the loop node's own self-edge.
     fn cycles(&self) -> Vec<Vec<WorkflowNodeId>> {
         let node_ids: Vec<&WorkflowNodeId> = self.nodes.iter().map(|node| &node.id).collect();
         let mut graph: DiGraph<&WorkflowNodeId, ()> =
@@ -733,7 +741,7 @@ impl<'a, S: BuildHasher> GraphFacts<'a, S> {
                     .node_by_id
                     .get(target)
                     .is_some_and(|node| node.kind.0.as_str() == LOOP_KIND);
-            if !parsed_edge.is_main() || is_loop_closing {
+            if !parsed_edge.can_close_cycle() || is_loop_closing {
                 continue;
             }
             if let (Some(&source_index), Some(&target_index)) =
@@ -777,29 +785,31 @@ impl<'a, S: BuildHasher> GraphFacts<'a, S> {
         found
     }
 
-    /// The nodes the trigger does not reach, in document order. A node is reached along a `main`
-    /// edge from a reached node, or as the tool of a reached node it is wired into by a `tool`
-    /// edge, because a tool node runs only when the agent it serves calls it. An edge joining a
-    /// `main` end to a `tool` end reaches both ways, since its mismatch is already refused.
+    // Follow the main flow first. Agents can then reach their tools, including nested peers,
+    // but a tool call returns only to its caller and never feeds a main output.
     fn orphans(&self, trigger_id: &'a WorkflowNodeId) -> Vec<WorkflowNodeId> {
-        let mut next_by_id: HashMap<&WorkflowNodeId, Vec<&WorkflowNodeId>> = HashMap::new();
+        let mut main = HashMap::<&WorkflowNodeId, Vec<&WorkflowNodeId>>::new();
+        let mut tools = HashMap::<&WorkflowNodeId, Vec<&WorkflowNodeId>>::new();
         for parsed_edge in &self.edges {
             let WorkflowEdge { source, target, .. } = parsed_edge.edge;
             if parsed_edge.is_main() {
-                next_by_id.entry(source).or_default().push(target);
+                main.entry(source).or_default().push(target);
             } else if parsed_edge.is_tool() {
-                next_by_id.entry(target).or_default().push(source);
+                tools.entry(target).or_default().push(source);
             } else {
-                next_by_id.entry(source).or_default().push(target);
-                next_by_id.entry(target).or_default().push(source);
+                // A mismatch already has its own refusal.
+                main.entry(source).or_default().push(target);
+                main.entry(target).or_default().push(source);
             }
         }
         let mut reached = HashSet::from([trigger_id]);
-        let mut pending = vec![trigger_id];
-        while let Some(node_id) = pending.pop() {
-            for next in next_by_id.get(node_id).into_iter().flatten() {
-                if reached.insert(*next) {
-                    pending.push(*next);
+        for edges in [main, tools] {
+            let mut pending: Vec<_> = reached.iter().copied().collect();
+            while let Some(node_id) = pending.pop() {
+                for &next in edges.get(node_id).into_iter().flatten() {
+                    if reached.insert(next) {
+                        pending.push(next);
+                    }
                 }
             }
         }

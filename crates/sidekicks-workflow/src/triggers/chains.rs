@@ -107,7 +107,7 @@ impl Armed {
             let guard = self
                 .definition
                 .advance(last, self.definition.next.as_ref(), None);
-            if let Some(pending) = services.engine.starts.pending() {
+            if let Some(pending) = services.engine.starts.pending(None) {
                 return self
                     .defer(services, pending, fire, vec![guard, clear])
                     .await;

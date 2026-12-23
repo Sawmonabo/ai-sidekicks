@@ -1,12 +1,13 @@
-import { useEffect } from "react";
+import { useContext, useEffect } from "react";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 
-import type {
-  WorkflowCommandOffer,
-  WorkflowCommandRole,
-  WorkflowCommandTarget,
+import {
+  WorkflowCommandsVisibleContext,
+  type WorkflowCommandOffer,
+  type WorkflowCommandRole,
+  type WorkflowCommandTarget,
 } from "../command-target.js";
 
 /**
@@ -23,10 +24,11 @@ export function useWorkflowCommandTarget(
   isOffered = true,
 ): void {
   const ownerDocument = useOwnerWindow().document;
+  const isVisible = useContext(WorkflowCommandsVisibleContext);
   const offerRef = useLatestRef(offer);
   useEffect(
     () =>
-      isOffered && act !== undefined
+      isVisible && isOffered && act !== undefined
         ? act.adopt(
             {
               unavailable: () => offerRef.current.unavailable(),
@@ -38,6 +40,6 @@ export function useWorkflowCommandTarget(
             role,
           )
         : undefined,
-    [act, ownerDocument, role, isOffered, offerRef],
+    [act, ownerDocument, role, isVisible, isOffered, offerRef],
   );
 }

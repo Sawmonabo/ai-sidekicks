@@ -104,6 +104,7 @@ function Canvas({
     full === undefined || run === undefined ? new Set<string>() : flowingEdgeIds(full, run.steps);
   const counts = new Map(run?.edgeItemCounts.map((row) => [row.edgeId, row.itemCount]));
   const nodes = workflowNodes(document);
+  const catalog = editing.callbackTools.state;
   const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
   const boxes: Box[] = nodes.map((node) => {
     const kind = kindOf(kinds, node);
@@ -127,6 +128,7 @@ function Canvas({
         kind,
         handles,
         agentNames: editing.agentNames,
+        callbackTools: catalog.kind === "loaded" ? catalog.value : undefined,
         view,
         stale: run !== undefined && editing.dirty.includes(node.id),
         pinned: document.pinData?.[node.id] !== undefined,
@@ -525,26 +527,34 @@ function Canvas({
             {selected !== undefined && (
               <Panel position="top-center">
                 <div className="meridian-workflow-line">
-                  <ActionButton
-                    tone="raised"
-                    onClick={() => {
-                      startRun({ scope: "node", nodeId: selected.id, dirtyNodeIds: editing.dirty });
-                    }}
-                  >
-                    Run this node
-                  </ActionButton>
-                  <ActionButton
-                    tone="raised"
-                    onClick={() => {
-                      startRun({
-                        scope: "fromHere",
-                        nodeId: selected.id,
-                        dirtyNodeIds: editing.dirty,
-                      });
-                    }}
-                  >
-                    Run from here
-                  </ActionButton>
+                  {!editing.isSelectionToolOnly && (
+                    <>
+                      <ActionButton
+                        tone="raised"
+                        onClick={() => {
+                          startRun({
+                            scope: "node",
+                            nodeId: selected.id,
+                            dirtyNodeIds: editing.dirty,
+                          });
+                        }}
+                      >
+                        Run this node
+                      </ActionButton>
+                      <ActionButton
+                        tone="raised"
+                        onClick={() => {
+                          startRun({
+                            scope: "fromHere",
+                            nodeId: selected.id,
+                            dirtyNodeIds: editing.dirty,
+                          });
+                        }}
+                      >
+                        Run from here
+                      </ActionButton>
+                    </>
+                  )}
                   <ActionButton
                     tone="raised"
                     onClick={() => {

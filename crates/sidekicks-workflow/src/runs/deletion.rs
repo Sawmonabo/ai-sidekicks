@@ -10,6 +10,7 @@
 //! it empty. The prune runs before that removal, using the context read with the run.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::io;
@@ -42,7 +43,9 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{place_column, safe_int_column, text_column};
+use sidekicks_store::database::stored_column::{
+    place_column, returned_text, safe_int_column, text_column,
+};
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
@@ -54,6 +57,8 @@ use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::prune::RunContextReadError;
 use sidekicks_workspace::run_setup_gates::execution_root::context::run_workspace_delete_sql;
 
+use crate::engine::ports::PortError;
+use crate::engine::ports::artifacts::RunPayloadCleanup;
 use crate::not_found::WorkflowNotFound;
 use crate::runs::record::{
     GOING_RUN_STATUSES_SQL, RunProgress, StoredInstantBound, finished_run_condition,
@@ -282,6 +287,9 @@ pub(crate) enum WorkflowRunDeletionError {
     /// finish.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
+    /// A step payload lost its final reference but the store could not remove the bytes.
+    #[error("a deleted run's step payload could not be reclaimed")]
+    Payload(#[source] PortError),
     /// A deleted run's own folder, or the workflow's runs folder it left empty, could not be
     /// removed.
     #[error("the folder at {} was left behind", .folder.display())]
@@ -354,6 +362,7 @@ impl From<WorkflowRunDeletionError> for HandlerError {
             | WorkflowRunDeletionError::Incomplete { .. }
             | WorkflowRunDeletionError::Database(_)
             | WorkflowRunDeletionError::Pool(_)
+            | WorkflowRunDeletionError::Payload(_)
             | WorkflowRunDeletionError::FolderLeft { .. }) => Self::Internal(Box::new(fault)),
         }
     }
@@ -467,6 +476,7 @@ impl RunToDelete {
 /// each deleted run's own folder from the daemon's data folder.
 pub struct WorkflowRunDeletion {
     snapshots: Arc<TurnSnapshotService>,
+    payloads: Arc<dyn RunPayloadCleanup>,
     pool: Arc<DatabaseReadPool>,
     appender: SessionEventAppender,
     data_folder: PathBuf,
@@ -480,9 +490,11 @@ impl WorkflowRunDeletion {
         event_log: Arc<EventLogService>,
         data_folder: PathBuf,
         snapshots: Arc<TurnSnapshotService>,
+        payloads: Arc<dyn RunPayloadCleanup>,
     ) -> Self {
         Self {
             snapshots,
+            payloads,
             pool,
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             data_folder,
@@ -501,18 +513,24 @@ impl WorkflowRunDeletion {
         workflow_run_id: WorkflowRunId,
     ) -> Result<WorkflowRunId, WorkflowRunDeletionError> {
         let run = self.read_run(workflow_run_id).await?;
-        match self.delete_runs(&[], &run, RunGuard::Deletable).await {
-            Ok(()) => match self.remove_files(run).await {
-                Ok(()) => Ok(workflow_run_id),
-                Err((folder, removal)) => {
-                    let mut failures = RunDeletionFailures::default();
+        let mut failures = RunDeletionFailures::default();
+        match self
+            .delete_runs(&[], &run, RunGuard::Deletable, &mut failures)
+            .await
+        {
+            Ok(()) => {
+                if let Err((folder, removal)) = self.remove_files(run).await {
                     failures.push(WorkflowRunDeletionError::FolderLeft { folder, removal });
+                }
+                if failures.count == 0 {
+                    Ok(workflow_run_id)
+                } else {
                     Err(WorkflowRunDeletionError::Incomplete {
                         deleted: vec![workflow_run_id],
                         cause: Box::new(failures),
                     })
                 }
-            },
+            }
             Err(error) if refused_statement_index(&error).is_some() => {
                 Err(self.refusal(workflow_run_id).await)
             }
@@ -594,7 +612,10 @@ impl WorkflowRunDeletion {
             after = Some((last.session_id, last.workflow_run_id));
             let is_last_page = page.len() < RUNS_PER_DELETE_WRITE;
             for chunk in chunk_runs_by_session(page) {
-                match self.delete_still_removable_runs(chunk, guard).await {
+                match self
+                    .delete_still_removable_runs(chunk, guard, &mut failures)
+                    .await
+                {
                     Ok(chunk_deleted) => {
                         for run in chunk_deleted {
                             let workflow_run_id = run.workflow_run_id;
@@ -629,9 +650,10 @@ impl WorkflowRunDeletion {
         &self,
         mut runs: Vec<RunToDelete>,
         guard: RunGuard<'_>,
+        failures: &mut RunDeletionFailures,
     ) -> Result<Vec<RunToDelete>, WorkflowRunDeletionError> {
         while let Some((last, earlier)) = runs.split_last() {
-            let error = match self.delete_runs(earlier, last, guard).await {
+            let error = match self.delete_runs(earlier, last, guard, failures).await {
                 Ok(()) => return Ok(runs),
                 Err(error) => error,
             };
@@ -654,6 +676,7 @@ impl WorkflowRunDeletion {
         earlier: &[RunToDelete],
         last: &RunToDelete,
         guard: RunGuard<'_>,
+        failures: &mut RunDeletionFailures,
     ) -> Result<(), WorkflowRunDeletionError> {
         let runs = || earlier.iter().chain(iter::once(last));
         let mut transactional_prelude: Vec<WriteStatement> = runs()
@@ -661,11 +684,14 @@ impl WorkflowRunDeletion {
             .collect();
         let run_ids: Vec<WorkflowRunId> = runs().map(|run| run.workflow_run_id).collect();
         transactional_prelude.extend(workflow_run_deletion_statements(&run_ids));
+        let releases = transactional_prelude.len();
+        transactional_prelude.extend(self.payloads.release(&run_ids));
         let preceding_events = earlier
             .iter()
             .map(RunToDelete::deleted_event)
             .collect::<Result<_, _>>()?;
-        self.appender
+        let receipt = self
+            .appender
             .append(
                 last.deleted_event()?,
                 SessionEventLinkage {
@@ -675,6 +701,22 @@ impl WorkflowRunDeletion {
                 },
             )
             .await?;
+        // The run deletion has committed. Attempt every distinct key and still clean up the
+        // run folders if the store fails to reclaim a payload.
+        let mut seen = HashSet::new();
+        for result in &receipt.prelude_results[releases..] {
+            for row in &result.rows {
+                match returned_text(row, 0) {
+                    Ok(key) if seen.insert(key) => {
+                        if let Err(error) = self.payloads.reclaim(key).await {
+                            failures.push(WorkflowRunDeletionError::Payload(error));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => failures.push(error.into()),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -737,6 +779,7 @@ fn refused_statement_index(error: &WorkflowRunDeletionError) -> Option<usize> {
         | WorkflowRunDeletionError::Incomplete { .. }
         | WorkflowRunDeletionError::Database(_)
         | WorkflowRunDeletionError::Pool(_)
+        | WorkflowRunDeletionError::Payload(_)
         | WorkflowRunDeletionError::FolderLeft { .. } => None,
     }
 }

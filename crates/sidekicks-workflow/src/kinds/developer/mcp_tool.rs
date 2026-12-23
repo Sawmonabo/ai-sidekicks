@@ -20,11 +20,11 @@ use super::{Items, NodeKind, Parameters, StepContext, failed, read_step_timeout,
 use crate::engine::ports::PortError;
 use crate::engine::ports::artifacts::StepArtifact;
 use crate::engine::ports::tool_call::{
-    StepToolCall, StepToolCallEnd, StepToolTarget, ToolCommandId,
+    StepToolCall, StepToolCallEnd, StepToolPreparation, StepToolTarget, ToolCommandId,
 };
 use crate::kinds::StepFailure;
 use crate::kinds::items::{attach, data_item, item_kind, publish};
-use crate::runs::step_action::StepAction;
+use crate::kinds::step_context::process_failure;
 
 /// An agent may use this binding through the tool output instead of running a main step.
 pub(crate) const KIND: &str = "developer.mcpTool";
@@ -69,10 +69,11 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         None => None,
         Some(_) => return Err(failed("Tool arguments must be an object.")),
     };
-    let timeout = read_step_timeout(params.get("timeoutMs"))?;
+    let mut timeout = read_step_timeout(params.get("timeoutMs"))?
+        .map(|limit| (limit, Duration::from_millis(limit)));
     let cancel = context.cancel.child_token();
     let run = context.step.workflow_run_id.text();
-    let call = StepToolCall {
+    let mut call = StepToolCall {
         session_id: context.session_id,
         run_id: RunId::new(run.as_str()).expect("a workflow run id is a UUID"),
         server: binding.binding.server_name().clone(),
@@ -90,7 +91,8 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         cancel: cancel.clone(),
     };
     let target = StepToolTarget {
-        binding: &binding,
+        binding: &binding.binding,
+        permission_level: context.permission_level,
         project: context.project,
         working_folder: &context.working_folder,
         place: context.place.as_ref(),
@@ -99,46 +101,59 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     };
     if !context.is_tool_call
         && context.is_continuing
-        && let Some(end) =
-            timed(context.tool_calls.reattach(&call, target), timeout, &cancel).await?
+        && let Some(end) = timed(
+            context.tool_calls.reattach(&call, target),
+            &mut timeout,
+            &cancel,
+        )
+        .await?
     {
         return output(context, end).await;
     }
-    let approval = tokio::select! {
-        ()=context.cancel.cancelled()=>return Err(failed("The tool call was canceled.")),
-        answer=context.tool_calls.read_approval(target)=>answer.map_err(failed)?,
-    };
-    context
-        .approve(StepAction::McpCall {
-            binding: binding.binding.clone(),
-            tool: call.tool.clone(),
-            approval_mode: approval.mode,
-            annotations: approval.annotations,
-        })
-        .await?;
-    let dispatch = context.tool_calls.call_tool(call, target);
-    let end = context
-        .capture_process(timed(dispatch, timeout, &cancel))
-        .await?;
-    output(context, end).await
+    loop {
+        let prepared = context
+            .capture_process(timed(
+                context.tool_calls.prepare(&mut call, target),
+                &mut timeout,
+                &cancel,
+            ))
+            .await?;
+        match prepared {
+            StepToolPreparation::Ended(end) => return output(context, end).await,
+            StepToolPreparation::Ready { action, dispatch } => {
+                context.approve(action).await?;
+                if let Some(end) = context
+                    .capture_process(timed(dispatch, &mut timeout, &cancel))
+                    .await?
+                {
+                    return output(context, end).await;
+                }
+            }
+        }
+    }
 }
 
+// Opening and dispatch share one deadline across reapprovals. Waiting for the person is free.
 async fn timed<T>(
     call: impl Future<Output = Result<T, PortError>>,
-    timeout: Option<u64>,
+    timeout: &mut Option<(u64, Duration)>,
     cancel: &CancellationToken,
 ) -> Result<T, StepFailure> {
-    if let Some(limit) = timeout {
+    if let Some((limit, budget)) = timeout {
+        let started = tokio::time::Instant::now();
         tokio::pin!(call);
-        if let Ok(answer) = tokio::time::timeout(Duration::from_millis(limit), &mut call).await {
-            return answer.map_err(failed);
+        if !budget.is_zero()
+            && let Ok(answer) = tokio::time::timeout(*budget, &mut call).await
+        {
+            *budget = budget.saturating_sub(started.elapsed());
+            return answer.map_err(process_failure);
         }
         // Let the client's own cancellation race settle its receipt before the next item.
         cancel.cancel();
-        call.await.map_err(failed)?;
-        return Err(step_timed_out(limit));
+        call.await.map_err(process_failure)?;
+        return Err(step_timed_out(*limit));
     }
-    call.await.map_err(failed)
+    call.await.map_err(process_failure)
 }
 
 async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {

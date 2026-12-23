@@ -262,6 +262,7 @@ pub(super) async fn open_stores(
                 NodeKindTable::new(vec![command_test_kind(), call_kind()])
                     .expect("the test's kinds table builds"),
             ),
+            Box::new(|_| false),
             Arc::new(ShellLineReadingBound::new(shell_line_limit)),
             Arc::clone(&payloads) as Arc<dyn StepPayloadArtifacts>,
             crate::packages::test_packages(

@@ -6,17 +6,15 @@ use crate::ipc::handlers::session::import::SessionImports;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
+use sidekicks_mcp::client::dispatch::workflow_step::{McpStepToolCaller, WorkflowToolServices};
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
-use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_queue::provider_session::auto_memory::SessionInspector;
 use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
-use sidekicks_session::agent_tree::controls::ChildRunControls;
 use sidekicks_session::agent_tree::lookup::StoredAgentTreeLookup;
 use sidekicks_session::changes::UnarchivedCreateListener;
 use sidekicks_session::groups::service::SessionGroupService;
-use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -63,13 +61,9 @@ use crate::daemon::process::workspace_services::{
 };
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
 use crate::daemon::status_methods::StatusMethodsDeps;
-use crate::ipc::handlers::agent::command::CommandMethodSources;
-use crate::ipc::handlers::approval::ApprovalMethodSources;
 use crate::ipc::handlers::driver::DriverMethodSources;
 use crate::ipc::handlers::mcp::McpMethodSources;
 use crate::ipc::handlers::repo::diff::register_git_diff;
-use crate::ipc::handlers::run::control::RunControlServices;
-use crate::ipc::handlers::run::queue::RunQueueMethods;
 use crate::ipc::handlers::session::controls::SessionControlMethods;
 use crate::ipc::handlers::session::fork::ParentResume;
 use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
@@ -97,11 +91,13 @@ pub(crate) mod mcp;
 mod plan_hand_off;
 mod preview;
 mod recovery;
+mod runs;
 mod services;
 mod skills;
 pub(crate) mod wire_forms;
 mod worktree;
 
+pub(crate) use runs::RunMethods;
 pub(crate) use services::{MethodInputs, MethodInputsStart};
 
 /// Builds and registers the socket methods, reporting any service that could not start.
@@ -319,10 +315,7 @@ pub(crate) async fn register_method_inputs(
         version.clone(),
     )?);
     let mcp_dispatch = Arc::new(McpToolDispatch::new(Arc::clone(&writer)));
-    let tool_caller = sidekicks_mcp::client::dispatch::workflow_step::McpStepToolCaller::new(
-        Arc::clone(&mcp_client),
-        Arc::clone(&mcp_dispatch),
-    );
+    let tool_caller = McpStepToolCaller::new(Arc::clone(&mcp_client), Arc::clone(&mcp_dispatch));
     browser.attach_log(Arc::clone(&session.appender));
     crate::ipc::handlers::repo::actions::register(
         builder,
@@ -348,16 +341,25 @@ pub(crate) async fn register_method_inputs(
     .map_err(MethodInputsError::McpSignInPools)?;
     let workflows = launch_workflows(
         &session,
+        Arc::clone(&port.offered_session_tools),
         Arc::clone(&roots.gate) as _,
-        tool_caller.for_workflows(
-            Arc::clone(&mcp_inventory),
-            Arc::clone(&reads),
-            Arc::clone(&mcp_sign_ins.service),
-            resource_copy_spawner.clone(),
-            base_environment.clone(),
-        ),
+        tool_caller.for_workflows(WorkflowToolServices {
+            inventory: Arc::clone(&mcp_inventory),
+            sign_ins: Arc::clone(&mcp_sign_ins.service),
+            spawner: resource_copy_spawner.clone(),
+            environment: base_environment.clone(),
+            reserved: Arc::clone(&providers.reserved_names),
+            settings: Arc::clone(&settings_reader),
+            records: Arc::clone(&orphan_guard) as _,
+            execution_postures: Arc::clone(&providers.execution_postures),
+        }),
     )
     .map_err(MethodInputsError::WorkflowEngine)?;
+    workflows
+        .engine
+        .restore_starts()
+        .await
+        .map_err(MethodInputsError::WorkflowEngine)?;
     let accounts = build_provider_account_plane(ProviderAccountPlaneStart {
         project_changes: repo.mounts.attach_notice().subscribe(),
         reads: Arc::clone(&reads),
@@ -637,7 +639,6 @@ pub(crate) async fn register_method_inputs(
         .await
         .map_err(MethodInputsError::Voice)?;
     crate::ipc::handlers::voice::register(builder, voice)?;
-    let continued: Arc<dyn ContinuedMessages> = Arc::new(session.queue.delivery());
     let data = build_data_methods(DataMethodsStart {
         spawner: resource_copy_spawner.clone(),
         reads: &reads,
@@ -707,59 +708,27 @@ pub(crate) async fn register_method_inputs(
             data,
             data_folder: data_folder.to_path_buf(),
             driver_methods: Arc::clone(&driver_methods),
-            approval_methods: Arc::new(ApprovalMethodSources {
-                pool: Arc::clone(&reads),
-                permission_asks: Arc::clone(&session.approvals.asks),
-                rules: Arc::clone(&session.approvals.rules),
-                reviewer_denials: Arc::clone(&session.approvals.denials),
-                queue: Arc::clone(&session.queue),
-            }),
-            definitions,
-            switches: Arc::clone(&switches),
-            run_control: RunControlServices {
-                messages: Arc::clone(&session_messages),
-                queue: Arc::clone(&session.queue),
-                recovery: Arc::new(crate::ipc::handlers::run::recovery::RunRecovery {
+            runs: RunMethods::new(
+                &session,
+                database,
+                &registry,
+                &session_messages,
+                artifacts,
+                crate::ipc::handlers::run::recovery::RunRecovery {
                     decisions,
                     switches: Arc::clone(&switches),
                     admission: session.queue.admission(),
                     undo: Arc::clone(&session.undo),
                     files: Arc::clone(&files),
-                }),
-                interventions: Arc::clone(&session.interventions),
-                pauses: Arc::clone(&session.pauses),
-                choices: Arc::clone(&session.choices),
-                continued: Arc::clone(&continued),
-            },
-            child_run_controls: Arc::new(ChildRunControls::new(
-                Arc::clone(&reads),
-                Arc::clone(&registry),
-                InterventionService::clone(&session.interventions),
-                Arc::clone(&session.pauses),
-                continued,
-                Arc::clone(&session.appender),
-                Arc::clone(&read_damaged_from_sequence),
-            )),
-            command_methods: Arc::new(CommandMethodSources {
-                pool: Arc::clone(&reads),
-                running: Arc::clone(&session.running_commands),
-                providers: Arc::clone(&registry),
-                read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
-            }),
+                },
+            ),
+            definitions,
+            switches: Arc::clone(&switches),
             turn_readings: Arc::clone(&session.turn_readings),
             tool_call_statuses: Arc::clone(&session.tool_call_statuses),
             context_readings: Arc::clone(&session.context_readings),
             providers: Arc::clone(&registry),
             installations: Arc::clone(&providers.installations),
-            run_queue: RunQueueMethods {
-                messages: Arc::clone(&session_messages),
-                queue: Arc::clone(&session.queue),
-                log: Arc::clone(&database.event_log),
-                pool: Arc::clone(&reads),
-                signals: Arc::clone(&session.signals),
-                read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
-                attachments: Arc::clone(&artifacts.attachments) as _,
-            },
             event_log: Arc::clone(&database.event_log),
             mcp_methods: McpMethodSources {
                 client: Arc::clone(&mcp_client),

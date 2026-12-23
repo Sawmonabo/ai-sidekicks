@@ -25,8 +25,7 @@ use crate::engine::payload_reservations::ReservedPayloadError;
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::tick::{ReusedSeedStep, ReusedStepRecord, RunGraph};
 use crate::runs::step_payload::{
-    StepPayloadReadError, join_step_outputs, mint_payload_artifact_id, prepare_artifact_payload,
-    read_step_payload, split_step_outputs,
+    StepPayloadReadError, mint_payload_artifact_id, read_step_payload, split_step_outputs,
 };
 
 /// A node run's start: how it ended, and the nodes its run executes and reuses, as the node run's
@@ -61,7 +60,7 @@ pub(crate) struct StartedReusedStep {
 
 impl WorkflowRunStarter {
     /// Starts `start`'s run as `node_run`, on its plan: the start's checks, with
-    /// `workflow.node.notFound` for a node the version lacks; the plan on one pooled read; the
+    /// `workflow.node.notFound` for a target outside the main flow, the plan on one pooled read, the
     /// trigger reused where no items were given or the given items equal its earlier input, and
     /// every covered node executed where they differ; each reused output read back and split;
     /// then the start's one write naming the node run, holding the trigger's row and input only
@@ -70,8 +69,8 @@ impl WorkflowRunStarter {
     /// worked in this run's repository: the named project's, else the session's. Fails as
     /// [`WorkflowRunStarter::start`] does, and with [`WorkflowRunStartError::Plan`],
     /// [`WorkflowRunStartError::ReusedOutput`] or [`WorkflowRunStartError::ReusedOutputStore`]
-    /// when the plan does not read, a reused payload does not read back, or a reused output of
-    /// another session cannot be stored in this run's, with nothing written.
+    /// when the plan or a reused payload cannot be read, or this run cannot store its own
+    /// reference to a reused artifact.
     pub(crate) async fn start_node_run(
         &self,
         mut start: WorkflowRunStart,
@@ -245,63 +244,45 @@ impl StartedNodeRun {
             .collect()
     }
 
-    /// Stores again in `session_id`, the run's session, through `stored`, each replayed input and
-    /// output kept as an artifact of another session, since a session's purge erases only its own
-    /// payloads: under the step that computed it, its copy then replayed in its place. Every copy's
-    /// id is minted and reserved under the run in one write before any is stored, a copy holding
-    /// the items of a payload over the inline cap being one too; then each copy is read, written
-    /// and dropped in turn, so one copy's bytes are held at a time. Fails with
-    /// [`WorkflowRunStartError::PayloadReservation`] when the copies' reservations cannot be
-    /// written, [`WorkflowRunStartError::ReusedOutput`] for an input that does not read back and
-    /// [`WorkflowRunStartError::ReusedOutputStore`] for the first copy that cannot be stored, the
-    /// reserved copies left for the start's cleanup.
+    /// Reserves a manifest per replayed artifact, even in the same session, so deleting
+    /// the source run leaves this run readable. A failed copy leaves its reservation for
+    /// the start's cleanup.
     pub(crate) async fn store_in_session(
         &mut self,
         session_id: SessionId,
         stored: &mut StartPayloads<'_>,
     ) -> Result<(), WorkflowRunStartError> {
-        // Each copy: the reused step's place, whether it is the step's output, and its artifact.
         let mut copies = Vec::new();
-        for (place, step) in self.reused.iter().enumerate() {
-            if step.session_id == session_id {
-                continue;
+        for step in &mut self.reused {
+            let record = &mut step.seed.record;
+            for reference in [&mut record.output_ref, &mut record.input_ref] {
+                if let WorkflowPayloadRef::Artifact {
+                    artifact_id,
+                    item_count,
+                    ..
+                } = reference
+                {
+                    copies.push((
+                        step.session_id,
+                        &record.from.step,
+                        artifact_id,
+                        item_count.get(),
+                        mint_payload_artifact_id(),
+                    ));
+                }
             }
-            let record = &step.seed.record;
-            if matches!(record.output_ref, WorkflowPayloadRef::Artifact { .. }) {
-                copies.push((place, true, mint_payload_artifact_id()));
-            }
-            if matches!(record.input_ref, WorkflowPayloadRef::Artifact { .. }) {
-                copies.push((place, false, mint_payload_artifact_id()));
-            }
+            step.session_id = session_id;
         }
         stored
-            .reserve(copies.iter().map(|(_, _, artifact_id)| *artifact_id))
+            .reserve(copies.iter().map(|copy| copy.4))
             .await
             .map_err(start_payload_error)?;
-        for (place, is_output, artifact_id) in copies {
-            let record = &mut self.reused[place].seed.record;
-            // An input's items are dropped once serialized, before its copy is written.
-            let prepared = if is_output {
-                prepare_artifact_payload(artifact_id, &join_step_outputs(&record.outputs))
-            } else {
-                let items = read_step_payload(stored.payloads(), &record.input_ref)
-                    .await
-                    .map_err(WorkflowRunStartError::ReusedOutput)?;
-                prepare_artifact_payload(artifact_id, &items)
-            };
-            let copy = prepared.map_err(WorkflowRunStartError::ReusedOutputStore)?;
-            let reference = stored
-                .write(copy, &record.from.step)
+        for (source, step, original, count, copy) in copies {
+            stored
+                .reuse(source, step, *original, copy, count)
                 .await
-                .map_err(start_payload_error)?;
-            if is_output {
-                record.output_ref = reference;
-            } else {
-                record.input_ref = reference;
-            }
-        }
-        for step in &mut self.reused {
-            step.session_id = session_id;
+                .map_err(WorkflowRunStartError::ReusedOutputStore)?;
+            *original = copy;
         }
         Ok(())
     }

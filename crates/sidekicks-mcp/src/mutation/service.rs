@@ -138,7 +138,7 @@ pub struct McpMutationService {
 /// extra rows and the notice board.
 pub(crate) struct McpMutationParts {
     /// Keeps two requests editing the same binding from composing against the same snapshot.
-    binding_locks: KeyedLock<McpBindingKey>,
+    binding_locks: Arc<KeyedLock<McpBindingKey>>,
     /// The registered providers, each with its driver.
     providers: Arc<ProviderRegistry>,
     /// The inventory rows and declarations are read from.
@@ -212,9 +212,9 @@ impl McpMutationService {
         let key_locks = Arc::new(KeyedLock::new());
         let parts = Arc::new(McpMutationParts {
             providers: sources.providers,
+            binding_locks: Arc::clone(&sources.inventory.binding_locks),
             inventory: sources.inventory,
             receipts: receipts.clone(),
-            binding_locks: KeyedLock::new(),
             removal_rows: sources.removal_rows,
             board: sources.board,
             is_unregistered_provider_logged: AtomicBool::new(false),
@@ -576,6 +576,9 @@ impl McpMutationParts {
         binding: &McpServerBindingRef,
         removal: McpRemoval<'_>,
     ) -> Option<&'static str> {
+        if operation == McpOperation::Delete {
+            self.inventory.sources.attribution.retire_binding(binding);
+        }
         self.board.send_config_changed(binding);
         let mut warning = None;
         if operation == McpOperation::Delete

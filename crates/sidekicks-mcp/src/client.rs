@@ -5,9 +5,11 @@
 //! asks, on the session's questions card.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::question::QuestionPort;
@@ -42,12 +44,26 @@ pub(crate) mod tasks;
 #[cfg(test)]
 mod test_server;
 
+pub use stdio::{STDIO_SERVER_MODE, run_stdio_server};
+
 /// The idle connections the HTTP client keeps per host: a server's standing event stream and one
 /// request.
 const IDLE_CONNECTIONS_PER_HOST: usize = 2;
 
-/// A session's standing connection to one server, by session and server name, with its feed.
-type StandingKey = (SessionId, String, Option<uuid::Uuid>);
+/// A workflow's grant and working folder cannot be shared with a provider's child process.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ConnectionOwner {
+    Session,
+    Parallel(uuid::Uuid),
+    Workflow {
+        binding: Box<McpBindingKey>,
+        sandboxed: bool,
+        place: Option<Place>,
+        working_folder: PathBuf,
+    },
+}
+
+type StandingKey = (SessionId, String, ConnectionOwner);
 type StandingConnections = HashMap<StandingKey, (McpStandingConnection, McpStandingConnectionFeed)>;
 
 /// The standing connections of the sessions still open, and the sessions closed, of which none
@@ -129,8 +145,16 @@ impl McpClient {
         session_id: SessionId,
         server_name: &McpServerName,
     ) -> McpStandingConnection {
+        self.standing_for((
+            session_id,
+            server_name.as_str().to_owned(),
+            ConnectionOwner::Session,
+        ))
+    }
+
+    fn standing_for(&self, key: StandingKey) -> McpStandingConnection {
         let mut standing = lock(&self.standing);
-        match self.standing_entry(&mut standing, session_id, server_name) {
+        match self.standing_entry(&mut standing, key) {
             Some((connection, _)) => connection.clone(),
             None => McpStandingConnection::already_closed(self.stopping.clone()),
         }
@@ -140,19 +164,16 @@ impl McpClient {
     /// the one it replaced, so a task's follow finds the new connection before the old one's
     /// close cuts it. The connection stays open until the session's connections close; one added
     /// after its session closed, or while the client stops, is closed at once.
-    pub(crate) async fn add_connection(
+    async fn publish_connection(
         &self,
+        key: StandingKey,
         connection: McpServerConnection,
     ) -> Arc<McpServerConnection> {
         let connection = Arc::new(connection);
         let published = {
             let mut standing = lock(&self.standing);
-            self.standing_entry(
-                &mut standing,
-                connection.scope.session_id,
-                &connection.scope.server_name,
-            )
-            .map(|(_, feed)| feed.publish(Some(Arc::clone(&connection))))
+            self.standing_entry(&mut standing, key)
+                .map(|(_, feed)| feed.publish(Some(Arc::clone(&connection))))
         };
         match published {
             Some(Some(replaced)) => replaced.close().await,
@@ -161,6 +182,20 @@ impl McpClient {
             None => connection.close().await,
         }
         connection
+    }
+
+    /// Publishes a test server into the session's default feed.
+    #[cfg(test)]
+    pub(crate) async fn add_connection(
+        &self,
+        connection: McpServerConnection,
+    ) -> Arc<McpServerConnection> {
+        let key = (
+            connection.scope.session_id,
+            connection.scope.server_name.as_str().to_owned(),
+            ConnectionOwner::Session,
+        );
+        self.publish_connection(key, connection).await
     }
 
     /// Starts closing every standing connection of `session_id`, as [`Self::close_session`]
@@ -222,6 +257,8 @@ impl McpClient {
             session_id,
             server_name,
             binding: None,
+            workflow: None,
+            sandbox: None,
             distribution: None,
             changed: None,
             retired: None,
@@ -232,12 +269,14 @@ impl McpClient {
         }
     }
 
-    /// The live connections of `session_id`.
+    /// The connections offering prompts to `session_id`.
     fn session_connections(&self, session_id: SessionId) -> Vec<Arc<McpServerConnection>> {
         lock(&self.standing)
             .connections
             .iter()
-            .filter(|((session, _, _), _)| *session == session_id)
+            .filter(|((session, _, owner), _)| {
+                *session == session_id && !matches!(owner, ConnectionOwner::Workflow { .. })
+            })
             .filter_map(|(_, (_, feed))| feed.current())
             .filter(|connection| {
                 !connection
@@ -249,22 +288,19 @@ impl McpClient {
             .collect()
     }
 
-    // The pair of `session_id` and `server_name` in `standing`, made with the client's stopping
-    // mark when there is none; `None` once the session closed or the client stopped, since
-    // nothing would close a pair made then.
+    // Once the session closes, nothing would close a newly made feed.
     fn standing_entry<'a>(
         &self,
         standing: &'a mut StandingState,
-        session_id: SessionId,
-        server_name: &McpServerName,
+        key: StandingKey,
     ) -> Option<&'a (McpStandingConnection, McpStandingConnectionFeed)> {
-        if self.stopping.is_cancelled() || standing.closed_sessions.contains(&session_id) {
+        if self.stopping.is_cancelled() || standing.closed_sessions.contains(&key.0) {
             return None;
         }
         Some(
             standing
                 .connections
-                .entry((session_id, server_name.as_str().to_owned(), None))
+                .entry(key)
                 .or_insert_with(|| McpStandingConnection::new(self.stopping.clone())),
         )
     }

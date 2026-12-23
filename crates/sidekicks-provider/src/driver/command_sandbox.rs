@@ -7,7 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use sidekicks_platforms::PathRules;
 use tokio::process::Command;
+
+use crate::run::posture::CredentialDenyPath;
+
+pub mod stdio;
 
 /// Shared services for one provider's commands in a distribution.
 #[derive(Clone)]
@@ -38,8 +43,21 @@ pub struct SandboxRequest {
     pub temporary_folder: PathBuf,
     /// The run's environment and the step's own variables.
     pub environment: Vec<(String, String)>,
-    /// The private input to the step.
-    pub input: Option<Vec<u8>>,
+    /// A complete input or a pipe the server keeps open across calls.
+    pub input: SandboxInput,
+}
+
+/// The broker can buffer a step's input, while a tool server needs a live standard input.
+pub enum SandboxInput {
+    /// The step consumes this input up to EOF.
+    Step(Option<Vec<u8>>),
+    /// The server starts inside the sandbox with the session's credential paths closed.
+    Stdio {
+        /// Credential locations on the machine running this child.
+        deny_paths: Vec<CredentialDenyPath>,
+        /// The driver's own personal settings, without project grants.
+        profiles: Vec<serde_json::Value>,
+    },
 }
 
 /// Writes a broker's inherited child nonce before the protected command.
@@ -67,6 +85,37 @@ pub trait StepCommands: Send + Sync {
         &self,
         request: SandboxRequest,
     ) -> BoxFuture<'_, Result<SandboxCommand, Box<dyn Error + Send + Sync>>>;
+}
+
+/// Every spelling a sandboxed program can use to find its own scratch folder.
+pub const TEMPORARY_FOLDER_VARIABLES: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
+const LOGIN_VARIABLES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "LOCALAPPDATA",
+    "APPDATA",
+];
+
+/// Only login values the sandbox launcher needs. The server's own variables are applied
+/// inside the sandbox so they cannot change which programs or libraries launch it.
+pub fn sandbox_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
+    LOGIN_VARIABLES
+        .iter()
+        .copied()
+        .chain(TEMPORARY_FOLDER_VARIABLES)
+        .filter_map(|name| {
+            PathRules::NATIVE
+                .environment_value(environment, name)
+                .map(|value| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 #[cfg(any(test, feature = "test-support"))]

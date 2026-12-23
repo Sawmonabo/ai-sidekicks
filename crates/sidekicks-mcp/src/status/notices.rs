@@ -1,6 +1,7 @@
 //! The live MCP notices every open `mcp.subscribe` feed reads: each kept as its key's newest value,
 //! so a reader that falls behind ends on every key's newest notice and nothing queues.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::mcp::event::McpSubscribeEmission;
@@ -66,6 +67,7 @@ pub type McpNoticeFeed =
 /// the feed drops.
 #[derive(Default)]
 pub struct McpNoticeBoard {
+    config_revision: AtomicU64,
     outlets: Mutex<KeyedLatestValueOutlets<McpNoticeKey, McpSubscribeEmission>>,
 }
 
@@ -88,9 +90,15 @@ impl McpNoticeBoard {
         lock(&self.outlets).send(key, emission);
     }
 
+    /// A read overlapping a configuration change must check the binding again before dispatch.
+    pub(crate) fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::Acquire)
+    }
+
     /// Sends `mcp.server.config.changed` for `binding`, once an edit to it is committed; a later
     /// edit of the binding replaces the notice still waiting.
     pub(crate) fn send_config_changed(&self, binding: &McpServerBindingRef) {
+        self.config_revision.fetch_add(1, Ordering::Release);
         let notice_type = McpServerConfigChangedType::Value;
         let notice = binding_arm!(McpServerConfigChangedNotice, binding.clone(), {
             notice_type

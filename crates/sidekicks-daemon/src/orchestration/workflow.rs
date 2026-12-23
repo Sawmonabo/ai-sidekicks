@@ -3,9 +3,6 @@
 use std::error::Error;
 use std::sync::{Arc, Weak};
 
-use crate::daemon::process::providers::Providers;
-use crate::daemon::process::workspace_services::WorkspaceServices;
-use crate::ipc::handlers::workflow::{WorkflowMethodSources, register_workflow_methods};
 use sidekicks_artifact::publish::workflow::WorkflowPayloads;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_store::credential_store::service::KeychainService;
@@ -23,8 +20,12 @@ use self::gate_cards::WorkflowGateCards;
 use self::launch::StepLauncher;
 use self::snapshots::WorkflowRunSnapshotPoints;
 use self::wait_questions::WorkflowWaitQuestions;
+use crate::agent_tools::executor::{OfferedSessionTools, callback_tools};
 use crate::daemon::process::method_inputs::MethodInputsStart;
+use crate::daemon::process::providers::Providers;
 use crate::daemon::process::session_services::SessionServices;
+use crate::daemon::process::workspace_services::WorkspaceServices;
+use crate::ipc::handlers::workflow::{WorkflowMethodSources, register_workflow_methods};
 use crate::observability::diagnostic_buckets::recorders::workflow_engine_events_bucket;
 
 mod authoring;
@@ -115,6 +116,7 @@ pub(crate) fn prepare_workflows(
     browser: Arc<dyn sidekicks_workflow::engine::ports::browser::WorkflowBrowser>,
 ) -> impl FnOnce(
     &SessionServices,
+    OfferedSessionTools,
     Arc<dyn SessionRunBinder>,
     Arc<dyn sidekicks_workflow::engine::ports::tool_call::StepToolCaller>,
 ) -> Result<WorkflowRuntime, PortError>
@@ -130,11 +132,16 @@ pub(crate) fn prepare_workflows(
     let followers = Arc::clone(&start.database.followers);
     let scheduler = Arc::clone(&start.scheduler);
     let data_folder = start.data_folder.to_path_buf();
+    let payloads = Arc::new(WorkflowPayloads::new(
+        Arc::clone(&start.artifacts.publisher),
+        Arc::clone(&writer),
+    ));
     let deletion = Arc::new(WorkflowRunDeletion::new(
         Arc::clone(&pool),
         Arc::clone(&event_log),
         data_folder.clone(),
         Arc::clone(&start.repo.snapshots),
+        payloads.clone(),
     ));
     let run_limits = Arc::clone(&start.configuration);
     let stop = start.work_stop.clone();
@@ -146,10 +153,6 @@ pub(crate) fn prepare_workflows(
     let credentials = Arc::new(WorkflowSecretRecords::new(
         Arc::clone(&secrets),
         Arc::clone(&pool),
-        Arc::clone(&writer),
-    ));
-    let payloads = Arc::new(WorkflowPayloads::new(
-        Arc::clone(&start.artifacts.publisher),
         Arc::clone(&writer),
     ));
     let processes = Arc::new(StepLauncher::new(
@@ -167,7 +170,7 @@ pub(crate) fn prepare_workflows(
         snapshots: Arc::clone(&start.repo.snapshots),
         data_folder: data_folder.clone(),
     });
-    move |session, binder, tool_calls| {
+    move |session, offered, binder, tool_calls| {
         let ports = EnginePorts {
             file_writes: session.edit_checkpoints.file_writes.clone(),
             process_captures: snapshot_points.clone(),
@@ -188,6 +191,12 @@ pub(crate) fn prepare_workflows(
         let mut configuration = run_limits.follow();
         let services = WorkflowEngineServices {
             browser,
+            offers_callback: Box::new(move |name| {
+                let offer = offered
+                    .get()
+                    .expect("the tool server is registered before the first workflow save");
+                callback_tools(offer.tools).any(|(listed, _)| listed == name)
+            }),
             git,
             shell_lines,
             pool: Arc::clone(&pool),

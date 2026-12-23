@@ -16,7 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
-use sidekicks_policy::tool_call_approval::McpToolAnnotations;
+use sidekicks_policy::tool_call_approval::{McpBindingLifetime, McpToolAnnotations};
 use tokio_util::sync::CancellationToken;
 
 /// One action a workflow step takes that the daemon gates by the run's level.
@@ -35,6 +35,8 @@ pub enum StepAction {
     McpCall {
         /// The binding selected and checked for this workflow's project.
         binding: McpServerBindingRef,
+        /// The declaration that supplied this call's policy and connection.
+        lifetime: McpBindingLifetime,
         /// The tool's name on that server.
         tool: McpToolName,
         /// The binding's approval mode for the tool.

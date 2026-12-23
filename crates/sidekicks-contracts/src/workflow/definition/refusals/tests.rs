@@ -62,9 +62,8 @@ fn the_graph_check_finds_what_the_save_refuses(
 // The connection check answers only what the dragged edge adds: its own rules, the cycle it
 // closes, the input limit it passes, never a finding the document already holds, and no cycle for
 // the edge that closes a loop body. An edge joining a cycle or an input limit the document already
-// breaks, or repeating a bad edge it already holds, is still refused; a non-`main` edge closes no
-// cycle, an edge refused for its own fault closes no cycle and passes no input limit, a refused
-// edge the document holds counts toward no limit, and only the target handle's limit is checked.
+// breaks, or repeating a bad edge it already holds, is still refused. A tool edge can only close
+// a cycle on itself. Refused edges count toward no limit, and only the target's limit is checked.
 #[cfg(feature = "workflow-check-wasm")]
 #[rstest]
 #[case::a_connection_closing_a_cycle(

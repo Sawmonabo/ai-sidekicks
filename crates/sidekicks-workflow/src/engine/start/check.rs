@@ -15,9 +15,7 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowDocumentHashedBody, WorkflowEdge, WorkflowNode, WorkflowNodeId,
     WorkflowTriggerInput,
 };
-use sidekicks_contracts::workflow::definition::handle::{
-    WorkflowHandleMode, WorkflowHandleType, parse_workflow_handle,
-};
+use sidekicks_contracts::workflow::definition::handle::WorkflowHandleMode;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::definition::refusals::{
     WorkflowNodeHandles, enabled_nodes_needing,
@@ -54,10 +52,8 @@ const DEFINITION_SCOPE_SQL: &str =
 impl WorkflowRunStarter {
     // The checks, in order, before anything is made: a trigger's fire under the workflow start
     // rule, the version, the session, a project named beside a project session, a named project
-    // with no attached folder, a node run's `target` among the version's nodes, the trigger's
-    // declared inputs but on a retry, which reuses its source run's, a project's repository for
-    // the steps that need one, the workflow's provider for the steps that run in its sandbox, the
-    // run's graph, then the pins a run of `pins_mode` honors, hashed.
+    // with no attached folder, the trigger inputs (reused on retry), the repository and provider
+    // the steps need, the run's graph, a node run's target on its main flow, then the pins.
     pub(super) async fn check(
         &self,
         start: &WorkflowRunStart,
@@ -143,22 +139,6 @@ impl WorkflowRunStarter {
             (_, project_root) => project_root,
         };
         let body = parse_stored_workflow_body(&version.definition_body)?;
-        if let Some(target) = target
-            && body.trigger.id != *target
-            && !body.nodes.iter().any(|node| node.id == *target)
-        {
-            return Err(DomainError::new(
-                format!(
-                    "Workflow version {workflow_version_id} holds no node {}.",
-                    target.as_str()
-                ),
-                RefusalCode::WorkflowNodeNotFound,
-            )
-            .with_detail(serde_json::json!({
-                "workflowVersionId": workflow_version_id, "nodeId": target,
-            }))
-            .into());
-        }
         let declared_inputs = body
             .trigger
             .inputs
@@ -180,6 +160,21 @@ impl WorkflowRunStarter {
         let works_in_repository = session.shape == SessionShape::Project || project_root.is_some();
         let (nodes, graph) =
             check_run_graph(&self.kinds, &body, works_in_repository, provider.is_some())?;
+        if let Some(target) = target
+            && !graph.is_on_main_flow(target)
+        {
+            return Err(DomainError::new(
+                format!(
+                    "Workflow version {workflow_version_id} has no main step with id {}.",
+                    target.as_str()
+                ),
+                RefusalCode::WorkflowNodeNotFound,
+            )
+            .with_detail(serde_json::json!({
+                "workflowVersionId": workflow_version_id, "nodeId": target,
+            }))
+            .into());
+        }
         if body.nodes.iter().any(|node| Program::of(node).is_some()) {
             let locks = self
                 .pool
@@ -378,8 +373,7 @@ fn handle_undeclared(ends: Vec<(WorkflowNodeId, NonEmptyText)>) -> DomainError {
     })
 }
 
-// Each main edge end in `edges` whose handle its node's kind does not declare on that side, in edge
-// order, each once; an edge with a tool end is left out, as the graph leaves it out.
+// Each undeclared main or tool handle once, in edge order.
 fn undeclared_handles(
     nodes: &HashMap<WorkflowNodeId, WorkflowNode>,
     edges: &[WorkflowEdge],
@@ -389,14 +383,8 @@ fn undeclared_handles(
         .iter()
         .filter_map(|(node_id, node)| Some((node_id, kinds.kind_rules(node)?.handles)))
         .collect();
-    let is_tool = |handle: &NonEmptyText| {
-        parse_workflow_handle(handle.as_str()).handle_type == WorkflowHandleType::Tool
-    };
     let mut undeclared = Vec::new();
     for edge in edges {
-        if is_tool(&edge.source_handle) || is_tool(&edge.target_handle) {
-            continue;
-        }
         for (node_id, handle, mode) in [
             (
                 &edge.source,

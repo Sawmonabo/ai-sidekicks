@@ -36,7 +36,7 @@ use crate::client::dispatch::McpToolDispatch;
 use crate::client::dispatch::agent::{AgentCallResult, AgentCalls, AgentDispatch, CallStatus};
 use crate::client::poll::{PollError as _, PollFailure, classify_failure};
 use crate::client::requests::{PageCursors, RequestWait};
-use crate::client::{McpClient, StandingKey};
+use crate::client::{ConnectionOwner, McpClient, StandingKey};
 use crate::sign_in::service::SignInService;
 
 /// The front of the provider's configured servers, registered on the daemon's tool routes.
@@ -141,7 +141,11 @@ impl ToolServerProxy for McpProxy {
     ) -> Arc<dyn FrontedConnection> {
         let client = &self.0.client;
         let mut state = lock(&client.standing);
-        let mut key = (session_id, server.provider_name.as_str().to_owned(), None);
+        let mut key = (
+            session_id,
+            server.provider_name.as_str().to_owned(),
+            ConnectionOwner::Session,
+        );
         // Parallel spawns of the same session cannot share a child's environment or a grant.
         // The first registration also serves a task waiting for its endpoint after restart.
         if state.fronts.contains_key(&key)
@@ -150,7 +154,7 @@ impl ToolServerProxy for McpProxy {
                 .get(&key)
                 .is_some_and(|(standing, _)| standing.current().is_some())
         {
-            key.2 = Some(mint_uuid_v7());
+            key.2 = ConnectionOwner::Parallel(mint_uuid_v7());
         }
         let standing =
             if client.stopping.is_cancelled() || state.closed_sessions.contains(&session_id) {
@@ -244,7 +248,7 @@ impl Drop for ConfiguredServer {
             state.fronts.remove(&self.key);
             // The session's first feed can already have a resumed task waiting for a new
             // connection, so withdraw its transport without closing that feed.
-            if self.key.2.is_none() {
+            if self.key.2 == ConnectionOwner::Session {
                 state
                     .connections
                     .get(&self.key)

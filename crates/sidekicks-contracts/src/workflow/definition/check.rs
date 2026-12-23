@@ -89,7 +89,7 @@ pub fn check_workflow_connection_json(input: &str) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn check_workflow_node_params_json(input: &str) -> Result<String, JsError> {
     let input: WorkflowNodeParamsCheckInput = serde_json::from_str(input)?;
-    let issues = check_workflow_node_params(&input.params, &input.specs);
+    let issues = check_workflow_node_params(&input.params, &input.specs, None);
     Ok(serde_json::to_string(&issues)?)
 }
 

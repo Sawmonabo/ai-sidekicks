@@ -20,8 +20,8 @@ use sidekicks_provider::driver::diagnostics::{
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpListedTool, McpServerReading, McpServerStatusEmission, McpServerStatusIngestResult,
-    McpToolOverrides,
+    McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
+    McpServerStatusIngestResult, McpToolOverrides,
 };
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
@@ -54,6 +54,7 @@ pub(crate) struct ClaudeMcpServerReadings {
     fronted: HashMap<McpServerName, McpServerReach>,
     installed: BTreeSet<String>,
     overrides: Option<McpToolOverrides>,
+    lifetimes: HashMap<McpServerName, McpBindingLifetime>,
     tools: HashMap<McpServerName, Vec<McpListedTool>>,
     calls: HashMap<String, McpToolName>,
     last_readings: HashMap<String, McpServerReading>,

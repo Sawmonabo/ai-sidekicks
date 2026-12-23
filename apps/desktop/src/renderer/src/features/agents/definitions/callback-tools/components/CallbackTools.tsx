@@ -1,15 +1,12 @@
 import "./CallbackTools.css";
 
 import { useEffect } from "react";
-import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { useCallbackTools } from "#renderer/services/daemon/hooks/useCallbackTools.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 
 /** The definition holds tool names. A read-only definition supplies no toggle. */
 export interface CallbackToolsProps {
@@ -26,21 +23,7 @@ export function CallbackTools({
 }: CallbackToolsProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useBridgeClock();
-  const { read, state } = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    undefined,
-    () =>
-      new PushDrivenRead<readonly CallbackToolEntry[]>({
-        clock,
-        origin: "agent.callbackTool.list",
-        read: async (signal) =>
-          unwrapDaemonReply(await callDaemon(bridge, "agent.callbackTool.list", {}, { signal }))
-            .tools,
-        subscribe: () => () => undefined,
-        shouldRetryFailedReads: true,
-      }),
-  );
+  const { state, retry } = useCallbackTools(bridge, clock);
   const tools = state.kind === "loaded" ? state.value : undefined;
   useEffect(() => {
     onListed(tools?.map((tool) => tool.name));
@@ -54,13 +37,7 @@ export function CallbackTools({
         code={state.refusal.code}
         detail="Couldn't load callback tools"
         isQuiet
-        onTryAgain={
-          state.retryStanding === "spent"
-            ? () => {
-                read.refresh("user-request");
-              }
-            : undefined
-        }
+        onTryAgain={state.retryStanding === "spent" ? retry : undefined}
         attempt={state.refusal}
       />
     );

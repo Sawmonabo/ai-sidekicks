@@ -43,7 +43,7 @@ import type {
 } from "#renderer/features/workflows/open-session.js";
 import type { ReviewOpener } from "../../components/OpenInReview.js";
 import { StepBlocker } from "./StepBlocker.js";
-import { OpenTabArtifact } from "./OpenTabArtifact.js";
+import type { RunArtifacts } from "../../hooks/useRunArtifacts.js";
 import { StepError } from "./StepError.js";
 import type { StepPayloadView } from "./StepPayload.js";
 import { StepPayloadTab } from "./StepPayloadTab.js";
@@ -83,6 +83,7 @@ export interface StepPanelProps {
   readonly onAnswered: (step: StepAddress, answer: HeldStepAnswer) => void;
   readonly onCopyRun: (run: WorkflowRunReadResponse) => void;
   readonly onOpenRun: (workflowRunId: string) => void;
+  readonly onOpenArtifact: RunArtifacts["open"];
   readonly onOpenReview: ReviewOpener;
   /** Open a session, unless the background service answers it no longer exists. */
   readonly onOpenSession: (
@@ -140,17 +141,24 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
             Close
           </ActionButton>
         </header>
-        {step === undefined ? (
+        {picked === undefined ? (
           <StepActs {...props} step={undefined} />
         ) : (
-          <StepBody {...props} step={step} key={stepKeyText(step)} />
+          <StepBody
+            {...props}
+            step={picked.step}
+            execution={executionWords(picked, passes)}
+            key={stepKeyText(picked.step)}
+          />
         )}
       </div>
     </aside>
   );
 }
 
-function StepBody(props: StepPanelProps & { readonly step: WorkflowStep }): React.JSX.Element {
+function StepBody(
+  props: StepPanelProps & { readonly step: WorkflowStep; readonly execution: string },
+): React.JSX.Element {
   const { run, step, bridge } = props;
   const [tab, setTab] = useState<StepTab>(step.status === "failed" ? "error" : "output");
   const [view, setView] = useState<StepPayloadView>("table");
@@ -158,6 +166,7 @@ function StepBody(props: StepPanelProps & { readonly step: WorkflowStep }): Reac
   const sources = sourceWords(run, step, props.nodeName);
   const childRunId = step.childWorkflowRunId;
   const label = `${STEP_TAB_LABELS[tab]} of ${props.nodeName(step.nodeId)}`;
+  const artifactLabel = `${label} · ${props.execution} · ${STEP_STATUS_WORDS[step.status]}`;
 
   return (
     <>
@@ -208,7 +217,9 @@ function StepBody(props: StepPanelProps & { readonly step: WorkflowStep }): Reac
         <Tabs.Panel value={tab} className="meridian-workflow-step__tab-body">
           <div className="meridian-workflow-step__views">
             <ViewToggle view={view} onChange={setView} />
-            <OpenTabArtifact key={tab} bridge={bridge} step={step} which={tab} label={label} />
+            <ActionButton onClick={() => props.onOpenArtifact(step, tab, artifactLabel)}>
+              Open as artifact
+            </ActionButton>
           </div>
           {tab === "output" && step.advisories !== undefined && step.advisories.length > 0 ? (
             <ul className="meridian-workflow-step__advisories" aria-label="Advisories">

@@ -78,6 +78,7 @@ impl ClaudeDriver {
             return Ok(Some((binding, reach)));
         }
         let launch = McpServerLaunch {
+            sandboxed: false,
             guest: live.spawn_bound_legs.guest.clone(),
             binding: binding.clone(),
             root_folder: None,
@@ -133,6 +134,7 @@ impl ClaudeDriver {
         let reach = match compose_sent_entry(declared, &environment, Some(project)) {
             SentEntry::Sent(ClaudeToolServerEntry::Stdio { command, args, env }) => {
                 McpServerReach::Stdio {
+                    sandbox_profiles: Vec::new(),
                     distribution: guest.map(|guest| guest.place.clone()),
                     program: command,
                     arguments: args,

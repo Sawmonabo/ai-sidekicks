@@ -63,6 +63,9 @@ pub(crate) struct CodexPermissionProfile {
     /// resolved, so a read that needs only the chain never parses it.
     #[serde(default)]
     pub(crate) filesystem: Option<Value>,
+    /// The network table before inheritance. The native sandbox applies each layer itself.
+    #[serde(default)]
+    pub(crate) network: Option<Value>,
 }
 
 /// A profile's filesystem table: one entry per path, beside the glob scan depth Codex keeps in the
@@ -313,14 +316,13 @@ impl CodexPermissionConfig {
     }
 }
 
-/// The denies in force under the home's managed requirements. Codex only reports the resulting
-/// profile on a conversation, which can write trust. Fails as the layer or profile read fails.
-pub(crate) fn resolve_active_denies(
-    config: &CodexPermissionConfig,
+/// The configured profile under the home's managed requirements, absent on legacy settings.
+pub(crate) fn active_profile<'a>(
+    config: &'a CodexPermissionConfig,
     layers: Option<&[CodexConfigLayer]>,
-    requirements: &CodexPermissionRequirements,
-) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
-    let active = match &requirements.allowed_permission_profiles {
+    requirements: &'a CodexPermissionRequirements,
+) -> Result<Option<&'a str>, CodexError> {
+    Ok(match &requirements.allowed_permission_profiles {
         Some(allowed) => config
             .default_permissions
             .as_deref()
@@ -329,8 +331,17 @@ pub(crate) fn resolve_active_denies(
             // Codex accepts an omitted required default only when both built-ins are allowed.
             .or(Some(CODEX_WORKSPACE_PROFILE)),
         None => config.configured_profile(layers)?,
-    };
-    let Some(active) = active else {
+    })
+}
+
+/// The denies in force under the home's managed requirements. Codex only reports the resulting
+/// profile on a conversation, which can write trust. Fails as the layer or profile read fails.
+pub(crate) fn resolve_active_denies(
+    config: &CodexPermissionConfig,
+    layers: Option<&[CodexConfigLayer]>,
+    requirements: &CodexPermissionRequirements,
+) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
+    let Some(active) = active_profile(config, layers, requirements)? else {
         return Ok(Vec::new());
     };
     let mut entries = resolve_filesystem_entries(active, config.permissions.as_ref())?;

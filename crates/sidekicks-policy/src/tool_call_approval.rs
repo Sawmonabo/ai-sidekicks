@@ -1,10 +1,37 @@
 //! The approval decision shared by provider hooks, permission asks and workflow tool calls.
 
+use std::sync::{Arc, Weak};
+
 use sidekicks_contracts::mcp::server::McpApprovalMode;
 
 /// The refusal for a call that needs approval at a level that never asks.
 pub const ASKING_TOOL_REFUSAL: &str =
     "This tool asks before it runs, and Sandboxed never asks, so it did not run.";
+
+/// The lifetime of a single server declaration. A later declaration under the same name
+/// cannot revive calls queued before the original was removed.
+#[derive(Clone, Debug)]
+pub struct McpBindingLifetime(Weak<()>);
+
+impl McpBindingLifetime {
+    /// The binding owner keeps the only strong reference until removal.
+    pub fn new(owner: &Arc<()>) -> Self {
+        Self(Arc::downgrade(owner))
+    }
+
+    /// Whether the original declaration can still authorize this call.
+    pub fn is_current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for McpBindingLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for McpBindingLifetime {}
 
 /// The safety hints a server supplied for one tool. An absent hint makes no promise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]

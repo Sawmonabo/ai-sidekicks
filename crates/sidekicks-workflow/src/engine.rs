@@ -99,6 +99,8 @@ pub const WORKFLOW_ENGINE_STATEMENT_CAPACITY: usize = WORKFLOW_RUN_START_STATEME
 pub struct WorkflowEngineServices {
     /// Resolves the workflow's browser setting once at start and binds its page on demand.
     pub browser: Arc<dyn ports::browser::WorkflowBrowser>,
+    /// Whether a callback name appears in the machine's app tool picker.
+    pub offers_callback: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// The daemon's Git executable and repository checks.
     pub git: sidekicks_workspace::git::process::GitRunner,
     /// The daemon's shared limit on reading workflow commands.
@@ -167,6 +169,7 @@ impl WorkflowEngine {
     ) -> Result<(Self, JoinHandle<()>), PortError> {
         let WorkflowEngineServices {
             browser,
+            offers_callback,
             git,
             shell_lines,
             pool,
@@ -206,6 +209,7 @@ impl WorkflowEngine {
             Arc::clone(&pool),
             Arc::clone(&writer),
             Arc::clone(&kinds),
+            offers_callback,
             shell_lines,
             Arc::clone(&ports.payloads),
             Arc::clone(&packages),

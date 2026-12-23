@@ -59,6 +59,20 @@ pub(crate) struct SessionToolOffer {
     pub(crate) failure: Option<String>,
 }
 
+/// The machine's callback tool names and descriptions before provider and session filters.
+pub(crate) fn callback_tools(
+    tools: &[AgentTool],
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    tools
+        .iter()
+        .map(|tool| (tool.description.name, tool.description.summary))
+        .chain(
+            crate::agent_tools::browser::BROWSER_TOOLS
+                .iter()
+                .map(|tool| (tool.name.as_str(), tool.description.as_str())),
+        )
+}
+
 /// The session tools every session is offered in a daemon life where `has_key` says the
 /// tool-server key was read: each one a handler answers, in the tools' order, but `session_read`
 /// with no key, whose line cursors are drawn under it.

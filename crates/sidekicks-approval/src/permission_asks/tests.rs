@@ -12,22 +12,25 @@ use sidekicks_contracts::approval::{
     ApprovalResolveRequest, ApprovalState, RememberedRuleSense, RememberedScopeKind,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::authorizer::Authorizer;
+use sidekicks_policy::tool_call_approval::{McpBindingLifetime, McpToolAnnotations};
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderRequestAnswer;
 use sidekicks_provider::driver::error_causes::unanswered;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
     bind_run_to_first_provider, registry_of_first_providers,
 };
 use sidekicks_provider::port::permission_ask::{
-    ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
-    ProviderPermissionAskWithdrawal,
+    McpToolAsk, ProviderAnswerRule, ProviderAskAction, ProviderPermissionAnswer,
+    ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -232,15 +235,35 @@ async fn a_held_ask_raises_one_card_which_its_withdrawal_cancels() {
     assert_eq!(fixture.handed(), []);
 }
 
-// A delivery under a held request id that names another action is another ask: the waiting
-// card is withdrawn and the new one's raised, and an answer kept for the one held never goes to
-// it. Killed by replacing a waiting ask without withdrawing its card, and by answering the new ask
-// from the held one.
+// Reusing an id cannot carry an approval across a change of action or tool arguments.
 #[tokio::test]
 async fn another_action_under_a_held_request_id_is_another_ask() {
     let fixture = AsksFixture::new().await;
-    let publish = fixture.check.ask("ask-1", command("npm publish"));
-    for ask in [fixture.git_push(), publish] {
+    let owner = Arc::new(());
+    let server_name: McpServerName = from_json(json!("releases"));
+    let publish = ProviderPermissionAsk {
+        tool_name: "publish".to_owned(),
+        input: json!({"target": "preview"}),
+        mcp_tool: Some(McpToolAsk {
+            binding: Some(McpServerBindingRef::User {
+                provider: STAND_IN_PROVIDERS[0].provider_id(),
+                server_name: server_name.clone(),
+            }),
+            lifetime: Some(McpBindingLifetime::new(&owner)),
+            server_name,
+            tool_name: Some(from_json(json!("publish"))),
+            enabled: None,
+            approval_mode: None,
+            annotations: McpToolAnnotations::default(),
+        }),
+        ..fixture.check.ask(
+            "ask-1",
+            ProviderAskAction::Tool {
+                tool_name: "publish".to_owned(),
+            },
+        )
+    };
+    for ask in [fixture.git_push(), publish.clone()] {
         fixture.asks.take_ask(ask).await.expect("the ask is taken");
     }
     assert_eq!(fixture.card_states(), ["canceled", "pending"]);
@@ -252,16 +275,35 @@ async fn another_action_under_a_held_request_id_is_another_ask() {
         .expect("the answer is handed");
     fixture
         .asks
-        .take_ask(fixture.git_push())
+        .take_ask(ProviderPermissionAsk {
+            input: json!({"target": "production"}),
+            ..publish.clone()
+        })
         .await
         .expect("the ask is taken");
     assert_eq!(fixture.card_states(), ["canceled", "approved", "pending"]);
     assert_eq!(fixture.handed(), [plain_allow()]);
+    // The provider had already read the binding when the delete took the writer.
+    drop(owner);
+    fixture
+        .asks
+        .take_ask(ProviderPermissionAsk {
+            request_id: "ask-2".to_owned(),
+            ..publish
+        })
+        .await
+        .expect("the queued ask is refused");
+    assert_eq!(fixture.card_states(), ["canceled", "approved", "pending"]);
+    assert!(matches!(
+        fixture.handed().last(),
+        Some(ProviderPermissionAnswer::Refuse { .. })
+    ));
 }
 
 #[rstest]
 #[case::same_call("call-1", "npm publish", true)]
 #[case::same_input("call-2", "npm publish", true)]
+#[case::reused_id("call-1", "npm publish --tag next", false)]
 #[case::different_input("call-2", "npm publish --tag next", false)]
 #[tokio::test]
 async fn an_ask_resent_after_a_restart_reuses_only_a_matching_card(
@@ -294,8 +336,13 @@ async fn an_ask_resent_after_a_restart_reuses_only_a_matching_card(
 
     let cards = fixture.pending_cards();
     if !reuses_card {
-        assert_eq!(cards.len(), 2);
-        assert!(cards.contains(&card));
+        if tool_call_id == "call-1" {
+            assert_eq!(fixture.card_states(), ["canceled", "pending"]);
+            assert!(!cards.contains(&card));
+        } else {
+            assert_eq!(cards.len(), 2);
+            assert!(cards.contains(&card));
+        }
         return;
     }
 

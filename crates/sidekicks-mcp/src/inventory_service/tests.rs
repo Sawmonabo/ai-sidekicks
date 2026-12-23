@@ -124,8 +124,7 @@ async fn two_refreshes_of_one_provider_start_one_probe_and_both_answer_its_readi
     }
 }
 
-/// A tool only an override names still reads, with no description, beside a listed tool that has
-/// one. Killed by the override-only tool dropped and by a listed tool's description given to it.
+/// An override keeps a missing tool's settings without presenting it as listed.
 #[test]
 fn an_override_only_tool_reads_no_description() {
     let overrides = [McpToolOverride {
@@ -145,6 +144,7 @@ fn an_override_only_tool_reads_no_description() {
         .iter()
         .find(|reading| reading.tool_name.as_str() == "archive")
         .expect("the override-only tool reads");
+    assert!(!archive.is_listed);
     assert_eq!(archive.description, None);
 }
 
@@ -323,6 +323,7 @@ fn answered_status_and_tools(
 fn server_tool(tool_name: &str, description: Option<&str>) -> McpToolReading {
     McpToolReading {
         tool_name: tool(tool_name),
+        is_listed: true,
         description: description.map(tool_description),
         enabled: McpToolSetting::Server { value: true },
         approval_mode: McpToolSetting::Server {

@@ -22,6 +22,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::Request;
 use crate::child_ending::ChildEnds;
+use crate::driver::child_records::DaemonChildRecords;
+use crate::driver::command_sandbox::StepCommands;
+use crate::driver::command_sandbox::stdio::StdioSandbox;
 
 const CHUNK: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -100,6 +103,12 @@ pub async fn launch(
     stream
         .reply(&secret.map(|(variable, value)| (variable, value.expose_secret())))
         .await?;
+    receive_child(stream).await
+}
+
+/// Attaches the host to the guest's child. Fails if the guest refused the launch or
+/// disconnected before it returned the process identity.
+pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
     let (process_id, key) = stream.read_reply::<(u32, uuid::Uuid)>().await?;
     let (receiver, sender) = stream.split();
     let (input, to_child) = tokio::io::duplex(CHUNK);
@@ -122,6 +131,34 @@ pub async fn launch(
         ends: Arc::new(ends),
         exit,
     })
+}
+
+/// Starts a protected tool server using this distribution's driver. A closed stream ends
+/// the whole tree by dropping the last stop handle, even during the launch handshake.
+pub async fn serve_sandboxed_stdio(
+    mut stream: WslStream,
+    driver: &dyn StepCommands,
+    spawner: &Spawner,
+    records: &Arc<dyn DaemonChildRecords>,
+) -> io::Result<()> {
+    let sandbox = stream.read_reply::<StdioSandbox>().await?;
+    let mut child = sandbox.launch(driver, spawner, records).await?;
+    let provider = crate::command::channel::guest::ChildRegistration::new(child.process_id)?;
+    stream.reply(&(child.process_id, provider.key())).await?;
+    let (mut receiver, mut sender) = stream.split();
+    let input = async {
+        let mut stdin = Some(child.input);
+        let mut bytes = vec![0; CHUNK];
+        loop {
+            tokio::select! {
+                result = &mut child.exit => return result.map_err(io::Error::other)?,
+                end = read_input(&mut receiver, &mut stdin, &mut bytes) => child.ends.ask(end?),
+            }
+        }
+    };
+    let (exit, ()) =
+        tokio::try_join!(input, write_output(&mut sender, child.output, child.error),)?;
+    send_exit(&mut sender, exit).await
 }
 
 async fn relay_input(
@@ -247,7 +284,10 @@ pub(super) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
         own_child(&mut tree, receiver, stdin),
         write_output(&mut sender, stdout, stderr),
     )?;
-    let exit = read_child_exit(&exit, None);
+    send_exit(&mut sender, read_child_exit(&exit, None)).await
+}
+
+async fn send_exit(sender: &mut WslSender, exit: ChildExit) -> io::Result<()> {
     sender
         .reply(&Output::Exit {
             code: exit.exit_code,
@@ -271,26 +311,41 @@ async fn own_child(
                 status?;
                 break;
             }
-            result = receiver.read_reply::<Input>() => result?,
+            result = read_input(&mut receiver, &mut stdin, &mut bytes) => result?,
             () = async {
                 if let Some(deadline) = kill_at {
                     tokio::time::sleep_until(deadline).await;
                 } else {
                     std::future::pending().await
                 }
-            } => Input::Kill,
+            } => ChildEnd::Kill,
         };
         match request {
-            Input::Close => drop(stdin.take()),
-            Input::Stop => {
+            ChildEnd::Stop => {
                 tree.ask_tree_to_stop().await?;
                 kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
             }
-            Input::Kill => break,
+            ChildEnd::Kill => break,
+        }
+    }
+    tree.end_tree().await?;
+    tree.wait().await
+}
+
+async fn read_input(
+    receiver: &mut WslReceiver,
+    stdin: &mut Option<ChildStdin>,
+    bytes: &mut [u8],
+) -> io::Result<ChildEnd> {
+    loop {
+        match receiver.read_reply::<Input>().await? {
+            Input::Close => drop(stdin.take()),
+            Input::Stop => return Ok(ChildEnd::Stop),
+            Input::Kill => return Ok(ChildEnd::Kill),
             Input::Write(size) => {
                 let chunk = bytes.get_mut(..size).ok_or(io::ErrorKind::InvalidData)?;
                 receiver.read_exact(chunk).await?;
-                if let Some(writer) = &mut stdin
+                if let Some(writer) = &mut *stdin
                     && let Err(error) = writer.write_all(chunk).await
                     && error.kind() != io::ErrorKind::BrokenPipe
                 {
@@ -299,8 +354,6 @@ async fn own_child(
             }
         }
     }
-    tree.end_tree().await?;
-    tree.wait().await
 }
 
 async fn write_output(

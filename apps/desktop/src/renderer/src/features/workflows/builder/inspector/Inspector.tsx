@@ -16,20 +16,23 @@ import { Webhook } from "./Webhook.js";
 import { KeptValues } from "./KeptValues.js";
 import { NodeData } from "./NodeData.js";
 
-const TABS = ["Parameters", "Settings", "Input", "Output", "Schema", "Error"] as const;
+const EDITOR_TABS = ["Parameters", "Settings"] as const;
+const TABS = [...EDITOR_TABS, "Input", "Output", "Schema", "Error"] as const;
 
 /** All edits are written to the draft while the selected node still owns focus. */
 export function Inspector(props: Inspection): React.JSX.Element {
   const { editing, node, kinds, run } = props;
-  const { document } = editing;
+  const { document, isSelectionToolOnly: toolOnly } = editing;
   const kind = kindOf(kinds, node);
+  const tabs = toolOnly ? EDITOR_TABS : TABS;
   let step: import("@ai-sidekicks/contracts/workflow/run/step/record").WorkflowStep | undefined;
   for (const candidate of run?.steps ?? [])
     if (candidate.nodeId === node.id && isLaterStep(candidate, step)) step = candidate;
   const [schemaOpen, setSchemaOpen] = useState(false);
-  const [tab, setTab] = useState<(typeof TABS)[number]>(
-    step?.status === "failed" ? "Error" : "Parameters",
+  const [selectedTab, setTab] = useState<(typeof TABS)[number]>(
+    !toolOnly && step?.status === "failed" ? "Error" : "Parameters",
   );
+  const tab = toolOnly && selectedTab !== "Settings" ? "Parameters" : selectedTab;
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   function edit(next: WorkflowTriggerNode, group?: string): void {
     editing.change(
@@ -64,23 +67,25 @@ export function Inspector(props: Inspection): React.JSX.Element {
         }}
       />
       <div className="meridian-workflow-line">
-        {TABS.filter((value) => value !== "Error" || step?.error !== undefined).map((value) => (
-          <ActionButton
-            key={value}
-            aria-pressed={tab === value}
-            onClick={() => {
-              setTab(value);
-            }}
-          >
-            {value}
-          </ActionButton>
-        ))}
+        {tabs
+          .filter((value) => value !== "Error" || step?.error !== undefined)
+          .map((value) => (
+            <ActionButton
+              key={value}
+              aria-pressed={tab === value}
+              onClick={() => {
+                setTab(value);
+              }}
+            >
+              {value}
+            </ActionButton>
+          ))}
       </div>
       <div className="meridian-workflow-scroll meridian-workflow-fields" ref={scroll}>
         {tab === "Parameters" ? (
           <>
             <small>{kind?.description}</small>
-            {step !== undefined && (
+            {!toolOnly && step !== undefined && (
               <details
                 onToggle={(event) => {
                   setSchemaOpen(event.currentTarget.open);
@@ -115,95 +120,99 @@ export function Inspector(props: Inspection): React.JSX.Element {
           </>
         ) : tab === "Settings" ? (
           <>
-            <label>
-              Branch order
-              <input
-                type="number"
-                value={node.order}
-                onChange={(event) => {
-                  edit({ ...node, order: Number(event.target.value) }, "order");
-                }}
-              />
-            </label>
-            <label>
-              On error
-              <select
-                value={node.onError ?? "stop"}
-                onChange={(event) => {
-                  edit({ ...node, onError: event.target.value as WorkflowNodeOnError });
-                }}
-              >
-                <option value="stop">Stop</option>
-                <option value="continue">Continue</option>
-                <option value="continueErrorOutput">Continue on error output</option>
-              </select>
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={retry !== undefined}
-                onChange={(event) => {
-                  edit(
-                    event.target.checked
-                      ? { ...node, retry: { maxTries: 2, waitMs: 0 } }
-                      : withoutRetry,
-                  );
-                }}
-              />{" "}
-              Retry
-            </label>
-            {retry !== undefined && (
+            {!toolOnly && (
               <>
                 <label>
-                  Maximum tries
+                  Branch order
                   <input
                     type="number"
-                    min={1}
-                    value={retry.maxTries}
+                    value={node.order}
                     onChange={(event) => {
-                      edit(
-                        { ...node, retry: { ...retry, maxTries: Number(event.target.value) } },
-                        "tries",
-                      );
+                      edit({ ...node, order: Number(event.target.value) }, "order");
                     }}
                   />
                 </label>
                 <label>
-                  Wait in milliseconds
+                  On error
+                  <select
+                    value={node.onError ?? "stop"}
+                    onChange={(event) => {
+                      edit({ ...node, onError: event.target.value as WorkflowNodeOnError });
+                    }}
+                  >
+                    <option value="stop">Stop</option>
+                    <option value="continue">Continue</option>
+                    <option value="continueErrorOutput">Continue on error output</option>
+                  </select>
+                </label>
+                <label>
                   <input
-                    type="number"
-                    min={0}
-                    value={retry.waitMs}
+                    type="checkbox"
+                    checked={retry !== undefined}
                     onChange={(event) => {
                       edit(
-                        { ...node, retry: { ...retry, waitMs: Number(event.target.value) } },
-                        "wait",
+                        event.target.checked
+                          ? { ...node, retry: { maxTries: 2, waitMs: 0 } }
+                          : withoutRetry,
                       );
                     }}
-                  />
+                  />{" "}
+                  Retry
+                </label>
+                {retry !== undefined && (
+                  <>
+                    <label>
+                      Maximum tries
+                      <input
+                        type="number"
+                        min={1}
+                        value={retry.maxTries}
+                        onChange={(event) => {
+                          edit(
+                            { ...node, retry: { ...retry, maxTries: Number(event.target.value) } },
+                            "tries",
+                          );
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Wait in milliseconds
+                      <input
+                        type="number"
+                        min={0}
+                        value={retry.waitMs}
+                        onChange={(event) => {
+                          edit(
+                            { ...node, retry: { ...retry, waitMs: Number(event.target.value) } },
+                            "wait",
+                          );
+                        }}
+                      />
+                    </label>
+                  </>
+                )}
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={node.executeOnce === true}
+                    onChange={(event) => {
+                      edit({ ...node, executeOnce: event.target.checked });
+                    }}
+                  />{" "}
+                  Execute once
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={node.alwaysOutputData === true}
+                    onChange={(event) => {
+                      edit({ ...node, alwaysOutputData: event.target.checked });
+                    }}
+                  />{" "}
+                  Always output data
                 </label>
               </>
             )}
-            <label>
-              <input
-                type="checkbox"
-                checked={node.executeOnce === true}
-                onChange={(event) => {
-                  edit({ ...node, executeOnce: event.target.checked });
-                }}
-              />{" "}
-              Execute once
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={node.alwaysOutputData === true}
-                onChange={(event) => {
-                  edit({ ...node, alwaysOutputData: event.target.checked });
-                }}
-              />{" "}
-              Always output data
-            </label>
             <label>
               <input
                 type="checkbox"

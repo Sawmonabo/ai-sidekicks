@@ -44,6 +44,7 @@
           "tools": [
             {
               "toolName": "read_file",
+              "isListed": true,
               "enabled": {
                 "source": "override",
                 "value": false,

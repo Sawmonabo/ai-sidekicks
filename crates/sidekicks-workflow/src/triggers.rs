@@ -352,7 +352,9 @@ impl Worker {
             self.withdraw(definition_id);
         }
         self.reschedule();
-        self.refresh_starts()
+        self.services
+            .engine
+            .restore_starts()
             .await
             .map_err(HandlerError::Internal)?;
         Ok(WorkflowEnabledUpdateResponse {
@@ -395,7 +397,11 @@ impl Worker {
             }
         }
         self.reschedule();
-        if let Err(error) = self.refresh_starts().await {
+        self.refresh_starts().await;
+    }
+
+    async fn refresh_starts(&self) {
+        if let Err(error) = self.services.engine.restore_starts().await {
             self.services.engine.starts.set(true);
             tracing::error!(%error,"could not recover the paused workflow starts");
         }

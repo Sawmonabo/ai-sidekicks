@@ -348,7 +348,9 @@ impl PollError for McpRequestError {
         match self {
             Self::Service(error) => error.poll_failure(),
             Self::Refused { code, error } => read_refusal(*code, error.clone()),
-            Self::ReplyNotKept { .. } | Self::Malformed { .. } => PollFailure::ErrorAnswer,
+            Self::ReplyNotKept { .. } | Self::Malformed { .. } | Self::ListingChanged => {
+                PollFailure::ErrorAnswer
+            }
         }
     }
 }

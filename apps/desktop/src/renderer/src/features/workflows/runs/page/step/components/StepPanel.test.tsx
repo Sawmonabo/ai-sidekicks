@@ -97,6 +97,7 @@ function renderPanel(
         onAnswered={() => undefined}
         onCopyRun={() => undefined}
         onOpenRun={() => undefined}
+        onOpenArtifact={() => undefined}
         onOpenReview={() => Promise.resolve("opened")}
         onOpenSession={options.onOpenSession ?? (() => Promise.resolve("opened"))}
         onClose={() => undefined}

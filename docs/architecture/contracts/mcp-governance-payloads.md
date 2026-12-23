@@ -260,7 +260,7 @@ type McpServerInventoryEntry = McpServerBindingRef & {
     | {
         bindingStoreUnavailable?: never; // the normal (binding-store-available) arm
         enabled: boolean; // whether the binding is on: the provider-declared enabled state composed with the daemon's enabled overlay where the binding keeps its switch there (the overlay lives on the binding row)
-        tools: McpToolReading[]; // every tool the server offers, in the order the daemon serves them
+        tools: McpToolReading[]; // the server's latest list followed by unlisted tools with saved overrides
       }
     | {
         bindingStoreUnavailable: true; // degraded read: binding store unreachable — mutations fail closed (Spec-024 §Fallback Behavior)
@@ -283,6 +283,7 @@ type McpToolSettingSource = McpToolSetting<unknown>["source"];
 type McpAssignableIdempotencyClass = "idempotent" | "compensable"; // the classes a person assigns; manualReconcileOnly is the floor a clear returns to, never set
 interface McpToolReading {
   toolName: string;
+  isListed: boolean; // only listed tools appear as workflow choices. Settings keeps unlisted tools so a person can clear the override
   description?: string; // the server's own text from its newest tool list (a live session's, else the machine probe's), cut to PROVIDER_TOOL_DESCRIPTION_MAX_LEN code points; absent where the server gives none or only blank text, or where that list does not name the tool
   enabled: McpToolSetting<boolean>; // with no override: the provider config (for Codex, the preserved native baseline)
   approvalMode: McpToolSetting<McpApprovalMode>; // with no override: the provider default, in the normalized vocabulary

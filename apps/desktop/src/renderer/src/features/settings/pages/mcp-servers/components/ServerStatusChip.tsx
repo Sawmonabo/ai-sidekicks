@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { McpServerInventoryEntry } from "@ai-sidekicks/contracts/mcp/server";
 import { Chip } from "#renderer/components/Chip/Chip.js";
-import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp-server-status-words.js";
+import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp/server-status-words.js";
 import { toneForServerStatus } from "../status-tone.js";
 
 /** A working service connection can still be unavailable to a provider that must sign in itself. */

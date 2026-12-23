@@ -2,6 +2,10 @@ import { clearMissingAgents } from "../agents.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
 import {
+  useCallbackTools,
+  type CallbackToolReading,
+} from "#renderer/services/daemon/hooks/useCallbackTools.js";
+import {
   useAgentDefinitions,
   type AgentDefinitionReading,
 } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
@@ -24,6 +28,7 @@ import {
   dirtyNodes,
   findingWords,
   graphInput,
+  isToolOnly,
   unsavedWords,
   validationIssues,
   workflowNodes,
@@ -34,9 +39,11 @@ import { WorkflowDraftWriter } from "../drafts.js";
 export interface WorkflowEditing {
   readonly document: WorkflowDraftDocument;
   readonly registry: AgentDefinitionReading;
+  readonly callbackTools: CallbackToolReading;
   readonly agentNames: ReadonlyMap<string, string> | undefined;
   readonly saved: WorkflowDefinitionReadResponse | undefined;
   readonly selected: WorkflowTriggerNode | undefined;
+  readonly isSelectionToolOnly: boolean;
   readonly graph: WorkflowGraphCheckInput;
   readonly issues: readonly string[];
   readonly dirty: WorkflowNodeId[];
@@ -98,6 +105,14 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     (node) => kindOf(start.kinds, node)?.category === "agent",
   );
   const registry = useAgentDefinitions(agentDefinitionFeedFor(bridge), hasAgent);
+  const callbackTools = useCallbackTools(
+    bridge,
+    clock,
+    current.document.nodes.some((node) =>
+      kindOf(start.kinds, node)?.params.some((field) => field.type === "callbackTool"),
+    ),
+  );
+  const catalog = callbackTools.state.kind === "loaded" ? callbackTools.state.value : undefined;
   const agentNames = useMemo(
     () =>
       registry.state.status === "served"
@@ -131,9 +146,14 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   );
   const promoted = useRef<string | undefined>(undefined);
   const graph = useMemo(() => graphInput(document, start.kinds), [document, start.kinds]);
+  const selected = workflowNodes(document).find((node) => node.id === selectedId);
+  const isSelectionToolOnly = useMemo(
+    () => selected !== undefined && isToolOnly(graph, selected.id),
+    [graph, selected],
+  );
   const issues = useMemo(
-    () => validationIssues(graph, document, start.kinds),
-    [graph, document, start.kinds],
+    () => validationIssues(graph, document, start.kinds, catalog),
+    [graph, document, start.kinds, catalog],
   );
   const dirty = useMemo(() => dirtyNodes(lastRunDocument, document), [lastRunDocument, document]);
   const changes = useMemo(
@@ -305,8 +325,10 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     document,
     saved,
     registry,
+    callbackTools,
     agentNames,
-    selected: workflowNodes(document).find((node) => node.id === selectedId),
+    selected,
+    isSelectionToolOnly,
     graph,
     issues,
     dirty,

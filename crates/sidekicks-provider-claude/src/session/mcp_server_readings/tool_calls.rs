@@ -92,6 +92,7 @@ impl LiveClaudeSession {
         let unresolved =
             readings.overrides.is_none() || (tool_name.is_none() && overrides.is_some());
         Some(McpToolAsk {
+            lifetime: readings.lifetimes.get(&server_name).cloned(),
             binding,
             server_name,
             tool_name,

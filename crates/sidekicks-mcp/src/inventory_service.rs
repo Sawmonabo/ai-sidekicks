@@ -34,6 +34,7 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 
@@ -55,7 +56,7 @@ mod entry;
 mod provider_read;
 mod provider_read_ask;
 mod reconnect;
-mod tool;
+pub(crate) mod tool;
 pub(crate) mod unread_config;
 
 /// What the inventory reads: the providers' drivers, the database the accounts are read from, the
@@ -121,6 +122,8 @@ pub enum McpInventoryError {
 /// reads.
 pub struct McpInventoryService {
     pub(crate) sources: McpInventorySources,
+    /// Orders each workflow receipt claim against edits to its binding.
+    pub(crate) binding_locks: Arc<KeyedLock<McpBindingKey>>,
     sign_ins: OnceLock<(Weak<SignInTargetReads>, Weak<SignInCustody>)>,
 }
 
@@ -156,6 +159,7 @@ impl McpInventoryService {
     pub fn new(sources: McpInventorySources) -> Self {
         Self {
             sources,
+            binding_locks: Arc::new(KeyedLock::new()),
             sign_ins: OnceLock::new(),
         }
     }

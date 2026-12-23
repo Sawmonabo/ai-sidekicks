@@ -18,10 +18,8 @@ import { structuralKey } from "#renderer/lib/structural-key.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { useMcpAccounts } from "#renderer/services/daemon/hooks/useMcpAccounts.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
 import { REOPEN_FAILED_FALLBACK } from "#renderer/services/transport/reopening-subscription.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -30,14 +28,14 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { policySource, serverPolicy } from "./override-origins.js";
+import { policySource, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import {
   createMcpInventoryRead,
   type ListMcpInventory,
   type SubscribeMcpInventoryChanges,
 } from "#renderer/services/daemon/mcp/inventory.js";
-import { mcpBindingKeyOf } from "./binding-key.js";
+import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import {
   IDLE_MCP_MUTATION,
   mintIdempotencyKey,
@@ -329,30 +327,8 @@ export function McpServersPage(props: {
     }));
   };
 
-  const providerSections = useProviderSections();
   const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
-  const needsNames = servers.some(
-    (entry) =>
-      entry.scope === "connector" ||
-      entry.keptOutBy.some(
-        ({ providerAccountId, origin }) =>
-          providerAccountId || (origin && "managedLayer" in origin && origin.providerAccountId),
-      ) ||
-      entry.disabledIn?.some((origin) => "managedLayer" in origin && origin.providerAccountId),
-  );
-  const accountRead = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    needsNames ? "accounts" : undefined,
-    () => (needsNames ? createProviderAccountRead(bridge, clock) : undefined),
-  );
-  const accounts =
-    accountRead.state.kind === "loaded"
-      ? accountRead.state.value.accounts.flatMap(
-          (account) =>
-            listedAccount(account, providerSectionOf(providerSections, account.provider)) ?? [],
-        )
-      : [];
+  const { providerSections, accounts, accountRead } = useMcpAccounts(bridge, clock, servers);
   const attachedProjects = attachedProjectsOf(projects.state);
   const groups = Map.groupBy(servers, (entry) =>
     entry.scope === "connector"

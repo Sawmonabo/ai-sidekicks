@@ -14,9 +14,10 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use crate::engine::payload_reservations::{
     ReservedPayloadError, forget_payloads, forget_run_statement, reserve_payload_ids,
 };
+use crate::engine::ports::artifacts::StepPayloadSource;
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
 use crate::runs::step_payload::{
-    PreparedStepPayload, StepPayloadWriteError, mint_payload_artifact_id, prepare_step_payload,
+    StepPayloadWriteError, mint_payload_artifact_id, prepare_step_payload,
 };
 
 /// The payloads one start stored, each kept as an artifact reserved under the start's run.
@@ -45,9 +46,30 @@ impl<'start> StartPayloads<'start> {
         }
     }
 
-    /// The store the start writes its payloads through, for the reads its copies take.
-    pub(crate) fn payloads(&self) -> &'start dyn StepPayloadArtifacts {
+    /// Give a replayed payload a reserved manifest owned by this run. Fails if the
+    /// original is gone or the store cannot write the new reference.
+    pub(crate) async fn reuse(
+        &self,
+        session_id: SessionId,
+        step: &WorkflowStepKey,
+        original: ArtifactId,
+        copy: ArtifactId,
+        item_count: u64,
+    ) -> Result<(), StepPayloadWriteError> {
         self.payloads
+            .write(
+                self.session_id,
+                step,
+                copy,
+                StepPayloadSource::Reused {
+                    session_id,
+                    artifact_id: original,
+                    owner: self.workflow_run_id,
+                },
+                item_count,
+            )
+            .await
+            .map_err(StepPayloadWriteError::Artifact)
     }
 
     /// `items`, a payload of `step`, inline within the cap, else reserved under the start's run
@@ -60,7 +82,7 @@ impl<'start> StartPayloads<'start> {
     ) -> Result<WorkflowPayloadRef, ReservedPayloadError> {
         let prepared = prepare_step_payload(items)?;
         self.reserve(prepared.artifact_id()).await?;
-        self.write(prepared, step).await
+        Ok(prepared.write(self.payloads, self.session_id, step).await?)
     }
 
     /// `bytes`, holding `item_count` entries, reserved under the start's run and then stored under
@@ -76,21 +98,16 @@ impl<'start> StartPayloads<'start> {
         let artifact_id = mint_payload_artifact_id();
         self.reserve([artifact_id]).await?;
         self.payloads
-            .write(self.session_id, step, artifact_id, bytes, item_count)
+            .write(
+                self.session_id,
+                step,
+                artifact_id,
+                StepPayloadSource::Bytes(bytes),
+                item_count,
+            )
             .await
             .map_err(StepPayloadWriteError::Artifact)?;
         Ok(artifact_id)
-    }
-
-    /// The reference of `prepared`, a payload of `step` whose artifact, if it names one, is
-    /// reserved, once that artifact is stored in the start's session. Fails with
-    /// [`ReservedPayloadError::Write`] when the store refuses it.
-    pub(crate) async fn write(
-        &self,
-        prepared: PreparedStepPayload,
-        step: &WorkflowStepKey,
-    ) -> Result<WorkflowPayloadRef, ReservedPayloadError> {
-        Ok(prepared.write(self.payloads, self.session_id, step).await?)
     }
 
     /// The statement the run's own write deletes the run's reservations with, which leaves its

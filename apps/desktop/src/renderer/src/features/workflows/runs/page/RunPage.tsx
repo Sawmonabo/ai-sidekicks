@@ -1,6 +1,4 @@
-// One run's page: a header, the run graph, and the step panel that opens beside the graph when a
-// step is picked. Everything the run has to say is in one of the three, and picking a step
-// replaces what the panel holds rather than making the page longer.
+// The run header stays in view while the reader moves between the graph and a step's artifacts.
 
 import "./RunPage.css";
 
@@ -22,6 +20,8 @@ import { useRunTimesNow } from "../../hooks/useRunTimesNow.js";
 import type { WorkflowRunComparison } from "../comparison.js";
 import type { WorkflowReadSources } from "../../reading.js";
 import { ChainQuestion } from "./components/ChainQuestion.js";
+import { GRAPH_TAB, useRunArtifacts } from "./hooks/useRunArtifacts.js";
+import { RunArtifactTabs } from "./components/RunArtifactTabs.js";
 import { RunHeader } from "./components/RunHeader.js";
 import type { ReviewOpener } from "./components/OpenInReview.js";
 import { StepPanel } from "./step/components/StepPanel.js";
@@ -74,11 +74,13 @@ export interface RunPageProps {
 
 /**
  * A run's page. While it is being read it reads `Loading…`; a read that fails reads
- * `Couldn't load run` with `Try again`. Escape closes the step panel first and, with no
- * panel open, goes back to the runs list; a press inside a text field is the field's own.
+ * `Couldn't load run` with `Try again`. Outside a text field Escape closes the active
+ * artifact, then the step panel, then returns to the runs list.
  */
 export function RunPage(props: RunPageProps): React.JSX.Element {
+  const artifacts = useRunArtifacts(props.sources.bridge);
   const page = useRunPage({
+    onShowGraph: () => artifacts.select(GRAPH_TAB),
     sources: props.sources,
     workflowRunId: props.workflowRunId,
     onRunMissing: props.onRunMissing,
@@ -135,6 +137,10 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       return;
     }
     event.preventDefault();
+    if (artifacts.selected !== GRAPH_TAB) {
+      artifacts.close();
+      return;
+    }
     if (page.selectedNodeId === undefined) {
       props.onBackToList();
       return;
@@ -169,58 +175,61 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
           onAnswered={props.onAnswered}
         />
       )}
-      <div className="meridian-workflow-run__body">
-        <div className="meridian-workflow-run__graph">
-          {documentRead.kind === "reading" ? (
-            <UnloadedRunGraph state="loading" />
-          ) : documentRead.kind === "failed" ? (
-            <UnloadedRunGraph
-              state="failed"
-              onRetry={page.document.readAgain}
-              attempt={documentRead.refusal}
-            />
-          ) : catalog.state.kind === "failed" ? (
-            <UnloadedRunGraph
-              state="failed"
-              onRetry={catalog.retry}
-              attempt={catalog.state.refusal}
-            />
-          ) : catalog.state.kind === "not-loaded" ? (
-            <UnloadedRunGraph state="loading" />
-          ) : (
-            <RunGraph
-              document={documentRead.document}
-              kinds={catalog.state.value.kinds}
-              steps={run.steps}
-              edgeItemCounts={run.edgeItemCounts}
-              selectedNodeId={page.selectedNodeId}
+      <RunArtifactTabs bridge={props.sources.bridge} artifacts={artifacts}>
+        <div className="meridian-workflow-run__body">
+          <div className="meridian-workflow-run__graph">
+            {documentRead.kind === "reading" ? (
+              <UnloadedRunGraph state="loading" />
+            ) : documentRead.kind === "failed" ? (
+              <UnloadedRunGraph
+                state="failed"
+                onRetry={page.document.readAgain}
+                attempt={documentRead.refusal}
+              />
+            ) : catalog.state.kind === "failed" ? (
+              <UnloadedRunGraph
+                state="failed"
+                onRetry={catalog.retry}
+                attempt={catalog.state.refusal}
+              />
+            ) : catalog.state.kind === "not-loaded" ? (
+              <UnloadedRunGraph state="loading" />
+            ) : (
+              <RunGraph
+                document={documentRead.document}
+                kinds={catalog.state.value.kinds}
+                steps={run.steps}
+                edgeItemCounts={run.edgeItemCounts}
+                selectedNodeId={page.selectedNodeId}
+                nowMs={dayNowMs}
+                onSelectNode={page.selectNode}
+              />
+            )}
+          </div>
+          {page.selectedNodeId === undefined ? null : (
+            <StepPanel
+              run={run}
+              onOpenArtifact={artifacts.open}
+              document={document}
+              nodeId={page.selectedNodeId}
+              nodeKind={nodeKind}
+              nodeName={nodeName}
+              payerOf={props.payerOf}
+              bridge={props.sources.bridge}
               nowMs={dayNowMs}
-              onSelectNode={page.selectNode}
+              answers={page.answers}
+              onAnswered={page.holdAnswered}
+              onCopyRun={props.onCopyRun}
+              onOpenRun={props.onOpenRun}
+              onOpenReview={openReview}
+              onOpenSession={props.onOpenSession}
+              onClose={() => {
+                page.selectNode(undefined);
+              }}
             />
           )}
         </div>
-        {page.selectedNodeId === undefined ? null : (
-          <StepPanel
-            run={run}
-            document={document}
-            nodeId={page.selectedNodeId}
-            nodeKind={nodeKind}
-            nodeName={nodeName}
-            payerOf={props.payerOf}
-            bridge={props.sources.bridge}
-            nowMs={dayNowMs}
-            answers={page.answers}
-            onAnswered={page.holdAnswered}
-            onCopyRun={props.onCopyRun}
-            onOpenRun={props.onOpenRun}
-            onOpenReview={openReview}
-            onOpenSession={props.onOpenSession}
-            onClose={() => {
-              page.selectNode(undefined);
-            }}
-          />
-        )}
-      </div>
+      </RunArtifactTabs>
     </div>
   );
 }

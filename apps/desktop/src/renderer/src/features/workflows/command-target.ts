@@ -135,3 +135,6 @@ interface AdoptedOffer {
 /** The acts the screen's controls offer, provided by the screen to everything it draws. */
 export const WorkflowCommandTargetsContext: Context<WorkflowCommandTargets | undefined> =
   createContext<WorkflowCommandTargets | undefined>(undefined);
+
+/** A panel kept mounted in a background tab leaves its commands to the visible controls. */
+export const WorkflowCommandsVisibleContext: Context<boolean> = createContext(true);

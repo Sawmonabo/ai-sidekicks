@@ -37,6 +37,7 @@ use sidekicks_contracts::approval::{
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -76,6 +77,9 @@ mod replay;
 
 /// What the agent reads when its call was refused because the check itself failed.
 pub(crate) const CHECK_FAILED_REFUSAL: &str = "This call could not be checked, so it did not run.";
+
+/// The reason a queued or pending tool call cannot outlive its server.
+pub(crate) const REMOVED_SERVER_REFUSAL: &str = "This tool's server was removed.";
 
 /// Why an ask could not be taken or an answer could not be carried back.
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +140,8 @@ struct HeldAsk {
     ask_id: NonEmptyText,
     /// What the held call would do.
     action: ProviderAskAction,
+    /// The action names the tool, while its input distinguishes calls to different targets.
+    input_digest: Option<Sha256Hex>,
     /// Keep the binding and settings off the common path for calls without a server.
     mcp_tool: Option<Box<McpToolAsk>>,
     /// Whether the provider permits a standing answer on this delivery.
@@ -200,15 +206,28 @@ impl PermissionAsks {
     ) -> Result<(), PermissionAskError> {
         set_tool_target(&mut ask);
         // A delete sees the whole delivery, including any reattachment and cached reply.
-        let hold = if ask.mcp_tool.is_some() {
-            Some(self.deps.rules.hold_write().await)
+        let hold = if let Some(tool) = &ask.mcp_tool {
+            let hold = self.deps.rules.hold_write().await;
+            if !tool.is_current() {
+                return self
+                    .hand(
+                        ask.run_id,
+                        ask.request_id,
+                        ProviderPermissionAnswer::Refuse {
+                            reason: Some(REMOVED_SERVER_REFUSAL.to_owned()),
+                            made_rule: None,
+                        },
+                    )
+                    .await;
+            }
+            Some(hold)
         } else {
             None
         };
         let key = (ask.run_id, ask.request_id.clone());
+        let input_digest = card_input_digest(&ask);
         let is_held = self.lock_held().contains_key(&key);
         if !is_held {
-            let input_digest = card_input_digest(&ask);
             match self
                 .hold_pending_card(&ask, &key, input_digest.clone())
                 .await
@@ -217,7 +236,10 @@ impl PermissionAsks {
                 Ok(false) => {}
                 Err(failure) => return Err(self.refuse_unchecked(&ask, failure).await),
             }
-            match self.claim_orphaned_card(&ask, &key, input_digest).await {
+            match self
+                .claim_orphaned_card(&ask, &key, input_digest.clone())
+                .await
+            {
                 Ok(Some((card, ask_id))) => {
                     return self
                         .hand_card_answer(&card, ask.run_id, &ask_id, hold)
@@ -229,7 +251,7 @@ impl PermissionAsks {
         }
         let ask_id =
             NonEmptyText::new(mint_uuid_v7().to_string()).expect("a minted UUID is not empty");
-        let incoming = HeldAsk::waiting(&ask, ask_id.clone());
+        let incoming = HeldAsk::waiting(&ask, ask_id.clone(), input_digest.clone());
         let withdrawal = incoming.withdrawal.clone();
         let (redelivered, replaced) = {
             let mut held = self.lock_held();
@@ -273,7 +295,7 @@ impl PermissionAsks {
         let verdict = match self
             .deps
             .check
-            .check_provider_ask(&ask, &ask_id, &withdrawal)
+            .check_provider_ask(&ask, &ask_id, input_digest, &withdrawal)
             .await
         {
             Ok(verdict) => verdict,

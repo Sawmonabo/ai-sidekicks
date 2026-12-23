@@ -12,8 +12,10 @@ export function inventoryCallsOver(bridge: PlatformBridge): {
   readonly subscribeInventoryChanges: SubscribeMcpInventoryChanges;
 } {
   return {
-    listInventory: async (signal) =>
-      unwrapDaemonReply(await callDaemon(bridge, "mcp.server.list", {}, { signal })),
+    listInventory: async (signal, probe) =>
+      unwrapDaemonReply(
+        await callDaemon(bridge, "mcp.server.list", probe ? { refresh: true } : {}, { signal }),
+      ),
     subscribeInventoryChanges: (onChange, onSignIn, onPaused) =>
       openReopeningSubscription({
         signal: bridge.transportReconnect,

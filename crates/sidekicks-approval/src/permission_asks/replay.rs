@@ -31,12 +31,17 @@ pub(super) fn can_replay(ask: &ProviderPermissionAsk, answer: &ProviderPermissio
 
 impl HeldAsk {
     /// Captures the identity and rule offer of this delivery.
-    pub(super) fn waiting(ask: &ProviderPermissionAsk, ask_id: NonEmptyText) -> Self {
+    pub(super) fn waiting(
+        ask: &ProviderPermissionAsk,
+        ask_id: NonEmptyText,
+        input_digest: Option<Sha256Hex>,
+    ) -> Self {
         let can_remember = !ask.rule_scopes.is_empty() && allows_replay(ask);
         Self {
             session_id: ask.session_id,
             ask_id,
             action: ask.action.clone(),
+            input_digest,
             mcp_tool: ask.mcp_tool.clone().map(Box::new),
             can_remember,
             can_remember_project: can_remember
@@ -46,12 +51,17 @@ impl HeldAsk {
         }
     }
 
-    /// A provider may reuse a request id for another binding or a stricter prompt.
+    /// A provider may reuse an id with changed arguments, binding or approval requirements.
     pub(super) fn is_same_call(&self, other: &Self) -> bool {
         self.action == other.action
+            && self.matches_input(other.input_digest.as_ref())
             && self.mcp_tool == other.mcp_tool
             && self.can_remember == other.can_remember
             && self.can_remember_project == other.can_remember_project
+    }
+
+    fn matches_input(&self, digest: Option<&Sha256Hex>) -> bool {
+        self.input_digest.as_ref() == digest && (digest.is_some() || self.mcp_tool.is_none())
     }
 }
 
@@ -71,7 +81,7 @@ impl PermissionAsks {
         let cards = self
             .deps
             .approvals
-            .read_pending_call_requests(ask.run_id, tool_call_id, input_digest)
+            .read_pending_call_requests(ask.run_id, tool_call_id, input_digest.clone())
             .await?;
         let stale = {
             let mut held = self.lock_held();
@@ -88,8 +98,13 @@ impl PermissionAsks {
             }) else {
                 return Ok(false);
             };
-            let waiting = HeldAsk::waiting(ask, card.ask_id.expect("only provider asks match"));
-            if allows_replay(ask)
+            let waiting = HeldAsk::waiting(
+                ask,
+                card.ask_id.expect("only provider asks match"),
+                input_digest,
+            );
+            if waiting.matches_input(card.input_digest.as_ref())
+                && allows_replay(ask)
                 && (!card.standing_allow_offered || waiting.can_remember)
                 && (!card.project_scope_offered || waiting.can_remember_project)
             {
@@ -143,9 +158,9 @@ impl PermissionAsks {
             {
                 return Ok(None);
             }
-            self.lock_held()
-                .entry(key.clone())
-                .or_insert_with(|| HeldAsk::waiting(ask, ask_id.clone()));
+            self.lock_held().entry(key.clone()).or_insert_with(|| {
+                HeldAsk::waiting(ask, ask_id.clone(), card.input_digest.clone())
+            });
             return Ok(Some((card, ask_id)));
         }
         Ok(None)

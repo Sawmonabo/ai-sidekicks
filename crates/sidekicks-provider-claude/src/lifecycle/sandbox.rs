@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::future::BoxFuture;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_contracts::platform::Arch;
 use sidekicks_platforms::{ChildTree, PathRules, PerSystem, RUNNING_ARCH, Spawner, command_shell};
@@ -21,8 +21,11 @@ use sidekicks_provider::driver::child_records::{
     DaemonChildRecords, SPAWN_NONCE_ENVIRONMENT_NAME, spawn_recorded_child,
 };
 use sidekicks_provider::driver::command_sandbox::{
-    BrokerOverlay, GuestStepServices, SandboxCommand, SandboxRequest, StepCommands,
+    BrokerOverlay, GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
+    TEMPORARY_FOLDER_VARIABLES, sandbox_environment,
 };
+use sidekicks_std::missing_entry::is_missing_entry;
+use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -31,7 +34,12 @@ use tokio::time::timeout;
 
 use super::ClaudeDriver;
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
-use crate::session::settings_file::{find_claude_setting, read_claude_settings_file};
+use crate::descriptor::DESCRIPTOR;
+use crate::session::rules::{CLAUDE_SHARED_SETTINGS_FILE, local_settings_path, settings_path};
+use crate::session::settings_file::{
+    ClaudeSettingsFiles, find_claude_setting, read_claude_managed_settings,
+    read_claude_settings_file, refuse_unread_settings,
+};
 
 type SandboxError = Box<dyn Error + Send + Sync>;
 
@@ -44,9 +52,52 @@ const USES_BROKER: bool = *PerSystem {
 }
 .native();
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Network {
+    allowed_domains: Vec<String>,
+    denied_domains: Vec<String>,
+}
+
+impl Network {
+    // A repository cannot extend the sandbox. Only the user's and managed settings supply hosts.
+    async fn read(settings_file: &Path) -> Result<Self, SandboxError> {
+        let managed = match DESCRIPTOR.managed_settings_folder() {
+            Some(folder) => read_claude_managed_settings(&folder).await,
+            None => ClaudeSettingsFiles::default(),
+        };
+        let managed_only = managed
+            .find(
+                &["sandbox", "network", "allowManagedDomainsOnly"],
+                Value::as_bool,
+            )
+            .is_some_and(|setting| setting.value);
+        refuse_unread_settings(managed.failures)?;
+        let user = read_claude_settings_file(settings_file).await?;
+        let domains = |name: &str| {
+            let mut domains = Vec::<String>::new();
+            for settings in managed.files.iter().map(|(_, settings)| settings).chain(
+                user.iter()
+                    .filter(|_| !managed_only || name == "deniedDomains"),
+            ) {
+                if let Some(values) = find_claude_setting(settings, &["sandbox", "network", name]) {
+                    domains.extend(serde_json::from_value::<Vec<String>>(values.clone())?);
+                }
+            }
+            domains.sort();
+            domains.dedup();
+            Ok::<_, serde_json::Error>(domains)
+        };
+        Ok(Self {
+            allowed_domains: domains("allowedDomains")?,
+            denied_domains: domains("deniedDomains")?,
+        })
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct SandboxPolicy {
-    domains: Vec<String>,
+    network: Network,
     roots: Option<(PathBuf, PathBuf)>,
 }
 
@@ -145,25 +196,18 @@ impl StepCommands for GuestSteps {
 impl Sandboxes {
     async fn wrap(
         &self,
-        request: SandboxRequest,
+        mut request: SandboxRequest,
         settings_file: PathBuf,
         environment: Arc<[(String, String)]>,
         spawner: Spawner,
         program: &dyn sidekicks_provider::port::bun_program::BunProgram,
     ) -> Result<SandboxCommand, SandboxError> {
-        let settings = read_claude_settings_file(&settings_file).await?;
-        let mut domains: Vec<String> = settings
-            .as_ref()
-            .and_then(|settings| {
-                find_claude_setting(settings, &["sandbox", "network", "allowedDomains"])
-            })
-            .map(|domains| serde_json::from_value(domains.clone()))
-            .transpose()?
-            .unwrap_or_default();
-        domains.sort();
-        domains.dedup();
+        let is_server = matches!(request.input, SandboxInput::Stdio { .. });
+        if is_server {
+            request.environment = sandbox_environment(&environment);
+        }
         let policy = SandboxPolicy {
-            domains,
+            network: Network::read(&settings_file).await?,
             roots: USES_BROKER.then(|| {
                 (
                     request.working_folder.clone(),
@@ -179,16 +223,23 @@ impl Sandboxes {
             let bun = timeout(WRAP_TIMEOUT, program.bun_program()).await??;
             let records = Arc::clone(&self.records);
             // Dropping an in-flight wrap must not abandon a spawn between intent and record.
-            let runtime = tokio::spawn(start_runtime(bun, environment, records, spawner)).await??;
-            let policy = SandboxPolicy {
-                domains: policy.domains.clone(),
-                roots: policy.roots,
-            };
-            runtimes.insert(policy, Arc::downgrade(&runtime));
+            let runtime = tokio::spawn(start_runtime(
+                bun,
+                environment,
+                records,
+                spawner,
+                !is_server && !USES_BROKER,
+            ))
+            .await??;
+            runtimes.insert(policy.clone(), Arc::downgrade(&runtime));
             runtime
         };
         drop(runtimes);
-        timeout(WRAP_TIMEOUT, runtime.wrap(&policy.domains, request)).await?
+        // An interrupted write would shut down the proxy other live servers still need.
+        tokio::spawn(
+            async move { timeout(WRAP_TIMEOUT, runtime.wrap(&policy.network, request)).await? },
+        )
+        .await?
     }
 }
 
@@ -233,7 +284,7 @@ impl Runtime {
 
     async fn wrap(
         self: Arc<Self>,
-        domains: &[String],
+        network: &Network,
         request: SandboxRequest,
     ) -> Result<SandboxCommand, SandboxError> {
         let argv = request
@@ -250,9 +301,27 @@ impl Runtime {
                 .collect::<Result<Vec<_>, _>>()?;
             Some(format!("exec {}", words.join(" ")))
         };
+        let mut deny_write = Vec::new();
+        let mut deny_read = Vec::new();
+        if let SandboxInput::Stdio { deny_paths, .. } = &request.input {
+            deny_read.extend(deny_paths.iter().map(|deny| &deny.path));
+            let root = &request.working_folder;
+            let git = root.join(GIT_ENTRY_NAME);
+            match tokio::fs::symlink_metadata(&git).await {
+                Ok(entry) if !entry.is_dir() => deny_write.push(git),
+                Ok(_) => deny_write.extend([git.join("hooks"), git.join("config")]),
+                Err(error) if is_missing_entry(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+            deny_write.extend([
+                settings_path(root, CLAUDE_SHARED_SETTINGS_FILE),
+                local_settings_path(root),
+            ]);
+        }
         let wrapped = self
             .ask(json!({
-                "allowedDomains": domains, "workingFolder": request.working_folder,
+                "network": network, "workingFolder": request.working_folder,
+                "denyRead": deny_read, "denyWrite": deny_write,
                 "temporaryFolder": request.temporary_folder, "command": line,
                 "broker": self.broker, "filter": self.filter,
             }))
@@ -268,25 +337,50 @@ impl Runtime {
                 .position(|arg| arg == "--")
                 .ok_or("The sandbox broker returned no command.")?;
             command.args(&args[..separator]);
-            let suffix = args[separator..]
-                .iter()
-                .map(OsString::from)
-                .collect::<Vec<_>>();
+            let (suffix, input) = match request.input {
+                SandboxInput::Step(input) => {
+                    let environment = request.environment.into_iter().collect::<BTreeMap<_, _>>();
+                    let input = input.map(|bytes| STANDARD.encode(bytes));
+                    let frame = serde_json::to_vec(
+                        &json!({"argv": argv, "environment": environment, "input": input}),
+                    )?;
+                    (
+                        args[separator..].iter().map(OsString::from).collect(),
+                        Some(frame),
+                    )
+                }
+                // The broker's step runner reads to EOF. The server helper consumes just its
+                // startup frame, leaving the pipe open for the whole connection.
+                SandboxInput::Stdio { .. } => {
+                    let mut suffix = Vec::new();
+                    for name in TEMPORARY_FOLDER_VARIABLES {
+                        let mut value = OsString::from(format!("{name}="));
+                        value.push(&request.temporary_folder);
+                        suffix.extend([OsString::from("--env"), value]);
+                    }
+                    suffix.push(OsString::from("--"));
+                    suffix.extend(request.argv);
+                    (suffix, None)
+                }
+            };
             let overlay: BrokerOverlay = Box::new(move |command, nonce| {
                 command
                     .arg("--env")
                     .arg(format!("{SPAWN_NONCE_ENVIRONMENT_NAME}={nonce}"))
                     .args(suffix);
             });
-            let environment = request.environment.into_iter().collect::<BTreeMap<_, _>>();
-            let input = request.input.map(|bytes| STANDARD.encode(bytes));
-            let frame = serde_json::to_vec(
-                &json!({"argv": argv, "environment": environment, "input": input}),
-            )?;
-            (Some(frame), Some(overlay))
+            (input, Some(overlay))
         } else {
             command.args(args).envs(request.environment);
-            (request.input, None)
+            match request.input {
+                SandboxInput::Step(input) => (input, None),
+                SandboxInput::Stdio { .. } => {
+                    for name in TEMPORARY_FOLDER_VARIABLES {
+                        command.env(name, &request.temporary_folder);
+                    }
+                    (None, None)
+                }
+            }
         };
         command.env("CLAUDE_CODE_TMPDIR", request.temporary_folder);
         Ok(SandboxCommand {
@@ -303,6 +397,7 @@ async fn start_runtime(
     environment: Arc<[(String, String)]>,
     records: Arc<dyn DaemonChildRecords>,
     spawner: Spawner,
+    keep_warm: bool,
 ) -> Result<Arc<Runtime>, SandboxError> {
     let files = tokio::task::spawn_blocking(install_runtime).await??;
     let mut command = Command::new(bun);
@@ -311,28 +406,10 @@ async fn start_runtime(
         .arg(&files.script)
         .current_dir(files.root.path())
         .env_clear()
+        .envs(sandbox_environment(&environment))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for name in [
-        "PATH",
-        "HOME",
-        "USER",
-        "USERPROFILE",
-        "SYSTEMROOT",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "COMSPEC",
-        "PATHEXT",
-        "LOCALAPPDATA",
-        "APPDATA",
-    ] {
-        if let Some(value) = PathRules::NATIVE.environment_value(&environment, name) {
-            command.env(name, value);
-        }
-    }
     let mut recorded =
         spawn_recorded_child(&spawner, &records, command, None, |_, _| Ok(())).await?;
     let stdin = recorded
@@ -354,7 +431,7 @@ async fn start_runtime(
     });
     // Give consecutive steps time to reuse the same proxy. A broker grants per-step
     // roots and must instead relinquish those grants as soon as its last child ends.
-    if !USES_BROKER {
+    if keep_warm {
         let keep_alive = Arc::clone(&runtime);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;

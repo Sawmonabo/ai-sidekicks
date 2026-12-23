@@ -98,13 +98,23 @@ impl Armed {
         let webhook = definition.kind == WorkflowTriggerKind::Webhook;
         let overlap = (webhook || self.schedule.is_some())
             && !matches!(self.options.overlap, Overlap::Alongside);
-        let running = if overlap {
+        // A pause queues each new fire before overlap can skip or collapse it. A previous
+        // overlap wait still has to clear its own running predecessor before it can join.
+        let mut paused = if release {
+            None
+        } else {
+            services.engine.starts.pending(None)
+        };
+        let running = if overlap && paused.is_none() {
             services.running(id).await?
         } else {
             None
         };
-        if release && running.is_some() {
-            return Ok(Delivery::Waiting);
+        if release {
+            if running.is_some() {
+                return Ok(Delivery::Waiting);
+            }
+            paused = services.engine.starts.pending(None);
         }
 
         // Multiple events can share a millisecond. The row's compare-and-swap and the log cursor
@@ -134,20 +144,24 @@ impl Armed {
         } else {
             None
         };
+        // Releasing an older overlap wait must preserve any newer paused schedule cursor.
+        let last = if release && self.schedule.is_some() {
+            definition
+                .last
+                .clone()
+                .ok_or("A waiting schedule lost its last fire.")?
+        } else {
+            fire.at.clone()
+        };
         let wait = matches!(self.options.overlap, Overlap::Wait);
         let mut statements =
-            vec![definition.advance(&fire.at, next.as_ref(), running.as_ref().filter(|_| !wait))];
+            vec![definition.advance(&last, next.as_ref(), running.as_ref().filter(|_| !wait))];
         if let Some(row) = fire.event {
             statements.push(definition.state("event", &row.to_string()));
         }
         if release {
             statements.push(definition.clear_state("waiting"));
         }
-        let paused = if running.is_none() {
-            services.engine.starts.pending()
-        } else {
-            None
-        };
         let outcome = match (running.is_some(), wait) {
             (false, _) if paused.is_some() => WorkflowWebhookFireOutcome::Waiting,
             (true, true) => WorkflowWebhookFireOutcome::Waiting,
@@ -208,7 +222,7 @@ impl Armed {
                 next.clone(),
             );
         }
-        self.definition.last = Some(fire.at);
+        self.definition.last = Some(last);
         self.definition.next = next;
         if let Some(row) = fire.event {
             self.definition.cursor = row;
@@ -293,19 +307,23 @@ impl Worker {
     /// Advances due schedules and arms one timer for the earliest next occurrence.
     pub(super) async fn schedules(&mut self) {
         let now = Timestamp::now();
-        for armed in self.armed.values_mut() {
+        let mut due: Vec<_> = self
+            .armed
+            .values_mut()
+            .filter_map(|armed| {
+                let at = armed.definition.next.as_ref()?;
+                let instant = at.timestamp()?;
+                if instant > now {
+                    return None;
+                }
+                Some((instant, at.clone(), armed))
+            })
+            .collect();
+        due.sort_unstable_by_key(|(instant, _, armed)| (*instant, armed.definition.id));
+        for (instant, at, armed) in due {
             if self.stop.is_cancelled() {
                 break;
             }
-            let Some(at) = armed
-                .definition
-                .next
-                .as_ref()
-                .filter(|at| at.timestamp().is_some_and(|time| time <= now))
-                .cloned()
-            else {
-                continue;
-            };
             let id = armed.definition.id;
             let input = json!({"scheduledInstant":at});
             if let Err(error) = armed
@@ -322,9 +340,7 @@ impl Worker {
                     .schedule
                     .as_ref()
                     .expect("only schedules store a next fire");
-                let next = match clock
-                    .next(at.timestamp().expect("the fired instant parsed above"), now)
-                {
+                let next = match clock.next(instant, now) {
                     Ok(next) => Some(next),
                     Err(error) => {
                         tracing::error!(%error,%id,"the schedule has no next fire");

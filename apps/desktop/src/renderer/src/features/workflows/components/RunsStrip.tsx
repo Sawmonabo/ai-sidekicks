@@ -2,21 +2,14 @@ import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/r
 
 import { WorkflowRefusal } from "./WorkflowRefusal.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { WorkflowCallState } from "../hooks/useWorkflowCall.js";
 import type { NextWaiting } from "../hooks/useWorkflowsScreen.js";
 import type { WorkflowNoticeFeedState } from "../notice-feed.js";
 import { ActionButton } from "./ActionButton.js";
 
-/**
- * The Runs tab's own strip, above the list and a run's page alike: `Next waiting (N)` at its left,
- * which opens the next run waiting on a person and stands disabled reading `Nothing waiting` when
- * there is none, and the `Pause new runs` switch at its right, which holds every new start, lets a
- * run already going finish, and reads how many starts are waiting; while it is on, a quiet line
- * beside it says what the hold does. Until what is waiting has been read the control reads
- * `Next waiting` with no count, and a read that failed is drawn here on a run's page, where the
- * list's own attention section is not.
- */
+/** The Runs list and detail share the next waiting run and the daemon-wide start switch. */
 export function RunsStrip(props: {
   readonly nextWaiting: NextWaiting;
   readonly readAttentionAgain: () => void;
@@ -50,7 +43,7 @@ export function RunsStrip(props: {
       ) : null}
       {pause?.held === true ? (
         <span className="meridian-workflows-strip__hold-note">
-          Runs already going finish; held ones start when you switch this off.
+          Current runs finish. Waiting runs start in order when you switch this off.
         </span>
       ) : null}
       {feedState.kind === "failed" ? (
@@ -79,16 +72,18 @@ function PauseSwitch(props: {
   const { pause, act } = props;
   const isPaused = pause?.held === true;
   const waiting =
-    isPaused && pause.waitingStartCount > 0
+    pause !== undefined && pause.waitingStartCount > 0
       ? ` · ${formatCount(pause.waitingStartCount)} waiting`
       : "";
+  const status = isPaused ? "New runs paused" : "New runs resumed";
+  useAnnounceWhenChanged(pause === undefined ? undefined : status + waiting, "polite", {
+    isReadSettlement: true,
+  });
   return (
     <span className="meridian-workflows-strip__pause">
       <Switch
         label={`Pause new runs${waiting}`}
         checked={isPaused}
-        // The hold is read from the stream, which opens with it; until it has, there is no state
-        // to flip.
         disabled={pause === undefined || act.kind === "sending"}
         onCheckedChange={props.onSetPaused}
       />

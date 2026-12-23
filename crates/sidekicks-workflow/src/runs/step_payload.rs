@@ -24,6 +24,7 @@ use sidekicks_contracts::workflow::run::step::record::{
 };
 use sidekicks_store::database::stored_column::text_column;
 
+use crate::engine::ports::artifacts::StepPayloadSource;
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
 use crate::not_found::WorkflowNotFound;
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
@@ -213,7 +214,13 @@ impl PreparedStepPayload {
         ) = (self.bytes, &self.reference)
         {
             payloads
-                .write(session_id, step, *artifact_id, bytes, item_count.get())
+                .write(
+                    session_id,
+                    step,
+                    *artifact_id,
+                    StepPayloadSource::Bytes(bytes),
+                    item_count.get(),
+                )
                 .await
                 .map_err(StepPayloadWriteError::Artifact)?;
         }

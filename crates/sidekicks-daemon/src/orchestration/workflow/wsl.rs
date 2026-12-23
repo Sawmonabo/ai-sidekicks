@@ -63,6 +63,7 @@ pub(crate) async fn serve(
     let services = SERVICES.get_or_try_init(|| Services::new(spawner)).await?;
     match request {
         Request::Launch => services.launcher.serve(git, stream).await,
+        Request::LaunchStdio(provider) => services.launcher.serve_stdio(&provider, stream).await,
         other => sidekicks_workflow::wsl::serve(spawner, &services.packages, other, stream).await,
     }
 }

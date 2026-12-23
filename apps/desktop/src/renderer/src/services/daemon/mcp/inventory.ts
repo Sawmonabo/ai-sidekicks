@@ -17,11 +17,13 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 /** Names this read in a refusal, so a failure says which read failed. */
 const MCP_INVENTORY_READ_ORIGIN = "mcp-servers";
 
-/**
- * Asks the daemon for the unified inventory. The signal aborts when a newer read supersedes this
- * one or the read is disposed.
- */
-export type ListMcpInventory = (signal: AbortSignal) => Promise<McpInventory>;
+/** An inventory as delivered, including sources the service couldn't read. */
+export type McpInventory = {
+  readonly [Key in keyof McpServerListResponse]: Readonly<McpServerListResponse[Key]>;
+};
+
+/** A normal read uses the latest observations. Only a person can request a fresh probe. */
+export type ListMcpInventory = (signal: AbortSignal, probe?: boolean) => Promise<McpInventory>;
 
 /** Opens the daemon's live-status subscription; the callback fires when a status changed. */
 export type SubscribeMcpInventoryChanges = (
@@ -53,8 +55,6 @@ export function createMcpInventoryRead(options: {
   return new PushDrivenRead<McpInventory>({
     clock,
     origin: MCP_INVENTORY_READ_ORIGIN,
-    // `refresh` is not sent: it means "re-probe now", an act somebody must ask for, and sending
-    // it on every focus would spend a probe per window switch.
     read: listInventory,
     subscribe: subscribeInventoryChanges,
     shouldRetryFailedReads: true,
@@ -64,7 +64,3 @@ export function createMcpInventoryRead(options: {
       inventory.servers.some((entry) => entry.bindingStoreUnavailable === true),
   });
 }
-
-type McpInventory = {
-  readonly [Key in keyof McpServerListResponse]: Readonly<McpServerListResponse[Key]>;
-};

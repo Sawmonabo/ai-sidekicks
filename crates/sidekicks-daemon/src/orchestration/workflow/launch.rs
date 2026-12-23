@@ -1,10 +1,6 @@
 //! Recorded workflow processes. The shell parser sees only the author's line and placeholders.
 //! The approval check sees the command about to run and a separate, scrubbed rendering.
 
-use crate::daemon::machine_settings::file::MachineSettingsFile;
-use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_platforms::ChildExit;
-use sidekicks_provider::driver::command_sandbox::{GuestStepServices, StepCommands};
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
@@ -20,6 +16,7 @@ use sidekicks_contracts::machine::settings::{
     EnvironmentNameRefusalReason, EnvironmentValueMeasure, environment_name_refusal,
 };
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::workflow::definition::expression_template::{
@@ -27,9 +24,10 @@ use sidekicks_contracts::workflow::definition::expression_template::{
 };
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepProcessExit;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::wsl::WslStream;
 use sidekicks_platforms::{
-    ChildTree, EnvironmentValueLimits, PathRules, Spawner, command_from_argv, command_shell,
-    read_child_exit, read_environment_value_limits, shell_line_argv,
+    ChildExit, ChildTree, EnvironmentValueLimits, PathRules, Spawner, command_from_argv,
+    command_shell, read_child_exit, read_environment_value_limits, shell_line_argv,
 };
 use sidekicks_policy::shell_commands::fills::{
     CommandLineFills, FILL_VARIABLE_PREFIX, FillRefusal, fill_variable_name, shell_expansion_limit,
@@ -40,7 +38,10 @@ use sidekicks_policy::shell_commands::shell_grammar_for_program;
 use sidekicks_provider::driver::child_records::{
     DaemonChildRecords, RecordedChild, spawn_recorded_child,
 };
-use sidekicks_provider::driver::command_sandbox::{SandboxCommand, SandboxRequest};
+use sidekicks_provider::driver::command_sandbox::{
+    GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
+    TEMPORARY_FOLDER_VARIABLES,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::spawn_environment::{
@@ -56,6 +57,8 @@ use sidekicks_workflow::runs::step_action::{StepAction, StepActionCheck, StepAct
 use sidekicks_workflow::secrets::redaction::RunRedaction;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
+
+use crate::daemon::machine_settings::file::MachineSettingsFile;
 
 mod distribution;
 mod limits;
@@ -146,6 +149,22 @@ impl StepLauncher {
                 crate::provider_table::PROVIDERS,
             ),
         })
+    }
+
+    /// Keeps the provider's sandbox and the recorded child in the same distribution.
+    pub(super) async fn serve_stdio(
+        &self,
+        provider: &ProviderId,
+        stream: WslStream,
+    ) -> io::Result<()> {
+        let driver = self.providers.lookup(provider).map_err(io::Error::other)?;
+        sidekicks_provider::wsl::serve_sandboxed_stdio(
+            stream,
+            driver.as_ref(),
+            &self.spawner,
+            &self.records,
+        )
+        .await
     }
 
     fn environment(&self, launch: &StepLaunch) -> Result<Vec<(String, String)>, PortError> {
@@ -335,7 +354,7 @@ impl StepLauncher {
         if launch.cancel.is_cancelled() {
             return Err("The step was canceled before it started.".into());
         }
-        for name in ["TMPDIR", "TMP", "TEMP"] {
+        for name in TEMPORARY_FOLDER_VARIABLES {
             set_variable(
                 &mut environment,
                 name.to_owned(),
@@ -369,7 +388,7 @@ impl StepLauncher {
                 environment,
                 temporary_folder,
                 working_folder: launch.working_folder.clone(),
-                input: launch.input,
+                input: SandboxInput::Step(launch.input),
             });
             tokio::select! {
                 () = launch.cancel.cancelled() => return Err("The step was canceled before it started.".into()),

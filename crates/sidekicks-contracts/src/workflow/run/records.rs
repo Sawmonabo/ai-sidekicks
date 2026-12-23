@@ -699,6 +699,7 @@ methods! {
         /// Puts the hold on starting new runs, or lifts it.
         WorkflowNewRunHoldUpdate = mutation "workflow.newRunHold.update" {
             mutating: true,
+            takes_call_slot: false,
             params: WorkflowNewRunHoldUpdateRequest,
             result: WorkflowNewRunHoldState,
             refusals: [],

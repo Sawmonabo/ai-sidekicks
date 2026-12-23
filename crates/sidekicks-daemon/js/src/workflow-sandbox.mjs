@@ -20,32 +20,59 @@ const brokerCommand = [
 
 let initialized = false;
 
-async function wrap({ allowedDomains, workingFolder, temporaryFolder, command, broker, filter }) {
+async function wrap({
+  network,
+  workingFolder,
+  temporaryFolder,
+  denyRead,
+  denyWrite,
+  command,
+  broker,
+  filter,
+}) {
   process.env.CLAUDE_CODE_TMPDIR = temporaryFolder;
   const filesystem = {
-    denyRead: [],
+    denyRead,
     allowWrite: [workingFolder, temporaryFolder],
-    denyWrite: ["/tmp/claude", "/private/tmp/claude", "~/.npm/_logs", "~/.claude/debug"],
+    denyWrite: [
+      "/tmp/claude",
+      "/private/tmp/claude",
+      "~/.npm/_logs",
+      "~/.claude/debug",
+      ...denyWrite,
+    ],
   };
   if (!initialized) {
     if (filter) {
       chmodSync(filter, 0o700);
     }
     await SandboxManager.initialize({
-      network: { allowedDomains, deniedDomains: [] },
-      filesystem: broker ? filesystem : { ...filesystem, allowWrite: [] },
+      network,
+      filesystem: broker ? filesystem : { allowWrite: [], denyRead: [], denyWrite: [] },
       windows: broker ? { srtWin: { path: broker } } : undefined,
     });
     initialized = true;
   }
-  const { argv } = await SandboxManager.wrapWithSandboxArgv(
-    broker ? brokerCommand : command,
-    broker ? { exe: process.execPath, args: ["--no-env-file", "--no-install", "-e"] } : undefined,
-    broker ? undefined : { filesystem },
-    undefined,
-    workingFolder,
-  );
-  return argv;
+  // Only the broker takes a cwd argument. The other backends scan the host's current
+  // directory for Git hooks, settings and symlinks while they build the command.
+  const previous = process.cwd();
+  try {
+    if (!broker) {
+      process.chdir(workingFolder);
+    }
+    const { argv } = await SandboxManager.wrapWithSandboxArgv(
+      broker ? brokerCommand : command,
+      broker ? { exe: process.execPath, args: ["--no-env-file", "--no-install", "-e"] } : undefined,
+      broker ? undefined : { filesystem },
+      undefined,
+      workingFolder,
+    );
+    return argv;
+  } finally {
+    if (!broker) {
+      process.chdir(previous);
+    }
+  }
 }
 
 try {

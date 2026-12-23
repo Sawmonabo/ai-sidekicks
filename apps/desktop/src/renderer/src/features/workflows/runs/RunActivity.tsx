@@ -26,7 +26,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { RunStatusChip } from "../components/RunStatusChip.js";
-import { ArtifactViewer } from "../components/ArtifactViewer.js";
+import { ArtifactViewer } from "../components/ArtifactViewer/ArtifactViewer.js";
 import { useWorkflowNoticeFeed } from "../hooks/useWorkflowNoticeFeed.js";
 import { useRunTimesNow } from "../hooks/useRunTimesNow.js";
 import { useRunList } from "./hooks/useRunList.js";

@@ -30,9 +30,7 @@ use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowStartedBy, WorkflowTriggerKind,
 };
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::registry::{
-    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
-};
+use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -94,161 +92,188 @@ pub(crate) struct RunReceipt {
 }
 
 impl WorkflowEngine {
-    /// Registers the scheduler switch and four keyed starts. The daemon supplies the workflow's own session when
-    /// nobody asked from a chat. Fails when a method is already registered.
+    /// Registers the scheduler switch and keyed starts. A start outside chat gets the
+    /// workflow's own session. Fails when a method is already registered.
     pub fn register_starts(
         self: &Arc<Self>,
         builder: &mut MethodRegistryBuilder,
         sessions: SessionForWorkflow,
     ) -> Result<(), RegistrationError> {
         let queue = Arc::clone(&self.starts);
-        builder.register::<WorkflowNewRunHoldUpdate, _>(move |request, _| {
-            futures::future::ready(Ok(queue.set(request.held))).boxed()
-        })?;
+        builder.register_ordered::<WorkflowNewRunHoldUpdate, _, _, _>(
+            move |_, request| Ok(queue.set(request.held)),
+            |state| futures::future::ready(Ok(state)).boxed(),
+        )?;
         let commands = Arc::new(RunCommands {
             engine: Arc::clone(self),
             keys: Arc::default(),
             sessions,
         });
-        let starts = Arc::clone(&commands);
-        builder.register::<Start, _>(move |request, context| {
-            starts.issue::<Start, _>(
-                request.client_idempotency_key.clone(),
-                None,
-                request,
-                context,
-                |commands, request, device, receipt| async move {
-                    let start = commands.route(request, device, receipt, false).await?;
-                    let permit = commands.engine.reserve().await?;
-                    submit(permit, commands.engine.starter.start(start).await?)
-                },
-            )
-        })?;
-        let nodes = Arc::clone(&commands);
-        builder.register::<WorkflowNodeExecute, _>(move |request, context| {
-            nodes.issue::<WorkflowNodeExecute, _>(
-                request.client_idempotency_key.clone(),
-                None,
-                request,
-                context,
-                |commands, request, device, receipt| async move {
-                    commands.execute(request, device, receipt).await
-                },
-            )
-        })?;
-        let retries = Arc::clone(&commands);
-        builder.register::<Retry, _>(move |request, context| {
-            retries.issue::<Retry, _>(
-                request.client_idempotency_key.clone(),
-                Some(request.workflow_run_id),
-                request,
-                context,
-                |commands, request, device_id, receipt| async move {
-                    let permit = commands.engine.reserve().await?;
-                    let source_run_id = request.workflow_run_id;
-                    let run = commands
-                        .engine
-                        .starter
-                        .retry(WorkflowRunRetry {
-                            receipt: Some(receipt),
-                            source_run_id,
-                            from_node_id: request.from_node_id,
-                            started_by: WorkflowStartedBy::User { device_id },
-                        })
-                        .await?;
-                    let response = submit(permit, WorkflowStartOutcome::Started(run))?;
-                    Ok(retry_response(response.workflow_run_id, source_run_id))
-                },
-            )
-        })?;
-        builder.register::<WorkflowRunRerun, _>(move |request, context| {
-            commands.issue::<WorkflowRunRerun, _>(
-                request.client_idempotency_key.clone(),
-                Some(request.workflow_run_id),
-                request,
-                context,
-                |commands, request, device_id, receipt| async move {
-                    let permit = commands.engine.reserve().await?;
-                    let run = commands
-                        .engine
-                        .starter
-                        .rerun(
-                            request.workflow_run_id,
-                            WorkflowStartedBy::User { device_id },
-                            receipt,
-                        )
-                        .await?;
-                    submit(permit, run)
-                },
-            )
-        })
+        commands.register::<Start, _>(
+            builder,
+            |request| (&request.client_idempotency_key, None),
+            |commands, request, device, receipt| async move {
+                let start = commands.route(request, device, receipt, false).await?;
+                let permit = commands.engine.reserve().await?;
+                submit(permit, commands.engine.starter.start(start).await?)
+            },
+        )?;
+        commands.register::<WorkflowNodeExecute, _>(
+            builder,
+            |request| (&request.client_idempotency_key, None),
+            |commands, request, device, receipt| async move {
+                commands.execute(request, device, receipt).await
+            },
+        )?;
+        commands.register::<Retry, _>(
+            builder,
+            |request| {
+                (
+                    &request.client_idempotency_key,
+                    Some(request.workflow_run_id),
+                )
+            },
+            |commands, request, device_id, receipt| async move {
+                let permit = commands.engine.reserve().await?;
+                let source_run_id = request.workflow_run_id;
+                let run = commands
+                    .engine
+                    .starter
+                    .retry(WorkflowRunRetry {
+                        receipt: Some(receipt),
+                        source_run_id,
+                        from_node_id: request.from_node_id,
+                        started_by: WorkflowStartedBy::User { device_id },
+                    })
+                    .await?;
+                let response = submit(permit, WorkflowStartOutcome::Started(run))?;
+                Ok(retry_response(response.workflow_run_id, source_run_id))
+            },
+        )?;
+        commands.register::<WorkflowRunRerun, _>(
+            builder,
+            |request| {
+                (
+                    &request.client_idempotency_key,
+                    Some(request.workflow_run_id),
+                )
+            },
+            |commands, request, device_id, receipt| async move {
+                let permit = commands.engine.reserve().await?;
+                let run = commands
+                    .engine
+                    .starter
+                    .rerun(
+                        request.workflow_run_id,
+                        WorkflowStartedBy::User { device_id },
+                        receipt,
+                    )
+                    .await?;
+                submit(permit, run)
+            },
+        )
     }
 }
 
 impl RunCommands {
-    fn issue<M, Work>(
+    fn register<M, Work>(
         self: &Arc<Self>,
-        key: ClientUuid,
-        source: Option<WorkflowRunId>,
-        request: M::Params,
-        context: HandlerContext,
-        start: impl FnOnce(Arc<Self>, M::Params, DeviceId, RunReceipt) -> Work + Send + 'static,
-    ) -> BoxFuture<'static, Result<M::Result, HandlerError>>
+        builder: &mut MethodRegistryBuilder,
+        identify: fn(&M::Params) -> (&ClientUuid, Option<WorkflowRunId>),
+        start: fn(Arc<Self>, M::Params, DeviceId, RunReceipt) -> Work,
+    ) -> Result<(), RegistrationError>
     where
         M: Method + 'static,
-        M::Params: Send + 'static,
+        M::Params: Clone + Send + 'static,
         M::Result: Send + 'static,
         Work: Future<Output = Result<M::Result, HandlerError>> + Send + 'static,
     {
+        let method = M::DESCRIPTOR.method;
+        let queue = Arc::clone(&self.engine.starts);
         let commands = Arc::clone(self);
-        let keys = Arc::clone(&self.keys);
-        async move {
-            let method = M::DESCRIPTOR.method;
-            let device = context.calling_device(method)?;
-            keys.run_held(
-                key.clone(),
+        builder.register_ordered::<M, _, _, _>(
+            move |context, request| {
+                // Take a position before receipt reads or task scheduling can reorder calls.
+                let device = context.calling_device(method)?;
+                let pending = queue.pending(Some(identify(request).0));
+                Ok((
+                    pending,
+                    request.clone(),
+                    device,
+                    context.cancellation.clone(),
+                ))
+            },
+            move |(pending, request, device, cancellation)| {
+                let commands = Arc::clone(&commands);
+                let keys = Arc::clone(&commands.keys);
                 async move {
                     let hash = hash_canonical_json(&serde_json::json!([method, &request]))
                         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                    let (key, source) = identify(&request);
                     let receipt = RunReceipt {
-                        key,
+                        key: key.clone(),
                         hash,
                         source,
                         retry: method == Retry::DESCRIPTOR.method,
                         own_folder: false,
                         node_plan: None,
                     };
-                    let (receipt, prior) = commands
-                        .engine
-                        .reloader
-                        .pool
-                        .read(ReadLength::Short, move |connection| {
-                            let prior = receipt.prior::<M>(connection)?;
-                            Ok::<_, WorkflowRunStartError>((receipt, prior))
-                        })
-                        .await?;
-                    match prior {
-                        Some(response) => Ok(response),
-                        None => {
-                            let _turn = commands.engine.starts.enter().await?;
-                            start(commands, request, device, receipt).await
+                    // Answer a replay even while paused. A resend can race the original, so
+                    // recheck under the key after release, never holding a key in the queue.
+                    let turn = if let Some(pending) = pending {
+                        if let Some(answer) = commands.prior::<M>(&receipt).await? {
+                            return Ok(answer);
                         }
-                    }
-                },
-                move |answer| {
-                    if let Err(error) = answer {
-                        tracing::error!(
-                            method,
-                            error = error as &(dyn Error + 'static),
-                            "a workflow start failed after its caller disconnected"
-                        );
-                    }
-                },
-            )
+                        Some(tokio::select! {
+                            biased;
+                            () = cancellation.cancelled() => return Err(HandlerError::Canceled),
+                            turn = pending.wait() => turn?,
+                        })
+                    } else {
+                        None
+                    };
+                    keys.run_held(
+                        receipt.key.clone(),
+                        async move {
+                            let _turn = turn;
+                            match commands.prior::<M>(&receipt).await? {
+                                Some(response) => Ok(response),
+                                None => start(commands, request, device, receipt).await,
+                            }
+                        },
+                        move |answer| {
+                            if let Err(error) = answer {
+                                tracing::error!(
+                                    method,
+                                    error = error as &(dyn Error + 'static),
+                                    "a workflow start failed after its caller disconnected"
+                                );
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(|error| HandlerError::Internal(Box::new(error)))?
+                }
+                .boxed()
+            },
+        )
+    }
+
+    async fn prior<M: Method>(
+        &self,
+        receipt: &RunReceipt,
+    ) -> Result<Option<M::Result>, WorkflowRunStartError>
+    where
+        M::Result: Send + 'static,
+    {
+        let receipt = receipt.clone();
+        self.engine
+            .reloader
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                receipt.prior::<M>(connection)
+            })
             .await
-            .map_err(|error| HandlerError::Internal(Box::new(error)))?
-        }
-        .boxed()
     }
 
     async fn execute(

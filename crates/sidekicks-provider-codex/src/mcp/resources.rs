@@ -3,13 +3,8 @@
 //! resources beside its resource templates, which are no resources and are not listed; and one
 //! resource's content, as Codex reads it on that conversation with `mcpServer/resource/read`.
 
-use super::config::server_entry::{
-    ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER, CWD_MEMBER,
-    ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
-    URL_MEMBER, read_stdio_variable_names,
-};
-use super::sandbox_wrap::server_variable_names;
-use super::sign_in::CodexServerEntryReader;
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
@@ -18,12 +13,17 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, not_a_session_server, read_listed_mcp_resource,
-    read_mcp_resource_content,
+    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+    not_a_session_server, read_listed_mcp_resource, read_mcp_resource_content,
 };
-use sidekicks_provider::driver::mcp_server::resources::{McpServerLaunch, McpServerReach};
-use std::collections::BTreeMap;
 
+use super::config::server_entry::{
+    ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER, CWD_MEMBER,
+    ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
+    URL_MEMBER, read_stdio_variable_names,
+};
+use super::sandbox_wrap::server_variable_names;
+use super::sign_in::CodexServerEntryReader;
 use crate::app_server_protocol::{
     MCP_SERVER_RESOURCE_READ_METHOD, MCP_SERVER_STATUS_LIST_METHOD, McpResourceReadParams,
     McpServerStatusDetail,
@@ -55,6 +55,7 @@ impl CodexDriver {
         launch: McpServerLaunch,
     ) -> Result<McpServerReach, DriverError> {
         let McpServerLaunch {
+            sandboxed,
             guest,
             binding,
             root_folder,
@@ -67,13 +68,21 @@ impl CodexDriver {
             .read(&binding, root_folder.as_deref())
             .await?
             .ok_or_else(unavailable)?;
-        effective_reach(
+        let mut reach = effective_reach(
             &entry,
             &binding,
             &working_folder,
             &environment,
             guest.as_deref(),
-        )
+        )?;
+        if sandboxed
+            && let McpServerReach::Stdio {
+                sandbox_profiles, ..
+            } = &mut reach
+        {
+            *sandbox_profiles = self.registry.server_profiles(guest.as_ref()).await?;
+        }
+        Ok(reach)
     }
 
     /// The resources Codex lists for `server_name` on `session_id`'s live conversation, every
@@ -253,6 +262,7 @@ pub(super) fn effective_reach(
             },
         );
         return Ok(McpServerReach::Stdio {
+            sandbox_profiles: Vec::new(),
             distribution,
             program: program.to_owned(),
             arguments,

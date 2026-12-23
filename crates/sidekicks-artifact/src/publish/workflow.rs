@@ -19,23 +19,28 @@ use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, json_list_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{
-    closed_word, returned_parsed, safe_int_column, text_column, unsigned_integer_column,
+    closed_word, returned_text, safe_int_column, text_column, unsigned_integer_column,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
-use sidekicks_workflow::engine::ports::artifacts::{ArtifactStream, StepArtifact};
+use sidekicks_workflow::engine::ports::artifacts::{
+    ArtifactStream, RunPayloadCleanup, StepArtifact, StepPayloadSource,
+};
 use sidekicks_workflow::engine::ports::{PortError, StepPayloadArtifacts};
 
 use super::{ArtifactPublishService, DaemonPayload};
 use crate::id::mint_artifact_id;
-use crate::manifest_write::write_published_manifest;
+use crate::manifest_write::published_manifest_write;
 use crate::payload_store::ContentHash;
+use crate::read::read_step_attachment;
 use crate::refusals::ArtifactError;
 use crate::validation::MANIFEST_FILE_NAME_SQL;
 
 // A client may also publish workflowOutput. Only the daemon's own step manifests belong here.
-const STEP_MANIFEST: &str = "id = @id AND artifact_type = @kind AND created_by IS NULL
+const STEP_MANIFEST: &str = "artifact_type = @kind AND created_by IS NULL
     AND json_type(metadata, '$.workflowStep') = 'object'";
 
 static SAVED_OUTPUTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -213,28 +218,43 @@ impl StepPayloadArtifacts for WorkflowPayloads {
         session_id: SessionId,
         step: &'call WorkflowStepKey,
         artifact_id: ArtifactId,
-        bytes: Vec<u8>,
+        source: StepPayloadSource,
         item_count: u64,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async move {
-            let payload = DaemonPayload {
-                artifact_id,
-                session_id,
-                // An artifact's run column names an agent run. The workflow run is in the key.
-                run_id: None,
-                artifact_type: ArtifactType::WorkflowOutput,
-                payload: bytes.into(),
-                media_type: "application/json".to_owned(),
-                metadata: serde_json::from_value(json!({
-                    "workflowStep": step,
-                    "itemCount": item_count,
-                }))?,
-            };
-            self.publisher
-                .store_daemon_payload(payload, |manifest| {
-                    write_published_manifest(&self.publisher.appender, manifest)
-                })
-                .await?;
+            let publish =
+                |manifest| published_manifest_write(manifest).append(&self.publisher.appender);
+            match source {
+                StepPayloadSource::Bytes(bytes) => {
+                    let payload = step_payload(
+                        session_id,
+                        step.workflow_run_id,
+                        step,
+                        artifact_id,
+                        bytes.into(),
+                        item_count,
+                    )?;
+                    self.publisher
+                        .store_daemon_payload(payload, publish)
+                        .await?;
+                }
+                StepPayloadSource::Reused {
+                    session_id: original_session,
+                    artifact_id: original,
+                    owner,
+                } => {
+                    let (hash, size, _) =
+                        read_step_attachment(&self.publisher.reads, original_session, original)
+                            .await?;
+                    let payload =
+                        step_payload(session_id, owner, step, artifact_id, (), item_count)?;
+                    let manifest = self.publisher.daemon_manifest(payload, &hash, size);
+                    self.publisher
+                        .pipeline
+                        .store(None, manifest, publish)
+                        .await?;
+                }
+            }
             Ok(())
         })
     }
@@ -247,7 +267,7 @@ impl StepPayloadArtifacts for WorkflowPayloads {
         Box::pin(async move {
             let (hash, size) = self.publisher.reads.read(ReadLength::Short, move |connection| {
                 let sql = format!(
-                    "SELECT content_hash, size_bytes FROM artifact_manifests WHERE {STEP_MANIFEST}"
+                    "SELECT content_hash, size_bytes FROM artifact_manifests WHERE id = @id AND {STEP_MANIFEST}"
                 );
                 Ok::<_, ArtifactError>(connection.prepare_cached(&sql)?.query_row(
                     rusqlite::named_params! {
@@ -285,35 +305,88 @@ impl StepPayloadArtifacts for WorkflowPayloads {
         artifact_id: &'call ArtifactId,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async move {
-            let with_pages = format!(
-                "({STEP_MANIFEST}) OR first_page_of IN
-                 (SELECT id FROM artifact_manifests WHERE {STEP_MANIFEST})"
-            );
-            let statements = [
-                format!(
-                    "DELETE FROM artifact_payload_refs WHERE manifest_id IN
-                    (SELECT id FROM artifact_manifests WHERE {with_pages}) RETURNING storage_path"
-                ),
-                format!("DELETE FROM artifact_manifests WHERE {with_pages}"),
-            ]
-            .map(|sql| WriteStatement {
-                sql: Cow::Owned(sql),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@id", artifact_id.text().as_str()),
-                    text_binding("@kind", <&'static str>::from(ArtifactType::WorkflowOutput)),
-                ]),
-                expected_row_count: None,
-            });
-            let removed = self.writer.write(statements.into()).await?;
+            let statements =
+                remove_step_payloads("id = @id", text_binding("@id", artifact_id.text().as_str()));
+            let removed = self.writer.write(statements).await?;
             for row in &removed[0].rows {
-                let hash = returned_parsed(row, 0, |key| ContentHash::from_stored(key.to_owned()))?;
-                self.publisher
-                    .pipeline
-                    .payloads
-                    .reclaim(&self.publisher.reads, hash)
-                    .await?;
+                self.reclaim(returned_text(row, 0)?).await?;
             }
             Ok(())
         })
     }
+}
+
+// A reused payload names the step that computed it, but belongs to the run replaying it.
+// The manifest's run column is reserved for agent runs.
+fn step_payload<Payload>(
+    session_id: SessionId,
+    owner: WorkflowRunId,
+    step: &WorkflowStepKey,
+    artifact_id: ArtifactId,
+    payload: Payload,
+    item_count: u64,
+) -> serde_json::Result<DaemonPayload<Payload>> {
+    Ok(DaemonPayload {
+        artifact_id,
+        session_id,
+        run_id: None,
+        artifact_type: ArtifactType::WorkflowOutput,
+        payload,
+        media_type: "application/json".to_owned(),
+        metadata: serde_json::from_value(json!({
+            "workflowRunId": owner,
+            "workflowStep": step,
+            "itemCount": item_count,
+        }))?,
+    })
+}
+
+impl RunPayloadCleanup for WorkflowPayloads {
+    fn release(&self, runs: &[WorkflowRunId]) -> Vec<WriteStatement> {
+        // Values explicitly kept by a workflow outlive the producing run. Saved files and
+        // attachments have their own manifests, even when their bytes share a storage key.
+        remove_step_payloads(
+            "json_extract(metadata, '$.workflowRunId') IN (SELECT value FROM json_each(@runs))
+             AND id NOT IN (SELECT artifact_id FROM workflow_node_state WHERE artifact_id IS NOT NULL)",
+            json_list_binding("@runs", &runs),
+        )
+    }
+
+    fn reclaim<'call>(&'call self, key: &'call str) -> BoxFuture<'call, Result<(), PortError>> {
+        Box::pin(async move {
+            let hash = ContentHash::from_stored(key.to_owned())?;
+            self.publisher
+                .pipeline
+                .payloads
+                .reclaim(&self.publisher.reads, hash)
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+// Step payloads and tab snapshots are always JSON, with no preview pages.
+fn remove_step_payloads(
+    condition: &str,
+    binding: (Cow<'static, str>, rusqlite::types::Value),
+) -> Vec<WriteStatement> {
+    let selection = format!("{STEP_MANIFEST} AND {condition}");
+    let bindings = StatementBindings::Named(vec![
+        binding,
+        text_binding("@kind", <&'static str>::from(ArtifactType::WorkflowOutput)),
+    ]);
+    [
+        format!(
+            "DELETE FROM artifact_payload_refs WHERE manifest_id IN
+             (SELECT id FROM artifact_manifests WHERE {selection}) RETURNING storage_path"
+        ),
+        format!("DELETE FROM artifact_manifests WHERE {selection}"),
+    ]
+    .into_iter()
+    .map(|sql| WriteStatement {
+        sql: Cow::Owned(sql),
+        bindings: bindings.clone(),
+        expected_row_count: None,
+    })
+    .collect()
 }
