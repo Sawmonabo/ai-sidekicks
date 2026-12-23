@@ -69,25 +69,31 @@ describe("starting the service", () => {
 
   it("keeps a found service until its process id is reused", async () => {
     await linkToRunningService(under);
+    const identity = vi.spyOn(service.helper, "readProcessIdentity");
     supervisor.linkStateChanged("reconnecting");
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(identity).toHaveBeenCalledTimes(5);
     expect(service.startTimes).toStrictEqual([]);
     expect(link.state.startedByApp).toBe(false);
-    supervisor.linkStateChanged("open");
+    service.reopenLink();
     await vi.advanceTimersByTimeAsync(0);
 
-    vi.spyOn(service.helper, "readProcessIdentity").mockResolvedValue({
+    supervisor.linkStateChanged("reconnecting");
+    await vi.advanceTimersByTimeAsync(100);
+    identity.mockRejectedValueOnce(new Error("process information unavailable"));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(service.startTimes).toStrictEqual([]);
+    identity.mockResolvedValue({
       processId: FOUND_SERVICE_PROCESS_ID,
       bootId: "boot-1",
       processStartTime: "a later start",
     });
-    supervisor.linkStateChanged("reconnecting");
-    await vi.advanceTimersByTimeAsync(100);
-    expect(service.startTimes).toStrictEqual([200]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(service.startTimes).toStrictEqual([61_400]);
     expect(service.endings).toStrictEqual([]);
     expect(service.connects).toHaveLength(1);
     expect(service.links[0]?.isClosedByMain()).toBe(false);
-    supervisor.linkStateChanged("open");
+    service.reopenLink();
     await vi.advanceTimersByTimeAsync(0);
     expect(link.state).toMatchObject({ connection: { kind: "connected" }, startedByApp: true });
   });
@@ -203,18 +209,23 @@ describe("watching the link", () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(service.startTimes).toStrictEqual([0, 200, 500]);
     expect(service.connects).toHaveLength(2);
-    supervisor.linkStateChanged("open");
+    service.reopenLink(false);
     await vi.advanceTimersByTimeAsync(0);
-    expect(link.state).toMatchObject({ connection: { kind: "connected" }, startedByApp: true });
+    expect(link.state).toMatchObject({
+      connection: { kind: "version_incompatible" },
+      negotiation: { compatible: false, behind: "app", daemonProtocolVersion: "2027-01-01" },
+      startedByApp: true,
+    });
 
     supervisor.linkStateChanged("reconnecting");
     service.runningProcessId = FOUND_SERVICE_PROCESS_ID;
-    supervisor.linkStateChanged("open");
+    service.reopenLink();
     await vi.advanceTimersByTimeAsync(0);
 
     expect(service.endings).toStrictEqual([]);
     expect(service.links[0]?.isClosedByMain()).toBe(false);
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
+    expect(link.state.negotiation).toMatchObject({ compatible: true, behind: undefined });
     expect(link.state.startedByApp).toBe(false);
   });
 
@@ -253,7 +264,7 @@ describe("watching the link", () => {
       await vi.advanceTimersByTimeAsync(100);
       expect(service.startTimes).toStrictEqual([]);
       expect(service.links[1]?.isClosedByMain()).toBe(false);
-      tested.supervisor.linkStateChanged("open");
+      service.reopenLink();
       await vi.advanceTimersByTimeAsync(0);
     } else {
       // The app waits for the ending, which can outlast its first retry delay.
@@ -266,21 +277,27 @@ describe("watching the link", () => {
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
   });
 
-  it("negative control: a helper that exits ends no service, and reconnects at 100 ms", async () => {
-    await linkToRunningService(under);
+  it.each(["helper exit", "device change"])(
+    "reconnects after %s without ending a service",
+    async (cause) => {
+      await linkToRunningService(under);
 
-    service.exitHelper();
-    expect(link.state.connection).toStrictEqual({
-      kind: "transient_disconnect",
-      attempt: 1,
-      attemptLimit: 5,
-    });
-    await vi.advanceTimersByTimeAsync(100);
+      service.connectAnswer = { kind: "answering", deviceId: "device-2" };
+      if (cause === "helper exit") service.exitHelper();
+      else supervisor.linkStateChanged("deviceChanged");
+      expect(link.state.connection).toStrictEqual({
+        kind: "transient_disconnect",
+        attempt: 1,
+        attemptLimit: 5,
+      });
+      await vi.advanceTimersByTimeAsync(100);
 
-    expect(service.endings).toStrictEqual([]);
-    expect(service.connects.map((connect) => connect.at)).toStrictEqual([0, 100]);
-    expect(link.state.connection).toStrictEqual({ kind: "connected" });
-  });
+      expect(service.endings).toStrictEqual([]);
+      expect(service.connects.map((connect) => connect.at)).toStrictEqual([0, 100]);
+      expect(link.state.connection).toStrictEqual({ kind: "connected" });
+      expect(link.state.negotiation?.deviceId).toBe("device-2");
+    },
+  );
 });
 
 describe("bringing the service back", () => {

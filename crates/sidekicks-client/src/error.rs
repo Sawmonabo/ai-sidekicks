@@ -37,6 +37,9 @@ pub enum LinkFault {
     /// No frame came from the daemon for as long as the link watch allows.
     #[error("the service stopped answering")]
     Silent,
+    /// The socket now reaches a different device. Its calls need a fresh client.
+    #[error("the service's device changed")]
+    DeviceChanged,
 }
 
 /// An error response from the daemon, as it sent it: switch on `data.refusal` (the wire's

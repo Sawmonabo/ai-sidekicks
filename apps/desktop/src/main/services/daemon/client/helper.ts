@@ -110,6 +110,8 @@ type FilePathAnswer = Extract<MainToClientHelperMessage, { readonly kind: `fileP
 
 /** One call an asker holds open: the client it went to and the addon's id, once it has them. */
 interface HeldCall {
+  /** A file-path lookup can outlive the client this call belongs to. */
+  readonly link: Promise<LinkOutcome>;
   addon: { readonly client: ClientHelperDaemonClient; readonly callId: number } | undefined;
   isCanceled: boolean;
 }
@@ -158,6 +160,7 @@ class ClientHelper {
   #isConnecting = false;
   /** Counts connects and closes, so a state the addon reports for a closed link is not told. */
   #linkGeneration = 0;
+  #deviceId: ConnectionInitializeResponse["deviceId"] | undefined;
   readonly #asks = new Map<number, (answer: FilePathAnswer) => void>();
   readonly #pageRequests = new PageRequests((request) => {
     this.#parentPort.postMessage(request);
@@ -241,12 +244,22 @@ class ClientHelper {
   async #connect(presentsToken: boolean, waitsForStart: boolean): Promise<void> {
     const generation = ++this.#linkGeneration;
     const isCurrent = (): boolean => generation === this.#linkGeneration;
-    const onState = (state: string): void => {
-      if (isCurrent()) {
-        // The addon reports only the five states it names.
-        this.#noteLinkState(state as ClientHelperLinkState);
-        this.#parentPort.postMessage({ kind: "link.state", state: state as ClientHelperLinkState });
+    let isReconnecting = false;
+    const onState = (state: ClientHelperLinkState): void => {
+      if (!isCurrent()) return;
+      if (state !== "quiet" && state !== "open") {
+        // A fast reopen can overtake the loss. Forget each old socket once, so an update
+        // queued while reconnecting is not sent twice.
+        if (!isReconnecting) {
+          this.#pageRequests.close();
+          this.#shells.forgetConnection();
+        }
+        isReconnecting = typeof state === "string";
+        if (!isReconnecting && this.#linkOutcome !== undefined && "client" in this.#linkOutcome) {
+          this.#shells.tellUntold();
+        }
       }
+      this.#parentPort.postMessage({ kind: "link.state", state });
     };
     let connected: ClientHelperConnectAnswer | undefined;
     try {
@@ -287,35 +300,14 @@ class ClientHelper {
       this.#settleLink({ error });
       return;
     }
-    this.#parentPort.postMessage({
-      kind: "link.connected",
-      // The addon answers the daemon's handshake answer with every client.
-      initializeResponse: connected.initializeResponse as ConnectionInitializeResponse,
-    });
+    const initializeResponse = connected.initializeResponse as ConnectionInitializeResponse;
+    if (this.#deviceId !== undefined && this.#deviceId !== initializeResponse.deviceId) {
+      this.#shells.forgetDevice();
+    }
+    this.#deviceId = initializeResponse.deviceId;
+    this.#parentPort.postMessage({ kind: "link.connected", initializeResponse });
     this.#settleLink({ client: connected.client });
     this.#shells.tellUntold();
-  }
-
-  /**
-   * A link the addon lost and opens again is a new connection, which holds no pause until told;
-   * quiet and open again is the same one, with nothing untold.
-   */
-  #noteLinkState(state: ClientHelperLinkState): void {
-    switch (state) {
-      case "reconnecting":
-      case "silent":
-      case "down":
-        this.#pageRequests.close();
-        this.#shells.forgetConnection();
-        return;
-      case "open":
-        if (this.#linkOutcome !== undefined && "client" in this.#linkOutcome) {
-          this.#shells.tellUntold();
-        }
-        return;
-      case "quiet":
-        return;
-    }
   }
 
   /**
@@ -379,9 +371,11 @@ class ClientHelper {
 
   /** The link a request goes over: the one settled, or the connect under way. */
   #link(): Promise<LinkOutcome> {
-    return this.#linkOutcome === undefined
-      ? this.#pendingLink.promise
-      : Promise.resolve(this.#linkOutcome);
+    if (this.#linkOutcome !== undefined) return Promise.resolve(this.#linkOutcome);
+    const device = this.#deviceId;
+    return this.#pendingLink.promise.then((link) =>
+      device !== undefined && this.#deviceId !== device ? CLOSED_LINK : link,
+    );
   }
 
   #serveWindow(windowId: number, port: ClientHelperWindowPort): void {
@@ -452,7 +446,7 @@ class ClientHelper {
       channel.post({ kind: "call.refused", callId, refusal });
       return;
     }
-    const held: HeldCall = { addon: undefined, isCanceled: false };
+    const held: HeldCall = { link: this.#link(), addon: undefined, isCanceled: false };
     channel.calls.set(callId, held);
     const params = request.params;
     if (method === FLOW_CONTROL_METHOD) {
@@ -517,11 +511,11 @@ class ClientHelper {
     replyAsk: number | undefined,
   ): Promise<ClientHelperAnswer | undefined> {
     const { callId, method } = request;
-    const link = await this.#link();
+    const link = await held.link;
     if (channel.isClosed) {
       return undefined;
     }
-    if ("isClosed" in link) {
+    if ("isClosed" in link || link !== this.#linkOutcome) {
       const failed = { kind: "call.failed", callId, message: NOT_ANSWERING_MESSAGE } as const;
       this.#settleCall(channel, callId, failed);
       return failed;
@@ -648,14 +642,16 @@ class ClientHelper {
       waiting: undefined,
     };
     channel.streams.set(streamId, held);
+    const opening = this.#link();
     const swap = await this.#swap(channel, method, request.params);
     if (swap?.kind === "filePaths.swapRefused") {
       this.#endStream(channel, streamId, held, { reason: "unsendable" });
       return;
     }
-    if (!channel.streams.has(streamId)) return;
-    const link = await this.#link();
-    if ("isClosed" in link) {
+    if (channel.streams.get(streamId) !== held) return;
+    const link = await opening;
+    if (channel.streams.get(streamId) !== held) return;
+    if ("isClosed" in link || link !== this.#linkOutcome) {
       this.#endStream(channel, streamId, held, {
         reason: "failed",
         message: NOT_ANSWERING_MESSAGE,

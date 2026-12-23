@@ -59,10 +59,7 @@ export interface DaemonSupervisorOptions {
   readonly backups: OfflineBackups;
   /** Where the supervisor publishes the service's state and the connected client. */
   readonly link: DaemonLink;
-  /**
-   * The client helper, which holds the one connection to the service and runs the client's
-   * ending and its process identity reads.
-   */
+  /** The one client connection, process identity reads and shutdown. */
   readonly helper: Pick<
     ClientHelperProcess,
     | "connect"
@@ -121,6 +118,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   readonly #log: Pick<MainDiagnosticLog, "write">;
   #phase: SupervisorPhase = "idle";
   #current: CurrentLink | undefined;
+  #reopenedDuringStart: ConnectionInitializeResponse | undefined;
   #isRestoring = false;
   /** The service this app started last, while it has not been seen to exit. */
   #startedService: StartedService | undefined;
@@ -212,10 +210,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
   }
 
-  /**
-   * The boot card's `Retry`: start again at once with a full set of attempts. Does nothing while
-   * a start is running or a link is up.
-   */
+  /** Retry immediately with a full set of attempts when no start or link is active. */
   public requestStart(): void {
     if (this.#isErasing || this.#isRestoring) return;
     if (this.#phase === "starting" || this.#phase === "linked" || this.#isLettingGo()) {
@@ -233,13 +228,19 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   /** Keep the client through socket retries and replace a service that exits or stops answering. */
   public linkStateChanged(state: ClientHelperLinkState): void {
+    if (typeof state === "object") {
+      if (this.#phase === "starting") this.#reopenedDuringStart = state.reopened;
+      if (this.#phase === "linked") void this.#reconnected(state.reopened);
+      return;
+    }
     if (this.#phase !== "linked") return;
     if (state === "reconnecting") {
       this.#reconnecting();
       return;
     }
-    if (state === "open" && this.#current?.isReconnecting) {
-      void this.#reconnected();
+    if (state === "deviceChanged") {
+      this.#helper.closeLink();
+      this.#linkLost("the service's device changed");
       return;
     }
     if (state !== "silent" && state !== "down") return;
@@ -416,6 +417,7 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   async #attemptStart(): Promise<void> {
     this.#phase = "starting";
+    this.#reopenedDuringStart = undefined;
     if (!this.#isBringingBack) {
       this.#reportUnlinked({ kind: "connecting" });
     }
@@ -459,13 +461,21 @@ export class DaemonSupervisor implements ClientHelperListener {
       this.#helper.closeLink();
       return;
     }
-    this.#current = { identity };
     this.#phase = "linked";
+    this.#isBringingBack = false;
+    this.#cannotStop = undefined;
+    this.#publishLink(this.#reopenedDuringStart ?? initializeResponse, identity);
+    this.#reopenedDuringStart = undefined;
+  }
+
+  #publishLink(
+    initializeResponse: ConnectionInitializeResponse,
+    identity: ProcessIdentity | undefined,
+  ): void {
+    this.#current = { identity };
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
-    this.#isBringingBack = false;
     this.#cannotStart = undefined;
-    this.#cannotStop = undefined;
     const negotiation = negotiationOf(initializeResponse);
     this.#log.write({
       level: "notice",
@@ -483,12 +493,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     });
   }
 
-  /**
-   * Connect to a running service, or start one when no socket answers and wait for it. A service
-   * found on its socket that is still writing its token, or is repairing its database file, is
-   * waited for and never started over. Rejects with the connect's refusal, or with how a started
-   * service exited before it answered.
-   */
+  /** Wait for a repairing or starting service. Only a missing socket warrants a launch. */
   async #connectOrStart(): Promise<ConnectionInitializeResponse> {
     this.#connectCannotStart = undefined;
     const probe = await this.#helper.connect(false);
@@ -597,13 +602,21 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (startService === undefined || !this.#canReplace(current)) return;
     const { identity } = current;
     if (identity !== undefined && !this.#link.state.startedByApp) {
+      let isRunning = true;
       try {
-        if (await isLinkedProcessRunning(this.#helper, identity)) return;
+        isRunning = await isLinkedProcessRunning(this.#helper, identity);
       } catch (failure) {
         this.#logWarning(`Could not check the background service. ${describeFailure(failure)}`);
-        return;
       }
       if (!this.#canReplace(current)) return;
+      // The socket can close before the process exits. A found service has no child exit
+      // notification, so recheck through the backoff while the client holds queued input.
+      if (isRunning) {
+        if (this.#startWaitsInARow < SERVICE_START_BACKOFF_MS.length) this.#scheduleStart(current);
+        return;
+      }
+      // The first replacement starts now. Earlier identity probes cost no start retries.
+      this.#startWaitsInARow = 1;
     }
     // The original process is gone. A later socket failure must never signal a reused id.
     const replacing = { identity: undefined, isReconnecting: true } as const;
@@ -625,11 +638,9 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   // A reopened socket can reach a different process. Ignore answers from an earlier socket.
-  async #reconnected(): Promise<void> {
+  async #reconnected(initializeResponse: ConnectionInitializeResponse): Promise<void> {
+    if (!this.#current?.isReconnecting) this.#reconnecting();
     this.#clearRetry();
-    this.#consecutiveFailedStarts = 0;
-    this.#startWaitsInARow = 0;
-    this.#cannotStart = undefined;
     const current = { identity: undefined };
     this.#current = current;
     let identity: ProcessIdentity | undefined;
@@ -642,15 +653,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       return;
     }
     if (this.#current !== current || this.#isLettingGo()) return;
-    this.#current = { identity };
-    this.#link.report({
-      ...this.#link.state,
-      cannotStart: undefined,
-      startedByApp: this.#startedByApp(identity),
-      connection: this.#link.state.negotiation?.compatible
-        ? { kind: "connected" }
-        : { kind: "version_incompatible" },
-    });
+    this.#publishLink(initializeResponse, identity);
   }
 
   #linkLost(cause?: string): void {

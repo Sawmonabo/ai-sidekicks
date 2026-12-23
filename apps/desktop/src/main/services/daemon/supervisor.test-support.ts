@@ -65,7 +65,7 @@ export type CallAnswer = "answered" | "refused" | "silent";
  */
 export type ConnectAnswer =
   | { readonly kind: "absent" }
-  | { readonly kind: "answering"; readonly isCompatible?: boolean }
+  | { readonly kind: "answering"; readonly isCompatible?: boolean; readonly deviceId?: string }
   | { readonly kind: "noToken" }
   | { readonly kind: "repairing"; readonly fields: Record<string, unknown> }
   | { readonly kind: "silent" };
@@ -176,6 +176,11 @@ export class ScriptedService {
     this.#listener?.linkStateChanged(state);
   }
 
+  /** A new socket answers its own handshake on the same client. */
+  public reopenLink(isCompatible = true): void {
+    this.#listener?.linkStateChanged({ reopened: initializeResponseOf(isCompatible) });
+  }
+
   /** The client helper exits. */
   public exitHelper(): void {
     this.#closeCurrent();
@@ -248,7 +253,7 @@ export class ScriptedService {
         this.links.push(current.link);
         this.#current = current;
         return Promise.resolve({
-          initializeResponse: initializeResponseOf(answer.isCompatible ?? true),
+          initializeResponse: initializeResponseOf(answer.isCompatible ?? true, answer.deviceId),
         });
       }
     }
@@ -292,17 +297,20 @@ function identityOf(processId: number): ProcessIdentity {
 }
 
 /** The daemon's handshake answer, refusing this app's version as too old when not compatible. */
-function initializeResponseOf(isCompatible: boolean): ConnectionInitializeResponse {
+function initializeResponseOf(
+  isCompatible: boolean,
+  deviceId = "device-1",
+): ConnectionInitializeResponse {
   return isCompatible
     ? {
         compatible: true,
         protocolVersion: CURRENT_PROTOCOL_VERSION,
-        deviceId: "device-1" as DeviceId,
+        deviceId: deviceId as DeviceId,
       }
     : {
         compatible: false,
         protocolVersion: "2027-01-01",
-        deviceId: "device-1" as DeviceId,
+        deviceId: deviceId as DeviceId,
         reason: "connection.version.floorExceeded",
         daemonSupportedProtocols: ["2027-01-01"],
       };

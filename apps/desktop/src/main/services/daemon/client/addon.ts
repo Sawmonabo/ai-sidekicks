@@ -11,6 +11,7 @@ import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/reco
 import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
+import type { ClientHelperLinkState } from "./messages.js";
 
 /** What the helper uses of the daemon client the addon connects. */
 export type ClientHelperDaemonClient = Pick<
@@ -44,11 +45,11 @@ export interface ClientHelperAddon {
   readonly instance: {
     connect(
       presentsToken: boolean,
-      onState: (state: string) => void,
+      onState: (state: ClientHelperLinkState) => void,
     ): Promise<ClientHelperConnectAnswer>;
     waitForDaemon(
       presentsToken: boolean,
-      onState: (state: string) => void,
+      onState: (state: ClientHelperLinkState) => void,
       onRepairing: (details: DaemonRepairingDetails) => void,
     ): Promise<ClientHelperConnectAnswer>;
     endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;

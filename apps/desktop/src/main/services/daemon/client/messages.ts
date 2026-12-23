@@ -20,10 +20,17 @@ import type { FilePathRef } from "#shared/preload-api.js";
 import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
 
 /**
- * The link's state as the daemon client reports it while it holds the connection: `reconnecting`
- * after the socket dropped, `silent` after a daemon that stopped answering.
+ * A new socket carries its handshake. An existing socket that answered a ping simply says
+ * `open`. A changed device requires a new client before any more work can leave.
  */
-export type ClientHelperLinkState = "open" | "quiet" | "reconnecting" | "silent" | "down";
+export type ClientHelperLinkState =
+  | "open"
+  | "quiet"
+  | "reconnecting"
+  | "silent"
+  | "down"
+  | "deviceChanged"
+  | { readonly reopened: ConnectionInitializeResponse };
 
 /** The daemon client's fixed bounds, reported once at start. */
 export interface ClientHelperFacts {

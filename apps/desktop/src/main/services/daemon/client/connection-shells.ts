@@ -73,6 +73,12 @@ export class ConnectionShells<Asker> {
     }
   }
 
+  /** Shells and their pause requests belong only to the device that opened them. */
+  public forgetDevice(): void {
+    this.#connectionCount += 1;
+    this.#shells.clear();
+  }
+
   /** Tell the connection now open every shell an asker is behind on that it has not been told. */
   public tellUntold(): void {
     for (const [key, shell] of this.#shells) {

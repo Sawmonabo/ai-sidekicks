@@ -581,26 +581,41 @@ fn pane_write(write: UnsentShellWrite) -> napi::Result<PaneWrite> {
 /// the helper no longer takes them.
 fn connected(
     connection: DaemonConnection,
-    on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
+    on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
 ) -> ConnectOutcome {
     let mut states = connection.state_changes();
+    let initial = states.borrow_and_update().clone();
+    let initialize_response = serde_json::to_value(initial.initialize_response.as_ref())
+        .expect("a handshake's answer writes as JSON");
+    if initial.state != ConnectionState::Open {
+        states.mark_changed();
+    }
     tokio::spawn(async move {
+        let mut last = initial.initialize_response;
         while states.changed().await.is_ok() {
-            let state = match *states.borrow_and_update() {
-                ConnectionState::Open => "open",
-                ConnectionState::Quiet => "quiet",
-                ConnectionState::Reconnecting { was_silent: false } => "reconnecting",
-                ConnectionState::Reconnecting { was_silent: true } => "silent",
-                ConnectionState::Down => "down",
+            let status = states.borrow_and_update().clone();
+            let change = match status.state {
+                // A busy helper may miss the intervening loss. Even identical handshakes on
+                // distinct sockets need a fresh process identity, unlike a quiet link's ping.
+                ConnectionState::Open | ConnectionState::Quiet
+                    if !Arc::ptr_eq(&last, &status.initialize_response) =>
+                {
+                    last = status.initialize_response;
+                    serde_json::json!({ "reopened": last.as_ref() })
+                }
+                ConnectionState::Open => Value::from("open"),
+                ConnectionState::Quiet => Value::from("quiet"),
+                ConnectionState::Reconnecting { was_silent: false } => Value::from("reconnecting"),
+                ConnectionState::Reconnecting { was_silent: true } => Value::from("silent"),
+                ConnectionState::Down => Value::from("down"),
+                ConnectionState::DeviceChanged => Value::from("deviceChanged"),
             };
-            let status = on_state.call(state.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
+            let status = on_state.call(change, ThreadsafeFunctionCallMode::NonBlocking);
             if status != napi::Status::Ok {
                 break;
             }
         }
     });
-    let initialize_response = serde_json::to_value(connection.initialize_response())
-        .expect("a handshake's answer writes as JSON");
     ConnectOutcome {
         client: Some(DaemonClient {
             client: connection.client().clone(),

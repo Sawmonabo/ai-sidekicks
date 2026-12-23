@@ -18,6 +18,7 @@ use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::jsonrpc::streaming::{
     SubscriptionCancel, SubscriptionCancelRequest, SubscriptionId,
 };
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::attachment::AttachmentError;
 use sidekicks_std::mutex_lock::{get_mut, lock};
 use tokio::sync::oneshot;
@@ -86,6 +87,8 @@ enum LinkStatus {
 #[derive(Default)]
 struct ClientState {
     link: LinkStatus,
+    /// Held calls and resend keys belong to the first device this client reached.
+    device_id: Option<DeviceId>,
     calls: HashMap<CallKey, Call>,
     /// Each in-flight call's key by the id its answer comes under.
     answers: HashMap<u64, CallKey>,
@@ -462,15 +465,26 @@ impl ClientShared {
     }
 
     /// Makes `link` the client's, closing any link open before it, then sends the held calls, a
-    /// dropped link's keyed calls first; fails as not connected, with the link's fault, where it
-    /// ended meanwhile, since no held call went out on it.
-    pub(crate) fn install(&self, link: &Arc<LinkShared>) -> Result<(), ClientError> {
+    /// dropped link's keyed calls first. A different device or a closed socket fails before
+    /// any held call leaves. Only a repair link on a fresh client lacks a device id.
+    pub(crate) fn install(
+        &self,
+        link: &Arc<LinkShared>,
+        device_id: Option<&DeviceId>,
+    ) -> Result<(), ClientError> {
         if let Some(previous) = self.open_link() {
             self.end_link(&previous, LinkFault::Closed);
         }
         let mut state = self.lock();
         if let Some(fault) = link.fault() {
             return Err(ClientError::not_connected(fault));
+        }
+        if let Some(known) = &state.device_id {
+            if Some(known) != device_id {
+                return Err(ClientError::not_connected(LinkFault::DeviceChanged));
+            }
+        } else {
+            state.device_id = device_id.cloned();
         }
         state.link = LinkStatus::Open(Arc::clone(link));
         state.slots_in_use = 0;

@@ -17,12 +17,12 @@ use interprocess::local_socket::traits::tokio::Listener as _;
 use serde_json::json;
 use sidekicks_client::daemon_connection::handshake_wait::wait_for_handshake;
 use sidekicks_client::daemon_connection::{
-    ConnectionState, DaemonConnection, DaemonConnector, DaemonEndpoint, HANDSHAKE_DEADLINE,
-    LINK_REOPEN_BACKOFF_MS, LINK_REOPEN_WINDOW,
+    ConnectionState, ConnectionStatus, DaemonConnection, DaemonConnector, DaemonEndpoint,
+    HANDSHAKE_DEADLINE, LINK_REOPEN_BACKOFF_MS, LINK_REOPEN_WINDOW,
 };
 use sidekicks_client::error::{ClientError, LinkFault};
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
-use sidekicks_contracts::jsonrpc::negotiation::NegotiationText;
+use sidekicks_contracts::jsonrpc::negotiation::{CURRENT_PROTOCOL_VERSION, NegotiationText};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::directory::SessionCreate;
@@ -203,13 +203,14 @@ async fn a_lost_link_reopens_on_the_schedule_until_its_window_passes_then_only_a
         second_attempt_at - first_attempt_at,
         HANDSHAKE_DEADLINE + Duration::from_millis(LINK_REOPEN_BACKOFF_MS[1]),
     );
-    daemon.answer_initialize_with_token(TOKEN).await;
+    daemon.answer_initialize_incompatibly(TOKEN).await;
     let resent = daemon.next_message().await;
     assert_eq!(resent["params"]["held"], "through the reopen");
     daemon.answer(&resent["id"], json!({})).await;
     held.await
         .expect("the held call goes out on the reopened link");
     wait_for_state(&mut states, ConnectionState::Open).await;
+    assert!(!connection.initialize_response().compatible);
 
     // The second loss with nobody listening: the client keeps trying, reconnecting, for the whole
     // window, then the connection is down and a held call settles.
@@ -278,6 +279,7 @@ async fn a_lost_link_reopens_on_the_schedule_until_its_window_passes_then_only_a
     );
     daemon.answer_initialize_with_token(TOKEN).await;
     wait_for_state(&mut states, ConnectionState::Open).await;
+    assert!(connection.initialize_response().compatible);
 
     // So the next time the connection is down it stays down until a retry.
     daemons.listen(false);
@@ -375,6 +377,36 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
         .now_or_never()
         .expect("a call made while down settles at once");
     assert_unavailable(while_down, ConnectionUnavailableReason::NotConnected);
+
+    // A replacement device must see neither a keyed resend nor a call held during the loss.
+    let (connector, mut daemons) = memory_daemons();
+    let (connection, mut daemon, _) = connect(connector, &mut daemons).await;
+    let keyed = connection.client().call_raw(
+        raw_request(&SessionCreate::DESCRIPTOR, &keyed_params),
+        &never,
+    );
+    assert_eq!(daemon.next_message().await["params"], keyed_params);
+    drop(daemon);
+    let (mut replacement, _) = daemons.accept().await;
+    let held = connection.client().call_raw(
+        raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": true })),
+        &never,
+    );
+    let initialize = replacement.next_message().await;
+    replacement
+        .answer(
+            &initialize["id"],
+            json!({
+                "compatible": true,
+                "protocolVersion": CURRENT_PROTOCOL_VERSION,
+                "deviceId": "another-device",
+            }),
+        )
+        .await;
+    assert!(replacement.next_message_or_close().await.is_none());
+    assert_unavailable(keyed.await, ConnectionUnavailableReason::Unreachable);
+    assert_unavailable(held.await, ConnectionUnavailableReason::NotConnected);
+    assert_eq!(connection.state(), ConnectionState::DeviceChanged);
 }
 
 #[tokio::test(start_paused = true)]
@@ -559,8 +591,8 @@ fn assert_waited(elapsed: Duration, expected: Duration) {
     );
 }
 
-async fn wait_for_state(states: &mut watch::Receiver<ConnectionState>, state: ConnectionState) {
-    tokio::time::timeout(SCHEDULE_PATIENCE, states.wait_for(|now| *now == state))
+async fn wait_for_state(states: &mut watch::Receiver<ConnectionStatus>, state: ConnectionState) {
+    tokio::time::timeout(SCHEDULE_PATIENCE, states.wait_for(|now| now.state == state))
         .await
         .expect("the connection reaches the state")
         .expect("the supervisor runs");

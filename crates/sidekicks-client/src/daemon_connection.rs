@@ -118,14 +118,24 @@ pub enum ConnectionState {
     /// The reopen window passed with every attempt failed; calls settle `connection.unavailable`
     /// at once until `retry`.
     Down,
+    /// A different device answered. No calls cross to it, and a new client is required.
+    DeviceChanged,
+}
+
+/// A link's state together with its latest accepted handshake, published in one update.
+#[derive(Clone, Debug)]
+pub struct ConnectionStatus {
+    /// How the link stands now.
+    pub state: ConnectionState,
+    /// Replaced only when a new socket opens, never when a quiet socket answers a ping.
+    pub initialize_response: Arc<ConnectionInitializeResponse>,
 }
 
 /// An open daemon connection: the client past its handshake, the daemon's answer to the
 /// handshake, and the supervisor that watches the link and opens it again.
 pub struct DaemonConnection {
     client: JsonRpcClient,
-    initialize_response: ConnectionInitializeResponse,
-    state: Arc<watch::Sender<ConnectionState>>,
+    state: Arc<watch::Sender<ConnectionStatus>>,
     retry: Arc<Notify>,
     supervisor: JoinHandle<()>,
 }
@@ -252,7 +262,10 @@ impl DaemonConnection {
         initialize_response: ConnectionInitializeResponse,
         link: Link,
     ) -> Self {
-        let state = Arc::new(watch::Sender::new(ConnectionState::Open));
+        let state = Arc::new(watch::Sender::new(ConnectionStatus {
+            state: ConnectionState::Open,
+            initialize_response: Arc::new(initialize_response),
+        }));
         let retry = Arc::new(Notify::new());
         let supervisor = tokio::spawn(supervise(
             client.clone(),
@@ -263,7 +276,6 @@ impl DaemonConnection {
         ));
         Self {
             client,
-            initialize_response,
             state,
             retry,
             supervisor,
@@ -275,19 +287,19 @@ impl DaemonConnection {
         &self.client
     }
 
-    /// The daemon's answer to the first handshake. When `compatible` is false the daemon refuses
+    /// The daemon's latest accepted handshake. When `compatible` is false the daemon refuses
     /// every mutating call and read calls still work.
-    pub fn initialize_response(&self) -> &ConnectionInitializeResponse {
-        &self.initialize_response
+    pub fn initialize_response(&self) -> Arc<ConnectionInitializeResponse> {
+        Arc::clone(&self.state.borrow().initialize_response)
     }
 
     /// How the connection stands now.
     pub fn state(&self) -> ConnectionState {
-        *self.state.borrow()
+        self.state.borrow().state
     }
 
     /// The connection's state as it changes.
-    pub fn state_changes(&self) -> watch::Receiver<ConnectionState> {
+    pub fn state_changes(&self) -> watch::Receiver<ConnectionStatus> {
         self.state.subscribe()
     }
 
@@ -295,11 +307,11 @@ impl DaemonConnection {
     /// holding calls for it again; does nothing in any other state, so a second press while the
     /// schedule runs starts nothing more.
     pub fn retry(&self) {
-        let is_restarted = self.state.send_if_modified(|state| {
-            if *state != ConnectionState::Down {
+        let is_restarted = self.state.send_if_modified(|status| {
+            if status.state != ConnectionState::Down {
                 return false;
             }
-            *state = ConnectionState::Reconnecting { was_silent: false };
+            status.state = ConnectionState::Reconnecting { was_silent: false };
             self.client.hold_calls();
             true
         });
@@ -405,34 +417,48 @@ async fn supervise<C: DaemonConnector>(
     client: JsonRpcClient,
     connector: C,
     first_link: Link,
-    state: Arc<watch::Sender<ConnectionState>>,
+    state: Arc<watch::Sender<ConnectionStatus>>,
     retry: Arc<Notify>,
 ) {
     let mut link = first_link;
     loop {
         let fault = watch_link(&client, &link, &state).await;
-        state.send_replace(ConnectionState::Reconnecting {
-            was_silent: matches!(fault, LinkFault::Silent),
+        state.send_modify(|status| {
+            status.state = ConnectionState::Reconnecting {
+                was_silent: matches!(fault, LinkFault::Silent),
+            };
         });
-        link = loop {
-            if let Some(reopened) = reopen_on_schedule(&client, &connector).await {
-                break reopened;
+        let (initialize_response, reopened) = loop {
+            match reopen_on_schedule(&client, &connector, &fault).await {
+                Ok(opened) => break opened,
+                Err(LinkFault::DeviceChanged) => {
+                    client.abandon(LinkFault::DeviceChanged);
+                    state.send_modify(|status| status.state = ConnectionState::DeviceChanged);
+                    return;
+                }
+                Err(cause) => {
+                    client.abandon(cause);
+                    state.send_modify(|status| status.state = ConnectionState::Down);
+                    retry.notified().await;
+                }
             }
-            client.abandon(fault.clone());
-            state.send_replace(ConnectionState::Down);
-            retry.notified().await;
         };
-        state.send_replace(ConnectionState::Open);
+        link = reopened;
+        state.send_replace(ConnectionStatus {
+            state: ConnectionState::Open,
+            initialize_response: Arc::new(initialize_response),
+        });
     }
 }
 
 /// Tries to open the link after each wait of [`LINK_REOPEN_BACKOFF_MS`], then after its last wait
 /// again and again, while the attempt starts within [`LINK_REOPEN_WINDOW`]; answers the first link
-/// that opens, or `None` once the window has passed with every attempt failed.
+/// that opens. A changed device ends the wait immediately. Expiry keeps the original fault.
 async fn reopen_on_schedule<C: DaemonConnector>(
     client: &JsonRpcClient,
     connector: &C,
-) -> Option<Link> {
+    fault: &LinkFault,
+) -> Result<(ConnectionInitializeResponse, Link), LinkFault> {
     let gives_up_at = Instant::now() + LINK_REOPEN_WINDOW;
     let mut waits = LINK_REOPEN_BACKOFF_MS.iter().copied();
     let last_wait = LINK_REOPEN_BACKOFF_MS[LINK_REOPEN_BACKOFF_MS.len() - 1];
@@ -441,11 +467,15 @@ async fn reopen_on_schedule<C: DaemonConnector>(
         let attempt_at = Instant::now() + Duration::from_millis(wait);
         if attempt_at >= gives_up_at {
             sleep_until(gives_up_at).await;
-            return None;
+            return Err(fault.clone());
         }
         sleep_until(attempt_at).await;
         match open_link(client, connector).await {
-            Ok((_initialize_response, link)) => return Some(link),
+            Ok(opened) => return Ok(opened),
+            Err(ClientError::Unavailable {
+                cause: LinkFault::DeviceChanged,
+                ..
+            }) => return Err(LinkFault::DeviceChanged),
             Err(error) => tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
                 "The connection to the background service could not be opened again"
@@ -461,7 +491,7 @@ async fn reopen_on_schedule<C: DaemonConnector>(
 async fn watch_link(
     client: &JsonRpcClient,
     link: &Link,
-    state: &watch::Sender<ConnectionState>,
+    state: &watch::Sender<ConnectionStatus>,
 ) -> LinkFault {
     loop {
         tokio::select! {
@@ -470,14 +500,14 @@ async fn watch_link(
         }
         // A frame that came while the timer ran moves the deadline on, and shows the link live.
         if Instant::now() < link.last_frame_at() + QUIET_AFTER {
-            state.send_if_modified(|current| {
-                let is_changed = *current != ConnectionState::Open;
-                *current = ConnectionState::Open;
-                is_changed
+            state.send_if_modified(|status| {
+                let changed = status.state != ConnectionState::Open;
+                status.state = ConnectionState::Open;
+                changed
             });
             continue;
         }
-        state.send_replace(ConnectionState::Quiet);
+        state.send_modify(|status| status.state = ConnectionState::Quiet);
         let ping = pin!(client.call::<DaemonPing>(&EmptyPayload {}));
         tokio::select! {
             fault = link.ended() => return fault,
@@ -485,7 +515,7 @@ async fn watch_link(
                 match answer {
                     // A refusal is the daemon's own frame, so the link is live too.
                     Ok(EmptyPayload {}) | Err(ClientError::Remote(_)) => {
-                        state.send_replace(ConnectionState::Open);
+                        state.send_modify(|status| status.state = ConnectionState::Open);
                     }
                     // The link's end, which the next round reads, is the failure that counts.
                     Err(error) => tracing::debug!(
@@ -500,7 +530,7 @@ async fn watch_link(
                     return LinkFault::Silent;
                 }
                 // A frame came while the timer ran: the link is live, and watched afresh.
-                state.send_replace(ConnectionState::Open);
+                state.send_modify(|status| status.state = ConnectionState::Open);
             }
         }
     }

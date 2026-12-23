@@ -46,7 +46,7 @@ impl DaemonInstance {
     pub async fn connect(
         &self,
         presents_token: bool,
-        on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
+        on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
     ) -> ConnectOutcome {
         let endpoint = match self.endpoint(presents_token) {
             Ok(endpoint) => endpoint,
@@ -67,7 +67,7 @@ impl DaemonInstance {
     pub async fn wait_for_daemon(
         &self,
         presents_token: bool,
-        on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
+        on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         on_repairing: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
     ) -> ConnectOutcome {
         let endpoint = match self.endpoint(presents_token) {

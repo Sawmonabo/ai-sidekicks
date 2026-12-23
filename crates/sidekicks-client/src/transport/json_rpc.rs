@@ -100,7 +100,7 @@ impl JsonRpcClient {
 
     /// Opens a link over `stream`: sends `connection.initialize` first (no envelope
     /// `protocolVersion`) and reads its answer; a successful answer, `compatible: false` among
-    /// them, makes the link the client's, the keyed calls a dropped link left are sent again under
+    /// them, must name the same device on every link. Keyed calls from a dropped link go out under
     /// new ids in their order, then the held calls go out up to the cap. A `daemon.repairing`
     /// refusal keeps the link open but not the client's, so no held call goes out on a link that
     /// serves only the lifecycle verbs; the caller installs it with [`Self::install`] or closes
@@ -146,8 +146,8 @@ impl JsonRpcClient {
             }
             Err(error) => return Err(error),
         };
-        if let HandshakeAnswer::Initialized(_) = answer {
-            self.shared.install(&link)?;
+        if let HandshakeAnswer::Initialized(response) = &answer {
+            self.shared.install(&link, Some(&response.device_id))?;
         }
         opening.is_open = true;
         Ok((
@@ -160,7 +160,7 @@ impl JsonRpcClient {
     /// calls go out on it; fails as not connected, with the link's fault, where it ended
     /// meanwhile.
     pub(crate) fn install(&self, link: &Link) -> Result<(), ClientError> {
-        self.shared.install(link.shared())
+        self.shared.install(link.shared(), None)
     }
 
     /// A typed call, registered now; the params are the caller's own (written with
