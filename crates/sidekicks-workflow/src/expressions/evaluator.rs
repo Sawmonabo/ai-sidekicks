@@ -1,7 +1,6 @@
-//! An expression thread for workflow steps or for previews. Every param template a workflow step reads is evaluated
-//! here, per item, never on a thread that serves sessions, since one item can hold a thread for
-//! hundreds of milliseconds. A step's data crosses to the thread once, when the step opens; each
-//! item's evaluation then crosses only the item's index and its answer.
+//! An expression thread for workflow steps or previews. An item can hold a thread for hundreds
+//! of milliseconds, so evaluations run off the threads serving sessions. A step sends its data
+//! once, then passes only the item's index and its answer.
 
 use std::collections::HashMap;
 use std::io;
@@ -12,7 +11,6 @@ use std::thread;
 use jsonata_core::ast::AstNode;
 use jsonata_core::evaluator::{CancelToken, EvaluatorOptions};
 use jsonata_core::functions::string::string;
-use jsonata_core::parser::parse;
 use jsonata_core::value::JValue;
 use serde_json::Value;
 use sidekicks_contracts::workflow::definition::expression_template::{
@@ -60,7 +58,7 @@ pub(crate) struct ExpressionEvaluator {
 }
 
 impl ExpressionEvaluator {
-    /// Starts a thread so previews and live runs can be scheduled independently. Fails when the thread cannot be made.
+    /// Starts a thread for previews or live runs. Fails if the thread cannot be made.
     pub(crate) fn start() -> io::Result<Self> {
         let (jobs, mut waiting_jobs) = mpsc::channel::<Job>(JOB_CAPACITY);
         let (closed_steps, closed) = std::sync::mpsc::channel();
@@ -85,9 +83,8 @@ impl ExpressionEvaluator {
     /// Opens a step's expressions on the thread: its bindings, built once, and `templates`, its
     /// params' `=` templates, each part parsed once. The step's evaluations end
     /// [`ExpressionError::Canceled`] once `step_cancel` is canceled. Must be called inside a tokio
-    /// runtime, and waits for room when the channel is full. Fails with
-    /// [`ExpressionError::TemplateUnparsable`] for a part the parser refuses, and
-    /// [`ExpressionError::EvaluatorStopped`] when the thread stopped.
+    /// runtime, and waits for room when the channel is full. Fails if a part is invalid or the
+    /// evaluator stopped.
     pub(crate) async fn open_step(
         &self,
         bindings: ExpressionBindings,
@@ -287,7 +284,7 @@ struct StepExpressions {
 impl StepExpressions {
     /// The step's expressions, its bindings built and each template part parsed. An evaluator
     /// built with a canceled token fails every evaluation, which a canceled step wants. Fails with
-    /// [`ExpressionError::TemplateUnparsable`] for a part the parser refuses.
+    /// the first error from [`ExpressionBindings::parse_part`].
     fn new(
         bindings: ExpressionBindings,
         templates: &[ParamTemplate],
@@ -301,12 +298,9 @@ impl StepExpressions {
                     .iter()
                     .map(|part| match part {
                         OwnedTemplatePart::Text(text) => Ok(ParsedPart::Text(text.clone())),
-                        OwnedTemplatePart::Expression(text) => parse(text)
-                            .map(ParsedPart::Expression)
-                            .map_err(|error| ExpressionError::TemplateUnparsable {
-                                part: text.clone(),
-                                error,
-                            }),
+                        OwnedTemplatePart::Expression(text) => {
+                            bindings.parse_part(text).map(ParsedPart::Expression)
+                        }
                     })
                     .collect::<Result<_, _>>()?;
                 Ok(ParsedTemplate {

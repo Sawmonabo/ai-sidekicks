@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::workflow::definition::expression_template::bindings::CODE_KIND;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +16,6 @@ use crate::engine::tick::node_settings::main_inputs;
 use crate::engine::tick::{ReadyStep, RunScope, RunSnapshot};
 use crate::expressions::bindings::ExpressionBindings;
 use crate::expressions::lineage::StepKey;
-use crate::kinds::code::CODE_KIND;
 use crate::kinds::step_context::{StepContext, StepContextParts, StepParams};
 use crate::kinds::{NodeKind, StepFailure, uncoded_step_error};
 use crate::secrets::resolution::resolve_node_secrets;
@@ -99,6 +99,7 @@ impl StepDispatch {
                     execution_index: ready.step.execution_index.get(),
                 },
                 input_items,
+                references: node.expression_bindings.clone(),
                 steps: Arc::clone(&snapshot.outputs),
                 node_params: Arc::clone(&scope.node_params),
                 run_index: ready.run_index,

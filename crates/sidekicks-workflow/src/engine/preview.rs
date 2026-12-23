@@ -255,11 +255,6 @@ impl PreviewSource {
                 .iter()
                 .map(|node| (node.id.clone(), node.name.as_str().to_owned())),
         );
-        let node_params = self
-            .nodes
-            .into_iter()
-            .map(|node| (node.id, node.params))
-            .collect::<HashMap<_, _>>();
         let current = self
             .run
             .steps
@@ -270,6 +265,16 @@ impl PreviewSource {
             node_id: current.node_id.clone(),
             execution_index: self.execution_index,
         };
+        let references = self
+            .nodes
+            .iter()
+            .find(|node| node.id == step.node_id)
+            .and_then(|node| node.expression_bindings.clone());
+        let node_params = self
+            .nodes
+            .into_iter()
+            .map(|node| (node.id, node.params))
+            .collect::<HashMap<_, _>>();
         let payloads = &*preview.payloads;
         let input_items = read_step_payload(payloads, &current.input_ref).await?;
         let mut run_index = 0;
@@ -312,6 +317,7 @@ impl PreviewSource {
         let run = self.run.run;
         Ok(ExpressionBindings {
             step,
+            references,
             input_items: input_items.into(),
             steps: Arc::new(steps),
             node_params: Arc::new(node_params),

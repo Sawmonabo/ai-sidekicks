@@ -7,6 +7,9 @@ use futures::future::BoxFuture;
 use garde::Validate as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
+use sidekicks_contracts::workflow::definition::expression_template::bindings::{
+    CODE_KIND, CODE_PARAM,
+};
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
@@ -20,11 +23,6 @@ use crate::packages::CodePackages;
 
 pub(crate) mod full;
 pub(crate) mod quick;
-
-/// The kind whose program is literal source, including strings that look like expressions.
-pub(crate) const CODE_KIND: &str = "developer.code";
-/// The program's parameter.
-pub(crate) const CODE_PARAM: &str = "code";
 
 const DEFAULT_MEMORY_MIB: u64 = 256;
 const MEBIBYTE: u64 = 1024 * 1024;
@@ -174,11 +172,6 @@ impl<'a> Program<'a> {
             runtime,
         })
     }
-}
-
-/// Whether a Code parameter controls the interpreter, its source or its admission budget.
-pub(crate) fn is_literal_param(name: &str) -> bool {
-    matches!(name, CODE_PARAM | "tier" | "language" | "memoryMiB")
 }
 
 fn node_param<'a>(node: &'a WorkflowNode, key: &str) -> Option<&'a Value> {

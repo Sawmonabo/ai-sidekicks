@@ -120,13 +120,19 @@ impl StepOutputs {
         step.outputs.get(index).map_or(&[], Vec::as_slice)
     }
 
-    /// The label a person reads for `node_id`.
-    fn label(&self, node_id: &WorkflowNodeId) -> String {
+    /// The label of a node in this version or draft, absent for a deleted node.
+    pub(crate) fn current_label(&self, node_id: &WorkflowNodeId) -> Option<&str> {
         self.labels
             .labels_by_node_id
             .get(node_id)
-            .expect("every step runs a node of the run's document, which the labels hold")
-            .clone()
+            .map(String::as_str)
+    }
+
+    // A preview can follow a previous run through a step the draft has since removed.
+    fn label(&self, node_id: &WorkflowNodeId) -> String {
+        self.current_label(node_id)
+            .unwrap_or("a removed step")
+            .to_owned()
     }
 
     /// How many executions the run recorded, which bounds a walk back through them.
@@ -144,6 +150,12 @@ pub(crate) enum LineageError {
     #[error("No node is labeled '{label}'.")]
     UnknownLabel {
         /// The label the expression named.
+        label: String,
+    },
+    /// The bound node was removed from the draft, even if another node now has its label.
+    #[error("The node referenced as '{label}' has been removed.")]
+    RemovedNode {
+        /// The label used when the expression was written.
         label: String,
     },
     /// The item's way back reaches the trigger or a slot nothing fed before it reaches `label`.

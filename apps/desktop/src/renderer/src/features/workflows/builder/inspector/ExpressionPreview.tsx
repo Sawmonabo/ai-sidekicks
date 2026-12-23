@@ -1,7 +1,9 @@
+import { workflowExpressionBindings } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useWorkflowQuery } from "../../hooks/useWorkflowQuery.js";
+import { workflowNodes } from "../document.js";
 import type { Inspection } from "./context.js";
 
 /** Debounce expression keystrokes. Every result belongs to one exact input and item. */
@@ -16,6 +18,18 @@ export function ExpressionPreview({
   const [expression, setExpression] = useState("");
   const [item, setItem] = useState(0);
   const definitionId = inspection.editing.saved?.id;
+  const { node, editing } = inspection;
+  const references = useMemo(() => {
+    if (expression === "" || expression !== value || node.expressionBindings === undefined)
+      return [];
+    const nodes = workflowNodes(editing.document);
+    const [bindings] = workflowExpressionBindings(
+      [{ ...node, params: { preview: expression } }],
+      nodes,
+    );
+    const targets = new Set(Object.values(bindings ?? {}));
+    return nodes.filter(({ id }) => targets.has(id)).map(({ id, name }) => ({ id, name }));
+  }, [editing.document, expression, node, value]);
   useEffect(() => {
     const handle = clock.scheduleTimeout(() => {
       setExpression(value);
@@ -28,7 +42,14 @@ export function ExpressionPreview({
     bridge,
     expression === "" || expression !== value
       ? undefined
-      : JSON.stringify([definitionId, item, expression]),
+      : JSON.stringify([
+          definitionId,
+          inspection.run?.workflowRunId,
+          node.id,
+          item,
+          expression,
+          references,
+        ]),
     async (signal) => {
       if (!(await inspection.editing.flush()))
         return { ok: false as const, reason: "Save the draft to preview this expression." };
@@ -38,7 +59,7 @@ export function ExpressionPreview({
           "workflow.expression.preview",
           {
             ...(definitionId === undefined ? {} : { definitionId }),
-            nodeId: inspection.node.id,
+            nodeId: node.id,
             expression,
             itemIndex: item,
           },
@@ -60,6 +81,9 @@ export function ExpressionPreview({
           }}
         />
       </label>
+      {references.length > 0 && (
+        <small>Reads {references.map(({ name }) => name).join(", ")}</small>
+      )}
       {state.kind === "loaded" &&
         (state.value.ok ? (
           <pre>{JSON.stringify(state.value.value, null, 2)}</pre>

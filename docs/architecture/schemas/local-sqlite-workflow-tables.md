@@ -432,11 +432,12 @@ CREATE TABLE workflow_secrets (
 -- workflow_node_state.node_id uses); no foreign key, because '' names no definition.
 CREATE TABLE workflow_drafts (
   definition_id            TEXT PRIMARY KEY,
-  based_on_version_number  INTEGER,                -- the version the draft was loaded from; NULL for a new workflow
+  based_on_version_number  INTEGER,                -- NULL for a new workflow
+  restored_version_number  INTEGER,                -- package lock source after Restore
   document_json            TEXT NOT NULL
                            CHECK(json_valid(document_json)),
   updated_at               TEXT NOT NULL,
-  CHECK(definition_id <> '' OR based_on_version_number IS NULL)
+  CHECK(definition_id <> '' OR (based_on_version_number IS NULL AND restored_version_number IS NULL))
 ) STRICT;
 ```
 

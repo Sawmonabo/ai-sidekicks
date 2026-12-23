@@ -83,6 +83,10 @@ branded_text! {
     pub struct WorkflowNodeId(1..=usize::MAX);
 }
 
+/// A node's literal expression references, by expression and label. The keys are opaque to
+/// authors and clients. A saved binding continues to name its target through a rename.
+pub type WorkflowExpressionBindings = Record<String, WorkflowNodeId>;
+
 named_scalar! {
     /// The node kind's key as workflow.kind.list lists it, such as files.read.
     WorkflowNodeKindId(NonEmptyText)
@@ -182,6 +186,18 @@ macro_rules! workflow_node {
                                parameter the kind marks sensitive."
             )]
             pub params: JsonRecord,
+            /// The node ids bound to literal references in the parameters.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(
+                with = "WorkflowExpressionBindings",
+                description = "Keep these node ids when editing a workflow. Omit this member on a \
+                               new node. A save binds each new expression by its labels."
+            )]
+            pub expression_bindings: Option<WorkflowExpressionBindings>,
             /// Whether the node is switched off.
             #[serde(
                 default,
@@ -277,6 +293,7 @@ impl From<&WorkflowTriggerNode> for WorkflowNode {
             name: trigger.name.clone(),
             order: trigger.order,
             params: trigger.params.clone(),
+            expression_bindings: trigger.expression_bindings.clone(),
             disabled: trigger.disabled,
             notes: trigger.notes.clone(),
             on_error: trigger.on_error,

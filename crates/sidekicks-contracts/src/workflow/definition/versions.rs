@@ -14,9 +14,10 @@ use crate::wire::list::{BoundedVec, UniqueList};
 use crate::wire::record::JsonRecord;
 use crate::wire::text::NonEmptyText;
 use crate::workflow::definition::document::{
-    WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowEdge, WorkflowNode,
-    WorkflowNodeId, WorkflowNodeKindId, WorkflowNodeOnError, WorkflowNodeRetry,
-    WorkflowTriggerInput, WorkflowTriggerNode, WorkflowVersionId,
+    WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowEdge,
+    WorkflowExpressionBindings, WorkflowNode, WorkflowNodeId, WorkflowNodeKindId,
+    WorkflowNodeOnError, WorkflowNodeRetry, WorkflowTriggerInput, WorkflowTriggerNode,
+    WorkflowVersionId,
 };
 
 // workflow.version.read and workflow.version.list
@@ -197,6 +198,8 @@ pub struct RunMembers<'node> {
     kind_version: SafeInt<1>,
     /// Its params, an agent node's provider binding among them.
     params: &'node JsonRecord,
+    /// The targets of the node references in those parameters.
+    expression_bindings: Option<&'node WorkflowExpressionBindings>,
     /// Whether it is switched off.
     pub is_disabled: bool,
     /// What its failure does, `stop` where it names none.
@@ -219,6 +222,7 @@ pub fn run_members(node: &WorkflowVersionNode) -> RunMembers<'_> {
                 kind: &$node.kind,
                 kind_version: $node.kind_version,
                 params: &$node.params,
+                expression_bindings: $node.expression_bindings.as_ref(),
                 is_disabled: $node.disabled == Some(true),
                 on_error: $node.on_error.unwrap_or(WorkflowNodeOnError::Stop),
                 retry: $node.retry.filter(|retry| retry.max_tries.get() > 1),

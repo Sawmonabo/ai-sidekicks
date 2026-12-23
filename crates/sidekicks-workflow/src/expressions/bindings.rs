@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use jsonata_core::ast::AstNode;
 use jsonata_core::evaluator::{Context, Evaluator, EvaluatorError, EvaluatorOptions, HostFnResult};
-use jsonata_core::parser::ParserError;
+use jsonata_core::parser::{ParserError, parse};
 use jsonata_core::value::{JArray, JValue};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::machine::settings::{
@@ -22,33 +22,27 @@ use sidekicks_contracts::machine::settings::{
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowName, WorkflowNodeId,
+    WorkflowDefinitionId, WorkflowExpressionBindings, WorkflowName, WorkflowNodeId,
 };
+use sidekicks_contracts::workflow::definition::expression_template::bindings::{
+    ITEM_PICKS, ItemPick, PARAMS_BINDING, visit_node_references,
+};
+use sidekicks_contracts::workflow::definition::expression_template::syntax_tree::find_in_syntax_tree;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunTrigger;
 use tokio::sync::oneshot::error::RecvError;
 
 use crate::expressions::lineage::{LineageError, StepKey, StepOutputs, walk_paired_item};
-use crate::expressions::syntax_tree::find_in_syntax_tree;
-use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
-
-/// The binding that answers a labeled node's params, `$params('<label>')`.
-const PARAMS_BINDING: &str = "params";
-
-/// Every item reader, in the order they are registered.
-const ITEM_PICKS: [ItemPick; 4] = [
-    ItemPick::All,
-    ItemPick::First,
-    ItemPick::Last,
-    ItemPick::Linked,
-];
 
 /// What a step's expressions read, handed to the evaluator thread once when the step is
 /// dispatched. The run's shared data is held by `Arc`, so the steps of one run share it.
 pub(crate) struct ExpressionBindings {
     /// The step the expressions belong to.
     pub(crate) step: StepKey,
+    /// The stable targets of literal references in this step.
+    pub(crate) references: Option<WorkflowExpressionBindings>,
     /// The step's own input items.
     pub(crate) input_items: Arc<[WorkflowItem]>,
     /// The run's steps so far and the index from each label to its node.
@@ -113,6 +107,42 @@ pub(crate) enum ExpressionError {
     /// The evaluator thread stopped, which only a panic on it does, before it answered.
     #[error("The expression thread stopped before it answered.")]
     EvaluatorStopped(#[from] RecvError),
+}
+
+impl ExpressionBindings {
+    /// Parses a part once for all items. Only the evaluator's tree uses the current labels.
+    /// Fails on a parse error, a credential read or a bound target missing from the document.
+    pub(crate) fn parse_part(&self, text: &str) -> Result<AstNode, ExpressionError> {
+        let mut tree = parse(text).map_err(|error| ExpressionError::TemplateUnparsable {
+            part: text.to_owned(),
+            error,
+        })?;
+        if let Some(name) = find_in_syntax_tree(&mut tree, &mut |node| {
+            environment_read(node)
+                .filter(|name| is_credential_name(name))
+                .map(str::to_owned)
+        }) {
+            return Err(ExpressionError::CredentialEnvironmentName { name });
+        }
+        if let Some(references) = &self.references
+            && let Some(error) = visit_node_references(text, &mut tree, |key, label| {
+                let id = references.as_map().get(&key)?;
+                if let Some(current) = self.steps.current_label(id) {
+                    if label.as_str() != current {
+                        current.clone_into(label);
+                    }
+                    None
+                } else {
+                    Some(LineageError::RemovedNode {
+                        label: label.clone(),
+                    })
+                }
+            })
+        {
+            return Err(error.into());
+        }
+        Ok(tree)
+    }
 }
 
 /// A step's bindings on the evaluator thread: every value that does not change per item, built
@@ -197,21 +227,13 @@ impl StepBindings {
         }
     }
 
-    /// `expression`'s value for input item `item_index`, evaluated under `options`. Fails with
-    /// [`ExpressionError::CredentialEnvironmentName`] before evaluating when the expression reads
-    /// `$env` by a credential's name, with [`ExpressionError::Lineage`] when an item binding found
-    /// no item, and with [`ExpressionError::Evaluation`] when the evaluator fails.
+    /// Evaluates a parsed expression. Reports any lineage or evaluation failure.
     pub(crate) fn evaluate(
         &self,
         expression: &AstNode,
         item_index: usize,
         options: EvaluatorOptions,
     ) -> Result<JValue, ExpressionError> {
-        if let Some(name) = credential_environment_name(expression) {
-            return Err(ExpressionError::CredentialEnvironmentName {
-                name: name.to_owned(),
-            });
-        }
         let lineage_error = Rc::new(RefCell::new(None));
         let mut evaluator = Evaluator::with_options(self.context(item_index), options);
         self.register(&mut evaluator, item_index, &lineage_error);
@@ -287,31 +309,6 @@ impl StepBindings {
                 }
             })
             .expect("$millis is a built-in the evaluator lets a host replace");
-    }
-}
-
-/// Which items an item reader answers.
-#[derive(Clone, Copy)]
-enum ItemPick {
-    /// Every item, `$all`.
-    All,
-    /// The first item, `$first`.
-    First,
-    /// The last item, `$last`.
-    Last,
-    /// The current item, or the item it came from, `$item`.
-    Linked,
-}
-
-impl ItemPick {
-    /// The binding's name.
-    fn name(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::First => "first",
-            Self::Last => "last",
-            Self::Linked => "item",
-        }
     }
 }
 
@@ -467,26 +464,6 @@ fn is_credential_name(name: &str) -> bool {
     environment_name_refusal(name) == Some(EnvironmentNameRefusalReason::CredentialShaped)
 }
 
-/// The first credential-shaped name `node` or any node inside it reads from `$env`, as `$env.NAME`
-/// or `$lookup($env, 'NAME')`.
-fn credential_environment_name(node: &AstNode) -> Option<&str> {
-    find_in_syntax_tree(node, &mut |inner| {
-        environment_read(inner).filter(|name| is_credential_name(name))
-    })
-}
-
-/// Whether `name` is an item reader's, which a node's label argument names a node to: `all`,
-/// `first`, `last` or `item`.
-pub(crate) fn is_item_reader_name(name: &str) -> bool {
-    ITEM_PICKS.iter().any(|pick| pick.name() == name)
-}
-
-/// Whether the binding `name`, called with a string, reads that string as a node's label: an item
-/// reader or `params`.
-pub(crate) fn reads_a_label(name: &str) -> bool {
-    is_item_reader_name(name) || name == PARAMS_BINDING
-}
-
 /// The name `node` itself reads from `$env`, as `$env.NAME` or `$lookup($env, 'NAME')`.
 fn environment_read(node: &AstNode) -> Option<&str> {
     if let AstNode::Path { steps } = node
@@ -522,6 +499,7 @@ pub(crate) fn test_expression_bindings(
     use crate::test_rows::test_node_id;
 
     ExpressionBindings {
+        references: None,
         step: StepKey {
             node_id: test_node_id("current"),
             execution_index: 0,
@@ -554,7 +532,6 @@ mod tests {
     use jiff::Timestamp;
     use jiff::tz::TimeZone;
     use jsonata_core::evaluator::EvaluatorOptions;
-    use jsonata_core::parser::parse;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::workflow::definition::item::WorkflowItem;
@@ -666,12 +643,10 @@ mod tests {
 
     /// `expression`'s value against [`bindings`] for input item 1, read back as JSON.
     fn evaluated(expression: &str) -> Result<Value, ExpressionError> {
-        StepBindings::new(bindings())
-            .evaluate(
-                &parse(expression).expect("the expression parses"),
-                1,
-                EvaluatorOptions::default(),
-            )
+        let bindings = bindings();
+        let tree = bindings.parse_part(expression)?;
+        StepBindings::new(bindings)
+            .evaluate(&tree, 1, EvaluatorOptions::default())
             .map(|value| Value::from(&value))
     }
 

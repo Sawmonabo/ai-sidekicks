@@ -16,6 +16,7 @@ use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_contracts::workflow::definition::expression_template::param_strings::walk_param_strings;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_contracts::workflow::secret::{
@@ -29,7 +30,6 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 
-use crate::expressions::param_strings::walk_param_strings;
 use crate::kinds::{coded_step_error, uncoded_step_error};
 use crate::secrets::store::WorkflowSecretStore;
 

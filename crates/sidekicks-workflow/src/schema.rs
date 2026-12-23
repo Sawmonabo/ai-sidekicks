@@ -644,10 +644,11 @@ CREATE TABLE workflow_secrets (
 CREATE TABLE workflow_drafts (
   definition_id            TEXT PRIMARY KEY,
   based_on_version_number  INTEGER,                -- NULL for a new workflow
+  restored_version_number  INTEGER,                -- package lock source after Restore
   document_json            TEXT NOT NULL
                            CHECK(json_valid(document_json)),
   updated_at               TEXT NOT NULL,
-  CHECK(definition_id <> '' OR based_on_version_number IS NULL)
+  CHECK(definition_id <> '' OR (based_on_version_number IS NULL AND restored_version_number IS NULL))
 ) STRICT;
 "
     )

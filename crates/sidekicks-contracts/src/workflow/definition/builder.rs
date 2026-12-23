@@ -268,6 +268,14 @@ macro_rules! workflow_draft_arms {
             )]
             #[schemars(with = "SafeInt<1>")]
             pub based_on_version_number: Option<SafeInt<1>>,
+            /// The restored version whose package locks unchanged Code steps keep on save.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "SafeInt<1>")]
+            pub restored_version_number: Option<SafeInt<1>>,
             /// The unsaved document. Its pins are local edits layered over the definition's pins.
             #[garde(dive)]
             pub document: WorkflowDraftDocument,
@@ -295,6 +303,14 @@ macro_rules! workflow_draft_arms {
             )]
             #[schemars(with = "Never")]
             pub based_on_version_number: Option<Never>,
+            /// Never present: there is no version to restore on a new workflow.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "Never")]
+            pub restored_version_number: Option<Never>,
             /// The whole unsaved document.
             #[garde(dive)]
             pub document: WorkflowDraftDocument,

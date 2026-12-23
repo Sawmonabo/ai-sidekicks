@@ -59,21 +59,27 @@ export function pasteSelection(
     }),
   ];
   const positions = { ...document.layout?.nodes };
-  const original = withLayout(fragment, kinds).layout;
+  const original = withLayout(fragment, kinds);
   const names = new Set(workflowNodes(document).map((node) => node.name));
   const shift = (point: WorkflowCanvasPoint) => ({ x: point.x + 2 * GRID, y: point.y + 2 * GRID });
   function add(node: WorkflowTriggerNode): WorkflowTriggerNode {
     const id = ids.get(node.id);
-    const point = original?.nodes[node.id];
+    const point = original.layout?.nodes[node.id];
     if (id === undefined || point === undefined)
       throw new Error("Couldn’t place the pasted nodes.");
     positions[id] = shift(point);
     const name = freeNodeName(node.name, names);
     names.add(name);
-    return { ...node, id, name };
+    if (node.expressionBindings === undefined) return { ...node, id, name };
+    const expressionBindings = Object.fromEntries(
+      Object.entries(node.expressionBindings).flatMap(([key, target]) =>
+        target === undefined ? [] : [[key, ids.get(target) ?? target] as const],
+      ),
+    );
+    return { ...node, id, name, expressionBindings };
   }
-  const trigger = fragment.trigger === undefined ? document.trigger : add(fragment.trigger);
-  const nodes = [...document.nodes, ...fragment.nodes.map(add)];
+  const trigger = original.trigger === undefined ? document.trigger : add(original.trigger);
+  const nodes = [...document.nodes, ...original.nodes.map(add)];
   const notes = (fragment.layout?.notes ?? []).map((note) => ({
     ...note,
     ...shift(note),

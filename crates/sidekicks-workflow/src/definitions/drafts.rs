@@ -20,7 +20,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{safe_int_column, text_column};
+use sidekicks_store::database::stored_column::{optional_safe_int_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::definitions::library::live_definition_statement;
@@ -32,14 +32,17 @@ pub const WORKFLOW_DRAFT_STORE_STATEMENT_CAPACITY: usize = 1;
 // The key of the new workflow's draft, which names no definition.
 const NEW_WORKFLOW_DRAFT_KEY: &str = "";
 
-const SELECT_DRAFT_SQL: &str = "SELECT based_on_version_number, document_json, updated_at
+const SELECT_DRAFT_SQL: &str = "SELECT based_on_version_number, restored_version_number,
+    document_json, updated_at
   FROM workflow_drafts WHERE definition_id = @definition_id";
 
 const UPSERT_DRAFT_SQL: &str = "INSERT INTO workflow_drafts
-    (definition_id, based_on_version_number, document_json, updated_at)
-  VALUES (@definition_id, @based_on_version_number, @document_json, @updated_at)
+    (definition_id, based_on_version_number, restored_version_number, document_json, updated_at)
+  VALUES (@definition_id, @based_on_version_number, @restored_version_number,
+    @document_json, @updated_at)
   ON CONFLICT (definition_id) DO UPDATE SET
     based_on_version_number = excluded.based_on_version_number,
+    restored_version_number = excluded.restored_version_number,
     document_json = excluded.document_json,
     updated_at = excluded.updated_at";
 
@@ -124,25 +127,31 @@ impl WorkflowDraftStore {
         request: &WorkflowDraftUpdateRequest,
     ) -> Result<WorkflowDraftUpdateResponse, WorkflowDraftError> {
         let updated_at = WireInstant::now();
-        let (definition_id, based_on_version_number, document) = match request {
-            WorkflowDraftUpdateRequest::Saved(saved) => (
-                Some(saved.definition_id),
-                saved.based_on_version_number,
-                &saved.document,
-            ),
-            WorkflowDraftUpdateRequest::New(new) => (None, None, &new.document),
-        };
+        let (definition_id, based_on_version_number, restored_version_number, document) =
+            match request {
+                WorkflowDraftUpdateRequest::Saved(saved) => (
+                    Some(saved.definition_id),
+                    saved.based_on_version_number,
+                    saved.restored_version_number,
+                    &saved.document,
+                ),
+                WorkflowDraftUpdateRequest::New(new) => (None, None, None, &new.document),
+            };
         let document_json =
             serde_json::to_string(document).expect("a draft document writes as JSON");
         let definition_text = definition_id.map(|id| id.text());
+        let version = |number| Value::Integer(i64::from(number));
         let upsert = WriteStatement {
             sql: Cow::Borrowed(UPSERT_DRAFT_SQL),
             bindings: StatementBindings::Named(vec![
                 text_binding("@definition_id", draft_key(definition_text.as_ref())),
                 (
                     Cow::Borrowed("@based_on_version_number"),
-                    based_on_version_number
-                        .map_or(Value::Null, |number| Value::Integer(i64::from(number))),
+                    based_on_version_number.map_or(Value::Null, version),
+                ),
+                (
+                    Cow::Borrowed("@restored_version_number"),
+                    restored_version_number.map_or(Value::Null, version),
                 ),
                 (Cow::Borrowed("@document_json"), Value::Text(document_json)),
                 text_binding("@updated_at", updated_at.as_str()),
@@ -184,23 +193,21 @@ pub(crate) fn read_draft(
             named_params! { "@definition_id": draft_key(definition_text.as_ref()) },
             |row| {
                 let document: WorkflowDraftDocument =
-                    text_column(row, 1, |text| serde_json::from_str(&text))?;
-                let updated_at = text_column(row, 2, WireInstant::try_from)?;
+                    text_column(row, 2, |text| serde_json::from_str(&text))?;
+                let updated_at = text_column(row, 3, WireInstant::try_from)?;
                 let Some(definition_id) = definition_id else {
                     return Ok(WorkflowDraft::New(NewWorkflowDraft {
                         definition_id: None,
                         based_on_version_number: None,
+                        restored_version_number: None,
                         document,
                         updated_at,
                     }));
                 };
-                let based_on_version_number = match row.get::<_, Option<i64>>(0)? {
-                    None => None,
-                    Some(_) => Some(safe_int_column(row, 0)?),
-                };
                 Ok(WorkflowDraft::Saved(SavedWorkflowDraft {
                     definition_id,
-                    based_on_version_number,
+                    based_on_version_number: optional_safe_int_column(row, 0)?,
+                    restored_version_number: optional_safe_int_column(row, 1)?,
                     document,
                     updated_at,
                 }))

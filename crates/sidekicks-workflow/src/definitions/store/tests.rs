@@ -84,6 +84,7 @@ async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
     else {
         panic!("a pin leaves the draft held");
     };
+    assert_eq!(held.restored_version_number, SafeInt::new(1));
     let edits = held
         .document
         .pin_data
@@ -128,7 +129,9 @@ async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
     let refusals = [
         store.update(&request, &author()).await,
         // The write alone, as when the name is taken after the check before it.
-        store.write_update(&request, &author()).await,
+        store
+            .write_update(&request, &author(), Default::default())
+            .await,
     ];
     for refused in refusals {
         let refused = refused.expect_err("a name another workflow holds is refused");
@@ -427,6 +430,7 @@ async fn hold_draft(drafts: &WorkflowDraftStore, definition_id: WorkflowDefiniti
             SavedWorkflowDraftUpdateRequest {
                 definition_id,
                 based_on_version_number: SafeInt::new(1),
+                restored_version_number: SafeInt::new(1),
                 document: serde_json::from_value(held).expect("the test's draft reads"),
             },
         ))

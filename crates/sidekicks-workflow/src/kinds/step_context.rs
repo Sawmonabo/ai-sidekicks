@@ -2,7 +2,6 @@
 //! secrets, cancel and redaction, the services it runs through, and the log lines, progress and run
 //! variables it records for the step's driver to take.
 
-use super::records::{StepRecords, StepRunVariable};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +19,10 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowVersionId;
+use sidekicks_contracts::workflow::definition::expression_template::bindings::is_literal_param;
+use sidekicks_contracts::workflow::definition::expression_template::param_strings::{
+    ParamPath, ParamPathSegment, walk_param_strings,
+};
 use sidekicks_contracts::workflow::definition::expression_template::{
     TemplateError, TemplatePart, TemplateText, read_template,
 };
@@ -27,13 +30,13 @@ use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepTimedOutCause, WorkflowStepTimedOutDetails,
 };
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepProcessExit;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use sidekicks_contracts::workflow::run::step::record::WorkflowStepProcessExit;
-use sidekicks_ipc::domain_error::DomainError;
-
+use super::records::{StepRecords, StepRunVariable};
 use super::{StepFailure, coded_step_error, uncoded_step_error};
 use crate::engine::ports::{
     ApprovedProgram, PortError, StepAdmissionTicket, StepCommand, StepDeclined, StepLaunch,
@@ -41,7 +44,6 @@ use crate::engine::ports::{
 };
 use crate::expressions::bindings::ExpressionError;
 use crate::expressions::evaluator::{ParamTemplate, StepExpressionsHandle};
-use crate::expressions::param_strings::{ParamPath, ParamPathSegment, walk_param_strings};
 use crate::runs::step_action::{
     StepAction, StepActionApproval, StepActionCheck, StepActionVerdict,
 };
@@ -136,7 +138,7 @@ impl StepParams {
         let mut templates = Vec::new();
         let mut fills = Vec::new();
         walk_param_strings(params, |path, text| {
-            if is_code && super::code::is_literal_param(&path.param) {
+            if is_code && is_literal_param(&path.param) {
                 return Ok(());
             }
             let template = read_template(text);

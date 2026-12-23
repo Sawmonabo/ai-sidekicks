@@ -8,10 +8,10 @@ use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::workflow::definition::expression_template::param_strings::walk_param_strings;
 use sidekicks_contracts::workflow::kind::{WorkflowNodeKindSpec, WorkflowParamType};
 
 use super::stored_document::parse_stored_workflow_body;
-use crate::expressions::param_strings::walk_param_strings;
 
 /// Counts references in parameters typed as agents by the node's recorded kind and version.
 /// Unreadable definitions fail the whole reading.

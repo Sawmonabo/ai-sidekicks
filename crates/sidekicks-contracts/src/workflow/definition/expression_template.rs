@@ -5,6 +5,13 @@
 
 use thiserror::Error;
 
+#[cfg(feature = "workflow-expressions")]
+pub mod bindings;
+#[cfg(feature = "workflow-expressions")]
+pub mod param_strings;
+#[cfg(feature = "workflow-expressions")]
+pub mod syntax_tree;
+
 /// What opens a part.
 const PART_OPEN: &str = "{{";
 

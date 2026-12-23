@@ -78,6 +78,9 @@ interface WorkflowNode {
   // other param is refused at save (`secretOutsideSensitiveField`), and so is an expression
   // naming one. A `secret` param holds the reference alone.
   params: Record<string, unknown>;
+  // Each literal expression reader keeps its target through a rename. Preserve the opaque
+  // expression keys when editing nodes and remap target ids when copying a subgraph.
+  expressionBindings?: Record<string, WorkflowNodeId>;
   disabled?: boolean;
   notes?: string;
   // What a failure does is set ON THE NODE THAT FAILED, not in a document-wide settings block. The third

@@ -8948,6 +8948,7 @@ version = "0.0.0"
 dependencies = [
  "base16ct 1.0.0",
  "base64 0.23.1",
+ "blake3",
  "bytes",
  "dugong",
  "ed25519-dalek",
@@ -8956,6 +8957,7 @@ dependencies = [
  "getrandom 0.4.3",
  "icu_casemap",
  "jiff 0.2.38",
+ "jsonata-core",
  "jsonschema",
  "p256 0.14.0",
  "petgraph 0.8.3",

@@ -26,6 +26,7 @@ garde.workspace = true
 icu_casemap.workspace = true
 jiff.workspace = true
 jiff.features = ["serde"]
+jsonata-core = { workspace = true, optional = true }
 jsonschema.workspace = true
 p256.workspace = true
 petgraph.workspace = true
@@ -62,7 +63,9 @@ uuid = { workspace = true, features = ["js"] }
 [features]
 # What other crates' tests build: environment rows, instants spelled out and a WSL place.
 test-support = []
-workflow-check-wasm = ["dep:wasm-bindgen", "workflow-layout"]
+workflow-check-wasm = ["dep:wasm-bindgen", "workflow-expressions", "workflow-layout"]
+# The builder and service parse the same literal node references.
+workflow-expressions = ["dep:jsonata-core"]
 # Both the daemon and the renderer lay out a graph the author left unplaced.
 workflow-layout = ["dep:dugong"]
 

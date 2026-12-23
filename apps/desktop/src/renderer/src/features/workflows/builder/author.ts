@@ -40,7 +40,8 @@ export interface BuilderLocation {
 export interface EditorStart {
   readonly saved: WorkflowDefinitionReadResponse | undefined;
   readonly document: WorkflowDraftDocument;
-  readonly restoredVersion?: number;
+  /** Package locks for unchanged steps come from this version, even after further edits. */
+  readonly restoredVersion?: number | undefined;
   readonly keepDraft?: boolean;
   readonly kinds: WorkflowNodeKindSpec[];
 }

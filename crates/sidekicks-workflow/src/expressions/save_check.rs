@@ -1,15 +1,22 @@
-//! The check a save runs over every expression a document holds: each part must parse, name a node
-//! by a label the document holds, and hold only patterns the evaluator builds, and a command step's
-//! fills must each land where a reference to it expands as one value.
+//! Each saved expression must parse, reference existing nodes, and use supported patterns.
+//! A command step’s fills must each land where a reference to it expands as one value.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 
 use jsonata_core::ast::AstNode;
 use jsonata_core::functions::string::build_regex;
 use jsonata_core::parser::parse;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_contracts::workflow::definition::document::WorkflowNode;
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDocument, WorkflowDocumentHashedBody, WorkflowExpressionBindings, WorkflowNode,
+    WorkflowNodeId, pick_workflow_document_hashed_body,
+};
+use sidekicks_contracts::workflow::definition::expression_template::bindings::{
+    CODE_KIND, NodeReferences, is_item_reader_name, is_literal_param,
+};
+use sidekicks_contracts::workflow::definition::expression_template::param_strings::walk_param_strings;
+use sidekicks_contracts::workflow::definition::expression_template::syntax_tree::find_in_syntax_tree;
 use sidekicks_contracts::workflow::definition::expression_template::{
     TemplateError, TemplatePart, TemplateText, read_template,
 };
@@ -18,10 +25,21 @@ use sidekicks_policy::shell_commands::fills::{CommandLineFills, RefusedFill};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use tokio::task::JoinError;
 
-use crate::expressions::bindings::{is_item_reader_name, reads_a_label};
-use crate::expressions::param_strings::walk_param_strings;
-use crate::expressions::syntax_tree::find_in_syntax_tree;
-use crate::kinds::code::{CODE_KIND, is_literal_param};
+/// The literal references the save found, scoped to their owning nodes.
+#[derive(Default)]
+pub(crate) struct DocumentReferences(HashMap<WorkflowNodeId, WorkflowExpressionBindings>);
+
+impl DocumentReferences {
+    /// The body to hash and store, with bindings only for the expressions still present.
+    pub(crate) fn bind(mut self, document: &WorkflowDocument) -> WorkflowDocumentHashedBody {
+        let mut body = pick_workflow_document_hashed_body(document);
+        body.trigger.expression_bindings = self.0.remove(&body.trigger.id);
+        for node in &mut body.nodes {
+            node.expression_bindings = self.0.remove(&node.id);
+        }
+        body
+    }
+}
 
 /// The expression findings of `trigger` and then `nodes`, in that order, at most one per node and
 /// rule: a template that does not parse or calls a reader as a method, with why its first such
@@ -34,16 +52,26 @@ pub(crate) async fn check_expressions(
     nodes: &[WorkflowNode],
     shell_line_param: impl Fn(&WorkflowNode) -> Option<&'static str>,
     bound: &ShellLineReadingBound,
-) -> Result<Vec<WorkflowDefinitionFinding>, JoinError> {
-    let labels: HashSet<&str> = trigger
+) -> Result<(Vec<WorkflowDefinitionFinding>, DocumentReferences), JoinError> {
+    let labels: HashMap<_, _> = trigger
         .into_iter()
         .chain(nodes)
-        .map(|node| node.name.as_str())
+        .map(|node| (node.name.as_str(), &node.id))
         .collect();
+    let ids: HashSet<_> = trigger
+        .into_iter()
+        .chain(nodes)
+        .map(|node| &node.id)
+        .collect();
+    let mut references = DocumentReferences::default();
     let mut findings = Vec::new();
     for node in trigger.into_iter().chain(nodes) {
         let mut check = NodeExpressions::default();
         check.read_params(node, shell_line_param(node), &labels);
+        if let Some(bindings) = check.references.into_bindings() {
+            check.names_an_unknown_node |= bindings.as_map().values().any(|id| !ids.contains(id));
+            references.0.insert(node.id.clone(), bindings);
+        }
         let node_ids = || vec![node.id.clone()];
         if let Some(reason) = check.unparsable_reason {
             findings.push(WorkflowDefinitionFinding::ExpressionUnparsable {
@@ -71,7 +99,7 @@ pub(crate) async fn check_expressions(
             });
         }
     }
-    Ok(findings)
+    Ok((findings, references))
 }
 
 /// The reason a reader called as a method is refused: the spellings that read a node instead.
@@ -83,6 +111,7 @@ const METHOD_CALL_REASON: &str = "A node is read as $all('<label>'), $first('<la
 /// does not parse, and its command line's fills.
 #[derive(Default)]
 struct NodeExpressions {
+    references: NodeReferences,
     unparsable_reason: Option<String>,
     names_an_unknown_node: bool,
     holds_an_unbuilt_pattern: bool,
@@ -96,7 +125,7 @@ impl NodeExpressions {
         &mut self,
         node: &WorkflowNode,
         line_param: Option<&str>,
-        labels: &HashSet<&str>,
+        labels: &HashMap<&str, &WorkflowNodeId>,
     ) {
         let Ok(()) = walk_param_strings(&node.params, |path, text| {
             if node.kind.0.as_str() == CODE_KIND && is_literal_param(&path.param) {
@@ -107,7 +136,11 @@ impl NodeExpressions {
                 Ok(TemplateText::Expression(template)) => {
                     for part in template.parts() {
                         if let TemplatePart::Expression(expression) = part {
-                            self.read_expression(expression, labels);
+                            self.read_expression(
+                                expression,
+                                node.expression_bindings.as_ref(),
+                                labels,
+                            );
                         }
                     }
                     if path.segments.is_empty() && line_param == Some(path.param.as_str()) {
@@ -128,26 +161,30 @@ impl NodeExpressions {
     }
 
     /// Parses one part once and notes each rule it breaks.
-    fn read_expression(&mut self, expression: &str, labels: &HashSet<&str>) {
-        let tree = match parse(expression) {
+    fn read_expression(
+        &mut self,
+        expression: &str,
+        previous: Option<&WorkflowExpressionBindings>,
+        labels: &HashMap<&str, &WorkflowNodeId>,
+    ) {
+        let mut tree = match parse(expression) {
             Ok(tree) => tree,
             Err(error) => {
                 self.note_unparsable(|| format!("An expression does not parse: {error}"));
                 return;
             }
         };
-        if find_in_syntax_tree(&tree, &mut |node| {
+        if find_in_syntax_tree(&mut tree, &mut |node| {
             is_method_call_spelling(node).then_some(())
         })
         .is_some()
         {
             self.note_unparsable(|| METHOD_CALL_REASON.to_owned());
         }
-        self.names_an_unknown_node |= find_in_syntax_tree(&tree, &mut |node| {
-            labeled_node(node).filter(|label| !labels.contains(label))
-        })
-        .is_some();
-        self.holds_an_unbuilt_pattern |= find_in_syntax_tree(&tree, &mut |node| {
+        self.names_an_unknown_node |= !self
+            .references
+            .bind(expression, &mut tree, previous, labels);
+        self.holds_an_unbuilt_pattern |= find_in_syntax_tree(&mut tree, &mut |node| {
             let AstNode::Regex { pattern, flags } = node else {
                 return None;
             };
@@ -171,22 +208,6 @@ fn is_method_call_spelling(node: &AstNode) -> bool {
     } else {
         is_item_reader_name(name)
     }
-}
-
-/// The label a label reader's call names as a string, as `$all('Fetch')` names `Fetch`; a label
-/// computed at run time is left to evaluation.
-fn labeled_node(node: &AstNode) -> Option<&str> {
-    if let AstNode::Function {
-        name,
-        args,
-        is_builtin: true,
-    } = node
-        && reads_a_label(name)
-        && let Some(AstNode::String(label)) = args.first()
-    {
-        return Some(label.as_str());
-    }
-    None
 }
 
 /// The first of `fills` the save's reading refuses, read inside `bound`.

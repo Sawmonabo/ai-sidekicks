@@ -141,14 +141,14 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
   }
   const usingCopy = copy !== undefined && choice !== "draft" && choice !== "saved";
   const source = usingCopy && pinned.read.kind === "read" ? pinned.read : undefined;
-  const target = choice === "saved" ? saved?.document : (held?.document ?? saved?.document);
-  const document = source?.document ?? target ?? blankWorkflow();
+  const draft = choice === "saved" ? undefined : held;
+  const document = source?.document ?? draft?.document ?? saved?.document ?? blankWorkflow();
   const next: EditorStart = {
     saved,
     document: withLayout(document, kinds),
     kinds,
     keepDraft: choice !== undefined || usingCopy,
-    ...(source === undefined ? {} : { restoredVersion: source.versionNumber }),
+    restoredVersion: source?.versionNumber ?? draft?.restoredVersionNumber,
   };
   if (copy !== undefined && source !== undefined && saved !== undefined) {
     const step = copy.steps.find((step) => step.nodeId === source.document.trigger.id);

@@ -54,6 +54,20 @@ export function isWorkflowCheckModuleProvided(): boolean {
   return isProvided;
 }
 
+/** Bind literal node readers to ids in owner order. A node without references returns null. */
+export function workflowExpressionBindings(
+  owners: readonly Pick<WorkflowNode, "kind" | "params" | "expressionBindings">[],
+  nodes: readonly Pick<WorkflowNode, "name" | "id">[],
+): (NonNullable<WorkflowNode["expressionBindings"]> | null)[] {
+  const input = [
+    owners.map(({ kind, params, expressionBindings }) => [kind, params, expressionBindings]),
+    nodes.map(({ name, id }) => [name, id]),
+  ];
+  return JSON.parse(
+    callModule(() => workflowCheckModule.workflow_expression_bindings_json(JSON.stringify(input))),
+  ) as (NonNullable<WorkflowNode["expressionBindings"]> | null)[];
+}
+
 /** Whether two nodes have the same settings for reusing a step's data in a partial run. */
 export function hasSameWorkflowExecution(
   before: WorkflowTriggerNode,

@@ -12,6 +12,7 @@ import {
 } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { WorkflowDraftUpdateRequest } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type {
   WorkflowDraftDocument,
   WorkflowNodeId,
@@ -30,6 +31,7 @@ import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { BuilderLocation, EditorStart } from "../author.js";
 import {
+  bindReferences,
   blankWorkflow,
   findingWords,
   graphInput,
@@ -98,9 +100,7 @@ interface SelectionChange {
   readonly selected: boolean;
 }
 
-interface Revision {
-  readonly document: WorkflowDraftDocument;
-  readonly restoredVersion?: number | undefined;
+interface Revision extends Pick<EditorStart, "document" | "restoredVersion"> {
   readonly group?: string | undefined;
 }
 interface History {
@@ -119,10 +119,13 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     definitionId,
   } = location;
   const announce = useAnnounce();
-  const [initial] = useState(() => localDraft(start.document, start.saved));
+  const [initial] = useState<Revision>(() => ({
+    document: localDraft(start.document, start.saved),
+    restoredVersion: start.restoredVersion,
+  }));
   const [history, setHistory] = useState<History>(() => ({
     past: [],
-    current: { document: initial, restoredVersion: start.restoredVersion },
+    current: initial,
     future: [],
   }));
   const { past, current, future } = history;
@@ -206,17 +209,16 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   );
   const unsaved =
     unfinished.size > 0 ? "Finish editing the incomplete fields before saving." : changes;
-  const status = useLatestRef({ saving, unsaved, draftFailure, saved, document: draft });
+  const status = useLatestRef({
+    saving,
+    unsaved,
+    draftFailure,
+    saved,
+    revision: { ...current, document: draft },
+  });
   useEffect(() => {
     if (start.keepDraft && start.saved !== undefined) {
-      writer.schedule(
-        {
-          definitionId: start.saved.id,
-          basedOnVersionNumber: start.saved.versionNumber,
-          document: initial,
-        },
-        false,
-      );
+      writer.schedule(draftRequest(start.saved, initial), false);
     }
   }, [initial, start.keepDraft, start.saved, writer]);
   useEffect(
@@ -245,18 +247,9 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
                 resolve(choice === "saved");
                 return;
               }
-              const { saved, document, draftFailure } = status.current;
+              const { saved, revision, draftFailure } = status.current;
               if (draftFailure !== undefined) {
-                writer.schedule(
-                  saved === undefined
-                    ? { document }
-                    : {
-                        definitionId: saved.id,
-                        basedOnVersionNumber: saved.versionNumber,
-                        document,
-                      },
-                  true,
-                );
+                writer.schedule(draftRequest(saved, revision), true);
               }
               void writer.flush().then((kept) => {
                 setLeave(undefined);
@@ -294,12 +287,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       if (nodes.size !== selection.nodes.size || edges.size !== selection.edges.size)
         setSelection({ nodes, edges });
     }
-    writer.schedule(
-      saved === undefined
-        ? { document: doc }
-        : { definitionId: saved.id, basedOnVersionNumber: saved.versionNumber, document: doc },
-      doc.layout !== document.layout,
-    );
+    writer.schedule(draftRequest(saved, next.current), doc.layout !== document.layout);
     if (announcement !== undefined) announce(announcement);
   }
   function commit(revision: Revision, announcement?: string): void {
@@ -315,12 +303,12 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   }
   function change(next: WorkflowDraftDocument, announcement?: string, group?: string): void {
     if (next === document) return;
-    const local = localDraft(next, saved);
+    const local = localDraft(bindReferences(next, document), saved);
     if (group === "viewport") {
       apply({ ...history, current: { ...current, document: local } });
       return;
     }
-    commit({ document: local, group }, announcement);
+    commit({ ...current, document: local, group }, announcement);
   }
   async function pin(nodeId: WorkflowNodeId, items: WorkflowPinnedItem[] | null): Promise<boolean> {
     if (saving) return false;
@@ -542,6 +530,19 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       const { pinData: _pins, ...body } = doc;
       commit({ document: body, restoredVersion: version }, `Loaded version ${version}`);
     },
+  };
+}
+
+function draftRequest(
+  saved: WorkflowDefinitionReadResponse | undefined,
+  { document, restoredVersion }: Revision,
+): WorkflowDraftUpdateRequest {
+  if (saved === undefined) return { document };
+  return {
+    definitionId: saved.id,
+    basedOnVersionNumber: saved.versionNumber,
+    ...(restoredVersion === undefined ? {} : { restoredVersionNumber: restoredVersion }),
+    document,
   };
 }
 

@@ -21,7 +21,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentSchemaVersion, WorkflowName,
-    WorkflowVersionId, pick_workflow_document_hashed_body,
+    WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::definition::layout::WorkflowLayoutError;
@@ -51,6 +51,7 @@ use crate::definitions::store::settings::{canvas_json, stored_pin_data_json};
 use crate::definitions::stored_document::parse_stored_pin_data;
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
+use crate::expressions::save_check::DocumentReferences;
 use crate::kinds::NodeKindTable;
 use crate::kinds::code::Program;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
@@ -301,16 +302,17 @@ impl WorkflowDefinitionStore {
     ) -> Result<WorkflowDefinitionCreateResponse, WorkflowDefinitionStoreError> {
         let document = &request.document;
         let WorkflowCreateOrigin::Duplicate { copied_version_id } = request.origin else {
-            self.refuse_findings(
-                &document.name,
-                Some(&document.trigger),
-                &document.nodes,
-                &document.edges,
-                document.pin_data.as_ref(),
-                None,
-            )
-            .await?;
-            let hash = hash_workflow_body(&pick_workflow_document_hashed_body(document))?;
+            let references = self
+                .refuse_findings(
+                    &document.name,
+                    Some(&document.trigger),
+                    &document.nodes,
+                    &document.edges,
+                    document.pin_data.as_ref(),
+                    None,
+                )
+                .await?;
+            let hash = hash_workflow_body(&references.bind(document))?;
             let first_version = FirstVersion {
                 name: &document.name,
                 hash: &hash,
@@ -329,16 +331,16 @@ impl WorkflowDefinitionStore {
                 .ok_or_else(|| name_taken().into());
         };
         // The free copy name read stands for the name check before the write.
-        refuse_unless_empty(
-            self.document_findings(
+        let (findings, references) = self
+            .document_findings(
                 Some(&document.trigger),
                 &document.nodes,
                 &document.edges,
                 document.pin_data.as_ref(),
             )
-            .await?,
-        )?;
-        let mut hashed_body = pick_workflow_document_hashed_body(document);
+            .await?;
+        refuse_unless_empty(findings)?;
+        let mut hashed_body = references.bind(document);
         let (previous, source_provider) = self
             .pool
             .read(ReadLength::Short, move |connection| {
@@ -400,16 +402,17 @@ impl WorkflowDefinitionStore {
         author: &WorkflowSaveAuthor,
     ) -> Result<WorkflowDefinitionUpdateResponse, WorkflowDefinitionStoreError> {
         let document = &request.document;
-        self.refuse_findings(
-            &document.name,
-            Some(&document.trigger),
-            &document.nodes,
-            &document.edges,
-            document.pin_data.as_ref(),
-            Some(request.definition_id),
-        )
-        .await?;
-        self.write_update(request, author).await
+        let references = self
+            .refuse_findings(
+                &document.name,
+                Some(&document.trigger),
+                &document.nodes,
+                &document.edges,
+                document.pin_data.as_ref(),
+                Some(request.definition_id),
+            )
+            .await?;
+        self.write_update(request, author, references).await
     }
 
     // The save's one write, which checks the name and the expected version again inside it, so a
@@ -418,13 +421,14 @@ impl WorkflowDefinitionStore {
         &self,
         request: &WorkflowDefinitionUpdateRequest,
         author: &WorkflowSaveAuthor,
+        references: DocumentReferences,
     ) -> Result<WorkflowDefinitionUpdateResponse, WorkflowDefinitionStoreError> {
         let definition_id = request.definition_id;
         let document = &request.document;
         let WorkflowDocumentHash {
             canonical_body,
             content_hash,
-        } = hash_workflow_body(&pick_workflow_document_hashed_body(document))?;
+        } = hash_workflow_body(&references.bind(document))?;
         let retry_packages = request.builder_save == Some(WorkflowBuilderSave::RetryPackages);
         let restored = request.restored_version_number.filter(|_| !retry_packages);
         let locks = if retry_packages

@@ -6,15 +6,23 @@
 //! keep their Rust names: the page calls them only through its loader, which reads their JSON.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 
+use jsonata_core::parser::parse;
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::wire::record::JsonRecord;
 use crate::workflow::definition::content_hash::hash_canonical_json;
 use crate::workflow::definition::document::{
-    WorkflowNode, WorkflowNodeOnError, WorkflowTriggerNode,
+    WorkflowExpressionBindings, WorkflowNode, WorkflowNodeId, WorkflowNodeKindId,
+    WorkflowNodeOnError, WorkflowTriggerNode,
 };
+use crate::workflow::definition::expression_template::bindings::{
+    CODE_KIND, NodeReferences, is_literal_param,
+};
+use crate::workflow::definition::expression_template::param_strings::walk_param_strings;
+use crate::workflow::definition::expression_template::{TemplatePart, TemplateText, read_template};
 use crate::workflow::definition::layout::{WorkflowDrawing, node_box_size};
 use crate::workflow::definition::params::{
     WorkflowConditionCheckInput, WorkflowNodeParamsCheckInput, check_workflow_node_params,
@@ -26,6 +34,45 @@ use crate::workflow::definition::refusals::{
 };
 use crate::workflow::definition::versions::{WorkflowVersionNode, run_members};
 use crate::workflow::kind::WorkflowNodeKindSpec;
+
+/// Indexes the literal node references in the edited parameters. Incomplete expressions stay
+/// editable and are reported by the save check. Fails if the inputs do not read.
+#[wasm_bindgen]
+pub fn workflow_expression_bindings_json(input: &str) -> Result<String, JsError> {
+    type Owner = (
+        WorkflowNodeKindId,
+        JsonRecord,
+        Option<WorkflowExpressionBindings>,
+    );
+    let (owners, names): (Vec<Owner>, Vec<(String, WorkflowNodeId)>) = serde_json::from_str(input)?;
+    let labels = names
+        .iter()
+        .map(|(label, id)| (label.as_str(), id))
+        .collect::<HashMap<_, _>>();
+    let bindings = owners
+        .into_iter()
+        .map(|(kind, params, previous)| {
+            let mut references = NodeReferences::default();
+            let Ok(()) = walk_param_strings(&params, |path, text| {
+                if kind.0.as_str() == CODE_KIND && is_literal_param(&path.param) {
+                    return Ok(());
+                }
+                if let Ok(TemplateText::Expression(template)) = read_template(text) {
+                    for part in template.parts() {
+                        if let TemplatePart::Expression(expression) = part
+                            && let Ok(mut tree) = parse(expression)
+                        {
+                            references.bind(expression, &mut tree, previous.as_ref(), &labels);
+                        }
+                    }
+                }
+                Ok::<(), Infallible>(())
+            });
+            references.into_bindings()
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::to_string(&bindings)?)
+}
 
 /// Compares two nodes by the partial run's rules, including any declared trigger inputs.
 #[wasm_bindgen]

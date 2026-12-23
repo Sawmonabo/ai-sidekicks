@@ -3,13 +3,13 @@
 
 use std::fmt;
 
+use crate::wire::record::JsonRecord;
+use crate::workflow::kind::{WorkflowLeafParamSpec, WorkflowParamSpec};
 use serde_json::Value;
-use sidekicks_contracts::wire::record::JsonRecord;
-use sidekicks_contracts::workflow::kind::{WorkflowLeafParamSpec, WorkflowParamSpec};
 
 /// One step in a param's value: a member of an object or an entry of an array.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ParamPathSegment {
+pub enum ParamPathSegment {
     /// The member of this name.
     Key(String),
     /// The entry at this index.
@@ -18,16 +18,16 @@ pub(crate) enum ParamPathSegment {
 
 /// Where a string sits in a node's params: the param, then each member or entry below it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParamPath {
+pub struct ParamPath {
     /// The param's name.
-    pub(crate) param: String,
+    pub param: String,
     /// Each member or entry below the param, outermost first.
-    pub(crate) segments: Vec<ParamPathSegment>,
+    pub segments: Vec<ParamPathSegment>,
 }
 
 impl ParamPath {
     /// Finds the declared leaf at this exact path, including fields in repeated collections.
-    pub(crate) fn leaf<'spec>(
+    pub fn leaf<'spec>(
         &self,
         specs: &'spec [WorkflowParamSpec],
     ) -> Option<&'spec WorkflowLeafParamSpec> {
@@ -83,7 +83,7 @@ impl fmt::Display for ParamPath {
 /// Visits every string `params` hold, in arrays and objects too, with its path, params in name
 /// order and each value depth first in its own order. Stops at, and fails with, the first failure
 /// `visit` answers.
-pub(crate) fn walk_param_strings<Failure>(
+pub fn walk_param_strings<Failure>(
     params: &JsonRecord,
     mut visit: impl FnMut(&ParamPath, &str) -> Result<(), Failure>,
 ) -> Result<(), Failure> {

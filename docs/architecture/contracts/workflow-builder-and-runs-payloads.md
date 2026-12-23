@@ -5,19 +5,18 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ```ts
 // ---- The builder, the catalog and the runs surface ----
 
-// WorkflowDefinitionUpdate — workflow.definition.update. A save writes a NEW IMMUTABLE VERSION and
-// never mutates an existing one, so this operation mints a version rather than editing bytes. It is
-// optimistic on the version the author loaded: a stale expectation is refused with
-// `workflow.version.stale`, never silently rebased onto a version the author never saw. Save,
-// Restore and the `/workflow schedule` verb all ride it. The response names the new version of the
-// definition the request addressed; a document identical to the latest version mints none, and the
-// response names that latest version.
+// workflow.definition.update checks the expected version and refuses a stale save. A change
+// to the document body or the package locks creates a new immutable version. An unchanged
+// save returns the current version. Other clients can supply a complete replacement pin map.
 interface WorkflowDefinitionUpdateRequest {
   definitionId: WorkflowDefinitionId;
   expectedVersionNumber: number;
   document: WorkflowDocument;
-  // Present on a Restore: the older version the document repeats, whose package locks the new version
-  // keeps, so a restored version installs the packages it ran with.
+  // A draft save merges local pins and consumes the draft. A package retry must match the
+  // saved document body and leaves the draft, pins and layout alone.
+  builderSave?: "draft" | "retryPackages";
+  // A restored draft keeps this source version through further edits. Unchanged Code steps reuse
+  // that version's package locks.
   restoredVersionNumber?: number;
 }
 interface WorkflowDefinitionUpdateResponse {
@@ -25,6 +24,8 @@ interface WorkflowDefinitionUpdateResponse {
   versionNumber: number;
   workflowVersionId: string;
   contentHash: string;
+  pinData: Record<string, WorkflowPinnedItem[]>;
+  packageWarnings: WorkflowCodePackageWarning[];
   createdAt: string;
 }
 
@@ -519,13 +520,14 @@ interface WorkflowPinDataUpdateResponse {
 // saved workflow, keyed by its definition id, and one for a new workflow, which names no
 // definition; the Builder's address names the workflow and carries no draft, so a reload of
 // `#/workflows/builder/<definitionId>` or `#/workflows/builder` reads its own draft back. A draft
-// of a saved workflow names the version it was opened from, and `basedOnVersionNumber` never
-// appears without `definitionId`. The whole document replaces the one held, and it may not have its
-// trigger yet; saving the version clears the draft.
+// of a saved workflow names the version it was opened from. After Restore it also keeps the
+// version that supplies package locks for unchanged Code steps. Each update replaces the whole
+// draft, which may still lack a trigger. Saving the draft clears it.
 type WorkflowDraftUpdateRequest =
   | {
       definitionId: WorkflowDefinitionId;
       basedOnVersionNumber?: number;
+      restoredVersionNumber?: number;
       document: WorkflowDraftDocument;
     }
   // The new workflow's draft names no definition, and so no version.

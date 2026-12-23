@@ -223,7 +223,7 @@ impl WorkflowTools {
             )
             .await
         {
-            Ok(()) => Ok("Valid: a save would accept this document.".to_owned()),
+            Ok(_) => Ok("Valid: a save would accept this document.".to_owned()),
             Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings })) => {
                 Ok(describe_findings(
                     &findings

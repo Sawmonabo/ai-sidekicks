@@ -18,7 +18,7 @@ use super::params::check_node_params;
 use super::{WorkflowDefinitionStore, WorkflowDefinitionStoreError};
 use crate::definitions::errors::{DefinitionRefusal, name_taken_finding, refuse_unless_empty};
 use crate::definitions::library::WorkflowLibrary;
-use crate::expressions::save_check::check_expressions;
+use crate::expressions::save_check::{DocumentReferences, check_expressions};
 
 impl WorkflowDefinitionStore {
     /// Checks a document as a save does, without writing or resolving packages. Pass the
@@ -31,8 +31,9 @@ impl WorkflowDefinitionStore {
         edges: &[WorkflowEdge],
         pins: Option<&Record<String, Vec<WorkflowPinnedItem>>>,
         saved_definition_id: Option<WorkflowDefinitionId>,
-    ) -> Result<(), WorkflowDefinitionStoreError> {
-        let mut findings = self.document_findings(trigger, nodes, edges, pins).await?;
+    ) -> Result<DocumentReferences, WorkflowDefinitionStoreError> {
+        let (mut findings, references) =
+            self.document_findings(trigger, nodes, edges, pins).await?;
         let name = name.as_str().to_owned();
         let is_name_held = self
             .pool
@@ -47,7 +48,8 @@ impl WorkflowDefinitionStore {
         if is_name_held {
             findings.push(name_taken_finding());
         }
-        refuse_unless_empty(findings)
+        refuse_unless_empty(findings)?;
+        Ok(references)
     }
 
     /// Check the graph, pins, parameters and expressions against the configured kinds. An
@@ -58,7 +60,8 @@ impl WorkflowDefinitionStore {
         nodes: &[WorkflowNode],
         edges: &[WorkflowEdge],
         pins: Option<&Record<String, Vec<WorkflowPinnedItem>>>,
-    ) -> Result<Vec<WorkflowDefinitionFinding>, WorkflowDefinitionStoreError> {
+    ) -> Result<(Vec<WorkflowDefinitionFinding>, DocumentReferences), WorkflowDefinitionStoreError>
+    {
         let trigger = trigger.map(WorkflowNode::from);
         let mut node_handles = HashMap::new();
         let mut shell_line_params = HashMap::new();
@@ -118,15 +121,14 @@ impl WorkflowDefinitionStore {
             }
         }
         findings.extend(param_findings);
-        findings.extend(
-            check_expressions(
-                trigger.as_ref(),
-                nodes,
-                |node| shell_line_params.get(&node.id).copied(),
-                &self.shell_line_bound,
-            )
-            .await?,
-        );
-        Ok(findings)
+        let (expression_findings, references) = check_expressions(
+            trigger.as_ref(),
+            nodes,
+            |node| shell_line_params.get(&node.id).copied(),
+            &self.shell_line_bound,
+        )
+        .await?;
+        findings.extend(expression_findings);
+        Ok((findings, references))
     }
 }

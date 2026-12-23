@@ -38,6 +38,11 @@ interface WorkflowDefinitionCreateRequest {
   origin: WorkflowCreateOrigin;
 }
 
+interface WorkflowCodePackageWarning {
+  nodeId: WorkflowNodeId;
+  detail: string;
+}
+
 interface WorkflowDefinitionCreateResponse {
   definitionId: WorkflowDefinitionId;
   versionNumber: number;
@@ -46,6 +51,7 @@ interface WorkflowDefinitionCreateResponse {
   // The opaque server-minted reference to the just-authored version — the exact value
   // workflow.run.start accepts as `workflowVersionId`, so an author can start what it
   // just created without a follow-up read.
+  packageWarnings: WorkflowCodePackageWarning[];
   workflowVersionId: string;
   createdAt: string;
 }
@@ -61,6 +67,7 @@ interface WorkflowDefinitionReadResponse {
   versionNumber: number;
   // The opaque server-minted reference to the returned version — the exact value
   // workflow.run.start accepts as `workflowVersionId`.
+  packageWarnings: WorkflowCodePackageWarning[];
   workflowVersionId: string;
   contentHash: string;
   document: WorkflowDocument;
@@ -154,6 +161,7 @@ interface WorkflowVersionReadResponse {
   // The opaque server-minted reference to THIS version — the exact value
   // workflow.run.start accepts as `workflowVersionId`; see the constructibility
   // note there.
+  packageWarnings: WorkflowCodePackageWarning[];
   workflowVersionId: string;
   contentHash: string;
   // The canonical body itself, without which nothing could reproduce the canonical bytes or their
