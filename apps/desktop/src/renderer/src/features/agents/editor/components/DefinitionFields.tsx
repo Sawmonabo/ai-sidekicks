@@ -1,9 +1,12 @@
 import { AGENT_ACCENT_HUES, type AgentMemoryScope } from "@ai-sidekicks/contracts/agent/definition";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { MarkdownField } from "#renderer/components/Markdown/MarkdownField.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { ProjectScope } from "#renderer/registries/screens/ProjectScope.js";
+import { useCodeSpanReader } from "#renderer/services/highlight/hooks/useCodeSpanReader.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { CATALOG_ICONS } from "#renderer/styles/catalog-icons.js";
 import { formatHueWheelTokenName, tokenReference } from "#renderer/styles/tokens.js";
@@ -28,9 +31,11 @@ export function DefinitionFields(props: {
 }): React.JSX.Element {
   const { draft, change, frameStore } = props;
   const count = estimatedTokens(draft.instructions);
+  const clock = useClock();
+  const codeSpanReader = useCodeSpanReader();
   function textField(
     label: string,
-    key: "name" | "description" | "instructions" | "goal" | "turnCap",
+    key: "name" | "description" | "goal" | "turnCap",
   ): React.JSX.Element {
     const value = draft[key] ?? "";
     const onChange = (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>): void => {
@@ -42,10 +47,10 @@ export function DefinitionFields(props: {
         <strong>{label}</strong>
         {change === undefined ? (
           <span className="meridian-agent-value">{value || "None"}</span>
-        ) : key === "instructions" || key === "goal" ? (
+        ) : key === "goal" ? (
           <TextBox
             className="meridian-form__input meridian-agent-text"
-            rows={key === "instructions" ? 5 : 2}
+            rows={2}
             maxRows={24}
             value={value}
             onChange={onChange}
@@ -138,7 +143,23 @@ export function DefinitionFields(props: {
         )}
       </div>
       <div className="meridian-agent-stack">
-        {textField("Instructions", "instructions")}
+        <MarkdownField
+          heading={<strong>Instructions</strong>}
+          text={draft.instructions}
+          clock={clock}
+          codeSpanReader={codeSpanReader}
+        >
+          {change && (
+            <TextBox
+              aria-label="Instructions"
+              className="meridian-form__input meridian-agent-text"
+              rows={5}
+              maxRows={24}
+              value={draft.instructions}
+              onChange={(event) => change({ instructions: event.currentTarget.value })}
+            />
+          )}
+        </MarkdownField>
         <span className="meridian-agent-note">≈ {quantity(count, "token")}</span>
       </div>
       {textField("Goal", "goal")}

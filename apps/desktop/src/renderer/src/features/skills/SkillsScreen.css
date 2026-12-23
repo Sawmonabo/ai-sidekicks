@@ -31,7 +31,8 @@
   padding: var(--meridian-space-5) var(--meridian-space-5) var(--meridian-space-8);
 }
 
-.meridian-skills-scroll p {
+.meridian-skills-editor > p,
+.meridian-skills-body > p {
   margin: 0;
 }
 .meridian-skills-scroll h2 {
@@ -217,6 +218,7 @@
   max-inline-size: 100%;
 }
 .meridian-skills-editor input {
+  box-sizing: border-box;
   inline-size: 100%;
 }
 .meridian-skills-files strong {

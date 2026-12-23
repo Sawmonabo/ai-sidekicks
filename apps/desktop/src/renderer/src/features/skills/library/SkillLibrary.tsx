@@ -1,4 +1,5 @@
 import { useMemo, useRef } from "react";
+import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -45,8 +46,8 @@ export function SkillLibrary(props: {
   const count = state.status === "served" ? state.skills.length : undefined;
   const matches = useMemo(() => {
     if (state.status !== "served") return [];
-    const needle = query.toLowerCase();
-    const contains = (text: string): boolean => text.toLowerCase().includes(needle);
+    const needle = foldName(query.trim());
+    const contains = (text: string): boolean => foldName(text).includes(needle);
     return state.skills
       .filter(
         (skill) =>

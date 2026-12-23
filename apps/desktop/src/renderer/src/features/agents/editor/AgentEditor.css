@@ -19,7 +19,7 @@
   margin-inline: auto;
   gap: var(--meridian-space-5);
 }
-.meridian-agent-fields code {
+.meridian-agent-fields > code {
   font-family: var(--meridian-font-mono);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);

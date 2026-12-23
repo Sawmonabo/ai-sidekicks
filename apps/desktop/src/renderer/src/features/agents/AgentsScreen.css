@@ -8,11 +8,8 @@
   overflow-wrap: anywhere;
   container: agents / inline-size;
 }
-.meridian-agents h2,
-.meridian-agents p {
-  margin: 0;
-}
 .meridian-agents h2 {
+  margin: 0;
   font-size: var(--meridian-text-md);
   font-weight: 600;
 }

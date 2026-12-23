@@ -77,16 +77,19 @@
   content: attr(data-language);
 }
 
-.meridian-code-block__copy {
-  opacity: 0;
-  transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
-  pointer-events: none;
+@media (hover: hover) and (pointer: fine) {
+  :root:not([data-screen-reader-mode])
+    .meridian-code-block:not(:hover, :focus-within)
+    .meridian-code-block__copy {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
-.meridian-code-block:hover .meridian-code-block__copy,
-.meridian-code-block:focus-within .meridian-code-block__copy {
-  opacity: 1;
-  pointer-events: auto;
+@media (prefers-reduced-motion: no-preference) {
+  .meridian-code-block__copy {
+    transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+  }
 }
 
 /* Code wraps at the column's edge, every character on screen, and never scrolls sideways. */

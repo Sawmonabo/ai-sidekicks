@@ -19,7 +19,7 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import { createChildRunLinks } from "#renderer/services/daemon/child-run-links.js";
 import { initializedStore } from "#test/helpers/session/store/fixtures.js";
 import { eventOfKind } from "#test/helpers/session/events.js";
-import { REJECTING_AGENTS_PANE_CALLS, unscriptedBridge } from "./reads.test-support.js";
+import { unscriptedBridge } from "./reads.test-support.js";
 
 const SESSION_ID = "019b7b30-0280-7c3d-8110-cca0117a0160" as SessionId;
 const LEAD_ID = "019b7b30-0280-7c3d-8110-cca0117a0161";
@@ -78,7 +78,14 @@ function startedChildRunLinks(
     unscriptedBridge("agent-child-run-links-signal").bridge,
     sessionStore,
     clock,
-    REJECTING_AGENTS_PANE_CALLS.readChildRunLinks,
+    // A refused read schedules its own retry, independent of the event being tested.
+    () =>
+      Promise.resolve({
+        children: [],
+        counts: { live: 0, total: 0, waiting: 0 },
+        interruptedTurns: [],
+        rejectedCreates: [],
+      }),
   );
   read.start();
   return read;

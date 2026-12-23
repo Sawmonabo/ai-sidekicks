@@ -50,6 +50,7 @@ describe("the Sidekicks pane's list view", () => {
     expect(screen.getByText("worker").getAttribute("title")).toBe("Euler");
     fireEvent.click(screen.getByText("worker"));
     expect(requests).toEqual([
+      { method: "agent.definition.list", params: {} },
       { method: "transcript.childRun.expand", params: { runId: WORKER_HELPER.childRunId } },
     ]);
   });
@@ -73,19 +74,18 @@ describe("the Sidekicks pane's list view", () => {
 async function renderPane(calls: AgentsPaneCalls) {
   const clock = new ManualClock(0);
   const sessionStore = initializedStore("session-sidekicks-pane");
-  const { bridge, calls: requests } = bridgeAnswering(
-    (call, passThrough) =>
-      call.method === "transcript.childRun.expand"
-        ? Promise.resolve({
-            runId: WORKER_HELPER.childRunId,
-            parentRunId: DOCS_RUN_ID,
-            state: WORKER_HELPER.state,
-            entries: [],
-            hasMore: false,
-          })
-        : passThrough(),
-    unscriptedScenario("sidekicks-pane"),
-  );
+  const { bridge, calls: requests } = bridgeAnswering((call, passThrough) => {
+    if (call.method === "agent.definition.list") return Promise.resolve({ definitions: [] });
+    return call.method === "transcript.childRun.expand"
+      ? Promise.resolve({
+          runId: WORKER_HELPER.childRunId,
+          parentRunId: DOCS_RUN_ID,
+          state: WORKER_HELPER.state,
+          entries: [],
+          hasMore: false,
+        })
+      : passThrough();
+  }, unscriptedScenario("sidekicks-pane"));
   const rendered = render(
     <PlatformBridgeProvider bridge={bridge} clock={clock}>
       <LiveAnnouncerProvider clock={clock}>

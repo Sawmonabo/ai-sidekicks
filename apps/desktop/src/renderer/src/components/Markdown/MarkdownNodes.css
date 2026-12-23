@@ -5,6 +5,10 @@
   min-width: 0;
 }
 
+.meridian-markdown__source {
+  white-space: pre-wrap;
+}
+
 /*
  * One measure: the transcript's reading column, applied where a body is prose. A code block and
  * a table opt out below, because their width is their own.

@@ -27,10 +27,6 @@
   user-select: none;
 }
 
-.meridian-plan-document__source {
-  white-space: pre-wrap;
-}
-
 .meridian-plan-document__footer {
   margin-top: var(--meridian-space-3);
   color: var(--meridian-text-muted);
