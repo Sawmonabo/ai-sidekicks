@@ -371,6 +371,7 @@ function startApplication(): void {
       // window; the supervisor forks it again after it exits.
       const helperProcess = new ClientHelperProcess({
         start: () => startClientHelper(isolatedService),
+        isPackaged: app.isPackaged,
         presentsToken: isTokenPresented(),
         answerPageRequest: (request) => previewPages.answer(request),
         answerFilePathAsk: (window, ask) =>

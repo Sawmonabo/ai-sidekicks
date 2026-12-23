@@ -206,6 +206,7 @@ export async function linkOver(
   const { DaemonLink } = await import("../services/daemon/link/status.js");
   const helperProcess: ClientHelperProcess = new ClientHelperProcess({
     start: daemon.start,
+    isPackaged: false,
     presentsToken: true,
     answerPageRequest: () =>
       Promise.reject(new Error("The scripted daemon sends no page requests.")),

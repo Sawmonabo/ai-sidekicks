@@ -151,6 +151,7 @@ export type MainToClientHelperMessage =
 export type ClientHelperToMainMessage =
   | PageHostAsk
   | ClientHelperFacts
+  | { readonly kind: "helper.loadFailed"; readonly detail: string }
   | ClientHelperAnswer
   | ClientHelperServiceAnswer
   | { readonly kind: "link.connected"; readonly initializeResponse: ConnectionInitializeResponse }

@@ -43,6 +43,7 @@ import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { signalWords } from "#shared/signal-words.js";
 import {
+  ClientAddonLoadError,
   DaemonRefusal,
   ServiceAskFailed,
   type ClientHelperConnectOutcome,
@@ -430,7 +431,10 @@ export class DaemonSupervisor implements ClientHelperListener {
     try {
       initializeResponse = await this.#connectOrStart();
     } catch (failure) {
-      await Promise.all([this.#readCannotStart(), this.#readWhileSignedOut()]);
+      // Both reads need the native client too. A broken installation needs one clear error.
+      if (!(failure instanceof ClientAddonLoadError)) {
+        await Promise.all([this.#readCannotStart(), this.#readWhileSignedOut()]);
+      }
       this.#startFailed(failure);
       return;
     }
@@ -751,13 +755,14 @@ export class DaemonSupervisor implements ClientHelperListener {
     });
     // Saved sessions the service could not repair need the person to act before retrying.
     if (
+      failure instanceof ClientAddonLoadError ||
       this.#consecutiveFailedStarts >= SERVICE_START_BACKOFF_MS.length ||
       this.#cannotStart?.reason === "savedSessionsUnrepaired"
     ) {
       this.#phase = "degraded";
       this.#reportUnlinked({
         kind: "degraded",
-        attemptLimit: SERVICE_START_BACKOFF_MS.length,
+        attemptLimit: this.#consecutiveFailedStarts,
         lastError,
       });
       return;

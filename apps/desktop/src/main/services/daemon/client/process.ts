@@ -87,6 +87,17 @@ export class DaemonRefusal extends Error {
   }
 }
 
+/** The native client could not load. Restarting the background service cannot repair it. */
+export class ClientAddonLoadError extends Error {
+  public constructor(isPackaged: boolean) {
+    const repair = isPackaged
+      ? "Reinstall AI Sidekicks for this computer."
+      : "Rebuild the desktop for this operating system and processor.";
+    super(`AI Sidekicks could not load its native client. ${repair}`);
+    this.name = "ClientAddonLoadError";
+  }
+}
+
 /** The helper's answer that a service ask threw in the addon, as the ask rejects with it. */
 export class ServiceAskFailed extends Error {
   public constructor(message: string) {
@@ -142,6 +153,8 @@ export type ClientHelperConnectOutcome =
 export interface ClientHelperProcessOptions {
   /** Forks the helper. */
   readonly start: () => ClientHelperUtilityProcess;
+  /** Whether a missing native module needs an installer or a local build. */
+  readonly isPackaged: boolean;
   /** Whether the helper's handshake presents the token file's token. */
   readonly presentsToken: boolean;
   /** Only the helper can ask the page host, which never sees a renderer request. */
@@ -455,7 +468,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     const helper = this.#options.start();
     this.#helper = helper;
     helper.on("message", (message) => {
-      this.#receive(helper, message);
+      if (this.#helper === helper) this.#receive(helper, message);
     });
     helper.on("exit", () => {
       this.#exited(helper);
@@ -522,6 +535,11 @@ export class ClientHelperProcess implements MainDaemonClient {
             ? { error: message.error }
             : { error: message.error, cannotStart: message.cannotStart },
         );
+        return;
+      case "helper.loadFailed":
+        this.#options.logWarning(`Could not load the native client. ${message.detail}`);
+        this.#exited(helper, new ClientAddonLoadError(this.#options.isPackaged));
+        helper.kill();
         return;
       case "helper.started": {
         this.#facts = message;
@@ -619,7 +637,7 @@ export class ClientHelperProcess implements MainDaemonClient {
   }
 
   /** The helper exited: everything main held on it fails once, and the supervisor is told. */
-  #exited(helper: ClientHelperUtilityProcess): void {
+  #exited(helper: ClientHelperUtilityProcess, failure?: ClientAddonLoadError): void {
     if (this.#helper !== helper) {
       return;
     }
@@ -627,10 +645,10 @@ export class ClientHelperProcess implements MainDaemonClient {
     this.#facts = undefined;
     const pendingConnect = this.#pendingConnect;
     this.#pendingConnect = undefined;
-    pendingConnect?.reject(new Error("The client helper exited before it connected."));
+    pendingConnect?.reject(failure ?? new Error("The client helper exited before it connected."));
     const pendingFacts = this.#pendingFacts;
     this.#pendingFacts = undefined;
-    pendingFacts?.reject(new Error("The client helper exited before it started."));
+    pendingFacts?.reject(failure ?? new Error("The client helper exited before it started."));
     const asks = [
       ...this.#scheduledStarts.values(),
       ...this.#statusReads.values(),
@@ -646,7 +664,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     this.#endings.clear();
     this.#identityReads.clear();
     for (const ask of asks) {
-      ask.reject(new Error("The client helper exited before it answered."));
+      ask.reject(failure ?? new Error("The client helper exited before it answered."));
     }
     const calls = [...this.#calls.values()];
     this.#calls.clear();
