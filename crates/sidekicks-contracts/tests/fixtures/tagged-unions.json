@@ -40,6 +40,12 @@
             "command": "npx"
           },
           "status": "connected",
+          "isSignedIn": false,
+          "proofOfPossessionRequired": false,
+          "hasSecretArgs": false,
+          "canSignIn": false,
+          "signInByProvider": false,
+          "keptOutBy": [],
           "enabled": true,
           "tools": [
             {
