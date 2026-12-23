@@ -147,7 +147,7 @@ impl DefinitionRegistry {
         };
         self.publish().await?;
         Ok(AgentDefinitionCreateResponse {
-            definition: self.entry(row)?,
+            definition: self.entry(row, &self.library.visibility())?,
         })
     }
 
@@ -283,7 +283,7 @@ impl DefinitionRegistry {
         };
         self.publish().await?;
         Ok(AgentDefinitionUpdateResponse {
-            definition: self.entry(updated)?,
+            definition: self.entry(updated, &self.library.visibility())?,
         })
     }
 

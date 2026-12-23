@@ -1,3 +1,4 @@
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
@@ -30,5 +31,22 @@ export function isAvailableInPlace(
   return (
     (entry.origin === "ours" && entry.scope === "global") ||
     entry.place?.distro === (typeof place === "object" ? place.distro : undefined)
+  );
+}
+
+/** Agents follow their own provider across the bridge. Skills follow the session's provider. */
+export function isDisabledInProject(
+  entry: AgentDefinitionListEntry | SkillListEntry,
+  projectId: string | undefined,
+  provider = entry.originProvider,
+): boolean {
+  const exception = entry.projectVisibility?.find(
+    (choice) => choice.projectId === projectId && choice.provider === provider,
+  );
+  return (
+    exception?.disabled ??
+    (typeof entry.disabledInProvider === "boolean"
+      ? entry.disabledInProvider
+      : provider !== undefined && entry.disabledInProvider.includes(provider))
   );
 }

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use sidekicks_agent::definition::pack::other_agents;
 use sidekicks_agent::tools::bridge::{
     AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
 };
@@ -216,7 +215,11 @@ impl AgentBridge {
                 .providers
                 .upgrade()
                 .ok_or("the provider registry stopped")?;
-            let pack = other_agents(&self.reads, session, &provider, &providers).await?;
+            let pack = providers
+                .session_packs
+                .require_port()?
+                .agents(session, provider)
+                .await?;
             let Some(agent) = pack.into_iter().find(|agent| agent.name == name) else {
                 return Ok(failed(format!(
                     "No agent named \"{name}\" runs on another provider. Use a name from the agent field's list."

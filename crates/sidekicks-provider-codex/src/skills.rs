@@ -1,27 +1,27 @@
 //! Codex skill discovery and typed YAML fields, including its repair of unquoted prose.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
-use crate::lifecycle::CodexDriver;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Deserializer};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::skill::SkillInventory;
-use sidekicks_provider::driver::skill::{ProviderSkillFiles, ProviderSkillReading};
+use sidekicks_provider::driver::skill::{ProviderSkillFiles, ProviderSkillReading, SkillInventory};
 use sidekicks_std::yaml::{read_typed_front_matter, split_trimmed_front_matter};
-use std::path::PathBuf;
 
 use crate::descriptor::DESCRIPTOR;
+use crate::lifecycle::CodexDriver;
 
-/// Codex reads its settings through its own skill listing.
+/// Codex reports disabled skills by path. `agents.enabled` controls tools for the whole session.
 pub(super) const FILES: ProviderSkillFiles = ProviderSkillFiles {
     home_roots: &[".agents/skills", ".codex/skills"],
     project_roots: &[".codex/skills", ".agents/skills"],
     folder_depth: 6,
     settings: &[".codex/config.toml"],
     read: read_entry,
-    disabled_names: None,
+    read_visibility: None,
 };
 
 const FIELDS: &[&str] = &["name", "description", "metadata", "short-description"];
@@ -164,16 +164,19 @@ impl SkillInventory for CodexDriver {
         )
     }
 
-    fn refresh_skills(&self) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.refresh_packs().boxed()
+    fn refresh_skills(&self, force_reload: bool) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.refresh_packs(force_reload).boxed()
     }
 
     fn skill_load_reports(
         &self,
         folder: PathBuf,
         place: Option<sidekicks_contracts::place::WslPlace>,
+        account: Option<ProviderAccountId>,
+        force_reload: bool,
     ) -> BoxFuture<'_, Result<Vec<sidekicks_provider::driver::skill::SkillLoadReport>, DriverError>>
     {
-        self.read_skill_reports(folder, place).boxed()
+        self.read_skill_reports(folder, place, account, force_reload)
+            .boxed()
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
@@ -38,6 +38,7 @@ mod roots;
 pub(crate) mod save;
 pub(crate) mod scan;
 pub mod schema;
+pub(crate) mod visibility;
 pub(crate) mod watch;
 
 pub use roots::OWN_ROOT;
@@ -45,8 +46,19 @@ pub use roots::OWN_ROOT;
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Refresh {
     Files(Vec<PathBuf>),
+    Reload,
     Plugins,
-    Provider,
+    Reports,
+}
+
+impl Refresh {
+    fn paths(&self) -> Option<&[PathBuf]> {
+        match self {
+            Self::Files(paths) => Some(paths),
+            Self::Reload => Some(&[]),
+            Self::Plugins | Self::Reports => None,
+        }
+    }
 }
 
 /// The daemon's services and notifications used by the file library.
@@ -94,6 +106,7 @@ pub struct SkillLibrary {
     writer: Arc<DatabaseWriter>,
     locations: Locations,
     roots: Mutex<Vec<Root>>,
+    visibility: RwLock<visibility::Visibility>,
     definitions: broadcast::Sender<(Option<WslPlace>, Vec<PathBuf>)>,
     listed: snapshots::Sender<Arc<SkillListResponse>>,
 }
@@ -140,6 +153,7 @@ impl SkillLibrary {
             writer,
             locations,
             roots: Mutex::default(),
+            visibility: RwLock::default(),
             definitions: broadcast::channel(32).0,
             listed: snapshots::channel(Arc::new(SkillListResponse { skills: vec![] })).0,
         });
@@ -289,10 +303,10 @@ impl SkillLibrary {
                     continue;
                 }
                 let before = library.list();
-                let refresh = if plugins_changed {
+                // A guest sends one batch for all roots. A replaced account watch can also
+                // lose queued edits, so both use the empty batch to reconcile their files.
+                let refresh = if plugins_changed && distribution.is_none() {
                     Refresh::Plugins
-                } else if accounts_changed {
-                    Refresh::Provider
                 } else {
                     Refresh::Files(paths)
                 };
@@ -400,16 +414,25 @@ impl SkillLibrary {
         &self.providers
     }
 
-    /// Rereads provider evidence against the latest filesystem snapshot.
-    pub async fn refresh(&self) -> Result<(), HandlerError> {
+    /// An explicit reload scans every file. Inventory notices reuse the watched files.
+    async fn refresh(&self, read_files: bool) -> Result<(), HandlerError> {
+        let refresh = || {
+            if read_files {
+                Refresh::Reload
+            } else {
+                Refresh::Reports
+            }
+        };
         let mut roots = self.roots.lock().await;
-        self.reload(&mut roots, None, Refresh::Provider).await?;
         let guests = self.guest_homes().await;
-        for (place, _) in guests {
-            self.reload(&mut roots, Some(&place), Refresh::Provider)
-                .await?;
+        let mut failure = None;
+        for place in std::iter::once(None).chain(guests.iter().map(|(place, _)| Some(place))) {
+            if let Err(error) = self.reload(&mut roots, place, refresh()).await {
+                tracing::error!(%error, ?place, "Could not refresh every registry source");
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     fn entry(&self, id: SkillId) -> Result<SkillListEntry, HandlerError> {

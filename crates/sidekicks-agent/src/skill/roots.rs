@@ -291,7 +291,7 @@ impl Locations {
 }
 
 /// Finds visible skill folders to the depth the provider searches, without following links.
-pub(super) fn folders(root: &Root) -> Result<Vec<PathBuf>, HandlerError> {
+pub(super) fn folders(root: &mut Root) -> Result<Vec<PathBuf>, HandlerError> {
     let mut folders = Vec::new();
     if !root.path.try_exists().map_err(internal)? {
         return Ok(folders);
@@ -300,7 +300,10 @@ pub(super) fn folders(root: &Root) -> Result<Vec<PathBuf>, HandlerError> {
     if real != root.path && root.project.is_some() {
         return Ok(folders);
     }
-    for child in WalkDir::new(real)
+    // Keep the same spelling as the enumerated children when a later provider report
+    // reuses the inventory without walking a symlinked home folder again.
+    root.path = real;
+    for child in WalkDir::new(&root.path)
         .min_depth(1)
         .max_depth(root.depth)
         .follow_root_links(false)

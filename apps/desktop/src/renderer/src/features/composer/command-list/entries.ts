@@ -8,7 +8,7 @@ import type {
 } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 
-import { isAvailableInPlace } from "#renderer/store/catalog-origin.js";
+import { isAvailableInPlace, isDisabledInProject } from "#renderer/store/catalog-origin.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { aliasesOf, consoleWord } from "./console/words.js";
 
@@ -103,7 +103,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
     if (form !== undefined) nativeNames.add(form.callForm.slice(1));
     if (skill.originProvider === providerName) nativeNames.add(skill.name);
     if (
-      skill.disabledInProvider.includes(providerName) ||
+      isDisabledInProject(skill, projectId, providerName) ||
       !skill.availability.some((choice) => choice.provider === providerName && choice.available)
     )
       continue;
@@ -154,7 +154,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
           entry.scope === "project" &&
           entry.projectId === projectId &&
           !entry.orphaned &&
-          !entry.disabledInProvider &&
+          !isDisabledInProject(entry, projectId) &&
           entry.loadErrors.length === 0 &&
           isAvailableInPlace(entry, input.place),
       )
@@ -163,7 +163,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
   for (const agent of input.definitions) {
     if (
       agent.orphaned ||
-      agent.disabledInProvider ||
+      isDisabledInProject(agent, projectId) ||
       !isAvailableInPlace(agent, input.place) ||
       (agent.scope === "project" && agent.projectId !== projectId)
     )

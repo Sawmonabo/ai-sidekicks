@@ -12,7 +12,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::memory::memory_folder;
@@ -21,6 +21,8 @@ use super::store::{
 };
 use crate::errors::AgentDefinitionRefusal;
 use crate::skill::SkillLibrary;
+use crate::skill::refresh::{ReloadReply, watch_changes};
+use crate::skill::visibility::Visibility;
 
 mod files;
 pub(crate) mod scan;
@@ -38,6 +40,7 @@ pub struct DefinitionRegistry {
     library: Arc<SkillLibrary>,
     writes: Mutex<()>,
     entries: watch::Sender<Entries>,
+    reloads: mpsc::Sender<ReloadReply>,
 }
 
 impl DefinitionRegistry {
@@ -50,12 +53,15 @@ impl DefinitionRegistry {
         stop: CancellationToken,
     ) -> Result<Arc<Self>, HandlerError> {
         let mut notices = library.observe_definitions();
+        let changes = library.watch();
+        let (reloads, requests) = mpsc::channel(1);
         let registry = Arc::new(Self {
             store: AgentDefinitionStore::new(pool, writer),
             data_folder,
             library,
             writes: Mutex::new(()),
             entries: watch::Sender::new(Arc::default()),
+            reloads,
         });
         let weak = Arc::downgrade(&registry);
         registry
@@ -64,6 +70,12 @@ impl DefinitionRegistry {
             .set(weak.clone())
             .expect("The daemon starts the saved agent registry once");
         registry.refresh(None, &[]).await?;
+        tokio::spawn(watch_changes(
+            Arc::downgrade(&registry.library),
+            changes,
+            requests,
+            stop.clone(),
+        ));
         tokio::spawn(async move {
             loop {
                 let (distribution, paths) = tokio::select! {
@@ -92,18 +104,37 @@ impl DefinitionRegistry {
 
     /// Rereads both libraries before asking the providers to reload their lists.
     pub async fn reload(&self) -> Result<(), HandlerError> {
-        self.refresh(None, &[]).await?;
-        self.library.refresh().await?;
-        let refreshes = self
-            .library
-            .providers()
-            .drivers()
-            .map(|(_, driver)| driver.refresh_skills());
-        let outcomes = futures::future::join_all(refreshes).await;
-        for outcome in outcomes {
-            outcome.map_err(internal)?;
-        }
-        Ok(())
+        let (reply, result) = oneshot::channel();
+        self.reloads
+            .send(reply)
+            .await
+            .map_err(|_| internal("The registry stopped."))?;
+        result.await.map_err(internal)?
+    }
+
+    /// Apply settings to the last published files without a second scan or a database write.
+    pub(crate) async fn refresh_visibility(&self) -> bool {
+        let _guard = self.writes.lock().await;
+        let visibility = self.library.visibility();
+        self.entries.send_if_modified(|entries| {
+            let mut updated = None;
+            for (index, row) in entries.iter().enumerate() {
+                let (disabled, exceptions) = visibility.agent_visibility(
+                    row.place.as_ref(),
+                    row.origin_provider.as_ref(),
+                    row.project_id,
+                    row.name.as_str(),
+                );
+                if row.disabled_in_provider != disabled || row.project_visibility != exceptions {
+                    let rows = updated.get_or_insert_with(|| entries.as_ref().clone());
+                    rows[index].disabled_in_provider = disabled;
+                    rows[index].project_visibility = exceptions;
+                }
+            }
+            let Some(rows) = updated else { return false };
+            *entries = Arc::new(rows);
+            true
+        })
     }
 
     async fn publish(&self) -> Result<(), HandlerError> {
@@ -112,6 +143,7 @@ impl DefinitionRegistry {
             .map_err(store_error)?;
         let roots = self.roots().await?;
         let guests = self.library.guest_homes().await;
+        let visibility = self.library.visibility();
         let entries = rows
             .into_iter()
             .filter(|row| {
@@ -122,7 +154,7 @@ impl DefinitionRegistry {
                     && (row.place.project_id.is_none()
                         || roots.iter().any(|root| root.place == row.place))
             })
-            .map(|row| self.entry(row))
+            .map(|row| self.entry(row, &visibility))
             .collect::<Result<Vec<_>, _>>()?;
         let changed = self.entries.send_if_modified(|current| {
             if **current == entries {
@@ -137,7 +169,11 @@ impl DefinitionRegistry {
         Ok(())
     }
 
-    fn entry(&self, row: StoredDefinition) -> Result<AgentDefinitionListEntry, HandlerError> {
+    fn entry(
+        &self,
+        row: StoredDefinition,
+        visibility: &Visibility,
+    ) -> Result<AgentDefinitionListEntry, HandlerError> {
         let call_forms = super::pack::call_forms(self.library.providers(), &row);
         let memory_name = super::memory::memory_name(&row.place.origin, &row.fields.name);
         let (origin, origin_provider, plugin_name) = match row.place.origin {
@@ -157,6 +193,12 @@ impl DefinitionRegistry {
             ),
         };
         let fields = row.fields;
+        let (disabled_in_provider, project_visibility) = visibility.agent_visibility(
+            row.place.distribution.as_ref(),
+            origin_provider.as_ref(),
+            row.place.project_id,
+            fields.name.as_str(),
+        );
         let memory_path = fields
             .memory_scope
             .map(|scope| {
@@ -206,7 +248,8 @@ impl DefinitionRegistry {
             source_path: filesystem_path(&row.source_path)?,
             place: row.place.distribution,
             orphaned: row.is_orphaned,
-            disabled_in_provider: false,
+            disabled_in_provider,
+            project_visibility,
             load_errors: row.load_errors,
         })
     }

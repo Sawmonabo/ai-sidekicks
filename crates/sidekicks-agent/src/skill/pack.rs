@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::call_form::{enabled_on, plugin_for};
 use super::registry::plugin_skill_id;
+use super::visibility::skill_disabled;
 use super::{SkillLibrary, refresh};
 use crate::plugin::PluginRoot;
 use crate::session_pack::OWN_PLUGIN;
@@ -45,11 +46,25 @@ struct Scope {
 }
 
 impl Scope {
-    fn includes(&self, entry: &SkillListEntry) -> bool {
-        (entry.plugin_name.is_none() || enabled_on(entry, &self.provider))
-            && (self.place == entry.place
-                || (entry.origin == AgentDefinitionOrigin::Ours && entry.project_id.is_none()))
-            && (entry.project_id.is_none() || entry.project_id == self.project)
+    // Only this session's provider switches enter its grants, revision and guest request.
+    fn resolve(&self, entry: &SkillListEntry) -> Option<SkillListEntry> {
+        let shared = entry.origin == AgentDefinitionOrigin::Ours && entry.project_id.is_none();
+        if entry.orphaned
+            || (!shared && self.place != entry.place)
+            || (entry.project_id.is_some() && entry.project_id != self.project)
+        {
+            return None;
+        }
+        let mut entry = entry.clone();
+        let disabled = skill_disabled(&entry, &self.provider, self.project);
+        entry.project_visibility.clear();
+        entry.disabled_in_provider.clear();
+        if disabled {
+            entry.disabled_in_provider.push(self.provider.clone());
+        }
+        // A native skill switched off here still contributes the session's own off switch.
+        let native = entry.plugin_name.is_none() && plugin_for(&entry, &self.provider).is_none();
+        (native || enabled_on(&entry, &self.provider)).then_some(entry)
     }
 }
 
@@ -96,11 +111,6 @@ pub fn register_skill_packs(
     tokio::spawn(refresh::observe_providers(
         Arc::downgrade(skills),
         incoming,
-        stop.clone(),
-    ));
-    tokio::spawn(refresh::watch_changes(
-        Arc::downgrade(skills),
-        skills.watch(),
         stop,
     ));
 }
@@ -115,12 +125,13 @@ impl SessionPackSource for PackLibrary {
             let skills = self
                 .library()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            self.scope(session_id, provider.clone()).await?;
+            let scope = self.scope(session_id, provider).await?;
             crate::definition::pack::other_agents(
                 &self.reads,
                 session_id,
-                &provider,
-                skills.providers(),
+                scope.project,
+                &scope.provider,
+                &skills,
             )
             .await
             .map_err(DriverError::Internal)
@@ -138,7 +149,7 @@ impl SessionPackSource for PackLibrary {
             let skills = self
                 .library()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let scope = self.scope(session_id, provider.clone()).await?;
+            let scope = self.scope(session_id, provider).await?;
             let guest = if let Some(place) = scope.place {
                 let guests = skills.guests.lock().await;
                 let active = guests
@@ -151,8 +162,9 @@ impl SessionPackSource for PackLibrary {
             crate::definition::pack::native_agents(
                 &self.reads,
                 session_id,
-                &provider,
-                skills.providers(),
+                scope.project,
+                &scope.provider,
+                &skills,
                 &self.data_folder,
                 &working_folder,
                 auto_memory,
@@ -225,8 +237,7 @@ impl PackLibrary {
         let mut prepared = Arc::clone(&self.prepared).lock_owned().await;
         let library = self.library()?;
         let list = library.list();
-        let previous = prepared.by_scope.get(&scope);
-        if let Some(previous) = previous
+        if let Some(previous) = prepared.by_scope.get(&scope)
             && previous.list.ptr_eq(&Arc::downgrade(&list))
             && let Some(pack) = previous.pack.upgrade()
         {
@@ -244,6 +255,47 @@ impl PackLibrary {
             .map(|(id, _)| id.as_str().to_owned())
             .chain([OWN_PLUGIN.to_owned()])
             .collect();
+        let target = scope.clone();
+        let snapshot = Arc::clone(&list);
+        let (entries, origins, revision, plugin_revision) =
+            tokio::task::spawn_blocking(move || {
+                let entries: Vec<_> = snapshot
+                    .skills
+                    .iter()
+                    .filter_map(|entry| target.resolve(entry))
+                    .collect();
+                let mut copied = blake3::Hasher::new();
+                serde_json::to_writer(&mut copied, &origins)?;
+                let mut all = blake3::Hasher::new();
+                for entry in &entries {
+                    serde_json::to_writer(&mut all, entry)?;
+                    if plugin_for(entry, &target.provider).is_some() {
+                        serde_json::to_writer(
+                            &mut copied,
+                            &(
+                                &entry.folder_path,
+                                &entry.folder_revision,
+                                &entry.call_forms,
+                            ),
+                        )?;
+                    }
+                }
+                let plugin_revision = copied.finalize().to_hex().to_string();
+                all.update(plugin_revision.as_bytes());
+                let revision = all.finalize().to_hex().to_string();
+                Ok::<_, io::Error>((entries, origins, revision, plugin_revision))
+            })
+            .await
+            .map_err(io::Error::other)??;
+        let mut previous = prepared.by_scope.get_mut(&scope);
+        if let Some(previous) = previous.as_deref_mut()
+            && let Some(pack) = previous.pack.upgrade()
+            && pack.revision == revision
+        {
+            previous.list = Arc::downgrade(&list);
+            return Ok(pack);
+        }
+        let previous_revision = previous.map(|last| last.plugin_revision.clone());
         let (data, mounted) = if let Some(place) = &scope.place {
             let guests = library.guests.lock().await;
             let guest = guests
@@ -254,16 +306,11 @@ impl PackLibrary {
             (self.data_folder.clone(), None)
         };
         let plugins = library.plugin_roots(scope.place.as_ref()).await;
-        let entries = list
-            .skills
-            .iter()
-            .filter(|entry| scope.includes(entry))
-            .cloned()
-            .collect();
-        let previous_revision = previous.map(|last| last.plugin_revision.clone());
         let build = Build {
             scope: scope.clone(),
             previous_revision,
+            revision,
+            plugin_revision,
             plugins,
             origins,
             entries,
@@ -308,10 +355,13 @@ impl PackLibrary {
     }
 }
 
+/// The effective skills and plugin inputs for a single session scope.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Build {
     scope: Scope,
     previous_revision: Option<String>,
+    revision: String,
+    plugin_revision: String,
     plugins: Vec<PluginRoot>,
     origins: Vec<String>,
     entries: Vec<SkillListEntry>,
@@ -338,6 +388,8 @@ impl Build {
         let Self {
             scope,
             previous_revision,
+            revision,
+            plugin_revision,
             plugins,
             origins,
             entries,
@@ -367,28 +419,6 @@ impl Build {
                 })
             })
             .collect::<HashMap<_, _>>();
-        let mut copied = blake3::Hasher::new();
-        serde_json::to_writer(&mut copied, &origins)?;
-        let mut all = blake3::Hasher::new();
-        for entry in &entries {
-            let native = plugin_for(entry, &scope.provider).is_none();
-            if !entry.orphaned && (native || enabled_on(entry, &scope.provider)) {
-                serde_json::to_writer(&mut all, entry)?;
-                if !native {
-                    serde_json::to_writer(
-                        &mut copied,
-                        &(
-                            &entry.folder_path,
-                            &entry.folder_revision,
-                            &entry.call_forms,
-                        ),
-                    )?;
-                }
-            }
-        }
-        let plugin_revision = copied.finalize().to_hex().to_string();
-        all.update(plugin_revision.as_bytes());
-        let revision = all.finalize().to_hex().to_string();
         let mut pack = SkillPack {
             marketplace: folder.join(".agents/plugins/marketplace.json"),
             name,
@@ -400,7 +430,7 @@ impl Build {
                 .collect::<BTreeMap<_, _>>(),
             ..SkillPack::default()
         };
-        for entry in entries.iter().filter(|skill| !skill.orphaned) {
+        for entry in &entries {
             let installed_id = installed_plugins.get(&entry.skill_id).copied();
             add_skill(&mut pack, entry, &scope.provider, installed_id);
         }

@@ -4,21 +4,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::wsl::{self, Descriptors, Work};
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::agent::definition::{AgentDefinitionOrigin, ProviderLoadErrors};
+use sidekicks_contracts::agent::definition::{
+    AgentDefinitionOrigin, ProjectProviderVisibility, ProviderLoadErrors,
+};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::skill::{SkillId, SkillListEntry, SkillListResponse};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 
 use super::call_form::assign_call_forms;
@@ -26,12 +25,21 @@ use super::folder::{ENTRY, read_row};
 use super::record::{Record, read_records};
 use super::refusal::internal;
 use super::roots::{AccountHomes, Locations, Root, folders};
+use super::visibility::{Changes, skill_disabled};
 use super::{Refresh, SkillLibrary};
 use crate::definition::file::load_failure;
 use crate::plugin::PluginRoot;
+use crate::wsl::{self, Descriptors, Work};
 
+/// Files and records for one disk's discovery pass.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Read {
+    settings: Changes<PathBuf>,
+    inventory: Option<Inventory>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Inventory {
     home: PathBuf,
     place: Option<WslPlace>,
     projects: Vec<AttachedProjectRoot>,
@@ -40,9 +48,9 @@ pub(crate) struct Read {
     listed: SkillListResponse,
     plugins: Vec<PluginRoot>,
     refresh: Refresh,
-    homes: AccountHomes,
 }
 
+/// The rows and provider evidence returned by one discovery pass.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     roots: Vec<Root>,
@@ -52,10 +60,11 @@ pub(crate) struct Snapshot {
 
 impl Work for Read {
     const KIND: wsl::Kind = wsl::Kind::Skills;
-    type Output = Snapshot;
+    type Output = (Changes, Option<Snapshot>);
 
-    async fn run(self, providers: Descriptors) -> Result<Snapshot, HandlerError> {
-        let Self {
+    async fn run(self, providers: Descriptors) -> Result<Self::Output, HandlerError> {
+        let settings = self.settings.read(&providers).await.map_err(internal)?;
+        let Some(Inventory {
             home,
             place,
             projects,
@@ -64,13 +73,12 @@ impl Work for Read {
             listed,
             plugins,
             refresh,
-            homes,
-        } = self;
-        tokio::task::spawn_blocking(move || {
-            let changed = match &refresh {
-                Refresh::Files(paths) => Some(paths.as_slice()),
-                Refresh::Provider | Refresh::Plugins => None,
-            };
+        }) = self.inventory
+        else {
+            return Ok((settings, None));
+        };
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let changed = refresh.paths();
             let mut roots = match changed {
                 Some(paths) => {
                     Locations::new(&providers, &home).discover(&home, &projects, &previous, paths)
@@ -88,7 +96,7 @@ impl Work for Read {
                 entries: Vec::new(),
                 writes: Vec::new(),
             };
-            discovery.walk(&roots, &providers, &listed, changed)?;
+            discovery.walk(&mut roots, &providers, &listed, changed)?;
             let read_all_plugins =
                 matches!(refresh, Refresh::Plugins) || changed.is_some_and(<[PathBuf]>::is_empty);
             discovery.read_plugins(
@@ -97,7 +105,6 @@ impl Work for Read {
                 (!read_all_plugins).then_some(&listed),
                 place.as_ref(),
             );
-            apply_settings(&mut discovery.entries, &providers, &homes, &projects, &home);
             Ok::<_, HandlerError>(Snapshot {
                 roots,
                 entries: discovery.entries,
@@ -105,7 +112,8 @@ impl Work for Read {
             })
         })
         .await
-        .map_err(internal)?
+        .map_err(internal)??;
+        Ok((settings, Some(snapshot)))
     }
 }
 
@@ -127,43 +135,88 @@ impl SkillLibrary {
             self.home.clone()
         };
         let listed = self.list();
-        let read = Read {
-            home: home.clone(),
-            place: place.cloned(),
-            projects: self.attached(place).await?,
-            previous: roots
+        let projects = self.attached(place).await?;
+        let homes = self.accounts().await?;
+        let force_reload = matches!(refresh, Refresh::Reload);
+        // An unrelated edit can win the race with an account notification.
+        let refresh = if !force_reload && self.visibility().accounts(place) != Some(&homes) {
+            Refresh::Files(Vec::new())
+        } else {
+            refresh
+        };
+        let (settings, settings_only) =
+            Changes::select(&refresh, &self.descriptors, &homes, &projects, &home, place);
+        let current = || {
+            listed
+                .skills
                 .iter()
-                .filter(|root| root.place.as_ref() == place)
+                .filter(|row| row.place.as_ref() == place)
                 .cloned()
-                .collect(),
-            records: read_records(&self.reads, place).await?,
-            listed: SkillListResponse {
-                skills: listed
-                    .skills
+                .collect()
+        };
+        let inventory = if settings_only {
+            None
+        } else {
+            let full = refresh.paths().is_some_and(<[PathBuf]>::is_empty);
+            Some(Inventory {
+                home: home.clone(),
+                place: place.cloned(),
+                projects,
+                previous: roots
                     .iter()
-                    .filter(|row| row.place.as_ref() == place)
+                    .filter(|root| !full && root.place.as_ref() == place)
                     .cloned()
                     .collect(),
-            },
-            plugins: self.plugin_roots(place).await,
-            refresh,
-            homes: self.accounts().await?,
+                records: read_records(&self.reads, place).await?,
+                listed: SkillListResponse {
+                    skills: if full { Vec::new() } else { current() },
+                },
+                plugins: self.plugin_roots(place).await,
+                refresh,
+            })
         };
-        let Snapshot {
+        let read = Read {
+            settings,
+            inventory,
+        };
+        let (settings, snapshot) =
+            wsl::execute(&self.spawner, place, self.descriptors.clone(), read).await?;
+        let mut entries = if let Some(Snapshot {
             roots: new_roots,
-            mut entries,
             writes,
-        } = wsl::execute(&self.spawner, place, self.descriptors.clone(), read).await?;
-        if !writes.is_empty() {
-            self.writer
-                .write(writes.iter().map(Record::save).collect())
+            entries,
+        }) = snapshot
+        {
+            if !writes.is_empty() {
+                self.writer
+                    .write(writes.iter().map(Record::save).collect())
+                    .await
+                    .map_err(internal)?;
+            }
+            roots.retain(|root| root.place.as_ref() != place);
+            roots.extend(new_roots);
+            entries
+        } else {
+            current()
+        };
+        let mut failures = if settings_only {
+            Vec::new()
+        } else {
+            self.apply_reports(&mut entries, roots, place, &home, &homes, force_reload)
                 .await
-                .map_err(internal)?;
-        }
-        self.apply_reports(&mut entries, &new_roots, place, &home)
-            .await;
-        roots.retain(|root| root.place.as_ref() != place);
-        roots.extend(new_roots);
+        };
+        let settings_changed = self
+            .visibility
+            .write()
+            .expect("the registry owns the settings snapshot")
+            .apply_settings(place, homes, settings, &mut entries, &mut failures);
+        let agents_changed = if settings_changed
+            && let Some(agents) = self.agents.get().and_then(std::sync::Weak::upgrade)
+        {
+            agents.refresh_visibility().await
+        } else {
+            false
+        };
         entries.extend(
             listed
                 .skills
@@ -172,10 +225,25 @@ impl SkillLibrary {
                 .cloned(),
         );
         self.publish(entries);
+        if agents_changed && Arc::ptr_eq(&listed, &self.list()) {
+            self.refresh_packs();
+        }
+        for failure in &failures {
+            tracing::warn!(?place, %failure, "Could not refresh a registry source");
+        }
+        if force_reload && !failures.is_empty() {
+            return Err(internal(failures.join("\n")));
+        }
         Ok(())
     }
 
+    /// Publishes the same order across disks and providers regardless of event order.
     pub(super) fn publish(&self, mut entries: Vec<SkillListEntry>) {
+        for entry in &mut entries {
+            entry.project_visibility.sort_unstable_by(|a, b| {
+                (a.project_id, &a.provider).cmp(&(b.project_id, &b.provider))
+            });
+        }
         entries.sort_by(|a, b| {
             let key =
                 |entry: &SkillListEntry| entry.place.as_ref().map(|p| p.distro.as_str().to_owned());
@@ -201,9 +269,8 @@ impl SkillLibrary {
                 for (provider, _) in providers.drivers() {
                     if let CurrentProviderAccount::Current(id) =
                         select_current_account(connection, provider)?
-                        && let Some(account) = query_registered_account(connection, &id)?
                     {
-                        homes.insert(provider.clone(), account.account_id);
+                        homes.insert(provider.clone(), id);
                     }
                 }
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(homes)
@@ -218,9 +285,12 @@ impl SkillLibrary {
         roots: &[Root],
         place: Option<&WslPlace>,
         home: &Path,
-    ) {
+        homes: &AccountHomes,
+        force_reload: bool,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
         if entries.iter().all(|entry| entry.orphaned) {
-            return;
+            return errors;
         }
         let paths: HashMap<PathBuf, usize> = entries
             .iter()
@@ -231,16 +301,52 @@ impl SkillLibrary {
         for (provider, driver) in self.providers.drivers() {
             let projects = roots
                 .iter()
-                .filter(|root| root.provider.is_none())
+                .filter(|root| root.place.as_ref() == place && root.provider.is_none())
                 .filter_map(|root| Some((Some(root.project?), root.path.parent()?.parent()?)));
             for (project, cwd) in std::iter::once((None, home)).chain(projects) {
                 let reports = match driver
-                    .skill_load_reports(cwd.to_owned(), place.cloned())
+                    .skill_load_reports(
+                        cwd.to_owned(),
+                        place.cloned(),
+                        homes.get(provider).cloned(),
+                        force_reload,
+                    )
                     .await
                 {
                     Ok(reports) => reports,
                     Err(error) => {
-                        tracing::warn!(%error, provider = provider.as_str(), "Could not read skill load reports");
+                        errors.push(format!(
+                            "Could not read {provider} skills in {}. {error}",
+                            cwd.display()
+                        ));
+                        if self
+                            .visibility()
+                            .accounts(place)
+                            .and_then(|old| old.get(provider))
+                            != homes.get(provider)
+                        {
+                            continue;
+                        }
+                        // Only previously observed denials and explicit exceptions survive a
+                        // failed listing. A successful listing always replaces that evidence.
+                        for row in &self.list().skills {
+                            if row.place.as_ref() != place
+                                || row.orphaned
+                                || row.project_id.is_some() && row.project_id != project
+                            {
+                                continue;
+                            }
+                            let disabled = skill_disabled(row, provider, project);
+                            if !disabled && !row.disabled_in_provider.contains(provider) {
+                                continue;
+                            }
+                            let path = wsl::child(place, Self::folder(row), ENTRY);
+                            if let Some(&index) = paths.get(&path)
+                                && entries[index].skill_id == row.skill_id
+                            {
+                                record_switch(&mut entries[index], provider, project, disabled);
+                            }
+                        }
                         continue;
                     }
                 };
@@ -249,13 +355,12 @@ impl SkillLibrary {
                         continue;
                     };
                     let entry = &mut entries[index];
-                    if entry.project_id != project {
-                        continue;
+                    if let Some(enabled) = report.enabled {
+                        record_switch(entry, provider, project, !enabled);
                     }
-                    if !report.enabled && !entry.disabled_in_provider.contains(provider) {
-                        entry.disabled_in_provider.push(provider.clone());
-                    }
-                    if let Some(error) = report.error {
+                    if entry.project_id == project
+                        && let Some(error) = report.error
+                    {
                         let mut failures = entry.load_errors.as_slice().to_vec();
                         if let Some(prior) = failures
                             .iter_mut()
@@ -275,6 +380,34 @@ impl SkillLibrary {
                     }
                 }
             }
+        }
+        errors
+    }
+}
+
+fn record_switch(
+    entry: &mut SkillListEntry,
+    provider: &ProviderId,
+    project: Option<ProjectId>,
+    disabled: bool,
+) {
+    if entry.project_id == project {
+        entry.disabled_in_provider.retain(|id| id != provider);
+        if disabled {
+            entry.disabled_in_provider.push(provider.clone());
+        }
+    } else if entry.project_id.is_none()
+        && let Some(project_id) = project
+    {
+        entry
+            .project_visibility
+            .retain(|choice| choice.project_id != project_id || &choice.provider != provider);
+        if disabled != entry.disabled_in_provider.contains(provider) {
+            entry.project_visibility.push(ProjectProviderVisibility {
+                provider: provider.clone(),
+                project_id,
+                disabled,
+            });
         }
     }
 }
@@ -340,6 +473,7 @@ impl Discovery {
                 {
                     let mut entry = row.clone();
                     entry.disabled_in_provider.clear();
+                    entry.project_visibility.clear();
                     self.entries.push(entry);
                     continue;
                 }
@@ -371,7 +505,7 @@ impl Discovery {
 
     fn walk(
         &mut self,
-        roots: &[Root],
+        roots: &mut [Root],
         providers: &[&ProviderDescriptor],
         listed: &SkillListResponse,
         changed: Option<&[PathBuf]>,
@@ -383,7 +517,7 @@ impl Discovery {
             .map(|entry| (SkillLibrary::folder(entry), entry))
             .collect();
         let mut seen = HashSet::new();
-        for root in roots {
+        for root in roots.iter_mut() {
             let touched = |folder: &Path| {
                 changed.is_some_and(|paths| {
                     paths.is_empty()
@@ -453,6 +587,7 @@ impl Discovery {
                     let mut entry = (*previous).clone();
                     entry.availability = record.availability(providers);
                     entry.disabled_in_provider.clear();
+                    entry.project_visibility.clear();
                     entry
                 } else {
                     match read_row(&record, providers) {
@@ -491,47 +626,5 @@ impl Discovery {
             self.entries.push(read_row(record, providers)?);
         }
         Ok(())
-    }
-}
-
-fn apply_settings(
-    entries: &mut [SkillListEntry],
-    providers: &[&ProviderDescriptor],
-    homes: &AccountHomes,
-    projects: &[AttachedProjectRoot],
-    personal: &Path,
-) {
-    let data = sidekicks_store::data_folder::data_folder(personal);
-    for descriptor in providers {
-        let provider = &descriptor.provider_id();
-        let Some(rules) = descriptor.skill_files else {
-            continue;
-        };
-        let Some(disabled) = rules.disabled_names else {
-            continue;
-        };
-        let home = homes
-            .get(provider)
-            .map(|id| sidekicks_provider::account::credential_home::home_path(&data, id));
-        let mut by_scope = HashMap::<Option<ProjectId>, HashSet<String>>::new();
-        for entry in entries
-            .iter_mut()
-            .filter(|entry| entry.origin_provider.as_ref() == Some(provider) && !entry.orphaned)
-        {
-            let names = by_scope.entry(entry.project_id).or_insert_with(|| {
-                let project = projects
-                    .iter()
-                    .find(|project| Some(project.project_id) == entry.project_id);
-                disabled(
-                    home.as_deref(),
-                    project.map(|project| project.canonical_root.as_path()),
-                )
-                .into_iter()
-                .collect()
-            });
-            if names.contains(entry.name.as_str()) {
-                entry.disabled_in_provider.push(ProviderId::clone(provider));
-            }
-        }
     }
 }

@@ -9,15 +9,14 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{WslStream, running_distributions};
-use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::ProviderDescriptor;
-use sidekicks_store::data_folder::data_folder;
 use sidekicks_workspace::wsl::distribution_place;
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::refusal::internal;
 use super::roots::{AccountHomes, Locations, Root};
+use super::visibility::account_file;
 use super::{Refresh, SkillLibrary};
 use crate::definition::watch::{RegistryNotice, RegistryRoot};
 use crate::plugin::PluginRoot;
@@ -132,7 +131,7 @@ impl SkillLibrary {
         Ok(true)
     }
 
-    pub(super) async fn follow_guests(&self, active: &[WslPlace], inspect: bool) {
+    pub(super) async fn follow_guests(&self, active: &[WslPlace], roots_changed: bool) {
         let mut roots = self.roots.lock().await;
         let mut guests = self.guests.lock().await;
         let previous = guests.len();
@@ -143,7 +142,18 @@ impl SkillLibrary {
             self.retain_guests(&mut roots, active);
         }
         for place in active {
-            if let Err(error) = self.follow(&mut roots, place, inspect).await {
+            if !roots_changed
+                && self
+                    .guests
+                    .lock()
+                    .await
+                    .get(place)
+                    .is_some_and(|guest| !guest.watch.is_finished())
+            {
+                continue;
+            }
+            // Project or account changes already queue one registry refresh for all disks.
+            if let Err(error) = self.follow(&mut roots, place, !roots_changed).await {
                 tracing::warn!(%error, distro=place.distro.as_str(), "Cannot follow this registry");
             }
         }
@@ -153,18 +163,8 @@ impl SkillLibrary {
         &self,
         roots: &mut Vec<Root>,
         place: &WslPlace,
-        inspect: bool,
+        refresh_agents: bool,
     ) -> Result<(), HandlerError> {
-        if !inspect
-            && self
-                .guests
-                .lock()
-                .await
-                .get(place)
-                .is_some_and(|guest| !guest.watch.is_finished())
-        {
-            return Ok(());
-        }
         let (sources, paths) = self.guest_plugins(place).await?;
         let request = Watch {
             plugins: paths,
@@ -233,7 +233,9 @@ impl SkillLibrary {
         let result = async {
             self.reload(roots, Some(place), Refresh::Files(Vec::new()))
                 .await?;
-            if let Some(agents) = self.agents.get().and_then(std::sync::Weak::upgrade) {
+            if refresh_agents
+                && let Some(agents) = self.agents.get().and_then(std::sync::Weak::upgrade)
+            {
                 agents.refresh(Some(place), &[]).await?;
             }
             Ok(())
@@ -253,6 +255,10 @@ impl SkillLibrary {
         let visible =
             |place: &Option<WslPlace>| place.as_ref().is_none_or(|place| active.contains(place));
         roots.retain(|root| visible(&root.place));
+        self.visibility
+            .write()
+            .expect("the registry owns the settings snapshot")
+            .retain_guests(active);
         let entries = self
             .list()
             .skills
@@ -292,17 +298,12 @@ pub(super) async fn start(
         path: path.clone(),
         is_created_when_missing: false,
     }));
-    let data = data_folder(home);
     for descriptor in providers {
-        if let Some(account) = homes.get(&descriptor.provider_id())
-            && let Some(rules) = descriptor.skill_files
-            && let Some(name) = rules
-                .settings
-                .first()
-                .and_then(|setting| Path::new(setting).file_name())
+        if let Some(rules) = descriptor.skill_files
+            && let Some(path) = account_file(home, None, homes, &descriptor.provider_id(), &rules)
         {
             roots.push(RegistryRoot {
-                path: home_path(&data, account).join(name),
+                path,
                 is_created_when_missing: false,
             });
         }

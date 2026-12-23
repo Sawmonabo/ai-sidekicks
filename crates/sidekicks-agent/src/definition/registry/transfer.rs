@@ -170,9 +170,10 @@ impl DefinitionRegistry {
             }
             self.publish().await?;
         }
+        let visibility = self.library.visibility();
         let definitions = rows
             .into_iter()
-            .map(|row| self.entry(row))
+            .map(|row| self.entry(row, &visibility))
             .collect::<Result<_, _>>()?;
         Ok(AgentDefinitionImportResponse {
             definitions,

@@ -1,24 +1,25 @@
 //! The saved agents a session offers through native helpers and the bridge.
 
-use super::store::DefinitionOrigin;
-use sidekicks_contracts::agent::definition::AgentDefinitionCallForm;
-use sidekicks_contracts::agent::definition::binding::{AgentListedProviderBinding, INHERIT_MODEL};
-use sidekicks_provider::driver::agent_run::memory::AgentMemory;
-use sidekicks_provider::driver::session_control::SubagentDefinition;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 
+use sidekicks_contracts::agent::definition::AgentDefinitionCallForm;
+use sidekicks_contracts::agent::definition::binding::{AgentListedProviderBinding, INHERIT_MODEL};
+use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::native_helpers::PackAgent;
-use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-
-use super::store::{AgentDefinitionStore, StoredDefinition};
-use crate::session_pack::{OWN_PLUGIN, packed_name};
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::driver::agent_run::memory::AgentMemory;
+use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::SubagentDefinition;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+
+use super::store::{AgentDefinitionStore, DefinitionOrigin, StoredDefinition};
+use crate::session_pack::{OWN_PLUGIN, packed_name};
+use crate::skill::SkillLibrary;
 
 /// The identifier to use in a provider's pack and when addressing a saved agent.
 pub fn qualified_name(provider: &ProviderId, name: &str) -> String {
@@ -82,15 +83,36 @@ pub(super) fn call_forms(
     Record::new(forms).expect("provider ids are safe record keys")
 }
 
-/// Lists the session's active agents on other providers in identifier order, with project names
-/// shadowing global names. Propagates a failed read of the registry.
-pub async fn other_agents(
+async fn active_definitions(
     pool: &DatabaseReadPool,
     session_id: SessionId,
+    project: Option<ProjectId>,
+    library: &SkillLibrary,
+) -> Result<Vec<StoredDefinition>, Box<dyn Error + Send + Sync>> {
+    let mut definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
+    let visibility = library.visibility();
+    definitions.retain(|row| match &row.place.origin {
+        DefinitionOrigin::Provider(provider) => !visibility.agent_disabled(
+            row.place.distribution.as_ref(),
+            provider,
+            project,
+            row.fields.name.as_str(),
+        ),
+        DefinitionOrigin::Ours | DefinitionOrigin::Plugin(_) => true,
+    });
+    Ok(definitions)
+}
+
+/// Lists the session's active agents on other providers in identifier order, with project names
+/// shadowing global names. Propagates a failed read of the registry.
+pub(crate) async fn other_agents(
+    pool: &DatabaseReadPool,
+    session_id: SessionId,
+    project: Option<ProjectId>,
     provider: &ProviderId,
-    providers: &ProviderRegistry,
+    library: &SkillLibrary,
 ) -> Result<Vec<PackAgent>, Box<dyn Error + Send + Sync>> {
-    let definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
+    let definitions = active_definitions(pool, session_id, project, library).await?;
     let mut agents = BTreeMap::new();
     for definition in definitions {
         let Some(target) = definition.fields.bindings.default.provider_name() else {
@@ -103,7 +125,7 @@ pub async fn other_agents(
         if definition.place.project_id.is_none() && agents.contains_key(&name) {
             continue;
         }
-        let Ok(descriptor) = providers.descriptor(target) else {
+        let Ok(descriptor) = library.providers().descriptor(target) else {
             // A stored binding may name a provider no longer installed on this computer.
             continue;
         };
@@ -128,18 +150,19 @@ pub async fn other_agents(
     clippy::too_many_arguments,
     reason = "Memory follows the session's working folder and distribution."
 )]
-pub async fn native_agents(
+pub(crate) async fn native_agents(
     pool: &DatabaseReadPool,
     session_id: SessionId,
+    project: Option<ProjectId>,
     provider: &ProviderId,
-    providers: &ProviderRegistry,
+    library: &SkillLibrary,
     data_folder: &Path,
     working_folder: &Path,
     auto_memory: bool,
     guest: Option<(&sidekicks_contracts::place::WslPlace, &Path)>,
 ) -> Result<Vec<SubagentDefinition>, Box<dyn Error + Send + Sync>> {
-    let driver = providers.lookup(provider)?;
-    let definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
+    let driver = library.providers().lookup(provider)?;
+    let definitions = active_definitions(pool, session_id, project, library).await?;
     let mut agents = BTreeMap::new();
     for definition in definitions {
         let fields = definition.fields;

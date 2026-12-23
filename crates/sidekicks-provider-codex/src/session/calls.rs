@@ -154,10 +154,16 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::WaitForTurns { wait, reply } => {
             let _unheard = reply.send(task.waiters.wait(task.record, wait));
         }
-        CodexSessionCall::RefreshSkills { reply } => {
-            let refreshed =
-                crate::session_pack::refresh_session(task.record, &dependencies.runs.config_forks)
-                    .await;
+        CodexSessionCall::RefreshSkills {
+            force_reload,
+            reply,
+        } => {
+            let refreshed = crate::session_pack::refresh_session(
+                task.record,
+                &dependencies.runs.config_forks,
+                force_reload,
+            )
+            .await;
             let _unheard = reply.send(refreshed);
         }
         CodexSessionCall::ConfigFork { reply } => {

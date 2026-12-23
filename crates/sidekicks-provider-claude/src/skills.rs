@@ -1,19 +1,20 @@
-//! Skill names, defaults and visibility as Claude Code reads them.
+//! Claude Code's skill names and the settings that switch off skills and agents.
 
-use std::collections::HashMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::lifecycle::ClaudeDriver;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde::Deserialize;
+use serde_json::Value;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::skill::SkillInventory;
-use sidekicks_provider::driver::skill::{ProviderSkillFiles, ProviderSkillReading};
+use sidekicks_provider::driver::skill::{
+    FileVisibility, ProviderSkillFiles, ProviderSkillReading, SkillInventory,
+};
 use sidekicks_std::yaml::{read_front_matter, split_front_matter};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
+
+use crate::lifecycle::ClaudeDriver;
+use crate::session::settings_file::{find_claude_setting, read_claude_settings_file};
 
 /// The personal and project folders and settings followed for skills.
 pub(super) const FILES: ProviderSkillFiles = ProviderSkillFiles {
@@ -22,7 +23,7 @@ pub(super) const FILES: ProviderSkillFiles = ProviderSkillFiles {
     folder_depth: 1,
     settings: &[".claude/settings.json", ".claude/settings.local.json"],
     read: read_entry,
-    disabled_names: Some(disabled_names),
+    read_visibility: Some(read_visibility),
 };
 
 #[derive(Default, Deserialize)]
@@ -85,40 +86,37 @@ fn read_entry(text: &str, folder: &str) -> Result<ProviderSkillReading, String> 
     })
 }
 
-#[derive(Deserialize)]
-struct Settings {
-    #[serde(default, rename = "skillOverrides")]
-    overrides: HashMap<String, String>,
-}
-
-fn disabled_names(account: Option<&Path>, project: Option<&Path>) -> Vec<String> {
-    let mut names = HashMap::new();
-    for file in account
-        .into_iter()
-        .map(|folder| folder.join("settings.json"))
-        .chain(
-            project
-                .into_iter()
-                .flat_map(|root| FILES.settings.iter().map(move |path| root.join(path))),
-        )
-    {
-        match fs::read(&file) {
-            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(settings) => names.extend(settings.overrides),
-                Err(error) => {
-                    tracing::warn!(%error, path = %file.display(), "Cannot read skill overrides");
+fn read_visibility(file: &Path) -> BoxFuture<'_, std::io::Result<FileVisibility>> {
+    async move {
+        let mut visibility = FileVisibility::default();
+        let Some(settings) = read_claude_settings_file(file).await? else {
+            return Ok(visibility);
+        };
+        if let Some(Value::Object(overrides)) = settings.get("skillOverrides") {
+            visibility
+                .skill_enabled
+                .extend(overrides.iter().filter_map(|(name, choice)| {
+                    choice
+                        .as_str()
+                        .map(|choice| (name.clone(), choice != "off"))
+                }));
+        }
+        if let Some(Value::Array(denied)) = find_claude_setting(&settings, &["permissions", "deny"])
+        {
+            for rule in denied.iter().filter_map(Value::as_str) {
+                if rule == "Agent" {
+                    visibility.all_agents_disabled = true;
+                } else if let Some(name) = rule
+                    .strip_prefix("Agent(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    visibility.disabled_agents.insert(name.to_owned());
                 }
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(%error, path = %file.display(), "Cannot open skill overrides");
             }
         }
+        Ok(visibility)
     }
-    names
-        .into_iter()
-        .filter_map(|(name, value)| (value == "off").then_some(name))
-        .collect()
+    .boxed()
 }
 
 impl SkillInventory for ClaudeDriver {
@@ -130,7 +128,7 @@ impl SkillInventory for ClaudeDriver {
         (crate::session_pack::native_skill_name(entry, earlier), None)
     }
 
-    fn refresh_skills(&self) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.refresh_packs(false).boxed()
+    fn refresh_skills(&self, force_reload: bool) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.refresh_packs(force_reload).boxed()
     }
 }

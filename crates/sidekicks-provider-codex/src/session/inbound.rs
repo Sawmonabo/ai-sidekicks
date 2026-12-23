@@ -196,6 +196,8 @@ pub(crate) enum CodexSessionCall {
     },
     /// Updates the installed pack and schedules a fork for changes to native switches.
     RefreshSkills {
+        /// The person requested a reload, including an unchanged skill pack.
+        force_reload: bool,
         /// Whether this conversation needs a new command listing.
         reply: oneshot::Sender<Result<bool, CodexError>>,
     },

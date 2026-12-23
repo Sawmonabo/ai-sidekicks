@@ -7,7 +7,7 @@ import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { isAvailableInPlace } from "#renderer/store/catalog-origin.js";
+import { isAvailableInPlace, isDisabledInProject } from "#renderer/store/catalog-origin.js";
 import { agentDefinitions } from "#renderer/store/agents/definitions.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
@@ -41,6 +41,7 @@ export function useChildMarks(
     const byId = new Map<string, AgentDefinitionListEntry>();
     const byRole = new Map<string, AgentDefinitionListEntry | undefined>();
     const projectRoles = new Set<string>();
+    const projectId = session?.shape === "project" ? session.projectId : undefined;
     if (saved.status === "served") {
       for (const entry of saved.definitions) {
         byId.set(entry.definitionId, entry);
@@ -48,11 +49,10 @@ export function useChildMarks(
           !hasNative ||
           session === undefined ||
           entry.orphaned ||
-          entry.disabledInProvider ||
+          isDisabledInProject(entry, projectId) ||
           entry.loadErrors.length > 0 ||
           !isAvailableInPlace(entry, session.place) ||
-          (entry.scope === "project" &&
-            (session.shape !== "project" || entry.projectId !== session.projectId))
+          (entry.scope === "project" && entry.projectId !== projectId)
         )
           continue;
         for (const [provider, form] of Object.entries(entry.callForms)) {

@@ -3,6 +3,7 @@
 //! changes under them, with the feed's rescan and failure notices. A file watch takes its roots
 //! once, so the owner starts a new one over every registered root each time a registration joins.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,11 +67,70 @@ pub(crate) struct RegistryFileWatch {
 
 // One registry's roots as the watch covers them, and where its notices go.
 struct Registration {
-    // The folder each root is watched through, with the filter that keeps the root.
-    watched: Vec<(PathBuf, WalkFilter)>,
-    // Each root's real path, under which the watch names its changes.
-    real_roots: Vec<PathBuf>,
+    watched: Vec<WatchedPath>,
     notices: mpsc::Sender<RegistryNotice>,
+}
+
+struct WatchedPath {
+    // A file or missing folder is watched through the nearest existing folder.
+    folder: PathBuf,
+    target: PathBuf,
+    requested: RegistryRoot,
+}
+
+impl WatchedPath {
+    // A directory replacement can change a file without naming it. Report each target
+    // in the registry's spelling, even if its parent is a symlink.
+    fn collect_change(&self, path: &Path, paths: &mut BTreeSet<PathBuf>) {
+        if self.target.starts_with(path) {
+            paths.insert(self.requested.path.clone());
+            if self.target != self.requested.path && self.folder == self.target {
+                paths.insert(self.target.clone());
+            }
+        } else if let Ok(suffix) = path.strip_prefix(&self.target) {
+            paths.insert(self.requested.path.join(suffix));
+            if self.target != self.requested.path {
+                // The skill inventory keys children by the resolved path.
+                paths.insert(path.to_owned());
+            }
+        }
+    }
+}
+
+// The feed applies only the first matching folder's filter. Share that filter across all
+// requested paths below the folder so one settings file cannot mask another.
+fn watched_roots<'a>(registrations: impl Iterator<Item = &'a Registration>) -> Vec<WatchedRoot> {
+    let mut watched: Vec<_> = registrations
+        .flat_map(|registration| &registration.watched)
+        .collect();
+    watched.sort_unstable_by(|a, b| a.folder.cmp(&b.folder));
+    let mut roots = BTreeMap::<&Path, Vec<PathBuf>>::new();
+    for entry in watched {
+        let root = entry
+            .folder
+            .ancestors()
+            .find(|ancestor| roots.contains_key(*ancestor))
+            .unwrap_or(&entry.folder);
+        let relative = entry
+            .target
+            .strip_prefix(root)
+            .expect("the watch covers this path");
+        roots.entry(root).or_default().push(relative.to_owned());
+    }
+    roots
+        .into_iter()
+        .map(|(path, targets)| WatchedRoot {
+            path: path.to_owned(),
+            filter: WalkFilter::new(move |relative| {
+                targets.iter().any(|target| {
+                    target.starts_with(relative)
+                        || relative
+                            .strip_prefix(target)
+                            .is_ok_and(|below| !below.iter().any(|part| part == ".git"))
+                })
+            }),
+        })
+        .collect()
 }
 
 impl RegistryFileWatch {
@@ -83,29 +143,13 @@ impl RegistryFileWatch {
         roots: Vec<RegistryRoot>,
     ) -> Result<mpsc::Receiver<RegistryNotice>, RegistryWatchError> {
         let mut watched = Vec::with_capacity(roots.len());
-        let mut real_roots = Vec::with_capacity(roots.len());
         for root in roots {
-            let (watched_root, real_root) = prepare_root(root).await?;
-            watched.push(watched_root);
-            real_roots.push(real_root);
+            watched.push(prepare_root(root).await?);
         }
         let (notices, receiver) = mpsc::channel(REGISTRY_NOTICE_CAPACITY);
-        let registration = Registration {
-            watched,
-            real_roots,
-            notices,
-        };
-        let watched_roots = self
-            .registrations
-            .iter()
-            .chain([&registration])
-            .flat_map(|registration| registration.watched.iter())
-            .map(|(path, filter)| WatchedRoot {
-                path: path.clone(),
-                filter: filter.clone(),
-            })
-            .collect();
-        let (watch, _feed) = <FileWatch>::start(watched_roots).await?;
+        let registration = Registration { watched, notices };
+        let roots = watched_roots(self.registrations.iter().chain([&registration]));
+        let (watch, _feed) = <FileWatch>::start(roots).await?;
         self.watch = Some(watch);
         self.send_to_each(|| RegistryNotice::Incomplete).await;
         self.registrations.push(registration);
@@ -126,6 +170,15 @@ impl RegistryFileWatch {
             FileWatchNotice::Changed(paths) => self.send_changes(&paths).await,
             FileWatchNotice::Incomplete => self.send_to_each(|| RegistryNotice::Incomplete).await,
             FileWatchNotice::Failed(failure) => {
+                if matches!(failure, FileWatchError::RootRemoved { .. }) {
+                    match self.rearm().await {
+                        Ok(()) => {
+                            self.send_to_each(|| RegistryNotice::Incomplete).await;
+                            return true;
+                        }
+                        Err(error) => tracing::error!(%error, "Cannot restart the registry watch"),
+                    }
+                }
                 let failure = Arc::new(failure);
                 self.send_to_each(|| RegistryNotice::Failed(Arc::clone(&failure)))
                     .await;
@@ -134,23 +187,32 @@ impl RegistryFileWatch {
         true
     }
 
+    // Removal ends the feed for every root. Resolve the affected folders again, including
+    // settings files whose parent may now need watching through its own parent.
+    async fn rearm(&mut self) -> Result<(), RegistryWatchError> {
+        for registration in &mut self.registrations {
+            for entry in &mut registration.watched {
+                *entry = prepare_root(entry.requested.clone()).await?;
+            }
+        }
+        let (watch, _feed) = <FileWatch>::start(watched_roots(self.registrations.iter())).await?;
+        self.watch = Some(watch);
+        Ok(())
+    }
+
     async fn send_changes(&mut self, paths: &[PathBuf]) {
         let mut is_open = Vec::with_capacity(self.registrations.len());
         for registration in &self.registrations {
-            let own_paths: Vec<PathBuf> = paths
-                .iter()
-                .filter(|path| {
-                    registration
-                        .real_roots
-                        .iter()
-                        .any(|root| path.starts_with(root))
-                })
-                .cloned()
-                .collect();
+            let mut own_paths = BTreeSet::new();
+            for path in paths {
+                for entry in &registration.watched {
+                    entry.collect_change(path, &mut own_paths);
+                }
+            }
             let is_delivered = own_paths.is_empty()
                 || registration
                     .notices
-                    .send(RegistryNotice::Changed(own_paths))
+                    .send(RegistryNotice::Changed(own_paths.into_iter().collect()))
                     .await
                     .is_ok();
             is_open.push(is_delivered);
@@ -174,11 +236,7 @@ impl RegistryFileWatch {
     }
 }
 
-// The folder a root is watched through with its filter, and the root's real path: the root itself
-// when it is there or is created, else its nearest parent there, filtered to the path down to it.
-async fn prepare_root(
-    root: RegistryRoot,
-) -> Result<((PathBuf, WalkFilter), PathBuf), RegistryWatchError> {
+async fn prepare_root(root: RegistryRoot) -> Result<WatchedPath, RegistryWatchError> {
     let root_failure = |failure| RegistryWatchError::Root {
         root: root.path.clone(),
         failure,
@@ -201,24 +259,23 @@ async fn prepare_root(
                 .map_err(root_failure)?;
         }
         let real_root = resolve_real_path(&root.path).await.map_err(root_failure)?;
-        let keeps_all = WalkFilter::new(|path| !path.ends_with(".git"));
-        return Ok(((root.path, keeps_all), real_root));
+        return Ok(WatchedPath {
+            folder: real_root.clone(),
+            target: real_root,
+            requested: root,
+        });
     }
     let parent = present_parent(&root.path).await.map_err(root_failure)?;
     let missing_part = root
         .path
         .strip_prefix(&parent)
-        .expect("a parent from the root's own ancestors prefixes it")
-        .to_path_buf();
-    let real_root = resolve_real_path(&parent)
-        .await
-        .map_err(root_failure)?
-        .join(&missing_part);
-    // Keeps the folders down to the root and everything under it, refusing every other subtree.
-    let keeps_path_to_root = WalkFilter::new(move |relative_path| {
-        missing_part.starts_with(relative_path) || relative_path.starts_with(&missing_part)
-    });
-    Ok(((parent, keeps_path_to_root), real_root))
+        .expect("a parent from the root's own ancestors prefixes it");
+    let folder = resolve_real_path(&parent).await.map_err(root_failure)?;
+    Ok(WatchedPath {
+        target: folder.join(missing_part),
+        folder,
+        requested: root,
+    })
 }
 
 // The nearest of `path`'s ancestors that is there.

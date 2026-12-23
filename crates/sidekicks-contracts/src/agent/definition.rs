@@ -346,6 +346,18 @@ pub struct AgentDefinitionCallForm {
     pub text: NonEmptyText,
 }
 
+/// A project where a global agent or skill has a different provider switch from its account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectProviderVisibility {
+    /// The project whose settings differ.
+    pub project_id: ProjectId,
+    /// The provider reporting the switch.
+    pub provider: ProviderId,
+    /// Whether the provider switches the entry off in this project.
+    pub disabled: bool,
+}
+
 definition_record! {
     /// One definition as the list serves it: the record, where it lives, and its provider facts,
     /// none excluding another, since an orphaned record can also carry a load error.
@@ -411,6 +423,9 @@ definition_record! {
         pub orphaned: bool,
         /// The provider's own configuration switches the agent off.
         pub disabled_in_provider: bool,
+        /// Project exceptions to the global file's account setting, in project order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub project_visibility: Vec<ProjectProviderVisibility>,
         /// Each provider whose load of the file fails, with the reason; empty when every provider
         /// loads it.
         #[garde(dive)]
@@ -515,6 +530,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderLoadError>(),
         Definition::read::<AgentDefinition>(),
         Definition::read::<AgentDefinitionCallForm>(),
+        Definition::read::<ProjectProviderVisibility>(),
         Definition::read::<AgentDefinitionListEntry>(),
         Definition::read::<AgentResolvedConfiguration>(),
         Definition::read::<requests::AgentDefinitionListResponse>(),

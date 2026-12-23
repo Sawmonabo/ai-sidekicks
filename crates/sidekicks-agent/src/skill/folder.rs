@@ -76,6 +76,7 @@ pub(super) fn row(
         call_forms: SkillCallForms::new(vec![]).expect("a skill can be off everywhere"),
         orphaned: record.orphaned,
         disabled_in_provider: Vec::new(),
+        project_visibility: Vec::new(),
         load_errors: ProviderLoadErrors::new(vec![]).expect("no failures is valid"),
     })
 }

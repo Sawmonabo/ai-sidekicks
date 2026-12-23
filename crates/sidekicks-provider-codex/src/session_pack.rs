@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use sidekicks_provider::driver::CurrentProviderAccount;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_pack::SkillPack;
 use sidekicks_provider::driver::skill::SkillLoadReport;
@@ -53,6 +53,7 @@ pub(crate) fn apply_skill_config(config: &mut Map<String, Value>, pack: &SkillPa
 pub(crate) async fn refresh_session(
     record: &mut CodexSessionRecord,
     forks: &Arc<CodexConfigForks>,
+    force_reload: bool,
 ) -> Result<bool, CodexError> {
     let pack = record.service.load_skill_pack(record.session_id).await?;
     let prior = &record.thread_settings.skill_pack;
@@ -68,7 +69,7 @@ pub(crate) async fn refresh_session(
             .await?;
         record.excluded_plugin_count = disabled.len();
     }
-    if changed {
+    if changed || force_reload {
         request_skills(
             &record.service,
             Some(
@@ -88,19 +89,22 @@ pub(crate) async fn refresh_session(
         forks.owe(record);
     }
     let agents_changed = agents?;
-    Ok(changed || agents_changed)
+    Ok(force_reload || changed || agents_changed)
 }
 
 impl CodexDriver {
     /// Refreshes each loaded conversation, including those running on their own agent binding.
-    pub(crate) async fn refresh_packs(&self) -> Result<(), DriverError> {
+    pub(crate) async fn refresh_packs(&self, force_reload: bool) -> Result<(), DriverError> {
         let mut first_failure = None;
         for service in self.registry.services() {
             for session in service.attached_sessions() {
                 let session_id = session.session_id();
                 let result =
-                    call_codex_session(&session, |reply| CodexSessionCall::RefreshSkills { reply })
-                        .await;
+                    call_codex_session(&session, |reply| CodexSessionCall::RefreshSkills {
+                        force_reload,
+                        reply,
+                    })
+                    .await;
                 match result {
                     Ok(Ok(true)) => self.sessions.provider_commands.refresh(session_id),
                     Ok(Ok(false)) => {}
@@ -120,42 +124,30 @@ impl CodexDriver {
         &self,
         folder: PathBuf,
         place: Option<sidekicks_contracts::place::WslPlace>,
+        account: Option<ProviderAccountId>,
+        force_reload: bool,
     ) -> Result<Vec<SkillLoadReport>, DriverError> {
-        let services: Vec<_> = self
-            .registry
-            .services()
-            .into_iter()
-            .filter(|service| {
-                service
-                    .dependencies()
-                    .guest
-                    .as_ref()
-                    .map(|guest| &guest.place)
-                    == place.as_ref()
-            })
-            .collect();
-        let Some(active) = services.iter().find(|service| service.is_serving()) else {
+        let Some(current) = account else {
             return Ok(Vec::new());
         };
-        let accounts = active
-            .dependencies()
-            .provider_accounts
-            .require_port()
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let CurrentProviderAccount::Current(current) = accounts
-            .current_account(crate::DESCRIPTOR.provider_id())
-            .await
-            .map_err(DriverError::Internal)?
-        else {
-            return Ok(Vec::new());
-        };
-        let Some(service) = services.into_iter().find(|service| {
-            service.is_serving() && service.provider_account_id().as_ref() == Some(&current)
+        let Some(service) = self.registry.services().into_iter().find(|service| {
+            service
+                .dependencies()
+                .guest
+                .as_ref()
+                .map(|guest| &guest.place)
+                == place.as_ref()
+                && service.is_serving()
+                && service.provider_account_id().as_ref() == Some(&current)
         }) else {
             return Ok(Vec::new());
         };
-        let reply =
-            request_skills(&service, Some(folder.to_string_lossy().into_owned()), false).await?;
+        let reply = request_skills(
+            &service,
+            Some(folder.to_string_lossy().into_owned()),
+            force_reload,
+        )
+        .await?;
         let mut reports = Vec::new();
         let Some(groups) = reply.get("data").and_then(Value::as_array) else {
             return Err(CodexError::Transport {
@@ -176,7 +168,7 @@ impl CodexDriver {
                 {
                     reports.push(SkillLoadReport {
                         path: PathBuf::from(path),
-                        enabled: row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        enabled: row.get("enabled").and_then(Value::as_bool),
                         error: None,
                     });
                 }
@@ -193,7 +185,7 @@ impl CodexDriver {
                 ) {
                     reports.push(SkillLoadReport {
                         path: PathBuf::from(path),
-                        enabled: true,
+                        enabled: None,
                         error: Some(reason.to_owned()),
                     });
                 }
