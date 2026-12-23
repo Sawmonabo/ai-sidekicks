@@ -14,7 +14,7 @@ use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, InstalledRuntime, RuntimeStore, StorageRemoval};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::setup::open_database_reader;
-use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+use sidekicks_store::database::connection::writer_open::{DAEMON_DATABASE_FILE_NAME, has_schema};
 use sidekicks_store::database::stored_column::text_column;
 
 use super::store::installed_runtime;
@@ -155,6 +155,9 @@ pub(crate) fn read_installations(data: &Path) -> io::Result<HashMap<WslPlace, In
         return Ok(HashMap::new());
     }
     let connection = open_database_reader(&database, 0).map_err(io::Error::other)?;
+    if !has_schema(&connection).map_err(io::Error::other)? {
+        return Ok(HashMap::new());
+    }
     let mut query = connection
         .prepare("SELECT version, digest, home, distro FROM wsl_runtimes")
         .map_err(io::Error::other)?;

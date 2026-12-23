@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_platforms::{Spawner, wsl};
+use sidekicks_platforms::{Spawner, entry_identity, wsl};
 use sidekicks_provider::account::homes::{
     AccountHome, HomeToErase, homes_to_erase, query_account_homes,
 };
@@ -19,8 +19,9 @@ use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::installation::preferred_distribution;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::database::connection::setup::open_database_reader;
-use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+use sidekicks_store::database::connection::writer_open::{DAEMON_DATABASE_FILE_NAME, has_schema};
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
@@ -57,19 +58,19 @@ pub(crate) enum ModeAccountsError {
 pub(crate) async fn read_account_homes(
     data_folder: &Path,
 ) -> Result<Vec<AccountHome>, ModeAccountsError> {
-    let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
-    tokio::task::spawn_blocking(
-        move || -> Result<Vec<AccountHome>, Box<dyn Error + Send + Sync>> {
-            if !database_path.try_exists()? {
-                return Ok(Vec::new());
-            }
-            let connection = open_database_reader(&database_path, ACCOUNT_HOMES_STATEMENTS)?;
-            Ok(query_account_homes(&connection)?)
-        },
-    )
+    let data = data_folder.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let rows = load_account_homes(&data)?;
+        let lookup = table_descriptor_lookup();
+        for row in &rows {
+            row.check_location(&data, &lookup)
+                .map_err(io::Error::other)?;
+        }
+        Ok::<_, io::Error>(rows)
+    })
     .await
     .map_err(ModeAccountsError::ReadEnded)?
-    .map_err(ModeAccountsError::Read)
+    .map_err(|error| ModeAccountsError::Read(Box::new(error)))
 }
 
 /// Every home an erase of `data_folder` deletes, as [`homes_to_erase`] reads them: the rows the
@@ -91,15 +92,31 @@ pub(crate) fn validate_account_homes(data: &Path) -> io::Result<()> {
 }
 
 fn load_homes_to_erase(data: &Path) -> io::Result<Vec<HomeToErase>> {
-    let database = data.join(DAEMON_DATABASE_FILE_NAME);
-    let rows = if database.try_exists()? {
-        let connection =
-            open_database_reader(&database, ACCOUNT_HOMES_STATEMENTS).map_err(io::Error::other)?;
-        query_account_homes(&connection).map_err(io::Error::other)?
-    } else {
-        Vec::new()
+    homes_to_erase(load_account_homes(data)?, data, &table_descriptor_lookup())
+}
+
+fn load_account_homes(data: &Path) -> io::Result<Vec<AccountHome>> {
+    let Some(folder) = entry_identity(data).none_if_missing()? else {
+        return Ok(Vec::new());
     };
-    homes_to_erase(rows, data, &table_descriptor_lookup())
+    if !folder.is_folder {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let database = data.join(DAEMON_DATABASE_FILE_NAME);
+    let Some(entry) = entry_identity(&database).none_if_missing()? else {
+        return Ok(Vec::new());
+    };
+    if !entry.metadata.is_file() {
+        return Err(io::Error::other(
+            "the accounts database is a link or a special file",
+        ));
+    }
+    let connection =
+        open_database_reader(&database, ACCOUNT_HOMES_STATEMENTS).map_err(io::Error::other)?;
+    if !has_schema(&connection).map_err(io::Error::other)? {
+        return Ok(Vec::new());
+    }
+    query_account_homes(&connection).map_err(io::Error::other)
 }
 
 /// What the providers' helper-mode legs read: a spawner of their own on the mode's runtime, the

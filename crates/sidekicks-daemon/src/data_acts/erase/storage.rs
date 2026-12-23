@@ -230,10 +230,10 @@ fn check_storage(data: &Path, folders: &[String]) -> io::Result<()> {
             "the service data folder is a link or a file",
         ));
     }
+    crate::data_acts::provider_accounts::validate_account_homes(data)?;
     let real = real_path(data)?;
     check_backup_settings(data, &real, folders)?;
     check_project_folders(data, &real, folders)?;
-    crate::data_acts::provider_accounts::validate_account_homes(data)?;
     check_folder_contents(data, managed_paths(data, folders))
 }
 

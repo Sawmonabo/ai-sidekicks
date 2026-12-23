@@ -232,14 +232,14 @@ pub(super) fn has_folder(path: &Path) -> io::Result<bool> {
 
 /// Checks the stored path against the account's generated location and rejects redirected
 /// account or credential folders, including on the distribution's mounted disk.
-pub(crate) fn check_managed_home(
+pub(super) fn check_managed_home(
     data: &Path,
     id: &ProviderAccountId,
     home: &Path,
     descriptor: Option<&ProviderDescriptor>,
 ) -> io::Result<bool> {
     account_name(id)?;
-    if home.as_os_str() != home_path(data, id).as_os_str() {
+    if home.to_str().is_none() || home.as_os_str() != home_path(data, id).as_os_str() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the account home is outside its managed location",
