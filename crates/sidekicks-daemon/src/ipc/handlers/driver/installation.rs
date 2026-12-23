@@ -1,6 +1,6 @@
 //! One check per command at a time. Settings, install jobs and file events share its result.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +61,8 @@ pub(crate) struct Installations {
     distributions: Mutex<Vec<Distribution>>,
     fetching: AsyncMutex<()>,
     checks: Mutex<HashMap<Key, Arc<AsyncMutex<()>>>>,
+    /// Only the checks requested by opening Settings, separate from scheduled version checks.
+    checking: Mutex<HashSet<Key>>,
     watchers: Mutex<HashMap<Key, watch::Sender<watch_commands::Resolution>>>,
     jobs: Mutex<HashMap<Key, progress::Job>>,
     stop: CancellationToken,
@@ -96,6 +98,7 @@ impl Installations {
             distributions: Mutex::default(),
             fetching: AsyncMutex::default(),
             checks: Mutex::default(),
+            checking: Mutex::default(),
             jobs: Mutex::default(),
             watchers: Mutex::default(),
             stop: CancellationToken::new(),
@@ -120,6 +123,9 @@ impl Installations {
         id: &ProviderId,
         paths: &ProviderCommandPathValues,
     ) -> Result<Vec<ProviderPlaceReading>, HandlerError> {
+        // Sample before reading the store so a finishing check cannot clear its indicator on
+        // an older reading. Its completion wakes the feed for the committed result.
+        let checking = lock(&self.checking).clone();
         let provider = id.clone();
         let (native, rows) = self
             .pool
@@ -144,6 +150,9 @@ impl Installations {
             installation = Some(ProviderInstallation::NoBuildForSystem {});
         }
         let mut readings = vec![ProviderPlaceReading {
+            is_checking: checking
+                .contains(&(id.clone(), None))
+                .then(Default::default),
             command_path: command_override(paths, id, place.as_ref()).cloned(),
             place,
             installation,
@@ -162,6 +171,9 @@ impl Installations {
                 };
                 let command_path = command_override(paths, id, place.as_ref()).cloned();
                 readings.push(ProviderPlaceReading {
+                    is_checking: checking
+                        .contains(&(id.clone(), place.clone()))
+                        .then(Default::default),
                     place,
                     installation,
                     command_path,

@@ -307,6 +307,10 @@ export interface ProviderPlaceReading {
    */
   place?: Place;
   /**
+   * Settings is refreshing this command. Its previous reading stays available until then.
+   */
+  isChecking?: true;
+  /**
    * What the last check there found, `null` until the place has been checked.
    */
   installation: ProviderInstallation | null;

@@ -43,8 +43,9 @@ export function commandVersion(
 /** An unchecked distribution keeps the provider from being declared absent. */
 export function installationState({
   places,
-}: ProviderSection): ProviderInstallation["state"] | undefined {
+}: ProviderSection): ProviderInstallation["state"] | "checking" | undefined {
   if (places.some(({ installation }) => installation?.state === "installed")) return "installed";
+  if (places.some((place) => place.isChecking)) return "checking";
   if (places.some(({ installation }) => installation?.state === "indeterminate"))
     return "indeterminate";
   if (places.some(({ installation }) => installation === null)) return undefined;
@@ -54,8 +55,10 @@ export function installationState({
 }
 
 /** The words for the command check on the provider, one place or a disabled setting. */
-export function installationWords(state: ProviderInstallation["state"] | undefined): string {
+export function installationWords(state: ReturnType<typeof installationState>): string {
   switch (state) {
+    case "checking":
+      return "Checking…";
     case undefined:
       return "Not checked yet";
     case "installed":

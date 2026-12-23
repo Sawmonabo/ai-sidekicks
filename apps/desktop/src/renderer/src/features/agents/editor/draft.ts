@@ -71,12 +71,33 @@ export function openDefinition(
   };
 }
 
+/** Names that share a destination with an editable definition. A project selects its own distro. */
+export function definitionNames(
+  entries: readonly AgentDefinitionListEntry[],
+  projectId: DefinitionDraft["projectId"],
+  saved?: AgentDefinitionListEntry,
+): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const row of entries) {
+    if (
+      row.definitionId !== saved?.definitionId &&
+      row.origin === (saved?.origin ?? "ours") &&
+      row.originProvider === saved?.originProvider &&
+      row.projectId === projectId &&
+      (projectId !== undefined || row.place?.distro === saved?.place?.distro)
+    ) {
+      names.add(foldName(row.name));
+    }
+  }
+  return names;
+}
+
 /** Duplicating a plugin's or provider's definition creates an independent editable copy. */
 export function copyDefinition(
   entry: AgentDefinitionListEntry,
   entries: readonly AgentDefinitionListEntry[],
 ): DefinitionDraft {
-  const used = new Set(entries.map((row) => foldName(row.name)));
+  const used = definitionNames(entries, entry.projectId);
   const base = `${entry.name} copy`;
   let name = base;
   for (let suffix = 2; used.has(foldName(name)); suffix++) name = `${base} ${suffix}`;

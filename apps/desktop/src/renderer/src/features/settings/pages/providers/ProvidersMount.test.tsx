@@ -106,7 +106,7 @@ describe("ProvidersMount", () => {
       ...providerSection("claude", "Claude Code"),
       places: [
         { ...place, place: "windows" },
-        { ...place, place: { distro: "Ubuntu" as DistroName } },
+        { ...place, place: { distro: "Ubuntu" as DistroName }, isChecking: true },
       ],
     };
     const { provider } = section;
@@ -157,6 +157,8 @@ describe("ProvidersMount", () => {
     expect(drawnText(container)).not.toContain("Not signed in");
     const native = within(container).getByRole("group", { name: "Windows" });
     const distribution = within(container).getByRole("group", { name: "Ubuntu (WSL)" });
+    expect(screenButton(distribution, "Checking…").disabled).toBe(true);
+    expect(screenButton(native, "Check again").disabled).toBe(false);
     const failure: ProviderInstallUpdateProgress = {
       provider,
       state: "notUpdated",

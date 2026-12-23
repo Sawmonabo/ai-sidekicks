@@ -136,6 +136,14 @@ pub struct ProviderPlaceReading {
     )]
     #[schemars(with = "Place")]
     pub place: Option<Place>,
+    /// Settings is refreshing this command. Its previous reading stays available until then.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub is_checking: Option<True>,
     /// What the last check there found, `null` until the place has been checked.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<ProviderInstallation>")]

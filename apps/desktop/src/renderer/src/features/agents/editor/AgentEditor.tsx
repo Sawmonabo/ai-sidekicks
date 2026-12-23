@@ -24,6 +24,7 @@ import { ProviderBindings } from "./components/ProviderBindings.js";
 import { TryIt } from "./components/TryIt.js";
 import {
   copyDefinition,
+  definitionNames,
   definitionWrite,
   editedFields,
   openDefinition,
@@ -73,14 +74,11 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const status = useLatestRef({ busy, dirty });
   const committed = useRef(false);
   const interrupt = useRef<(() => void) | undefined>(undefined);
-  const conflict = entries?.some(
-    (entry) =>
-      entry.definitionId !== definitionId &&
-      entry.projectId === draft.projectId &&
-      entry.origin === (saved?.origin ?? "ours") &&
-      entry.originProvider === saved?.originProvider &&
-      foldName(entry.name) === foldName(draft.name.trim()),
+  const names = useMemo(
+    () => (readOnly || !entries ? undefined : definitionNames(entries, draft.projectId, saved)),
+    [readOnly, entries, draft.projectId, saved],
   );
+  const conflict = names?.has(foldName(draft.name.trim()));
   useLayoutEffect(
     () =>
       frameStore.leaveGuard.register({

@@ -1,14 +1,11 @@
 import type { ProviderReadiness } from "@ai-sidekicks/contracts/provider/account/record";
-import type {
-  ProviderInstallation,
-  ProviderSection,
-} from "@ai-sidekicks/contracts/provider/settings";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ReactNode } from "react";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { commandVersion, installationWords } from "../command/place.js";
+import { commandVersion, type installationState, installationWords } from "../command/place.js";
 
 /** A working command does not establish a login. Each place reports its own version. */
 export function ReadinessRow({
@@ -20,7 +17,7 @@ export function ReadinessRow({
   readonly section: ProviderSection;
   readonly readiness: ProviderReadiness | undefined;
   readonly hasAccounts: boolean;
-  readonly state: ProviderInstallation["state"] | undefined;
+  readonly state: ReturnType<typeof installationState>;
 }): ReactNode {
   const clockLocale = useClockLocale();
   const first = section.places[0];

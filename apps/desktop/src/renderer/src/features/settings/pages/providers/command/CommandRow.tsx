@@ -35,7 +35,7 @@ export function CommandRow({
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
   const { provider, name } = section;
-  const { place, commandPath, installation, checkedAt } = reading;
+  const { place, commandPath, installation, checkedAt, isChecking } = reading;
   const distro = typeof place === "object" ? place.distro : undefined;
   const label = placeName(place);
   const windows = place === "windows";
@@ -61,6 +61,7 @@ export function CommandRow({
   const isBusy = operation !== undefined || isUpdating || isInstalling;
   const value = draft ?? commandPath ?? "";
   const changed = value !== (commandPath ?? "");
+  const checking = operation === "check" || operation === "save" || (isChecking && !changed);
 
   async function run(action: Operation): Promise<void> {
     setOperation(action);
@@ -112,10 +113,11 @@ export function CommandRow({
       type="button"
       className="meridian-settings-page__action meridian-action-button"
       title={isStopped && distro !== undefined ? `Checking starts ${distro}.` : undefined}
-      disabled={isBusy}
+      disabled={isBusy || checking}
+      aria-busy={checking}
       onClick={() => void run(changed ? "save" : "check")}
     >
-      {operation === "check" || operation === "save" ? "Checking…" : changed ? "Save" : checkLabel}
+      {checking ? "Checking…" : changed ? "Save" : checkLabel}
     </button>
   );
   const path = !unavailable && (
@@ -159,7 +161,7 @@ export function CommandRow({
         Cancel
       </button>
     </>
-  ) : installation?.state === "notInstalled" ? (
+  ) : installation?.state === "notInstalled" && !isChecking ? (
     <button
       type="button"
       className="meridian-settings-page__action meridian-action-button"
@@ -195,7 +197,11 @@ export function CommandRow({
           <span className="meridian-provider-command__name">{label}</span>
           {path}
           <span>
-            {version ? <WireFigure {...version} /> : installationWords(installation?.state)}
+            {version ? (
+              <WireFigure {...version} />
+            ) : (
+              !checking && installationWords(installation?.state)
+            )}
             {isStopped && checkedAt !== null && (
               <>
                 {" · checked "}
@@ -236,11 +242,11 @@ export function CommandRow({
           {check}
         </div>
       )}
-      {confirmed && (
+      {confirmed && installed && (
         <AnnouncedLine
           element="p"
           className="meridian-settings-page__aside"
-          words={`${name} was checked again where it lives now.`}
+          words={`Checked ${name}${label ? ` · ${label}` : ""}.`}
           politeness="polite"
         />
       )}

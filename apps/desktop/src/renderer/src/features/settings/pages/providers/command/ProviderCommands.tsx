@@ -362,16 +362,17 @@ function PlaceSwitch({
 }): ReactNode {
   const switchId = useId();
   const label = placeName(place);
-  const installation = placeReading(section, place)?.installation;
+  const reading = placeReading(section, place);
+  const installation = reading?.installation;
   const canToggle = installation?.state === "installed";
   const where =
     place === undefined ? "" : place === "windows" ? " on Windows" : ` in ${place.distro}`;
-  const missing = installation?.state === "notInstalled";
+  const missing = !reading?.isChecking && installation?.state === "notInstalled";
   const title = missing
     ? `${section.name} is not installed${where}.`
     : canToggle
       ? undefined
-      : installationWords(installation?.state);
+      : installationWords(reading?.isChecking ? "checking" : installation?.state);
   const why = missing && place !== undefined ? installationWords(installation.state) : title;
   return (
     <div className="meridian-provider-command__switch" title={title}>

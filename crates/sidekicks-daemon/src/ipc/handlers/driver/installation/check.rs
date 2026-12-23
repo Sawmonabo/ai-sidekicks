@@ -298,6 +298,7 @@ impl Installations {
                 let Ok(guard) = self.check_lock(&key).try_lock_owned() else {
                     continue;
                 };
+                lock(&self.checking).insert(key.clone());
                 let checks = Arc::clone(self);
                 tokio::spawn(async move {
                     let _guard = guard;
@@ -309,9 +310,12 @@ impl Installations {
                     if let Some(Err(error)) = checks.stop.run_until_cancelled(run).await {
                         tracing::warn!(?error, "a provider check failed");
                     }
+                    lock(&checks.checking).remove(&key);
+                    checks.changes.send_replace(());
                 });
             }
         }
+        self.changes.send_replace(());
         Ok(())
     }
 }
