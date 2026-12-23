@@ -2,12 +2,11 @@ import { useEffect, useRef } from "react";
 
 import type { SettingsFileRepair } from "@ai-sidekicks/contracts/machine/settings";
 import type { ToastRequest } from "#renderer/store/window/store.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
-import { machineSettingsHolder } from "#renderer/services/machine-settings/holder.js";
+import type { MachineSettingsStore } from "#renderer/services/machine-settings/store.js";
 import type { OpenWindowStore } from "../window/stores.js";
 
 /** What a settings file's toast says, by file. */
@@ -49,20 +48,16 @@ const APPEARANCE_WORDS: SettingsFileWords = {
  */
 export function useSettingsFileToasts(
   windows: readonly OpenWindowStore[],
-  bridge: PlatformBridge,
+  machineSettings: MachineSettingsStore | undefined,
   appearance: AppearanceClient,
 ): void {
   const windowsRef = useLatestRef(windows);
   const raiseStandingRef = useRef<(() => void) | undefined>(undefined);
   useEffect(() => {
-    // Acquired here, so the window reads the settings feed from its start, not only while a
-    // settings page that reads it is open.
-    const machineSettings = machineSettingsHolder.acquire(bridge);
-    machineSettings.start();
     let painted: PaintedAppearance | undefined;
     const raiseStanding = (): void => {
       const requests = standingRequests(
-        machineSettings.snapshot().reading?.repair,
+        machineSettings?.snapshot().reading?.repair,
         painted?.repair,
       );
       for (const { store } of windowsRef.current) {
@@ -74,7 +69,7 @@ export function useSettingsFileToasts(
     raiseStandingRef.current = raiseStanding;
     raiseStanding();
     const stopKeyboardMap = keybindingOverrides.subscribe(raiseStanding);
-    const stopMachineSettings = machineSettings.subscribe(raiseStanding);
+    const stopMachineSettings = machineSettings?.subscribe(raiseStanding);
     const stopAppearance = appearance.subscribe((next) => {
       painted = next;
       raiseStanding();
@@ -82,10 +77,10 @@ export function useSettingsFileToasts(
     return () => {
       raiseStandingRef.current = undefined;
       stopKeyboardMap();
-      stopMachineSettings();
+      stopMachineSettings?.();
       stopAppearance();
     };
-  }, [bridge, appearance, windowsRef]);
+  }, [machineSettings, appearance, windowsRef]);
   // A window opened since is shown what still stands; the keys keep the others from a repeat.
   useEffect(() => {
     raiseStandingRef.current?.();

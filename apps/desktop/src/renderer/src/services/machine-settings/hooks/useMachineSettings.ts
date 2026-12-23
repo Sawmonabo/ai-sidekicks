@@ -5,7 +5,7 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { MachineSettings } from "@ai-sidekicks/contracts/machine/settings";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
+import { type KeyBoundValueAccess, useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { requestReadOnWindowFocus } from "#renderer/store/reads/triggers.js";
 import type { MachineSettingsStore } from "../store.js";
@@ -46,11 +46,7 @@ export interface MachineSettingsBinding {
 export function useMachineSettings(bridge: PlatformBridge): MachineSettingsBinding {
   // Held against the transport, so a second page in the window opens on the store the first
   // acquired, and a page carried across a scenario switch never reads the retired bridge's store.
-  const { value: store, subscribe } = useKeyBoundValue(
-    machineSettingsHolder,
-    bridge,
-    startMachineSettingsStore,
-  );
+  const { value: store, subscribe } = useMachineSettingsStore(bridge, true);
   const read = useCallback(() => store?.snapshot() ?? NOTHING_CHOSEN, [store]);
   const snapshot = useSyncExternalStore(subscribe, read, read);
   // The window's return re-opens a refused feed; the transport's return is the feed's own.
@@ -79,7 +75,16 @@ export function useMachineSettings(bridge: PlatformBridge): MachineSettingsBindi
   };
 }
 
-/** Subscribe a store to the service's feed. Idempotent, so strict mode subscribes once. */
-function startMachineSettingsStore(store: MachineSettingsStore): void {
-  store.start();
+/** Share the settings feed from the service's first answer, including before a page opens. */
+export function useMachineSettingsStore(
+  bridge: PlatformBridge,
+  hasServiceAnswered: boolean,
+): KeyBoundValueAccess<MachineSettingsStore> {
+  const start = useCallback(
+    (store: MachineSettingsStore) => {
+      if (hasServiceAnswered) store.start();
+    },
+    [hasServiceAnswered],
+  );
+  return useKeyBoundValue(machineSettingsHolder, bridge, start);
 }

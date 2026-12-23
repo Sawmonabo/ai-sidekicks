@@ -18,6 +18,7 @@ import { startDiagramWorker } from "#renderer/components/Markdown/diagram/worker
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { PictureReads, PictureReadsContext } from "#renderer/services/artifacts/picture-reads.js";
 import { pictureCacheByteCap } from "#renderer/lib/picture-cache-cap.js";
+import { useMachineSettingsStore } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { providerSectionsFeedFor } from "#renderer/services/daemon/provider-sections.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type OpenWindows } from "#renderer/services/window/open-windows.js";
@@ -127,7 +128,8 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
 
   // Each window's frame store, kept here so the app's commands act on the window used last.
   const { windowStores, windows, hasServiceAnswered } = useWindowStores(openWindows, bridge);
-  useScreenReaderMode(hasServiceAnswered ? bridge : undefined, openWindows);
+  const { value: machineSettings } = useMachineSettingsStore(bridge, hasServiceAnswered);
+  useScreenReaderMode(machineSettings, openWindows);
   // The provider list is read once the service answers, and the windows stay under their boot
   // cover until it settles, so no screen draws a provider's name before the list holds it. A list
   // that could not be read lifts the cover too: each screen naming a provider then says it failed.
@@ -183,7 +185,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     [bridge, windowStores],
   );
   useSafeStartToast(windows, isRestoreOffered, restoreWindows);
-  useSettingsFileToasts(windows, bridge, appearance);
+  useSettingsFileToasts(windows, machineSettings, appearance);
 
   return (
     <DefinitionOrderContext.Provider value={order}>
