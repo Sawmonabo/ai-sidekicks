@@ -56,13 +56,12 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
     isEnabled: !isViewRoute(props.route),
   });
   const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
-  const { floorRef, isBelowFloor } = useReportWindowFloor(props.onWindowFloorChange);
+  const floorRef = useReportWindowFloor(props.onWindowFloorChange);
   const clock = useClock();
   return (
     <div
       ref={sessionsTrack.frameRef}
       className="meridian-frame"
-      data-single-column={isBelowFloor || undefined}
       data-sessions-track={sessionsTrack.state}
       onTransitionEnd={sessionsTrack.onTransitionEnd}
       onTransitionCancel={sessionsTrack.onTransitionEnd}

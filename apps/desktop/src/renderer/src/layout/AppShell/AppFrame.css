@@ -6,8 +6,16 @@
    px; above it the frame is fluid. On macOS the rail is as wide as the traffic lights, whose area
    starts the content at `env(titlebar-area-x)`; that value is undefined in fullscreen and on every
    other platform, where the rail keeps its own width. */
-.meridian-frame {
+:root {
   --meridian-frame-rail-track: max(var(--meridian-rail-width), env(titlebar-area-x, 0px));
+  --meridian-window-width-floor: calc(
+    var(--meridian-frame-rail-track) + var(--meridian-sessions-track-width) +
+      var(--meridian-conversation-floor) + var(--meridian-pane-floor-widest)
+  );
+  --meridian-frame-layout: if(style(--meridian-window-width-floor > 100vw): single; else: split);
+}
+
+.meridian-frame {
   display: grid;
   grid-template-columns: var(--meridian-frame-rail-track) 0 minmax(0, 1fr);
   min-width: var(--meridian-reflow-min-width);
@@ -25,25 +33,21 @@
     minmax(0, 1fr);
 }
 
-/* Below the measured window floor the open list takes the whole width beside the rail.
-   Keep the other screen mounted so returning to it preserves its working position. */
-.meridian-frame[data-single-column] {
-  --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
-}
+/* The first visible layout can follow a much smaller hidden window. Let the same floor
+   main measures decide the grid on every layout, including before resize delivery. */
+@container style(--meridian-frame-layout: single) {
+  .meridian-frame {
+    --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
+  }
 
-.meridian-frame[data-single-column]:is(
-    [data-sessions-track="opening"],
-    [data-sessions-track="open"]
-  ) {
-  grid-template-columns: var(--meridian-frame-rail-track) var(--meridian-track-available) 0;
-}
+  .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="open"]) {
+    grid-template-columns: var(--meridian-frame-rail-track) var(--meridian-track-available) 0;
+  }
 
-.meridian-frame[data-single-column]:is(
-    [data-sessions-track="opening"],
-    [data-sessions-track="open"]
-  )
-  .meridian-frame__column {
-  display: none;
+  .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="open"])
+    .meridian-frame__column {
+    display: none;
+  }
 }
 
 /* The grid itself moves, so the screen column slides over as the sessions track opens or closes.
@@ -101,10 +105,7 @@
   position: fixed;
   inset-block-start: 0;
   inset-inline-start: 0;
-  inline-size: calc(
-    var(--meridian-frame-rail-track) + var(--meridian-sessions-track-width) +
-      var(--meridian-conversation-floor) + var(--meridian-pane-floor-widest)
-  );
+  inline-size: var(--meridian-window-width-floor);
   block-size: var(--meridian-window-height-floor);
   visibility: hidden;
   pointer-events: none;
