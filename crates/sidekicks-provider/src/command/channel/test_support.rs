@@ -15,6 +15,7 @@ use sidekicks_platforms::{ProcessClaim, link_program};
 #[cfg(test)]
 use sidekicks_platforms::{harness_test_name, pin_process_for_inspection};
 
+use super::endpoint::CommandEndpoint;
 use super::{
     ChannelKem, ChannelPrivateKey, ChannelPublicKey, CommandChannel, DaemonRequest, Direction,
     PARTY_KEY_ARGUMENT_PREFIX, PartyId, PartyRecord, REQUESTS_FOLDER, open, parse_record_name,
@@ -172,6 +173,11 @@ pub(crate) fn names_in(folder: &Path) -> Vec<String> {
                 .into_owned()
         })
         .collect()
+}
+
+/// The native channel for a test that plays the local wrapper process.
+pub fn local_party_channel(endpoint: &CommandEndpoint) -> &CommandChannel {
+    endpoint.local().expect("the wrapper runs on this computer")
 }
 
 /// Writes `record`, sealed by `keys`, where `channel` reads `party`'s record numbered `sequence`.

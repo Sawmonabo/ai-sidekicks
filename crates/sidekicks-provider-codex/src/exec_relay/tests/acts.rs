@@ -12,8 +12,8 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{EXECUTOR_STOPS_RELAYED_COMMAND_TREE, harness_test_name};
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::channel::test_support::{
-    PARTY_PROCESS_TEST, end_party, new_party_keys, party_command, ready_parties, sent_requests,
-    serve_as_party_process, write_party_record,
+    PARTY_PROCESS_TEST, end_party, local_party_channel, new_party_keys, party_command,
+    ready_parties, sent_requests, serve_as_party_process, write_party_record,
 };
 use sidekicks_provider::command::channel::{DaemonRequest, PartyRecord};
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
@@ -119,8 +119,9 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         wrapper.stdout.take().expect("its output"),
     ));
     let party = ready_parties(&mut lines, 1)[0];
+    let party_channel = local_party_channel(&channel.channel);
     write_party_record(
-        &channel.channel,
+        party_channel,
         &keys,
         party,
         1,
@@ -136,7 +137,7 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
     )
     .await;
     // The wrapper's start is acknowledged and answered `Go`, so the stop is the third request.
-    let written_requests = || sent_requests(&channel.channel, &keys);
+    let written_requests = || sent_requests(party_channel, &keys);
     poll_until(|| written_requests().len(), |written| *written == 2).await;
     // From here the clock moves only once nothing can run, so the hold cannot run out before the
     // poll below, and a terminate passed on at once reaches the executor before it.

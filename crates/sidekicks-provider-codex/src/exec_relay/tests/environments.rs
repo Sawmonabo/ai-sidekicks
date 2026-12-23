@@ -28,6 +28,7 @@ use super::{
 use crate::exec_relay::executor::{CodexExecutor, DETACHED_CONNECTION_HOLD, RelayConnectionId};
 use crate::exec_relay::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 use crate::exec_relay::{CODEX_RELAY_ENVIRONMENT_ID, CodexExecRelay};
+use crate::service::process::CodexProcessLaunch;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::connection::scripted_service::{ScriptedService, scripted_connection};
 
@@ -123,9 +124,16 @@ async fn each_environment_is_admitted_by_its_own_token() {
     );
 
     let started = relay
-        .start(tokio::process::Command::new(
-            folder.path().join("unexpected-executor"),
-        ))
+        .start(
+            CodexProcessLaunch {
+                distribution: None,
+                program: folder.path().join("unexpected-executor"),
+                arguments: Vec::new(),
+                environment: Vec::new(),
+                working_folder: folder.path().to_owned(),
+            },
+            None,
+        )
         .await
         .expect("the relay readies its running executor's next start");
     let retired = std::iter::once(&presented).chain(added.iter().map(|(_id, token)| token));
