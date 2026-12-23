@@ -5,7 +5,6 @@
 //! working folder kept inside the plugin's folder, and an address refused where Codex refuses it.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -14,11 +13,8 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use super::{PluginFileReadError, read_json_file};
+use crate::plugins::installation::AGENT_MANIFEST;
 
-// The manifest at the plugin's root, and the schema prefix that makes it this format's.
-const MANIFEST_FILE: &str = "plugin.json";
-const SCHEMA_PREFIX: &str = "https://agent-plugins.org/schemas/";
-const MANIFEST_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 // The servers' file at the plugin's root and its schema.
 const MCP_FILE: &str = "mcp.json";
 const MCP_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
@@ -70,63 +66,16 @@ struct PluginFolders {
     data: PathBuf,
 }
 
-/// The servers of the plugin at `plugin_root`, which logs name by `plugin_key`, by name, as
-/// entries of Codex's config, where its root `plugin.json` names this format's schema; `None`
-/// where it has no such manifest and Codex reads the plugin in its own format. A server Codex
-/// refuses is logged and skipped. The plugin's data folder is shared across versions.
-/// Fails as a file cannot be read or is not of the format's shape, or the
-/// manifest names a version of the format Codex does not read.
+/// Read the servers for a recognized Agent Plugins manifest. Fails if the server file
+/// cannot be read or does not conform to its declared format.
 pub(super) async fn read_agent_format_servers(
     home: &Path,
     plugin_root: &Path,
     plugin_key: &str,
-) -> Result<Option<Map<String, Value>>, PluginFileReadError> {
-    let manifest_file = Path::new(MANIFEST_FILE);
-    // Codex takes no link and nothing but a file as the manifest, and then reads no manifest.
-    match tokio::fs::symlink_metadata(plugin_root.join(manifest_file)).await {
-        Ok(metadata) if !metadata.file_type().is_file() => return Ok(Some(Map::new())),
-        Ok(_metadata) => {}
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(failure) => {
-            return Err(PluginFileReadError::Unreadable {
-                file: manifest_file.to_path_buf(),
-                failure,
-            });
-        }
-    }
-    let Some(manifest) = read_json_file(plugin_root, manifest_file).await? else {
-        return Ok(None);
-    };
-    match manifest.get("$schema").and_then(Value::as_str) {
-        Some(MANIFEST_SCHEMA) => {}
-        Some(schema) if schema.starts_with(SCHEMA_PREFIX) => {
-            return Err(PluginFileReadError::Malformed {
-                file: manifest_file.to_path_buf(),
-                failure: None,
-            });
-        }
-        Some(_) | None => return Ok(None),
-    }
+) -> Result<Map<String, Value>, PluginFileReadError> {
     let mcp_file = Path::new(MCP_FILE);
-    match tokio::fs::symlink_metadata(plugin_root.join(mcp_file)).await {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_metadata) => {
-            tracing::warn!(
-                plugin = %plugin_key,
-                "an agent plugin's mcp file is not a file; it declares no servers"
-            );
-            return Ok(Some(Map::new()));
-        }
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(Some(Map::new())),
-        Err(failure) => {
-            return Err(PluginFileReadError::Unreadable {
-                file: mcp_file.to_path_buf(),
-                failure,
-            });
-        }
-    }
     let Some(file) = read_json_file(plugin_root, mcp_file).await? else {
-        return Ok(Some(Map::new()));
+        return Ok(Map::new());
     };
     let file = AgentFormatMcpFile::deserialize(&file)
         .ok()
@@ -139,7 +88,7 @@ pub(super) async fn read_agent_format_servers(
         plugin_key
             .rsplit_once('@')
             .ok_or_else(|| PluginFileReadError::Malformed {
-                file: manifest_file.to_owned(),
+                file: PathBuf::from(AGENT_MANIFEST),
                 failure: None,
             })?;
     let mut digest = Sha256::new();
@@ -179,7 +128,7 @@ pub(super) async fn read_agent_format_servers(
         );
         servers.retain(|_name, entry| entry.get("command").is_none());
     }
-    Ok(Some(servers))
+    Ok(servers)
 }
 
 impl PluginFolders {

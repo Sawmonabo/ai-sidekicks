@@ -11,6 +11,7 @@ use sidekicks_std::yaml::{read_front_matter, split_front_matter};
 use walkdir::WalkDir;
 
 use super::PluginRoot;
+use crate::inbound_json::decode_inbound_json;
 
 const METADATA_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -84,15 +85,19 @@ pub fn child(folder: &Path, name: &str) -> Option<PathBuf> {
     Some(candidate)
 }
 
-fn read_text(path: &Path) -> io::Result<String> {
-    let mut text = String::new();
+/// Reads a regular plugin file up to the metadata limit. Fails on I/O or size errors.
+pub fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("Expected a regular plugin file."));
+    }
+    let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(METADATA_MAX_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > METADATA_MAX_BYTES {
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > METADATA_MAX_BYTES {
         return Err(io::Error::other("Plugin metadata exceeds the read limit."));
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 /// Reads one optional JSON file without following a manifest path outside the installation.
@@ -101,8 +106,8 @@ pub fn metadata(folder: &Path, name: &str) -> Value {
     let Some(path) = child(folder, name) else {
         return Value::Null;
     };
-    match read_text(&path) {
-        Ok(text) => match serde_json::from_str(&text) {
+    match read_bytes(&path) {
+        Ok(bytes) => match serde_json::from_str(&decode_inbound_json(&bytes)) {
             Ok(record) => record,
             Err(error) => {
                 tracing::warn!(line = error.line(), "Invalid plugin metadata");
@@ -127,7 +132,9 @@ pub fn paths<'a>(field: &'a Value, fallback: &'a str) -> Vec<&'a str> {
 }
 
 fn markdown_item(path: &Path, fallback: &str) -> Option<PluginItem> {
-    let text = match read_text(path) {
+    let text = match read_bytes(path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
+    {
         Ok(text) => text,
         Err(error) => {
             tracing::warn!(%error, "Cannot read a plugin item");

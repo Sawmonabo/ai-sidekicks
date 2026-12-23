@@ -13,6 +13,7 @@ use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::plugin::inventory::{child, read_bytes};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 
 use crate::DESCRIPTOR;
@@ -21,17 +22,12 @@ use crate::mcp::config::server_entry::{
     read_codex_server_transport,
 };
 use crate::plugins::InstalledServers;
+use crate::plugins::installation::{AGENT_MANIFEST, Package};
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
 mod agent_format;
 
-// Where a plugin's manifest may sit under its folder, in the order Codex looks.
-const MANIFEST_PATHS: [[&str; 2]; 3] = [
-    [".codex-plugin", "plugin.json"],
-    [".claude-plugin", "plugin.json"],
-    [".cursor-plugin", "plugin.json"],
-];
 // The MCP file a plugin's folder holds where its manifest names none.
 const DEFAULT_MCP_FILE: &str = ".mcp.json";
 // The member of an MCP file, or of a manifest, holding the servers.
@@ -153,19 +149,23 @@ pub(crate) async fn server_entries(
             continue;
         };
         let folder = home.to_owned();
-        let lookup = tokio::task::spawn_blocking(move || package.folder(&folder)).await;
-        let plugin_root = match lookup
+        let lookup = tokio::task::spawn_blocking(move || package.resolve(&folder)).await;
+        let package = match lookup
             .map_err(io::Error::other)
             .and_then(std::convert::identity)
         {
-            Ok(Some(root)) => root,
+            Ok(Some(package)) => package,
             Ok(None) => continue,
             Err(error) => {
-                tracing::warn!(plugin = %plugin_key, %error, "could not read the installed plugin folder");
+                tracing::warn!(
+                    plugin = %plugin_key,
+                    error = &error as &(dyn Error + 'static),
+                    "could not read the installed plugin folder"
+                );
                 continue;
             }
         };
-        let entries = match read_plugin_server_map(home, &plugin_root, &plugin_key).await {
+        let entries = match read_plugin_server_map(home, &package, &plugin_key).await {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(
@@ -219,36 +219,25 @@ pub(crate) async fn server_entries(
                 },
                 plugin_key: plugin_key.clone(),
                 entry,
-                plugin_root: plugin_root.clone(),
+                plugin_root: package.folder.clone(),
             });
         }
     }
     servers
 }
 
-// The servers of the plugin in `plugin_root`, which logs name by `plugin_key`, by name: none
-// where it has no manifest. A plugin in the Agent Plugins format is read in its own format first,
-// as Codex reads it.
+// Resolve the server map from the same manifest that selected the installed revision.
 async fn read_plugin_server_map(
     home: &Path,
-    plugin_root: &Path,
+    package: &Package,
     plugin_key: &str,
 ) -> Result<Map<String, Value>, PluginFileReadError> {
-    if let Some(servers) = read_agent_format_servers(home, plugin_root, plugin_key).await? {
-        return Ok(servers);
+    let plugin_root = &package.folder;
+    if package.file == AGENT_MANIFEST {
+        return read_agent_format_servers(home, plugin_root, plugin_key).await;
     }
-    let mut manifest = None;
-    for [folder, file] in MANIFEST_PATHS {
-        let manifest_file = Path::new(folder).join(file);
-        if let Some(value) = read_json_file(plugin_root, &manifest_file).await? {
-            manifest = Some((manifest_file, value));
-            break;
-        }
-    }
-    let Some((manifest_file, manifest)) = manifest else {
-        return Ok(Map::new());
-    };
-    let manifest = CodexPluginManifest::deserialize(&manifest).map_err(|failure| {
+    let manifest_file = PathBuf::from(package.file);
+    let manifest = CodexPluginManifest::deserialize(&package.manifest).map_err(|failure| {
         PluginFileReadError::Malformed {
             file: manifest_file.clone(),
             failure: Some(failure),
@@ -314,8 +303,21 @@ async fn read_json_file(
     plugin_root: &Path,
     file: &Path,
 ) -> Result<Option<Value>, PluginFileReadError> {
-    let bytes = match tokio::fs::read(plugin_root.join(file)).await {
-        Ok(bytes) => bytes,
+    let root = plugin_root.to_owned();
+    let name = file.to_owned();
+    let read = tokio::task::spawn_blocking(move || {
+        name.to_str()
+            .and_then(|relative| child(&root, relative))
+            .map(|path| read_bytes(&path))
+            .transpose()
+    })
+    .await;
+    let bytes = match read
+        .map_err(io::Error::other)
+        .and_then(std::convert::identity)
+    {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
         Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(failure) => {
             return Err(PluginFileReadError::Unreadable {

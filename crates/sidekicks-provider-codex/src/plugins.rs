@@ -45,10 +45,10 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(crate) mod accounts;
 pub(crate) mod apps;
 mod catalog;
-mod installation;
+pub(crate) mod installation;
 
 pub(crate) use catalog::PluginCatalog;
-use installation::{Installation, MANIFEST};
+use installation::{Installation, Package};
 
 /// The marketplace metadata Codex writes after a successful upgrade.
 const MARKETPLACES: &str = ".tmp/marketplaces";
@@ -225,12 +225,12 @@ impl Selection {
         )
     }
 
-    fn installed_folder(&self, home: &Path) -> Result<Option<PathBuf>, DriverError> {
+    fn installed_package(&self, home: &Path) -> Result<Option<Package>, DriverError> {
         let Some(package) = self.installation() else {
             return Ok(None);
         };
         package
-            .folder(home)
+            .resolve(home)
             .map_err(|error| DriverError::Internal(Box::new(error)))
     }
 }
@@ -499,20 +499,32 @@ impl ProviderPlugins for CodexDriver {
                 for entry in listing.selections().filter(|entry| entry.plugin.installed) {
                     let mut summary = entry.summary()?;
                     if entry.plugin.enabled {
-                        if let Some(folder) = entry.installed_folder(&home)? {
-                            if read_roots {
-                                let manifest = metadata(&folder, MANIFEST);
-                                result.roots.push(read_files(
-                                    &summary,
-                                    &folder,
-                                    &manifest,
-                                    &mut empty_items(),
-                                ));
+                        match entry.installed_package(&home) {
+                            Ok(Some(package)) => {
+                                if read_roots {
+                                    result.roots.push(read_files(
+                                        &summary,
+                                        &package.folder,
+                                        &package.manifest,
+                                        &mut empty_items(),
+                                    ));
+                                }
                             }
-                        } else {
-                            summary.load_error = NonEmptyText::new(
-                                "Codex couldn't find this plugin's files.".to_owned(),
-                            );
+                            Ok(None) => {
+                                summary.load_error = NonEmptyText::new(
+                                    "Codex couldn't find this plugin's files.".to_owned(),
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    plugin = %entry.plugin.id,
+                                    error = &error as &(dyn std::error::Error + 'static),
+                                    "Could not read an installed plugin"
+                                );
+                                summary.load_error = NonEmptyText::new(
+                                    "Couldn't read this plugin's files.".to_owned(),
+                                );
+                            }
                         }
                     }
                     result.plugins.push(summary);
@@ -535,10 +547,14 @@ impl ProviderPlugins for CodexDriver {
                     marketplace: address.marketplace,
                     plugin: detail.summary,
                 };
-                if let Some(folder) = selection.installed_folder(&home)? {
-                    let manifest = metadata(&folder, MANIFEST);
+                if let Some(package) = selection.installed_package(&home)? {
                     let mut files = empty_items();
-                    read_files(&selection.summary()?, &folder, &manifest, &mut files);
+                    read_files(
+                        &selection.summary()?,
+                        &package.folder,
+                        &package.manifest,
+                        &mut files,
+                    );
                     items.agents = files.agents;
                 }
                 Ok(PluginReadResponse {
