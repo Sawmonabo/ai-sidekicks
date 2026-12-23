@@ -47,7 +47,7 @@ use crate::session::permissions::{
 };
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::state::LiveClaudeSession;
-use crate::session::transport::readings::ClaudeSessionFolderReadRequest;
+use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeSessionFolderReadRequest};
 use crate::session::ultracode::observe_claude_options;
 use crate::settings_rows::compose_claude_rows;
 use crate::spawn::environment::ClaudeProcessHome;
@@ -304,7 +304,7 @@ impl ClaudeDriver {
                 guest.clone(),
                 environment.clone(),
                 provider_account_id.clone(),
-                None,
+                ClaudeCatalogRead::Models,
             )
             .await?;
         self.exports

@@ -279,14 +279,13 @@ interface ProviderModelListRequest {
 // `provider.model.list` answers one outcome per installed provider in the provider table's order,
 // the order the Provider accounts page lists providers. With `sessionId` the session's own provider
 // comes first, read against the session's own bound account, and every other provider against its
-// default account. Without it no provider is put first and no account is named: each is read once,
-// against its default account, since a generation with no session runs on that account, and its
-// entry is that read's own, its catalog with the default account's `isDefault` mark or its failure,
-// a provider with no account among the failures. Nothing is kept between
+// default account. Without it, each provider is read once on its default account. Missing and
+// signed-out defaults report failures even if the installation offers a catalog while signed out.
+// A listed catalog carries the default account's own `isDefault` mark. Nothing is kept between
 // reads, so each call reads again. A provider whose bare command name no search found is not
 // installed and has no entry. Each entry is its catalog or the failure its read answered, so one
 // provider's outage never hides another's models and a failure never reads as an empty catalog. The
-// models are in the provider's own order, and a model the provider hides is never listed.
+// list keeps every model and context window the provider offers, in the provider's order.
 type ProviderModelReport =
   | {
       providerName: ProviderId;

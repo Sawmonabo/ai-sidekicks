@@ -12,6 +12,9 @@ use futures::future::{join_all, try_join_all};
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::provider::account::record::{
+    ProviderAccountHealthState, ProviderAccountId,
+};
 use sidekicks_contracts::provider::declaration::ProviderDeclarationText;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_contracts::provider::driver::commands::{
@@ -39,6 +42,8 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_provider::account::resolver::select_current_account_with_health;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -410,7 +415,7 @@ impl From<DriverMethodReadError> for HandlerError {
 
 // The catalogs a model list reads: with a session, its own provider first, read against the session
 // and its bound account, and every other one against its current account; with none, every
-// provider in the table's order against its current account, which its driver resolves.
+// provider in the table's order against its current account.
 async fn read_catalogs(
     sources: &DriverMethodSources,
     session_id: Option<SessionId>,
@@ -421,21 +426,56 @@ async fn read_catalogs(
             .map(|(provider, driver)| (provider, driver, None))
             .collect(),
     };
-    let reads = drivers.into_iter().map(|(provider, driver, own_lead)| {
-        let read = driver.list_models(ListModelsParams {
-            session_id: session_id.filter(|_| own_lead.is_some()),
-            provider_account_id: own_lead.and_then(|lead| lead.binding.provider_account_id),
-        });
-        let pricer = driver.request_pricer();
-        async move {
+    let reads = drivers
+        .into_iter()
+        .map(|(provider, driver, own_lead)| async move {
+            let read = async {
+                let own_session = session_id.filter(|_| own_lead.is_some());
+                let provider_account_id = if session_id.is_none() {
+                    Some(catalog_account(&sources.pool, provider.clone()).await?)
+                } else {
+                    own_lead.and_then(|lead| lead.binding.provider_account_id)
+                };
+                driver
+                    .list_models(ListModelsParams {
+                        session_id: own_session,
+                        provider_account_id,
+                    })
+                    .await
+            };
             CatalogRead {
                 provider: provider.clone(),
-                pricer,
+                pricer: driver.request_pricer(),
                 read: read.await,
             }
-        }
-    });
+        });
     Ok(join_all(reads).await)
+}
+
+// A provider may return a catalog after sign-out. Keep that provider on the ordinary failed-read
+// retry path and pin the listed account to the one whose sign-in was observed.
+async fn catalog_account(
+    pool: &DatabaseReadPool,
+    provider: ProviderId,
+) -> Result<ProviderAccountId, DriverError> {
+    let reading = pool
+        .read(
+            ReadLength::Short,
+            move |reader| -> Result<_, DriverMethodReadError> {
+                Ok(select_current_account_with_health(reader, &provider)?)
+            },
+        )
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    match reading {
+        Some((_, Some(ProviderAccountHealthState::ReauthRequired))) => Err(DomainError::new(
+            "Sign in again to list models.",
+            RefusalCode::ProviderAccountNotAuthenticated,
+        )
+        .into()),
+        Some((account, _)) => Ok(account),
+        None => CurrentProviderAccount::NoneRegistered.into_required(),
+    }
 }
 
 // Every registered driver, the session's own provider first and the rest in the table's order,

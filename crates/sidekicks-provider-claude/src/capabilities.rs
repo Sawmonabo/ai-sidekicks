@@ -1,6 +1,6 @@
 //! Claude Code's capability declaration and its model catalog read: the flags the driver delivers,
 //! narrowed by the zero-turn probe of the build the version reading describes, and the `models` of
-//! a control-only process's `initialize` reply made into the picker's models.
+//! a control-only process's `list_models` reply made into the picker's models.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -28,7 +28,7 @@ use super::tools::claude_tool_metadata;
 const CLAUDE_CAPABILITY_CONTRACT_VERSION: &str = "4.0.0";
 
 /// The reply the catalog is read from, as Claude Code's wire names it.
-const CLAUDE_CATALOG_REPLY_NAME: &str = "Claude initialize";
+const CLAUDE_CATALOG_REPLY_NAME: &str = "Claude list_models";
 
 /// The reserved model `value` that points at whichever model is currently the default.
 pub(crate) const CLAUDE_DEFAULT_MODEL_POINTER: &str = "default";
@@ -39,9 +39,9 @@ const CLAUDE_LARGER_WINDOW_MARK: &str = "[1m]";
 /// One catalog model text: an id, a name or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
 
-/// An `initialize` reply's catalog; every other member is left unread.
+/// A `list_models` reply's catalog; every other member is left unread.
 #[derive(Deserialize)]
-struct InitializeReply {
+struct ModelListReply {
     models: Vec<Box<RawValue>>,
 }
 
@@ -89,8 +89,7 @@ pub(crate) fn resolve_claude_model_catalog(
     figures: &ClaudeModelFigures,
     spawn_environment: &[(String, String)],
 ) -> Result<Vec<ProviderModel>, DriverError> {
-    let models =
-        normalize_claude_model_catalog(reading.initialize.as_ref().map(|reply| reply.get()))?;
+    let models = normalize_claude_model_catalog(reading.models.as_ref().map(|reply| reply.get()))?;
     figures.record_context_reads(
         spawn_environment,
         vec![ClaudeModelContextRead {
@@ -109,7 +108,7 @@ pub(crate) fn resolve_claude_model_catalog(
         .collect())
 }
 
-/// Reads the `models` of one `initialize` reply's JSON text into the picker's models, in the
+/// Reads the `models` of one `list_models` reply's JSON text into the picker's models, in the
 /// provider's order, one per resolved model, a row naming the model beating the `default` pointer;
 /// the row of the model the pointer resolves to is marked default, the pointer's own row where no
 /// named row lists that model. Fails with [`DriverError::ModelCatalogUnreadable`] for anything but
@@ -119,7 +118,7 @@ pub(crate) fn resolve_claude_model_catalog(
 pub(crate) fn normalize_claude_model_catalog(
     reply: Option<&str>,
 ) -> Result<Vec<ProviderModel>, DriverError> {
-    let Some(InitializeReply { models: rows }) =
+    let Some(ModelListReply { models: rows }) =
         reply.and_then(|text| serde_json::from_str(text).ok())
     else {
         return Err(catalog_unreadable(

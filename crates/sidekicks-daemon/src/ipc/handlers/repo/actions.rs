@@ -53,7 +53,6 @@ mod requests;
 mod review;
 
 const RECENT_ACTIONS: usize = 32;
-const CHANGED: &str = "The working folder changed. Check the branch and try again.";
 
 struct Actions {
     git: GitRunner,
@@ -217,7 +216,38 @@ impl Actions {
             .await?
             .plan(request, original_steps)
             .await
-            .map_err(read_failure)
+            .map_err(|error| match error {
+                ActionError::Unavailable => changed(),
+                error => read_failure(error),
+            })
+    }
+
+    async fn checked_plan(
+        &self,
+        action: &GitActionPreviewRequest,
+        key: &NonEmptyText,
+        original_steps: Option<usize>,
+    ) -> Result<Plan, HandlerError> {
+        let plan = self.plan(action, original_steps).await?;
+        if &plan.preview().preview_key != key {
+            return Err(changed());
+        }
+        let session = plan.session();
+        let busy = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, ActionError>(
+                    !RunStateReader::new(reader)
+                        .list_live_runs(Some(&session))?
+                        .is_empty(),
+                )
+            })
+            .await
+            .map_err(read_failure)?;
+        if busy {
+            return Err(unavailable("Wait for the run to finish"));
+        }
+        Ok(plan)
     }
 
     async fn execute(
@@ -233,45 +263,30 @@ impl Actions {
                     let entry = recent
                         .iter()
                         .find(|entry| entry.latest.borrow().act_id == point.act_id)
-                        .ok_or_else(|| unavailable(CHANGED))?;
+                        .ok_or_else(changed)?;
                     let frame = entry.latest.borrow();
                     if entry.key != key
                         || !frame.commands.as_slice().iter().any(|command| {
                             command.index == point.command_index && command.retryable
                         })
                     {
-                        return Err(unavailable(CHANGED));
+                        return Err(changed());
                     }
                     Ok((entry.session, frame.clone()))
                 })
                 .transpose()?;
         let plan = self
-            .plan(
+            .checked_plan(
                 &action,
+                &key,
                 previous
                     .as_ref()
                     .map(|(_, frame)| frame.commands.as_slice().len()),
             )
             .await?;
         let session = plan.session();
-        if plan.preview().preview_key != key
-            || previous.as_ref().is_some_and(|(old, _)| *old != session)
-        {
-            return Err(unavailable(CHANGED));
-        }
-        let busy = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, ActionError>(
-                    !RunStateReader::new(reader)
-                        .list_live_runs(Some(&session))?
-                        .is_empty(),
-                )
-            })
-            .await
-            .map_err(read_failure)?;
-        if busy {
-            return Err(unavailable("Wait for the run to finish"));
+        if previous.as_ref().is_some_and(|(old, _)| *old != session) {
+            return Err(changed());
         }
         let act_id = GitActId::new(mint_uuid_v7().to_string()).expect("a nonempty UUID");
         let commands = plan.preview().commands.clone();
@@ -315,7 +330,7 @@ impl Actions {
                 let index = recent
                     .iter()
                     .position(|item| item.latest.borrow().act_id == point.act_id)
-                    .ok_or_else(|| unavailable(CHANGED))?;
+                    .ok_or_else(changed)?;
                 recent.remove(index);
             }
             while recent.len() >= RECENT_ACTIONS {
@@ -340,13 +355,14 @@ impl Actions {
             commands,
         };
         tokio::spawn(async move {
-            self.run(plan, act_id, start, steps, sender).await;
+            self.run(action, plan, act_id, start, steps, sender).await;
         });
         Ok(response)
     }
 
     async fn run(
         &self,
+        action: GitActionPreviewRequest,
         plan: Plan,
         act_id: GitActId,
         start: usize,
@@ -354,7 +370,23 @@ impl Actions {
         sender: watch::Sender<GitActFrame>,
     ) {
         for index in start..steps.len() {
-            let result = plan.run(index).await;
+            // A hook, another terminal or a new run can change the checkout during add or push.
+            let check = if index == start {
+                Ok(())
+            } else {
+                self.checked_plan(&action, &plan.preview().preview_key, Some(steps.len()))
+                    .await
+                    .map(|_| ())
+            };
+            let attempted = check.is_ok();
+            let result = match check {
+                Ok(()) => plan.run(index).await,
+                Err(HandlerError::Refused(error)) => Err(error.message),
+                Err(error) => {
+                    tracing::error!(%error, "could not confirm the Git action");
+                    Err("Couldn't confirm git status".to_owned())
+                }
+            };
             let success = result.is_ok();
             let raw = match &result {
                 Ok(text) | Err(text) => text,
@@ -410,7 +442,7 @@ impl Actions {
             } else {
                 GitActCommandState::Failed
             };
-            steps[index].retryable = !success;
+            steps[index].retryable = attempted && !success;
             if done && let Some(next) = steps.get_mut(index + 1) {
                 next.state = GitActCommandState::Running;
             }
@@ -445,6 +477,10 @@ fn frame(act_id: &GitActId, steps: &[GitActCommand]) -> GitActFrame {
         act_id: act_id.clone(),
         commands: BoundedVec::new(steps.to_vec()).expect("the preview has a command"),
     }
+}
+
+fn changed() -> HandlerError {
+    unavailable(&ActionError::Unavailable.to_string())
 }
 
 fn unavailable(message: &str) -> HandlerError {

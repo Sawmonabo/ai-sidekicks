@@ -1,7 +1,4 @@
-import type {
-  GitChangeRequestTextGenerateResponse,
-  GitCommitMessageGenerateResponse,
-} from "@ai-sidekicks/contracts/git/local";
+import type { GitCommitMessageGenerateResponse } from "@ai-sidekicks/contracts/git/local";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -9,75 +6,63 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { ActController } from "../controller.js";
 import { useActController } from "./useActController.js";
 
-/** Fill the open Git form once for this press, dropping a reply after a close or session change. */
-export function useGenerateText(bridge: PlatformBridge, sessionId: string): GenerateText {
+/** Fill the open form once per press. A request uses the base selected in that form. */
+export function useGenerateText(
+  bridge: PlatformBridge,
+  sessionId: SessionId,
+  base: string | undefined,
+): {
+  readonly isGenerating: boolean;
+  readonly failure: string | undefined;
+  readonly generate: (apply: (text: GitCommitMessageGenerateResponse) => void) => void;
+} {
   const { controller, reading } = useActController(
     bridge,
     sessionId,
     () => new GenerateController({ label: "Git text generation" }),
   );
-  const request = { sessionId: sessionId as SessionId };
   return {
     isGenerating: reading.status === "sending",
     failure:
       reading.status === "refused"
         ? (reading.refusal.providerFailureDetail ?? reading.refusal.detail)
         : undefined,
-    unreadPaths: reading.status === "generated" ? reading.unreadPaths : [],
-    generateCommit: (apply) => {
-      controller.generate(
-        async (signal) =>
-          unwrapDaemonReply(
-            await callDaemon(bridge, "git.commitMessage.generate", request, { signal }),
-          ),
-        apply,
-      );
-    },
-    generateChangeRequest: (apply) => {
-      controller.generate(
-        async (signal) =>
-          unwrapDaemonReply(
-            await callDaemon(bridge, "git.changeRequest.text.generate", request, { signal }),
-          ),
-        apply,
+    generate: (apply) => {
+      void controller.act(
+        async () => {
+          const { signal } = controller;
+          if (base === undefined)
+            return unwrapDaemonReply(
+              await callDaemon(bridge, "git.commitMessage.generate", { sessionId }, { signal }),
+            );
+          const { title, description, unreadPaths } = unwrapDaemonReply(
+            await callDaemon(
+              bridge,
+              "git.changeRequest.text.generate",
+              { sessionId, base },
+              { signal },
+            ),
+          );
+          return { subject: title, body: description, unreadPaths };
+        },
+        (text) => {
+          if (!controller.isDisposed) apply(text);
+          return { status: "generated" };
+        },
       );
     },
   };
 }
 
-interface Generated {
-  readonly status: "generated";
-  readonly unreadPaths: readonly string[];
-}
-
-interface GenerateText {
-  readonly isGenerating: boolean;
-  readonly failure: string | undefined;
-  readonly unreadPaths: readonly string[];
-  readonly generateCommit: (onGenerated: (text: GitCommitMessageGenerateResponse) => void) => void;
-  readonly generateChangeRequest: (
-    onGenerated: (text: GitChangeRequestTextGenerateResponse) => void,
-  ) => void;
-}
-
-class GenerateController extends ActController<Generated> {
+class GenerateController extends ActController<{ readonly status: "generated" }> {
   readonly #cancel = new AbortController();
+
+  public get signal(): AbortSignal {
+    return this.#cancel.signal;
+  }
 
   public override dispose(): void {
     super.dispose();
     this.#cancel.abort();
-  }
-
-  public generate<Text extends Pick<Generated, "unreadPaths">>(
-    request: (signal: AbortSignal) => Promise<Text>,
-    apply: (text: Text) => void,
-  ): void {
-    void this.act(
-      () => request(this.#cancel.signal),
-      (text) => {
-        if (!this.isDisposed) apply(text);
-        return { status: "generated", unreadPaths: text.unreadPaths };
-      },
-    );
   }
 }

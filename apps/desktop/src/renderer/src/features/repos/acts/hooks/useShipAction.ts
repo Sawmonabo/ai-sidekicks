@@ -13,6 +13,7 @@ import { GIT_ACTION_STREAM } from "#shared/daemon/streams.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import {
   callDaemon,
   unwrapDaemonReply,
@@ -31,7 +32,7 @@ export function usePreview(
   request: GitActionPreviewRequest | undefined,
 ): {
   readonly preview: GitActionPreviewResponse | undefined;
-  readonly failed: boolean;
+  readonly failure: string | undefined;
   readonly retry: () => void;
 } {
   const clock = useClock();
@@ -54,7 +55,10 @@ export function usePreview(
   );
   return {
     preview: value?.status === "served" ? value.value : undefined,
-    failed: value?.status === "refused",
+    failure:
+      value?.status === "refused"
+        ? actionFailure(value.refusal, "Couldn't load commands")
+        : undefined,
     retry: () => setRevision((n) => n + 1),
   };
 }
@@ -123,10 +127,7 @@ export function useShipAction(
     active: started !== undefined || reading.status === "sending",
     frame,
     streamFailed,
-    error:
-      failure === undefined
-        ? undefined
-        : refusalCause(failure.code, failure.reason, failure.detail),
+    error: failure === undefined ? undefined : actionFailure(failure),
     retry:
       started === undefined || failed?.retryable !== true
         ? undefined
@@ -142,6 +143,12 @@ export function useShipAction(
       setStreamFailed(false);
     },
   };
+}
+
+function actionFailure(refusal: ExtendedRefusal, fallback?: string): string {
+  return refusal.code === "git.action.unavailable"
+    ? refusal.detail
+    : (fallback ?? refusalCause(refusal.code, refusal.reason, refusal.detail));
 }
 
 interface Started {

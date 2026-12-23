@@ -4,6 +4,7 @@ import type {
   GitActionPreviewRequest,
   GitBranchContextReadResponse,
 } from "@ai-sidekicks/contracts/git/local";
+import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -40,28 +41,38 @@ export function ShipStrip({
   branch: { read, state },
 }: ShipStripProps): React.JSX.Element {
   const clock = useClock();
-  const [form, setForm] = useState<FormAction>();
+  const [form, setForm] = useState<{ act: FormAction; head: string }>();
+  const [held, setHeld] = useState<{ value: GitBranchContextReadResponse; completed: boolean }>();
   const refresh = useCallback(
     (success: boolean) => {
-      if (success) setForm(undefined);
+      if (success) {
+        setForm(undefined);
+        if (read?.state.kind === "loaded") setHeld({ value: read.state.value, completed: true });
+      }
       read?.refresh("user-request");
     },
     [read],
   );
   const progress = useShipAction(bridge, sessionId, refresh);
-  if (state.kind === "not-loaded")
-    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
-  if (state.kind === "failed")
-    return (
-      <div className="meridian-ship">
-        <div className="meridian-ship__line">
-          Couldn't load git status
-          {state.retryStanding !== "retrying" && <TryAgainButton onPress={() => refresh(false)} />}
-        </div>
-        {progress.active && <Commands progress={progress} isLive={isLive} />}
-      </div>
+  // A disconnect keeps the last facts on screen. A completed command needs fresh facts to act.
+  const context = state.kind === "loaded" ? state.value : held?.value;
+  if (context !== undefined && context !== held?.value) {
+    setHeld({ value: context, completed: false });
+  }
+  const failure = state.kind === "failed" && state.refusal.code !== CONNECTION_UNAVAILABLE_CODE && (
+    <div className="meridian-ship__line">
+      Couldn't load git status
+      {state.retryStanding !== "retrying" && <TryAgainButton onPress={() => refresh(false)} />}
+    </div>
+  );
+  if (context === undefined)
+    return failure ? (
+      <div className="meridian-ship">{failure}</div>
+    ) : (
+      <LoadingNotice clock={clock} placement="block" title="Loading…" />
     );
-  const context = state.value;
+  const isCurrent = state.kind === "loaded" && held?.completed !== true;
+  const waitReason = isLive ? WAIT_REASON : undefined;
   const { primary, alternate, sentence, request } = branchActions(context);
   const labels = {
     commit: "Commit",
@@ -69,7 +80,11 @@ export function ShipStrip({
     pull: "Pull",
     openChangeRequest: `Open ${request}`,
   };
-  const selected = form === primary || form === alternate ? form : undefined;
+  const selected =
+    form?.head === context.headBranch && (form.act === primary || form.act === alternate)
+      ? form.act
+      : undefined;
+  if (form !== undefined && selected === undefined) setForm(undefined);
   const close = () => {
     progress.close();
     setForm(undefined);
@@ -81,26 +96,28 @@ export function ShipStrip({
       context={context}
       label={labels[act]}
       isPrimary={isPrimary}
-      isLive={isLive}
+      isCurrent={isCurrent}
+      waitReason={waitReason}
       progress={progress}
       request={act === "push" || act === "pull" ? { act, sessionId } : values}
       open={
-        act === "commit" || act === "openChangeRequest"
+        selected === undefined && (act === "commit" || act === "openChangeRequest")
           ? () => {
               progress.close();
-              setForm(act);
+              setForm({ act, head: context.headBranch });
             }
           : undefined
       }
-      isForm={selected !== undefined}
     />
   );
   return (
     <section className="meridian-ship" aria-label="Git actions">
-      <div className="meridian-ship__line">
-        <code>{context.headBranch}</code>
-        <span>{sentence}</span>
-      </div>
+      {failure || (
+        <div className="meridian-ship__line">
+          <code>{context.headBranch}</code>
+          <span>{sentence}</span>
+        </div>
+      )}
       {selected !== undefined ? (
         <ShipForm
           key={JSON.stringify([context.headBranch, selected])}
@@ -109,19 +126,24 @@ export function ShipStrip({
           repoMountId={repoMountId}
           context={context}
           act={selected}
-          disabled={progress.active}
+          hidden={progress.active || Boolean(failure)}
+          isCurrent={isCurrent}
+          waitReason={waitReason}
           submit={(request) => actionButton(selected, true, request)}
           cancel={close}
         />
       ) : (
-        !progress.active && (
+        !progress.active &&
+        !failure && (
           <div className="meridian-ship__buttons">
             {primary !== undefined && actionButton(primary, true)}
             {alternate !== undefined && actionButton(alternate, false)}
           </div>
         )
       )}
-      {progress.active && <Commands progress={progress} isLive={isLive} />}
+      {progress.active && (
+        <Commands progress={progress} isCurrent={isCurrent} waitReason={waitReason} />
+      )}
       {progress.error !== undefined && (
         <div className="meridian-ship__line">
           {progress.error}
@@ -133,7 +155,7 @@ export function ShipStrip({
           />
         </div>
       )}
-      {context.changeRequests.some((item) => item.state === "open") && (
+      {!failure && context.changeRequests.some((item) => item.state === "open") && (
         <span>Merge from {requestWords(context.hostKind).service} when checks are green.</span>
       )}
     </section>
@@ -205,45 +227,46 @@ function ShipButton({
   bridge,
   context,
   label,
-  isLive,
+  isCurrent,
+  waitReason,
   isPrimary,
   request,
   open,
-  isForm,
   progress,
 }: {
   readonly bridge: PlatformBridge;
   readonly context: GitBranchContextReadResponse;
   readonly label: string;
-  readonly isLive: boolean;
+  readonly isCurrent: boolean;
+  readonly waitReason: string | undefined;
   readonly isPrimary: boolean;
   readonly request: GitActionPreviewRequest | undefined;
   readonly open: (() => void) | undefined;
-  readonly isForm: boolean;
   readonly progress: Progress;
 }): React.JSX.Element {
-  const { preview, failed, retry } = usePreview(bridge, context, request);
-  const canOpen = !isForm && open !== undefined;
+  const { preview, failure, retry } = usePreview(bridge, context, isCurrent ? request : undefined);
+  const canOpen = open !== undefined;
+  const waiting = !canOpen && waitReason !== undefined;
   return (
     <>
-      <HoverLabel text={isLive && !canOpen ? WAIT_REASON : undefined} textRole="description">
+      <HoverLabel text={waiting ? waitReason : undefined} textRole="description">
         <button
           type="button"
           className={`meridian-action-button meridian-action-button--compact ${isPrimary ? "meridian-accent-fill" : "meridian-action-button--outline"}`}
-          disabled={!canOpen && !isLive && preview === undefined}
-          aria-disabled={!canOpen && isLive}
+          disabled={!isCurrent || (!canOpen && !waiting && preview === undefined)}
+          aria-disabled={waiting}
           onClick={() => {
             if (canOpen) open();
-            else if (request !== undefined && preview !== undefined && !isLive)
+            else if (request !== undefined && preview !== undefined && !waiting)
               progress.execute({ ...request, previewKey: preview.previewKey });
           }}
         >
           {label}
         </button>
       </HoverLabel>
-      {failed && (
+      {failure !== undefined && (
         <div className="meridian-ship__line">
-          Couldn't load commands <TryAgainButton onPress={retry} />
+          {failure} <TryAgainButton onPress={retry} />
         </div>
       )}
       {preview !== undefined && (
@@ -260,10 +283,12 @@ function ShipButton({
 
 function Commands({
   progress,
-  isLive,
+  isCurrent,
+  waitReason,
 }: {
   readonly progress: Progress;
-  readonly isLive: boolean;
+  readonly isCurrent: boolean;
+  readonly waitReason: string | undefined;
 }): React.JSX.Element {
   const clock = useClock();
   return (
@@ -281,11 +306,11 @@ function Commands({
             </code>
             {command.state === "running" && "running"}
             {command.state === "failed" && progress.retry !== undefined && (
-              <HoverLabel text={isLive ? WAIT_REASON : undefined} textRole="description">
-                <span>
-                  <TryAgainButton disabled={isLive} onPress={progress.retry} />
-                </span>
-              </HoverLabel>
+              <TryAgainButton
+                disabled={!isCurrent}
+                waitReason={waitReason}
+                onPress={progress.retry}
+              />
             )}
           </div>
           {command.state === "failed" && (

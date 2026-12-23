@@ -27,7 +27,7 @@ use crate::session::model_figures::{ClaudeFigureResult, ClaudeModelFigures};
 use crate::session::permission_level::ClaudeOfferedLevels;
 use crate::session::reply_reserve::{ClaudeReplyReserve, derive_claude_reply_reserve};
 use crate::session::state::ClaudeHeldCommandChoices;
-use crate::session::transport::readings::ClaudeSessionFolderReadRequest;
+use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeSessionFolderReadRequest};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 
@@ -104,7 +104,12 @@ impl ClaudeHeldFigures {
                 async move {
                     let _turn = take_read_turn(&turns).await;
                     let catalog = starts
-                        .read_model_catalog(guest, environment, account, None)
+                        .read_model_catalog(
+                            guest,
+                            environment,
+                            account,
+                            ClaudeCatalogRead::Initialize,
+                        )
                         .await
                         .map_err(Arc::new)?;
                     Ok(ClaudeOfferedLevels::from_catalog(&catalog))

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::ClaudeDriver;
 use crate::session::context_reading::read_claude_draft_context;
-use crate::session::transport::readings::ClaudeDraftRead;
+use crate::session::transport::readings::ClaudeCatalogRead;
 use sidekicks_contracts::agent::definition::ToolName;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -93,10 +93,7 @@ impl ClaudeDriver {
                     guest,
                     environment,
                     target.account,
-                    Some(ClaudeDraftRead {
-                        folder: None,
-                        model: Some(model),
-                    }),
+                    ClaudeCatalogRead::Window(model),
                 )
                 .await?;
             read_claude_draft_context(catalog.context_usage.as_deref(), None)

@@ -179,17 +179,9 @@ pub async fn read_branch(
         let parent = commit(git, place, root, &format!("{}^1", id.as_str())).await?;
         (parent, id.as_str())
     } else {
-        (
-            one_id(git, place, root, &["merge-base", base, head]).await?,
-            head,
-        )
+        (merge_base(git, place, root, base, head).await?, head)
     };
-    let mut arguments = OPTIONS.to_vec();
-    arguments.extend([from.as_str(), to, "--"]);
-    let changes = git
-        .run(place, GitCall::read(background_read(root, &arguments)))
-        .await?;
-    let mut files = files(&changes.stdout)?;
+    let mut files = read_patches(git, place, root, from.as_str(), to).await?;
     if !files.is_empty()
         && to == head
         && super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit)
@@ -202,6 +194,33 @@ pub async fn read_branch(
         history,
         files,
     })
+}
+
+/// Find the common ancestor used for a branch comparison or a proposed request.
+pub(crate) async fn merge_base(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    base: &str,
+    head: &str,
+) -> Result<GitObjectId, DiffError> {
+    one_id(git, place, root, &["merge-base", base, head]).await
+}
+
+/// Read all changes between two pinned commits, without editor paths or attribution.
+pub(crate) async fn read_patches(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<FilePatch>, DiffError> {
+    let mut arguments = OPTIONS.to_vec();
+    arguments.extend([from, to, "--"]);
+    let changes = git
+        .run(place, GitCall::read(background_read(root, &arguments)))
+        .await?;
+    files(&changes.stdout)
 }
 
 // Ask Git for the actual working blobs, including any clean filters. Index metadata alone

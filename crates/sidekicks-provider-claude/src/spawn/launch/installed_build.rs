@@ -43,7 +43,7 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{
-    ClaudeCommandChoicesReading, ClaudeCreationFiguresReading, ClaudeDraftRead,
+    ClaudeCatalogRead, ClaudeCommandChoicesReading, ClaudeCreationFiguresReading,
     ClaudeModelCatalogReading, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
 use crate::spawn::launch::bring_up::{
@@ -165,7 +165,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         provider_account_id: ProviderAccountId,
-        draft: Option<ClaudeDraftRead>,
+        request: ClaudeCatalogRead,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>>;
 
     /// Reads the installed build's version and probes its capabilities, both from one process
@@ -592,7 +592,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         provider_account_id: ProviderAccountId,
-        draft: Option<ClaudeDraftRead>,
+        request: ClaudeCatalogRead,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>> {
         async move {
             let executable = self
@@ -604,7 +604,8 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     environment,
                 )
                 .await?;
-            read_claude_model_catalog(&self.launcher, &executable, provider_account_id, draft).await
+            read_claude_model_catalog(&self.launcher, &executable, provider_account_id, request)
+                .await
         }
         .boxed()
     }

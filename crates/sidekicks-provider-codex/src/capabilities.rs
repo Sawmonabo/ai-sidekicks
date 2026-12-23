@@ -36,7 +36,7 @@ const CODEX_CAPABILITY_CONTRACT_VERSION: &str = "3.1.0";
 /// size is asked, so a service still sending cursors past this is faulty.
 const CODEX_MODEL_CATALOG_MAX_PAGES: usize = 20;
 
-/// The most rows, hidden ones included, a catalog read keeps across its pages.
+/// The most rows a catalog read keeps across its pages.
 const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
 
 /// The request value Codex uses for fast output.
@@ -62,8 +62,7 @@ struct RowPlace {
     row: usize,
 }
 
-/// The `model/list` catalog read so far, page by page: the visible rows as models, every id seen,
-/// hidden rows included, and every cursor a page answered, each bounded by the read's limits.
+/// The models, ids and cursors read across `model/list` pages, bounded by the read's limits.
 struct CodexModelCatalogReader {
     provider: ProviderId,
     models: Vec<ProviderModel>,
@@ -96,7 +95,7 @@ pub(crate) async fn read_codex_capabilities(
     .await
 }
 
-/// The visible models on this service. Fails on a failed request or unreadable page.
+/// The models this service lists. Fails on a failed request or unreadable page.
 pub(crate) async fn read_codex_service_model_catalog(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<ProviderModel>, DriverError> {
@@ -250,9 +249,6 @@ impl CodexModelCatalogReader {
             read_catalog_text(row, "id").ok_or("skipping a row with an unreadable model id")?;
         if !self.seen_ids.insert(id.as_str().to_owned()) {
             return Err("skipping a duplicate model id");
-        }
-        if row.get("hidden") == Some(&Value::Bool(true)) {
-            return Ok(());
         }
         let name = read_catalog_text(row, "displayName")
             .ok_or("skipping a row with an unreadable display name")?;

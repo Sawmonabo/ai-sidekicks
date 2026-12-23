@@ -12,7 +12,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // base, the head, whether the act pushes first (`neverLeftMachine`) and the hosting service's
 // request word — so no separate prepare call exists. It is re-read after every git act, on each
 // `git.settled`, and when the working tree changes. The same request also serves git.diff.summary,
-// git.commitMessage.generate, git.changeRequest.text.generate and git.label.list.
+// git.commitMessage.generate and git.label.list.
 interface GitSessionRequest {
   sessionId: SessionId;
 }
@@ -106,38 +106,31 @@ interface GitDiffReadResponse {
 
 // The four ship acts. The preview and the act are built by the same daemon code, so the
 // commands shown before the press are the commands that run.
-type GitAct = "commit" | "push" | "pull" | "openChangeRequest";
-interface GitActFormValues {
-  commit?: { subject: string; body?: string };
-  changeRequest?: {
-    base: string;
-    title: string;
-    description: string;
-    draft: boolean;
-    reviewers: string[];
-    labels: string[];
-  };
+interface ChangeRequestFormValues {
+  base: string;
+  title: string;
+  description: string;
+  draft: boolean;
+  reviewers: string[];
+  labels: string[];
 }
 
-// GitActionPreview — the exact commands an act will run, shown before the press.
-interface GitActionPreviewRequest {
-  sessionId: SessionId;
-  act: GitAct;
-  formValues: GitActFormValues;
-}
+type GitActionPreviewRequest = GitSessionRequest &
+  (
+    | { act: "commit"; formValues: { subject: string; body?: string } }
+    | { act: "push" | "pull" }
+    | { act: "openChangeRequest"; formValues: ChangeRequestFormValues }
+  );
 interface GitActionPreviewResponse {
+  previewKey: string; // binds the checkout, branch tip, destinations and exact arguments
   commands: string[];
 }
 
-// GitActionExecute — runs one ship act in the session's working folder under the person's own git and
-// hosting identity, with no amend and no force push. A failed command is a failed step on the act's
-// progress stream, not an error reply, and `retryFromCommand` resumes at the command that failed.
-interface GitActionExecuteRequest {
-  sessionId: SessionId;
-  action: GitAct;
-  formValues: GitActFormValues;
-  retryFromCommand?: number; // the index of the command to resume at
-}
+// A retry resumes at the failed command of the previous act.
+type GitActionExecuteRequest = GitActionPreviewRequest & {
+  previewKey: string;
+  retryFromCommand?: { actId: string; commandIndex: number };
+};
 interface GitActionExecuteResponse {
   actId: string;
   commands: string[];
@@ -149,13 +142,14 @@ interface GitActionSubscribeRequest {
   actId: string;
 }
 interface GitActFrame {
+  actId: string;
   commands: Array<{
     index: number;
     text: string;
     state: "pending" | "running" | "done" | "failed";
+    retryable: boolean; // a successful write is never repeated if recording it failed
     output?: string;
   }>;
-  settled: boolean; // true once the act has ended
 }
 
 // GitCommitMessageGenerate / GitChangeRequestTextGenerate — a fresh process that carries no
@@ -163,8 +157,10 @@ interface GitActFrame {
 // (`commitTextModel`; `null` is `Automatic`, the session's provider and its lowest-priced model, or
 // the session's model where none is priced), runs read-only and outside the repository at the
 // lowest effort the model takes, with thinking off where the model allows it, and reads the whole
-// working folder's diff, the branch and recent commit subjects. The diff is never cut or thinned:
-// one request when it fits, otherwise several passes over every changed file, lockfiles and
+// working folder's diff, branch and recent commit subjects. A request also reads the branch's
+// changes since its fork from the selected base. It describes those commits separately from
+// any uncommitted work. Both forms keep the chosen context window and read every changed file in
+// one pass when the comparison fits, otherwise several passes, lockfiles and
 // generated files included, the daemon tracking which files each pass covered, then one pass that
 // writes the text. A request or a pass fits when it is within the model's window and within any
 // per-message limit the provider has (on Codex, 1,048,576 characters of a message's `text`), and
@@ -184,6 +180,9 @@ interface GitCommitMessageGenerateResponse {
   subject: string;
   body: string;
   unreadPaths: string[]; // each changed file no pass could read, which the text does not cover; empty when every file was read
+}
+interface GitChangeRequestTextGenerateRequest extends GitSessionRequest {
+  base: string; // the target branch selected in the form
 }
 interface GitChangeRequestTextGenerateResponse {
   title: string;
@@ -450,7 +449,7 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | `git.action.execute` | `mutation` | `GitActionExecuteRequest` | `GitActionExecuteResponse` |
 | `git.action.subscribe` | `subscription` | `GitActionSubscribeRequest` | `GitActFrame` (stream) |
 | `git.commitMessage.generate` | `mutation` | `GitSessionRequest` | `GitCommitMessageGenerateResponse` |
-| `git.changeRequest.text.generate` | `mutation` | `GitSessionRequest` | `GitChangeRequestTextGenerateResponse` |
+| `git.changeRequest.text.generate` | `mutation` | `GitChangeRequestTextGenerateRequest` | `GitChangeRequestTextGenerateResponse` |
 | `git.changeRequest.subscribe` | `subscription` | `GitChangeRequestSubscribeRequest` | `ChangeRequestFrame` (stream) |
 | `git.reviewer.list` | `query` | `GitReviewerListRequest` | `GitReviewerListResponse` |
 | `git.label.list` | `query` | `GitSessionRequest` | `GitLabelListResponse` |

@@ -2,9 +2,11 @@ import { useState } from "react";
 import type {
   GitActionPreviewRequest,
   GitBranchContextReadResponse,
+  GitCommitMessageGenerateResponse,
 } from "@ai-sidekicks/contracts/git/local";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useGenerateText } from "../hooks/useGenerateText.js";
@@ -16,7 +18,9 @@ interface ShipFormProps {
   readonly repoMountId: RepoMountId;
   readonly context: GitBranchContextReadResponse;
   readonly act: "commit" | "openChangeRequest";
-  readonly disabled: boolean;
+  readonly hidden: boolean;
+  readonly isCurrent: boolean;
+  readonly waitReason: string | undefined;
   readonly submit: (request: GitActionPreviewRequest | undefined) => React.JSX.Element;
   readonly cancel: () => void;
 }
@@ -30,33 +34,30 @@ export function ShipForm({
   repoMountId,
   act,
   context,
-  disabled,
+  hidden,
+  isCurrent,
+  waitReason,
   submit,
   cancel,
 }: ShipFormProps): React.JSX.Element {
   const isCommit = act === "commit";
-  const [subject, setSubject] = useState(isCommit ? "" : context.proposedTitle);
-  const [body, setBody] = useState(isCommit ? "" : context.proposedDescription);
+  const [draft, setDraft] = useState<GitCommitMessageGenerateResponse>(() => ({
+    subject: isCommit ? "" : context.proposedTitle,
+    body: isCommit ? "" : context.proposedDescription,
+    unreadPaths: [],
+  }));
+  const { subject, body, unreadPaths } = draft;
   const [options, setOptions] = useState({
     base: context.baseBranch,
     draft: false,
     reviewers: [] as string[],
     labels: [] as string[],
   });
-  const { generateCommit, generateChangeRequest, isGenerating, failure, unreadPaths } =
-    useGenerateText(bridge, sessionId);
-  function generate(): void {
-    if (isCommit)
-      generateCommit((text) => {
-        setSubject(text.subject);
-        setBody(text.body);
-      });
-    else
-      generateChangeRequest((text) => {
-        setSubject(text.title);
-        setBody(text.description);
-      });
-  }
+  const { generate, isGenerating, failure } = useGenerateText(
+    bridge,
+    sessionId,
+    isCommit ? undefined : options.base,
+  );
   const length = Array.from(subject).length;
   const count = context.uncommittedFileCount;
   const request: GitActionPreviewRequest | undefined =
@@ -66,7 +67,7 @@ export function ShipForm({
         ? { act, sessionId, formValues: { subject, body } }
         : { act, sessionId, formValues: { title: subject, description: body, ...options } };
   return (
-    <div hidden={disabled}>
+    <div hidden={hidden}>
       <div className="meridian-ship__form">
         {isCommit && (
           <span>
@@ -86,7 +87,7 @@ export function ShipForm({
             className="meridian-form__input"
             value={subject}
             disabled={isGenerating}
-            onChange={(event) => setSubject(event.currentTarget.value)}
+            onChange={(event) => setDraft({ ...draft, subject: event.currentTarget.value })}
           />
         </label>
         <label className="meridian-form__field">
@@ -95,38 +96,45 @@ export function ShipForm({
             className="meridian-form__input"
             value={body}
             disabled={isGenerating}
-            onChange={(event) => setBody(event.currentTarget.value)}
+            onChange={(event) => setDraft({ ...draft, body: event.currentTarget.value })}
           />
         </label>
         {failure !== undefined && <div data-state="failed">{failure}</div>}
         {unreadPaths.length > 0 && (
           <div>
-            Couldn't read {new Intl.ListFormat("en").format(unreadPaths)}, so the text doesn't cover
-            them.
+            Couldn't read {new Intl.ListFormat("en").format(unreadPaths)}, so the text doesn't cover{" "}
+            {unreadPaths.length === 1 ? "it" : "them"}.
           </div>
         )}
         {!isCommit && (
-          <RequestOptions
-            bridge={bridge}
-            sessionId={sessionId}
-            repoMountId={repoMountId}
-            options={options}
-            change={setOptions}
-          />
+          <fieldset className="meridian-ship__options" disabled={isGenerating}>
+            <RequestOptions
+              bridge={bridge}
+              sessionId={sessionId}
+              repoMountId={repoMountId}
+              options={options}
+              change={setOptions}
+            />
+          </fieldset>
         )}
         <div className="meridian-ship__buttons">
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            disabled={isGenerating}
-            onClick={generate}
-          >
-            {isGenerating ? "Generating…" : "Generate"}
-          </button>
+          <HoverLabel text={waitReason} textRole="description">
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={!isCurrent || isGenerating}
+              aria-disabled={waitReason !== undefined}
+              onClick={() => {
+                if (waitReason === undefined) generate(setDraft);
+              }}
+            >
+              {isGenerating ? "Generating…" : "Generate"}
+            </button>
+          </HoverLabel>
           <button type="button" className="meridian-clickable-word" onClick={cancel}>
             Cancel
           </button>
-          {!disabled && submit(request)}
+          {!hidden && submit(request)}
         </div>
       </div>
     </div>

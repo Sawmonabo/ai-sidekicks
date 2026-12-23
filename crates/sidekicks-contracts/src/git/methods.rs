@@ -12,8 +12,9 @@ use crate::git::hosting::{
 use crate::git::local::{
     GitActFrame, GitActionExecuteRequest, GitActionExecuteResponse, GitActionPreviewRequest,
     GitActionPreviewResponse, GitActionSubscribeRequest, GitBranchContextReadResponse,
-    GitChangeRequestTextGenerateResponse, GitCommitMessageGenerateResponse, GitDiffReadRequest,
-    GitDiffReadResponse, GitDiffSummaryRequest, GitDiffSummaryResponse,
+    GitChangeRequestTextGenerateRequest, GitChangeRequestTextGenerateResponse,
+    GitCommitMessageGenerateResponse, GitDiffReadRequest, GitDiffReadResponse,
+    GitDiffSummaryRequest, GitDiffSummaryResponse,
 };
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -106,7 +107,7 @@ methods! {
         /// Generates a change request's title and description.
         GitChangeRequestTextGenerate = mutation "git.changeRequest.text.generate" {
             mutating: false,
-            params: GitSessionRequest,
+            params: GitChangeRequestTextGenerateRequest,
             result: GitChangeRequestTextGenerateResponse,
             refusals: [
                 SessionNotFound,

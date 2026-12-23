@@ -22,6 +22,7 @@ use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::establishment::context::resolve_claude_spawn_context;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::rules::deny_list::read_claude_deny_list;
+use crate::session::transport::readings::ClaudeCatalogRead;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
@@ -171,7 +172,7 @@ async fn compose_resting_side_question_copy(
             legs.guest.clone(),
             legs.spawn_environment.clone(),
             resume.provider_account_id.clone(),
-            None,
+            ClaudeCatalogRead::Initialize,
         )
         .await?;
     let declaration = read_claude_initialize_declaration(catalog.initialize.as_deref());

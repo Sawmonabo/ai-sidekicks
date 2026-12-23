@@ -204,8 +204,7 @@ provider_report_arm! {
     /// A provider whose catalog was read: its models, with no session named those its current
     /// account's read listed.
     ProviderModelsListed {
-        /// Its models in the provider's own order, each named by its id and display name; a model
-        /// the provider hides is never listed.
+        /// Every model the provider lists, in its own order, with its id and display name.
         pub models: Vec<ProviderModel>,
         /// Only a failed read carries a failure.
         #[serde(
@@ -236,9 +235,8 @@ provider_report_arm! {
 
 /// One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
 /// its catalog's read answered, so one provider's outage never hides another's models. With no
-/// session named, the provider is read once, on its current account, and the outcome is that
-/// read's: its models with that account's own mark, or its failure, a provider with no account
-/// registered among them.
+/// session named, a missing or signed-out default account reports a failure. Each available
+/// provider lists models once on its default account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ProviderModelReport {

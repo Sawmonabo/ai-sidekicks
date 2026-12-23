@@ -7,12 +7,16 @@ use sidekicks_contracts::git::hosting::{
     ChangeRequestSummary, GitHostKind, LabelCandidate, ReviewerCandidate,
 };
 use sidekicks_contracts::git::local::ChangeRequestFormValues;
-use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, GitRefName, HostingAddress};
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::{
     GitHosting, HostingError, Output, account_status, github, invoke, request_order, run, tool_name,
 };
+use crate::git::diff::branch::{merge_base, read_patches};
+use crate::git::diff::{DiffError, FilePatch};
+use crate::git::worktree::reads::{UpstreamDistanceRead, read_ref_heads};
 
 #[derive(Deserialize)]
 /// The stable number and address resolved after a successful create.
@@ -191,6 +195,45 @@ impl GitHosting<'_> {
                 description: row.description.and_then(NonEmptyText::new),
             })
             .collect())
+    }
+
+    /// Read the commits this request would publish, even on a clean checkout. Resolve an
+    /// exact ref in the same order as the ship facts, without a fetch or a host request.
+    pub async fn proposed_changes(
+        &self,
+        base: &GitRefName,
+        head: &GitObjectId,
+    ) -> Result<Vec<FilePatch>, DiffError> {
+        let tracking = format!("refs/remotes/{}/{}", self.remote, base.as_str());
+        let local = format!("refs/heads/{}", base.as_str());
+        let refs = read_ref_heads(
+            self.git,
+            self.place,
+            self.root,
+            &[&tracking, &local],
+            UpstreamDistanceRead::Skipped,
+        )
+        .await?;
+        let target = refs
+            .get(&tracking)
+            .or_else(|| refs.get(&local))
+            .ok_or(DiffError::Incomplete)?;
+        let fork = merge_base(
+            self.git,
+            self.place,
+            self.root,
+            &target.commit,
+            head.as_str(),
+        )
+        .await?;
+        read_patches(
+            self.git,
+            self.place,
+            self.root,
+            fork.as_str(),
+            head.as_str(),
+        )
+        .await
     }
 
     /// Name of the hosted action shown when its command fails.

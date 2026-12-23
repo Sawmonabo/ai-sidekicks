@@ -1,8 +1,15 @@
 .meridian-ship,
-.meridian-ship__form {
+.meridian-ship__form,
+.meridian-ship__options {
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
+}
+.meridian-ship__options {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
 }
 .meridian-ship {
   flex: 0 0 auto;

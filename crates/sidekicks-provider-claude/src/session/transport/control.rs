@@ -111,6 +111,8 @@ pub(crate) enum ClaudeControlRequest {
     },
     /// Reads the settings that took effect.
     GetSettings {},
+    /// Reads the full model list for this account, including models unavailable on its plan.
+    ListModels {},
     /// Reads the active permission rules and their settings sources.
     ListPermissionRules {},
     /// Reads the hooks the process loaded as its `/hooks` menu lists them, with the settings files
@@ -230,6 +232,8 @@ pub(crate) enum ClaudeControlSubtype {
     McpSetServers,
     /// `get_settings`.
     GetSettings,
+    /// `list_models`.
+    ListModels,
     /// `list_permission_rules`.
     ListPermissionRules,
     /// `get_hooks_listing`.
@@ -746,6 +750,7 @@ impl ClaudeControlRequest {
             Self::SetPermissionMode { .. } => ClaudeControlSubtype::SetPermissionMode,
             Self::SetMaxThinkingTokens { .. } => ClaudeControlSubtype::SetMaxThinkingTokens,
             Self::McpSetServers { .. } => ClaudeControlSubtype::McpSetServers,
+            Self::ListModels {} => ClaudeControlSubtype::ListModels,
             Self::ListPermissionRules {} => ClaudeControlSubtype::ListPermissionRules,
             Self::GetSettings {} => ClaudeControlSubtype::GetSettings,
             Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
@@ -782,6 +787,7 @@ impl ClaudeControlSubtype {
             Self::SetPermissionMode => "set_permission_mode",
             Self::SetMaxThinkingTokens => "set_max_thinking_tokens",
             Self::McpSetServers => "mcp_set_servers",
+            Self::ListModels => "list_models",
             Self::ListPermissionRules => "list_permission_rules",
             Self::GetSettings => "get_settings",
             Self::GetHooksListing => "get_hooks_listing",

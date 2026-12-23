@@ -340,6 +340,7 @@ fn missing_capability(subtype: ClaudeControlSubtype) -> Option<DriverCapabilityF
         | ClaudeControlSubtype::ApplyFlagSettings
         | ClaudeControlSubtype::SetPermissionMode
         | ClaudeControlSubtype::SetMaxThinkingTokens
+        | ClaudeControlSubtype::ListModels
         | ClaudeControlSubtype::ListPermissionRules
         | ClaudeControlSubtype::GetSettings
         | ClaudeControlSubtype::GetHooksListing

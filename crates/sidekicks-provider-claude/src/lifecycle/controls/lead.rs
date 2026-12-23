@@ -17,7 +17,7 @@ use crate::session::added_folders::{ClaudeAddedFolderPlaces, read_claude_added_f
 use crate::session::context_reading::read_claude_draft_context;
 use crate::session::controls::claude_full_model_id;
 use crate::session::permission_level::read_claude_starting_level;
-use crate::session::transport::readings::{ClaudeDraftRead, ClaudeModelContextRead};
+use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelContextRead};
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 
 impl ClaudeDriver {
@@ -57,10 +57,10 @@ impl ClaudeDriver {
                 guest.clone(),
                 environment.clone(),
                 params.provider_account_id.clone(),
-                Some(ClaudeDraftRead {
+                ClaudeCatalogRead::Draft {
                     folder: params.working_folder.clone(),
                     model: params.model_id.clone(),
-                }),
+                },
             ),
             async {
                 match params.working_folder.as_deref() {

@@ -50,7 +50,7 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlSubtype, ClaudePermissionMode};
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{
-    ClaudeCommandChoicesReading, ClaudeCreationFiguresReading, ClaudeDraftRead,
+    ClaudeCatalogRead, ClaudeCommandChoicesReading, ClaudeCreationFiguresReading,
     ClaudeModelCatalogReading, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
 use crate::spawn::arguments::ClaudeConversationStart;
@@ -195,9 +195,9 @@ impl ScriptedStarts {
         release
     }
 
-    /// Scripts the next model catalog read to answer `initialize` as its `initialize` reply.
-    pub(crate) fn script_catalog(&self, initialize: Value) {
-        self.lock().catalogs.push_back(initialize);
+    /// Scripts the startup declaration and model list of the next catalog read.
+    pub(crate) fn script_catalog(&self, catalog: Value) {
+        self.lock().catalogs.push_back(catalog);
     }
 
     /// Scripts the next one-turn process to end as `outcome`.
@@ -472,17 +472,17 @@ impl ClaudeProcessStarts for ScriptedStarts {
         _guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         _environment: Vec<(String, String)>,
         _provider_account_id: ProviderAccountId,
-        _draft: Option<ClaudeDraftRead>,
+        request: ClaudeCatalogRead,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>> {
-        let initialize = self.lock().catalogs.pop_front();
+        let catalog = self.lock().catalogs.pop_front();
         async move {
-            let initialize = initialize.ok_or_else(|| spawn_failure("no catalog scripted"))?;
+            let catalog = catalog.ok_or_else(|| spawn_failure("no catalog scripted"))?;
+            let reply =
+                serde_json::value::to_raw_value(&catalog).expect("a scripted reply serializes");
             Ok(ClaudeModelCatalogReading {
                 sandbox_unavailable_reason: None,
-                initialize: Some(
-                    serde_json::value::to_raw_value(&initialize)
-                        .expect("a scripted reply serializes"),
-                ),
+                models: matches!(request, ClaudeCatalogRead::Models).then(|| reply.clone()),
+                initialize: Some(reply),
                 context_usage: None,
                 settings: None,
             })

@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use serde_json::{Value, json};
+use sidekicks_contracts::git::hosting::GitHostKind;
 use sidekicks_contracts::git::local::{
     GitChangeRequestTextGenerateResponse, GitCommitMessageGenerateResponse,
     GitGenerateFailedDetails, GitGenerateRefusedDetails,
 };
 use sidekicks_contracts::git::methods::{GitChangeRequestTextGenerate, GitCommitMessageGenerate};
+use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::draft::ProviderRefusedReason;
 use sidekicks_contracts::session::id::SessionId;
@@ -40,7 +42,7 @@ struct Generate {
 #[derive(Clone, Copy)]
 enum Form {
     Commit,
-    ChangeRequest,
+    ChangeRequest(GitHostKind),
 }
 
 /// Registers the read-only text generation requests, using the same session and account
@@ -63,7 +65,7 @@ pub(crate) fn register(
         let service = Arc::clone(&commit);
         async move {
             let result = service
-                .write(request.session_id, Form::Commit, context.cancellation)
+                .write(request.session_id, None, context.cancellation)
                 .await?;
             Ok(GitCommitMessageGenerateResponse {
                 subject: result.answer.title,
@@ -77,11 +79,7 @@ pub(crate) fn register(
         let service = Arc::clone(&generate);
         async move {
             let result = service
-                .write(
-                    request.session_id,
-                    Form::ChangeRequest,
-                    context.cancellation,
-                )
+                .write(request.session_id, Some(request.base), context.cancellation)
                 .await?;
             Ok(GitChangeRequestTextGenerateResponse {
                 title: result.answer.title,
@@ -97,7 +95,7 @@ impl Generate {
     async fn write(
         &self,
         session_id: SessionId,
-        form: Form,
+        base: Option<GitRefName>,
         cancel: CancellationToken,
     ) -> Result<passes::Generated, HandlerError> {
         let stop = cancel.child_token();
@@ -105,7 +103,7 @@ impl Generate {
         let prepare = async {
             let choice = self.settings.read().await?.settings.commit_text_model;
             let (folder, lead, account) = self.snapshot(session_id, choice.as_ref()).await?;
-            let changes = self.comparison(folder).await?;
+            let changes = self.comparison(folder, base.as_ref()).await?;
             let held = self
                 .accounts
                 .hold_account_free(account.clone())
@@ -120,7 +118,7 @@ impl Generate {
             () = cancel.cancelled() => return Err(HandlerError::Canceled),
             prepared = prepare => prepared?,
         };
-        let result = model.write(form, changes, &stop).await;
+        let result = model.write(changes, &stop).await;
         if stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }

@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{
-    CredentialGeneration, ProviderAccountId, ProviderAuthMode,
+    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_store::credential_store::SecretKeychain;
@@ -26,7 +26,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
 use crate::account::credential_home::{
     CredentialHome, CredentialHomeCondition, classify_credential_home,
@@ -45,7 +45,7 @@ use crate::driver::{
 pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize = 2;
 
 // The removal's marking write clears the mark, so a row marked for removal is never current.
-const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id FROM provider_accounts
+const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id, health_state FROM provider_accounts
   WHERE provider = @provider AND is_default = 1";
 
 // Holds only while the account the lead was resolved to is still its provider's current one.
@@ -90,16 +90,29 @@ pub fn select_current_account(
     reader: &Connection,
     provider: &ProviderId,
 ) -> rusqlite::Result<CurrentProviderAccount> {
-    let current = reader
+    let account = select_current_account_with_health(reader, provider)?;
+    Ok(
+        account.map_or(CurrentProviderAccount::NoneRegistered, |(id, _)| {
+            CurrentProviderAccount::Current(id)
+        }),
+    )
+}
+
+/// The default account and its last observed health from the same row. Absence of a reading
+/// does not imply a lost sign-in.
+pub fn select_current_account_with_health(
+    reader: &Connection,
+    provider: &ProviderId,
+) -> rusqlite::Result<Option<(ProviderAccountId, Option<ProviderAccountHealthState>)>> {
+    reader
         .prepare_cached(SELECT_CURRENT_ACCOUNT_SQL)?
         .query_row(named_params! { "@provider": provider.as_str() }, |row| {
-            text_column(row, 0, closed_word::<ProviderAccountId>)
+            Ok((
+                text_column(row, 0, closed_word::<ProviderAccountId>)?,
+                optional_text_column(row, 1, closed_word::<ProviderAccountHealthState>)?,
+            ))
         })
-        .optional()?;
-    Ok(current.map_or(
-        CurrentProviderAccount::NoneRegistered,
-        CurrentProviderAccount::Current,
-    ))
+        .optional()
 }
 
 /// The statement that refuses a write once `provider_account_id` is no longer `provider`'s

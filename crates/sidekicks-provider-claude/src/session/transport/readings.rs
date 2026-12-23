@@ -13,12 +13,21 @@ use sidekicks_contracts::wire::text::FreeFormText;
 
 use super::control::ClaudeSettingsReply;
 
-/// Where a draft reads the model and effort Claude Code would use on its first message.
-pub(crate) struct ClaudeDraftRead {
-    /// The project root, absent for a chat.
-    pub(crate) folder: Option<PathBuf>,
-    /// A picked model, absent for Claude Code's own choice.
-    pub(crate) model: Option<ProviderToken>,
+/// Which facts one control-only process needs beside its startup declaration.
+pub(crate) enum ClaudeCatalogRead {
+    /// Startup permissions or model aliases only.
+    Initialize,
+    /// The model picker's full catalog and the default model's window.
+    Models,
+    /// A single generation model's window.
+    Window(ProviderToken),
+    /// The model, effort and window a draft would use on its first message.
+    Draft {
+        /// The project root, absent for a chat.
+        folder: Option<PathBuf>,
+        /// A picked model, absent for Claude Code's own choice.
+        model: Option<ProviderToken>,
+    },
 }
 
 /// Where a control-only process reading a session's figures starts: the session's own folder,
@@ -38,14 +47,14 @@ pub(crate) struct ClaudeSessionFolderReadRequest {
     pub(crate) provider_account_id: ProviderAccountId,
 }
 
-/// What one control-only process reported about the models: its `initialize` reply, whose
-/// `models` is the catalog, and its `get_context_usage` reply for the model it ran on, where it
-/// answered one.
+/// The startup declaration and the replies requested by this read.
 pub(crate) struct ClaudeModelCatalogReading {
     /// Claude Code's own reason from the process's scrubbed error output.
     pub(crate) sandbox_unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     /// The `initialize` reply.
     pub(crate) initialize: Option<Box<RawValue>>,
+    /// The account's complete `list_models` reply when listing models.
+    pub(crate) models: Option<Box<RawValue>>,
     /// The `get_context_usage` reply.
     pub(crate) context_usage: Option<Box<RawValue>>,
     /// What took effect in the draft's folder. The settings can hold secrets and stay private.

@@ -736,6 +736,17 @@ pub struct GitCommitMessageGenerateResponse {
     pub unread_paths: Vec<FilesystemPath>,
 }
 
+/// The change request includes the branch's commits relative to the base chosen in its form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestTextGenerateRequest {
+    /// The session whose working folder holds the branch.
+    pub session_id: SessionId,
+    /// The selected target branch.
+    pub base: GitRefName,
+}
+
 /// The `git.changeRequest.text.generate` result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -872,6 +883,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<GitActCommand>(),
         Definition::read::<GitActFrame>(),
         Definition::read::<GitCommitMessageGenerateResponse>(),
+        Definition::read::<GitChangeRequestTextGenerateRequest>(),
         Definition::read::<GitChangeRequestTextGenerateResponse>(),
         Definition::read::<GitSettledPayload>(),
     ],

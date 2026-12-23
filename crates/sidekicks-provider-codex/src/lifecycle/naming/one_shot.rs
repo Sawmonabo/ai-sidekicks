@@ -90,13 +90,7 @@ impl CodexDriver {
             .spawn(async move {
                 let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
                 let answer = if service.dependencies().guest.is_some() {
-                    let mut overrides = generation_overrides(&request);
-                    if let Some(effort) = request.target.lowest_effort() {
-                        overrides.insert(
-                            REASONING_EFFORT_KEY.to_owned(),
-                            Value::String(effort.as_str().to_owned()),
-                        );
-                    }
+                    let overrides = generation_overrides(&request);
                     let purpose = Pass::Generate {
                         schema: request.output_schema,
                         overrides,
@@ -142,10 +136,15 @@ impl CodexDriver {
 fn generation_overrides(request: &GenerationRequest) -> serde_json::Map<String, Value> {
     let mut overrides = serde_json::Map::new();
     let target = &request.target;
-    if target.model.larger_window
-        && let Some(window) = target.model.context_window
-    {
+    // Pin either row. The account's configuration can itself select a larger window.
+    if let Some(window) = target.model.context_window {
         overrides.insert("model_context_window".to_owned(), Value::from(window.get()));
+    }
+    if let Some(effort) = target.lowest_effort() {
+        overrides.insert(
+            REASONING_EFFORT_KEY.to_owned(),
+            Value::String(effort.as_str().to_owned()),
+        );
     }
     overrides
 }
@@ -427,22 +426,24 @@ async fn compose_exec(
     )
     .await?;
     let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
-    let (model, effort) = match purpose {
+    let model = match purpose {
         Purpose::Title(session_model) => {
             let connection = service.connection().ok();
             let title = tokio::select! {
                 () = tokio::time::sleep_until(deadline) => return Ok(None),
                 title = choose_title_model(connection.as_deref(), session_model) => title,
             };
-            (title.model, title.effort)
+            if let Some(effort) = title.effort {
+                overrides.push((
+                    REASONING_EFFORT_KEY.to_owned(),
+                    Value::String(effort.to_owned()),
+                ));
+            }
+            title.model
         }
         Purpose::Generate(request) => {
-            let target = &request.target;
             overrides.extend(generation_overrides(request));
-            (
-                Some(target.model.id.as_str().to_owned()),
-                target.lowest_effort().map(|level| level.as_str()),
-            )
+            Some(request.target.model.id.as_str().to_owned())
         }
     };
     overrides.extend(
@@ -450,12 +451,6 @@ async fn compose_exec(
             .clone()
             .map(|model| (MODEL_KEY.to_owned(), Value::String(model))),
     );
-    overrides.extend(effort.map(|level| {
-        (
-            REASONING_EFFORT_KEY.to_owned(),
-            Value::String(level.to_owned()),
-        )
-    }));
     let telemetry = compose_exec_telemetry(
         &dependencies.exports,
         &home.kind,

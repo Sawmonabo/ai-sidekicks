@@ -36,7 +36,7 @@ use crate::session::transport::control::{
     ClaudeContextUsageDetail, ClaudeControlRequest, ClaudePermissionMode, ClaudeSettingsReply,
 };
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
-use crate::session::transport::readings::{ClaudeDraftRead, ClaudeModelCatalogReading};
+use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelCatalogReading};
 use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
@@ -539,28 +539,31 @@ pub(crate) fn compose_claude_catalog_arguments(model: Option<&str>) -> Vec<Strin
 }
 
 /// Reads the model catalog from a process that keeps nothing on `provider_account_id`'s account:
-/// its `initialize` reply, context usage, and, for a draft, settings in the draft's folder.
+/// only the picker asks for the full list, and only a draft needs settings in its own folder.
 /// Fails as the start or a request does.
 pub(crate) async fn read_claude_model_catalog(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     provider_account_id: ProviderAccountId,
-    draft: Option<ClaudeDraftRead>,
+    request: ClaudeCatalogRead,
 ) -> Result<ClaudeModelCatalogReading, ClaudeLaunchError> {
-    let working_folder = match draft.as_ref().and_then(|read| read.folder.clone()) {
-        Some(folder) => folder,
-        None => {
-            launcher
-                .control_folder_for(executable.guest.as_deref())
-                .await?
-        }
+    let working_folder = if let ClaudeCatalogRead::Draft {
+        folder: Some(folder),
+        ..
+    } = &request
+    {
+        folder.clone()
+    } else {
+        launcher
+            .control_folder_for(executable.guest.as_deref())
+            .await?
     };
-    let arguments = compose_claude_catalog_arguments(
-        draft
-            .as_ref()
-            .and_then(|read| read.model.as_ref())
-            .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
-    );
+    let model = match &request {
+        ClaudeCatalogRead::Draft { model, .. } => model.as_ref(),
+        ClaudeCatalogRead::Window(model) => Some(model),
+        ClaudeCatalogRead::Initialize | ClaudeCatalogRead::Models => None,
+    };
+    let arguments = compose_claude_catalog_arguments(model.map(FreeFormText::as_str));
     // The catalog reads Claude Code's own starting mode, so it sends no permission-mode flag.
     let short = ClaudeShortProcess::open(
         launcher,
@@ -583,8 +586,21 @@ pub(crate) async fn read_claude_model_catalog(
         Ok::<_, ClaudeSessionError>(ClaudeModelCatalogReading {
             sandbox_unavailable_reason: None,
             initialize: short.initialize().await?,
-            context_usage: read_claude_context_usage(&*short.process).await?,
-            settings: if draft.is_some() {
+            models: if matches!(request, ClaudeCatalogRead::Models) {
+                short
+                    .process
+                    .send_control_request(ClaudeControlRequest::ListModels {})
+                    .await?
+                    .response
+            } else {
+                None
+            },
+            context_usage: if matches!(request, ClaudeCatalogRead::Initialize) {
+                None
+            } else {
+                read_claude_context_usage(&*short.process).await?
+            },
+            settings: if matches!(request, ClaudeCatalogRead::Draft { .. }) {
                 let answer = short
                     .process
                     .send_control_request(ClaudeControlRequest::GetSettings {})
