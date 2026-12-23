@@ -8,12 +8,10 @@ use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, S
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::skill::{
     SkillAvailabilityUpdate, SkillCallFormRead, SkillCreate, SkillFileRead, SkillList,
-    SkillListResponse, SkillRecordDiscard, SkillRecordReattach, SkillScan, SkillSubscribe,
-    SkillUpdate,
+    SkillRecordDiscard, SkillRecordReattach, SkillScan, SkillSubscribe, SkillUpdate,
 };
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
-use sidekicks_ipc::stream::feed::Feed;
-use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_ipc::stream::latest_value::watch_changes;
 
 /// Registers the library's verbs once, failing if any is already registered.
 pub(crate) fn register_skill_methods(
@@ -29,17 +27,9 @@ pub(crate) fn register_skill_methods(
         move |_: EmptyPayload, _: HandlerContext, subscription_id: SubscriptionId| {
             let mut lists = following.watch();
             async move {
-                let feed = LatestValueFeed::open(move |outlet| async move {
-                    outlet.send((**lists.borrow_and_update()).clone());
-                    let sender = tokio::spawn(async move {
-                        while lists.changed().await.is_ok() {
-                            outlet.send((**lists.borrow_and_update()).clone());
-                        }
-                    });
-                    Ok(move || sender.abort())
-                })
-                .await?;
-                let feed: Box<dyn Feed<Emission = SkillListResponse>> = Box::new(feed);
+                lists.mark_changed();
+                let feed =
+                    watch_changes(lists, |list| std::future::ready(Ok(Some((*list).clone()))));
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()

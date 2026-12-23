@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use sidekicks_browser::host::Browser;
 use sidekicks_browser::page_link::PageLink as _;
 use sidekicks_browser::pages::Refusal;
@@ -17,12 +16,11 @@ use sidekicks_contracts::browser::{
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
-use sidekicks_contracts::preview::dev_server::PreviewDevServerListFrame;
 use sidekicks_contracts::preview::methods::{
     PreviewDevServerSubscribe, PreviewPageActivate, PreviewPageClose, PreviewPageNavigate,
     PreviewPageOpen, PreviewPageReorder, PreviewPageSubscribe, PreviewPageZoomUpdate,
 };
-use sidekicks_contracts::preview::page::{PreviewAddressRefusedDetails, PreviewPageListFrame};
+use sidekicks_contracts::preview::page::PreviewAddressRefusedDetails;
 use sidekicks_contracts::preview::page_host::{
     PreviewPageDebuggerReport, PreviewPageDownloadReport, PreviewPageLocalInputReport,
     PreviewPageSiteDataCarry, PreviewPageSizeReport, PreviewPageStagingFolderRead,
@@ -31,59 +29,9 @@ use sidekicks_contracts::preview::page_host::{
 use sidekicks_contracts::preview::staging::PreviewPageStagingFolderReadResponse;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_ipc::stream::feed::{Feed, SendGate};
-use tokio::sync::watch;
+use sidekicks_ipc::stream::latest_value::{watch_changes, watch_values};
 
 use crate::ipc::local_gateway::page_host::PageHostRole;
-
-struct Pages(watch::Receiver<PreviewPageListFrame>);
-
-impl Feed for Pages {
-    type Emission = PreviewPageListFrame;
-
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
-        async move {
-            if self.0.changed().await.is_err() || gate.ready().await.is_err() {
-                return Ok(None);
-            }
-            Ok(Some(self.0.borrow_and_update().clone()))
-        }
-        .boxed()
-    }
-}
-
-struct Servers(watch::Receiver<sidekicks_browser::dev_servers::ServerReading>);
-
-impl Feed for Servers {
-    type Emission = PreviewDevServerListFrame;
-
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
-        async move {
-            while self.0.changed().await.is_ok() {
-                if self.0.borrow().is_none() {
-                    continue;
-                }
-                if gate.ready().await.is_err() {
-                    return Ok(None);
-                }
-                return self
-                    .0
-                    .borrow_and_update()
-                    .clone()
-                    .transpose()
-                    .map_err(|kind| HandlerError::Internal(std::io::Error::from(kind).into()));
-            }
-            Ok(None)
-        }
-        .boxed()
-    }
-}
 
 fn failure(error: sidekicks_workflow::engine::ports::PortError) -> HandlerError {
     match error.downcast_ref::<Refusal>() {
@@ -137,7 +85,7 @@ pub(crate) fn register(
                     .subscribe(request.session_id)
                     .await
                     .map_err(failure)?;
-                let feed: Box<dyn Feed<Emission = PreviewPageListFrame>> = Box::new(Pages(pages));
+                let feed = watch_values(pages);
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()
@@ -153,8 +101,11 @@ pub(crate) fn register(
                     .subscribe_servers(request.session_id)
                     .await
                     .map_err(failure)?;
-                let feed: Box<dyn Feed<Emission = PreviewDevServerListFrame>> =
-                    Box::new(Servers(updates));
+                let feed = watch_changes(updates, |reading| async move {
+                    reading
+                        .transpose()
+                        .map_err(|kind| HandlerError::Internal(std::io::Error::from(kind).into()))
+                });
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()

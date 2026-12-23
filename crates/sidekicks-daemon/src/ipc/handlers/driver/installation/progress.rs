@@ -1,7 +1,6 @@
 //! One job owns the command in a place. A reconnect joins its current progress.
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -14,7 +13,8 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_ipc::stream::feed::Feed;
+use sidekicks_ipc::stream::latest_value::watch_changes;
 use sidekicks_provider::installation::{read_update, record_update};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -24,35 +24,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{DriverMethodReadError, Installations, Key};
 
-struct Progress<T>(watch::Receiver<Option<T>>);
-
-impl<T: Clone + Send + Sync + 'static> Progress<T> {
-    fn subscribe(sender: &watch::Sender<Option<T>>) -> Box<dyn Feed<Emission = T>> {
-        let mut receiver = sender.subscribe();
-        receiver.mark_changed();
-        Box::new(Self(receiver))
-    }
-}
-
-impl<T: Clone + Send + Sync + 'static> Feed for Progress<T> {
-    type Emission = T;
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<T>, HandlerError>> {
-        async move {
-            if gate.ready().await.is_err() {
-                return Ok(None);
-            }
-            while self.0.changed().await.is_ok() {
-                if let Some(value) = self.0.borrow_and_update().clone() {
-                    return Ok(Some(value));
-                }
-            }
-            Ok(None)
-        }
-        .boxed()
-    }
+fn progress<T: Clone + Send + Sync + 'static>(
+    sender: &watch::Sender<Option<T>>,
+) -> Box<dyn Feed<Emission = T>> {
+    let mut values = sender.subscribe();
+    values.mark_changed();
+    watch_changes(values, |value| std::future::ready(Ok(value)))
 }
 
 /// The latest outcomes and a cancellation handle while an install runs.
@@ -153,8 +130,7 @@ impl Installations {
                 let installs = Arc::clone(&installs);
                 async move {
                     let key = installs.subscription_key(request)?;
-                    let feed =
-                        Progress::subscribe(&lock(&installs.jobs).entry(key).or_default().install);
+                    let feed = progress(&lock(&installs.jobs).entry(key).or_default().install);
                     Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
                 }
                 .boxed()
@@ -184,7 +160,7 @@ impl Installations {
                     if job.update.borrow().is_none() && outcome.is_some() {
                         job.update.send_replace(outcome);
                     }
-                    let feed = Progress::subscribe(&job.update);
+                    let feed = progress(&job.update);
                     Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
                 }
                 .boxed()

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use sidekicks_agent::definition::registry::DefinitionRegistry;
 use sidekicks_contracts::agent::definition::requests::AgentDefinitionListResponse;
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentDefinitionListEntry};
@@ -22,12 +21,11 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
-use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_ipc::stream::latest_value::watch_changes;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_workflow::definitions::usage::agent_usage;
-use tokio::sync::watch;
 
 /// The saved agents and the sources for their usage readings.
 pub(crate) struct DefinitionMethods {
@@ -61,8 +59,10 @@ pub(crate) fn register_definitions(
             async move {
                 let mut entries = methods.registry.subscribe();
                 entries.mark_changed();
-                let feed: Box<dyn Feed<Emission = AgentDefinitionListResponse>> =
-                    Box::new(DefinitionFeed { methods, entries });
+                let feed = watch_changes(entries, move |entries| {
+                    let methods = Arc::clone(&methods);
+                    async move { methods.list(entries).await.map(Some) }
+                });
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()
@@ -155,26 +155,4 @@ fn last_used(
         })?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     Ok(Record::new(rows).expect("agent ids are record keys"))
-}
-
-struct DefinitionFeed {
-    methods: Arc<DefinitionMethods>,
-    entries: watch::Receiver<Arc<Vec<AgentDefinitionListEntry>>>,
-}
-
-impl Feed for DefinitionFeed {
-    type Emission = AgentDefinitionListResponse;
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
-        async move {
-            if self.entries.changed().await.is_err() || gate.ready().await.is_err() {
-                return Ok(None);
-            }
-            let entries = self.entries.borrow_and_update().clone();
-            self.methods.list(entries).await.map(Some)
-        }
-        .boxed()
-    }
 }

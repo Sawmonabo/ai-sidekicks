@@ -147,9 +147,7 @@ impl<L: PageLink + 'static> Browser<L> {
     /// Subscribes to a session's latest committed page list.
     pub async fn subscribe(&self, id: SessionId) -> Result<watch::Receiver<PreviewPageListFrame>> {
         let session = self.inner.pages.session(id).await?;
-        let mut receiver = session.updates.subscribe();
-        receiver.mark_changed();
-        Ok(receiver)
+        Ok(session.updates.subscribe())
     }
 
     /// Reattaches a surviving desktop view without reloading its document.

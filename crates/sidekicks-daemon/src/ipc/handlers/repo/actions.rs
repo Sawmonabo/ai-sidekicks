@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::git::hosting::{
     GitLabelListResponse, GitReviewerListRequest, GitReviewerListResponse, GitSessionRequest,
@@ -33,7 +32,7 @@ use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_ipc::stream::latest_value::watch_values;
 use sidekicks_session::review_note::store::SessionReviewNoteStore;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::mutex_lock::lock;
@@ -69,8 +68,6 @@ struct Progress {
     key: NonEmptyText,
     latest: watch::Receiver<GitActFrame>,
 }
-
-struct ProgressFeed(watch::Receiver<GitActFrame>);
 
 /// Attaches the branch, candidate and action handlers to the session services.
 pub(crate) fn register(
@@ -159,14 +156,13 @@ pub(crate) fn register(
               subscription_id: SubscriptionId| {
             let service = Arc::clone(&service);
             async move {
-                let mut latest = lock(&service.recent)
+                let latest = lock(&service.recent)
                     .iter()
                     .find(|entry| entry.latest.borrow().act_id == request.act_id)
                     .ok_or_else(|| unavailable("Git action no longer available"))?
                     .latest
                     .clone();
-                latest.mark_changed();
-                let feed: Box<dyn Feed<Emission = GitActFrame>> = Box::new(ProgressFeed(latest));
+                let feed = watch_values(latest);
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()
@@ -452,23 +448,6 @@ impl Actions {
             }
         }
         self.requests.refresh(plan.folder());
-    }
-}
-
-impl Feed for ProgressFeed {
-    type Emission = GitActFrame;
-
-    fn next<'a>(
-        &'a mut self,
-        gate: &'a dyn SendGate,
-    ) -> BoxFuture<'a, Result<Option<GitActFrame>, HandlerError>> {
-        async move {
-            if gate.ready().await.is_err() || self.0.changed().await.is_err() {
-                return Ok(None);
-            }
-            Ok(Some(self.0.borrow_and_update().clone()))
-        }
-        .boxed()
     }
 }
 

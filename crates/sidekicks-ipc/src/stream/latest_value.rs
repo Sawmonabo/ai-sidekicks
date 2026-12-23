@@ -13,10 +13,68 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::registry::HandlerError;
 use crate::stream::feed::{Feed, SendGate};
+
+/// Emits the current reading and subsequent replacements from an existing watch channel.
+pub fn watch_values<T: Clone + Send + Sync + 'static>(
+    mut values: watch::Receiver<T>,
+) -> Box<dyn Feed<Emission = T>> {
+    values.mark_changed();
+    watch_changes(values, |value| std::future::ready(Ok(Some(value))))
+}
+
+/// Projects unread watch values into frames only when the client can receive one.
+/// The source marks the initial reading changed if it should be included. A projection
+/// returning `None` skips that reading while keeping the subscription open.
+pub fn watch_changes<T, Frame, Project, Reading>(
+    values: watch::Receiver<T>,
+    project: Project,
+) -> Box<dyn Feed<Emission = Frame>>
+where
+    T: Clone + Send + Sync + 'static,
+    Frame: Send + 'static,
+    Project: FnMut(T) -> Reading + Send + 'static,
+    Reading: Future<Output = Result<Option<Frame>, HandlerError>> + Send,
+{
+    Box::new(WatchFeed { values, project })
+}
+
+struct WatchFeed<T, Project> {
+    values: watch::Receiver<T>,
+    project: Project,
+}
+
+impl<T, Frame, Project, Reading> Feed for WatchFeed<T, Project>
+where
+    T: Clone + Send + Sync,
+    Frame: Send,
+    Project: FnMut(T) -> Reading + Send,
+    Reading: Future<Output = Result<Option<Frame>, HandlerError>> + Send,
+{
+    type Emission = Frame;
+
+    fn next<'a>(
+        &'a mut self,
+        gate: &'a dyn SendGate,
+    ) -> BoxFuture<'a, Result<Option<Frame>, HandlerError>> {
+        async move {
+            while self.values.changed().await.is_ok() {
+                if gate.ready().await.is_err() {
+                    break;
+                }
+                let current = self.values.borrow_and_update().clone();
+                if let Some(frame) = (self.project)(current).await? {
+                    return Ok(Some(frame));
+                }
+            }
+            Ok(None)
+        }
+        .boxed()
+    }
+}
 
 /// What a source hands its feed values through. Every call does nothing once the feed dropped or
 /// the source failed; dropping it ends the stream once the waiting value is read.
