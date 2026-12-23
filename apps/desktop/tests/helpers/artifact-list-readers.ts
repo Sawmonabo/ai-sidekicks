@@ -71,15 +71,16 @@ export const LISTED_ONE_ROW: readonly ArtifactListEntry[] = [
 
 /** A payload delivered directly with its manifest. */
 export function inlineRead(payload: Uint8Array): ArtifactReadResponse {
-  return { manifest: SERVED_SUMMARY, ...SERVED_VERSION, payload };
+  return { manifest: { ...SERVED_SUMMARY, size: payload.byteLength }, ...SERVED_VERSION, payload };
 }
 
 /** The same inline payload with a named artifact's handle. */
 export function inlinePayloadRead(artifactId: string, text: string): ArtifactReadResponse {
+  const read = inlineRead(new TextEncoder().encode(text));
   return {
-    ...inlineRead(new TextEncoder().encode(text)),
-    manifest: { ...SERVED_SUMMARY, id: artifactId as ArtifactId },
-    payloadHandle: SERVED_SUMMARY.digest,
+    ...read,
+    manifest: { ...read.manifest, id: artifactId as ArtifactId },
+    payloadHandle: read.manifest.digest,
   };
 }
 
