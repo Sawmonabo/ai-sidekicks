@@ -19,6 +19,7 @@ use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::provider::tool_call::ToolCallId;
+use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
 use crate::run::queue::{
     MessageText, QueueItemId, QueuedSkillPick, add_words_or_a_file_rule, check_words_or_a_file,
@@ -182,6 +183,10 @@ pub enum SessionRestoreSkipReason {
     BranchMovedByCommand,
     /// Another session changed this file and the person left it out of the restore.
     AlsoChanged,
+    /// The checkout no longer matches the file this work left behind or could not be verified.
+    ChangedSinceCapture,
+    /// Git still has unresolved merge stages for this path.
+    Unmerged,
 }
 
 /// A file an undo leaves as it is, and why. A skip is always named and never stops the undo.
@@ -318,6 +323,8 @@ pub struct SessionRestorePreviewResponse {
     pub commands_ran_after_point: bool,
     /// The paths other sessions changed since the point.
     pub also_changed_by: Vec<SessionRestoreAlsoChanged>,
+    /// The previewed versions of shared files and provider-only changes, echoed on restore.
+    pub compared_files: Vec<Sha256Hex>,
     /// The person's messages that undo together with the target because they reached the
     /// provider together, from the group's first, in send order, which the ask counts; empty
     /// where the undo goes back to the target alone.
@@ -358,6 +365,7 @@ impl Default for SessionRestorePreviewResponse {
             ignored_folders: Vec::new(),
             commands_ran_after_point: false,
             also_changed_by: Vec::new(),
+            compared_files: Vec::new(),
             uncovered_work: Vec::new(),
             pressed_message: None,
             pressed_files: Vec::new(),
@@ -409,7 +417,7 @@ pub struct SessionRestoreResend {
 
 /// Undoes to a point, and with `resend` sends an edited message from there in the same call.
 /// `clientIdempotencyKey` is unique within the session, so a retried undo never cuts twice.
-/// `includeAlsoChanged` puts back the paths another session also changed since the point.
+/// `includeAlsoChanged` names just the other sessions and paths approved in the preview.
 /// `resend` goes only with the conversation and the files together; a narrower scope is refused.
 /// `stops` names what the person agreed the undo stops; when more runs now, nothing moves and the
 /// undo answers what it would stop.
@@ -429,8 +437,10 @@ pub struct SessionRestoreRequest {
     pub scope: SessionRestoreScope,
     /// The client's key for this undo.
     pub client_idempotency_key: ClientUuid,
-    /// Whether to put back the paths another session also changed.
-    pub include_also_changed: bool,
+    /// Other sessions' changes to include. A new path or session still stays untouched.
+    pub include_also_changed: Vec<SessionRestoreAlsoChanged>,
+    /// Only the versions shown at preview may replace shared or provider-only work.
+    pub compared_files: Vec<Sha256Hex>,
     /// The commands and agents the person agreed the undo stops, as the dry run named them.
     pub stops: SessionRestoreStops,
     /// The person agreed to restart with these stops after the driver offered it.

@@ -1,27 +1,32 @@
 //! The metadata shared by an undo's dry run and the put-back, read on one snapshot.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreAlsoChanged, SessionRestoreUncoveredWork,
+    SessionRestoreAlsoChanged, SessionRestoreUncoveredWork, SnapshotId,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_workspace::working_folder::read_working_folder;
 
 use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders};
 use super::uncovered::{UncoveredWork, uncovered_work};
 use super::{Checkpoint, ReachedBindings, StoredCheckpointVersion, failed_edits, versions_after};
+use crate::checkpoints::after_images::AfterImage;
 use crate::checkpoints::put_back::PutBackError;
-use crate::checkpoints::schema::{CheckpointVersionContent, UncapturedTurnCause};
+use crate::checkpoints::schema::{
+    CheckpointVersionContent, CheckpointVersionKind, UncapturedTurnCause,
+};
 use crate::run::turn_capture::LastRunSettled;
 
 static OPENING_WORDS: LazyLock<String> = LazyLock::new(|| {
@@ -79,11 +84,32 @@ const BRANCH_MOVED: &str = concat!(
     available_checkpoints!()
 );
 
-const ALSO_CHANGED: &str = concat!(
-    "SELECT DISTINCT other.session_id, changes.path
-     FROM session_checkpoints AS checkpoints
-     JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
-     JOIN checkpoint_versions AS changes ON changes.path = versions.path
+const HEAD_MOVES: &str = concat!(
+    "SELECT DISTINCT commands.head_before, commands.head_after
+     FROM checkpoint_commands AS commands
+     JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
+     WHERE commands.tree_after IS NOT NULL AND commands.head_before IS NOT commands.head_after
+        AND ",
+    available_checkpoints!()
+);
+
+// Combine the checkpoint's own writes with later changes in the same place. Keep the
+// original image from versions_after, but protect the last result of each path.
+const WRITES: &str = concat!(
+    "WITH own AS (
+        SELECT versions.path, versions.after_image, versions.rowid AS written,
+               versions.kind, versions.copy_hash, versions.permissions, versions.shadow_id
+        FROM session_checkpoints AS checkpoints
+        JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
+        WHERE ",
+    available_checkpoints!(),
+    ")
+    SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions, shadow_id FROM own
+    UNION ALL
+    SELECT other.session_id, changes.path, changes.after_image, changes.rowid,
+           changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id
+     FROM (SELECT DISTINCT path FROM own) AS paths
+     JOIN checkpoint_versions AS changes ON changes.path = paths.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
      JOIN sessions AS other_session ON other_session.id = other.session_id
      WHERE other.session_id <> @sessionId
@@ -91,9 +117,7 @@ const ALSO_CHANGED: &str = concat!(
        AND changes.recorded_at >= (SELECT created_at FROM session_checkpoints
                                   WHERE session_id = @sessionId AND run_id = @runId
                                     AND epoch = @epoch AND position = @position LIMIT 1)
-       AND ",
-    available_checkpoints!(),
-    " ORDER BY other.session_id, changes.path"
+    ORDER BY written"
 );
 
 /// A file restore's before-images and the windows and other sessions that can rule them out.
@@ -109,10 +133,18 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) checkout_root: Option<PathBuf>,
     /// One earliest version per path, in path order.
     pub(in crate::checkpoints) versions: Vec<StoredCheckpointVersion>,
+    /// The last state recorded for each path. Missing evidence never authorizes a write.
+    pub(in crate::checkpoints) after_images: HashMap<FilesystemPath, AfterImage>,
     /// Large files, including those superseded at a later capture.
     pub(in crate::checkpoints) shadows: HashMap<ShadowId, Result<Shadow, String>>,
     /// The folders this session owns on other volumes.
     pub(in crate::checkpoints) volumes: Vec<VolumeFolder>,
+    /// Whether this checkout has a real Git index.
+    pub(in crate::checkpoints) is_git: bool,
+    /// Branch changes that may have committed earlier writes without touching their contents.
+    pub(in crate::checkpoints) head_moves: Vec<(Option<GitObjectId>, Option<GitObjectId>)>,
+    /// Unresolved merges in the index, read only at apply time.
+    pub(in crate::checkpoints) unmerged: HashSet<FilesystemPath>,
     /// Paths touched while a command moved the branch.
     pub(in crate::checkpoints) branch_moved: HashSet<FilesystemPath>,
     /// Other sessions that recorded each path since this point.
@@ -149,6 +181,10 @@ pub(in crate::checkpoints) fn read_file_plan(
     let snapshot = reader.unchecked_transaction()?;
     let session_id = point.session_id;
     let folder = read_working_folder(&snapshot, &session_id)?;
+    let is_git = folder
+        .repository
+        .as_ref()
+        .is_some_and(|mount| mount.vcs_type == VcsType::Git);
     let checkout_root = folder
         .repository
         .map(|mount| mount.checkout_root.unwrap_or(mount.repository_root))
@@ -171,29 +207,75 @@ pub(in crate::checkpoints) fn read_file_plan(
             text_column(row, 0, FilesystemPath::new)
         })?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
-    let mut also_changed_by: Vec<SessionRestoreAlsoChanged> = Vec::new();
-    for change in
+    let head_moves = if is_git && preview.is_none() {
+        let parse = |text| {
+            GitObjectId::new(text).ok_or(super::StoredCheckpointMemberInvalid("command HEAD"))
+        };
         snapshot
-            .prepare_cached(ALSO_CHANGED)?
+            .prepare_cached(HEAD_MOVES)?
             .query_map(bindings.params().as_slice(), |row| {
                 Ok((
-                    text_column(row, 0, |text| SessionId::new(&text))?,
-                    text_column(row, 1, FilesystemPath::new)?,
+                    optional_text_column(row, 0, parse)?,
+                    optional_text_column(row, 1, parse)?,
                 ))
             })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let mut after_images = HashMap::new();
+    let mut changed = BTreeMap::<SessionId, BTreeSet<FilesystemPath>>::new();
+    for row in snapshot
+        .prepare_cached(WRITES)?
+        .query_map(bindings.params().as_slice(), |row| {
+            Ok((
+                optional_text_column(row, 0, |text| SessionId::new(&text))?,
+                text_column(row, 1, FilesystemPath::new)?,
+                optional_text_column(row, 2, |text| serde_json::from_str::<AfterImage>(&text))?,
+                text_column(row, 4, closed_word::<CheckpointVersionKind>)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<u32>>(6)?,
+                optional_text_column(row, 7, |text| ShadowId::parse(&text))?,
+            ))
+        })?
     {
-        let (other, path) = change?;
-        if let Some(last) = also_changed_by.last_mut()
-            && last.session_id == other
-        {
-            last.paths.push(path);
-        } else {
-            also_changed_by.push(SessionRestoreAlsoChanged {
-                session_id: other,
-                paths: vec![path],
-            });
+        let (other, path, image, kind, hash, permissions, shadow) = row?;
+        if let Some(other) = other {
+            changed.entry(other).or_default().insert(path.clone());
         }
+        // A later tool might have picked up an editor's intervening change. Only undo
+        // a chain of writes where each before-image matches the previous result.
+        let continuous = match (after_images.get(&path), kind) {
+            (None, _) | (Some(AfterImage::Gone), CheckpointVersionKind::Created) => true,
+            (Some(AfterImage::Regular { digest, mode }), CheckpointVersionKind::Copy) => {
+                hash.as_ref() == Some(digest) && permissions.is_none_or(|bits| bits == *mode)
+            }
+            (Some(AfterImage::Large(facts)), CheckpointVersionKind::Shadow) => {
+                let shadow = read_shadow(
+                    &snapshot,
+                    other.unwrap_or(session_id),
+                    shadow.expect("a shadow version names a shadow"),
+                )?;
+                shadow.facts.as_ref() == Some(facts)
+            }
+            _ => false,
+        };
+        after_images.insert(
+            path,
+            if continuous {
+                image.unwrap_or(AfterImage::Pending)
+            } else {
+                AfterImage::Unverified
+            },
+        );
     }
+    let also_changed_by = changed
+        .into_iter()
+        .map(|(session_id, paths)| SessionRestoreAlsoChanged {
+            session_id,
+            paths: paths.into_iter().collect(),
+        })
+        .collect();
     let mut commands_ran_after_point = false;
     let mut ignored = BTreeSet::new();
     let mut uncovered = Vec::new();
@@ -254,12 +336,41 @@ pub(in crate::checkpoints) fn read_file_plan(
         checkout,
         checkout_root,
         versions,
+        after_images,
         shadows,
         volumes,
+        is_git,
+        head_moves,
+        unmerged: HashSet::new(),
         branch_moved,
         also_changed_by,
         commands_ran_after_point,
         ignored_folders: ignored.into_iter().collect(),
         uncovered,
     })
+}
+
+/// Paths written by file tools since the last command close, including later steers.
+pub(crate) fn pending_edits(
+    reader: &Connection,
+    run: RunId,
+    turn: SafeInt<1>,
+) -> rusqlite::Result<Vec<(SnapshotId, FilesystemPath)>> {
+    reader
+        .prepare_cached(
+            "SELECT DISTINCT point.checkpoint_id, version.path
+           FROM session_checkpoints AS point
+           JOIN checkpoint_versions AS version ON version.checkpoint_id = point.checkpoint_id
+          WHERE point.run_id = ?1 AND point.turn_number = ?2 AND version.after_image IS NULL",
+        )?
+        .query_map(
+            rusqlite::params![run.text().as_str(), i64::from(turn)],
+            |row| {
+                Ok((
+                    text_column(row, 0, super::snapshot_id)?,
+                    text_column(row, 1, FilesystemPath::new)?,
+                ))
+            },
+        )?
+        .collect()
 }

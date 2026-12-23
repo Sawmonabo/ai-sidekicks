@@ -18,6 +18,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{BRANCH_NAME_TITLE_PLACEHOLDER, BranchNamePattern};
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_contracts::worktree::lifecycle::NewWorktreeSuggestion;
 
@@ -213,6 +214,21 @@ impl WorktreeNamePlan {
         }
     }
 
+    /// True when a branch already occupies a folder that no suffix can change.
+    pub(crate) fn is_prefix_taken(&self, branches: &[String]) -> bool {
+        let fixed = match &self.branch {
+            PlannedBranch::Supplied(name) => name.clone(),
+            PlannedBranch::Tail(_) => {
+                split_pattern(&self.base.pattern, &self.base.session_short_id).0
+            }
+        };
+        branches.iter().any(|branch| {
+            fixed
+                .strip_prefix(branch.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     /// The name at `ordinal`, 1 for the name itself.
     pub(crate) fn name_at(&self, ordinal: u32) -> WorktreeName {
         let suffix = if ordinal == 1 {
@@ -257,7 +273,8 @@ impl WorktreeNamePlan {
     /// with no title words, has no tail, so the suggestion carries none. Fails with the text
     /// check's refusal when the folder is not a path the wire takes.
     pub(crate) fn describe_at(&self, ordinal: u32) -> Result<NewWorktreeSuggestion, TextError> {
-        let (fixed_part, _after) = split_pattern(&self.base.pattern, &self.base.session_short_id);
+        let (fixed_part, fixed_after) =
+            split_pattern(&self.base.pattern, &self.base.session_short_id);
         let folder_before = crate::wsl::join(
             self.base.place.as_ref(),
             &self.base.project_folder,
@@ -272,6 +289,8 @@ impl WorktreeNamePlan {
         };
         Ok(NewWorktreeSuggestion {
             fixed_part,
+            fixed_after,
+            tail_limit: SafeInt::new(TAIL_MAX_BYTES as u64).expect("the folder holds a tail"),
             suggested_tail,
             folder_before: FilesystemPath::new(folder_before.to_string_lossy().into_owned())?,
         })

@@ -1,9 +1,7 @@
 // The one line above the message box that says the window is catching up, or that it could
-// not: a read failed (the session's own or one its screen depends on, such as the repo mounts
-// read), or the window is behind for a cause a replay raises again, so no read is coming. Before
-// the session's first read has landed a failure says the session could not load instead. It
-// names no technical cause, which goes to the window's diagnostic capture, and `Try again` reads
-// each failed read and the session again; the screen never polls.
+// not. A read of the session or one its screen depends on failed, or replay raised the same
+// cause again, so no read is coming. A failed first read says the session could not load.
+// `Try again` retries the session and its failed dependent reads together.
 
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";

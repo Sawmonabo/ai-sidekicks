@@ -63,7 +63,11 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
                 sessionId={props.sessionId}
                 sessionStore={props.sessionStore}
                 project={project}
-                currentName={session.branch ?? project.name}
+                currentName={
+                  session.worktreeBase === undefined
+                    ? (session.worktreeName ?? session.branch ?? project.name)
+                    : `${session.worktreeName ?? session.branch ?? project.name} off ${session.worktreeBase}`
+                }
                 sessionNameOf={(id) => listedSessionName(directory, id)}
                 openDetails={props.openDetails}
               />

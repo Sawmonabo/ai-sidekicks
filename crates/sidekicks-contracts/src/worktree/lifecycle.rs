@@ -429,8 +429,12 @@ pub struct WorktreeStatusReadRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewWorktreeSuggestion {
-    /// The name's fixed part, from the branch pattern.
+    /// The branch pattern before the editable title.
     pub fixed_part: String,
+    /// Everything after the title, including a session id when the pattern places it there.
+    pub fixed_after: String,
+    /// Number of ASCII characters that fit in the worktree folder after the session prefix.
+    pub tail_limit: SafeInt<1>,
     /// A tail suggested from the session title; absent when the name has none, as for a branch
     /// name the person typed that the pattern did not make or a session with no title words.
     #[serde(

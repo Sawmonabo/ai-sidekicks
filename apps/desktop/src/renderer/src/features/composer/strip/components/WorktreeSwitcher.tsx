@@ -208,6 +208,8 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       readAgain();
     });
   };
+  const currentTree =
+    reading.kind === "loaded" ? currentTreeIn(reading.status, props.sessionId) : undefined;
   const rootPath =
     reading.kind === "loaded" ? reading.status.repoRoot.path : props.project.folderPath;
   const rootName =
@@ -311,13 +313,20 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
           </button>
           {pickLines(ROOT_ROW)}
         </div>
-        {reading.kind !== "loaded" ||
-        reading.status.newWorktree === undefined ? null : isMakingNew ? (
+        {isMakingNew &&
+        reading.kind === "loaded" &&
+        currentTree !== undefined &&
+        props.project.repoMountId !== null &&
+        reading.status.newWorktree !== undefined ? (
           <NewWorktreeForm
             bridge={props.bridge}
             sessionId={props.sessionId}
             suggestion={reading.status.newWorktree}
-            isSourceDirty={currentTreeIn(reading.status, props.sessionId).isDirty}
+            key={currentTree.path}
+            repoMountId={props.project.repoMountId}
+            sessionNameOf={props.sessionNameOf}
+            isSourceDirty={currentTree.isDirty}
+            sourceBranch={currentTree.branch}
             onCancel={() => {
               setIsMakingNew(false);
             }}
@@ -332,6 +341,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
             className="meridian-composer-worktrees__row"
             onClick={() => {
               setIsMakingNew(true);
+              if (reading.kind === "failed") readAgain();
             }}
           >
             New worktree…
@@ -542,7 +552,7 @@ interface RemovedTree {
 function currentTreeIn(
   status: WorktreeStatusReadResponse,
   sessionId: SessionId,
-): MovedTree & { readonly isDirty: boolean } {
+): MovedTree & { readonly isDirty: boolean; readonly branch: string } {
   const occupied = status.worktrees.find((record) =>
     record.risks.occupyingSessionIds.includes(sessionId),
   );
@@ -550,11 +560,13 @@ function currentTreeIn(
     ? {
         path: status.repoRoot.path,
         name: status.repoRoot.branchName,
+        branch: status.repoRoot.branchName,
         isDirty: status.repoRoot.hasUncommittedWork,
       }
     : {
         path: occupied.path,
         name: occupied.name,
+        branch: occupied.branchName,
         isDirty: occupied.risks.uncommittedFileCount > 0,
       };
 }

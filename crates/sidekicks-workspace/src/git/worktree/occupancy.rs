@@ -90,6 +90,26 @@ pub fn standing_folder(table: &str) -> String {
     )
 }
 
+/// The linked checkout and its original base as a JSON pair, absent in the project's
+/// own folder. The base is absent for a tree the person made.
+pub fn session_worktree_sql(session_id: &str) -> String {
+    format!(
+        "(SELECT json_array({folder}, (
+             SELECT context.base_branch FROM worktrees AS wt
+             JOIN branch_contexts AS context ON context.worktree_id = wt.id
+             WHERE wt.repo_mount_id = w.repo_mount_id AND wt.fs_root = {folder} AND {live}
+             ORDER BY context.created_at LIMIT 1
+         ))
+         FROM workspaces AS w JOIN repo_mounts AS mount ON mount.id = w.repo_mount_id
+        WHERE w.session_id = {session_id} AND w.workflow_run_id IS NULL
+          AND w.state <> '{archived}' AND {folder} <> mount.canonical_root
+        ORDER BY w.created_at DESC, w.id DESC LIMIT 1)",
+        live = live_worktree_state_predicate("wt"),
+        folder = standing_folder("w"),
+        archived = <&'static str>::from(WorkspaceState::Archived)
+    )
+}
+
 /// The SQL query of the ids of every mount of the repository the mount `mount` (a column or a
 /// parameter) holds: that mount, and each other mount whose attach recorded the same common
 /// folder.

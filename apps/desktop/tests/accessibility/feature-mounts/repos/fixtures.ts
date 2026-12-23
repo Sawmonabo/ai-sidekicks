@@ -7,7 +7,6 @@ import { buildDiffFixture } from "#test/helpers/diff/fixture/model.js";
 import { EXTENDED_HEADER_DIFF_SHAPE } from "#test/helpers/diff/fixture/shapes.js";
 import type { DiffModel } from "#renderer/features/repos/diff/model.js";
 import { bridgeOnClock } from "#test/helpers/fixture/bridge.js";
-import { SESSION_ID } from "#renderer/features/repos/mounts/repo-mounts.test-support.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import { COMPOSED_ENTITY_PROJECTORS } from "../projector-composition.js";
 
@@ -23,12 +22,12 @@ export function scenarioBridgeAndStore(): {
   clock: Clock;
   sessionStore: SessionStore;
 } {
-  const { bridge, clock } = bridgeOnClock("repos");
+  const { bridge, clock, scenarioEngine } = bridgeOnClock("repos");
   return {
     bridge,
     clock,
     sessionStore: new SessionStore({
-      sessionId: SESSION_ID,
+      sessionId: scenarioEngine.scenario.sessionId,
       projectors: COMPOSED_ENTITY_PROJECTORS,
     }),
   };

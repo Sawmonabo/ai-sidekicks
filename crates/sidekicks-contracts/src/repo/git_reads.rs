@@ -30,6 +30,32 @@ pub struct ProjectBranchListRequest {
     pub repo_mount_id: RepoMountId,
 }
 
+/// The proposed branch name, checked in the same repository that would create the tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProjectBranchCheckRequest {
+    /// The project's attached repository.
+    pub repo_mount_id: RepoMountId,
+    /// The complete name after filling the project's pattern.
+    pub branch_name: GitRefName,
+}
+
+/// Git's refusal of the proposed branch, absent when a branch of that name can be made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProjectBranchCheckResponse {
+    /// The line under the branch field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub refusal: Option<String>,
+}
+
 /// The worktree that has a branch checked out, which the create form's list grays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -265,6 +291,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           blob, and the signal that a session's working folder changed.",
     definitions: &[
         Definition::read::<GitObjectId>(),
+        Definition::read::<ProjectBranchCheckRequest>(),
+        Definition::read::<ProjectBranchCheckResponse>(),
         Definition::read::<ProjectBranchListRequest>(),
         Definition::read::<BranchHolder>(),
         Definition::read::<ProjectBranchListEntry>(),

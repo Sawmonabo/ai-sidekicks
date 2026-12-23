@@ -10,12 +10,13 @@ use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSumma
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreFailure, SessionRestoreOutcome, SessionRestorePreviewRequest,
-    SessionRestorePreviewResponse, SessionRestoreRequest, SessionRestoreResend,
-    SessionRestoreScope,
+    SessionRestoreAlsoChanged, SessionRestoreFailure, SessionRestoreOutcome,
+    SessionRestorePreviewRequest, SessionRestorePreviewResponse, SessionRestoreRequest,
+    SessionRestoreResend, SessionRestoreScope,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -38,7 +39,8 @@ use crate::undo::UNDO_STOP_END_BOUND;
 
 struct RestoreFiles<'request> {
     files: &'request CheckpointFiles,
-    include_also_changed: bool,
+    include_also_changed: Vec<SessionRestoreAlsoChanged>,
+    compared_files: Vec<Sha256Hex>,
 }
 
 impl UndoFiles for RestoreFiles<'_> {
@@ -62,7 +64,12 @@ impl UndoFiles for RestoreFiles<'_> {
 
     fn put_back<'a>(&'a self, point: &'a Checkpoint) -> BoxFuture<'a, FilesPutBack> {
         self.files
-            .put_back(point, None, self.include_also_changed)
+            .put_back(
+                point,
+                None,
+                &self.include_also_changed,
+                &self.compared_files,
+            )
             .boxed()
     }
 }
@@ -160,6 +167,7 @@ impl UndoService {
                 let files = RestoreFiles {
                     files: &files,
                     include_also_changed: request.include_also_changed,
+                    compared_files: request.compared_files,
                 };
                 let scope = match request.scope {
                     SessionRestoreScope::ConversationAndFiles => {

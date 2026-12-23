@@ -48,6 +48,9 @@ enum EditCheckpointReadError {
     /// The read pool did not run the read.
     #[error("the read pool did not run the edit's read")]
     Pool(#[from] DatabaseReadError),
+    /// A later write could not invalidate this path's previous result.
+    #[error("the edit's previous file state could not be cleared")]
+    Write(#[from] sidekicks_store::database::writer::WriteError),
     /// SQLite refused a read, or a stored column does not read as its type.
     #[error("the session's newest checkpoint or its versions of the path could not be read")]
     Read(#[from] rusqlite::Error),
@@ -320,7 +323,17 @@ impl EditCheckpoints {
         {
             tracing::warn!(%session_id, %error, "could not record the edit for workflow review");
         }
-        Ok((!is_held).then_some((checkpoint_id, place)))
+        if is_held {
+            self.writer
+                .write(vec![super::after_images::record(
+                    &checkpoint_id,
+                    path,
+                    None,
+                )])
+                .await?;
+            return Ok(None);
+        }
+        Ok(Some((checkpoint_id, place)))
     }
 }
 

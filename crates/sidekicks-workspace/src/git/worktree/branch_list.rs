@@ -15,7 +15,8 @@ use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::{
-    BranchHolder, ProjectBranchListEntry, ProjectBranchListResponse,
+    BranchHolder, ProjectBranchCheckRequest, ProjectBranchCheckResponse, ProjectBranchListEntry,
+    ProjectBranchListResponse,
 };
 use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -29,10 +30,13 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::{place_column, text_column};
 
 use crate::folder::canonical_path::folder_key;
+use crate::git::branch_name_pattern::{
+    branch_clash_line, do_branches_conflict, read_branch_name_refusal,
+};
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::fetch::read_counts_as_of;
 use crate::git::worktree::reads::{
-    BranchFigures, commit_count, read_branch_figures, read_current_branch,
+    BranchFigures, commit_count, read_branch_figures, read_branch_names, read_current_branch,
     read_remote_default_branch, tree_name_of,
 };
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
@@ -112,6 +116,36 @@ impl BranchListReader {
     /// A reader running git through `git` and reading its rows on `reads`.
     pub fn new(git: GitRunner, reads: Arc<DatabaseReadPool>) -> Self {
         Self { git, reads }
+    }
+
+    /// Checks a proposed branch in its own checkout. A detached mount or a failed Git
+    /// invocation fails the read and never counts as an available name.
+    pub async fn check(
+        &self,
+        request: &ProjectBranchCheckRequest,
+    ) -> Result<ProjectBranchCheckResponse, BranchListError> {
+        let repo_mount_id = request.repo_mount_id;
+        let (folder, place) = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                read_mount(connection, &repo_mount_id)
+            })
+            .await?
+            .ok_or(RepoRefusal::MountNotFound { repo_mount_id })?;
+        let name = request.branch_name.as_str();
+        let place = place.as_ref();
+        let mut refusal = read_branch_name_refusal(&self.git, place, name).await?;
+        // Avoid taking a ref lock for every keystroke. Only ask for Git's refusal on
+        // a real collision. The eventual worktree add still decides any race.
+        if refusal.is_none()
+            && read_branch_names(&self.git, place, &folder)
+                .await?
+                .iter()
+                .any(|existing| do_branches_conflict(existing, name))
+        {
+            refusal = branch_clash_line(&self.git, place, &folder, name).await?;
+        }
+        Ok(ProjectBranchCheckResponse { refusal })
     }
 
     /// Reads the ordered list of `repo_mount_id`'s branches. Fails with
@@ -199,13 +233,12 @@ impl From<BranchListError> for HandlerError {
     }
 }
 
-// The mount's rows, `None` when it is not attached.
-fn read_rows(
+fn read_mount(
     connection: &Connection,
     repo_mount_id: &RepoMountId,
-) -> Result<Option<BranchListRows>, BranchListError> {
+) -> Result<Option<(PathBuf, Option<Place>)>, BranchListError> {
     let mount_id = repo_mount_id.to_string();
-    let Some((repository_root, place)) = connection
+    Ok(connection
         .prepare_cached(SELECT_ATTACHED_MOUNT_SQL.as_str())?
         .query_row([&mount_id], |row| {
             Ok((
@@ -213,10 +246,18 @@ fn read_rows(
                 place_column(row, 1)?,
             ))
         })
-        .optional()?
-    else {
+        .optional()?)
+}
+
+// The mount's rows, `None` when it is not attached.
+fn read_rows(
+    connection: &Connection,
+    repo_mount_id: &RepoMountId,
+) -> Result<Option<BranchListRows>, BranchListError> {
+    let Some((repository_root, place)) = read_mount(connection, repo_mount_id)? else {
         return Ok(None);
     };
+    let mount_id = repo_mount_id.to_string();
     let recent_bases = connection
         .prepare_cached(SELECT_RECENT_BASES_SQL)?
         .query_map([&mount_id], |row| row.get(0))?

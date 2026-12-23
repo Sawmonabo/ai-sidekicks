@@ -184,7 +184,7 @@ impl<'hold> CheckedPatch<'hold> {
 
     /// Applies the checked subset once. A nonzero exit without any unmerged entries in that
     /// subset is a failed application, even if Git printed some filenames during its checks.
-    pub async fn apply(self) -> Result<PatchResult, PatchError> {
+    pub async fn apply(&mut self) -> Result<PatchResult, PatchError> {
         let conflicts = match self.apply_command(&["--3way"], None).await {
             Ok(_) => Vec::new(),
             Err(GitError::Exited { stderr, .. }) => {
@@ -212,7 +212,7 @@ impl<'hold> CheckedPatch<'hold> {
             Err(error) => return Err(error.into()),
         };
         Ok(PatchResult {
-            skipped: self.skipped,
+            skipped: std::mem::take(&mut self.skipped),
             conflicts,
         })
     }

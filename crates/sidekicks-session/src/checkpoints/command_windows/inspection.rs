@@ -14,6 +14,7 @@ use sidekicks_workspace::wsl::distribution_place;
 
 use super::WindowRecorder;
 use super::versions::{PlannedContent, WindowChanges, WindowReading, read_window_changes};
+use crate::checkpoints::after_images::{AfterImage, read_images};
 use crate::checkpoints::put_back::clone_lines;
 use crate::checkpoints::shadows::{ShadowComparison, compare_shadow, compare_shadow_prefix};
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId};
@@ -38,6 +39,7 @@ pub(in crate::checkpoints) struct Inspection {
 pub(in crate::checkpoints) struct Report {
     pub(super) reading: WindowReading,
     pub(super) counts: HashMap<ShadowId, u64>,
+    pub(super) after_images: HashMap<FilesystemPath, AfterImage>,
 }
 
 impl WindowRecorder {
@@ -110,7 +112,6 @@ impl Inspection {
             absent_before: &self.absent_before,
             changes: &self.changes,
             after_left_out: &self.after_left_out,
-            recorded: &self.recorded,
         });
         if let Some(execution_root) = self.execution_root {
             let root = sidekicks_platforms::real_path(&execution_root)?;
@@ -118,6 +119,15 @@ impl Inspection {
                 .versions
                 .retain(|version| Path::new(version.path.as_str()).starts_with(&root));
         }
+        let after_images = read_images(
+            &checkout,
+            reading.versions.iter().map(|version| version.path.clone()),
+        );
+        // A second change in one checkpoint changes the expected result but keeps
+        // the first before-image.
+        reading
+            .versions
+            .retain(|version| !self.recorded.contains(&version.path));
         let changed: HashSet<_> = reading
             .versions
             .iter()
@@ -151,6 +161,10 @@ impl Inspection {
                 }
             })
             .collect();
-        Ok(Report { reading, counts })
+        Ok(Report {
+            reading,
+            counts,
+            after_images,
+        })
     }
 }

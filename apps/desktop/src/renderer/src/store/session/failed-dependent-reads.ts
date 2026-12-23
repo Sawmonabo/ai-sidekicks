@@ -1,5 +1,5 @@
 // The reads a session's screen depends on beside `session.read` whose last pass failed, such as
-// the repo mounts read. The catch-up line above the composer says so until that read
+// a transcript history read. The catch-up line above the composer says so until that read
 // itself succeeds, and its `Try again` asks each one again.
 //
 // Held apart from the session store's state on purpose: a read landing re-establishes that

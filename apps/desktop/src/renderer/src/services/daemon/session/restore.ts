@@ -84,7 +84,8 @@ export class SessionRestore {
     const request: SessionRestoreRequest = {
       ...params,
       clientIdempotencyKey: crypto.randomUUID(),
-      includeAlsoChanged: false,
+      includeAlsoChanged: [],
+      comparedFiles: preview.comparedFiles,
       stops: preview.stops,
     };
     const hasDraft = scope !== "files" && !edit && composer.hasDraft();
@@ -140,7 +141,13 @@ export class SessionRestore {
     }
     this.#publish({
       ...reading,
-      question: { ...question, request: { ...question.request, includeAlsoChanged } },
+      question: {
+        ...question,
+        request: {
+          ...question.request,
+          includeAlsoChanged: includeAlsoChanged ? question.preview.alsoChangedBy : [],
+        },
+      },
     });
   }
 
@@ -315,7 +322,8 @@ function needsAgreement({ preview, request }: RestoreQuestion): boolean {
 function sameRestore(left: SessionRestoreRequest, right: SessionRestoreRequest): boolean {
   return (
     left.scope === right.scope &&
-    left.includeAlsoChanged === right.includeAlsoChanged &&
+    JSON.stringify(left.comparedFiles) === JSON.stringify(right.comparedFiles) &&
+    JSON.stringify(left.includeAlsoChanged) === JSON.stringify(right.includeAlsoChanged) &&
     JSON.stringify(left.target) === JSON.stringify(right.target) &&
     JSON.stringify(left.resend) === JSON.stringify(right.resend)
   );

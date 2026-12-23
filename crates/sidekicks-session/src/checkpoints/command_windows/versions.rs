@@ -46,8 +46,6 @@ pub struct WindowChanges<'window> {
     pub changes: &'window [TreeChange],
     /// The after-capture's large and unread paths, which its tree left out.
     pub after_left_out: &'window [PathBuf],
-    /// The paths the window's checkpoint already records, whose earlier version an undo puts back.
-    pub recorded: &'window HashSet<FilesystemPath>,
 }
 
 /// What a version keeps of its path's content before the command, before any copy is made.
@@ -147,10 +145,7 @@ pub fn read_window_changes(changes: &WindowChanges<'_>) -> WindowReading {
             ShadowStep::Fresh => reading.fresh_shadows.push(relative.to_path_buf()),
             ShadowStep::Retire(shadow_id) => reading.retired_shadows.push(shadow_id),
         }
-        // The checkpoint's earlier version of the path is the one an undo puts back.
-        if let Some(content) = content
-            && !changes.recorded.contains(&path)
-        {
+        if let Some(content) = content {
             reading.versions.push(PlannedVersion {
                 path,
                 parent_real_path,

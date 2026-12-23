@@ -9,6 +9,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 
 use crate::auto_title::first_words_after_before;
 
+pub mod after_images;
 pub mod command_windows;
 pub mod copies;
 pub mod distribution;

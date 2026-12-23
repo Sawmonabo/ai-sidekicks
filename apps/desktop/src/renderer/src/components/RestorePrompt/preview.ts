@@ -115,4 +115,6 @@ export const SKIP_REASON: Readonly<Record<SessionRestoreSkipReason, string>> = {
   noPlaceOnVolume: "no room for a copy on this volume",
   branchMovedByCommand: "changed by a git command that moved the branch",
   alsoChanged: "also changed by another session",
+  changedSinceCapture: "changed since capture or couldn’t be verified",
+  unmerged: "unresolved merge conflict",
 };

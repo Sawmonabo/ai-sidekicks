@@ -108,7 +108,9 @@ interface WorktreeRemovalRisks {
 // up to that tail. The form shows the folder as `folderBefore` followed by whatever tail is typed, so
 // it copies none of the daemon's naming.
 interface NewWorktreeSuggestion {
-  fixedPart: string;
+  fixedPart: string; // branch pattern before the title
+  fixedAfter: string; // branch pattern after the title
+  tailLimit: number; // ASCII characters available in the worktree folder name
   suggestedTail?: string;
   folderBefore: string;
 }

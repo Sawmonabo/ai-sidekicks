@@ -135,7 +135,7 @@ impl CloudMethods {
         let root = folder
             .working_folder
             .ok_or_else(|| apply_failed("The session has no working folder."))?;
-        let patch = CheckedPatch::prepare(
+        let mut patch = CheckedPatch::prepare(
             &self.bring_back.checkout_lock,
             self.bring_back.git.clone(),
             folder.place.clone(),
@@ -157,6 +157,17 @@ impl CloudMethods {
             )
             .await?;
         let result = patch.apply().await.map_err(apply_failed)?;
+        let writes = patch
+            .paths()
+            .map(|path| Ok((snapshot_id.clone(), stored_path(&path)?)))
+            .collect::<Result<Vec<_>, HandlerError>>()?;
+        let transactional_prelude = sidekicks_session::checkpoints::after_images::capture_writes(
+            &self.bring_back.git,
+            folder.place.as_ref(),
+            patch.root().to_path_buf(),
+            writes,
+        )
+        .await;
         let bring_back = if result.skipped.is_empty() && result.conflicts.is_empty() {
             CloudBringBack::Applied { snapshot_id }
         } else {
@@ -170,7 +181,13 @@ impl CloudMethods {
         let draft = update(task.session_id, CloudWork::Task(task))?;
         self.poller
             .appender
-            .append(draft, SessionEventLinkage::default())
+            .append(
+                draft,
+                SessionEventLinkage {
+                    transactional_prelude,
+                    ..SessionEventLinkage::default()
+                },
+            )
             .await
             .map_err(internal)?;
         Ok(CloudTaskApplyResponse::Task { bring_back })

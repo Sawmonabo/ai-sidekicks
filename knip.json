@@ -132,15 +132,6 @@
         // Scripted diff patches kept as the fixtures' test data, read by no module until Review's
         // diff read of a session's changes lands.
         "fixtures/data/repos-diff-patches.ts",
-        // Repository mounts and workspace rows in the attached-folders list.
-        "src/renderer/src/features/repos/mounts/components/MountList.tsx",
-        "src/renderer/src/features/repos/mounts/components/MountCard.tsx",
-        "src/renderer/src/features/repos/mounts/components/WorkspaceCard.tsx",
-        // Review opened for a workspace or worktree from its repository mount.
-        "src/renderer/src/features/repos/mounts/components/OpenDiffControl.tsx",
-        // Worktree details and state in the runtime settings page's attached folders.
-        "src/renderer/src/features/repos/mounts/components/WorktreeCard.tsx",
-        "src/renderer/src/features/repos/mounts/execution-roots/state-tones.ts",
         // A footnote's definition at the foot of its reply.
         "src/renderer/src/features/transcript/rows/markdown/footnotes/DefinitionBody.tsx"
       ]

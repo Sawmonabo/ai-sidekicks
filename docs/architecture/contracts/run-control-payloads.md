@@ -366,9 +366,9 @@ interface SessionRestoreRequest {
   scope: SessionRestoreScope; // "conversationAndFiles" whenever `resend` is present
   // a UUID, unique within the session: a retried call never cuts twice
   clientIdempotencyKey: string;
-  // false unless the person pressed the include line: also put back the paths another session in
-  // the same folder changed since the point
-  includeAlsoChanged: boolean;
+  // Empty until the person agrees to the sessions and paths named by the preview.
+  includeAlsoChanged: { sessionId: SessionId; paths: string[] }[];
+  comparedFiles: Sha256Hex[]; // echo the preview's versions of shared or provider-only changes
   // The commands and agents the person agreed the undo stops, as the dry run's `stops` named them
   // (linked below the block). When more runs after the point now, nothing moves and the undo
   // answers `stopsChanged` with the new set, for the person to agree to again.

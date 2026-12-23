@@ -253,20 +253,8 @@ async fn compare(
     let mut excludes = Vec::new();
     // Plain projects have no conflicts and their session capture includes ignored paths.
     let others = if let Some(others) = untracked {
-        let conflicts = git
-            .run(place, command(&["ls-files", "--unmerged", "-z"]))
-            .await?;
-        for row in conflicts
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|row| !row.is_empty())
-        {
-            let entry = read_stage_entry(row).ok_or(DiffError::Incomplete)?;
-            let path = std::str::from_utf8(entry.path)?;
-            let skip = format!(":(top,literal,exclude){path}");
-            if excludes.last() != Some(&skip) {
-                excludes.push(skip);
-            }
+        for path in unmerged_paths(git, place, root, index.as_deref()).await? {
+            excludes.push(format!(":(top,literal,exclude){path}"));
         }
         others
     } else {
@@ -334,6 +322,70 @@ async fn compare(
         output: output.stdout,
         unreadable,
     })
+}
+
+/// Paths with unmerged index entries, relative to the checkout. Review can name its private
+/// index. Undo checks the real one immediately before changing files.
+pub async fn unmerged_paths(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    index: Option<&Path>,
+) -> Result<Vec<String>, DiffError> {
+    let mut call = GitCall::read(background_read(root, &["ls-files", "--unmerged", "-z"]));
+    if let Some(index) = index {
+        call = call.with_environment("GIT_INDEX_FILE", index);
+    }
+    let conflicts = git.run(place, call).await?;
+    let mut paths: Vec<String> = Vec::new();
+    for row in conflicts
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        let entry = read_stage_entry(row).ok_or(DiffError::Incomplete)?;
+        let path = std::str::from_utf8(entry.path)?;
+        if paths.last().is_none_or(|last| last != path) {
+            paths.push(path.to_owned());
+        }
+    }
+    Ok(paths)
+}
+
+/// Files affected by a branch move, including a commit that left the working files alone.
+/// An unborn branch on either side has no tree, so every path in the other tree changed.
+pub async fn committed_paths(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    before: Option<&GitObjectId>,
+    after: Option<&GitObjectId>,
+) -> Result<Vec<String>, DiffError> {
+    let arguments = match (before, after) {
+        (Some(old), Some(new)) => background_read(
+            root,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--no-renames",
+                "-r",
+                "-z",
+                "--name-only",
+                old.as_str(),
+                new.as_str(),
+                "--",
+            ],
+        ),
+        (Some(head), None) | (None, Some(head)) => background_read(
+            root,
+            &["ls-tree", "-r", "-z", "--name-only", head.as_str(), "--"],
+        ),
+        (None, None) => return Ok(Vec::new()),
+    };
+    let output = git.run(place, GitCall::read(arguments)).await?;
+    std::str::from_utf8(&output.stdout)
+        .map(|names| names.split_terminator('\0').map(str::to_owned).collect())
+        .map_err(DiffError::from)
 }
 
 async fn problem(file: &Path) -> Result<Option<DiffFileUnreadableReason>, std::io::Error> {

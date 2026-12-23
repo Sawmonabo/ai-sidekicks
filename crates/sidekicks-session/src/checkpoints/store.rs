@@ -228,7 +228,7 @@ const OPEN_WINDOWS_SQL: &str = "SELECT commands.window_id, checkpoints.session_i
 const RESTORE_SQL: &str = "SELECT outcome FROM session_restores
   WHERE client_idempotency_key = @key AND session_id = @sessionId";
 
-pub(super) mod files;
+pub(crate) mod files;
 pub mod kept;
 pub mod relocation;
 pub mod shadows;

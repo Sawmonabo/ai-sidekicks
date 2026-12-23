@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreFailure, SessionRestoreFileOutcome, SessionRestorePreviewResponse,
-    SessionRestoreSkipReason, SessionRestoreSkippedFile, SessionRestoreUncoveredWork,
+    SessionRestoreAlsoChanged, SessionRestoreFailure, SessionRestoreFileOutcome,
+    SessionRestorePreviewResponse, SessionRestoreSkipReason, SessionRestoreSkippedFile,
+    SessionRestoreUncoveredWork,
 };
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -25,9 +27,11 @@ use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_workspace::git::diff::working::{committed_paths, unmerged_paths};
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
 
+use super::after_images::AfterImage;
 use super::command_windows::{CommandWindowSettleError, CommandWindows};
 use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
@@ -40,7 +44,7 @@ use super::volume_folders::{VolumeFolderState, read_volume_folder_state, restore
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
-pub const RESTORE_STATEMENT_CAPACITY: usize = 17;
+pub const RESTORE_STATEMENT_CAPACITY: usize = 19;
 
 /// Counts complete lines and the final unterminated line across chunks of one image.
 #[derive(Default)]
@@ -104,6 +108,9 @@ pub enum PutBackError {
     /// The last agreed turn's files could not be compared.
     #[error(transparent)]
     Snapshot(#[from] sidekicks_workspace::git::turn_snapshot::service::recovery::TurnChangesError),
+    /// Git could not identify the files protected by a commit or unresolved merge.
+    #[error(transparent)]
+    Comparison(#[from] sidekicks_workspace::git::diff::DiffError),
     /// The checkout is unavailable.
     #[error("The session has no working folder")]
     NoCheckout,
@@ -134,10 +141,13 @@ impl CheckpointFiles {
         };
         let plan = self.read(point, Some((settled, read_bound))).await?;
         let mut counts = Counts::default();
+        response.compared_files = plan.comparisons(point).map(|(_, digest)| digest).collect();
         for stored in &plan.versions {
             let version = &stored.version;
             if let Some(reason) = plan.skip(version) {
                 counts.skip(version, reason);
+            } else if plan.after_images.get(&version.path) == Some(&AfterImage::Unverified) {
+                counts.skip(version, SessionRestoreSkipReason::ChangedSinceCapture);
             } else {
                 match &version.content {
                     CheckpointVersionContent::Copy { line_count, .. } => {
@@ -178,9 +188,13 @@ impl CheckpointFiles {
         &self,
         point: &Checkpoint,
         destination: Option<PathBuf>,
-        include_also_changed: bool,
+        include_also_changed: &[SessionRestoreAlsoChanged],
+        compared_files: &[Sha256Hex],
     ) -> FilesPutBack {
-        match self.apply(point, destination, include_also_changed).await {
+        match self
+            .apply(point, destination, include_also_changed, compared_files)
+            .await
+        {
             Ok(result) => result,
             Err(error) => FilesPutBack::Failed(failure(error.to_string())),
         }
@@ -212,10 +226,34 @@ impl CheckpointFiles {
         &self,
         point: &Checkpoint,
         destination: Option<PathBuf>,
-        include_also_changed: bool,
+        include_also_changed: &[SessionRestoreAlsoChanged],
+        compared_files: &[Sha256Hex],
     ) -> Result<FilesPutBack, PutBackError> {
         let _copies = COPIES_LOCK.read(point.session_id).await;
-        let plan = self.read(point, None).await?;
+        let mut plan = self.read(point, None).await?;
+        if destination.is_none() {
+            let compared: HashSet<_> = compared_files.iter().collect();
+            let stale: Vec<_> = plan
+                .comparisons(point)
+                .filter(|(_, digest)| !compared.contains(digest))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in stale {
+                plan.after_images.insert(path, AfterImage::Unverified);
+            }
+        }
+        // Approval is bound to the session and path the preview actually named.
+        let approved: HashSet<_> = include_also_changed
+            .iter()
+            .flat_map(|other| other.paths.iter().map(|path| (other.session_id, path)))
+            .collect();
+        for other in &mut plan.also_changed_by {
+            other
+                .paths
+                .retain(|path| !approved.contains(&(other.session_id, path)));
+        }
+        // A fork writes a fresh checkout and never removes work from the original.
+        let is_fork = destination.is_some();
         if plan.versions.is_empty() {
             return Ok(FilesPutBack::Restored(Counts::default().outcome()));
         }
@@ -227,13 +265,35 @@ impl CheckpointFiles {
             .ok_or(PutBackError::NoCheckout)?;
         let destination = destination.unwrap_or_else(|| checkout.clone());
         let git = self.turn_capture.snapshots().packing().git();
-        let key = sidekicks_workspace::folder::canonical_path::folder_key(
-            git,
-            plan.place.as_ref(),
-            &destination,
-        )
-        .await?;
+        let root = if is_fork {
+            &destination
+        } else {
+            plan.checkout_root.as_ref().unwrap_or(&destination)
+        };
+        let key =
+            sidekicks_workspace::folder::canonical_path::folder_key(git, plan.place.as_ref(), root)
+                .await?;
         let _held = self.checkout_lock.acquire(key).await;
+        if plan.is_git && !is_fork {
+            let place = plan.place.as_ref();
+            let recorded = |path: String| {
+                let full = path.split('/').fold(root.clone(), |folder, part| {
+                    sidekicks_workspace::wsl::join(place, &folder, part)
+                });
+                FilesystemPath::new(full.to_string_lossy().into_owned())
+                    .map_err(sidekicks_workspace::git::diff::DiffError::from)
+            };
+            for path in unmerged_paths(git, place, root, None).await? {
+                plan.unmerged.insert(recorded(path)?);
+            }
+            for (before, after) in plan.head_moves.drain(..) {
+                for path in
+                    committed_paths(git, place, root, before.as_ref(), after.as_ref()).await?
+                {
+                    plan.branch_moved.insert(recorded(path)?);
+                }
+            }
+        }
         if let Some(place) = sidekicks_workspace::wsl::distribution_place(plan.place.as_ref()) {
             return Ok(super::distribution::restore(
                 git,
@@ -241,7 +301,7 @@ impl CheckpointFiles {
                 &plan,
                 checkout,
                 destination,
-                include_also_changed,
+                is_fork,
             )
             .await?);
         }
@@ -250,14 +310,42 @@ impl CheckpointFiles {
             .run_blocking(move || {
                 let source = real_path(&checkout)?;
                 let target = real_path(&destination)?;
-                Ok(plan.restore(&data_folder, &source, &target, include_also_changed))
+                Ok(plan.restore(&data_folder, &source, &target, is_fork))
             })
             .await?
     }
 }
 
 impl FilePlan {
+    // A normal session uses its stored after-images. A recovery compares the live
+    // folder, and another session may have written the same path again since preview.
+    fn comparisons<'plan>(
+        &'plan self,
+        point: &'plan Checkpoint,
+    ) -> impl Iterator<Item = (&'plan FilesystemPath, Sha256Hex)> {
+        let recovery = matches!(
+            point.boundary,
+            CheckpointBoundary::AfterTurn { .. } | CheckpointBoundary::Start
+        );
+        let shared: HashSet<_> = self
+            .also_changed_by
+            .iter()
+            .flat_map(|row| &row.paths)
+            .collect();
+        self.versions.iter().filter_map(move |stored| {
+            let path = &stored.version.path;
+            if !recovery && !shared.contains(path) {
+                return None;
+            }
+            let image = self.after_images.get(path)?;
+            Some((path, image.comparison(&point.checkpoint_id, path)))
+        })
+    }
+
     fn skip(&self, version: &CheckpointVersion) -> Option<SessionRestoreSkipReason> {
+        if self.unmerged.contains(&version.path) {
+            return Some(SessionRestoreSkipReason::Unmerged);
+        }
         if self.branch_moved.contains(&version.path) {
             return Some(SessionRestoreSkipReason::BranchMovedByCommand);
         }
@@ -273,7 +361,7 @@ impl FilePlan {
         data_folder: &Path,
         source: &Path,
         target: &Path,
-        include_also_changed: bool,
+        is_fork: bool,
     ) -> FilesPutBack {
         let also_changed: HashSet<&FilesystemPath> = self
             .also_changed_by
@@ -286,7 +374,7 @@ impl FilePlan {
             let version = &stored.version;
             if let Some(reason) = self.skip(version) {
                 counts.skip(version, reason);
-            } else if !include_also_changed && also_changed.contains(&version.path) {
+            } else if !is_fork && also_changed.contains(&version.path) {
                 counts.skip(version, SessionRestoreSkipReason::AlsoChanged);
             } else {
                 match self.restore_path(data_folder, source, target, version) {
@@ -345,8 +433,8 @@ impl FilePlan {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let exists = match open_regular_file(target, relative)? {
-            RegularFileOpen::Gone => false,
+        let (current, original) = match open_regular_file(target, relative)? {
+            RegularFileOpen::Gone => (AfterImage::Gone, None),
             RegularFileOpen::Link => {
                 return Ok(PathResult::Skipped(SessionRestoreSkipReason::SymbolicLink));
             }
@@ -355,15 +443,45 @@ impl FilePlan {
                     SessionRestoreSkipReason::NotARegularFile,
                 ));
             }
-            RegularFileOpen::Opened(file) if file_facts_of(&file)?.link_count > 1 => {
-                return Ok(PathResult::Skipped(SessionRestoreSkipReason::HardLink));
+            RegularFileOpen::Opened(file) => {
+                let facts = file_facts_of(&file)?;
+                if facts.link_count > 1 {
+                    return Ok(PathResult::Skipped(SessionRestoreSkipReason::HardLink));
+                }
+                (AfterImage::of(&file)?, Some(facts))
             }
-            RegularFileOpen::Opened(_) => true,
+        };
+        if source == target
+            && (current == AfterImage::Unverified
+                || self.after_images.get(&version.path) != Some(&current))
+        {
+            return Ok(PathResult::Skipped(
+                SessionRestoreSkipReason::ChangedSinceCapture,
+            ));
+        }
+        // Opening and copying a saved image can take time. Check the target again
+        // before removing it or committing the replacement.
+        let check_current = || {
+            let unchanged = match open_regular_file(target, relative)? {
+                RegularFileOpen::Gone => original.is_none(),
+                RegularFileOpen::Opened(file) => {
+                    Some(file_facts_of(&file)?) == original
+                        && (!sidekicks_platforms::FILE_CHANGE_TIMES_MAY_MISS_WRITES
+                            || AfterImage::of(&file)? == current)
+                }
+                RegularFileOpen::Link | RegularFileOpen::SpecialFile => false,
+            };
+            if unchanged {
+                Ok(())
+            } else {
+                Err(io::Error::other("The file changed during restore"))
+            }
         };
         let owner = session_storage_folder(data_folder, &self.session_id);
         let lines = match &version.content {
             CheckpointVersionContent::Created => {
-                if exists {
+                if current != AfterImage::Gone {
+                    check_current()?;
                     remove_regular_file(target, relative)?;
                 }
                 0
@@ -394,7 +512,7 @@ impl FilePlan {
                                 "The saved file is damaged",
                             ));
                         }
-                        Ok(())
+                        check_current()
                     },
                 )?;
                 *line_count
@@ -415,7 +533,7 @@ impl FilePlan {
                         } else {
                             lines = Some(copy_counting_lines(&mut image, file)?);
                         }
-                        Ok(())
+                        check_current()
                     },
                 )?;
                 lines.expect("the image was copied and counted")

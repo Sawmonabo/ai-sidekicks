@@ -11,7 +11,7 @@ import {
   NO_REVIEWER_VERDICT_COPY,
   REVIEWER_VERDICT_PRESENTATION,
   type StatusPresentation,
-} from "../../mounts/hosting-status.js";
+} from "../hosting-status.js";
 import { threadLine, type HostedReview, type ReviewLine } from "../review.js";
 import type { DiffModel } from "../model.js";
 import { CheckLog } from "./CheckLog.js";

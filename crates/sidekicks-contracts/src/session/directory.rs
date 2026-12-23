@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
-use crate::free_form_string::FilesystemPath;
+use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::git::shared::GitRefName;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
@@ -253,6 +253,22 @@ session_list_entry_arm! {
         )]
         #[schemars(with = "FreeFormText<{ usize::MAX }>")]
         pub branch: Option<FreeFormText<{ usize::MAX }>>,
+        /// The folder name for a linked worktree, absent at the project root.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<FILE_PATH_MAX_LEN>")]
+        pub worktree_name: Option<FreeFormText<FILE_PATH_MAX_LEN>>,
+        /// The original branch an app-created worktree was cut from.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitRefName")]
+        pub worktree_base: Option<GitRefName>,
         /// The group it sits in.
         #[serde(
             default,

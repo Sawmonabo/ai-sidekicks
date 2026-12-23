@@ -21,8 +21,9 @@ use crate::repo::folders::{
     RepoMountReattachResponse, RepoMountRequest,
 };
 use crate::repo::git_reads::{
-    ProjectBranchListRequest, ProjectBranchListResponse, ProjectFileReadRequest,
-    ProjectFileReadResponse, SessionWorkingFolderSubscribeRequest, WorkingTreeChange,
+    ProjectBranchCheckRequest, ProjectBranchCheckResponse, ProjectBranchListRequest,
+    ProjectBranchListResponse, ProjectFileReadRequest, ProjectFileReadResponse,
+    SessionWorkingFolderSubscribeRequest, WorkingTreeChange,
 };
 use crate::repo::workspace::{
     WorkspaceBindRequest, WorkspaceBindResponse, WorkspaceListRequest, WorkspaceListResponse,
@@ -270,6 +271,13 @@ methods! {
             params: ProjectCloneRequest,
             result: EmptyPayload,
             refusals: [ProjectNotFound, ProjectCloneUnavailable],
+        },
+        /// Checks a proposed worktree branch without creating it.
+        ProjectBranchCheck = query "project.branch.check" {
+            mutating: false,
+            params: ProjectBranchCheckRequest,
+            result: ProjectBranchCheckResponse,
+            refusals: [RepoMountNotFound],
         },
         /// The branches both base pickers list.
         ProjectBranchList = query "project.branch.list" {

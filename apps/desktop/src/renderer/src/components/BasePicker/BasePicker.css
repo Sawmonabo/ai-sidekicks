@@ -1,0 +1,22 @@
+.meridian-base-picker,
+.meridian-base-picker__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+}
+
+.meridian-base-picker__list > [role="option"] {
+  color: var(--meridian-text);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.meridian-base-picker__list > [aria-selected="true"] {
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-base-picker__list > [aria-disabled="true"] {
+  color: var(--meridian-text-faint);
+  cursor: default;
+}

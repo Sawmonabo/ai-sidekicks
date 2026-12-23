@@ -19,6 +19,8 @@ use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, safe_int_column, text_column,
 };
+use sidekicks_workspace::git::worktree::occupancy::session_worktree_sql;
+use sidekicks_workspace::git::worktree::reads::tree_name_of;
 use sidekicks_workspace::project::records::session_project_sql;
 
 use crate::directory::lookups::unfinished_create_sql;
@@ -60,7 +62,7 @@ impl ListRowSql {
                   WHERE hold.session_id = s.id) AS document_count,
                 s.work_started_at, s.workflow_definition_id, s.place,
                 peer.id AS exchange_peer_id, COALESCE(peer.name, peer.id),
-                pair.messages_since_user_wrote, {} AS unfinished
+                pair.messages_since_user_wrote, {} AS unfinished, {} AS linked_checkout
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id
            LEFT JOIN session_exchanges AS pair ON pair.rowid = (
              SELECT e.rowid FROM session_exchanges e
@@ -75,6 +77,7 @@ impl ListRowSql {
                 &plan_holds.waiting_plan_sql("s.id")
             ),
             unfinished_create_sql("s.id", "s.state"),
+            session_worktree_sql("s.id"),
         );
         Self {
             history_damage: Box::new(history_damage),
@@ -187,6 +190,23 @@ fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionList
             match optional_text_column(row, 12, |text| ProjectId::new(&text))? {
                 None => None,
                 Some(project_id) => {
+                    let checkout = row.as_ref().column_index("linked_checkout")?;
+                    let (worktree_name, worktree_base) =
+                        match optional_text_column(row, checkout, |text| {
+                            serde_json::from_str::<(std::path::PathBuf, _)>(&text)
+                        })? {
+                            Some((path, base)) => (
+                                Some(tree_name_of(&path).map_err(|error| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        checkout,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(error),
+                                    )
+                                })?),
+                                base,
+                            ),
+                            None => (None, None),
+                        };
                     let group =
                         match optional_text_column(row, 10, |text| SessionGroupId::new(&text))? {
                             None => None,
@@ -213,6 +233,8 @@ fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionList
                         work_started_at,
                         project_id,
                         branch: optional_text_column(row, 6, FreeFormText::new)?,
+                        worktree_name,
+                        worktree_base,
                         group,
                     }))
                 }

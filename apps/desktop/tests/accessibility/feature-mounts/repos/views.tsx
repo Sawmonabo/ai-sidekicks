@@ -4,7 +4,6 @@ import { DiffPane } from "#renderer/features/repos/diff/components/DiffPane.js";
 import { AlignmentWorkerProvider } from "#renderer/features/repos/index.js";
 import { DiffCardWithOpenState } from "#renderer/features/repos/diff/components/InlineDiffCard.test-support.js";
 import { paneContext } from "#test/helpers/pane-context.js";
-import { HEALTHY_WORKSPACE_ID } from "#renderer/features/repos/mounts/repo-mounts.test-support.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import { renderSettled } from "#test/helpers/app/harness.js";
 import { extendedHeaderChangeSet, scenarioBridgeAndStore } from "./fixtures.js";
@@ -19,9 +18,7 @@ export async function mountDiffPane(): Promise<MountedView> {
       <AlignmentWorkerProvider>
         <DiffPane
           context={paneContext(
-            // The session's own workspace, named from the mounts fixture so the subject the audit
-            // reads and the workspace the list states cannot drift.
-            { kind: "diff", entity: { kind: "workspace", id: HEALTHY_WORKSPACE_ID } },
+            { kind: "diff", entity: { kind: "workspace", id: "workspace-sidekicks" } },
             { paneId: "pane-diff", bridge, sessionStore },
           )}
           diff={extendedHeaderChangeSet()}

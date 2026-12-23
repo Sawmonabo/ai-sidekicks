@@ -22,7 +22,7 @@ use super::{
     MadeTree, NameCollision, WorktreeCreationError, branch_ref_name, create_failed, refused,
     with_undo_failures,
 };
-use crate::git::branch_name_pattern::read_branch_name_refusal;
+use crate::git::branch_name_pattern::{do_branches_conflict, read_branch_name_refusal};
 use crate::git::process::{
     GitCall, GitError, GitRunner, background_read, in_folder, read_git_common_folder,
 };
@@ -107,20 +107,23 @@ impl NameWalk<'_> {
             Some(taken) => taken.common_folder.clone(),
             None => self.read_common_folder().await?,
         };
-        // `Refuse` stops at ordinal 1, made or refused; `Suffix` walks until a name is free, which
-        // it reaches because only finitely many names are taken.
+        // When a branch occupies the pattern's fixed prefix, every suffix would clash.
+        // Ask Git once for its exact refusal even on an automatically chosen name.
+        let blocked = taken
+            .as_ref()
+            .is_some_and(|names| plan.is_prefix_taken(&names.branches));
         let mut ordinal = 1;
         loop {
             let name = plan.name_at(ordinal);
             self.require_valid_branch_name(&name.branch_name).await?;
             match &taken {
-                Some(taken) => {
+                Some(taken) if !blocked => {
                     if !self.is_name_free(&name, taken).await? {
                         ordinal += 1;
                         continue;
                     }
                 }
-                None => self.refuse_taken_name(&name).await?,
+                Some(_) | None => self.refuse_taken_name(&name).await?,
             }
             // The row names the tree before git makes any of it, so a stop leaves no tree unnamed.
             match row.hold(&name).await? {
@@ -144,14 +147,18 @@ impl NameWalk<'_> {
                 .await?
             {
                 AddOutcome::Made(tree) => return Ok(tree),
-                AddOutcome::Taken(git_line) => match collision {
-                    NameCollision::Refuse => {
+                AddOutcome::Taken(git_line) => {
+                    // The blocker can have appeared since we listed the branches.
+                    if matches!(collision, NameCollision::Refuse)
+                        || blocked
+                        || plan.is_prefix_taken(&self.read_branch_names().await?)
+                    {
                         return Err(refused(WorktreeCreateFailureReason::BranchNameTaken {
                             git_line,
                         }));
                     }
-                    NameCollision::Suffix => ordinal += 1,
-                },
+                    ordinal += 1;
+                }
                 AddOutcome::FolderTaken => match collision {
                     NameCollision::Refuse => {
                         return Err(refused(WorktreeCreateFailureReason::WorktreeFolderTaken));
@@ -170,6 +177,10 @@ impl NameWalk<'_> {
         plan: &WorktreeNamePlan,
     ) -> Result<u32, WorktreeCreationError> {
         let taken = self.read_taken_names().await?;
+        if plan.is_prefix_taken(&taken.branches) {
+            // Keep the original suggestion so the form can show why the name is unavailable.
+            return Ok(1);
+        }
         let mut ordinal = 1;
         while !self.is_name_free(&plan.name_at(ordinal), &taken).await? {
             ordinal += 1;
@@ -456,17 +467,6 @@ async fn is_folder_present(
         .await
         .map(|kind| kind.is_some())
         .map_err(WorktreeCreationError::TreeFolder)
-}
-
-// `feature` and `feature/x` cannot both be branches: one would be a folder of the other's file.
-fn do_branches_conflict(existing: &str, candidate: &str) -> bool {
-    existing == candidate
-        || existing
-            .strip_prefix(candidate)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || candidate
-            .strip_prefix(existing)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[cfg(test)]

@@ -325,7 +325,7 @@ impl SessionForks {
                 let (files, failure) = if let Some(point) = &source.next {
                     match self
                         .files
-                        .put_back(point, Some(destination.folder.clone()), true)
+                        .put_back(point, Some(destination.folder.clone()), &[], &[])
                         .await
                     {
                         FilesPutBack::Restored(files) => (Some(files), None),

@@ -734,6 +734,8 @@ type SessionListEntry = (
       shape: "project";
       projectId: ProjectId;
       branch?: string;
+      worktreeName?: string; // folder name of a linked worktree
+      worktreeBase?: string; // branch the app originally cut the worktree from
       group?: { groupId: SessionGroupId; name: string };
     }
   | { shape: "chat"; documentCount?: number }

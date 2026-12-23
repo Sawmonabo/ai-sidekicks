@@ -6,7 +6,7 @@
 //! repository and fail in a broken one with the code of a refused name.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::machine::settings::{
     BRANCH_NAME_TITLE_PLACEHOLDER, BranchNamePattern, ProjectBranchPatternRefusedDetails,
@@ -250,12 +250,38 @@ async fn find_branch_clash(
         Err(no_commit) if no_commit.exit_code().is_some() => return Ok(None),
         Err(failure) => return Err(failure),
     }
+    Ok(branch_clash_line(git, place, &project.folder, branch_name)
+        .await?
+        .as_deref()
+        .and_then(strip_clash_message)
+        .and_then(|line| NonEmptyText::new(line.to_owned())))
+}
+
+/// `feature` and `feature/x` cannot both be branches: one would be a folder of the other's file.
+pub(crate) fn do_branches_conflict(existing: &str, candidate: &str) -> bool {
+    existing == candidate
+        || existing
+            .strip_prefix(candidate)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || candidate
+            .strip_prefix(existing)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Tries an already format-checked ref in a transaction that always aborts. The worktree
+/// form shows Git's whole refusal. A project setting extracts the reason from the same line.
+pub(crate) async fn branch_clash_line(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+    branch_name: &str,
+) -> Result<Option<String>, GitError> {
     let reference = format!("refs/heads/{branch_name}");
     let transaction = format!("start\ncreate {reference} HEAD\nprepare\nabort\n");
     let Err(failure) = git
         .run(
             place,
-            GitCall::read(in_folder(&project.folder, &["update-ref", "--stdin"]))
+            GitCall::read(in_folder(folder, &["update-ref", "--stdin"]))
                 .with_input(transaction.into_bytes()),
         )
         .await
@@ -268,10 +294,10 @@ async fn find_branch_clash(
         stderr,
         ..
     } = &failure
-        && let Some(git_message) =
-            strip_clash_message(stderr).and_then(|line| NonEmptyText::new(line.to_owned()))
+        && let Some(line) = last_fatal_line(stderr)
+        && strip_clash_message(line).is_some()
     {
-        return Ok(Some(git_message));
+        return Ok(Some(line.to_owned()));
     }
     Err(failure)
 }

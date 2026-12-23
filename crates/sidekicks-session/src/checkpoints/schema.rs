@@ -322,6 +322,7 @@ CREATE TABLE checkpoint_versions (
   leg               TEXT NOT NULL CHECK(leg IN ({legs})),
   kind              TEXT NOT NULL CHECK(kind IN ({kinds})),
   recorded_at       TEXT NOT NULL DEFAULT ({DATABASE_NOW_SQL}),
+  after_image       TEXT, -- the last file the work left, NULL while an edit is in progress
   line_count        INTEGER CHECK(line_count >= 0),
   copy_hash         TEXT,                       -- the copy's SHA-256, present exactly on a copy
   -- A copy's mode, exactly one of the two: the executable bit a command's capture tree holds, or

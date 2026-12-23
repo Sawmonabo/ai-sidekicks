@@ -59,8 +59,12 @@ impl CommandWindows {
             checkout: working.working_folder,
             checkout_root: working.repository.and_then(|mount| mount.checkout_root),
             versions: Vec::new(),
+            after_images: HashMap::new(),
             shadows: HashMap::new(),
             volumes: Vec::new(),
+            is_git: checkout.as_ref().is_some_and(|checkout| !checkout.is_plain),
+            head_moves: Vec::new(),
+            unmerged: HashSet::new(),
             branch_moved: HashSet::new(),
             also_changed_by: Vec::new(),
             commands_ran_after_point: false,
@@ -95,7 +99,7 @@ impl CommandWindows {
         let compared = snapshots
             .read_turn_changes(place, &input, point.boundary == CheckpointBoundary::Start)
             .await?;
-        let mut reading = recorder
+        let report = recorder
             .inspect(
                 place,
                 Inspection {
@@ -105,8 +109,9 @@ impl CommandWindows {
                     ..Inspection::default()
                 },
             )
-            .await?
-            .reading;
+            .await?;
+        let mut reading = report.reading;
+        plan.after_images = report.after_images;
         if !reading.unnamable.is_empty() {
             return Err(PutBackError::Checkout(std::io::Error::other(
                 "The turn contains a path this machine cannot name",
@@ -188,7 +193,9 @@ fn changed_by_others(
     let mut statement = reader.prepare_cached(
         "SELECT DISTINCT other.session_id, version.path FROM session_checkpoints AS other
           JOIN checkpoint_versions AS version ON version.checkpoint_id = other.checkpoint_id
+          JOIN sessions AS other_session ON other_session.id = other.session_id
           WHERE other.session_id <> ?1 AND version.path IN (SELECT value FROM json_each(?2))
+            AND other_session.place IS (SELECT place FROM sessions WHERE id = ?1)
             AND version.recorded_at >= (SELECT occurred_at FROM session_events
               WHERE session_id = ?1 AND sequence = ?3)
           ORDER BY other.session_id, version.path",

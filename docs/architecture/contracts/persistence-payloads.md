@@ -126,7 +126,10 @@ type SessionRestoreSkipReason =
   | "noPlaceOnVolume"
   // changed by a command that moved the branch (a commit, a checkout, a reset, a pull); putting it
   // back would turn the branch's commits into uncommitted reversals
-  | "branchMovedByCommand";
+  | "branchMovedByCommand"
+  | "unmerged"
+  | "changedSinceCapture"
+  | "alsoChanged";
 
 // What an undo would do; changes nothing.
 interface SessionRestorePreviewRequest {
@@ -160,6 +163,9 @@ interface SessionRestorePreviewResponse {
   // Paths another session working in the same folder also changed since the point, left as they are
   // unless the restore includes them.
   alsoChangedBy: Array<{ sessionId: SessionId; paths: string[] }>;
+  // Versions of shared paths or changes read from the checkout during provider recovery.
+  // A change since the preview stays in place even if the person includes the shared paths.
+  comparedFiles: Sha256Hex[];
   // The person's messages that undo together with the target because they reached the provider
   // together — a Codex turn's opening and the messages sent while it worked, a command Claude Code
   // merged, a batch it merged into a turn continued after an interrupt — from the group's first, in

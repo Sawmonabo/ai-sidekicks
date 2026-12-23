@@ -1,7 +1,6 @@
 // The catching-up line: when it shows, what a press on `Try again` asks for, and where the
 // cause goes. Every case drives a real store on a manual clock handed to the window, so a case
-// moves time instead of waiting on it. The mounts case drives the real repo mounts reader, the
-// one read the session screen depends on beside its own.
+// moves time instead of waiting on it.
 
 import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,7 +13,7 @@ import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import { OpenSessionEntry } from "#renderer/store/session/open/entry.js";
 import { SessionStore } from "#renderer/store/session/store.js";
-import { failingRepoMountsReader } from "#test/helpers/failing-repo-mounts-reader.js";
+import { RefreshScheduler } from "#renderer/lib/reads/refresh/scheduler.js";
 import { eventOfKind } from "#test/helpers/session/events.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
 import { CATCH_UP_LINE_DWELL_MS } from "../hooks/useCatchUpLineWords.js";
@@ -34,6 +33,18 @@ afterEach(() => {
   diagnostics?.stop();
   diagnostics = undefined;
 });
+
+function failingRead(store: SessionStore, clock: ManualClock): RefreshScheduler {
+  const scheduler = new RefreshScheduler({
+    clock,
+    perform: () => {
+      store.failedDependentReads.markFailed(read, clock);
+      return Promise.resolve();
+    },
+  });
+  const read = { requestRead: scheduler.request.bind(scheduler) };
+  return scheduler;
+}
 
 function renderLine(
   sessionStore: SessionStore,
@@ -192,16 +203,16 @@ describe("SessionCatchUpLine", () => {
     ]);
   });
 
-  it("says it couldn't catch up if the mounts read fails after a good session read", async () => {
+  it("says it couldn't catch up if a dependent read fails after a good session read", async () => {
     const clock = new ManualClock(0);
-    const entry = new OpenSessionEntry("session-mounts-failed", {
+    const entry = new OpenSessionEntry("session-dependent-read-failed", {
       openingPageLimit,
       offScreenRowLimit,
       read: () => Promise.resolve({ shape: "project", cursor: 0, entities: [] }),
       clock,
       refreshDebounceMs: 20,
     });
-    const mountsReader = failingRepoMountsReader(entry.store, clock);
+    const reader = failingRead(entry.store, clock);
     const container = renderLine(entry.store, clock, () => {
       entry.refreshScheduler.request("user-request");
     });
@@ -215,10 +226,10 @@ describe("SessionCatchUpLine", () => {
     }
 
     entry.refreshScheduler.request("subscribe");
-    mountsReader.start();
+    reader.request("subscribe");
     await landReads();
     advance(clock, CATCH_UP_LINE_DWELL_MS);
-    const afterTheMountsReadFailed = drawnText(container);
+    const afterTheDependentReadFailed = drawnText(container);
     for (const wait of RETRY_WAITS_MS.slice(1)) {
       advance(clock, wait);
       await landReads();
@@ -234,15 +245,15 @@ describe("SessionCatchUpLine", () => {
     }
     fireEvent.click(tryAgain);
     await landReads();
-    const mountsReads = mountsReader.performCount;
-    mountsReader.dispose();
+    const dependentReads = reader.performCount;
+    reader.dispose();
     entry.dispose();
 
     expect(entry.refreshScheduler.performCount).toBe(3);
-    expect(afterTheMountsReadFailed).toBe("Couldn't catch up");
+    expect(afterTheDependentReadFailed).toBe("Couldn't catch up");
     expect(afterTimedRetries).toBe("Couldn't catch up · Try again");
     expect(afterAGoodSessionRead).toBe("Couldn't catch up · Try again");
-    expect(mountsReads).toBe(TIMED_RETRY_COUNT + 2);
+    expect(dependentReads).toBe(TIMED_RETRY_COUNT + 2);
   });
 
   it("says nothing more when a session read lands beside a dependent read still failed", async () => {
@@ -259,7 +270,7 @@ describe("SessionCatchUpLine", () => {
       clock,
       refreshDebounceMs: 20,
     });
-    const mountsReader = failingRepoMountsReader(entry.store, clock);
+    const reader = failingRead(entry.store, clock);
     const container = renderLine(entry.store, clock);
     async function landReads(): Promise<void> {
       await act(async () => {
@@ -271,7 +282,7 @@ describe("SessionCatchUpLine", () => {
     }
 
     entry.refreshScheduler.request("subscribe");
-    mountsReader.start();
+    reader.request("subscribe");
     await landReads();
     readRejects = true;
     entry.refreshScheduler.request("user-request");
@@ -285,7 +296,7 @@ describe("SessionCatchUpLine", () => {
     advance(clock, CATCH_UP_LINE_DWELL_MS);
     const afterTheSessionReadLanded = drawnText(container);
     const saidOnTheLanding = liveRegionText(container, "assertive");
-    mountsReader.dispose();
+    reader.dispose();
     entry.dispose();
 
     expect(saidOnTheFailures).toBe("Couldn't catch up");

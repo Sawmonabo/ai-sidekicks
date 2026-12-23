@@ -99,7 +99,7 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
             <input
               type="checkbox"
               disabled={busy}
-              checked={request.includeAlsoChanged}
+              checked={request.includeAlsoChanged.length > 0}
               onChange={(event) => props.onInclude(event.currentTarget.checked)}
             />
             Include the {quantity(paths.size, "file")} also changed by{" "}

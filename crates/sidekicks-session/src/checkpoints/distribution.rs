@@ -1,11 +1,13 @@
 //! File-tool copies and checkpoint restores on the distribution's own checkout. Only the
 //! Windows service takes database locks or records which checkpoint names the files.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
@@ -14,6 +16,7 @@ use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::process::GitRunner;
 
+use super::after_images::{AfterImage, read_images};
 use super::command_windows::inspection::{Inspection, Report};
 use super::command_windows::large::{ShadowUpdate, UpdatedShadows};
 use super::copies::{CopyStore, FileCopyOutcome};
@@ -46,9 +49,10 @@ enum Work {
     Restore {
         checkout: PathBuf,
         destination: PathBuf,
-        include_also_changed: bool,
+        is_fork: bool,
     },
     Inspect,
+    AfterImages(PathBuf),
     ReadVolume(VolumeFolder),
     ListClones(SessionId, KeptNames, SystemTime),
     RemoveClones(SessionId, KeptNames, Vec<OrphanCandidate>),
@@ -214,6 +218,18 @@ pub(super) async fn reclaim(
     })
 }
 
+/// Reads the same post-write evidence as a native checkout, without crossing path formats.
+pub(super) async fn after_images(
+    git: &GitRunner,
+    place: &WslPlace,
+    checkout: PathBuf,
+    paths: Vec<FilesystemPath>,
+) -> io::Result<HashMap<FilesystemPath, AfterImage>> {
+    let mut stream = wsl::open(git.spawner(), place, &Request(Work::AfterImages(checkout))).await?;
+    stream.reply(&paths).await?;
+    stream.read_reply().await
+}
+
 /// Applies the same plan and file safeguards as a native restore, with both locks held by Windows.
 pub(super) async fn restore(
     git: &GitRunner,
@@ -221,7 +237,7 @@ pub(super) async fn restore(
     plan: &FilePlan,
     checkout: PathBuf,
     destination: PathBuf,
-    include_also_changed: bool,
+    is_fork: bool,
 ) -> io::Result<FilesPutBack> {
     let mut stream = wsl::open(
         git.spawner(),
@@ -229,7 +245,7 @@ pub(super) async fn restore(
         &Request(Work::Restore {
             checkout,
             destination,
-            include_also_changed,
+            is_fork,
         }),
     )
     .await?;
@@ -281,7 +297,7 @@ pub async fn serve(
         Work::Restore {
             checkout,
             destination,
-            include_also_changed,
+            is_fork,
         } => {
             absolute(&checkout)?;
             absolute(&destination)?;
@@ -289,7 +305,7 @@ pub async fn serve(
             let restored = tokio::task::spawn_blocking(move || {
                 let source = real_path(&checkout)?;
                 let target = real_path(&destination)?;
-                Ok::<_, io::Error>(plan.restore(&data, &source, &target, include_also_changed))
+                Ok::<_, io::Error>(plan.restore(&data, &source, &target, is_fork))
             })
             .await??;
             stream.reply(&restored).await
@@ -319,6 +335,12 @@ pub async fn serve(
             let removal =
                 tokio::task::spawn_blocking(move || remove_volume_folder(&folder)).await??;
             stream.reply(&removal).await
+        }
+        Work::AfterImages(root) => {
+            absolute(&root)?;
+            let paths: Vec<FilesystemPath> = stream.read_reply().await?;
+            let images = tokio::task::spawn_blocking(move || read_images(&root, paths)).await?;
+            stream.reply(&images).await
         }
         Work::Inspect => {
             let input: Inspection = stream.read_reply().await?;

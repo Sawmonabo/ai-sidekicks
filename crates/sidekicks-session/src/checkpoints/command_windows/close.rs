@@ -224,7 +224,11 @@ impl WindowRecorder {
             )
             .collect();
         let checkout = &window.checkout;
-        let Report { reading, counts } = self
+        let Report {
+            reading,
+            counts,
+            after_images,
+        } = self
             .inspect(
                 checkout.place.as_ref(),
                 Inspection {
@@ -276,6 +280,9 @@ impl WindowRecorder {
                 )
             })
             .collect();
+        statements.extend(after_images.iter().map(|(path, image)| {
+            crate::checkpoints::after_images::record(&window.checkpoint_id, path, Some(image))
+        }));
         statements.push(close_command_window_statement(&CommandWindowClosing {
             window_id,
             tree_after: Some(after.capture.tree.clone()),
