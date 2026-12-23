@@ -43,7 +43,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 unicode-properties.workspace = true
-webp.workspace = true
 zune-jpeg.workspace = true
 
 [dev-dependencies]

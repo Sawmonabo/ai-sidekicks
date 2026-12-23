@@ -1,14 +1,14 @@
-//! Stream an animated WebP to the private spool. libwebp compresses each covered rectangle
-//! losslessly. Its animation encoder would combine identical frames and buffer the entire file.
+//! Stream one lossless rectangle per frame so repeated frames keep their original delays
+//! and the worker never needs the complete animation in memory.
 
 use std::io::{self, Write};
 
-use image::RgbaImage;
+use image::codecs::webp::WebPEncoder;
 use image::imageops::crop_imm;
 use image::math::Rect;
 use image::metadata::LoopCount;
+use image::{ExtendedColorType, RgbaImage};
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
-use webp::{Encoder, WebPConfig};
 
 use super::cover::CoverError;
 
@@ -28,9 +28,6 @@ pub(super) fn write_animation(
     has_alpha: bool,
     output: &mut impl Write,
 ) -> Result<(), CoverError> {
-    let mut config = WebPConfig::new().map_err(|()| CoverError::Webp)?;
-    config.lossless = 1;
-    config.exact = 1;
     let loops = match loops {
         LoopCount::Infinite => 0_u16,
         LoopCount::Finite(count) => count.get().try_into()?,
@@ -67,10 +64,14 @@ pub(super) fn write_animation(
             cropped = crop_imm(&image, area.x, area.y, area.width, area.height).to_image();
             &cropped
         };
-        let encoded = Encoder::from_rgba(pixels, area.width, area.height)
-            .encode_advanced(&config)
-            .map_err(CoverError::AnimationFrame)?;
-        // A lossless still from libwebp contains a single padded VP8L chunk after the header.
+        let mut encoded = Vec::new();
+        WebPEncoder::new_lossless(&mut encoded).encode(
+            pixels,
+            area.width,
+            area.height,
+            ExtendedColorType::Rgba8,
+        )?;
+        // A metadata-free lossless still contains one padded VP8L chunk after the header.
         let chunk = encoded
             .get(FILE_HEADER.len()..)
             .filter(|chunk| chunk.starts_with(b"VP8L"))

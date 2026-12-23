@@ -36,8 +36,6 @@ pub(super) enum CoverError {
     Gif(#[from] gif::EncodingError),
     #[error("the WebP animation could not be written")]
     Webp,
-    #[error("WebP encoding failed: {0:?}")]
-    AnimationFrame(webp::WebPEncodingError),
     #[error("the animation timing is invalid")]
     Timing(#[from] std::num::TryFromIntError),
     #[error("the selection could not be read")]

@@ -158,7 +158,7 @@ impl IngestWorker {
                 return Err(IngestChildError::UnreadableAnswer);
             }
             // Budget the current canvas and codec scratch. A WebP animation also needs the
-            // previous covered frame, the changed rectangle and libwebp's lossless workspace.
+            // previous covered frame, the changed rectangle and lossless encoding buffers.
             let (planes, output) = if header.webp_animation.is_some() {
                 (8, Output::AnimatedWebp)
             } else {
