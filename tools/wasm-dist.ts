@@ -5,7 +5,7 @@
 // JSON build messages, so a package's build target and profile are named only in its build
 // command.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -20,6 +20,42 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const LICENSES_FOLDER = "THIRD_PARTY_LICENSES";
+
+/** The `wasm-bindgen` crate's version in the workspace's lock. Throws unless it locks one. */
+function lockedWasmBindgenVersion(): string {
+  const lock = readFileSync(new URL("../Cargo.lock", import.meta.url), "utf8");
+  const versions = [
+    ...lock
+      .replaceAll("\r\n", "\n")
+      .matchAll(/^\[\[package\]\]\nname = "wasm-bindgen"\nversion = "([^"]+)"$/gm),
+  ].map((match) => match[1]);
+  const [version] = versions;
+  if (version === undefined || versions.length !== 1) {
+    throw new Error(
+      `Cargo.lock should lock one wasm-bindgen release, and it locks ${versions.length}`,
+    );
+  }
+  return version;
+}
+
+/** Finds the matching CLI or gives setup a checkout-local destination for its download. */
+export function locateWasmBindgen(): { version: string; program: string; installed: boolean } {
+  const version = lockedWasmBindgenVersion();
+  const executable = process.platform === "win32" ? "wasm-bindgen.exe" : "wasm-bindgen";
+  const local = path.resolve(import.meta.dirname, "../.cache/windows", executable);
+  for (const program of [executable, local]) {
+    const result = spawnSync(program, ["--version"], { encoding: "utf8" });
+    if (result.error !== undefined) {
+      if ("code" in result.error && result.error.code === "ENOENT") continue;
+      throw result.error;
+    }
+    if (result.status !== 0) throw new Error(`Cannot run ${program} --version. ${result.stderr}`);
+    if (result.stdout.trim() === `wasm-bindgen ${version}`) {
+      return { version, program, installed: true };
+    }
+  }
+  return { version, program: local, installed: false };
+}
 
 /** A project's legal files, by the names projects ship them under (`LICENSE-MIT`, `COPYING`, …). */
 const LEGAL_FILE_NAME = /^(licen[cs]e|copying|notice)/i;

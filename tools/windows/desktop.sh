@@ -17,15 +17,16 @@ cp "target/$target/debug/"{sidekicks,sidekicks-daemon}.exe "$bin/"
 node tools/runtime.mjs --target win-x64 --folder "$bin"
 node tools/runtime.mjs --wsl-output "$bin"
 
-# Hoist the production dependencies so copying to a Windows volume needs no Unix symlinks.
-pnpm --config.node-linker=hoisted --filter @ai-sidekicks/desktop --prod --ignore-scripts \
-  deploy --legacy "$scratch/production"
+# Deploy from the shared lockfile. Limit injection and hoisting to the Windows copy.
+pnpm --config.inject-workspace-packages=true --config.node-linker=hoisted \
+  --filter @ai-sidekicks/desktop --offline --prod --ignore-scripts deploy "$scratch/production"
 cp -R apps/desktop/{package.json,resources} "$app/"
 cp -R apps/desktop/out/{main,preload,renderer,third-party-notices} "$app/out/"
-mv "$scratch/production/node_modules" "$app/"
+# Omit pnpm's private metadata and the Linux command symlinks in .bin.
+mkdir "$app/node_modules"
+mv "$scratch/production/node_modules/"* "$app/node_modules/"
 client="$app/node_modules/@ai-sidekicks/client-sdk"
-# The deployed workspace dependency can still be linked to the host package. Replace it before
-# writing any target files so a rebuild can never overwrite a host binary or its loader.
+# Keep the Linux addon and its loader out of the Windows copy.
 mv "$client" "$scratch/host-client"
 mkdir "$client"
 cp crates/sidekicks-client-addon/js/package.json "$scratch/addon/"{index.js,index.d.ts,client-sdk.win32-x64-msvc.node} "$client/"
