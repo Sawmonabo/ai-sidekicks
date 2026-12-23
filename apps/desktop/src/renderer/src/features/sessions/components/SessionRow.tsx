@@ -5,60 +5,167 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { STATUS_DOT_WORDS, StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
+import { SessionMenu } from "../header/components/SessionMenu.js";
+import { useRowMenu } from "../hooks/useRowMenu.js";
+import { useSessionActions } from "../hooks/useSessionActions.js";
+import { canDeleteSession, canEditSession, isRetiredSession } from "../rows/lifecycle.js";
 import { sessionRowDetail } from "../rows/list-row.js";
+import { SessionConversion } from "./SessionConversion.js";
+import { SessionName } from "./SessionName.js";
 import "./SessionRow.css";
 
 interface SessionRowProps {
   readonly row: SessionListEntry;
-  readonly onOpen: (sessionId: string) => void;
+  readonly onOpen: (sessionId: string, waitForRename: boolean) => void;
+  readonly cancelOpen: () => void;
   readonly isCurrent: boolean;
   readonly age: string;
   readonly activity: SessionActivity;
 }
 
-/** The row draws only when its own reading changes. Its title and detail stay whole on hover. */
+/** A row's menu and the action replacing its age both leave the current view in place. */
 export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.JSX.Element> = memo(
   function SessionRow(props: SessionRowProps): React.JSX.Element {
-    const { row, activity } = props;
+    const { row, activity, cancelOpen } = props;
+    const { sessionId, state } = row;
+    const { bridge, perform, dragging, setEdit } = useSessionActions();
+    const menu = useRowMenu();
+    const views = useSessionViews();
+    const isBeside = !props.isCurrent && views.isOnScreen(sessionId);
     const clockLocale = useClockLocale();
     const { text, isUntitled } = sessionDisplayTitleOf(row);
     const detail = sessionRowDetail(row);
     const stamp =
       activity === "running" ? (row.workStartedAt ?? row.lastActivityAt) : row.lastActivityAt;
     const label = detail === undefined ? text : `${text} · ${detail}`;
+    const isArchived = state === "archived";
+    const isRetired = isRetiredSession(row);
+    const canEdit = canEditSession(row);
+    const canDelete = canDeleteSession(row);
+    const canOpen = state !== "purgeRequested" && row.historyDamage?.state !== "damaged";
+    const hasMenu = canEdit || isArchived || canDelete;
+    const archive = isArchived ? "Unarchive" : "Archive";
     return (
-      <button
-        className="meridian-session-row"
-        type="button"
-        aria-current={props.isCurrent ? "page" : undefined}
-        disabled={row.state === "purgeRequested"}
-        onClick={() => {
-          props.onOpen(row.sessionId);
-        }}
-      >
-        <StatusDot state={activity} />
-        <HoverLabel text={label} textRole="visible-text">
-          <span className="meridian-session-row__title" data-untitled={isUntitled}>
-            {text}
-          </span>
-        </HoverLabel>
-        {row.muted ? (
-          <HoverLabel text="Notifications muted" textRole="visible-text">
-            <span className="meridian-session-row__muted">
-              <Glyph name="bell-off" size={GLYPH_SIZE_CHROME} />
+      <>
+        <SessionName row={row} source="row">
+          <div
+            className="meridian-session-row"
+            data-retired={isRetired}
+            data-beside={isBeside}
+            onContextMenu={
+              hasMenu
+                ? (event) => {
+                    cancelOpen();
+                    menu.open(event);
+                  }
+                : undefined
+            }
+          >
+            <button
+              className="meridian-session-row__open"
+              type="button"
+              aria-current={props.isCurrent ? "page" : undefined}
+              aria-haspopup={hasMenu ? "menu" : undefined}
+              disabled={!canOpen && !hasMenu}
+              draggable={canEdit}
+              onDragStart={(event) => {
+                cancelOpen();
+                dragging.current = row;
+                event.dataTransfer.effectAllowed = "move";
+              }}
+              onDragEnd={() => {
+                dragging.current = undefined;
+              }}
+              onClick={(event) => {
+                cancelOpen();
+                if (!canOpen) {
+                  menu.open(event);
+                } else if ((event.ctrlKey || event.metaKey) && !views.isOnScreen(sessionId)) {
+                  views.openBeside(sessionId);
+                } else if (canEdit && event.detail > 1) {
+                  setEdit({ kind: "rename", sessionId, source: "row" });
+                } else {
+                  props.onOpen(sessionId, canEdit && event.detail === 1);
+                }
+              }}
+            >
+              <StatusDot state={activity} />
+              <HoverLabel text={label} textRole="visible-text">
+                <span className="meridian-session-row__title" data-untitled={isUntitled}>
+                  {text}
+                </span>
+              </HoverLabel>
+              {row.muted ? (
+                <HoverLabel text="Notifications muted" textRole="visible-text">
+                  <span className="meridian-session-row__muted">
+                    <Glyph name="bell-off" size={GLYPH_SIZE_CHROME} />
+                  </span>
+                </HoverLabel>
+              ) : null}
+              <span
+                className="meridian-session-row__detail"
+                data-branch={row.shape === "project" && row.exchange === undefined && !canDelete}
+              >
+                {row.historyDamage !== undefined ? "Damaged" : detail}
+              </span>
+              <span className="meridian-visually-hidden">
+                {STATUS_DOT_WORDS[activity]}
+                {isBeside ? ", On screen in another view" : ""}
+                {row.muted ? ", notifications muted" : ""}
+              </span>
+            </button>
+            <span className="meridian-session-row__age">
+              {state === "closed" ? (
+                "Closed"
+              ) : state === "purgeRequested" ? (
+                "Deleting"
+              ) : (
+                <>
+                  <span>
+                    <WireFigure
+                      value={props.age}
+                      hoverLabel={formatZonedDateTime(stamp, clockLocale)}
+                    />
+                  </span>
+                  {row.historyDamage === undefined ? (
+                    <button
+                      type="button"
+                      className="meridian-clickable-word"
+                      aria-label={`${archive} ${text}`}
+                      onClick={() => {
+                        cancelOpen();
+                        const method = isArchived ? "session.reactivate" : "session.archive";
+                        perform(callDaemon(bridge, method, { sessionId }));
+                      }}
+                    >
+                      {archive}
+                    </button>
+                  ) : null}
+                </>
+              )}
             </span>
-          </HoverLabel>
-        ) : null}
-        <WireFigure value={props.age} hoverLabel={formatZonedDateTime(stamp, clockLocale)} />
-        <span className="meridian-visually-hidden">
-          {STATUS_DOT_WORDS[activity]}
-          {detail === undefined ? "" : `, ${detail}`}
-          {row.muted ? ", notifications muted" : ""}
-        </span>
-      </button>
+            {hasMenu ? (
+              <button
+                className="meridian-session-row__menu"
+                type="button"
+                aria-label="Session menu"
+                onClick={menu.open}
+              >
+                <Glyph name="more" size={GLYPH_SIZE_CHROME} />
+              </button>
+            ) : null}
+            {menu.anchor === undefined ? null : (
+              <SessionMenu row={row} target={{ anchor: menu.anchor, dismiss: menu.dismiss }} />
+            )}
+          </div>
+        </SessionName>
+        <SessionConversion row={row} source="row" />
+      </>
     );
   },
 );

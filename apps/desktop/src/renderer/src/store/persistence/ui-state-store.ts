@@ -21,6 +21,7 @@
 // `health.ts`.
 
 import { PERSISTENCE_RECORD_BYTE_CAP, PERSISTENCE_SESSION_PARTITION_CAP } from "./caps.js";
+import { pendingSaves } from "./flush.js";
 import { RealClock, type Clock } from "#renderer/lib/clock.js";
 import {
   diagnosticStampAt,
@@ -124,83 +125,13 @@ export class UiStateStore {
    * size, then persists, then trims. The address goes first because every refusal is reported
    * under a site built from it.
    */
-  public async write(
+  public write(
     partition: string,
     key: string,
     valueClass: PersistedValueClass,
     value: PersistableValue,
   ): Promise<PersistenceWriteResult> {
-    const addressRefusal = validatePersistedAddress(partition, key);
-    if (addressRefusal !== undefined) {
-      return this.#refuse(addressRefusal, REFUSED_ADDRESS_SITE);
-    }
-
-    const site = `${partition}/${key}`;
-    const classRefusal = validatePersistedValue(valueClass, value);
-    if (classRefusal !== undefined) {
-      return this.#refuse(classRefusal, site);
-    }
-
-    const recordByteLength = measureRecordByteLength(partition, key, valueClass, value);
-    if (recordByteLength > this.#recordByteCap) {
-      return this.#refuse(
-        refusePersistence(
-          "value-too-large",
-          `${valueClass} at ${site} serializes to ${String(recordByteLength)} ` +
-            `bytes including its address, past the ` +
-            `${String(this.#recordByteCap)}-byte ceiling for one UI-state record`,
-        ),
-        site,
-      );
-    }
-
-    const record: StoredRecord = {
-      partition,
-      key,
-      valueClass,
-      value,
-      updatedAt: this.#clock.now(),
-    };
-
-    const adapter = await this.#adapterReady;
-    try {
-      await adapter.write(record);
-    } catch (error) {
-      if (!(error instanceof PersistenceAdapterError) || error.refusal.code !== "quota-exceeded") {
-        return this.#refuseAdapterFailure(error, site);
-      }
-      // One trim, one retry; a second failure is the person's to see. The trim target is one
-      // below what the store holds, since a store at or under its cap would be asked to free
-      // nothing and the retry would be the same failure twice. If nothing was freed, the
-      // original refusal is surfaced without a second attempt.
-      let freedPartitionCount: number;
-      try {
-        freedPartitionCount = await adapter.trimPartitions(
-          Math.max(0, (await this.#countSessionPartitions()) - 1),
-        );
-      } catch (trimFailure) {
-        return this.#refuseAdapterFailure(trimFailure, site);
-      }
-      this.#health.recordTrim(freedPartitionCount);
-      if (freedPartitionCount === 0) {
-        return this.#refuse(error.refusal, site);
-      }
-      try {
-        await adapter.write(record);
-      } catch (retryFailure) {
-        return this.#refuseAdapterFailure(retryFailure, site);
-      }
-    }
-
-    try {
-      await this.#trimIfOverCap();
-    } catch (trimFailure) {
-      // The record may already be durable, and this arm says "refused" anyway: a store that
-      // could not finish validate, persist, trim reports a refusal the person can count rather
-      // than a success that hides a failing store.
-      return this.#refuseAdapterFailure(trimFailure, site);
-    }
-    return { outcome: "written" };
+    return pendingSaves.writing(this.#write(partition, key, valueClass, value));
   }
 
   /** Write window-wide state (the pins, the run filters) rather than a session's. */
@@ -284,6 +215,85 @@ export class UiStateStore {
   public async close(): Promise<void> {
     this.#closed = true;
     (await this.#adapterReady).close();
+  }
+
+  async #write(
+    partition: string,
+    key: string,
+    valueClass: PersistedValueClass,
+    value: PersistableValue,
+  ): Promise<PersistenceWriteResult> {
+    const addressRefusal = validatePersistedAddress(partition, key);
+    if (addressRefusal !== undefined) {
+      return this.#refuse(addressRefusal, REFUSED_ADDRESS_SITE);
+    }
+
+    const site = `${partition}/${key}`;
+    const classRefusal = validatePersistedValue(valueClass, value);
+    if (classRefusal !== undefined) {
+      return this.#refuse(classRefusal, site);
+    }
+
+    const recordByteLength = measureRecordByteLength(partition, key, valueClass, value);
+    if (recordByteLength > this.#recordByteCap) {
+      return this.#refuse(
+        refusePersistence(
+          "value-too-large",
+          `${valueClass} at ${site} serializes to ${String(recordByteLength)} ` +
+            `bytes including its address, past the ` +
+            `${String(this.#recordByteCap)}-byte ceiling for one UI-state record`,
+        ),
+        site,
+      );
+    }
+
+    const record: StoredRecord = {
+      partition,
+      key,
+      valueClass,
+      value,
+      updatedAt: this.#clock.now(),
+    };
+
+    const adapter = await this.#adapterReady;
+    try {
+      await adapter.write(record);
+    } catch (error) {
+      if (!(error instanceof PersistenceAdapterError) || error.refusal.code !== "quota-exceeded") {
+        return this.#refuseAdapterFailure(error, site);
+      }
+      // One trim, one retry; a second failure is the person's to see. The trim target is one
+      // below what the store holds, since a store at or under its cap would be asked to free
+      // nothing and the retry would be the same failure twice. If nothing was freed, the
+      // original refusal is surfaced without a second attempt.
+      let freedPartitionCount: number;
+      try {
+        freedPartitionCount = await adapter.trimPartitions(
+          Math.max(0, (await this.#countSessionPartitions()) - 1),
+        );
+      } catch (trimFailure) {
+        return this.#refuseAdapterFailure(trimFailure, site);
+      }
+      this.#health.recordTrim(freedPartitionCount);
+      if (freedPartitionCount === 0) {
+        return this.#refuse(error.refusal, site);
+      }
+      try {
+        await adapter.write(record);
+      } catch (retryFailure) {
+        return this.#refuseAdapterFailure(retryFailure, site);
+      }
+    }
+
+    try {
+      await this.#trimIfOverCap();
+    } catch (trimFailure) {
+      // The record may already be durable, and this arm says "refused" anyway: a store that
+      // could not finish validate, persist, trim reports a refusal the person can count rather
+      // than a success that hides a failing store.
+      return this.#refuseAdapterFailure(trimFailure, site);
+    }
+    return { outcome: "written" };
   }
 
   /** Count a failed read and keep its cause for diagnostics; the read itself answers "failed". */

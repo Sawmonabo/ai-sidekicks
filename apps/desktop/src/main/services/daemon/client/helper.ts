@@ -20,7 +20,6 @@
 // bounds and the status file's place once, at start.
 
 import type { StreamEvent, WireReply } from "@ai-sidekicks/client-sdk";
-import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type {
@@ -59,7 +58,7 @@ import type {
 import { requestRefusal, type ClientHelperChannelKind } from "./method-allowlist.js";
 import { answerServiceAsk } from "./service-asks.js";
 import { ShellInputs, type FollowedShell } from "./shell-inputs.js";
-import { wireErrorOf } from "./wire-error.js";
+import { describeIssues, describeRefusal, wireErrorOf } from "./wire-error.js";
 import { isOpenedTwice, readWindowRequest } from "./window-request.js";
 
 const FLOW_CONTROL_METHOD = "terminal.flowControl.update";
@@ -465,7 +464,7 @@ class ClientHelper {
     }
     const held: HeldCall = { addon: undefined, isCanceled: false };
     channel.calls.set(callId, held);
-    let params = request.params;
+    const params = request.params;
     if (method === FLOW_CONTROL_METHOD) {
       // A window's request is its contract's type; a refused update puts back what it declared.
       const update = params as TerminalFlowControlUpdateRequest;
@@ -487,26 +486,36 @@ class ClientHelper {
       }
       return;
     }
-    let replyAsk: number | undefined;
-    if (channel.windowId !== undefined && FILE_PATH_METHODS.has(method)) {
-      const askId = this.#nextAskId++;
-      const swap = await this.#askMain<"filePaths.swapped" | "filePaths.swapRefused">({
-        kind: "filePaths.swap",
-        askId,
-        windowId: channel.windowId,
-        method,
-        params,
-      });
-      if (swap.kind === "filePaths.swapRefused") {
-        const reason = `The file paths of ${method} were refused${describeIssues(swap.issues)}`;
-        this.#logUnsent(method, reason);
-        this.#settleCall(channel, callId, { kind: "call.unsendable", callId });
-        return;
-      }
-      params = swap.params;
-      replyAsk = swap.readsReply ? askId : undefined;
+    const swap = await this.#swap(channel, method, params);
+    if (swap?.kind === "filePaths.swapRefused") {
+      this.#settleCall(channel, callId, { kind: "call.unsendable", callId });
+      return;
     }
-    await this.#callOverLink(channel, request, held, params, replyAsk);
+    await this.#callOverLink(
+      channel,
+      request,
+      held,
+      swap?.params ?? params,
+      swap?.readsReply ? swap.askId : undefined,
+    );
+  }
+
+  async #swap(channel: Channel, method: string, params: unknown) {
+    if (channel.windowId === undefined || !FILE_PATH_METHODS.has(method)) return undefined;
+    const swap = await this.#askMain<"filePaths.swapped" | "filePaths.swapRefused">({
+      kind: "filePaths.swap",
+      askId: this.#nextAskId++,
+      windowId: channel.windowId,
+      method,
+      params,
+    });
+    if (swap.kind === "filePaths.swapRefused") {
+      this.#logUnsent(
+        method,
+        `The file paths of ${method} were refused${describeIssues(swap.issues)}`,
+      );
+    }
+    return swap;
   }
 
   /** Sends one call once the link settles; answers what it told the asker, if anything. */
@@ -649,6 +658,12 @@ class ClientHelper {
       waiting: undefined,
     };
     channel.streams.set(streamId, held);
+    const swap = await this.#swap(channel, method, request.params);
+    if (swap?.kind === "filePaths.swapRefused") {
+      this.#endStream(channel, streamId, held, { reason: "unsendable" });
+      return;
+    }
+    if (!channel.streams.has(streamId)) return;
     const link = await this.#link();
     if ("isClosed" in link) {
       this.#endStream(channel, streamId, held, {
@@ -664,7 +679,7 @@ class ClientHelper {
     try {
       const opened = await link.client.subscribe(
         method,
-        JSON.stringify(request.params),
+        JSON.stringify(swap?.params ?? request.params),
         request.attachments.map(bufferOf),
         (event) => {
           if (held.isOpened) {
@@ -874,18 +889,6 @@ class ClientHelper {
     this.#parentPort.postMessage(ask);
     return answered.promise;
   }
-}
-
-/** A refusal as main's log reads it: its message and each fault's place and rule. */
-function describeRefusal(refusal: JsonRpcError): string {
-  const issues = refusal.data?.fields?.["issues"];
-  return `${refusal.message}${Array.isArray(issues) ? describeIssues(issues as Issue[]) : ""}`;
-}
-
-/** Each fault's place and rule, after a colon, or nothing when there are none. */
-function describeIssues(issues: readonly Issue[]): string {
-  const faults = issues.map((issue) => `${issue.path.join(".") || "(whole)"} ${issue.message}`);
-  return faults.length === 0 ? "" : `: ${faults.join("; ")}`;
 }
 
 /** The addon's bytes for one attachment, over the same memory. */

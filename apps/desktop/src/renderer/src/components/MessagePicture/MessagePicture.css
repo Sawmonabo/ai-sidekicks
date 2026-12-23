@@ -1,0 +1,26 @@
+.meridian-message-picture {
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--meridian-text-muted);
+  font: inherit;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 1lh;
+  overflow-wrap: anywhere;
+}
+.meridian-message-picture > canvas,
+.meridian-message-picture > .meridian-nothing__skeleton-bar {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+}
+.meridian-message-picture:is([data-status="refused"], [data-status="unavailable"]) {
+  outline: 1px dashed var(--meridian-edge-strong);
+  outline-offset: -1px;
+}

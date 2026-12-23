@@ -35,9 +35,13 @@ const PANE_MOVE_COMMAND_IDS = {
 /** The clause the four move chords are live under: focus in one of the session's panes. */
 const WHEN_PANE_FOCUSED = "sessionActive && paneFocused";
 
+/** The session header's pane commands. */
 const TOGGLE_REVIEW_COMMAND_ID = "paneLayout.toggleReview";
 const OPEN_PREVIEW_COMMAND_ID = "paneLayout.openPreview";
 const OPEN_INSPECTOR_COMMAND_ID = "paneLayout.openInspector";
+
+/** Default shortcut printed beside the inspector in the session menu. */
+export const OPEN_INSPECTOR_CHORD = "$mod+i";
 
 /** The four move chords and the inspector's. */
 const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
@@ -63,7 +67,7 @@ const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
   },
   { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
   { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
-  { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
+  { chord: OPEN_INSPECTOR_CHORD, commandId: OPEN_INSPECTOR_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
 ];
 
 /** Build the palette commands, given the acts each one performs. */

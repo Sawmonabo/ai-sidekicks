@@ -13,7 +13,15 @@
 import { isIdentifierShaped } from "#renderer/lib/identifier-grammar.js";
 import { formatRoute, parseRoute, DEFAULT_ROUTE, type AppRoute } from "#renderer/routing/routes.js";
 import { skillRoute } from "#renderer/routing/readers.js";
-import { isConsoleWindowId } from "#shared/window/frame-name.js";
+import { isWireRecord } from "#renderer/lib/wire/record.js";
+import { type BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
+import {
+  encodePaneEntity,
+  readPaneEntityCandidate,
+} from "#renderer/routing/panes/entity-record.js";
+import { type SessionViews, type SessionView } from "./views.js";
+import { isConsoleWindowId, paneWindowSubject } from "#shared/window/frame-name.js";
 import type { PersistableValue } from "../../persistence/value-classes.js";
 import type { PersistenceWriteResult, UiStateStore } from "../../persistence/ui-state-store.js";
 
@@ -21,6 +29,8 @@ import type { PersistenceWriteResult, UiStateStore } from "../../persistence/ui-
 export interface KeptWindow {
   readonly windowId: string;
   readonly route: AppRoute;
+  readonly layout?: SessionViews;
+  readonly pane?: BlockPaneAddress;
 }
 
 /** The global key the kept window layout is stored under. */
@@ -28,28 +38,50 @@ export const KEPT_WINDOWS_KEY = "windows";
 
 /** The kept windows, in the order they were kept; empty when none were. */
 export async function readKeptWindows(uiStateStore: UiStateStore): Promise<readonly KeptWindow[]> {
-  const record = await uiStateStore.readGlobal(KEPT_WINDOWS_KEY);
-  const layout = record?.value;
-  if (
-    layout === undefined ||
-    layout === null ||
-    typeof layout !== "object" ||
-    Array.isArray(layout)
-  ) {
-    return [];
+  const outcome = await uiStateStore.readGlobalOutcome(KEPT_WINDOWS_KEY);
+  if (outcome.outcome === "failed") throw new Error("Could not read the saved windows.");
+  if (outcome.outcome === "absent" || !isWireRecord(outcome.record.value)) return [];
+  const windows: { kept: KeptWindow; order: number }[] = [];
+  for (const [windowId, entry] of Object.entries(outcome.record.value)) {
+    if (!isWireRecord(entry)) continue;
+    const order = entry["order"];
+    if (typeof order !== "number" || !Number.isSafeInteger(order)) continue;
+    const route = keptRouteOf(entry["address"]);
+    if (isConsoleWindowId(windowId)) {
+      const views: SessionView[] = [];
+      let focused = 0;
+      for (let index = 0; ; index += 1) {
+        const key = String(index);
+        const address = entry[`view${key}`];
+        if (address === undefined) break;
+        const session = keptRouteOf(address);
+        if (session.kind !== "session") continue;
+        const width = entry[`width${key}`];
+        if (entry["focus"] === index) focused = views.length;
+        views.push({
+          id: crypto.randomUUID(),
+          wasRestored: true,
+          route: session,
+          width: typeof width === "number" && width > 0 && Number.isFinite(width) ? width : 1,
+        });
+      }
+      if (views.length === 0 && route.kind === "session") {
+        views.push({ id: crypto.randomUUID(), wasRestored: true, route, width: 1 });
+      }
+      windows.push({
+        order,
+        kept: { windowId, route, ...(views.length ? { layout: { views, focused } } : {}) },
+      });
+    } else {
+      const subject = paneWindowSubject(windowId);
+      if (!subject || route.kind !== "session" || route.sessionId !== subject.sessionId) continue;
+      const pane = parsePaneAddress(subject.kind, readPaneEntityCandidate(entry));
+      if (!("code" in pane) && pane.kind !== "transcript") {
+        windows.push({ order, kept: { windowId, route, pane } });
+      }
+    }
   }
-  return Object.entries(layout as Readonly<Record<string, PersistableValue>>)
-    .flatMap(([windowId, entry]): (readonly [KeptWindow, number])[] => {
-      const { order, address } = (entry ?? {}) as {
-        readonly order?: unknown;
-        readonly address?: unknown;
-      };
-      return isConsoleWindowId(windowId) && typeof order === "number"
-        ? [[{ windowId, route: keptRouteOf(address) }, order]]
-        : [];
-    })
-    .sort(([, left], [, right]) => left - right)
-    .map(([keptWindow]) => keptWindow);
+  return windows.sort((left, right) => left.order - right.order).map(({ kept }) => kept);
 }
 
 /**
@@ -61,9 +93,26 @@ export async function keepWindows(
   windows: readonly KeptWindow[],
 ): Promise<PersistenceWriteResult> {
   const layout: Record<string, PersistableValue> = {};
-  windows.forEach(({ windowId, route }, order) => {
+  windows.forEach(({ windowId, route, layout: row, pane }, order) => {
     const address = keptAddressOf(route);
-    layout[windowId] = address === undefined ? { order } : { order, address };
+    const entry: Record<string, PersistableValue> = {
+      order,
+      ...(address === undefined ? {} : { address }),
+      ...(pane && "entity" in pane && pane.entity ? encodePaneEntity(pane.entity) : {}),
+    };
+    if (row && !pane) {
+      let position = 0;
+      row.views.forEach((view, index) => {
+        const session = keptAddressOf(view.route);
+        if (session === undefined) return;
+        const key = String(position);
+        entry[`view${key}`] = session;
+        entry[`width${key}`] = view.width;
+        if (index === row.focused) entry["focus"] = position;
+        position += 1;
+      });
+    }
+    layout[windowId] = entry;
   });
   return await uiStateStore.writeGlobal(KEPT_WINDOWS_KEY, "layout", layout);
 }

@@ -5,6 +5,7 @@
 // every command of the lead the provider offers to move and every foreground helper of the lead. A
 // refusal is held for the session it was refused in and read back to be drawn under the line.
 
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useContext, useEffect, useRef, useState } from "react";
 
 import type { RunningCommand } from "@ai-sidekicks/contracts/command";
@@ -42,6 +43,7 @@ export function useMoveToBackground(
   bridge: PlatformBridge,
   sessionStore: SessionStore,
 ): Refusal | undefined {
+  const { isCommandTarget } = useSessionViews();
   const commands = useContext(RunningCommandsContext);
   const sessionId = sessionStore.sessionId;
   const clock = useClock();
@@ -62,12 +64,13 @@ export function useMoveToBackground(
     { readonly sessionId: string; readonly refusal: Refusal } | undefined
   >(undefined);
   useEffect(() => {
+    if (!isCommandTarget) return;
     const held = heldRef.current;
     held.canMoveHelpers = canMoveHelpers;
     publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionId)));
-  }, [canMoveHelpers, sessionId]);
+  }, [isCommandTarget, canMoveHelpers, sessionId]);
   useEffect(() => {
-    if (links === undefined) {
+    if (!isCommandTarget || links === undefined) {
       return undefined;
     }
     const held = heldRef.current;
@@ -88,12 +91,12 @@ export function useMoveToBackground(
       held.children = NO_CHILDREN;
       publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionIdRef.current)));
     };
-  }, [links, sessionIdRef]);
+  }, [isCommandTarget, links, sessionIdRef]);
   useEffect(() => {
     const held = heldRef.current;
     const wireSessionId = readSessionId(sessionId);
     held.commands = NO_COMMANDS;
-    if (wireSessionId === undefined) {
+    if (!isCommandTarget || wireSessionId === undefined) {
       return undefined;
     }
     held.commands = commands?.rows.map((row) => row.command) ?? NO_COMMANDS;
@@ -121,7 +124,7 @@ export function useMoveToBackground(
       held.commands = NO_COMMANDS;
       publishCanMoveToBackground(false);
     };
-  }, [bridge, sessionId, commands]);
+  }, [isCommandTarget, bridge, sessionId, commands]);
   return refused?.sessionId === sessionId ? refused.refusal : undefined;
 }
 

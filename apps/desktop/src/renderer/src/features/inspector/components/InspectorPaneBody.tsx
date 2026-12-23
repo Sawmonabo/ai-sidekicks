@@ -1,49 +1,173 @@
-// The inspector's boundary arm, split from the frame that wears it: the record's hooks live
-// below this branch, so a body running inside the frame would call them conditionally.
-
+import { useState } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
-import { ProviderInspection } from "./ProviderInspection.js";
-import { SessionSnapshots } from "./SessionSnapshots.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { payerWords, readPayer } from "#renderer/lib/provider-accounts/listing.js";
+import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
+import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
+import { workflowSession } from "#renderer/registries/workflows.js";
+import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
+import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
+import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
+import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { providerNameOf } from "#renderer/store/providers/name.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectSessionShape } from "#renderer/store/session/selectors.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { ArtifactsSection } from "../artifacts/components/ArtifactsSection.js";
 import { CostSection } from "../cost/CostSection.js";
-import { InspectedEntity } from "../entity-detail/components/InspectedEntity.js";
+import { useInspectedWorkspace } from "../hooks/useInspectedWorkspace.js";
+import { ChangesSection } from "./ChangesSection.js";
+import { ContextSection } from "./ContextSection.js";
+import { InspectedEntity } from "./InspectedEntity.js";
+import { ProviderInspection } from "./ProviderInspection.js";
+import { RelatedSection } from "./RelatedSection.js";
+import { SessionActions } from "./SessionActions.js";
+import { SessionSnapshots } from "./SessionSnapshots.js";
+import "./InspectorPaneBody.css";
 
-/** The pane with no session, or the record for the addressed entity. */
-export function InspectorPaneBody(props: {
+/** An Inspector needs an open session to identify both its workspace and its live lead. */
+export function InspectorPaneBody({
+  context,
+}: {
   readonly context: PaneContextOf<"inspector">;
 }): React.JSX.Element {
-  const { context } = props;
-  // No arm for a missing entity: `parsePaneAddress` refuses an inspector address without one,
-  // so a body is never reached without it.
   if (context.sessionStore === undefined) {
     return (
       <Nothing
         kind="not-checked"
         placement="block"
         title="This pane was opened outside a session"
-        detail={
-          "Every entity the inspector reads belongs to a session, and a " +
-          "bare route holds none. Open the session this entity belongs to " +
-          "and its record appears."
-        }
+        detail="Open a session to inspect its details."
       />
     );
   }
+  return <SessionDetails context={context} session={context.sessionStore} />;
+}
+
+function SessionDetails({
+  context,
+  session,
+}: {
+  readonly context: PaneContextOf<"inspector">;
+  readonly session: SessionStore;
+}): React.JSX.Element {
+  const { bridge, frameStore, entity } = context;
+  const clock = useClock();
+  const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
+  const { session: listing, project } = useSessionProject(
+    sessionDirectoryFeedFor(bridge),
+    projectListFeedFor(bridge),
+    sessionId,
+  );
+  const shape = useSessionStore(session, selectSessionShape) ?? listing?.shape;
+  const repository = useInspectedWorkspace(session);
+  const checkout = repository.state.kind === "loaded" ? repository.state.value : undefined;
+  const providers = useProviderSections();
+  const feed = agentListFeedFor(bridge);
+  const agents = useSessionAgentList(feed, sessionId);
+  const binding = findSessionLead(agents)?.binding;
+  const registry = useWindowTriggeredRead(bridge.transportReconnect, bridge, sessionId, () =>
+    createProviderAccountRead(bridge, clock),
+  );
+  const accounts = registry.state.kind === "loaded" ? registry.state.value : undefined;
+  const provider = binding?.providerName;
+  const providerName = provider === undefined ? undefined : providerNameOf(providers, provider);
+  const accountId =
+    binding?.providerAccountId ??
+    accounts?.readiness.find((entry) => entry.provider === provider)?.resolvedAccountId;
+  const accountName =
+    accountId === undefined
+      ? undefined
+      : payerWords(readPayer(accounts?.accounts, providers, accountId));
+  const [attaching, setAttaching] = useState(false);
+  const Convert = findComposerRenderers()?.convert;
+  const WorkflowSession = workflowSession.renderer();
+  if (!WorkflowSession) throw new Error("No workflow activity view is registered for this window.");
+  if (!shape) return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
+  const isChat = shape === "chat";
+  const attach = isChat ? (
+    <button
+      type="button"
+      className="meridian-clickable-word"
+      aria-expanded={attaching}
+      disabled={Convert === undefined}
+      onClick={() => setAttaching(!attaching)}
+    >
+      Attach a repo
+    </button>
+  ) : null;
+  const conversion =
+    isChat && attaching && Convert ? (
+      <Convert bridge={bridge} sessionId={sessionId} onClose={() => setAttaching(false)} />
+    ) : null;
+  const current = checkout ? { kind: "workspace" as const, id: checkout.workspace.id } : entity;
   return (
-    <>
-      <InspectedEntity entityRef={context.entity} sessionStore={context.sessionStore} />
-      <CostSection
-        key={context.sessionStore.sessionId}
-        session={context.sessionStore}
-        checkoutId={context.entity.id}
-        requests={context.frameStore.paneOpenRequests}
+    <div className="meridian-inspector">
+      <InspectedEntity
+        session={session}
+        attach={attach}
+        conversion={conversion}
+        repository={repository}
+        projectName={project?.name}
+        muted={listing?.muted}
+        providerName={providerName}
+        accountName={accountName}
       />
+      {agents.status === "failed" ? (
+        <InlineRefusal
+          code={agents.refusal.code}
+          detail={refusedActWords("load sidekicks", agents.refusal)}
+          onTryAgain={() => sessionAgentLists.reopen(feed, sessionId)}
+        />
+      ) : null}
+      {registry.state.kind === "failed" ? (
+        <InlineRefusal
+          code={registry.state.refusal.code}
+          detail={refusedActWords("load accounts", registry.state.refusal)}
+          onTryAgain={() => registry.read.refresh("user-request")}
+        />
+      ) : null}
+      <RelatedSection sessionId={sessionId} />
       <ProviderInspection
-        key={"provider-" + context.sessionStore.sessionId}
-        session={context.sessionStore}
-        frameStore={context.frameStore}
+        session={session}
+        frameStore={frameStore}
+        isWorking={listing?.activity === "running" || listing?.activity === "waiting"}
       />
-      <SessionSnapshots session={context.sessionStore} />
-    </>
+      <CostSection
+        session={session}
+        checkoutId={current.id}
+        requests={frameStore.paneOpenRequests}
+        registry={accounts}
+      />
+      <ContextSection session={session} providerName={providerName} />
+      {!isChat ? (
+        <ChangesSection session={session} checkout={current} frameStore={frameStore} />
+      ) : null}
+      <ArtifactsSection session={session} isChat={isChat} frameStore={frameStore} />
+      {checkout ? (
+        <WorkflowSession
+          key={checkout.workspace.fsRoot}
+          frameStore={frameStore}
+          activity={{ kind: "inspector", workspaceId: checkout.workspace.id }}
+        />
+      ) : null}
+      {!isChat ? <SessionSnapshots session={session} /> : null}
+      <SessionActions
+        sessionId={sessionId}
+        frameStore={frameStore}
+        attach={attach}
+        folder={checkout?.folder}
+      />
+    </div>
   );
 }

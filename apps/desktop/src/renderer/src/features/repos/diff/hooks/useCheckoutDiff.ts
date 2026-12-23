@@ -38,7 +38,12 @@ export function useCheckoutDiff(
       if (!destination) return;
       setShowNotes(destination === "notes");
       if (destination === "notes") return;
-      if ("requestNumber" in destination) {
+      if (destination === "changes") {
+        setSelection((previous) => ({
+          comparison: { sessionId, scope: "changes" },
+          revision: (previous?.revision ?? 0) + 1,
+        }));
+      } else if ("requestNumber" in destination) {
         setSelection((previous) => ({
           comparison: {
             sessionId,

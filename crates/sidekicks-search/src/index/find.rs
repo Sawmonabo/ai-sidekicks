@@ -8,7 +8,7 @@ use crate::index::cursor::token::term_cursor;
 use crate::index::cursor::{CursorPurpose, GatedCursors, PhraseCursor, RowMatch};
 use crate::index::long_row::matches::long_row_match_counts;
 use crate::index::phrase::{Phrase, query_phrases};
-use crate::index::schema::{EVENT_KIND, Owner, owner_term};
+use crate::index::schema::{Owner, is_transcript_row, owner_term};
 use crate::index::tokenizer::tokenize;
 use crate::index::version::IndexVersion;
 use crate::index::{MatchRange, SearchQuery, SessionFind};
@@ -47,7 +47,7 @@ pub(crate) fn find_in_session(
                 match gated.at(doc)? {
                     RowMatch::Matches(cursors) => {
                         if alive.is_none_or(|alive| alive.is_alive(doc))
-                            && columns.kind.get_val(doc) == EVENT_KIND
+                            && is_transcript_row(columns.kind.get_val(doc))
                             && columns.piece.get_val(doc) == 0
                         {
                             let count = row_match_count(cursors, purpose, &mut marked);

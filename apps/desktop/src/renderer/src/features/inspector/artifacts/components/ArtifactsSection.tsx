@@ -1,171 +1,75 @@
-// The artifacts panel: what this session produced, and the manifest re-read a user may attempt
-// on one.
-//
-// It renders and does not read, and never renders a payload. A count is a reading, so the
-// head figure and the filter counts render on the `listed` arm alone.
-
-import "./ArtifactsSection.css";
-
-import { useMemo, useState } from "react";
-
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
-import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { codeWords } from "#renderer/lib/code-words.js";
+import { useContext, useMemo } from "react";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { ArtifactRow } from "./ArtifactRow.js";
 import {
-  ARTIFACT_FILTER_TYPES,
-  ARTIFACT_TYPE_FILTER_ALL,
-  artifactTypeCounts,
-  filterArtifactRows,
-  type ArtifactManifestRow,
-  type ArtifactType,
-  type ArtifactTypeFilter,
-  type ArtifactsSectionState,
-} from "../model.js";
+  ChatArtifacts,
+  useSessionArtifacts,
+  type SessionArtifacts,
+} from "#renderer/services/artifacts/hooks/useSessionArtifacts.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { ArtifactRow } from "./ArtifactRow.js";
 
-/** The artifacts panel's state and the re-read wiring. */
-export interface ArtifactsSectionProps {
-  readonly state: ArtifactsSectionState;
-  /** The instant the section read at; ages move when it re-reads, never on a timer. */
-  readonly nowMilliseconds: number;
-  /**
-   * Re-read one row's manifest.
-   *
-   * Named for the manifest-only request it sends; "fetch payload" would promise a download.
-   */
-  readonly onReadManifest?: ((row: ArtifactManifestRow) => void) | undefined;
-  /**
-   * The rows whose manifest re-read is on the wire, so each one's control holds.
-   *
-   * The mounting view's set, not a second copy. Absent means the section performs no re-read.
-   */
-  readonly manifestReadInFlightArtifactIds?: ReadonlySet<string> | undefined;
+/** A chat shares its live list with the conversation. A project only needs it while inspecting. */
+export function ArtifactsSection(props: SectionProps): React.JSX.Element {
+  const list = useContext(ChatArtifacts);
+  return list?.session === props.session ? (
+    <SectionContents list={list} isChat={props.isChat} />
+  ) : (
+    <InspectorArtifacts {...props} />
+  );
 }
 
-/** One shared empty list, so the memos below see a stable reference on the row-less arms. */
-const NO_ROWS: readonly ArtifactManifestRow[] = [];
+interface SectionProps {
+  readonly session: SessionStore;
+  readonly isChat: boolean;
+  readonly frameStore: WindowStore;
+}
 
-/** The session's artifacts: a head count, a type filter, and one row per manifest. */
-export function ArtifactsSection(props: ArtifactsSectionProps): React.JSX.Element {
-  const [typeFilter, setTypeFilter] = useState<ArtifactTypeFilter>(ARTIFACT_TYPE_FILTER_ALL);
+function InspectorArtifacts({ session, isChat, frameStore }: SectionProps): React.JSX.Element {
+  const list = useSessionArtifacts(session, frameStore);
+  return <SectionContents list={list} isChat={isChat} />;
+}
 
-  // Absent on every arm but `listed`; `NO_ROWS` only keeps the memo inputs stable.
-  const listedRows = props.state.kind === "listed" ? props.state.rows : undefined;
-  const rows = listedRows ?? NO_ROWS;
-  const countsByType = useMemo(() => artifactTypeCounts(rows), [rows]);
-  const visibleRows = useMemo(() => filterArtifactRows(rows, typeFilter), [rows, typeFilter]);
-
+function SectionContents({
+  list,
+  isChat,
+}: {
+  readonly list: SessionArtifacts;
+  readonly isChat: boolean;
+}): React.JSX.Element {
+  const clock = useClock();
+  const { open, refresh, state } = list;
+  const rows = useMemo(
+    () =>
+      state.kind === "listed" ? state.rows.filter((row) => isChat || row.kind === "plan") : [],
+    [state, isChat],
+  );
   return (
-    <section className="meridian-artifacts" aria-label="Artifacts">
-      <header className="meridian-artifacts__head">
-        <h3 className="meridian-artifacts__heading">
-          <Glyph name="artifact" size={GLYPH_SIZE_CHROME} />
-          Artifacts
-        </h3>
-        {listedRows === undefined ? null : (
-          <DerivedFigure text={`${formatCount(listedRows.length)} in this session`} />
-        )}
-      </header>
-
-      {/*
-        Every type is offered, including the ones at zero. The group is absent until a list
-        has answered: an offered filter promises that pressing it narrows something.
-      */}
-      {listedRows === undefined ? null : (
-        <div
-          className="meridian-artifacts__filter"
-          role="group"
-          aria-label="Filter by artifact type"
-        >
-          {renderFilterButtons({
-            countsByType,
-            totalCount: listedRows.length,
-            selected: typeFilter,
-            onSelect: setTypeFilter,
-          })}
-        </div>
+    <section aria-label="Artifacts">
+      <h3>Artifacts{rows.length ? " · " + formatCount(rows.length) : null}</h3>
+      {state.kind === "loading" ? (
+        <LoadingNotice clock={clock} title="Loading…" placement="inline" />
+      ) : state.kind === "failed" ? (
+        <InlineRefusal
+          code={state.refusal.code}
+          detail={refusedActWords("load artifacts", state.refusal)}
+          onTryAgain={refresh}
+        />
+      ) : rows.length === 0 ? (
+        <span>Nothing made here yet.</span>
+      ) : (
+        <ul className="meridian-inspector__list">
+          {rows.map((row) => (
+            <li key={row.manifest.id}>
+              <ArtifactRow open={open} row={row} />
+            </li>
+          ))}
+        </ul>
       )}
-
-      <div className="meridian-artifacts__body">{renderPanelBody(props, visibleRows)}</div>
     </section>
-  );
-}
-
-/**
- * The panel's arms; each empty state is its own kind.
- *
- * The session-empty copy is gated on what the read returned, so a filter that matches
- * nothing never tells a session holding artifacts it has none.
- */
-function renderPanelBody(
-  props: ArtifactsSectionProps,
-  visibleRows: readonly ArtifactManifestRow[],
-): React.JSX.Element {
-  if (props.state.kind === "loading") {
-    return <Nothing kind="not-loaded" placement="block" title="Loading…" />;
-  }
-  if (props.state.rows.length === 0) {
-    return <Nothing kind="empty" placement="block" title="Nothing made here yet" />;
-  }
-  if (visibleRows.length === 0) {
-    return (
-      <Nothing
-        kind="empty"
-        placement="block"
-        title="No artifacts of the type this filter is set to"
-      />
-    );
-  }
-  return (
-    <ul className="meridian-artifacts__list">
-      {visibleRows.map((row) => (
-        <li key={row.id}>
-          <ArtifactRow
-            row={row}
-            nowMilliseconds={props.nowMilliseconds}
-            isManifestReadInFlight={props.manifestReadInFlightArtifactIds?.has(row.id) ?? false}
-            onReadManifest={props.onReadManifest}
-          />
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-interface FilterButtonsProps {
-  readonly countsByType: Readonly<Record<ArtifactType, number>>;
-  readonly totalCount: number;
-  readonly selected: ArtifactTypeFilter;
-  readonly onSelect: (filter: ArtifactTypeFilter) => void;
-}
-
-/** The type filter buttons: every type plus the one that selects all. */
-function renderFilterButtons(props: FilterButtonsProps): React.JSX.Element {
-  return (
-    <>
-      <button
-        type="button"
-        className="meridian-artifacts__filter-button"
-        aria-pressed={props.selected === ARTIFACT_TYPE_FILTER_ALL}
-        onClick={() => props.onSelect(ARTIFACT_TYPE_FILTER_ALL)}
-      >
-        All <DerivedFigure text={formatCount(props.totalCount)} />
-      </button>
-      {ARTIFACT_FILTER_TYPES.map((artifactType) => (
-        <button
-          key={artifactType}
-          type="button"
-          className="meridian-artifacts__filter-button"
-          aria-pressed={props.selected === artifactType}
-          onClick={() => props.onSelect(artifactType)}
-        >
-          {codeWords(artifactType)}{" "}
-          <DerivedFigure text={formatCount(props.countsByType[artifactType])} />
-        </button>
-      ))}
-    </>
   );
 }

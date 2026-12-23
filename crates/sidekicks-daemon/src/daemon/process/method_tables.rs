@@ -362,7 +362,7 @@ pub(crate) fn register_method_tables(
     register_session_read(
         builder,
         services.sessions,
-        services.drafts,
+        Arc::clone(&services.drafts),
         Arc::clone(&services.staged_attachments) as Arc<dyn StagedAttachments>,
         services.inbox_addresses,
     )?;
@@ -371,6 +371,7 @@ pub(crate) fn register_method_tables(
         turns: Default::default(),
         signals: Arc::clone(&services.runs.queue.signals),
         store: services.staged_attachments,
+        drafts: services.drafts,
         servers: Arc::clone(&mcp_servers),
         approvals: services.approvals,
         questions: Arc::clone(&services.questions),

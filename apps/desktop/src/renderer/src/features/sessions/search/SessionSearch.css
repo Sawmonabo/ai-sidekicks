@@ -1,0 +1,25 @@
+.meridian-session-search__title {
+  display: block;
+  padding: var(--meridian-space-3) var(--meridian-space-4) var(--meridian-space-1);
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-session-search__hit {
+  padding: var(--meridian-space-2) var(--meridian-space-4);
+  border-left: var(--meridian-leading-edge) solid transparent;
+  color: var(--meridian-text-muted);
+  cursor: pointer;
+}
+
+.meridian-session-search__line {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.meridian-session-search__hit[data-highlighted] {
+  background: var(--meridian-surface);
+  border-left-color: var(--meridian-accent);
+  color: var(--meridian-text);
+}

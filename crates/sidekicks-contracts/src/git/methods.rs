@@ -13,7 +13,7 @@ use crate::git::local::{
     GitActFrame, GitActionExecuteRequest, GitActionExecuteResponse, GitActionPreviewRequest,
     GitActionPreviewResponse, GitActionSubscribeRequest, GitBranchContextReadResponse,
     GitChangeRequestTextGenerateResponse, GitCommitMessageGenerateResponse, GitDiffReadRequest,
-    GitDiffReadResponse, GitDiffSummaryResponse,
+    GitDiffReadResponse, GitDiffSummaryRequest, GitDiffSummaryResponse,
 };
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -61,7 +61,7 @@ methods! {
         /// The working folder's file and line counts for Review.
         GitDiffSummary = query "git.diff.summary" {
             mutating: false,
-            params: GitSessionRequest,
+            params: GitDiffSummaryRequest,
             result: GitDiffSummaryResponse,
             refusals: [SessionNotFound, GitReadFailed],
         },

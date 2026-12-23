@@ -27,7 +27,7 @@ export interface AppWindowStores {
  * `bridge`; a closed window's goes.
  */
 export function useWindowStores(openWindows: OpenWindows, bridge: PlatformBridge): AppWindowStores {
-  const [windowStores] = useState(() => new WindowStores());
+  const [windowStores] = useState(() => new WindowStores(openWindows));
   useEffect(
     () =>
       subscribeDaemonStatus(bridge, (report) => {
@@ -35,7 +35,7 @@ export function useWindowStores(openWindows: OpenWindows, bridge: PlatformBridge
       }),
     [bridge, windowStores],
   );
-  useEffect(() => windowStores.follow(openWindows), [openWindows, windowStores]);
+  useEffect(() => windowStores.follow(), [openWindows, windowStores]);
   const subscribe = useCallback(
     (onChange: () => void) => windowStores.subscribe(onChange),
     [windowStores],

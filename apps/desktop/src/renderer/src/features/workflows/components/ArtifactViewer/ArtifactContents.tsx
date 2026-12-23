@@ -1,7 +1,8 @@
 import "./ArtifactContents.css";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
+import { ArtifactPicture } from "#renderer/components/ArtifactPicture/ArtifactPicture.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -67,7 +68,8 @@ export function ArtifactContents(props: {
         />
       </p>
       {body.kind === "picture" ? (
-        <ImagePreview
+        <ArtifactPicture
+          className="meridian-workflow-artifact__picture"
           bytes={body.bytes}
           alt={
             reply.pdfPreview === undefined
@@ -95,30 +97,5 @@ export function ArtifactContents(props: {
         </>
       )}
     </>
-  );
-}
-
-function ImagePreview({
-  bytes,
-  alt,
-}: {
-  readonly bytes: Uint8Array;
-  readonly alt: string;
-}): React.JSX.Element {
-  const [address, setAddress] = useState<string>();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    const next = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
-    setAddress(next);
-    return () => URL.revokeObjectURL(next);
-  }, [bytes]);
-  if (failed) return <Nothing kind="error" placement="block" title="Couldn't display picture" />;
-  return (
-    <img
-      className="meridian-workflow-artifact__picture"
-      alt={alt}
-      src={address}
-      onError={() => setFailed(true)}
-    />
   );
 }

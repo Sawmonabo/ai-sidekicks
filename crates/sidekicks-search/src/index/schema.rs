@@ -48,6 +48,14 @@ const TAG_LEVEL_SEPARATOR: char = '/';
 /// The kind code an `event` row carries in the kind column.
 pub(crate) const EVENT_KIND: u64 = 0;
 
+/// System messages and reasoning share the event table and key scheme, but not global results.
+pub(crate) const TRANSCRIPT_ONLY_KIND: u64 = 4;
+
+/// Whether an indexed row belongs to the conversation itself.
+pub(crate) fn is_transcript_row(kind: u64) -> bool {
+    matches!(kind, EVENT_KIND | TRANSCRIPT_ONLY_KIND)
+}
+
 /// The piece code a page of a row longer than a page carries; a whole row carries none, so its
 /// piece column reads 0.
 pub(crate) const PAGE_PIECE: u64 = 1;
@@ -129,6 +137,8 @@ pub(crate) struct DocumentRow {
     pub(crate) key: u64,
     /// What the row holds.
     pub(crate) kind: IndexRowKind,
+    /// Whether a search across sessions must skip this row.
+    pub(crate) transcript_only: bool,
     /// Whose rows it is.
     pub(crate) owner: Owner,
 }
@@ -353,7 +363,14 @@ fn columns_document(fields: &IndexFields, row: DocumentRow, length: u64) -> Tant
     let mut document = TantivyDocument::default();
     document.add_u64(fields.key, row.key);
     document.add_u64(fields.owner, owner_value(row.owner));
-    document.add_u64(fields.kind, kind_code(row.kind));
+    document.add_u64(
+        fields.kind,
+        if row.transcript_only {
+            TRANSCRIPT_ONLY_KIND
+        } else {
+            kind_code(row.kind)
+        },
+    );
     document.add_u64(fields.length, length);
     document
 }

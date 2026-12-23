@@ -51,8 +51,13 @@ export interface ArtifactPage {
 export async function readArtifactPayload(
   read: ArtifactReadCall,
   artifactId: ArtifactId,
+  version?: number,
 ): Promise<DaemonReply<ArtifactPayloadRead>> {
-  const first = await read({ artifactId, payloadSelection: { kind: "whole" } });
+  const first = await read({
+    artifactId,
+    ...(version === undefined ? {} : { version }),
+    payloadSelection: { kind: "whole" },
+  });
   if (first.status === "refused") {
     return first;
   }

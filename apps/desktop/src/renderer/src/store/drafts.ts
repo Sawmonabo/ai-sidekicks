@@ -1,4 +1,4 @@
-// An unsent draft lives only in its window. A new session's picks and unanswered start survive
+// The console shares its editing buffers across windows. New picks and unanswered starts survive
 // an empty line and leave with the view's draft at promotion or eviction.
 
 import { HeldValues } from "./session/held-values.js";
@@ -26,7 +26,7 @@ export interface DraftStoreOptions {
   readonly maximumDraftCount: number;
 }
 
-/** This window's unsent composer text, held in memory and never written anywhere. */
+/** In-memory editing buffers. A mounted session saves its line through the daemon. */
 export class DraftStore {
   readonly #draftsByKey = new Map<
     string,
@@ -37,6 +37,7 @@ export class DraftStore {
     }
   >();
   readonly #subscribersByKey = new Map<string, Set<(draft: DraftEntry | undefined) => void>>();
+  readonly #retained = new Set<string>();
   readonly #now: () => number;
   readonly #maximumDraftCount: number;
 
@@ -49,6 +50,15 @@ export class DraftStore {
     }
     this.#now = options.now ?? (() => Date.now());
     this.#maximumDraftCount = options.maximumDraftCount;
+  }
+
+  /** Never mistake eviction for the person clearing a line that is being saved. */
+  public retain(draftKey: string): () => void {
+    this.#retained.add(draftKey);
+    return () => {
+      this.#retained.delete(draftKey);
+      this.#evictOldestBeyondCeiling();
+    };
   }
 
   public read(draftKey: string): DraftEntry | undefined {
@@ -131,6 +141,7 @@ export class DraftStore {
   public dispose(): void {
     this.#draftsByKey.clear();
     this.#subscribersByKey.clear();
+    this.#retained.clear();
   }
 
   #evictOldestBeyondCeiling(): void {
@@ -138,7 +149,7 @@ export class DraftStore {
       let oldestKey: string | undefined;
       let oldestUpdatedAt = Number.POSITIVE_INFINITY;
       for (const [key, entry] of this.#draftsByKey) {
-        if (entry.updatedAt < oldestUpdatedAt) {
+        if (!this.#retained.has(key) && entry.updatedAt < oldestUpdatedAt) {
           oldestUpdatedAt = entry.updatedAt;
           oldestKey = key;
         }

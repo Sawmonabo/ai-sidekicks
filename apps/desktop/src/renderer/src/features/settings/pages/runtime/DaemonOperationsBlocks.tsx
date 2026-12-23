@@ -32,9 +32,13 @@ import {
   type DaemonSecretsFile,
   type DaemonStatusReadResponse,
 } from "@ai-sidekicks/contracts/daemon/status";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { Button } from "@base-ui/react/button";
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { WindowAttentionContext } from "#renderer/store/attention/hooks/useAttention.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -135,6 +139,13 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
         <section className="meridian-settings-page__block">
           <h3 className="meridian-settings-page__section-head">Reported status</h3>
           {statusRegion}
+          {reading.phase === "read" ? (
+            <DamagedSessions
+              status={reading.status}
+              context={props.context}
+              onDelete={checkAgain}
+            />
+          ) : null}
         </section>
       ) : null}
 
@@ -444,5 +455,81 @@ function renderControlSettlement(settlement: DaemonControlSettlement | undefined
     >
       <Chip label={verb} /> sent
     </AnnouncedLine>
+  );
+}
+
+// A damaged first event may have left no row to open in the list. Recovery still owns the id.
+function DamagedSessions({
+  status,
+  context,
+  onDelete,
+}: {
+  readonly status: DaemonStatusReadResponse;
+  readonly context: SettingsPageContext;
+  readonly onDelete: () => void;
+}): ReactNode {
+  const directory = useContext(WindowAttentionContext)?.directory;
+  const [confirming, setConfirming] = useState<SessionId>();
+  const [pending, setPending] = useState(false);
+  const [refusal, setRefusal] = useState<Refusal>();
+  if (directory?.status !== "served") return null;
+  const damaged = directory.sessions.filter((row) => row.historyDamage !== undefined);
+  const missing = status.recovery.sessions.filter(
+    (session) =>
+      (session.state === "damaged" || session.state === "degraded") &&
+      !directory.sessions.some((row) => row.sessionId === session.sessionId),
+  );
+  if (damaged.length === 0 && missing.length === 0) return null;
+  async function remove(sessionId: SessionId): Promise<void> {
+    setPending(true);
+    setRefusal(undefined);
+    const reply = await callDaemon(context.bridge, "session.recovery.delete", { sessionId });
+    setPending(false);
+    setConfirming(undefined);
+    if (reply.status === "refused") setRefusal(reply.refusal);
+    else onDelete();
+  }
+  return (
+    <>
+      <h3 className="meridian-settings-page__section-head">Damaged sessions</h3>
+      <ul>
+        {damaged.map((row) => (
+          <li key={row.sessionId}>
+            <WireFigure value={sessionDisplayTitleOf(row).text} />
+          </li>
+        ))}
+        {missing.map(({ sessionId }) => (
+          <li key={sessionId}>
+            Damaged · <WireFigure value={sessionId} />
+            {confirming === sessionId ? (
+              <>
+                Delete this session, its history and any managed chat files permanently?
+                <button
+                  type="button"
+                  className="meridian-clickable-word"
+                  disabled={pending}
+                  onClick={() => setConfirming(undefined)}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : null}
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={pending}
+              onClick={(event) => {
+                if (event.detail > 1) return;
+                if (confirming === sessionId) void remove(sessionId);
+                else setConfirming(sessionId);
+              }}
+            >
+              Delete session
+            </button>
+          </li>
+        ))}
+      </ul>
+      {refusal === undefined ? null : <InlineRefusal {...refusal} />}
+    </>
   );
 }

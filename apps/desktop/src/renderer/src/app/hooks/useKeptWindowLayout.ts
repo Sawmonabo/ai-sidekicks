@@ -11,7 +11,8 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
-import { navigationRoute, workflowsRunId } from "#renderer/routing/readers.js";
+import { isViewRoute } from "#renderer/store/window/layout/views.js";
+import { navigationRoute, railDestinationFor, routeSessionId } from "#renderer/routing/readers.js";
 import { DEFAULT_ROUTE, formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWindowRestore } from "#renderer/services/window/hooks/useWindowRestore.js";
@@ -58,6 +59,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   );
   // Whether the kept layout follows the windows: once its read settled, or once restored.
   const [isLayoutKept, setLayoutKept] = useState(false);
+  const [didRestoreFail, setRestoreFailed] = useState(false);
 
   useEffect(() => {
     let isOpening = true;
@@ -71,19 +73,23 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       openAt(openWindows, windowUsedLast, parseRoute(launchHash), "address");
     }
     if (!isSafeStart) {
-      void readKeptWindows(uiStateStore).then((keptWindows) => {
-        if (!isOpening) {
-          return;
-        }
-        for (const keptWindow of keptWindows) {
-          if (keptWindow.windowId !== windowUsedLast) {
-            openAt(openWindows, keptWindow.windowId, keptWindow.route, "kept-layout");
-          } else if (launchHash === "") {
-            returnToKeptAddress(openWindows, keptWindow);
-          }
-        }
-        setLayoutKept(true);
-      });
+      void readKeptWindows(uiStateStore)
+        .then((keptWindows) => {
+          if (!isOpening) return;
+          restoreLayout(openWindows, windowStores, keptWindows, windowUsedLast, launchHash);
+          setLayoutKept(true);
+        })
+        .catch((failure: unknown) => {
+          if (!isOpening) return;
+          recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
+          windowStores.lastConsole()?.store.showToast({
+            title: "Couldn't reopen windows",
+            detail: "This view starts from its defaults",
+            ink: "settled",
+            leaving: { kind: "close" },
+          });
+          setRestoreFailed(true);
+        });
     }
     // The launch's address went to the window used last; the console document routes nothing.
     consoleDocument.defaultView?.history.replaceState(
@@ -96,34 +102,37 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
       stopPreparing();
       openWindows.closeAll();
     };
-  }, [openWindows, bridge, isSafeStart, uiStateStore, consoleDocument]);
+  }, [openWindows, bridge, isSafeStart, uiStateStore, consoleDocument, windowStores]);
 
   // A link that launched the app waits for the kept windows, so a run already open comes
   // forward and a late restore cannot replace the address requested by the person.
   useEffect(() => {
-    if (!isLayoutKept && !isSafeStart) {
+    if (!isLayoutKept && !isSafeStart && !didRestoreFail) {
       return undefined;
     }
     return bridge.window.subscribeToNavigationRequest((request) => {
-      const windows = windowStores
-        .list()
-        .filter(({ openWindow }) => isConsoleWindowId(openWindow.windowId));
-      const showing = windows.find(({ store }) =>
-        request.kind === "session"
-          ? store.activeSessionId === request.sessionId
-          : workflowsRunId(store.getState().route) === request.workflowRunId,
-      );
-      const destination = showing ?? windows[0];
-      if (destination === undefined) {
+      const destination = windowStores.lastConsole();
+      if (!destination) {
         openAt(openWindows, bridge.window.lastUsedWindowId, navigationRoute(request), "address");
         return;
       }
-      openWindows.open(destination.openWindow.windowId);
-      if (showing === undefined) {
-        destination.store.navigate(navigationRoute(request));
-      }
+      destination.store.navigate(navigationRoute(request), {
+        afterCommit: () => {
+          const route = navigationRoute(request);
+          const recipient = windowStores
+            .list()
+            .find(
+              ({ store, openWindow }) =>
+                isConsoleWindowId(openWindow.windowId) &&
+                (route.kind === "session"
+                  ? store.activeSessionId === route.sessionId
+                  : store.getState().route.kind === route.kind),
+            );
+          if (recipient) openWindows.open(recipient.openWindow.windowId);
+        },
+      });
     });
-  }, [bridge, isLayoutKept, isSafeStart, openWindows, windowStores]);
+  }, [bridge, isLayoutKept, isSafeStart, didRestoreFail, openWindows, windowStores]);
 
   // The kept layout follows the open windows and their addresses, dropping a closed window only
   // while another stays open, so the last window closed comes back on the next start.
@@ -131,20 +140,40 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     if (!isLayoutKept) {
       return undefined;
     }
-    const keep = (): void => {
-      const open = windowStores.list();
+    let queued = false;
+    let stopped = false;
+    const write = (): void => {
+      queued = false;
+      if (stopped) return;
+      const open = windowStores
+        .list()
+        .filter(({ openWindow }) => openWindow.windowId !== windowStores.drag?.floating);
       if (open.length > 0) {
         void keepWindows(
           uiStateStore,
-          open.map(({ openWindow, store }) => ({
-            windowId: openWindow.windowId,
-            route: store.getState().route,
-          })),
+          open.map(({ openWindow, store }) => {
+            const { route, layout, detachedPane } = store.getState();
+            return {
+              windowId: openWindow.windowId,
+              route,
+              ...(detachedPane ? { pane: detachedPane } : { layout }),
+            };
+          }),
         );
       }
     };
+    // A move can open a window and close the old one in the same turn.
+    const keep = (): void => {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(write);
+    };
     keep();
-    return windowStores.subscribe(keep);
+    const unsubscribe = windowStores.subscribe(keep);
+    return () => {
+      stopped = true;
+      unsubscribe();
+    };
   }, [isLayoutKept, uiStateStore, windowStores]);
 
   const reopenWindow = useCallback(
@@ -158,18 +187,15 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   const restoreWindows = useCallback(() => {
     readKeptWindows(uiStateStore)
       .then((keptWindows) => {
-        for (const keptWindow of keptWindows) {
-          openAt(openWindows, keptWindow.windowId, keptWindow.route, "kept-layout");
-        }
-        setLayoutKept(true);
-        return endSafeStart();
+        restoreLayout(openWindows, windowStores, keptWindows, bridge.window.lastUsedWindowId, "");
+        return endSafeStart().then(() => setLayoutKept(true));
       })
       // A read that failed leaves `Restore windows` offered, so it can be pressed again; either
       // failure goes to the diagnostic capture.
       .catch((failure: unknown) => {
         recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
       });
-  }, [openWindows, uiStateStore, endSafeStart]);
+  }, [openWindows, uiStateStore, endSafeStart, windowStores, bridge]);
 
   return { isRestoreOffered: isSafeStart && !isLayoutKept, restoreWindows };
 }
@@ -194,14 +220,66 @@ function openAt(
   });
 }
 
-/**
- * Move the open window `keptWindow` names to its kept address, while it still shows the sessions
- * list it opened on. Through the hash, which the window's route binding adopts.
- */
-function returnToKeptAddress(openWindows: OpenWindows, keptWindow: KeptWindow): void {
-  const opened = openWindows.list().find(({ windowId }) => windowId === keptWindow.windowId);
-  if (opened !== undefined && opened.window.location.hash === formatRoute(DEFAULT_ROUTE)) {
-    opened.window.location.hash = formatRoute(keptWindow.route);
+/** Restore once per destination. An explicit launch address wins over the kept focus. */
+function restoreLayout(
+  windows: OpenWindows,
+  stores: WindowStores,
+  kept: readonly KeptWindow[],
+  lastId: string,
+  launchHash: string,
+): void {
+  const first = stores.list().find(({ openWindow }) => openWindow.windowId === lastId);
+  const launch = parseRoute(launchHash);
+  const changed = first && first.store.getState().routeWriteCount > 0;
+  const sessions = new Set<string>();
+  const destinations = new Set<string>();
+  const retained = kept.some((item) => item.windowId === lastId);
+  if (first && (changed || (!retained && launchHash !== ""))) {
+    const { route, layout } = first.store.getState();
+    for (const view of layout.views) {
+      if (view.route.kind === "session") sessions.add(view.route.sessionId);
+    }
+    const destination = railDestinationFor(route);
+    if (destination) destinations.add(destination);
+  }
+  for (const item of kept) {
+    if (item.pane) {
+      if (item.route.kind === "session") {
+        stores.showPane(item.route.sessionId, item.pane, true, true);
+      }
+      continue;
+    }
+    if (item.windowId === lastId && (changed || !first)) continue;
+    const selected = item.layout?.views[item.layout.focused];
+    const views = (item.layout?.views ?? []).filter(({ route }) => {
+      const sessionId = routeSessionId(route);
+      if (!sessionId || sessions.has(sessionId)) return false;
+      sessions.add(sessionId);
+      return true;
+    });
+    const focused = selected ? Math.max(0, views.indexOf(selected)) : 0;
+    let route = item.route;
+    if (isViewRoute(route) || (route.kind === "sessions" && views.length > 0)) {
+      route = views[focused]?.route ?? DEFAULT_ROUTE;
+    }
+    const rail = railDestinationFor(route);
+    if (rail && rail !== "sessions") {
+      if (destinations.has(rail)) route = views[focused]?.route ?? DEFAULT_ROUTE;
+      destinations.add(rail);
+    }
+    openAt(windows, item.windowId, route, "kept-layout");
+    const restored = stores.list().find(({ openWindow }) => openWindow.windowId === item.windowId);
+    restored?.store.restoreViews({ views, focused }, route);
+  }
+  if (first && !changed) {
+    if (!retained && launchHash === "" && kept.length > 0 && stores.list().length > 1) {
+      windows.close(lastId);
+    }
+    const focus = kept[0]?.windowId;
+    if (launchHash === "" && focus && windows.list().some((item) => item.windowId === focus)) {
+      windows.open(focus);
+    }
+    if (launchHash !== "") first.store.replaceRoute(launch);
   }
 }
 

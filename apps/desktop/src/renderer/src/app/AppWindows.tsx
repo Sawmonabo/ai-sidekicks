@@ -16,10 +16,12 @@ import {
 } from "#renderer/components/Markdown/diagram/pictures.js";
 import { startDiagramWorker } from "#renderer/components/Markdown/diagram/worker/connection.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import { PictureReads, PictureReadsContext } from "#renderer/services/artifacts/picture-reads.js";
 import { pictureCacheByteCap } from "#renderer/lib/picture-cache-cap.js";
 import { providerSectionsFeedFor } from "#renderer/services/daemon/provider-sections.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type OpenWindows } from "#renderer/services/window/open-windows.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { DefinitionOrderContext, definitionOrder } from "#renderer/store/agents/definitions.js";
 import { DraftStore } from "#renderer/store/drafts.js";
@@ -91,6 +93,9 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
         },
       ),
   );
+  const [pictureReads] = useState(
+    () => new PictureReads((bytes) => diagramPictures.reservePicture(bytes)),
+  );
   useDiagramFaceWarm(diagramPictures, openWindows);
 
   const sessionStoreRegistry = useSessionStoreRegistry(entityProjectorRegistry, props.readSession);
@@ -128,14 +133,18 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     hasServiceAnswered ? providerSectionsFeedFor(bridge) : undefined,
   );
   const hasAppAnswered = hasServiceAnswered && providerSections.state.status !== "reading";
-  const windowStoreUsedLast = useCallback(() => windowStores.list()[0]?.store, [windowStores]);
+  const windowStoreUsedLast = useCallback(
+    () => windowStores.commandWindow()?.store,
+    [windowStores],
+  );
   useMarkdownWorkerWake(sessionStoreRegistry, windows);
   const documentUsedLast = useCallback(
-    (): Document | undefined => openWindows.list()[0]?.window.document,
-    [openWindows],
+    (): Document | undefined => windowStores.commandWindow()?.openWindow.window.document,
+    [windowStores],
   );
 
   useAppCommands({
+    windowStores,
     windowStoreUsedLast,
     documentUsedLast,
     keyboardMap: bridge.keyboardMap,
@@ -151,6 +160,26 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     windowStores,
     consoleDocument,
   });
+  useEffect(
+    () =>
+      bridge.window.subscribeToWindowAction(async (action) => {
+        try {
+          if (action === "flush") await pendingSaves.flush();
+          else if (action === "new") windowStores.newWindow();
+          else if (action === "close") windowStores.closeCurrent();
+          else {
+            const current = windowStores
+              .list()
+              .find(({ openWindow }) => openWindow.windowId === action.returnPane);
+            if (current) windowStores.returnPane(current);
+          }
+        } catch (failure) {
+          recordRejectedRequest("app/AppWindows", "window-action-failed", failure);
+          throw failure;
+        }
+      }),
+    [bridge, windowStores],
+  );
   useSafeStartToast(windows, isRestoreOffered, restoreWindows);
   useSettingsFileToasts(windows, bridge, appearance);
 
@@ -158,20 +187,23 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     <DefinitionOrderContext.Provider value={order}>
       <ProviderSectionsContext.Provider value={providerSections}>
         <DiagramPicturesContext.Provider value={diagramPictures}>
-          <BlockCopyRendererContext.Provider value={renderBlockCopy}>
-            {windows.map(({ openWindow, store }) => (
-              <AppWindow
-                key={openWindow.windowId}
-                openWindow={openWindow}
-                frameStore={store}
-                bridge={bridge}
-                appStores={appStores}
-                appearance={appearance}
-                appTitle={consoleDocument.title}
-                hasServiceAnswered={hasAppAnswered}
-              />
-            ))}
-          </BlockCopyRendererContext.Provider>
+          <PictureReadsContext value={pictureReads}>
+            <BlockCopyRendererContext.Provider value={renderBlockCopy}>
+              {windows.map(({ openWindow, store }) => (
+                <AppWindow
+                  key={openWindow.windowId}
+                  openWindow={openWindow}
+                  windows={windowStores}
+                  frameStore={store}
+                  bridge={bridge}
+                  appStores={appStores}
+                  appearance={appearance}
+                  appTitle={consoleDocument.title}
+                  hasServiceAnswered={hasAppAnswered}
+                />
+              ))}
+            </BlockCopyRendererContext.Provider>
+          </PictureReadsContext>
         </DiagramPicturesContext.Provider>
       </ProviderSectionsContext.Provider>
     </DefinitionOrderContext.Provider>

@@ -314,6 +314,7 @@ impl ImportedLead<'_> {
                 ImportedRow::Event(draft) => appends.push((*draft, SessionEventLinkage::default())),
                 ImportedRow::Prompt(message, occurred_at) => {
                     let sent = UserMessageSentPayload {
+                        attachments: Vec::new(),
                         mentions: Vec::new(),
                         session_id,
                         queue_item_id: None,

@@ -70,6 +70,7 @@ export type MessageReadBack = "reading-back" | "not-in-history";
 
 /** A link to a message as one render names it: the row it lands on and its reading back. */
 export interface MessageLink {
+  readonly isRestoring?: boolean;
   /** The drawn row the link lands on, or `undefined` while the window holds none. */
   readonly landingRowKey: string | undefined;
   /** How reading back toward a message the log lacks stands, or `undefined` when none is owed. */
@@ -124,6 +125,7 @@ export class ViewportLanding {
   #pendingLanding: { readonly rowKey: string; readonly caller: RowLandingCaller } | undefined;
   /** The row a link's message last landed on, so naming it again does not pull the reader back. */
   #messageRowKey: string | undefined;
+  #restoredRowKey: string | undefined;
   /** Whether following ended for a linked message still being read back. */
   #isReadingBackToMessage = false;
   #disposed = false;
@@ -146,6 +148,11 @@ export class ViewportLanding {
     this.#subscribeToRowWork = options.subscribeToRowWork;
     this.#rowReach = options.rowReach;
     this.#onLanding = options.onLanding;
+  }
+
+  /** A saved offset can be applied only once row preparation and the landing have both settled. */
+  public get hasSettled(): boolean {
+    return this.#waiting === undefined && !this.isPending;
   }
 
   /** Whether a landing waits for the render that holds its row. */
@@ -201,6 +208,7 @@ export class ViewportLanding {
     const { landingRowKey, readBack } = link;
     if (landingRowKey !== undefined && landingRowKey !== this.#messageRowKey) {
       this.#messageRowKey = landingRowKey;
+      this.#restoredRowKey = link.isRestoring ? landingRowKey : undefined;
       this.landOnRow(landingRowKey, "message-anchor");
     }
     if (readBack !== "reading-back") {
@@ -273,7 +281,7 @@ export class ViewportLanding {
     this.#virtualizerOptions.scrollFor(landing.caller, () => {
       virtualizer.scrollToIndex(index, { align: alignmentOf(landing.caller) });
     });
-    if (landing.caller === "message-anchor") {
+    if (landing.caller === "message-anchor" && landing.rowKey !== this.#restoredRowKey) {
       this.#focusLog();
     }
   }

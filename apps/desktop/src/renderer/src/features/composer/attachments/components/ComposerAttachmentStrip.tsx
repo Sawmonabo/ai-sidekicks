@@ -4,6 +4,13 @@
 // line per file that was not staged. Present only while something is staged, copying or refused,
 // so the composer carries no standing tray.
 
+import { useCallback, useState } from "react";
+import { createPortal } from "react-dom";
+import { refusalCause } from "#renderer/lib/code-words.js";
+import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { draftLineIn } from "../../draft-line/caret.js";
+import { PickedFileReader } from "./PickedFileReader.js";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
@@ -20,6 +27,7 @@ import { useLeadProviderName } from "#renderer/services/daemon/session/hooks/use
 import {
   stagingRefusalWords,
   type ComposerStaging,
+  type PendingCopy,
   type ComposerStagingSnapshot,
   type StagingRefusalLine,
 } from "../staging.js";
@@ -27,7 +35,8 @@ import {
 import "./ComposerAttachmentStrip.css";
 
 /** What the strip draws: the held draft's staged files and the staging beside them. */
-export interface ComposerAttachmentStripProps {
+export interface ComposerAttachmentStripProps extends Pick<ComposerProps, "bridge" | "frameStore"> {
+  readonly region: React.RefObject<HTMLElement | null>;
   readonly sessionStore?: SessionStore | undefined;
   readonly review?: ComposerProps | undefined;
   readonly files: readonly MessageAttachmentSummary[];
@@ -43,6 +52,43 @@ export function ComposerAttachmentStrip(
 ): React.JSX.Element | null {
   const clock = useClock();
   const { files, snapshot, staging, review } = props;
+  const openArtifact = useOpenArtifact(props.frameStore);
+  const [picked, setPicked] = useState<{ file: PendingCopy; column: Element }>();
+  const close = useCallback(() => setPicked(undefined), []);
+  const { region } = props;
+  const restoreFocus = useCallback(() => {
+    if (region.current) draftLineIn(region.current)?.focus({ preventScroll: true });
+  }, [region]);
+  const session = props.sessionStore;
+  function openFile(file: MessageAttachmentSummary): void {
+    if (session === undefined || file.fileName === undefined) return;
+    const { artifactId, fileName, mimeType } = file;
+    const editing = session.composerRequests.editSnapshot();
+    const sent = editing?.attachments.some((item) => item.artifactId === artifactId);
+    openArtifact({
+      sessionId: session.sessionId,
+      artifactId,
+      name: fileName,
+      mimeType,
+      restoreFocus,
+      cover:
+        !sent && mimeType.startsWith("image/")
+          ? (boxes, isOpen) =>
+              staging.cover(async () => {
+                const result = await callDaemon(props.bridge, "session.attachment.cover", {
+                  attachmentId: artifactId,
+                  boxes,
+                });
+                if (result.status === "refused") {
+                  const { code, reason, detail } = result.refusal;
+                  throw new Error(refusalCause(code, reason, detail));
+                }
+                staging.replaceFile(artifactId, result.value.attachment);
+                if (isOpen()) openFile(result.value.attachment);
+              })
+          : undefined,
+    });
+  }
   const held = useReviewNotes(review?.sessionStore, review?.bridge);
   if (
     held.notes.length === 0 &&
@@ -65,6 +111,7 @@ export function ComposerAttachmentStrip(
           <li key={file.artifactId}>
             <AttachmentChip
               name={attachmentName(file)}
+              open={file.fileName === undefined ? undefined : () => openFile(file)}
               markCount={file.fileName === undefined ? undefined : file.markCount}
               sizeBytes={file.sizeBytes}
               remove={() => {
@@ -86,6 +133,16 @@ export function ComposerAttachmentStrip(
           <li key={pending.clientStagingId}>
             <AttachmentChip
               name={pending.name}
+              open={
+                pending.copy === undefined
+                  ? () => {
+                      const column = region.current?.closest(
+                        ".meridian-session-screen__conversation",
+                      );
+                      if (column) setPicked({ file: pending, column });
+                    }
+                  : undefined
+              }
               sizeBytes={pending.sizeBytes}
               copying={pending.copy === undefined ? undefined : clock}
               remove={
@@ -97,6 +154,18 @@ export function ComposerAttachmentStrip(
           </li>
         ))}
       </ul>
+      {picked !== undefined &&
+        createPortal(
+          <PickedFileReader
+            bridge={props.bridge}
+            staging={staging}
+            file={picked.file}
+            close={close}
+            restoreFocus={restoreFocus}
+            replace={(file) => setPicked({ file, column: picked.column })}
+          />,
+          picked.column,
+        )}
       {snapshot.pickCount === undefined ? null : (
         <AnnouncedLine
           element="p"

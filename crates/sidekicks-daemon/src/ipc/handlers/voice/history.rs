@@ -203,6 +203,7 @@ impl CallLog for SpokenLog {
             } else {
                 SessionEventDraft::new(
                     UserMessageSentPayload {
+                        attachments: Vec::new(),
                         mentions: Vec::new(),
                         session_id,
                         actor: FreeFormText::new(self.device.as_str().to_owned())?,

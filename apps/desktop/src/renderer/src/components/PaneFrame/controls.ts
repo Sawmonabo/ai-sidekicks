@@ -16,6 +16,7 @@ import { type PaneOpener } from "#renderer/routing/panes/address.js";
 export interface PaneControls {
   /** Close this pane. Absent where the host cannot close panes. */
   readonly onClose?: () => void;
+  readonly window?: { readonly label: string; readonly toggle: () => void };
   /** Opens another pane in this pane's pane layout; absent where the host opens no panes. */
   readonly openPane?: PaneOpener;
   /**

@@ -4,8 +4,10 @@ import { ChainQuestion } from "./page/components/ChainQuestion.js";
 import { StepForm } from "./page/step/components/StepForm.js";
 
 import { useCallback, useMemo } from "react";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { WorkflowSessionProps } from "#renderer/registries/workflows.js";
+import type { WorkflowRunListResponse } from "@ai-sidekicks/contracts/workflow/run/list";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
+import type { WorkflowSessionProps, WorkflowRunScope } from "#renderer/registries/workflows.js";
 import type { WorkflowMessage } from "#renderer/store/session/entities/vocabulary.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
@@ -19,7 +21,12 @@ import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { parseInstant } from "#renderer/lib/instant.js";
-import { formatUnitDuration } from "#renderer/lib/wire/figures.js";
+import {
+  formatCount,
+  formatRelativeTime,
+  formatUnitDuration,
+  formatZonedDateTime,
+} from "#renderer/lib/wire/figures.js";
 import { workflowRunsRoute } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -44,8 +51,9 @@ export function RunActivity(props: WorkflowSessionProps): React.JSX.Element {
   if ("question" in props) return <WorkflowQuestion {...props.question} />;
   const { activity, frameStore } = props;
   const openRun = (id: string): void => frameStore.navigate(workflowRunsRoute(id));
-  if (activity.kind === "history") {
-    return <SessionRuns key={activity.sessionId} sessionId={activity.sessionId} onOpen={openRun} />;
+  if (activity.kind === "history" || activity.kind === "inspector") {
+    const key = activity.kind === "history" ? activity.sessionId : activity.workspaceId;
+    return <SessionRuns key={key} activity={activity} onOpen={openRun} />;
   }
   const runId =
     activity.kind === "progress" ? activity.start.workflowRunId : activity.posted.workflowRunId;
@@ -190,10 +198,10 @@ function RunProgress({
 }
 
 function SessionRuns({
-  sessionId,
+  activity,
   onOpen,
 }: {
-  readonly sessionId: SessionId;
+  readonly activity: WorkflowRunScope;
   readonly onOpen: (id: string) => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
@@ -206,12 +214,19 @@ function SessionRuns({
     listAsk,
     listState: state,
     loadEarlier,
-  } = useRunList(sources, NO_RUN_FILTERS, sessionId);
+  } = useRunList(
+    sources,
+    NO_RUN_FILTERS,
+    activity.kind === "history"
+      ? { sessionId: activity.sessionId }
+      : { workspaceId: activity.workspaceId },
+  );
+  const compact = activity.kind === "inspector";
   const answer = state.kind === "loaded" ? state.value : undefined;
   const nowMs = useRunTimesNow({
     drawn: [state],
-    isTicking: answer?.response.runs.some((run) => isGoing(run.status)) ?? false,
-    namesDays: true,
+    isTicking: !compact && (answer?.response.runs.some((run) => isGoing(run.status)) ?? false),
+    namesDays: !compact,
     isPartOfDayShown: false,
   });
   const refresh = (): void => {
@@ -229,6 +244,29 @@ function SessionRuns({
     );
   if (answer === undefined)
     return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
+  const older = (
+    <OlderRuns
+      answer={answer}
+      isLoading={answer.ask.pageCount < listAsk.pageCount}
+      onLoadEarlier={loadEarlier}
+      onRetry={refresh}
+    />
+  );
+  if (compact) {
+    return (
+      <section aria-label="Runs here">
+        <h3>
+          Runs here
+          {answer.response.totalCount > 0 ? " · " + formatCount(answer.response.totalCount) : null}
+        </h3>
+        {feedState.kind === "failed" ? (
+          <WorkflowRefusal action="follow runs" refusal={feedState.refusal} />
+        ) : null}
+        <RunsHere response={answer.response} onOpen={onOpen} />
+        {older}
+      </section>
+    );
+  }
   return (
     <section className="meridian-workflow-history" aria-label="Workflow runs">
       {feedState.kind === "failed" ? (
@@ -257,12 +295,46 @@ function SessionRuns({
           )}
         </article>
       ))}
-      <OlderRuns
-        answer={answer}
-        isLoading={answer.ask.pageCount < listAsk.pageCount}
-        onLoadEarlier={loadEarlier}
-        onRetry={refresh}
-      />
+      {older}
     </section>
+  );
+}
+
+function RunsHere({
+  response,
+  onOpen,
+}: {
+  readonly response: WorkflowRunListResponse;
+  readonly onOpen: (id: string) => void;
+}): React.JSX.Element {
+  const clock = useClock();
+  const locale = useClockLocale();
+  const now = useRelativeTimesNow(
+    clock,
+    response.runs.map((run) => run.startedAt),
+  );
+  if (response.runs.length === 0) return <span>No runs yet.</span>;
+  return (
+    <ul className="meridian-workflow-history__links">
+      {response.runs.map((run) => (
+        <li key={run.workflowRunId}>
+          <button
+            className="meridian-workflow-history__link"
+            type="button"
+            onClick={() => onOpen(run.workflowRunId)}
+          >
+            <HoverLabel text={run.definitionName} textRole="visible-text">
+              <span>{run.definitionName}</span>
+            </HoverLabel>
+            {" · "}
+            <WireFigure
+              value={formatRelativeTime(run.startedAt, now, locale)}
+              hoverLabel={formatZonedDateTime(run.startedAt, locale)}
+            />
+            {isGoing(run.status) ? " · running" : null}
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }

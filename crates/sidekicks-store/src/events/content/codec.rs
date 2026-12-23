@@ -413,7 +413,7 @@ pub fn out_of_memory_read_failure() -> rusqlite::Error {
 
 /// The columns a reader selects to find the body of the row aliased `alias` without loading it:
 /// its rowid, the encoding and the length its payload states.
-pub(crate) fn stored_body_place_sql(alias: &str) -> String {
+pub fn stored_body_place_sql(alias: &str) -> String {
     format!(
         "{alias}.rowid, {}, {}",
         stored_body_encoding_sql(alias),

@@ -288,7 +288,6 @@ function startApplication(): void {
       appDiagnosticRelay,
       operatingSystem,
     });
-    openWindows.installLifecycle(app);
     // macOS hands the link that launched the app to `open-url` before ready; a second launch can
     // arrive while the app starts.
     installAppLinkHandler({ app, windows: openWindows, log, openConsole });
@@ -515,10 +514,6 @@ function startApplication(): void {
           },
         });
       };
-      if (!isBannerOnly || fixtureLaunch !== undefined) {
-        openConsole();
-      }
-
       // A fixture launch uses the fixture bridge. A live launch connects to the service and
       // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and
       // leaves the service, runs and shells running.
@@ -529,7 +524,13 @@ function startApplication(): void {
           app,
           async () => {
             try {
-              await previewPages.carry();
+              const pending = await Promise.allSettled([
+                previewPages.carry(),
+                openWindows.flushRenderer(),
+              ]);
+              for (const result of pending) {
+                if (result.status === "rejected") throw result.reason;
+              }
             } finally {
               await supervisor.flushAtQuit();
             }
@@ -543,6 +544,10 @@ function startApplication(): void {
           },
         );
       }
+
+      // A held quit must leave the renderer alive until the flush answers.
+      openWindows.installLifecycle(app);
+      if (!isBannerOnly || fixtureLaunch !== undefined) openConsole();
 
       // The GC probe registers its own listener and defers itself, so nothing scheduled here
       // closes over the window it measures.

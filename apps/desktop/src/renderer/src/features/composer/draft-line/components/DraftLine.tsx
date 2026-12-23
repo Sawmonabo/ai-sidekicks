@@ -3,6 +3,7 @@
 // return to the session finds the text where it was left. Enter makes no newline here; sending,
 // by Enter or by the press, is `SendButton.tsx`'s.
 
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { wakeMarkdownWorker } from "#renderer/components/Markdown/worker/wake.js";
 import { useVoiceControls, type SpeechLine } from "../../voice/hooks/useVoiceControls.js";
@@ -104,23 +105,32 @@ export function MessageLine(
 
   // Lets a view elsewhere in the window ask for the caret. The ask carries nothing, and one
   // arriving while no composer is mounted reaches nobody.
+  const { isCommandTarget, isFocused } = useSessionViews();
   const lineRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(
     () =>
-      subscribeToComposerFocus(() => {
-        lineRef.current?.focus();
-      }),
-    [],
+      isCommandTarget
+        ? subscribeToComposerFocus(() => {
+            lineRef.current?.focus();
+          })
+        : undefined,
+    [isCommandTarget],
   );
   // Entering the session puts the caret here, once: a session come back to has claimed it already.
   // Claimed at mount only, so a store handed to a line already drawn never pulls the caret
   // mid-session, and taken only while no field outside the composer takes typing, so a line
   // mounted again after its first mount failed leaves the caret with the shell that has it.
+  const wasFocused = useRef(isFocused);
   const entryCaretAtMount = useRef(props.sessionStore?.entryCaret);
   const rowRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const row = rowRef.current;
-    if (entryCaretAtMount.current?.claim() !== false && row !== null && isCaretFreeFor(row)) {
+    if (
+      wasFocused.current &&
+      entryCaretAtMount.current?.claim() !== false &&
+      row !== null &&
+      isCaretFreeFor(row)
+    ) {
       lineRef.current?.focus();
     }
   }, []);

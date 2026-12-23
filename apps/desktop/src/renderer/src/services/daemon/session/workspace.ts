@@ -1,8 +1,16 @@
 // Session panes and folder recovery share the same choice of a ready workspace.
 
+import type { WorkingTreeChange } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { WorkspaceListEntry } from "@ai-sidekicks/contracts/repo/workspace";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { WORKING_FOLDER_STREAM } from "#shared/daemon/streams.js";
+import type { Unsubscribe } from "#shared/preload-api.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
+import { SharedFeed } from "#renderer/store/shared-feed.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { type PaneAddressOf } from "#renderer/routing/panes/address.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 import { callDaemon, type DaemonCallOptions, type DaemonReply } from "../reply.js";
@@ -55,6 +63,16 @@ export async function readSessionFolders(
   return { status: "served", value: folders };
 }
 
+/** Prefer a ready workspace while a session is moving between folders. */
+export function pickWorkspace(
+  workspaces: readonly WorkspaceListEntry[],
+): WorkspaceListEntry | undefined {
+  return (
+    workspaces.find((candidate) => candidate.state === "ready") ??
+    workspaces.find((candidate) => candidate.state !== "archived")
+  );
+}
+
 async function readWorkspaceEntries(
   bridge: PlatformBridge,
   sessionId: string,
@@ -69,9 +87,34 @@ async function readWorkspaceEntries(
   return reply.status === "refused" ? reply : { status: "served", value: reply.value.workspaces };
 }
 
-function pickWorkspace(workspaces: readonly WorkspaceListEntry[]): WorkspaceListEntry | undefined {
-  return (
-    workspaces.find((candidate) => candidate.state === "ready") ??
-    workspaces.find((candidate) => candidate.state !== "archived")
+type FolderNotice = { readonly change: WorkingTreeChange | undefined };
+const FOLDER_NOTICES = new HeldValueKey<SharedFeed<FolderNotice, FolderNotice | undefined>>();
+
+/** Share one folder watch across the header, Review and Inspector. Reopening implies a refresh. */
+export function watchWorkingFolder(
+  bridge: PlatformBridge,
+  session: SessionStore,
+  sessionId: SessionId,
+  clock: Clock,
+  notify: (change: WorkingTreeChange | undefined) => void,
+): Unsubscribe {
+  const feed = session.heldValues.valueOf(
+    FOLDER_NOTICES,
+    () =>
+      new SharedFeed<FolderNotice, FolderNotice | undefined>(
+        (receive) =>
+          openReopeningSubscription<WorkingTreeChange>({
+            signal: bridge.transportReconnect,
+            subject: WORKING_FOLDER_STREAM,
+            clock,
+            firstOpenFailure: "refuseAndRetry",
+            open: (deliver, ended) =>
+              bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended),
+            onFrame: (change) => receive({ change }),
+            onReopened: () => receive({ change: undefined }),
+          }),
+        { initial: undefined, open: () => (_previous, frame) => frame },
+      ),
   );
+  return feed.watch(() => notify(feed.state?.change));
 }

@@ -29,6 +29,7 @@ export function pcMainOperatingSystem(
     titleBar: { titleBarStyle: "default" },
     keepsRunningWithNoWindow: false,
     applicationMenu: {
+      fileMenuEnd: [{ type: "separator" }, { role: "quit" }],
       // Chrome's console keys, as Ctrl+Shift+I is the inspector's while the terminal has focus.
       developerToolsAccelerator: "Control+Shift+J",
       aboutPanelOptions: (_version, location) => ({

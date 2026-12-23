@@ -9,8 +9,9 @@ import {
   BRIDGE_CHANNELS,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
+  WINDOW_ACTION_CHANNEL,
 } from "#shared/bridge-channels.js";
-import type { NavigationRequest, PreloadApi } from "#shared/preload-api.js";
+import type { NavigationRequest, PreloadApi, WindowAction } from "#shared/preload-api.js";
 import { MainPushes } from "./main-pushes.js";
 import { NavigationRequests } from "./navigation-requests.js";
 import type { PreloadIpc } from "./ipc.js";
@@ -23,6 +24,22 @@ export function createWindowBridge(
   ipc: Pick<PreloadIpc, "invoke" | "on">,
   lastUsedWindowId: string,
 ): PreloadApi["window"] {
+  let handle: ((action: WindowAction) => Promise<void>) | undefined;
+  ipc.on(WINDOW_ACTION_CHANNEL, (event, action) => {
+    const answer = (event as Electron.IpcRendererEvent).ports[0];
+    const finished = (saved: boolean): void => {
+      answer?.postMessage(saved);
+      answer?.close();
+    };
+    if (!handle) {
+      finished(false);
+      return;
+    }
+    void handle(action as WindowAction).then(
+      () => finished(true),
+      () => finished(false),
+    );
+  });
   const appearance = new MainPushes<PaintedAppearance>();
   ipc.on(APPEARANCE_VALUE_CHANNEL, (_event, painted) => {
     appearance.deliver(painted as PaintedAppearance);
@@ -51,6 +68,10 @@ export function createWindowBridge(
     setMinimumSize: async (windowId, size): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.setMinimumSize, { windowId, size });
     },
+    trackViewDrag: async (request) =>
+      (await ipc.invoke(BRIDGE_CHANNELS.trackViewDrag, request)) as Awaited<
+        ReturnType<PreloadApi["window"]["trackViewDrag"]>
+      >,
     bringForward: async (windowId): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.bringWindowForward, windowId);
     },
@@ -62,6 +83,12 @@ export function createWindowBridge(
     },
     endSafeStart: async (): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.endSafeStart);
+    },
+    subscribeToWindowAction: (handler) => {
+      handle = handler;
+      return () => {
+        if (handler === handle) handle = undefined;
+      };
     },
     subscribeToReopenRequest: (handler) => reopenRequests.subscribe(handler),
     subscribeToNavigationRequest: (handler) => navigationRequests.subscribe(handler),

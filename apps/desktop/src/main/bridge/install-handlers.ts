@@ -262,7 +262,8 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     },
     [BRIDGE_CHANNELS.getDroppedFileRef]: (event, droppedPath) =>
       refForDroppedFile(filePathRefs, event.sender, droppedPath),
-    [BRIDGE_CHANNELS.savePastedImage]: (event, bytes) => pastedImages.save(event.sender, bytes),
+    [BRIDGE_CHANNELS.savePastedImage]: (event, bytes, previous) =>
+      pastedImages.save(event.sender, bytes, previous),
     [BRIDGE_CHANNELS.openExternal]: (_event, url) => {
       if (typeof url !== "string") {
         throw new TypeError("An outside address is a string.");

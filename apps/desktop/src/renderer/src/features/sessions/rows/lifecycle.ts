@@ -1,0 +1,23 @@
+import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
+
+/** Rows kept apart from live sessions, including an interrupted deletion. */
+export function isRetiredSession(row: SessionListEntry): boolean {
+  return row.state === "archived" || row.state === "closed" || row.state === "purgeRequested";
+}
+
+/** A retired session or one awaiting a recovery decision opens read-only. */
+export function canEditSession(row: SessionListEntry): boolean {
+  return !isRetiredSession(row) && row.historyDamage === undefined;
+}
+
+/** Permanent deletion is a recovery action, including after an unfinished create was closed. */
+export function canDeleteSession(row: SessionListEntry): boolean {
+  return row.historyDamage !== undefined || row.isCreateUnfinished === true;
+}
+
+/** Name the files the service will remove before a person confirms deletion. */
+export function sessionDeletionQuestion(row: SessionListEntry): string {
+  return row.shape === "chat"
+    ? "Delete this session and its history permanently? This also deletes unshared chat files."
+    : "Delete this session and its history permanently? The project files stay on disk.";
+}

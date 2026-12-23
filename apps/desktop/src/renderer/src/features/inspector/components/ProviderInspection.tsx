@@ -1,11 +1,9 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import {
-  inspectorRequests,
-  type InspectorSection,
-} from "#renderer/services/daemon/session/inspector.js";
+import type { InspectorSection } from "#renderer/services/daemon/session/inspector.js";
+import { useInspectorHeading } from "../hooks/useInspectorHeading.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -21,9 +19,11 @@ import "./ProviderInspection.css";
 export function ProviderInspection({
   session,
   frameStore,
+  isWorking,
 }: {
   readonly session: SessionStore;
   readonly frameStore: WindowStore;
+  readonly isWorking: boolean;
 }): React.JSX.Element | null {
   const bridge = usePlatformBridge();
   const isWorkflow = useSessionStore(session, (state) => state.workflowDefinitionId !== undefined);
@@ -38,7 +38,12 @@ export function ProviderInspection({
           load={(signal) => callDaemon(bridge, "session.memory.read", id, { signal })}
         >
           {({ value, fileRefs }) => (
-            <MemorySection session={session} memory={value} fileRefs={fileRefs} />
+            <MemorySection
+              session={session}
+              memory={value}
+              fileRefs={fileRefs}
+              isWorking={isWorking}
+            />
           )}
         </SectionRead>
       </Section>
@@ -75,19 +80,7 @@ interface SectionProps {
 
 function Section({ section, label, session, children }: SectionProps): React.JSX.Element {
   const [open, setOpen] = useState(false);
-  const heading = useRef<HTMLButtonElement>(null);
-  const requests = inspectorRequests(session);
-  useLayoutEffect(() => {
-    const show = (target: InspectorSection): void => {
-      if (target !== section) return;
-      requests.pending = undefined;
-      setOpen(true);
-      heading.current?.focus();
-      heading.current?.scrollIntoView?.({ block: "nearest" });
-    };
-    if (requests.pending !== undefined) show(requests.pending);
-    return requests.opened.subscribe(show);
-  }, [section, requests]);
+  const heading = useInspectorHeading<HTMLButtonElement>(session, section, setOpen);
   return (
     <section className="meridian-inspection">
       <button

@@ -131,10 +131,7 @@ async function settleSessionStart(
   recheckDirectory();
   // Reserve the first position before the new screen can accept another message.
   promote(store);
-  const { route } = frameStore.getState();
-  if (route.kind === "draft" && route.draftId === draft.draftId) {
-    frameStore.replaceRoute({ kind: "session", sessionId });
-  }
+  frameStore.promoteDraft(draft.draftId, sessionId);
 
   if (draft.isClone) {
     if (attached?.status === "refused") {

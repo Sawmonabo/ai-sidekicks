@@ -235,6 +235,15 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     FROM workflow_runs AS run
     JOIN workflow_versions AS version ON version.id = run.workflow_version_id
     WHERE (@session_id IS NULL OR run.session_id = @session_id)
+      AND (@workspace_id IS NULL OR EXISTS (
+        SELECT 1 FROM run_execution_contexts AS context
+        JOIN workspaces AS source ON source.id = context.workspace_id
+        JOIN repo_mounts AS source_mount ON source_mount.id = source.repo_mount_id
+        JOIN workspaces AS target ON target.id = @workspace_id
+        JOIN repo_mounts AS target_mount ON target_mount.id = target.repo_mount_id
+        WHERE context.run_id = run.id AND context.execution_root = target.fs_root
+          AND source_mount.place IS target_mount.place
+      ))
       AND (@statuses_json IS NULL
            OR run.status IN (SELECT value FROM json_each(@statuses_json)))
       AND (@trigger_kinds_json IS NULL
@@ -568,6 +577,7 @@ impl<'connection> WorkflowRunStore<'connection> {
         let mut statement = self.reader.prepare_cached(&LIST_RUNS_SQL)?;
         let mut rows = statement.query(named_params! {
             "@session_id": request.session_id.map(|id| id.text()).as_ref().map(UuidText::as_str),
+            "@workspace_id": request.workspace_id.map(|id| id.text()).as_ref().map(UuidText::as_str),
             "@statuses_json": statuses_json,
             "@trigger_kinds_json": trigger_kinds_json,
             "@started_after": started_after.as_ref().map(WireInstant::as_str),

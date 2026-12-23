@@ -3,6 +3,7 @@
 // The registry decides which mount owns the rows. The hook releases only its own claim.
 // A chord is a window-wide claim that panes would race for, so the palette is the keyboard path.
 
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useEffect } from "react";
 
 import { commandContributionRegistry } from "../contributions.js";
@@ -17,9 +18,13 @@ const NO_KEY_BINDINGS: readonly [] = Object.freeze([]);
  * and makes the keyboard map read again.
  */
 export function useRegisterCommands(owner: string, commands: readonly CommandDefinition[]): void {
+  const { isCommandTarget } = useSessionViews();
   useEffect(
     // The release withdraws this contribution alone; see `CommandContributionRelease`.
-    () => commandContributionRegistry.contribute({ owner, commands, keyBindings: NO_KEY_BINDINGS }),
-    [owner, commands],
+    () =>
+      isCommandTarget
+        ? commandContributionRegistry.contribute({ owner, commands, keyBindings: NO_KEY_BINDINGS })
+        : undefined,
+    [owner, commands, isCommandTarget],
   );
 }

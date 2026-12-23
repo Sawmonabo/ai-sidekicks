@@ -42,6 +42,7 @@ function requestedUnobtrusiveWindows(
 
 /** The kept state a window is revealed into, beyond its rectangle. */
 export interface RevealState {
+  readonly isInactive?: boolean;
   readonly isMaximized: boolean;
   readonly isFullScreen: boolean;
 }
@@ -69,6 +70,10 @@ export function revealWindow(
       baseWindow.showInactive();
       return;
     }
+  }
+  if (state.isInactive) {
+    baseWindow.showInactive();
+    return;
   }
   baseWindow.show();
   if (state.isFullScreen) {

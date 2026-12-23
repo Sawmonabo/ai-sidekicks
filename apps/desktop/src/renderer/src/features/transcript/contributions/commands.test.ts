@@ -23,6 +23,7 @@ beforeEach(() => publishCommandWindow(() => document));
 function recordingActs(fired: string[]): TranscriptActs {
   return {
     openFind: () => fired.push("openFind"),
+    closeFind: () => fired.push("closeFind"),
     stepFindNext: () => fired.push("stepFindNext"),
     stepFindPrevious: () => fired.push("stepFindPrevious"),
     jumpToLatest: () => fired.push("jumpToLatest"),
@@ -43,6 +44,7 @@ describe("transcript commands — the rows themselves", () => {
   it("runs exactly its own act, and only when run", () => {
     const expectations: readonly (readonly [string, string])[] = [
       ["transcript.find", "openFind"],
+      ["transcript.closeFind", "closeFind"],
       ["transcript.findNext", "stepFindNext"],
       ["transcript.findPrevious", "stepFindPrevious"],
       ["transcript.scrollToTail", "jumpToLatest"],

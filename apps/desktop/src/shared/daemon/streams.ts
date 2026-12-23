@@ -89,6 +89,10 @@ export const CHANGE_REQUEST_STREAM: Subscription<"git.changeRequest.subscribe"> 
 export const REVIEW_NOTE_STREAM: Subscription<"session.reviewNote.subscribe"> =
   "session.reviewNote.subscribe";
 
+/** The ranked sessions linked to the open session. */
+export const RELATED_SESSION_STREAM: Subscription<"session.relatedSession.subscribe"> =
+  "session.relatedSession.subscribe";
+
 /** A checkout changed under a session. */
 export const WORKING_FOLDER_STREAM: Subscription<"session.workingFolder.subscribe"> =
   "session.workingFolder.subscribe";
@@ -114,6 +118,10 @@ export const AGENT_LIST_STREAM: Subscription<"agent.subscribe"> = "agent.subscri
 /** The subscription name for one shell's output: its scrollback window, then what it writes. */
 export const TERMINAL_OUTPUT_STREAM: Subscription<"terminal.output.subscribe"> =
   "terminal.output.subscribe";
+
+/** One draft pick before the session exists, discarded when the stream closes. */
+export const SESSION_ATTACHMENT_PREVIEW_STREAM: Subscription<"session.attachment.preview"> =
+  "session.attachment.preview";
 
 /** The subscription name for a session's unsent draft: the draft held now, then each change. */
 export const SESSION_DRAFT_STREAM: Subscription<"session.draft.subscribe"> =
@@ -192,6 +200,7 @@ export type DaemonStream =
   | typeof SESSION_LIST_STREAM
   | typeof ATTENTION_STREAM
   | typeof PROJECT_LIST_STREAM
+  | typeof RELATED_SESSION_STREAM
   | typeof WORKING_FOLDER_STREAM
   | typeof GIT_ACTION_STREAM
   | typeof CHANGE_REQUEST_STREAM
@@ -204,6 +213,7 @@ export type DaemonStream =
   | typeof AGENT_DEFINITION_STREAM
   | typeof AGENT_LIST_STREAM
   | typeof SESSION_DRAFT_STREAM
+  | typeof SESSION_ATTACHMENT_PREVIEW_STREAM
   | typeof SESSION_PROVIDER_COMMAND_STREAM
   | typeof SESSION_MCP_SERVER_STREAM
   | typeof SESSION_CONTEXT_STREAM

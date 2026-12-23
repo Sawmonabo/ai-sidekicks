@@ -33,6 +33,7 @@ pub(crate) struct HitLine {
 pub(crate) struct HitLineReader<'connection> {
     rows: IndexRowReader<'connection>,
     line_max_length: usize,
+    include_transcript_only: bool,
 }
 
 // One list of hit keys being read: the place of its next unread key and the lines read so far.
@@ -44,10 +45,15 @@ struct KeyListRead<'keys> {
 
 impl<'connection> HitLineReader<'connection> {
     /// A reader of `rows` whose lines show at most `line_max_length` code points.
-    pub(crate) fn new(rows: IndexRowReader<'connection>, line_max_length: usize) -> Self {
+    pub(crate) fn new(
+        rows: IndexRowReader<'connection>,
+        line_max_length: usize,
+        include_transcript_only: bool,
+    ) -> Self {
         Self {
             rows,
             line_max_length,
+            include_transcript_only,
         }
     }
 
@@ -125,7 +131,10 @@ impl<'connection> HitLineReader<'connection> {
                             }
                             continue;
                         }
-                        Some(SourceRowRead::Whole(row)) if damaged_keys.contains(&row.key) => {
+                        Some(SourceRowRead::Whole(row))
+                            if damaged_keys.contains(&row.key)
+                                || (row.transcript_only && !self.include_transcript_only) =>
+                        {
                             continue;
                         }
                         Some(SourceRowRead::Whole(row)) => row,

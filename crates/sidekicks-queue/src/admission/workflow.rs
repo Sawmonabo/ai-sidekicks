@@ -242,7 +242,7 @@ impl AgentStepRunner for RunQueue {
                     item,
                     route: SendRoute::NewRun { queued },
                     retries: None,
-                    attachment_kinds: Vec::new(),
+                    attachments: Vec::new(),
                 })
                 .await?;
             let turn = WorkflowTurn {

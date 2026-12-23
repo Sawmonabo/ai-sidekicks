@@ -4,6 +4,7 @@
 // under the session navigated to meanwhile. Retirement flushes the pending snapshot, then drops
 // later requests.
 
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { type SubjectScopedDisposal } from "#renderer/lib/subject-scoped/disposal.js";
 
 /**
@@ -93,14 +94,17 @@ export class CoalescingLayoutWriter<TRecord extends PersistedLayoutRecord> {
     this.#pending = undefined;
     this.#inFlight = true;
     this.#writeCount += 1;
-    void this.#write(partition, snapshot)
-      .catch((error: unknown) => {
-        this.#onFailed(error, partition);
-      })
-      .finally(() => {
-        this.#inFlight = false;
-        this.#pump();
-      });
+    void pendingSaves.writing(
+      this.#write(partition, snapshot)
+        .catch((error: unknown) => {
+          this.#onFailed(error, partition);
+        })
+        .finally(() => {
+          this.#inFlight = false;
+          this.#pump();
+        }),
+      partition,
+    );
   }
 }
 

@@ -115,7 +115,7 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [STDIO_SERVER_MODE] => run_stdio_server(),
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
         [ENVIRONMENT_MODE, marker] => run_environment_mode(marker),
-        [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(),
+        [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(table_descriptor_lookup()),
         [INGEST_MODE, step, length] => run_ingest_worker(step, length),
         [CRASH_MONITOR_MODE, ..] => run_crash_monitor(&arguments[1..]),
         [first, second, ..] if [*first, *second] == DATABASE_COPY_MODE => run_database_copy(),

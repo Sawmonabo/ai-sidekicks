@@ -13,12 +13,15 @@ import { callDaemon, type DaemonReply } from "../reply.js";
 /** The provider answers these sections only when they open. */
 export type InspectorSection = "memory" | "hooks" | "rules";
 
-class InspectorRequests {
-  readonly opened: Emitter<InspectorSection> = new Emitter<InspectorSection>("inspector section");
-  readonly changed: Emitter<void> = new Emitter<void>("auto memory");
-  pending: InspectorSection | undefined;
+/** Sections that can receive focus when the composer opens the Inspector. */
+export type InspectorDestination = InspectorSection | "usage" | "context" | "status";
 
-  public open(section: InspectorSection): void {
+class InspectorRequests {
+  readonly opened = new Emitter<InspectorDestination>("inspector section");
+  readonly changed: Emitter<void> = new Emitter<void>("auto memory");
+  pending: InspectorDestination | undefined;
+
+  public open(section: InspectorDestination): void {
     if (this.opened.hasSinks) this.opened.emit(section);
     else this.pending = section;
   }

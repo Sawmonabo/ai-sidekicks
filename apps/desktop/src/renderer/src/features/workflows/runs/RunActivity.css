@@ -28,3 +28,34 @@
 .meridian-workflow-history .meridian-workflow-activity + .meridian-workflow-activity {
   border-block-start: 1px solid var(--meridian-edge);
 }
+
+.meridian-workflow-history__links {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.meridian-workflow-history__link {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-1);
+  max-inline-size: 100%;
+  padding: var(--meridian-space-1) 0;
+  border: 0;
+  border-radius: var(--meridian-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.meridian-workflow-history__link:hover {
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-workflow-history__link > span:first-child {
+  min-inline-size: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}

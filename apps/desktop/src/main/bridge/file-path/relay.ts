@@ -81,6 +81,10 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
   [WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.submit"].method, FORM_FOLDERS],
   [WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.draft.update"].method, FORM_FOLDERS],
   // A staged file: picked, dropped or pasted into the composer.
+  [
+    SESSION_DRAFT_METHOD_DESCRIPTORS["session.attachment.preview"].method,
+    [{ location: ["path"], purpose: "attach" }],
+  ],
   [ATTACHMENT_ADD_METHOD, [{ location: ["items", "*", "path"], purpose: "attach" }]],
   [REPO_METHOD_DESCRIPTORS["repoMount.attach"].method, MOUNT_FOLDER],
   [REPO_METHOD_DESCRIPTORS["repoMount.move"].method, MOUNT_FOLDER],
@@ -112,6 +116,7 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
 const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new Map([
   [CLONE_PREVIEW, [["folder"]]],
   [MOUNT_READ, [["canonicalRoot"]]],
+  [REPO_METHOD_DESCRIPTORS["workspace.list"].method, [["workspaces", "*", "fsRoot"]]],
   [DIFF_READ, [["files", "*", "openPath"]]],
   [
     PROVIDER_METHOD_DESCRIPTORS["provider.standingRule.list"].method,

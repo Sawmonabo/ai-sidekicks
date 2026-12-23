@@ -1,7 +1,6 @@
 //! `transcript.search`: one session's hits from the search index, over every row the session holds
-//! whether or not a screen has loaded it. Hits come newest first, one per row, and the match count
-//! covers every match in the session, counted as the lines are marked, so a find box's count speaks
-//! for all of it. A hit's line is read from the database by its key and marked on its text there;
+//! whether or not a screen has loaded it. Each row counts once within the requested bounds.
+//! A hit's line is read from the database by its key and marked on its text there;
 //! a row gone since the index saw it is passed over, and so is a key whose rowid a later row may
 //! have taken since, which the rowid floor log names until the index has caught up.
 
@@ -16,8 +15,8 @@ use sidekicks_contracts::transcript::limits::{
     TRANSCRIPT_READ_LIMIT_MAX, TRANSCRIPT_SEARCH_TEXT_MAX_LEN,
 };
 use sidekicks_contracts::transcript::search::{
-    TranscriptSearchContinuing, TranscriptSearchHit, TranscriptSearchRequest,
-    TranscriptSearchResponse, TranscriptSearchTerminal,
+    TranscriptSearchContinuing, TranscriptSearchHit, TranscriptSearchOrder,
+    TranscriptSearchRequest, TranscriptSearchResponse, TranscriptSearchTerminal,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -25,6 +24,7 @@ use sidekicks_contracts::wire::text::{BoundedText, FreeFormText, TextError};
 use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{SearchIndex, SearchIndexError, SearchQuery, SessionFind};
 use sidekicks_store::database::stored_column::unsigned_integer_column;
 
@@ -41,7 +41,7 @@ pub enum TranscriptSearchError {
     /// The session is not one this daemon holds.
     #[error(transparent)]
     Refused(#[from] DomainError),
-    /// The before cursor names no position in the session's log.
+    /// A cursor names no position or the requested bounds are reversed.
     #[error(transparent)]
     CursorUnresolvable(#[from] SessionEventCursorUnresolvable),
     /// A database read failed, or a stored value did not read as its type.
@@ -58,7 +58,7 @@ pub enum TranscriptSearchError {
     HitRowId(#[from] TextError),
 }
 
-/// One page of the session's hits, newest first, before `before_cursor` when it is given, read on
+/// One page of the session's matching rows between the requested bounds, read on
 /// `reader` and `index` in one read transaction. A session whose history is damaged from
 /// `damaged_from_sequence` on is searched before that point alone, its hits and its match count
 /// both, as its reads stop there; `applied_floor_position` is where the rowid floor log stood when
@@ -66,6 +66,7 @@ pub enum TranscriptSearchError {
 /// session the daemon does not hold, with [`SessionEventCursorUnresolvable`] for a cursor that
 /// names no position, and as a database or index read fails.
 pub(crate) fn search_transcript(
+    find_descriptor: &ProviderDescriptorLookup,
     reader: &Connection,
     index: &SearchIndex,
     request: &TranscriptSearchRequest,
@@ -74,6 +75,7 @@ pub(crate) fn search_transcript(
 ) -> Result<TranscriptSearchResponse, TranscriptSearchError> {
     let transaction = reader.unchecked_transaction()?;
     let response = answer(
+        find_descriptor,
         &transaction,
         index,
         request,
@@ -85,6 +87,7 @@ pub(crate) fn search_transcript(
 }
 
 fn answer(
+    find_descriptor: &ProviderDescriptorLookup,
     reader: &Connection,
     index: &SearchIndex,
     request: &TranscriptSearchRequest,
@@ -105,13 +108,20 @@ fn answer(
         .as_ref()
         .map(decode_event_cursor)
         .transpose()?;
+    let after_sequence = request
+        .after_cursor
+        .as_ref()
+        .map(decode_event_cursor)
+        .transpose()?;
+    if let (Some(after), Some(before)) = (after_sequence, before_sequence)
+        && after >= before
+    {
+        return Err(SessionEventCursorUnresolvable.into());
+    }
     let Some(search_query) = parse_find_query(request.query.as_str()) else {
         return Ok(terminal_page(SafeInt::ZERO, Vec::new()));
     };
-    let SessionFind {
-        row_keys,
-        match_counts,
-    } = held_matches(
+    let SessionFind { mut row_keys, .. } = held_matches(
         reader,
         index,
         session_key,
@@ -123,28 +133,35 @@ fn answer(
         let Some(sequence) = sequence else {
             return Ok(0);
         };
-        let highest_key =
-            IndexRowReader::new(reader).highest_key_before(&request.session_id, sequence)?;
+        let highest_key = IndexRowReader::new(reader, Some(find_descriptor))
+            .highest_key_before(&request.session_id, sequence)?;
         Ok(highest_key.map_or(row_keys.len(), |highest_key| {
             row_keys.partition_point(|&key| key > highest_key)
         }))
     };
-    // The rows a damaged session's reads still reach, which the count covers whole.
-    let first_readable_place = place_before(damaged_from_sequence)?;
-    let first_place = first_readable_place.max(place_before(before_sequence)?);
-    let match_count: u64 = match_counts[first_readable_place..]
-        .iter()
-        .map(|&row_match_count| u64::from(row_match_count))
-        .sum();
-    let match_count = SafeInt::new(match_count)
-        .expect("each match marks a character, so a session's count is far below 2^53");
+    let first = place_before(damaged_from_sequence)?.max(place_before(before_sequence)?);
+    // The cursor codec bounds sequences to the safe integer range, leaving room for this offset.
+    let end = match after_sequence {
+        Some(after) => place_before(Some(after + 1))?.max(first),
+        None => row_keys.len(),
+    };
+    let keys = &mut row_keys[first..end];
+    let match_count = SafeInt::new(u64::try_from(keys.len()).expect("a row count fits u64"))
+        .expect("at most one match per session event, whose sequence fits a safe integer");
+    if request.order == TranscriptSearchOrder::OldestFirst {
+        keys.reverse();
+    }
     let limit = request.limit.map_or(TRANSCRIPT_READ_LIMIT_MAX, |limit| {
         usize::try_from(limit.get()).expect("a read limit is from 1 to the read limit's bound")
     });
-    let hit_lines = HitLineReader::new(IndexRowReader::new(reader), TRANSCRIPT_SEARCH_TEXT_MAX_LEN);
+    let hit_lines = HitLineReader::new(
+        IndexRowReader::new(reader, Some(find_descriptor)),
+        TRANSCRIPT_SEARCH_TEXT_MAX_LEN,
+        true,
+    );
     // One candidate past the limit shows whether more remain.
     let lines = hit_lines
-        .read_lines(&[&row_keys[first_place..]], &search_query, limit + 1)?
+        .read_lines(&[keys], &search_query, limit + 1)?
         .into_iter()
         .next()
         .unwrap_or_default();

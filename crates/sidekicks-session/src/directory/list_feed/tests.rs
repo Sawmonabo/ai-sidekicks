@@ -197,7 +197,7 @@ fn a_wait_keeps_the_works_start_an_end_clears_it_and_an_idle_session_has_none() 
             Some("10:05"),
         ),
     ];
-    let row_sql = ListRowSql::new(&NoPlanHolds);
+    let row_sql = ListRowSql::new(&NoPlanHolds, |_| None);
     for (run_id, state, event_type, at, started) in steps {
         connection
             .execute(

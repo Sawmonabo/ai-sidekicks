@@ -51,7 +51,7 @@ pub(crate) struct IngestedCopy {
 }
 
 /// What the copy into the spool came to.
-enum Spooled {
+pub(crate) enum Spooled {
     /// Every byte of the source, with what was counted as it was written.
     Whole {
         content_hash: ContentHash,
@@ -175,11 +175,20 @@ impl ArtifactIngestService {
 // Copies `source` into a new spool at `spool_path`, hashing, checking and keeping the leading
 // bytes of each read as the stream's chunks are. Fails only as the spool's own writes do.
 fn spool_source(
-    mut source: Box<dyn Read + Send>,
+    source: Box<dyn Read + Send>,
     spool_path: &Path,
     size_bytes: u64,
 ) -> io::Result<Spooled> {
     let mut spool = sidekicks_platforms::create_new_file(spool_path, SPOOL_FILE_MODE)?;
+    copy_source(source, &mut spool, size_bytes)
+}
+
+/// Copy, type and hash a local pick into an already opened private spool.
+pub(crate) fn copy_source(
+    mut source: Box<dyn Read + Send>,
+    spool: &mut std::fs::File,
+    size_bytes: u64,
+) -> io::Result<Spooled> {
     let mut content_hash = Sha256::new();
     let mut utf8 = Utf8Check::default();
     let mut leading_bytes = Vec::new();

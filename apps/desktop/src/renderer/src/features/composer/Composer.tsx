@@ -179,7 +179,7 @@ function ComposerBody({
   const draftKey = composerDraftKey(props.sessionStore.sessionId);
   const backgroundRefusal = useMoveToBackground(props.bridge, props.sessionStore);
   // One follow of the session's context reading for every part of the composer that reads it.
-  const sessionContext = useFollowedSessionContext(props.bridge, props.sessionStore.sessionId);
+  const sessionContext = useFollowedSessionContext(props.bridge, props.sessionStore);
   const { heldDraft, staging: files } = editor ?? regular;
   const draftStore = editor?.draftStore ?? props.draftStore;
   const reading = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
@@ -285,6 +285,9 @@ function ComposerBody({
         )}
         {staging === undefined ? null : (
           <ComposerAttachmentStrip
+            region={regionRef}
+            frameStore={props.frameStore}
+            bridge={props.bridge}
             sessionStore={props.sessionStore}
             review={
               editor === undefined && props.sessionStore.snapshot().shape === "project"
@@ -444,7 +447,15 @@ function FirstMessage(
   return (
     <ComposerControlsContext value={controls}>
       <section className="meridian-composer" aria-label="Message composer" ref={region}>
-        {staging === undefined ? null : <ComposerAttachmentStrip files={[]} {...staging} />}
+        {staging === undefined ? null : (
+          <ComposerAttachmentStrip
+            region={region}
+            frameStore={props.frameStore}
+            bridge={props.bridge}
+            files={[]}
+            {...staging}
+          />
+        )}
         <AccountCommand {...props} provider={props.providerName} draftKey={draftId} />
         <CommandChoices
           {...props}

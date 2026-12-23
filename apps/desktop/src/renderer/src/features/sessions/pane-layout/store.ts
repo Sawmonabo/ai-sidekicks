@@ -57,6 +57,11 @@ export class PaneLayoutStore {
   };
   #nextPaneOrdinal = 1;
   #openSerial = 0;
+  readonly #raise: ((address: BlockPaneAddress) => boolean) | undefined;
+
+  public constructor(raise?: (address: BlockPaneAddress) => boolean) {
+    this.#raise = raise;
+  }
 
   /** The current state. Always the state the last notification carried. */
   public snapshot(): PaneLayoutState {
@@ -75,14 +80,21 @@ export class PaneLayoutStore {
    * way the pane is brought into view, and a pane holding the full width gives it up first.
    */
   public open(address: BlockPaneAddress, link?: PaneLink): string {
+    if (this.#raise?.(address)) return address.kind;
     const entity = "entity" in address ? address.entity : undefined;
     const { panes, focusedPaneId } = this.#state;
     const existing = panes.find((pane) => pane.kind === address.kind);
     if (existing !== undefined) {
       this.#commit({
-        panes: paneEntitiesAreEqual(existing.entity, entity)
-          ? panes
-          : panes.map((pane) => (pane.paneId === existing.paneId ? { ...pane, entity } : pane)),
+        panes:
+          paneEntitiesAreEqual(existing.entity, entity) &&
+          existing.restoreFocus === link?.restoreFocus
+            ? panes
+            : panes.map((pane) =>
+                pane.paneId === existing.paneId
+                  ? { ...pane, entity, restoreFocus: link?.restoreFocus }
+                  : pane,
+              ),
         focusedPaneId: existing.paneId,
         fullWidthPaneId: undefined,
         lastOpened: this.#nextOpened(existing.paneId),
@@ -97,6 +109,7 @@ export class PaneLayoutStore {
       kind: address.kind,
       entity,
       returnFocusPaneId: focusedPaneId,
+      restoreFocus: link?.restoreFocus,
     };
     const row = [...rowPanes(panes)];
     const terminal = terminalPane(panes);
@@ -141,6 +154,7 @@ export class PaneLayoutStore {
       nextFocus = focusedPaneId;
     }
     this.#commit({ panes: survivors, focusedPaneId: nextFocus, fullWidthPaneId: undefined });
+    if (focusedPaneId === paneId) closing.restoreFocus?.();
   }
 
   /** Focuses a pane. A pane id the layout does not hold changes nothing. */

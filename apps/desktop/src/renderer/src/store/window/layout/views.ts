@@ -8,6 +8,7 @@ export interface SessionView {
   readonly id: string;
   readonly route: ViewRoute;
   readonly routeWriteCount?: number;
+  readonly wasRestored?: boolean;
   readonly width: number;
 }
 

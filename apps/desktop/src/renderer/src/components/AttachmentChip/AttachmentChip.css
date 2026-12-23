@@ -15,3 +15,11 @@
   background: none;
   border: none;
 }
+
+.meridian-attachment-chip__open {
+  display: inline-flex;
+  align-items: baseline;
+  min-inline-size: 0;
+  gap: var(--meridian-space-1);
+  font-size: inherit;
+}

@@ -4,7 +4,8 @@
 import { useEffect } from "react";
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { followSessionContextReading } from "#renderer/services/daemon/session/context-reading.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { FollowedSessionContext } from "../followed-session-context.js";
@@ -15,12 +16,13 @@ import { FollowedSessionContext } from "../followed-session-context.js";
  */
 export function useFollowedSessionContext(
   bridge: PlatformBridge,
-  sessionId: string,
+  session: SessionStore,
 ): FollowedSessionContext {
+  const { sessionId } = session;
   // One holder per session, so a reading of the session left behind never stands for the next
   // one. It owns no stream, so one a discarded render made needs no closing.
   const { value: sessionContext } = useSubjectScopedState(
-    bridge,
+    session,
     sessionId,
     () => new FollowedSessionContext(),
   );
@@ -29,7 +31,12 @@ export function useFollowedSessionContext(
     if (wireSessionId === undefined) {
       return undefined;
     }
-    return followSessionContextReading(bridge, wireSessionId, sessionContext.take);
-  }, [bridge, sessionId, sessionContext]);
+    const feed = sessionContextFeed(bridge, session, wireSessionId);
+    const update = (): void => {
+      if (feed.state !== undefined) sessionContext.take(feed.state);
+    };
+    update();
+    return feed.watch(update);
+  }, [bridge, session, sessionId, sessionContext]);
   return sessionContext;
 }

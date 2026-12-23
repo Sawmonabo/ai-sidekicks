@@ -5,12 +5,13 @@
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::directory::{
-    SessionActivity, SessionExchange, SessionListChatEntry, SessionListEntry, SessionListGroup,
-    SessionListProjectEntry,
+    SessionActivity, SessionExchange, SessionListChatEntry, SessionListDamage, SessionListEntry,
+    SessionListGroup, SessionListProjectEntry,
 };
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -20,6 +21,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_workspace::project::records::session_project_sql;
 
+use crate::directory::lookups::unfinished_create_sql;
 use crate::directory::run_activity::session_activity_sql;
 use crate::plan_holds::PlanHolds;
 
@@ -29,16 +31,22 @@ pub const SESSION_LIST_ROWS_STATEMENT_CAPACITY: usize = 2;
 /// The rows one read of the opening list takes, so no read holds a connection for the whole list.
 pub(super) const OPENING_READ_PAGE_ROWS: usize = 500;
 
+type HistoryDamage = dyn Fn(&SessionId) -> Option<SessionListDamage> + Send + Sync;
+
 /// The list's two row reads, their SQL composed once with the condition under which a session
 /// reads as waiting on a plan's card.
 pub(super) struct ListRowSql {
     page: String,
     some: String,
+    history_damage: Box<HistoryDamage>,
 }
 
 impl ListRowSql {
     /// The reads, with the waiting-plan condition `plan_holds` answers.
-    pub(super) fn new(plan_holds: &dyn PlanHolds) -> Self {
+    pub(super) fn new(
+        plan_holds: &dyn PlanHolds,
+        history_damage: impl Fn(&SessionId) -> Option<SessionListDamage> + Send + Sync + 'static,
+    ) -> Self {
         // One session's list facts and the row's position in the table, which the opening read
         // pages by. A chat's document count is kept on the row of the managed mount it holds, so
         // every chat holding one folder lists its one count and no folder is walked here.
@@ -52,7 +60,7 @@ impl ListRowSql {
                   WHERE hold.session_id = s.id) AS document_count,
                 s.work_started_at, s.workflow_definition_id, s.place,
                 peer.id AS exchange_peer_id, COALESCE(peer.name, peer.id),
-                pair.messages_since_user_wrote
+                pair.messages_since_user_wrote, {} AS unfinished
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id
            LEFT JOIN session_exchanges AS pair ON pair.rowid = (
              SELECT e.rowid FROM session_exchanges e
@@ -66,8 +74,10 @@ impl ListRowSql {
                 "s.last_run_outcome",
                 &plan_holds.waiting_plan_sql("s.id")
             ),
+            unfinished_create_sql("s.id", "s.state"),
         );
         Self {
+            history_damage: Box::new(history_damage),
             page: format!("{row} WHERE s.rowid > @after ORDER BY s.rowid LIMIT @limit"),
             some: format!("{row} WHERE s.id IN (SELECT value FROM json_each(@sessionIds))"),
         }
@@ -85,7 +95,7 @@ impl ListRowSql {
             .prepare_cached(&self.page)?
             .query_map(
                 named_params! { "@after": after_position, "@limit": limit },
-                row_of,
+                |row| row_of(row, &*self.history_damage),
             )?
             .collect()
     }
@@ -101,7 +111,9 @@ impl ListRowSql {
         let ids = serde_json::to_string(&ids).expect("a list of strings writes as JSON");
         connection
             .prepare_cached(&self.some)?
-            .query_map(named_params! { "@sessionIds": ids }, row_of)?
+            .query_map(named_params! { "@sessionIds": ids }, |row| {
+                row_of(row, &*self.history_damage)
+            })?
             .collect()
     }
 }
@@ -116,12 +128,14 @@ pub(super) struct SessionListRow {
     pub(super) entry: Option<SessionListEntry>,
 }
 
-fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
+fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionListRow> {
     let session_id = text_column(row, 1, |text| SessionId::new(&text))?;
     let shape: SessionShape = text_column(row, 2, closed_word)?;
     let name = optional_text_column(row, 4, FreeFormText::new)?;
     let first_message_preview = optional_text_column(row, 5, FreeFormText::new)?;
     let state = text_column(row, 3, closed_word)?;
+    let history_damage = damage(&session_id).map(Box::new);
+    let is_create_unfinished = row.get::<_, bool>("unfinished")?.then(True::default);
     let activity = text_column(row, 13, closed_word)?;
     let pinned_at = optional_text_column(row, 7, WireInstant::try_from)?;
     let muted = row.get::<_, Option<String>>(8)?.is_some();
@@ -155,6 +169,8 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
             name,
             first_message_preview,
             state,
+            is_create_unfinished,
+            history_damage,
             activity,
             activity_renewed_at,
             pinned_at,
@@ -186,6 +202,8 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
                         name,
                         first_message_preview,
                         state,
+                        is_create_unfinished,
+                        history_damage,
                         activity,
                         activity_renewed_at,
                         pinned_at,

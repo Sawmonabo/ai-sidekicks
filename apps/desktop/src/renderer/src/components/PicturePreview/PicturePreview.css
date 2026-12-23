@@ -1,0 +1,44 @@
+.meridian-reader__picture {
+  display: grid;
+  place-items: center;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  touch-action: none;
+  max-inline-size: 100%;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.meridian-reader__image {
+  max-inline-size: 100%;
+  max-block-size: 100%;
+  object-fit: contain;
+}
+.meridian-reader__name {
+  flex: none;
+  max-inline-size: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--meridian-text);
+}
+.meridian-reader__picture > figure {
+  margin: 0;
+  position: relative;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  max-inline-size: 100%;
+  max-block-size: 100%;
+}
+.meridian-reader__picture svg {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  cursor: crosshair;
+  fill: black;
+  forced-color-adjust: none;
+}
+.meridian-reader__cover {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-3);
+}

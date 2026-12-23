@@ -10,6 +10,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::orchestration::{AgentRunRejectedPayload, OrchestrationRunConfig};
@@ -120,9 +121,8 @@ pub(crate) struct RecordedSend {
     pub(crate) spend_limit: Option<sidekicks_contracts::session::cost::UsdMicros>,
     /// The not-delivered message a retry sends again.
     pub(crate) retries: Option<QueueItemRecord>,
-    /// What each file of a message of files alone is, in staging order; empty for any other send,
-    /// whose first words are its own.
-    pub(crate) attachment_kinds: Vec<AttachmentKind>,
+    /// The files recorded on the message, in staging order.
+    pub(crate) attachments: Vec<MessageAttachmentSummary>,
 }
 
 /// Which guard refused a send; nothing of it was written.
@@ -261,7 +261,7 @@ impl QueueRecorder {
             item,
             route,
             retries,
-            attachment_kinds,
+            attachments,
         } = send;
         let mut statements = vec![
             insert_queue_item_statement(&item),
@@ -350,7 +350,16 @@ impl QueueRecorder {
                     item.now.as_str(),
                 ));
                 preceding_events.extend(item_events);
-                let first_words = message_first_words(body.content.as_str(), &attachment_kinds);
+                let kinds: Vec<_> = attachments
+                    .iter()
+                    .map(|file| match file {
+                        MessageAttachmentSummary::Stored(summary) => {
+                            AttachmentKind::of_media_type(summary.mime_type.as_str())
+                        }
+                        MessageAttachmentSummary::Unresolved(_) => AttachmentKind::File,
+                    })
+                    .collect();
+                let first_words = message_first_words(body.content.as_str(), &kinds);
                 sent_message_draft(
                     &item,
                     body.content.clone(),
@@ -358,6 +367,7 @@ impl QueueRecorder {
                     body.answers_question_id,
                     None,
                     mentions,
+                    attachments,
                 )?
             }
             // Only the queued opening carries provider instructions and the local transcript path.
@@ -370,6 +380,7 @@ impl QueueRecorder {
                     message_first_words(words, &[]),
                     None,
                     Some(plan_message.clone()),
+                    Vec::new(),
                     Vec::new(),
                 )?
             }
@@ -776,12 +787,14 @@ fn sent_message_draft(
     answers_question_id: Option<QuestionId>,
     plan_message: Option<PlanMessage>,
     mentions: Vec<SessionMention>,
+    attachments: Vec<MessageAttachmentSummary>,
 ) -> Result<(SessionEventDraft, Option<FreeFormText<EVENT_FIELD_MAX_LEN>>), QueueRecordError> {
     let device_id = item
         .device_id
         .clone()
         .expect("a message and a plan message name the device they are sent for");
     let sent = UserMessageSentPayload {
+        attachments,
         mentions,
         session_id: item.session_id,
         queue_item_id: Some(item.id),

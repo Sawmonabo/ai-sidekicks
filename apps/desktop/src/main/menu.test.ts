@@ -36,7 +36,7 @@ async function installDevToolsMenu() {
   installApplicationMenu(
     { scheme: "system", chooseScheme: () => Promise.resolve(), subscribe: () => () => {} },
     { write: () => {} },
-    { toggleDeveloperTools },
+    { toggleDeveloperTools, requestWindowAction: vi.fn() },
     CHECKOUT,
     MAC_MAIN_OPERATING_SYSTEM,
   );
@@ -83,7 +83,7 @@ describe("the View menu's color scheme", () => {
     installApplicationMenu(
       appearance,
       { write: (entry) => logged.push(entry) },
-      { toggleDeveloperTools: () => {} },
+      { toggleDeveloperTools: () => {}, requestWindowAction: vi.fn() },
       CHECKOUT,
       MAC_MAIN_OPERATING_SYSTEM,
     );

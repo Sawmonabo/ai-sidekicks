@@ -12,14 +12,17 @@ use futures::FutureExt as _;
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_artifact::staging::{StagedAttachmentStore, StagingSource};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::session::draft::{
     CopyFailedReason, CountLimitReason, SessionAttachmentAdd, SessionAttachmentAddRequest,
     SessionAttachmentAddResponse, SessionAttachmentCopyFailure, SessionAttachmentCountRefusal,
+    SessionAttachmentCover, SessionAttachmentCoverRequest, SessionAttachmentCoverResponse,
     SessionAttachmentItem, SessionAttachmentLimitReason, SessionAttachmentLimitRefusal,
-    SessionAttachmentRefusal, SessionAttachmentRefusalCause, SessionAttachmentRefusedCode,
-    SessionAttachmentRemove, SessionAttachmentRemoveRequest, SessionAttachmentRemoveResponse,
-    SessionAttachmentSummary, StagedSessionAttachment,
+    SessionAttachmentPreview, SessionAttachmentPreviewRequest, SessionAttachmentRefusal,
+    SessionAttachmentRefusalCause, SessionAttachmentRefusedCode, SessionAttachmentRemove,
+    SessionAttachmentRemoveRequest, SessionAttachmentRemoveResponse, SessionAttachmentSummary,
+    StagedSessionAttachment,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -46,7 +49,7 @@ pub(crate) mod resource;
 
 // The cause a path sent from another device is refused with: a path names a file on the machine
 // that sent it, so only this machine's own callers stage one.
-const PATH_FROM_ANOTHER_DEVICE: &str = "Path from another device";
+const PATH_FROM_ANOTHER_DEVICE: &str = "File is on another device";
 
 /// What the staging methods read and act through.
 pub(crate) struct SessionAttachmentMethods {
@@ -56,6 +59,8 @@ pub(crate) struct SessionAttachmentMethods {
     pub(crate) signals: Arc<sidekicks_queue::changes::QueueChangeSignals>,
     /// Each session's staged set, which copies an item in and stages it.
     pub(crate) store: Arc<StagedAttachmentStore>,
+    /// Wakes open composers after an attachment replacement changes the saved draft.
+    pub(crate) drafts: Arc<sidekicks_session::draft_store::SessionDraftStore>,
     /// The session's tool servers, their working readings and the daemon's own client, which a
     /// resource is read through; also the reads that resolve the session's driver.
     pub(crate) servers: Arc<McpServerMethods>,
@@ -114,6 +119,47 @@ pub(crate) fn register_session_attachments(
             async move {
                 let _turn = methods.turns.acquire(request.session_id).await;
                 add_attachments(&methods, request, &context).await
+            }
+            .boxed()
+        },
+    )?;
+    let previewing = Arc::clone(&methods);
+    registry.register_subscription::<SessionAttachmentPreview, _>(
+        move |request: SessionAttachmentPreviewRequest,
+              context: HandlerContext,
+              subscription_id: SubscriptionId| {
+            let methods = Arc::clone(&previewing);
+            async move {
+                if context.calling_device(SessionAttachmentPreview::DESCRIPTOR.method)?
+                    != methods.machine_device_id
+                {
+                    return Err(HandlerError::from(DomainError::new(
+                        PATH_FROM_ANOTHER_DEVICE,
+                        RefusalCode::SessionAttachmentRefused,
+                    )));
+                }
+                let feed = methods.store.preview(request).await?;
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
+        },
+    )?;
+    let covering = Arc::clone(&methods);
+    registry.register::<SessionAttachmentCover, _>(
+        move |request: SessionAttachmentCoverRequest, _context: HandlerContext| {
+            let methods = Arc::clone(&covering);
+            async move {
+                let previous = request.attachment_id;
+                let session = methods.store.picture_session(previous).await?;
+                let _turn = methods.turns.acquire(session).await;
+                let (_, driver) = methods.servers.sources.resolve_driver(session).await?;
+                let attachment = methods
+                    .store
+                    .cover(session, request, driver.picture_refusal())
+                    .await?;
+                methods.signals.unstaged(session, previous);
+                methods.drafts.attachment_replaced(session);
+                Ok(SessionAttachmentCoverResponse { attachment })
             }
             .boxed()
         },
@@ -252,9 +298,12 @@ async fn add_attachments(
             continue;
         }
         match item {
-            SessionAttachmentItem::File { path, .. } if is_this_machine => {
+            SessionAttachmentItem::File {
+                path, file_name, ..
+            } if is_this_machine => {
                 let source = StagingSource::File {
                     path: PathBuf::from(path.as_str()),
+                    file_name: file_name.as_ref().map(|name| name.as_str().to_owned()),
                 };
                 let item = StagedItem {
                     client_staging_id,
@@ -473,7 +522,11 @@ fn item_name(item: &SessionAttachmentItem) -> NonEmptyText {
         SessionAttachmentItem::File {
             client_staging_id,
             path,
+            file_name,
         } => {
+            if let Some(name) = file_name {
+                return NonEmptyText::new(name.as_str().to_owned()).expect("a name is non-empty");
+            }
             let name = Path::new(path.as_str()).file_name().map_or_else(
                 || path.as_str().to_owned(),
                 |name| name.to_string_lossy().into_owned(),

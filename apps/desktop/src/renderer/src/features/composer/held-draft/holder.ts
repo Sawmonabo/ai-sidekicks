@@ -20,6 +20,7 @@ import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { SessionDraftFrame } from "#renderer/services/daemon/session-draft.js";
 import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
 import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
@@ -74,9 +75,12 @@ export class ComposerHeldDraft {
   /** The draft a save in flight carries, which its echo on the stream must not merge. */
   #inFlight: SessionDraft | undefined;
   #saveAgain = false;
+  #awaitingRevision: ExtendedRefusal | undefined;
   #pause: ScheduledHandle | undefined;
   #views = 0;
   #stopFollowing: (() => void) | undefined;
+  #releaseLine: (() => void) | undefined;
+  #mayRefill = false;
   #stopWatchingLine: (() => void) | undefined;
   /** The call each skill picked here wrote into the line, by the pick's key. */
   readonly #callFormByPick = new Map<string, string>();
@@ -91,9 +95,18 @@ export class ComposerHeldDraft {
 
   /** Take one delivery of the daemon's draft. A lost draft keeps what is shown. */
   public take = (frame: SessionDraftFrame): void => {
-    if (frame.kind === "lost" || frame.held.revision <= this.#revision) {
+    if (frame.kind === "lost") {
+      if (this.#awaitingRevision) {
+        this.#answerSaveWatchers(this.#saveWatchers, this.#awaitingRevision);
+        this.#awaitingRevision = undefined;
+      }
       return;
     }
+    if (frame.held.revision <= this.#revision) {
+      if (frame.held.revision === this.#revision && this.#reading.saveRefusal) this.saveNow();
+      return;
+    }
+    this.#awaitingRevision = undefined;
     const held = frame.held.draft;
     this.#revision = frame.held.revision;
     if (this.#inFlight !== undefined && sameDraft(held, this.#inFlight)) {
@@ -103,7 +116,7 @@ export class ComposerHeldDraft {
     }
     const own = this.#current();
     const hasUnsavedTyping = !sameDraft(own, this.#synced);
-    const landed = hasUnsavedTyping ? mergeDrafts(held, own) : held;
+    const landed = hasUnsavedTyping ? mergeDrafts(held, own, this.#synced) : held;
     this.#synced = held;
     this.#draftStore.write(this.#draftKey, landed.text);
     const available = new Map(
@@ -111,7 +124,7 @@ export class ComposerHeldDraft {
     );
     const files = (landed.extras.attachments ?? []).flatMap((id) => available.get(id) ?? []);
     this.#publish({ ...this.#reading, extras: landed.extras, files });
-    if (hasUnsavedTyping) {
+    if (hasUnsavedTyping || this.#saveWatchers.length > 0) {
       this.saveNow();
     }
   };
@@ -128,7 +141,12 @@ export class ComposerHeldDraft {
     if (this.#views > 1) {
       return;
     }
-    this.#stopFollowing = follow?.();
+    this.#releaseLine ??= this.#draftStore.retain(this.#draftKey);
+    if (this.#mayRefill && !this.#draftStore.read(this.#draftKey)) {
+      this.#draftStore.write(this.#draftKey, this.#synced.text);
+    }
+    this.#mayRefill = false;
+    this.#stopFollowing ??= follow?.();
     if (!sameDraft(this.#current(), this.#synced)) {
       this.#armPause();
     }
@@ -146,11 +164,17 @@ export class ComposerHeldDraft {
     if (this.#views > 0) {
       return;
     }
-    this.#stopFollowing?.();
-    this.#stopFollowing = undefined;
     this.#stopWatchingLine?.();
     this.#stopWatchingLine = undefined;
-    this.saveNow();
+    // A stale save needs the newer revision on the stream even after the view goes away.
+    void pendingSaves.writing(this.flush()).then((refusal) => {
+      if (this.#views > 0) return;
+      this.#stopFollowing?.();
+      this.#stopFollowing = undefined;
+      this.#mayRefill = !refusal && this.#synced.text.length > 0;
+      this.#releaseLine?.();
+      this.#releaseLine = undefined;
+    });
   }
 
   /**
@@ -320,7 +344,7 @@ export class ComposerHeldDraft {
         !this.#reading.files.some((file) => file.artifactId === next.artifactId)
       )
         this.addFiles([next]);
-      return this.#saveAndWait();
+      return this.flush();
     }
     const { unanswered } = handBack;
     if (unanswered?.confirmed === true) {
@@ -377,7 +401,7 @@ export class ComposerHeldDraft {
       extras: this.#returnedExtras,
       files: attachments.flatMap((id) => available.get(id) ?? []),
     });
-    return this.#saveAndWait();
+    return this.flush();
   }
 
   /** Save the draft now when it differs from what the daemon holds; one save at a time. */
@@ -408,7 +432,8 @@ export class ComposerHeldDraft {
     });
   }
 
-  #saveAndWait(): Promise<ExtendedRefusal | undefined> {
+  /** Wait through any save already in flight until the current edit reaches the daemon. */
+  public flush(): Promise<ExtendedRefusal | undefined> {
     return new Promise<ExtendedRefusal | undefined>((resolve) => {
       this.#saveWatchers.push(resolve);
       this.saveNow();
@@ -532,6 +557,7 @@ export class ComposerHeldDraft {
   ): void {
     if (reply.status === "served") {
       this.#revision = Math.max(this.#revision, reply.value.revision);
+      this.#awaitingRevision = undefined;
       this.#synced = draft;
       this.#publishRefusal(undefined);
       this.#answerSaveWatchers(watchers, undefined);
@@ -539,7 +565,8 @@ export class ComposerHeldDraft {
       // A newer draft is held. Where the stream has brought it, `take` merged it and the draft is
       // saved again over it now; otherwise its arrival merges and saves. Either save carries what
       // the watchers wait for.
-      this.#saveAgain ||= this.#revision > expectedRevision;
+      this.#saveAgain = this.#revision > expectedRevision;
+      if (!this.#saveAgain) this.#awaitingRevision = reply.refusal;
       this.#saveWatchers = [...watchers, ...this.#saveWatchers];
     } else {
       this.#publishRefusal(reply.refusal);

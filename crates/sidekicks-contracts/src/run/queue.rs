@@ -19,7 +19,7 @@ use self::summary::{
 };
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
-use crate::artifacts::attachment_reference::AttachmentReferenceList;
+use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::artifacts::id::ArtifactId;
 use crate::cloud::CloudTaskLink;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
@@ -424,6 +424,9 @@ pub struct QuestionAnswerPage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserMessageSentPayload {
+    /// Files in staging order, with enough information to draw the row without opening each file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachmentSummary>,
     /// The session.
     pub session_id: SessionId,
     /// The session names that resolved when the person sent these words.

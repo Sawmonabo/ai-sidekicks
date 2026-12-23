@@ -16,12 +16,13 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 export interface ConvertToProjectFormProps {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
+  readonly initialPath?: string;
   readonly onClose: () => void;
 }
 
-/** The convert form, empty when it opens. */
+/** The conversion form starts with the destination of a drop, if any. */
 export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JSX.Element {
-  const [path, setPath] = useState("");
+  const [path, setPath] = useState(props.initialPath ?? "");
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
   const [isConverting, setIsConverting] = useState(false);
   // Retry the same request with its original key until the person changes the destination.

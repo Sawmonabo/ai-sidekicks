@@ -253,8 +253,11 @@ fn read_held_page(
 ) -> Result<SearchPage, SessionSearchError> {
     let held_row_check = RowidFloorLog::new(reader).held_row_check(snapshot.floor_position)?;
     let mut view = snapshot.lock_view();
-    let hit_lines =
-        HitLineReader::new(IndexRowReader::new(reader), SESSION_SEARCH_HIT_LINE_MAX_LEN);
+    let hit_lines = HitLineReader::new(
+        IndexRowReader::new(reader, None),
+        SESSION_SEARCH_HIT_LINE_MAX_LEN,
+        false,
+    );
     let first_index = resume.map_or(0, |resume| resume.position.session_index);
     let candidates = SessionCandidates {
         reader,
@@ -435,7 +438,7 @@ impl SessionCandidates<'_> {
             // After the resume drain, so a cursor whose hit is now past the damaged point still
             // finds where it stood.
             if let Some(damaged_from) = (self.read_damaged_from_sequence)(&session.session_id) {
-                let highest_key = IndexRowReader::new(self.reader)
+                let highest_key = IndexRowReader::new(self.reader, None)
                     .highest_key_before(&session.session_id, damaged_from)?;
                 hit_keys.retain(|&hit_key| {
                     index_row_kind_of(hit_key) != IndexRowKind::Event
@@ -685,13 +688,13 @@ mod tests {
                     });
                 }
             }
-            let highest_id_given = OutboxReader::new(&connection)
+            let highest_id_given = OutboxReader::new(&connection, None)
                 .highest_id_given()
                 .expect("the outbox's highest id reads");
             let index_folder = folder.path().join(SEARCH_INDEX_FOLDER_NAME);
             build_search_index(
                 &index_folder,
-                &IndexRowReader::new(&connection),
+                &IndexRowReader::new(&connection, None),
                 highest_id_given,
             )
             .expect("the index is built");

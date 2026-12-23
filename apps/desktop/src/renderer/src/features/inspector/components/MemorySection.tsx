@@ -19,10 +19,12 @@ export function MemorySection({
   session,
   memory,
   fileRefs,
+  isWorking,
 }: {
   readonly session: SessionStore;
   readonly memory: SessionMemoryReadResponse;
   readonly fileRefs: SourceFiles;
+  readonly isWorking: boolean;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const providers = useProviderSections();
@@ -46,31 +48,29 @@ export function MemorySection({
       setChanged(memory.autoMemory);
     }
   }
+  if (reading.state === "listedAtNextStart") {
+    return <span className="meridian-inspection__note">Listed from the next message</span>;
+  }
   return (
     <>
-      {reading.state === "listedAtNextStart" ? null : (
-        <div className="meridian-inspection__switch">
-          {reading.state === "unread" ? (
-            <>
-              <span>Auto memory</span>
-              <span>Couldn't load</span>
-            </>
-          ) : (
-            <>
-              <Switch
-                label="Auto memory"
-                checked={enabledAtNextTurn ?? reading.enabled}
-                disabled={saving || changed === memory.autoMemory || !reading.canChange}
-                onCheckedChange={() => void toggle()}
-              />
-              <span>
-                {(enabledAtNextTurn ?? reading.enabled) ? "On" : "Off"}
-                {enabledAtNextTurn === undefined ? null : " from the next turn"}
-              </span>
-            </>
-          )}
-        </div>
-      )}
+      <div className="meridian-inspection__switch">
+        {reading.state === "unread" ? (
+          <>
+            <span>Auto memory</span>
+            <span>Couldn't load</span>
+          </>
+        ) : (
+          <>
+            <Switch
+              label="Auto memory"
+              checked={enabledAtNextTurn ?? reading.enabled}
+              disabled={saving || changed === memory.autoMemory || !reading.canChange}
+              onCheckedChange={() => void toggle()}
+            />
+            <span>{memorySetting(reading.enabled, enabledAtNextTurn, isWorking)}</span>
+          </>
+        )}
+      </div>
       {reading.state === "read" && !reading.canChange && reading.status !== undefined ? (
         <span className="meridian-inspection__note">{reading.status}</span>
       ) : null}
@@ -85,7 +85,7 @@ export function MemorySection({
       {memory.entries.map(({ path }) => (
         <SourcePath key={path} path={path} fileRefs={fileRefs} />
       ))}
-      {memory.listedAtNextStart || reading.state === "listedAtNextStart" ? (
+      {memory.listedAtNextStart ? (
         <span className="meridian-inspection__note">Listed from the next message</span>
       ) : null}
       <HoverLabel text={memory.home} textRole="description">
@@ -99,4 +99,10 @@ export function MemorySection({
       </HoverLabel>
     </>
   );
+}
+
+function memorySetting(enabled: boolean, pending: boolean | undefined, isWorking: boolean): string {
+  if (pending === undefined) return enabled ? "On" : "Off";
+  if (isWorking) return pending ? "on when this run ends" : "off when this run ends";
+  return pending ? "On from the next turn" : "Off from the next turn";
 }

@@ -1,4 +1,45 @@
 import type { PlanHandOffCompletedPayload } from "@ai-sidekicks/contracts/plan";
+import {
+  CAPTURES_LEFT_BEHIND_LABEL,
+  CHILDREN_INTERRUPTED_LABEL,
+  CHILDREN_STOPPED_LABEL,
+  COMPACTION_LABEL,
+  CONVERSATION_RELOADED_LABEL,
+  FAST_OUTPUT_UNAVAILABLE_LABEL,
+  FORKED_FROM_LABEL,
+  GOAL_BLOCKED_LABEL,
+  GOAL_BUDGET_LABEL,
+  GOAL_CHECK_UNFINISHED_LABEL,
+  GOAL_CLEARED_LABEL,
+  GOAL_COMPLETED_LABEL,
+  GOAL_IMPOSSIBLE_LABEL,
+  GOAL_NOT_MET_LABEL,
+  GOAL_PAUSED_LABEL,
+  GOAL_SET_LABEL,
+  GOAL_UPDATED_LABEL,
+  GOAL_USAGE_LABEL,
+  MAIN_CHECKOUT_OPERATION_LABEL,
+  MODEL_SWITCHED_LABEL,
+  PROVIDER_CRASH_LOOP_LABEL,
+  PROVIDER_RESTARTED_LABEL,
+  PROVIDER_SWITCH_LABEL,
+  REVIEW_FINISHED_LABEL,
+  REVIEW_REQUIRED_LABEL,
+  REVIEW_STARTED_LABEL,
+  REVIEW_WARNING_LABEL,
+  SIDE_QUESTION_LABEL,
+  SPEND_INTERRUPTION_LABEL,
+  SPEND_LIMIT_LABEL,
+  STEP_LIMIT_LABEL,
+  SWEPT_TO_CHECKOUT_LABEL,
+  TOKEN_LIMIT_LABEL,
+  TURN_ENDED_LABEL,
+  TURN_INTERRUPTED_LABEL,
+  VOICE_ENDED_LABEL,
+  VOICE_STARTED_LABEL,
+  WORKTREE_REBUILT_LABEL,
+  WSL_NOT_ANSWERING_LABEL,
+} from "@ai-sidekicks/contracts/transcript/search";
 import type { WorktreeId } from "@ai-sidekicks/contracts/worktree/lifecycle";
 import type { SessionSweptToCheckoutPayload } from "@ai-sidekicks/contracts/worktree/events";
 import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
@@ -21,6 +62,7 @@ import type {
   ProcessExit,
 } from "@ai-sidekicks/contracts/run/control";
 import type {
+  AgentChildrenStoppedPayload,
   AgentRunFailedPayload,
   AgentTurnInterruptedPayload,
 } from "@ai-sidekicks/contracts/run/events";
@@ -108,7 +150,8 @@ export type SystemMessageKind =
   | "tool-memory-cap-reached"
   | "tool-memory-cap-unavailable"
   | "exchange-ended"
-  | "spend-interrupted"
+  | "turn-interrupted"
+  | "children-stopped"
   | "voice-started"
   | "voice-ended"
   | "git"
@@ -136,6 +179,7 @@ export type SystemMessageKind =
   | "provider-crash-loop"
   | "settings-ignored"
   | "swept-to-checkout"
+  | "main-checkout-operation"
   | "worktree-rebuilt"
   | "captures-left-behind"
   | typeof SEND_FAILED_ROW_TYPE;
@@ -170,12 +214,12 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       const { parent } = row.payload as unknown as SessionCreatedPayload;
       return parent === undefined
         ? undefined
-        : { label: `Forked from ${parent.title}`, parent: parent.sessionId };
+        : { label: `${FORKED_FROM_LABEL} ${parent.title}`, parent: parent.sessionId };
     },
   },
   "provider-switch": {
     wireType: AGENT_PROVIDER_BINDING_CHANGED_EVENT,
-    read: () => ({ label: "Provider switched" }),
+    read: () => ({ label: PROVIDER_SWITCH_LABEL }),
   },
   "provider-switch-failed": {
     wireType: AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT,
@@ -189,7 +233,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   compaction: {
     wireType: "session.context.compacted",
     read: (row) => ({
-      label: "Context compacted",
+      label: COMPACTION_LABEL,
       summary: (row.payload as unknown as SessionContextCompactedPayload).summary,
     }),
   },
@@ -206,7 +250,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row) => {
       const event = row.payload as unknown as AgentRunStepLimitReachedPayload;
       return {
-        label: `Step limit reached · ${formatCount(event.count)}`,
+        label: `${STEP_LIMIT_LABEL} · ${formatCount(event.count)}`,
         limit: { kind: "steps", event },
       };
     },
@@ -218,7 +262,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       const { spendLimitUsdMicros, sessionId } =
         row.payload as unknown as SessionSpendLimitReachedPayload;
       return {
-        label: `Spend limit reached · ${formatUsdMicros(spendLimitUsdMicros)}`,
+        label: `${SPEND_LIMIT_LABEL} · ${formatUsdMicros(spendLimitUsdMicros)}`,
         limit: { kind: "spend", sessionId },
       };
     },
@@ -233,15 +277,29 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
         count === 0
           ? ""
           : ` · ${formatCount(count)} ${count === 1 ? "message" : "messages"} not delivered`;
-      return { label: `Turn interrupted · exchange with ${peerName} ended${lost}` };
+      return { label: `${TURN_INTERRUPTED_LABEL} · exchange with ${peerName} ended${lost}` };
     },
   },
-  "spend-interrupted": {
+  "children-stopped": {
+    wireType: "agent.children.stopped",
+    tone: "quiet",
+    read: (row) => {
+      const { word, names } = row.payload as unknown as AgentChildrenStoppedPayload;
+      return {
+        label: word === "stopped" ? CHILDREN_STOPPED_LABEL : CHILDREN_INTERRUPTED_LABEL,
+        ...(names.length === 0 ? {} : { detail: names.join(", ") }),
+      };
+    },
+  },
+  "turn-interrupted": {
     wireType: "agent.turn.interrupted",
     tone: "quiet",
     read: (row) => {
-      const { cause } = row.payload as unknown as AgentTurnInterruptedPayload;
-      return cause === "spendLimit" ? { label: "Stopped at the spend limit" } : undefined;
+      const { cause, origin } = row.payload as unknown as AgentTurnInterruptedPayload;
+      if (cause === "spendLimit") return { label: SPEND_INTERRUPTION_LABEL };
+      return cause === undefined && origin === "provider"
+        ? { label: TURN_INTERRUPTED_LABEL }
+        : undefined;
     },
   },
   "token-limit": {
@@ -250,7 +308,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row) => {
       const { tokenLimit, sessionId } = row.payload as unknown as AgentRunTokenLimitReachedPayload;
       return {
-        label: `Token limit reached · ${formatCompactCount(tokenLimit)}`,
+        label: `${TOKEN_LIMIT_LABEL} · ${formatCompactCount(tokenLimit)}`,
         limit: { kind: "tokens", sessionId },
       };
     },
@@ -279,16 +337,16 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     noticeKind: "voiceStarted",
     read: (row) => {
       const { mode } = row.payload as unknown as Notice<"voiceStarted">;
-      return { label: `Voice started · ${mode} Space to talk` };
+      return { label: `${VOICE_STARTED_LABEL} · ${mode} Space to talk` };
     },
   },
-  "voice-ended": { noticeKind: "voiceEnded", read: () => ({ label: "Voice ended" }) },
+  "voice-ended": { noticeKind: "voiceEnded", read: () => ({ label: VOICE_ENDED_LABEL }) },
   git: { wireType: "git.settled", read: gitSystemMessage },
   "side-question": {
     wireType: "session.sideQuestion.answered",
     tone: "quiet",
     read: (row) => ({
-      label: "Side question · not in this conversation",
+      label: SIDE_QUESTION_LABEL,
       aside: {
         ...(row.payload as unknown as SessionSideQuestionAnsweredPayload),
         anchorCursor: row.cursor,
@@ -302,19 +360,19 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       if (goal.agentId !== context.agentId) return undefined;
       switch (goal.status) {
         case "active":
-          return { label: goal.replaced ? "Goal updated" : "Goal set" };
+          return { label: goal.replaced ? GOAL_UPDATED_LABEL : GOAL_SET_LABEL };
         case "paused":
-          return { label: "Goal paused" };
+          return { label: GOAL_PAUSED_LABEL };
         case "blocked":
-          return { label: "Goal blocked" };
+          return { label: GOAL_BLOCKED_LABEL };
         case "budgetLimited":
-          return { label: "Goal stopped · budget limit reached" };
+          return { label: GOAL_BUDGET_LABEL };
         case "usageLimited":
-          return { label: "Goal stopped · usage limit reached" };
+          return { label: GOAL_USAGE_LABEL };
         case "complete":
-          return { label: "Goal completed" };
+          return { label: GOAL_COMPLETED_LABEL };
         case "impossible":
-          return { label: "Goal impossible", detail: goal.reason! };
+          return { label: GOAL_IMPOSSIBLE_LABEL, detail: goal.reason! };
       }
     },
   },
@@ -322,45 +380,47 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     wireType: "session.goal.cleared",
     read: (row, context) => {
       const { agentId } = row.payload as unknown as SessionGoalClearedPayload;
-      return agentId === context.agentId ? { label: "Goal cleared" } : undefined;
+      return agentId === context.agentId ? { label: GOAL_CLEARED_LABEL } : undefined;
     },
   },
   "goal-not-met": {
     noticeKind: "goalNotMet",
     read: (row, context) =>
       projectedPayload(row)["agentId"] === context.agentId
-        ? { label: "Goal not met · still active" }
+        ? { label: GOAL_NOT_MET_LABEL }
         : undefined,
   },
   "goal-check-unfinished": {
     noticeKind: "goalCheckUnfinished",
     read: (row, context) =>
       projectedPayload(row)["agentId"] === context.agentId
-        ? { label: "Goal check did not finish · still active" }
+        ? { label: GOAL_CHECK_UNFINISHED_LABEL }
         : undefined,
   },
   "conversation-reloaded": {
     noticeKind: "conversationReloaded",
     tone: "quiet",
-    read: () => ({ label: "Sidekicks reloaded" }),
+    read: () => ({ label: CONVERSATION_RELOADED_LABEL }),
   },
   "review-started": {
     noticeKind: "reviewStarted",
     read: (row) => {
       const { target } = row.payload as unknown as Notice<"reviewStarted">;
-      return { label: `Review started · ${target === "workingTree" ? "working tree" : target}` };
+      return {
+        label: `${REVIEW_STARTED_LABEL} · ${target === "workingTree" ? "working tree" : target}`,
+      };
     },
   },
   "review-finished": {
     noticeKind: "reviewFinished",
-    read: () => ({ label: "Review finished" }),
+    read: () => ({ label: REVIEW_FINISHED_LABEL }),
   },
   "reviewer-flagged": {
     wireType: "approval.reviewer.flagged",
     read: (row, context) => {
       const flag = row.payload as unknown as ApprovalReviewerFlaggedPayload;
       if (flag.agentId !== context.agentId) return undefined;
-      const label = flag.signal === "reviewWarning" ? "Review warning" : "Review required";
+      const label = flag.signal === "reviewWarning" ? REVIEW_WARNING_LABEL : REVIEW_REQUIRED_LABEL;
       return { label, detail: flag.text };
     },
   },
@@ -371,7 +431,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
       if (move.agentId !== undefined && move.agentId !== context.agentId) return undefined;
       const sentence = move.sentence ?? `${move.fromModel} to ${move.toModel}`;
       return {
-        label: `Model switched · ${sentence}`,
+        label: `${MODEL_SWITCHED_LABEL} · ${sentence}`,
         detail: move.explanation ?? rerouteReason(move),
       };
     },
@@ -381,7 +441,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row) => {
       const { reason } = row.payload as unknown as Notice<"fastOutputUnavailable">;
       return {
-        label: "Fast output is not available on this model · running at standard speed",
+        label: FAST_OUTPUT_UNAVAILABLE_LABEL,
         ...(reason === undefined ? {} : { detail: reason }),
       };
     },
@@ -432,7 +492,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
         return undefined;
       }
       return {
-        label: "Turn ended",
+        label: TURN_ENDED_LABEL,
         detail: endDetail(providerNameOf(context.providers, provider), processExit),
         ...(processExit.outputTail === "" ? {} : { lastLines: processExit.outputTail }),
       };
@@ -460,7 +520,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   "wsl-not-answering": {
     noticeKind: "wslNotAnswering",
     tone: "caution",
-    read: () => ({ label: "WSL is not answering. Restarting Windows brings it back." }),
+    read: () => ({ label: WSL_NOT_ANSWERING_LABEL }),
   },
   "provider-missing": {
     noticeKind: "providerMissing",
@@ -480,7 +540,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row, context) => {
       const notice = row.payload as unknown as Notice<"providerRestarted">;
       const name = providerNameOf(context.providers, notice.provider);
-      return { label: "Restarted", detail: `${name} is back` };
+      return { label: PROVIDER_RESTARTED_LABEL, detail: `${name} is back` };
     },
   },
   "provider-crash-loop": {
@@ -489,7 +549,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row, context) => {
       const notice = row.payload as unknown as Notice<"providerCrashLoop">;
       const name = providerNameOf(context.providers, notice.provider);
-      return { label: "Not restarted", detail: endDetail(name, notice) };
+      return { label: PROVIDER_CRASH_LOOP_LABEL, detail: endDetail(name, notice) };
     },
   },
   "settings-ignored": {
@@ -513,7 +573,22 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     tone: "quiet",
     read: (row) => {
       const { worktreeId } = row.payload as unknown as SessionSweptToCheckoutPayload;
-      return { label: "Worktree removed · Moved back to the repo root", sweptFrom: worktreeId };
+      return { label: SWEPT_TO_CHECKOUT_LABEL, sweptFrom: worktreeId };
+    },
+  },
+  "main-checkout-operation": {
+    noticeKind: "mainCheckoutOperationAppeared",
+    tone: "quiet",
+    read: (row) => {
+      const { operation } = row.payload as unknown as Notice<"mainCheckoutOperationAppeared">;
+      const name = {
+        merge: "Merge",
+        rebase: "Rebase",
+        bisect: "Bisect",
+        cherryPick: "Cherry-pick",
+        revert: "Revert",
+      }[operation];
+      return { label: `${name} ${MAIN_CHECKOUT_OPERATION_LABEL}` };
     },
   },
   "worktree-rebuilt": {
@@ -521,7 +596,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     tone: "quiet",
     read: (row) => {
       const notice = row.payload as unknown as Notice<"worktreeRebuilt">;
-      return { label: `Worktree rebuilt from ${notice.branch}` };
+      return { label: `${WORKTREE_REBUILT_LABEL} ${notice.branch}` };
     },
   },
   "workflow-command": {
@@ -538,7 +613,7 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row, context) => {
       const notice = row.payload as unknown as Notice<"capturesLeftBehind">;
       const folder = homeRelativePath(notice.path, context.places?.homeFolder);
-      return { label: `Earlier undo points left in ${folder}` };
+      return { label: `${CAPTURES_LEFT_BEHIND_LABEL} ${folder}` };
     },
   },
   [SEND_FAILED_ROW_TYPE]: {

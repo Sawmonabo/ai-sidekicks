@@ -74,6 +74,8 @@ pub struct IndexRow {
     /// The session key the row belongs to; for a `Group` row, the group key whose name it is. A
     /// rowid, so below 2^63.
     pub owner_key: u64,
+    /// A reasoning or system row is findable only inside its own conversation.
+    pub transcript_only: bool,
     /// The row's text as the database holds it; the index keeps its tokens, never the text.
     pub text: String,
     /// What a `Tag` row carries besides its text; no other row carries it.

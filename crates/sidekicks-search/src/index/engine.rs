@@ -308,6 +308,7 @@ impl SearchIndex {
             let document_row = DocumentRow {
                 key: row.key,
                 kind: row.kind,
+                transcript_only: row.transcript_only,
                 owner: owner_of_row(row.kind, row.owner_key),
             };
             writer.add_document(row_document(&self.fields, document_row, &row.text, tag))?;
@@ -317,6 +318,7 @@ impl SearchIndex {
             let document_row = DocumentRow {
                 key: long_row.key,
                 kind: long_row.kind,
+                transcript_only: long_row.transcript_only,
                 owner: owner_of_row(long_row.kind, long_row.owner_key),
             };
             writer.add_document(piece_document(

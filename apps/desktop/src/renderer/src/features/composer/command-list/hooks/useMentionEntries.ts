@@ -4,7 +4,7 @@ import type { SessionDirectoryState } from "#renderer/store/session/directory/st
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { sessionMentions } from "../../mentions.js";
+import { sessionMentions } from "#renderer/store/session/mentions.js";
 import type { CommandListEntry } from "../entries.js";
 
 /** Read the folder at the current prefix only. Sessions stay available during a slow file read. */

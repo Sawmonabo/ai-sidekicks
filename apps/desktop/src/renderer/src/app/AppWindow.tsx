@@ -40,7 +40,23 @@ import { AppShell } from "#renderer/layout/AppShell/AppShell.js";
 import { BootCover } from "#renderer/layout/AppShell/BootCover.js";
 import { useBootCover } from "#renderer/layout/AppShell/hooks/useBootCover.js";
 import { OfflineRestore } from "#renderer/features/settings/index.js";
-import { SessionDestinationsProvider } from "#renderer/features/sessions/index.js";
+import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { commandRegistry } from "#renderer/registries/commands/registry.js";
+import { CommandPalette } from "#renderer/layout/CommandPalette/CommandPalette.js";
+import { describePaletteScope } from "#renderer/layout/CommandPalette/describe-scope.js";
+import { isViewRoute } from "#renderer/store/window/layout/views.js";
+import {
+  SessionViewsContext,
+  useSessionViews,
+} from "#renderer/store/window/hooks/useSessionViews.js";
+import { SessionViews } from "./window/SessionViews.js";
+import type { WindowStores } from "./window/stores.js";
+import {
+  DetachedPane,
+  SessionDestinationsProvider,
+  SessionSearch,
+} from "#renderer/features/sessions/index.js";
 import { AlignmentWorkerProvider } from "#renderer/features/repos/index.js";
 import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
 import { useGoneSessionReturn } from "./hooks/useGoneSessionReturn.js";
@@ -48,6 +64,7 @@ import { useHashRouteBinding } from "./hooks/useHashRouteBinding.js";
 import { useHeldPaste } from "./hooks/useHeldPaste.js";
 import { useWindowFocusRefresh } from "./hooks/useWindowFocusRefresh.js";
 import { useWindowCommands } from "./hooks/useWindowCommands.js";
+import { useViewDrag } from "./hooks/useViewDrag.js";
 import { useWindowTitle } from "./hooks/useWindowTitle.js";
 import { AppRouter } from "./AppRouter.js";
 import { windowMountPoint } from "./window/document.js";
@@ -63,6 +80,7 @@ export interface AppStores {
 /** What the app hands one window. */
 export interface AppWindowProps {
   readonly openWindow: OpenWindow;
+  readonly windows: WindowStores;
   /** This window's frame store, which the app keeps so its commands can act on it. */
   readonly frameStore: WindowStore;
   readonly bridge: PlatformBridge;
@@ -97,12 +115,18 @@ export function AppWindow(props: AppWindowProps): React.JSX.Element {
 /** The window's title, its console, and its boot cover until the service has answered. */
 function WindowBody(props: AppWindowProps): React.JSX.Element {
   const { frameStore, hasServiceAnswered } = props;
-  const route = useWindowStore(frameStore, (state) => state.route);
-  useWindowTitle(props.openWindow.window, route, props.appTitle);
+  const clock = useClock();
   const cover = useBootCover(frameStore, hasServiceAnswered);
   return (
     <>
-      <WindowContents {...props} />
+      <AttentionProvider
+        canRead={hasServiceAnswered}
+        attentionFeed={attentionFeedFor(props.bridge)}
+        sessionDirectoryFeed={sessionDirectoryFeedFor(props.bridge)}
+        clock={clock}
+      >
+        <WindowContents {...props} />
+      </AttentionProvider>
       {cover === undefined ? null : (
         <BootCover
           cover={cover}
@@ -122,6 +146,10 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   const { frameStore, bridge, appStores, appearance, hasServiceAnswered } = props;
   const ownerWindow = props.openWindow.window;
   const hash = useLocationHash(ownerWindow);
+  const { windows } = props;
+  const actions = useSessionViews();
+  const layout = useWindowStore(frameStore, (state) => state.layout);
+  const detachedPane = useWindowStore(frameStore, (state) => state.detachedPane);
 
   const route = useWindowStore(frameStore, (state) => state.route);
   const lastOpenedSessionId = useWindowStore(frameStore, (state) => state.lastOpenedSessionId);
@@ -162,7 +190,9 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   // No session opens before the service has answered, since opening one reads it.
   const sessionStore = useActiveSessionStore(
     appStores.sessionStoreRegistry,
-    hasServiceAnswered ? frameStore.activeSessionId : undefined,
+    hasServiceAnswered && (!isViewRoute(route) || detachedPane)
+      ? frameStore.activeSessionId
+      : undefined,
   );
 
   const screenContext: ScreenContext = {
@@ -180,34 +210,77 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     updateReading,
   };
 
+  const drag = useViewDrag(windows, screenContext, ownerWindow);
   return (
-    <AttentionProvider
-      canRead={hasServiceAnswered}
-      attentionFeed={attentionFeedFor(bridge)}
-      sessionDirectoryFeed={sessionDirectoryFeedFor(bridge)}
-      clock={clock}
+    <SessionViewsContext
+      value={{
+        ...actions,
+        isCommandTarget: detachedPane
+          ? windows.list()[0]?.store === frameStore
+          : windows.commandWindow()?.store === frameStore,
+        canCloseView: layout.views.length > 1,
+        isOnScreen: (id) => windows.showing(id) !== undefined,
+        canOpenInNewWindow: (id) => windows.showing(id)?.store.getState().layout.views.length !== 1,
+        openBeside: (id, cursor) => windows.openBeside(frameStore, id, cursor),
+        openInNewWindow: (id) => windows.openInNewWindow(id),
+        closeView: () => windows.closeView(frameStore),
+      }}
     >
+      {hasServiceAnswered ? <WindowTitle {...props} /> : null}
       <SessionDestinationsProvider context={screenContext}>
-        <AppShell
-          context={screenContext}
-          screenRegistry={screenRegistry}
-          lastSettingsPage={appStores.lastSettingsPage}
-          palette={palette}
-          readBoundChord={readBoundChord}
-          onCycleColorScheme={cycleColorScheme}
-          isUpdateStaged={isUpdateStaged(updateReading.reading)}
-          isUnderBootCover={!hasServiceAnswered}
-          onWindowFloorChange={(floor) => {
-            bridge.window
-              .setMinimumSize(props.openWindow.windowId, floor)
-              .catch((failure: unknown) => {
-                recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
-              });
-          }}
-        >
-          <AppRouter context={screenContext} />
-        </AppShell>
+        {detachedPane ? (
+          <LiveAnnouncerProvider clock={clock}>
+            <DetachedPane
+              context={screenContext}
+              address={detachedPane}
+              windowId={props.openWindow.windowId}
+              onReturn={() =>
+                windows.returnPane({ store: frameStore, openWindow: props.openWindow })
+              }
+            />
+            <CommandPalette
+              {...palette}
+              registry={commandRegistry}
+              convention={HOST_KEYBOARD_CONVENTION}
+              scopeLabel={describePaletteScope(route)}
+            />
+          </LiveAnnouncerProvider>
+        ) : (
+          <>
+            <SessionSearch bridge={bridge} frameStore={frameStore} />
+            <AppShell
+              context={screenContext}
+              screenRegistry={screenRegistry}
+              lastSettingsPage={appStores.lastSettingsPage}
+              palette={palette}
+              readBoundChord={readBoundChord}
+              onCycleColorScheme={cycleColorScheme}
+              isUpdateStaged={isUpdateStaged(updateReading.reading)}
+              isUnderBootCover={!hasServiceAnswered}
+              onWindowFloorChange={(floor) => {
+                bridge.window
+                  .setMinimumSize(props.openWindow.windowId, floor)
+                  .catch((failure: unknown) => {
+                    recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
+                  });
+              }}
+            >
+              {isViewRoute(route) ? (
+                <SessionViews context={screenContext} windows={windows} drag={drag} />
+              ) : (
+                <AppRouter context={screenContext} />
+              )}
+            </AppShell>
+          </>
+        )}
       </SessionDestinationsProvider>
-    </AttentionProvider>
+    </SessionViewsContext>
   );
+}
+
+function WindowTitle({ frameStore, openWindow, appTitle, bridge }: AppWindowProps): null {
+  const route = useWindowStore(frameStore, (state) => state.route);
+  const pane = useWindowStore(frameStore, (state) => state.detachedPane?.kind);
+  useWindowTitle(openWindow.window, route, appTitle, bridge, pane);
+  return null;
 }

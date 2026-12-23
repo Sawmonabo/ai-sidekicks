@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::repo::mount::WorkspaceId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
@@ -29,7 +30,7 @@ branded_text! {
 
 /// The `workflow.run.list` input: the runs table's filters (workflow, status, trigger kind and date
 /// range) and the version scope `Show runs` hands in, which comes only with the workflow it belongs
-/// to. Without `sessionId` it lists every run this daemon ran.
+/// to. Session and workspace filters select the owner and the working folder independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -44,7 +45,7 @@ branded_text! {
     "workflowVersionId": ["definitionId"],
 }))]
 pub struct WorkflowRunListRequest {
-    /// The session whose runs are listed; absent, every run this daemon ran.
+    /// Only runs belonging to this session.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -52,6 +53,14 @@ pub struct WorkflowRunListRequest {
     )]
     #[schemars(with = "SessionId")]
     pub session_id: Option<SessionId>,
+    /// Only runs that worked in this workspace's current folder, even from another session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkspaceId")]
+    pub workspace_id: Option<WorkspaceId>,
     /// The workflow whose runs are listed.
     #[serde(
         default,

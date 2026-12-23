@@ -48,6 +48,9 @@ use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy};
 use crate::refusals::ArtifactError;
 use crate::validation::{MANIFEST_FILE_NAME_SQL, MANIFEST_MARKS_SQL};
 
+mod cover;
+mod preview;
+
 /// How many answered refusals the store keeps, across every session, the oldest let go first.
 const REMEMBERED_REFUSALS: usize = 256;
 
@@ -100,6 +103,8 @@ pub enum StagingSource {
     File {
         /// The file's path.
         path: PathBuf,
+        /// Name to retain when a picked file is now a private temporary copy.
+        file_name: Option<String>,
     },
     /// The client's frozen picture, with the service's hits on the page it froze.
     Marks {
@@ -203,7 +208,10 @@ impl StagedAttachmentStore {
         self.copy(
             session_id,
             None,
-            StagingSource::File { path },
+            StagingSource::File {
+                path,
+                file_name: None,
+            },
             picture_limit,
         )
         .await
@@ -221,9 +229,14 @@ impl StagedAttachmentStore {
         let mut mark_count = None;
         let mut replaces = None;
         let opened = match source {
-            StagingSource::File { path } => {
+            StagingSource::File { path, file_name } => {
                 match tokio::task::spawn_blocking(move || open_file(&path)).await? {
-                    Ok(opened) => opened,
+                    Ok(mut opened) => {
+                        if let Some(name) = file_name {
+                            opened.file_name = name;
+                        }
+                        opened
+                    }
                     Err(cause) => return Ok(Err(cause)),
                 }
             }

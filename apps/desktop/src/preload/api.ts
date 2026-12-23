@@ -95,8 +95,8 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
           BRIDGE_CHANNELS.getDroppedFileRef,
           webUtils.getPathForFile(file),
         )) as FilePathRef,
-      savePastedImage: async (bytes): Promise<FilePathRef> =>
-        (await ipcRenderer.invoke(BRIDGE_CHANNELS.savePastedImage, bytes)) as FilePathRef,
+      savePastedImage: async (bytes, previous): Promise<FilePathRef> =>
+        (await ipcRenderer.invoke(BRIDGE_CHANNELS.savePastedImage, bytes, previous)) as FilePathRef,
       openExternal: async (url): Promise<void> => {
         await ipcRenderer.invoke(BRIDGE_CHANNELS.openExternal, url);
       },

@@ -97,7 +97,8 @@ pub struct ArtifactPipeline {
     pub(crate) payloads: Arc<PayloadStore>,
     /// The spool directory and its disk reservations.
     pub(crate) admission: Arc<UploadAdmission>,
-    worker: Arc<IngestWorker>,
+    /// The isolated worker for a staged picture or first page.
+    pub(crate) worker: Arc<IngestWorker>,
 }
 
 /// A spooled file with the format and text classification read as it was written.

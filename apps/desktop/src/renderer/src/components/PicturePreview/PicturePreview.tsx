@@ -1,0 +1,183 @@
+import "./PicturePreview.css";
+import { useRef, useState, type PointerEvent } from "react";
+import type { ArtifactPictureSize } from "@ai-sidekicks/contracts/artifacts/operations";
+import type {
+  SessionAttachmentCoverBox,
+  SessionAttachmentCoverRequest,
+} from "@ai-sidekicks/contracts/session/draft";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { ArtifactPicture } from "#renderer/components/ArtifactPicture/ArtifactPicture.js";
+import { enablePictureZoom } from "./zoom.js";
+
+/** Commit these boxes to the staged file and show its replacement, or reject and keep editing. */
+export type PictureCover = (
+  boxes: SessionAttachmentCoverRequest["boxes"],
+  isOpen: () => boolean,
+) => Promise<void>;
+
+/** Picture or first page, with a cover tool only while the sender owns the staged copy. */
+export function PicturePreview({
+  name,
+  bytes,
+  pageCount,
+  naturalSize,
+  cover,
+}: PicturePreviewProps): React.JSX.Element {
+  const figure = useRef<HTMLElement>(null);
+  const [bounds, setBounds] = useState<string>();
+  const [drag, setDrag] = useState<Drag>();
+  const [boxes, setBoxes] = useState<SessionAttachmentCoverBox[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const done = (): void => {
+    const [first, ...rest] = boxes;
+    if (!cover || !first || saving) return;
+    setSaving(true);
+    setError(undefined);
+    void cover([first, ...rest], () => figure.current?.isConnected === true).catch(
+      (reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Couldn't cover picture");
+        setSaving(false);
+      },
+    );
+  };
+  return (
+    <>
+      <div
+        className="meridian-reader__picture"
+        data-covering={bounds !== undefined}
+        ref={enablePictureZoom}
+      >
+        <figure ref={figure}>
+          <ArtifactPicture bytes={bytes} alt={name} className="meridian-reader__image" />
+          {bounds !== undefined && (
+            <svg
+              aria-hidden="true"
+              viewBox={bounds}
+              onPointerDown={(event) => {
+                if (saving || event.button !== 0 || drag !== undefined) return;
+                const origin = pixelAt(event);
+                if (origin === undefined) return;
+                event.currentTarget.setPointerCapture(event.pointerId);
+                setDrag({ origin, pointerId: event.pointerId });
+              }}
+              onPointerMove={(event) => {
+                if (drag?.pointerId !== event.pointerId) return;
+                const end = pixelAt(event);
+                if (end !== undefined) setDrag({ ...drag, box: rectangle(drag.origin, end) });
+              }}
+              onLostPointerCapture={() => setDrag(undefined)}
+              onPointerUp={(event) => {
+                if (drag?.pointerId !== event.pointerId) return;
+                const end = pixelAt(event);
+                if (end === undefined) return;
+                const box = rectangle(drag.origin, end);
+                if (box.width > 0 && box.height > 0) setBoxes([...boxes, box]);
+                setDrag(undefined);
+              }}
+            >
+              {boxes.map((box, index) => (
+                <rect key={index} {...box} />
+              ))}
+              {drag?.box !== undefined && <rect {...drag.box} />}
+            </svg>
+          )}
+        </figure>
+      </div>
+      <span className="meridian-reader__name">{name}</span>
+      {pageCount !== undefined && <span>Page 1 of {pageCount}</span>}
+      {cover !== undefined && naturalSize !== undefined && (
+        <div className="meridian-reader__cover">
+          {bounds === undefined ? (
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              onClick={() => {
+                const image = figure.current?.querySelector("img");
+                if (
+                  image?.naturalWidth !== naturalSize.width ||
+                  image.naturalHeight !== naturalSize.height
+                ) {
+                  setError("Couldn't match the picture's size. Open it again.");
+                  return;
+                }
+                setError(undefined);
+                setBounds(`0 0 ${String(naturalSize.width)} ${String(naturalSize.height)}`);
+              }}
+            >
+              Cover part of it
+            </button>
+          ) : (
+            <>
+              <span>Drag over what to hide.</span>
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                disabled={saving}
+                onClick={() => {
+                  setBounds(undefined);
+                  setDrag(undefined);
+                  setError(undefined);
+                  setBoxes([]);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="meridian-action-button meridian-action-button--regular meridian-accent-fill"
+                disabled={saving || boxes.length === 0 || drag !== undefined}
+                onClick={done}
+              >
+                Done
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {error !== undefined && <AnnouncedLine element="p" words={error} politeness="assertive" />}
+    </>
+  );
+}
+
+interface PicturePreviewProps {
+  readonly name: string;
+  readonly bytes: Uint8Array;
+  readonly naturalSize?: ArtifactPictureSize | undefined;
+  readonly pageCount?: number | undefined;
+  readonly cover?: PictureCover | undefined;
+}
+
+interface Pixel {
+  readonly x: number;
+  readonly y: number;
+}
+
+interface Drag {
+  readonly origin: Pixel;
+  readonly pointerId: number;
+  readonly box?: SessionAttachmentCoverBox;
+}
+
+// The drawn image and the overlay use the same aspect ratio and transform, including letterboxing.
+function pixelAt(event: PointerEvent<SVGSVGElement>): Pixel | undefined {
+  const matrix = event.currentTarget.getScreenCTM();
+  if (matrix === null) return undefined;
+  const point = matrix.inverse().transformPoint({ x: event.clientX, y: event.clientY });
+  const bounds = event.currentTarget.viewBox.baseVal;
+  return {
+    x: Math.min(bounds.width, Math.max(0, point.x)),
+    y: Math.min(bounds.height, Math.max(0, point.y)),
+  };
+}
+
+function rectangle(start: Pixel, end: Pixel): SessionAttachmentCoverBox {
+  const x = Math.floor(Math.min(start.x, end.x));
+  const y = Math.floor(Math.min(start.y, end.y));
+  return {
+    x,
+    y,
+    width: Math.ceil(Math.max(start.x, end.x)) - x,
+    height: Math.ceil(Math.max(start.y, end.y)) - y,
+  };
+}

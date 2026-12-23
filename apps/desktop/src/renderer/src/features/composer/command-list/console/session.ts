@@ -143,7 +143,7 @@ export function mountedActions(
     press(word, () => {
       const opened = readComposerCommands(input.route).invoke("paneLayout.openInspector");
       if (opened.status !== "ran") return false;
-      if (word === "memory" || word === "hooks") inspectorRequests(sessionStore).open(word);
+      inspectorRequests(sessionStore).open(word);
       return true;
     });
   }

@@ -153,7 +153,7 @@ fn a_page_of_asks_a_child_stop_and_a_moved_message_files_each_row_under_its_run(
     log.session_log.write(
         json!({
             "type": "agent.children.stopped",
-            "payload": { "word": "stopped", "reached": [] },
+            "payload": { "word": "stopped", "reached": [], "names": [] },
         }),
         None,
     );

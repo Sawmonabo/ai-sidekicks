@@ -30,6 +30,7 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   titleBar: { titleBarStyle: "hiddenInset", titleBarOverlay: true },
   keepsRunningWithNoWindow: true,
   applicationMenu: {
+    fileMenuEnd: [],
     // Chrome's console keys: Electron's own row sits on Preview's `Inspect`.
     developerToolsAccelerator: "Alt+Command+J",
     // The panel shows `version` in parentheses; unset, a development build would show Electron's.

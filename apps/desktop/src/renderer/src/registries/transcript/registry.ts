@@ -14,6 +14,7 @@ import type { Unsubscribe } from "#shared/preload-api.js";
  * than the control. Declared beside the holder so commands and feed do not import each other.
  */
 export interface TranscriptActs {
+  readonly closeFind: () => void;
   readonly openFind: () => void;
   readonly stepFindNext: () => void;
   readonly stepFindPrevious: () => void;
@@ -105,6 +106,9 @@ export class MountedTranscript {
  */
 export function forwardActs(perform: (act: TranscriptActName) => void): TranscriptActs {
   return {
+    closeFind: () => {
+      perform("closeFind");
+    },
     openFind: () => {
       perform("openFind");
     },

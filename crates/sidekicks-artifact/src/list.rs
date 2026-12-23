@@ -16,13 +16,14 @@ use rusqlite::{Connection, named_params};
 use sidekicks_contracts::artifacts::operations::{ArtifactListEntry, ArtifactListResponse};
 use sidekicks_contracts::plan::{PlanId, PlanState};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
 
-use crate::manifest_write::{MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, read_manifest};
+use crate::manifest_write::{
+    MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, read_manifest, stored_workspace_path,
+};
 use crate::refusals::ArtifactError;
 
 // The session's plans, oldest first, each with the word its record holds, or accepted where this
@@ -62,11 +63,6 @@ static FILE_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
   ORDER BY manifests.workspace_path, manifests.repo_mount_id"
     )
 });
-
-/// A stored workspace path that is empty, which no write stores.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored workspace path is empty")]
-struct StoredPathEmptyError;
 
 /// The artifacts of `session_id`: its plans, then the files and folders of its chat folder. Fails
 /// with `session.notFound` for a session the daemon does not hold, and as the read fails.
@@ -113,9 +109,7 @@ fn read_list_entries(
                 text_column(row, MANIFEST_COLUMN_COUNT + 2, |text| SessionId::new(&text))?;
             Ok(ArtifactListEntry::File {
                 manifest: read_manifest(row, recorded_on)?,
-                path: text_column(row, MANIFEST_COLUMN_COUNT, |text| {
-                    ComposedText::new(text).ok_or(StoredPathEmptyError)
-                })?,
+                path: text_column(row, MANIFEST_COLUMN_COUNT, stored_workspace_path)?,
                 version_count: safe_int_column(row, MANIFEST_COLUMN_COUNT + 1)?,
             })
         },

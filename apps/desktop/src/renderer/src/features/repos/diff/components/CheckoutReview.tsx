@@ -21,7 +21,7 @@ import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessio
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { BasePicker } from "../../acts/components/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
-import { useBranchContext } from "../../acts/hooks/useBranchContext.js";
+import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
 import { diffFileChangeCounts, type DiffModel } from "../model.js";
 import {

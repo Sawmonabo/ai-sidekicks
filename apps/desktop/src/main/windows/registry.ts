@@ -20,6 +20,7 @@
 
 import { randomUUID } from "node:crypto";
 
+import { MessageChannelMain } from "electron";
 import type {
   App,
   BaseWindow,
@@ -40,9 +41,10 @@ import {
   PREVIEW_CONDITIONS_CHANNEL,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
+  WINDOW_ACTION_CHANNEL,
 } from "#shared/bridge-channels.js";
-import type { NavigationRequest } from "#shared/preload-api.js";
-import { consoleWindowId, isConsoleWindowId } from "#shared/window/frame-name.js";
+import type { NavigationRequest, WindowAction } from "#shared/preload-api.js";
+import { consoleWindowId, isConsoleWindowId, isTornOffWindow } from "#shared/window/frame-name.js";
 import { lastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import type { WindowDefaultSizes } from "#shared/window/size.js";
 
@@ -193,7 +195,8 @@ export class OpenWindows {
    */
   public installLifecycle(app: Pick<App, "on" | "quit">): void {
     this.#app = app;
-    app.on("before-quit", () => {
+    app.on("before-quit", (event) => {
+      if (event.defaultPrevented) return;
       if (this.#isQuitting || this.#hiddenWindowArguments === undefined) {
         return;
       }
@@ -321,6 +324,31 @@ export class OpenWindows {
       ...this.#windows.map((openWindow) => openWindow.rendererWindow),
     ].find((candidate) => candidate !== undefined && candidate.baseWindow === chosenWindow);
     rendererWindow?.view.webContents.toggleDevTools();
+  }
+
+  /** The File menu and the window's native close both act through the renderer's view owner. */
+  public requestWindowAction(action: Exclude<WindowAction, "flush">): void {
+    this.#sendToConsoleDocument(WINDOW_ACTION_CHANNEL, action);
+  }
+
+  /** Ask the shared renderer to commit all window and draft writes within the app's quit wait. */
+  public async flushRenderer(): Promise<void> {
+    const document = this.#hiddenWindow?.view.webContents;
+    if (!document || document.isDestroyed() || !this.#isConsoleDocumentListening) return;
+    const { port1, port2 } = new MessageChannelMain();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        port1.once("message", (event) => {
+          if (event.data === true) resolve();
+          else reject(new Error("The desktop could not finish saving at quit."));
+        });
+        port1.once("close", () => reject(new Error("The desktop closed before saving.")));
+        port1.start();
+        document.postMessage(WINDOW_ACTION_CHANNEL, "flush", [port2]);
+      });
+    } finally {
+      port1.close();
+    }
   }
 
   /** Whether `webContents` is the console document, the one document that holds the bridge. */
@@ -535,6 +563,7 @@ export class OpenWindows {
     return {
       bounds: place === undefined ? this.#newWindowBounds(placeKey) : this.#onScreen(place),
       reveal: {
+        isInactive: !place && isTornOffWindow(placeKey),
         isMaximized: place?.isMaximized ?? false,
         isFullScreen: place?.isFullScreen ?? false,
       },
@@ -593,7 +622,19 @@ export class OpenWindows {
       }
     });
     // `close`, not `closed`: the window's rectangle is still readable. A safe start keeps no place.
-    baseWindow.on("close", () => {
+    baseWindow.on("close", (event) => {
+      // Closing the last detached pane must open its session before this native window goes.
+      if (
+        !isConsoleWindowId(windowId) &&
+        this.#isConsoleDocumentListening &&
+        !this.#isQuitting &&
+        !this.#closingWithTheirDocument.has(openWindow) &&
+        !openWindow.rendererWindow.view.webContents.isDestroyed()
+      ) {
+        event.preventDefault();
+        this.requestWindowAction({ returnPane: windowId });
+        return;
+      }
       if (!this.#closingWithTheirDocument.has(openWindow) && !this.#isSafeStart) {
         this.#keepPlace(openWindow);
       }

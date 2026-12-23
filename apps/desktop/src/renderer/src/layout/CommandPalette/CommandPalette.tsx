@@ -66,8 +66,8 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
         {/* The popup primitive registers the palette's rectangle in the window's airspace. */}
         <OverlayDialogPopup
           container={overlayContainer}
-          backdropClassName="command-palette__backdrop"
-          className="command-palette__popup"
+          backdropClassName="meridian-palette__backdrop"
+          className="command-palette__popup meridian-palette__popup"
           label="Command palette"
           initialFocus={inputRef}
         >
@@ -80,7 +80,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
 
           <Combobox.Input
             ref={inputRef}
-            className="command-palette__input meridian-focus-inset"
+            className="meridian-palette__input meridian-focus-inset"
             placeholder="Search commands"
             aria-label="Search commands"
           />
@@ -106,7 +106,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
             {results.length === 0 ? "" : resultCountLabel}
           </Combobox.Status>
 
-          <div className="command-palette__footer">
+          <div className="meridian-palette__footer">
             <span>Enter to run · Escape to close</span>
             <span>{resultCountLabel}</span>
           </div>

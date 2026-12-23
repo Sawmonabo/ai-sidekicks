@@ -1,10 +1,15 @@
-// The pane kind the repos feature claims: the diff pane.
+// The project review and chat file panes.
 
 import type { PaneRegistry } from "#renderer/registries/panes/registry.js";
 import { REPOS_FEATURE_OWNER } from "./owner.js";
 
-/** Claim the `diff` pane kind in the given registry. */
+/** Register the two file readers with their own layout identities. */
 export function registerReposPanes(registry: PaneRegistry): void {
+  registry.register({
+    kind: "file",
+    owner: REPOS_FEATURE_OWNER,
+    body: () => import("./FilePaneBody.js"),
+  });
   registry.register({
     kind: "diff",
     owner: REPOS_FEATURE_OWNER,

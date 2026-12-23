@@ -11,7 +11,8 @@ import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
+import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
+import { useInspectorHeading } from "../hooks/useInspectorHeading.js";
 import { voices } from "#renderer/services/voice/controller.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -28,9 +29,11 @@ export function CostSection({
   session,
   requests,
   checkoutId,
+  registry,
 }: {
   readonly session: SessionStore;
   readonly checkoutId: string;
+  readonly registry: ProviderAccountListResponse | undefined;
   readonly requests: PaneOpenRequests;
 }): React.JSX.Element {
   const clock = useClock();
@@ -70,22 +73,10 @@ export function CostSection({
       }),
   );
   const receipt = state.kind === "loaded" ? state.value : undefined;
-  const needsNames = receipt?.providers.some((provider) => provider.accounts.length > 0) === true;
-  const registry = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    needsNames ? session.sessionId : undefined,
-    () => (needsNames ? createProviderAccountRead(bridge, clock) : undefined),
-  );
+  const heading = useInspectorHeading<HTMLHeadingElement>(session, "usage");
   const providers = useProviderSections();
   const steps = useSessionStore(session, (held) => held.maxStepsPerTurn);
-  const rows = receipt
-    ? costLines(
-        receipt,
-        providers,
-        registry.state.kind === "loaded" ? registry.state.value.accounts : undefined,
-      )
-    : [];
+  const rows = receipt ? costLines(receipt, providers, registry?.accounts) : [];
   const limits = receipt ? sessionLimits(receipt, steps) : [];
   const copy = useClipboardCopy(() => ({
     text: [
@@ -98,7 +89,9 @@ export function CostSection({
   return (
     <section aria-label="Cost" className="meridian-cost">
       <header className="meridian-cost__row">
-        <h3>Cost</h3>
+        <h3 ref={heading} tabIndex={-1}>
+          Cost
+        </h3>
         {receipt ? <CopyButton label="Copy" clipboardCopy={copy} /> : null}
       </header>
       {state.kind === "not-loaded" ? (
@@ -109,13 +102,6 @@ export function CostSection({
           code={state.refusal.code}
           detail={refusedActWords("load cost", state.refusal)}
           onTryAgain={refresh}
-        />
-      ) : null}
-      {registry.state.kind === "failed" ? (
-        <InlineRefusal
-          code={registry.state.refusal.code}
-          detail={refusedActWords("load accounts", registry.state.refusal)}
-          onTryAgain={() => registry.read?.refresh("user-request")}
         />
       ) : null}
       {rows.map((row) =>

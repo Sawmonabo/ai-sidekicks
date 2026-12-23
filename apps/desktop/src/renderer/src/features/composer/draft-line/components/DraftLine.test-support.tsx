@@ -121,7 +121,7 @@ function LineAndSend(props: {
   readonly workflowStartOperations: WorkflowStartOperations;
 }): React.JSX.Element {
   const { bridge, draftStore, sessionStore } = props.composerProps;
-  const sessionContext = useFollowedSessionContext(bridge, sessionStore.sessionId);
+  const sessionContext = useFollowedSessionContext(bridge, sessionStore);
   const controls = useComposerControls();
   const { commandLineHandlers } = useComposerCommandLineHandlers({
     ...props.composerProps,

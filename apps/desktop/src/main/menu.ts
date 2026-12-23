@@ -37,7 +37,7 @@ const SCHEME_CHOICES: readonly { readonly scheme: SchemePreference; readonly lab
 export function installApplicationMenu(
   appearance: Pick<KeptAppearance, "scheme" | "chooseScheme" | "subscribe">,
   log: Pick<MainDiagnosticLog, "write">,
-  openWindows: Pick<OpenWindows, "toggleDeveloperTools">,
+  openWindows: Pick<OpenWindows, "toggleDeveloperTools" | "requestWindowAction">,
   location: InstallLocation,
   operatingSystem: Pick<MainOperatingSystem, "applicationMenu">,
 ): void {
@@ -64,7 +64,7 @@ export function installApplicationMenu(
     tickedScheme = appearance.scheme;
     Menu.setApplicationMenu(
       Menu.buildFromTemplate(
-        applicationMenuTemplate(menuParts, appearance, pick, developerToolsRows),
+        applicationMenuTemplate(menuParts, appearance, pick, developerToolsRows, openWindows),
       ),
     );
   };
@@ -93,10 +93,22 @@ function applicationMenuTemplate(
   appearance: Pick<KeptAppearance, "scheme">,
   pick: (scheme: SchemePreference) => void,
   developerToolsRows: readonly MenuItemConstructorOptions[],
+  windows: Pick<OpenWindows, "requestWindowAction">,
 ): MenuItemConstructorOptions[] {
   return [
     ...menuParts.leadingMenus,
-    { role: "fileMenu" },
+    {
+      label: "File",
+      submenu: [
+        { label: "New window", click: () => windows.requestWindowAction("new") },
+        {
+          label: "Close",
+          accelerator: "CommandOrControl+W",
+          click: () => windows.requestWindowAction("close"),
+        },
+        ...menuParts.fileMenuEnd,
+      ],
+    },
     { role: "editMenu" },
     {
       label: "View",

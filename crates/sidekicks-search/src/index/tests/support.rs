@@ -69,6 +69,7 @@ pub(super) fn row(key: u64, kind: IndexRowKind, owner_key: u64, text: &str) -> I
         key,
         kind,
         owner_key,
+        transcript_only: false,
         text: text.to_string(),
         tag: None,
     }

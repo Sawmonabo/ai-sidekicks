@@ -306,6 +306,7 @@ fn insert_completed_session(
         .expect("the test makes the subagent's run a child of the lead's");
     let completed = SessionEventType::AgentRunCompleted;
     let sent = SessionEvent::UserMessageSent(UserMessageSentPayload {
+        attachments: Vec::new(),
         mentions: Vec::new(),
         session_id,
         queue_item_id: None,

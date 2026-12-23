@@ -32,6 +32,12 @@ type ScopedEntityRef<TEntityKind extends EntityKind> = EntityRef & {
   readonly kind: TEntityKind;
 };
 
+/** The name travels with the press. Only the artifact id persists in a saved layout. */
+type StoredFileRef = ScopedEntityRef<"artifact"> & {
+  readonly name?: string;
+  readonly line?: number | undefined;
+};
+
 /**
  * The entity kinds that own a checkout, which the inspector and the diff pane are both
  * views of: a worktree on a project session, a workspace on a chat.
@@ -104,12 +110,15 @@ interface PaneEntityScopeByKind {
   readonly transcript: never;
   /** Keyed by the inspected checkout's own kind; there is nothing to inspect without one. */
   readonly inspector: ScopedEntityRef<CheckoutEntityKind>;
+  /** A chat file has its own pane and its own version history. */
+  readonly file: StoredFileRef;
   /**
    * Review: the changes of the checkout it was opened from, so the same kinds, or what one
    * workflow run changed between two of its snapshot points.
    */
   readonly diff:
     | ScopedEntityRef<CheckoutEntityKind>
+    | StoredFileRef
     | WorkflowRunComparisonRef
     | CloudTaskComparisonRef;
   /**
@@ -151,8 +160,9 @@ const PANE_ENTITY_SCOPES: {
 } = {
   transcript: { entityKinds: [], entityRequired: false },
   inspector: { entityKinds: CHECKOUT_ENTITY_KINDS, entityRequired: true },
+  file: { entityKinds: ["artifact"], entityRequired: true },
   diff: {
-    entityKinds: [...CHECKOUT_ENTITY_KINDS, "workflow-run", "cloud-task"],
+    entityKinds: [...CHECKOUT_ENTITY_KINDS, "workflow-run", "cloud-task", "artifact"],
     entityRequired: true,
   },
   browser: { entityKinds: [], entityRequired: false },
@@ -183,7 +193,8 @@ export type EntityOptionalPaneKind = {
  * optional on the opener, so there is one way to say "no link".
  */
 export interface PaneLink {
-  readonly linkedSourcePaneId: string;
+  readonly linkedSourcePaneId?: string;
+  readonly restoreFocus?: (() => void) | undefined;
 }
 
 /**

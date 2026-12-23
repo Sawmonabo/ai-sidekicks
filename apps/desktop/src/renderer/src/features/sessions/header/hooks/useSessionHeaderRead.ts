@@ -1,3 +1,4 @@
+import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
@@ -11,8 +12,11 @@ import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 export function useSessionHeaderRead(
   sessionId: string | undefined,
   draftShape: SessionShape | undefined,
-): SessionDisplayTitle | undefined {
+): {
+  readonly title: SessionDisplayTitle | undefined;
+  readonly entry: SessionListEntry | undefined;
+} {
   const { directory } = useAttention();
   const entry = sessionId === undefined ? undefined : listedSessionOf(directory, sessionId);
-  return sessionDisplayTitleOf(entry ?? { shape: draftShape });
+  return { title: sessionDisplayTitleOf(entry ?? { shape: draftShape }), entry };
 }

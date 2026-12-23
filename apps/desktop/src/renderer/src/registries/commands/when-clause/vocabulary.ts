@@ -46,3 +46,6 @@ export type FrameCommand = Omit<CommandDefinition, "when"> & {
 export type FrameKeybinding = Omit<Keybinding, "when"> & {
   readonly when?: WhenClauseKey;
 };
+
+/** A focused Find field evaluates these keys locally, independently of window-wide shortcuts. */
+export const WHEN_FIND_FOCUSED = "findFocused";

@@ -2,7 +2,7 @@
 //! transcript rows; `transcript.reasoning.read`, a run's reasoning kept whole;
 //! `transcript.childRun.expand`, one child run's own rows; `transcript.patch.list`, the patches a
 //! tool call's row left out; `transcript.body.read`, a row's large body or whole output, part by
-//! part; and `transcript.search`, one session's find over every row it holds, newest first. Each
+//! part; and `transcript.search`, one session's find over its rows in either direction. Each
 //! reads only the session or run the request names, up to the request's own limit.
 
 use std::sync::Arc;

@@ -87,10 +87,18 @@ export class PastedImages {
    * before the picture was kept. No size bound is applied here: what is too large is refused by
    * the service's staging and by the provider, in their own words.
    */
-  public async save(owner: FilePathRefOwner, bytes: unknown): Promise<FilePathRef> {
+  public async save(
+    owner: FilePathRefOwner,
+    bytes: unknown,
+    previous?: unknown,
+  ): Promise<FilePathRef> {
     if (!(bytes instanceof ArrayBuffer) || bytes.byteLength === 0) {
       throw new TypeError("A pasted picture arrives as its bytes, and never empty.");
     }
+    const replaced =
+      previous === undefined
+        ? undefined
+        : this.#filePathRefs.requirePath(owner, previous, "attach");
     // A paste during the start's preparation waits on it and fails with it.
     await this.prepare();
     const filePath = path.join(this.#folder, `${PASTED_IMAGE_FILE_PREFIX}${randomUUID()}`);
@@ -101,6 +109,7 @@ export class PastedImages {
       throw new Error("The window the picture was pasted into has closed.");
     }
     this.#pathsOf(owner).push(filePath);
+    if (replaced !== undefined) this.removeCopied(owner, [replaced]);
     return this.#filePathRefs.mint(owner, "attach", filePath);
   }
 

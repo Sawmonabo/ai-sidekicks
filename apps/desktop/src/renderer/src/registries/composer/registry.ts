@@ -7,6 +7,7 @@ import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/q
 // session, so the conversation above it is already at the height it keeps.
 
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import type { Clock } from "#renderer/lib/clock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -78,10 +79,19 @@ export interface ComposerRenderers {
     readonly asked: QuestionAskedPayload;
     readonly answer: string | undefined;
   }) => React.JSX.Element;
+  /** The same conversion form for a chat in the strip and in the session list. */
+  readonly convert: (props: {
+    readonly bridge: PlatformBridge;
+    readonly sessionId: SessionId;
+    readonly initialPath?: string;
+    readonly onClose: () => void;
+  }) => React.JSX.Element;
   /** The composer over an open session. */
   readonly open: ComposerRenderer;
   /** The editable box before the session exists. */
   readonly draft: (props: DraftComposerProps) => React.ReactNode;
+  /** Identify the in-memory message to discard when a session is purged. */
+  readonly draftKey: (sessionId: string) => string;
   /** Transfer a draft to a newly created session before its first send. */
   readonly promote: (
     view: DraftView,

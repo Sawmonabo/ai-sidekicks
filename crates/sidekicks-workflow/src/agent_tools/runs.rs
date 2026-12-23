@@ -96,6 +96,7 @@ impl WorkflowTools {
         }
         let request = WorkflowRunListRequest {
             session_id: None,
+            workspace_id: None,
             definition_id: input.definition_id,
             workflow_version_id: input.workflow_version_id,
             status: input.status,

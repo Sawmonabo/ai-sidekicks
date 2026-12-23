@@ -147,7 +147,7 @@ impl WorkflowTurn {
                 item,
                 route: SendRoute::InterruptedChild,
                 retries: None,
-                attachment_kinds: Vec::new(),
+                attachments: Vec::new(),
             })
             .await?)
     }

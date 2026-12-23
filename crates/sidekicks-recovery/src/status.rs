@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use sidekicks_contracts::daemon::recovery::{
     DaemonRecoveryHaltedRun, DaemonRecoverySession, DaemonRecoverySessionState,
@@ -19,6 +19,7 @@ use sidekicks_contracts::daemon::recovery::{
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::directory::SessionListDamage;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::recovery::{
@@ -27,6 +28,7 @@ use sidekicks_contracts::session::recovery::{
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
+use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
@@ -72,6 +74,7 @@ pub(crate) enum SessionWriteRefusal {
 enum ListedSessionStage {
     Rebuilding,
     Settling,
+    Continuing,
 }
 
 // Where one damaged session stands, with what each state carries.
@@ -93,6 +96,7 @@ struct TrackerState {
     has_store_failed: bool,
     // The damaged sessions, in id order, which is the order they were created in.
     sessions: BTreeMap<SessionId, SessionRecovery>,
+    directory: Weak<SessionListFeed>,
     // The sessions the pass has yet to rebuild and settle, kept apart from the damaged ones: after
     // a repair of the file that is every session, too many for each status read to carry.
     rebuilding_sessions: HashMap<SessionId, ListedSessionStage>,
@@ -110,10 +114,26 @@ impl RecoveryStatusTracker {
                 is_pass_listing: true,
                 has_store_failed: false,
                 sessions: BTreeMap::new(),
+                directory: Weak::new(),
                 rebuilding_sessions: HashMap::new(),
                 halted_runs: BTreeMap::new(),
             }),
         }
+    }
+
+    /// Notify the live directory when recovery changes a row without appending a session event.
+    pub fn refresh_directory_on_damage(&self, directory: &Arc<SessionListFeed>) {
+        self.lock().directory = Arc::downgrade(directory);
+    }
+
+    /// The damaged history a directory row must show, including its last readable instant.
+    pub fn list_damage(&self, session_id: &SessionId) -> Option<SessionListDamage> {
+        Some(match self.lock().sessions.get(session_id)? {
+            SessionRecovery::Degraded(point) => SessionListDamage::Degraded {
+                last_applied_at: point.last_occurred_at.clone(),
+            },
+            SessionRecovery::Damaged => SessionListDamage::Damaged {},
+        })
     }
 
     /// Marks the pass's sessions listed, each one it must rebuild marked rebuilding: the daemon
@@ -157,15 +177,22 @@ impl RecoveryStatusTracker {
         state.sessions.remove(session_id);
         state
             .rebuilding_sessions
-            .insert(*session_id, ListedSessionStage::Settling);
+            .insert(*session_id, ListedSessionStage::Continuing);
     }
 
     /// Marks a session's projections current, so it is no longer rebuilding or damaged; its
     /// halted runs stay, since a halt needs the person whatever the projections.
     pub fn mark_session_healthy(&self, session_id: &SessionId) {
         let mut state = self.lock();
-        state.rebuilding_sessions.remove(session_id);
-        state.sessions.remove(session_id);
+        let was_continuing =
+            state.rebuilding_sessions.remove(session_id) == Some(ListedSessionStage::Continuing);
+        let was_damaged = state.sessions.remove(session_id).is_some();
+        if (was_continuing || was_damaged)
+            && let Some(feed) = state.directory.upgrade()
+        {
+            drop(state);
+            feed.refresh([*session_id]);
+        }
     }
 
     /// Marks a session deleted, so it is no longer listed, its halted runs with it.
@@ -406,6 +433,10 @@ impl RecoveryStatusTracker {
         let mut state = self.lock();
         state.rebuilding_sessions.remove(session_id);
         state.sessions.insert(*session_id, recovery);
+        if let Some(feed) = state.directory.upgrade() {
+            drop(state);
+            feed.refresh([*session_id]);
+        }
     }
 
     // A panic while the lock was held leaves the state as whole as each mark leaves it, so a

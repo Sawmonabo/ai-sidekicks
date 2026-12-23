@@ -171,6 +171,10 @@ macro_rules! artifact_read_arm {
             /// written.
             #[garde(dive)]
             pub manifest: ArtifactManifest,
+            /// Relative to a managed chat folder. Uploaded display names confer no file access.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with = "ComposedText")]
+            pub workspace_path: Option<ComposedText>,
             /// The version in view, from 1, oldest first; never above `versionCount`.
             #[garde(custom(|number: &SafeInt<1>, (): &()| {
                 is_version_in_count(*number, self.version_count)

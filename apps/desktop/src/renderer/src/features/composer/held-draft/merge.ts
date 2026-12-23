@@ -1,6 +1,6 @@
 // How a newer held draft meets typing this composer has not saved yet. Nothing either side wrote is
 // lost: words one side already holds are kept once, and two different texts are both kept, the held
-// one first. Of what rides with the words, every file and skill pick from both sides is kept, and
+// one first. Of what rides with the words, files removed since the last shared draft stay removed, and
 // the held draft's speed and repository stand, this composer's filling in only where it named none.
 
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
@@ -12,8 +12,15 @@ export function skillPickKey(pick: QueuedSkillPick): string {
 }
 
 /** The draft that keeps both the held draft and this composer's unsaved one. */
-export function mergeDrafts(held: SessionDraft, own: SessionDraft): SessionDraft {
-  return { text: mergeTexts(held.text, own.text), extras: mergeExtras(held.extras, own.extras) };
+export function mergeDrafts(
+  held: SessionDraft,
+  own: SessionDraft,
+  previous?: SessionDraft,
+): SessionDraft {
+  return {
+    text: mergeTexts(held.text, own.text),
+    extras: mergeExtras(held.extras, own.extras, previous?.extras),
+  };
 }
 
 /** Both texts, each kept once: one that holds the other stands for both. */
@@ -27,9 +34,18 @@ function mergeTexts(held: string, own: string): string {
   return `${held}\n\n${own}`;
 }
 
-/** Every file and pick of both, the held speed and repository first. */
-function mergeExtras(held: SessionDraftExtras, own: SessionDraftExtras): SessionDraftExtras {
-  const attachments = [...new Set([...(held.attachments ?? []), ...(own.attachments ?? [])])];
+/** Keep concurrent picks without resurrecting a removed or covered file. */
+function mergeExtras(
+  held: SessionDraftExtras,
+  own: SessionDraftExtras,
+  previous: SessionDraftExtras | undefined,
+): SessionDraftExtras {
+  const before = new Set(previous?.attachments);
+  const theirs = new Set(held.attachments);
+  const ours = new Set(own.attachments);
+  const attachments = [...new Set([...theirs, ...ours])].filter(
+    (id) => !before.has(id) || (theirs.has(id) && ours.has(id)),
+  );
   const skills = [...(held.skills ?? [])];
   for (const pick of own.skills ?? []) {
     if (!skills.some((kept) => skillPickKey(kept) === skillPickKey(pick))) {

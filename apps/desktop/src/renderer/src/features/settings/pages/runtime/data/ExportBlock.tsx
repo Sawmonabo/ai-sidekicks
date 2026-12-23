@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+import { REVEAL_WORDS } from "#renderer/lib/reveal-words.js";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -9,12 +9,6 @@ import { formatByteQuantity, formatCount } from "#renderer/lib/wire/figures.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { RUNTIME_CONTROLS } from "../controls.js";
 import { useDataExport } from "./hooks/useDataExport.js";
-
-const REVEAL_WORDS: Readonly<Record<SupportedPlatform, string>> = {
-  darwin: "Show in Finder",
-  win32: "Show in File Explorer",
-  linux: "Show in Folder",
-};
 
 /** Export to the folder chosen in the native dialog, retaining its token for the reveal action. */
 export function ExportBlock(): ReactNode {

@@ -4,6 +4,8 @@
 // control nobody can perform is left out, so a close prop is forwarded only where the caller owns
 // the pane.
 
+import { ChatArtifacts } from "#renderer/services/artifacts/hooks/useSessionArtifacts.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useMemo } from "react";
 
 import { OpenWebLink } from "#renderer/components/Markdown/WebLink.js";
@@ -40,8 +42,12 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
 
   // Read through the store's selector so the pane follows a new address within its session; the
   // router mounts the screen anew for another session.
-  const route = useWindowStore(context.frameStore, (state) => state.route);
-  const routeWriteCount = useWindowStore(context.frameStore, (state) => state.routeWriteCount);
+  const view = useSessionViews();
+  const route = useWindowStore(context.frameStore, (state) => view.route ?? state.route);
+  const routeWriteCount = useWindowStore(
+    context.frameStore,
+    (state) => view.routeWriteCount ?? state.routeWriteCount,
+  );
   // The feed keeps the line until the next act itself, keyed on the arrival it draws for.
   const goneSessionTarget = useWindowStore(
     context.frameStore,
@@ -68,11 +74,12 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
         <WorkflowWindow value={context.frameStore}>
           <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
             <TranscriptPaneBody
+              uiStateStore={context.uiStateStore}
               rowRenderer={registeredTranscriptRowRenderer()}
               sessionStore={context.sessionStore}
               messageAnchorCursor={sessionMessageAnchorCursor(route)}
               routeWriteCount={routeWriteCount}
-              goneSessionTarget={goneSessionTarget}
+              goneSessionTarget={view.isFocused ? goneSessionTarget : undefined}
               readTranscriptPage={readTranscriptPage}
               readTranscriptBody={readTranscriptBody}
               isServiceUnreachable={isServiceUnreachable}
@@ -92,21 +99,23 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
   return (
     <OpenWebLink value={openLink}>
-      <WorkflowWindow value={frameStore}>
-        <TranscriptFeed
-          child={props.child}
-          isActive={props.isFocused}
-          rowRenderer={registeredTranscriptRowRenderer()}
-          feedLabel={props.child.head.agentName ?? "Sidekick"}
-          sessionStore={props.sessionStore}
-          messageAnchorCursor={props.messageAnchorCursor}
-          readChildPage={props.readChildPage}
-          readTranscriptBody={readTranscriptBody}
-          isServiceUnreachable={
-            connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
-          }
-        />
-      </WorkflowWindow>
+      <ChatArtifacts value={undefined}>
+        <WorkflowWindow value={frameStore}>
+          <TranscriptFeed
+            child={props.child}
+            isActive={props.isFocused}
+            rowRenderer={registeredTranscriptRowRenderer()}
+            feedLabel={props.child.head.agentName ?? "Sidekick"}
+            sessionStore={props.sessionStore}
+            messageAnchorCursor={props.messageAnchorCursor}
+            readChildPage={props.readChildPage}
+            readTranscriptBody={readTranscriptBody}
+            isServiceUnreachable={
+              connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
+            }
+          />
+        </WorkflowWindow>
+      </ChatArtifacts>
     </OpenWebLink>
   );
 }

@@ -272,6 +272,7 @@ async fn fixture() -> Fixture {
         &log.followers,
         Arc::clone(&scheduler),
         &*plan_holds,
+        |_| None,
     ));
     let machine = LocalMachine {
         machine_id: MachineId::new(mint_uuid_v7().to_string()).expect("a machine id"),

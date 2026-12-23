@@ -27,6 +27,7 @@ export const GLYPH_BY_PANE_KIND: Readonly<Record<PaneKind, GlyphName>> = {
   transcript: "transcript",
   inspector: "inspector",
   diff: "diff",
+  file: "artifact",
   browser: "browser",
   terminal: "terminal",
   agents: "agent",
@@ -40,6 +41,7 @@ export const TITLE_BY_PANE_KIND: Readonly<Record<PaneKind, string>> = {
   transcript: "Transcript",
   inspector: "Inspector",
   diff: "Review",
+  file: "File",
   browser: "Preview",
   terminal: "Terminal",
   agents: "Sidekicks",
@@ -60,6 +62,10 @@ export interface PaneFrameProps {
   readonly kind: PaneKind;
   /** The id the pane's `<section>` names itself by; minted with `useId` when absent. */
   readonly headingId?: string;
+  /** A short heading for a pane whose subject has a display name. */
+  readonly heading?: string | undefined;
+  /** Return to the pane that opened this one. */
+  readonly onBack?: (() => void) | undefined;
   readonly sessionId: string | undefined;
   readonly runId?: string | undefined;
   readonly entity?: EntityRef | undefined;
@@ -105,19 +111,50 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
       onKeyDownCapture={props.onKeyDownCapture}
     >
       <header className="meridian-pane__head" ref={registerDragHandle}>
-        <span className="meridian-pane__kind">
-          <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} size={PANE_KIND_GLYPH_SIZE} />
-        </span>
-        <PaneBreadcrumb
-          crumbsId={headingId}
-          currentCrumb={title}
-          currentCrumbId={hostControls?.titleId}
-          sessionId={props.sessionId}
-          runId={props.runId}
-          entity={props.entity}
-        />
+        {props.onBack ? (
+          <button
+            type="button"
+            className="meridian-pane__control"
+            aria-label="Back"
+            onClick={props.onBack}
+          >
+            <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
+          </button>
+        ) : (
+          <span className="meridian-pane__kind">
+            <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} size={PANE_KIND_GLYPH_SIZE} />
+          </span>
+        )}
+        {props.heading === undefined ? (
+          <PaneBreadcrumb
+            crumbsId={headingId}
+            currentCrumb={title}
+            currentCrumbId={hostControls?.titleId}
+            sessionId={props.sessionId}
+            runId={props.runId}
+            entity={props.entity}
+          />
+        ) : (
+          <HoverLabel text={props.heading} textRole="visible-text">
+            <span id={headingId} className="meridian-pane__breadcrumb meridian-pane__subject">
+              <span id={hostControls?.titleId}>{props.heading}</span>
+            </span>
+          </HoverLabel>
+        )}
         <span className="meridian-pane__controls">
           {props.actions}
+          {hostControls?.window ? (
+            <HoverLabel text={hostControls.window.label} textRole="visible-text">
+              <button
+                type="button"
+                className="meridian-pane__control"
+                aria-label={hostControls.window.label}
+                onClick={hostControls.window.toggle}
+              >
+                <Glyph name="copy" size={GLYPH_SIZE_CHROME} />
+              </button>
+            </HoverLabel>
+          ) : null}
           {fullWidth === undefined ? null : (
             // A toggle keeps one name and carries its state in `aria-pressed`; only the hover
             // title flips, and while held its words are spoken as the description.

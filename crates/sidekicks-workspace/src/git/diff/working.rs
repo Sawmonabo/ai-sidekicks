@@ -57,7 +57,7 @@ impl PlainCapture {
 pub(crate) struct Query {
     root: PathBuf,
     plain: Option<PlainCapture>,
-    summary_only: bool,
+    summary_paths: Option<bool>,
 }
 
 struct Comparison {
@@ -78,7 +78,7 @@ pub async fn read_changes(
         let request = Request(Work::Changes(Query {
             root: root.to_owned(),
             plain: plain.map(|(_, capture)| capture),
-            summary_only: false,
+            summary_paths: None,
         }));
         let mut stream = wsl::open(git.spawner(), place, &request).await?;
         let (base, head, count): (String, Option<GitObjectId>, usize) = stream.read_reply().await?;
@@ -108,17 +108,18 @@ pub async fn read_summary(
     place: Option<&Place>,
     root: &Path,
     plain: Option<(&Path, PlainCapture)>,
+    include_paths: bool,
 ) -> Result<GitDiffSummaryResponse, DiffError> {
     if let Some(Place::Wsl(place)) = place {
         let request = Request(Work::Changes(Query {
             root: root.to_owned(),
             plain: plain.map(|(_, capture)| capture),
-            summary_only: true,
+            summary_paths: Some(include_paths),
         }));
         return Ok(wsl::request(git.spawner(), place, &request).await?);
     }
     let capture = plain.map(|(data, capture)| capture.folder(data));
-    local_summary(git, place, root, capture.as_deref()).await
+    local_summary(git, place, root, capture.as_deref(), include_paths).await
 }
 
 /// Answers with counts alone or streams each patch separately so the whole diff never
@@ -127,8 +128,8 @@ pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) 
     require_absolute(&query.root)?;
     let data = &wsl::guest_folders(git.spawner())?.data;
     let folder = query.plain.map(|capture| capture.folder(data));
-    if query.summary_only {
-        let counts = local_summary(git, None, &query.root, folder.as_deref())
+    if let Some(include_paths) = query.summary_paths {
+        let counts = local_summary(git, None, &query.root, folder.as_deref(), include_paths)
             .await
             .map_err(io::Error::other)?;
         return stream.reply(&counts).await;
@@ -177,9 +178,10 @@ async fn local_summary(
     place: Option<&Place>,
     root: &Path,
     plain: Option<&Path>,
+    include_paths: bool,
 ) -> Result<GitDiffSummaryResponse, DiffError> {
     let comparison = compare(git, place, root, plain, SUMMARY_OPTIONS).await?;
-    summary(&comparison.output, comparison.unreadable.len())
+    summary(&comparison.output, comparison.unreadable, include_paths)
 }
 
 async fn compare(

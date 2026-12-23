@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::session::directory::{
-    SESSION_ACTIVITY_RENEW_INTERVAL_MS, SessionActivity, SessionListEntry,
+    SESSION_ACTIVITY_RENEW_INTERVAL_MS, SessionActivity, SessionListDamage, SessionListEntry,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -124,12 +124,13 @@ struct OpenList {
 impl SessionListFeed {
     /// The list read through `reads`, kept current from `followers`' committed events and renewed
     /// on `scheduler`'s wakes, a session reading waiting while `plan_holds` has a plan of its
-    /// waiting.
+    /// waiting. A damaged row names the decision needed before it can take work again.
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         followers: &Arc<SessionEventFollowers>,
         scheduler: Arc<Scheduler>,
         plan_holds: &dyn PlanHolds,
+        history_damage: impl Fn(&SessionId) -> Option<SessionListDamage> + Send + Sync + 'static,
     ) -> Self {
         let pending = Arc::new(PendingSessions::default());
         let is_listening = Arc::new(AtomicBool::new(false));
@@ -149,7 +150,7 @@ impl SessionListFeed {
         };
         Self {
             reads,
-            row_sql: Arc::new(ListRowSql::new(plan_holds)),
+            row_sql: Arc::new(ListRowSql::new(plan_holds, history_damage)),
             scheduler,
             pending,
             refreshes: tokio::sync::watch::Sender::new(()),
@@ -183,6 +184,7 @@ impl SessionListFeed {
             followers,
             scheduler,
             &crate::plan_holds::NoPlanHolds,
+            |_| None,
         ))
     }
 

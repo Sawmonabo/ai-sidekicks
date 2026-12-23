@@ -2,6 +2,7 @@
 // session is open. It draws no body box: `PaneFrame` renders `.meridian-pane__body`, and a wrapper
 // would break the flex chain the feed's scroll container depends on.
 
+import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import type { GoneSessionRaise } from "#renderer/store/window/store.js";
@@ -12,6 +13,7 @@ import { TranscriptFeed } from "./TranscriptFeed.js";
 
 /** What the body needs to choose between the feed and its empty state. */
 export interface TranscriptPaneBodyProps {
+  readonly uiStateStore?: UiStateStore | undefined;
   /** The registered row renderer. */
   readonly rowRenderer: TranscriptRowRenderer;
   readonly sessionStore: SessionStore | undefined;
@@ -49,6 +51,7 @@ export function TranscriptPaneBody(props: TranscriptPaneBodyProps): React.JSX.El
   return (
     <TranscriptFeed
       key={props.sessionStore.sessionId}
+      uiStateStore={props.uiStateStore}
       sessionStore={props.sessionStore}
       rowRenderer={props.rowRenderer}
       feedLabel="Transcript"

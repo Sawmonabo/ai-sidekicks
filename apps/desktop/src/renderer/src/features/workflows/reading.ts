@@ -4,12 +4,12 @@
 // `callDaemon`, so each reply is parsed against its method's registered shape; a refusal rejects
 // the read and becomes its failed state.
 
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDefinitionListResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
 import type {
   WorkflowRunListCursor,
+  WorkflowRunListRequest,
   WorkflowRunListResponse,
   WorkflowRunSummary,
 } from "@ai-sidekicks/contracts/workflow/run/list";
@@ -59,7 +59,7 @@ export function createRunCountRead(sources: WorkflowReadSources): PushDrivenRead
 export function createRunListRead(
   sources: WorkflowReadSources,
   readAsk: () => RunListAsk,
-  sessionId?: SessionId,
+  scope?: Pick<WorkflowRunListRequest, "sessionId" | "workspaceId">,
 ): PushDrivenRead<RunListAnswer> {
   const { bridge, clock, feed } = sources;
   const listRead: PushDrivenRead<RunListAnswer> = new PushDrivenRead({
@@ -67,8 +67,7 @@ export function createRunListRead(
     origin: "workflow-runs",
     read: async (signal) => {
       const ask = readAsk();
-      const request =
-        sessionId === undefined ? runListRequestFor(ask.filters, clock.now()) : { sessionId };
+      const request = scope ?? runListRequestFor(ask.filters, clock.now());
       const readPage = (limit: number, cursor: WorkflowRunListCursor | undefined) =>
         callDaemon(
           bridge,

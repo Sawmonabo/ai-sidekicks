@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::draft::{
@@ -251,6 +252,11 @@ impl SessionDraftStore {
         })
     }
 
+    /// Tell the open composers to read the revision committed with an attachment replacement.
+    pub fn attachment_replaced(&self, session_id: SessionId) {
+        self.followers.wake(session_id);
+    }
+
     /// Sends the session's held draft through `outlet` now, then again after each change to it,
     /// until the returned detach runs; a later read that fails ends the stream with that failure,
     /// and the read pool closing at the daemon's stop ends it finished. Refused `session.notFound`
@@ -293,6 +299,33 @@ impl SessionDraftStore {
             reading.abort();
             store.followers.remove(session_id, &wake);
         }))
+    }
+}
+
+/// Replace a picture wherever the saved draft names it, in the same write as the new manifest.
+/// A draft changed in another window keeps all its other files and its own text.
+pub fn replace_attachment_statement(
+    session: SessionId,
+    previous: ArtifactId,
+    next: ArtifactId,
+    now: &WireInstant,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed("UPDATE session_drafts
+            SET extras = json_set(extras, '$.attachments',
+                    (SELECT json_group_array(CASE value WHEN @previous THEN @next ELSE value END
+                                              ORDER BY key)
+                     FROM json_each(extras, '$.attachments'))),
+                updated_at = @now, revision = revision + 1
+            WHERE session_id = @session
+              AND EXISTS (SELECT 1 FROM json_each(extras, '$.attachments') WHERE value = @previous)"),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session", session.text().as_str()),
+            text_binding("@previous", previous.text().as_str()),
+            text_binding("@next", next.text().as_str()),
+            text_binding("@now", now.as_str()),
+        ]),
+        expected_row_count: None,
     }
 }
 

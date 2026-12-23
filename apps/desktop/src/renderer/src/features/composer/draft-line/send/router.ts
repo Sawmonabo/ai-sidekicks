@@ -1,4 +1,5 @@
-import { addressMessage, sessionMentions } from "../../mentions.js";
+import { addressMessage } from "../../mentions.js";
+import { sessionMentions } from "#renderer/store/session/mentions.js";
 // The send router: every send resolves through it to `agent.queueItem.create`, whether a turn is
 // running or not. A message sent mid-turn waits on the session's queue until the agent takes it
 // at its next step, so a run-addressed composer sends the same call as a session-addressed one.

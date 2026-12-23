@@ -118,34 +118,35 @@ export function useMessageAnchorRowKey(inputs: MessageAnchorRowKeyInputs): Messa
  * later leaves the log is not chased back. Answers how the reading back stands: `not-in-history`
  * once the daemon holds no row at the cursor, or `undefined` when none is owed.
  */
-function useReadBackToMessage(
+export function useReadBackToMessage(
   messageAnchorCursor: string | undefined,
   eventId: string | undefined,
   history: TranscriptHistory | undefined,
+  visit: object | string | undefined = messageAnchorCursor,
 ): MessageReadBack | undefined {
-  const [reachedCursor, setReachedCursor] = useState<string | undefined>(undefined);
-  const askedCursor = useRef<string | undefined>(undefined);
+  const [reached, setReached] = useState<typeof visit>(undefined);
+  const asked = useRef<typeof visit>(undefined);
   // Keyed on the history object, which is new whenever a read ends, so a link that waited on
   // another read asks as soon as that one is over.
   useEffect(() => {
-    if (messageAnchorCursor === undefined || reachedCursor === messageAnchorCursor) {
+    if (messageAnchorCursor === undefined || reached === visit) {
       return;
     }
     if (eventId !== undefined) {
-      setReachedCursor(messageAnchorCursor);
+      setReached(visit);
       return;
     }
     if (
       history !== undefined &&
-      askedCursor.current !== messageAnchorCursor &&
+      asked.current !== visit &&
       history.readAroundRow(messageAnchorCursor as EventCursor)
     ) {
-      askedCursor.current = messageAnchorCursor;
+      asked.current = visit;
     }
-  }, [messageAnchorCursor, reachedCursor, eventId, history]);
+  }, [messageAnchorCursor, visit, reached, eventId, history]);
   if (
     messageAnchorCursor === undefined ||
-    reachedCursor === messageAnchorCursor ||
+    reached === visit ||
     eventId !== undefined ||
     history === undefined
   ) {

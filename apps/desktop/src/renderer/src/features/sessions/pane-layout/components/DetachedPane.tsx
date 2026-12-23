@@ -1,0 +1,83 @@
+import { useEffect, useState } from "react";
+import { PaneControlsContext } from "#renderer/components/PaneFrame/controls.js";
+import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
+import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
+import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
+import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
+import { PANE_WIDTH_RULE_BY_KIND } from "../widths.js";
+import { PaneBody } from "./PaneBody.js";
+
+/** A pane in its own window keeps the session binding even after its view closes. */
+export function DetachedPane({
+  context,
+  address,
+  windowId,
+  onReturn,
+}: {
+  readonly context: ScreenContext;
+  readonly address: BlockPaneAddress;
+  readonly windowId: string;
+  readonly onReturn: () => void;
+}): React.JSX.Element {
+  const { bridge, frameStore, sessionStore, uiStateStore, draftStore, paneRegistry } = context;
+  const returning = useWindowStore(frameStore, (state) => state.isReturningPane);
+  const sizes = useKeptPaneSizes(uiStateStore);
+  const [isResizing, setResizing] = useState(false);
+  const root = useRootFontSizePx();
+  const descriptor = paneRegistry.descriptorFor(address.kind);
+  useEffect(() => {
+    void bridge.window
+      .setMinimumSize(windowId, {
+        width: Math.ceil(PANE_WIDTH_RULE_BY_KIND[address.kind].floorRem * root),
+        height: Math.ceil(WINDOW_HEIGHT_FLOOR_REM * root),
+      })
+      .catch((error: unknown) => {
+        recordRejectedRequest("sessions/DetachedPane", "minimum-size-not-set", error);
+      });
+  }, [address.kind, bridge, windowId, root]);
+  if (!descriptor) throw new Error(`No registered ${address.kind} pane.`);
+  return (
+    <div
+      data-pane-id={windowId}
+      data-resizing={isResizing || undefined}
+      style={{ display: "flex", height: "100%" }}
+    >
+      <PaneControlsContext
+        value={{
+          onClose: onReturn,
+          window: {
+            label: returning ? "Returning to session…" : "Return to session",
+            toggle: onReturn,
+          },
+          ...(address.kind === "diff"
+            ? {
+                fileColumn: {
+                  widthPx: sizes.fileColumnWidthPx,
+                  setWidth: sizes.setFileColumnWidth,
+                  onResizingChange: setResizing,
+                },
+              }
+            : {}),
+        }}
+      >
+        <PaneBody
+          descriptor={descriptor}
+          context={{
+            ...address,
+            paneId: windowId,
+            bridge,
+            frameStore,
+            sessionStore,
+            uiStateStore,
+            draftStore,
+          }}
+          sessionId={frameStore.activeSessionId}
+          isSessionOpen={sessionStore !== undefined}
+        />
+      </PaneControlsContext>
+    </div>
+  );
+}

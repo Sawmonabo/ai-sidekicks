@@ -26,6 +26,7 @@ use sidekicks_contracts::session::methods::{SessionSearchRequest, SessionSearchR
 use sidekicks_contracts::transcript::search::{TranscriptSearchRequest, TranscriptSearchResponse};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{SearchIndex, SearchIndexError};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::mutex_lock::lock;
@@ -63,6 +64,8 @@ const APPLY_RETRY_LONGEST_WAIT: Duration = Duration::from_mins(1);
 
 /// What the live index is started with.
 pub struct LiveIndexOptions {
+    /// The provider names and settings file labels shown in conversation notices.
+    pub find_descriptor: ProviderDescriptorLookup,
     /// The daemon's database, which a build reads in its own process.
     pub database_path: PathBuf,
     /// The index's folder in the daemon's data folder, an absolute path.
@@ -203,6 +206,8 @@ struct LiveIndexShared {
     // Taken shared by each search and exclusively by the close, which so waits out the searches
     // taken.
     searches: Arc<RwLock<()>>,
+    // The last writer commit applied, or None while the index serves its last durable view.
+    applied: watch::Sender<Option<u64>>,
     reads: Arc<DatabaseReadPool>,
     // Where in the floor log each search being read stands, until it is answered.
     floors_in_flight: Arc<FloorPositionsInFlight>,
@@ -216,6 +221,8 @@ struct LiveIndexShared {
 /// The search index the daemon serves searches from; see the module doc. Start it with
 /// [`LiveIndex::start`], which returns while the index still opens.
 pub struct LiveIndex {
+    find_descriptor: ProviderDescriptorLookup,
+    commits: watch::Receiver<u64>,
     shared: Arc<LiveIndexShared>,
     // The task that opens, serves and closes the index, settling with the close's answer.
     finished: Shared<BoxFuture<'static, Result<(), Arc<LiveIndexCloseError>>>>,
@@ -226,10 +233,11 @@ impl LiveIndex {
     /// once; commits of the writer from now on are applied once the index is open.
     pub fn start(options: LiveIndexOptions) -> Self {
         // Followed before the open, so a commit during it is applied once the index is open.
+        let find_descriptor = Arc::clone(&options.find_descriptor);
         let commits = options.writer.follow_commits();
         let shared =
             LiveIndexShared::new(Arc::clone(&options.reads), Arc::clone(&options.scheduler));
-        let finished = tokio::spawn(run(Arc::clone(&shared), options, commits))
+        let finished = tokio::spawn(run(Arc::clone(&shared), options, commits.clone()))
             .map(|joined| {
                 joined.unwrap_or_else(|failure| {
                     Err(Arc::new(CleanupFailures::new(
@@ -241,7 +249,12 @@ impl LiveIndex {
             })
             .boxed()
             .shared();
-        Self { shared, finished }
+        Self {
+            shared,
+            finished,
+            commits,
+            find_descriptor,
+        }
     }
 
     /// Settles once the index has opened, the open has failed, or a close came first; the
@@ -301,8 +314,10 @@ impl LiveIndex {
         request: TranscriptSearchRequest,
         damaged_from_sequence: Option<i64>,
     ) -> Result<TranscriptSearchResponse, LiveIndexSearchError<TranscriptSearchError>> {
+        let find_descriptor = Arc::clone(&self.find_descriptor);
         self.search(move |connection, index, applied_floor_position| {
             search_transcript(
+                &find_descriptor,
                 connection,
                 index,
                 &request,
@@ -341,7 +356,17 @@ impl LiveIndex {
         Output: Send + 'static,
         Failure: Send + 'static,
     {
+        let target = *self.commits.borrow();
         let (open, taken) = self.take_search().await?;
+        // A search following a committed change must see it even when the applier is busy.
+        // Never hold a read connection while waiting. Closing also ends the apply loop.
+        let mut applied = self.shared.applied.subscribe();
+        tokio::select! {
+            () = self.shared.stop.cancelled() => return Err(LiveIndexSearchError::Closed),
+            result = applied.wait_for(|position| position.is_none_or(|value| value >= target)) => {
+                drop(result.expect("the live index holds the progress sender"));
+            }
+        }
         let shared = Arc::clone(&self.shared);
         let answer = self
             .shared
@@ -401,6 +426,7 @@ impl LiveIndexShared {
         Arc::new(Self {
             state: watch::Sender::new(LiveIndexState::Opening),
             searches: Arc::new(RwLock::new(())),
+            applied: watch::Sender::new(Some(0)),
             reads,
             floors_in_flight: Arc::default(),
             session_search: SessionSearchService::new(),
@@ -546,6 +572,7 @@ async fn serve(
         applier: Arc::new(SearchIndexApplier::new(
             Arc::clone(&index),
             Arc::clone(&shared.reads),
+            Arc::clone(&options.find_descriptor),
         )),
         index,
     };
@@ -553,8 +580,10 @@ async fn serve(
     let mut merging = None;
     let mut failures = Vec::new();
     if !shared.stop.is_cancelled() {
+        let target = *commits.borrow_and_update();
         match catch_up(shared, &open, deletes, &index_commits).await {
             Ok(()) => {
+                shared.applied.send_replace(Some(target));
                 let is_open = shared.state.send_if_modified(|state| {
                     let is_opening = matches!(state, LiveIndexState::Opening);
                     if is_opening {
@@ -609,7 +638,7 @@ async fn open_or_build(
     let highest_id_given = shared
         .reads
         .read(ReadLength::Short, |connection| {
-            Ok::<_, LiveIndexError>(OutboxReader::new(connection).highest_id_given()?)
+            Ok::<_, LiveIndexError>(OutboxReader::new(connection, None).highest_id_given()?)
         })
         .await?;
     let reason = match open_search_index(options.index_folder.clone(), highest_id_given).await? {
@@ -654,7 +683,7 @@ async fn catch_up(
     let groups = shared
         .reads
         .read(ReadLength::Long, |connection| {
-            Ok::<_, LiveIndexError>(OutboxReader::new(connection).read_every_group_members()?)
+            Ok::<_, LiveIndexError>(OutboxReader::new(connection, None).read_every_group_members()?)
         })
         .await?;
     let index = Arc::clone(&open.index);
@@ -697,13 +726,16 @@ async fn follow_commits(
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
                 if retry_at.is_some() => {}
         }
+        let target = *commits.borrow_and_update();
         match apply_waiting(shared, open, deletes, index_commits).await {
             Ok(()) => {
+                shared.applied.send_replace(Some(target));
                 if retry.take().is_some() {
                     tracing::info!("search_index_apply_recovered");
                 }
             }
             Err(failure) => {
+                shared.applied.send_replace(None);
                 let wait = match retry {
                     None => {
                         tracing::warn!(

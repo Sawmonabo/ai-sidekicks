@@ -249,6 +249,7 @@ impl DaemonProcess {
         ))));
         let search_index = Arc::clone(self.search_index.insert(Arc::new(LiveIndex::start(
             LiveIndexOptions {
+                find_descriptor: crate::provider_table::table_descriptor_lookup(),
                 database_path,
                 index_folder,
                 program: daemon_program.to_path_buf(),

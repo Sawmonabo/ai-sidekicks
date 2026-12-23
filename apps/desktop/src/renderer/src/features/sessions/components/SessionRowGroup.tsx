@@ -1,51 +1,106 @@
+import { Menu } from "@base-ui/react/menu";
 import { useState } from "react";
-import type { ProjectSessionTally } from "@ai-sidekicks/contracts/project";
-import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
+import type { ProjectListEntry, ProjectSessionTally } from "@ai-sidekicks/contracts/project";
+import type { SessionListEntry, SessionListGroup } from "@ai-sidekicks/contracts/session/directory";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
+import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
+import { useRowMenu } from "../hooks/useRowMenu.js";
+import { useSessionActions } from "../hooks/useSessionActions.js";
 import { drawnSessionActivityOf, sessionRowAge } from "../rows/list-row.js";
 import type { sessionDirectoryRows } from "../rows/session-directory-rows.js";
+import { SessionNameField } from "./SessionNameField.js";
 import { SessionRow } from "./SessionRow.js";
 
 /** A list of session rows and any subgroups above them. A folded list keeps its current row. */
 export function SessionRowGroup(props: {
   readonly label: string;
   readonly rows: readonly SessionListEntry[];
-  readonly onOpen: (sessionId: string) => void;
+  readonly onOpen: (sessionId: string, waitForRename: boolean) => void;
+  readonly cancelOpen: () => void;
   readonly current: string | undefined;
   readonly nowMilliseconds: number;
   readonly initiallyFolded?: boolean;
   readonly tally?: ProjectSessionTally;
+  readonly project?: ProjectListEntry | undefined;
+  readonly group?: SessionListGroup;
   readonly groups?: ReturnType<typeof sessionDirectoryRows>["projects"][number]["groups"];
 }): React.JSX.Element {
-  const { nowMilliseconds, rows, label, tally, groups, current, onOpen } = props;
+  const { nowMilliseconds, rows, label, tally, groups, current, onOpen, project, group } = props;
+  const { edit, setEdit, bridge, perform, dragging } = useSessionActions();
+  const destinations = useSessionDestinations();
+  const menu = useRowMenu();
   const [isFolded, setFolded] = useState(props.initiallyFolded ?? false);
+  const isRenaming =
+    group !== undefined && edit?.kind === "renameGroup" && edit.groupId === group.groupId;
   let visible = rows;
   if (isFolded) {
     const isSelected = (row: SessionListEntry): boolean => row.sessionId === current;
     let selected = rows.find(isSelected);
     if (selected === undefined && groups !== undefined && current !== undefined) {
-      for (const group of groups.values()) {
-        selected = group.rows.find(isSelected);
-        if (selected !== undefined) {
-          break;
-        }
+      for (const subgroup of groups.values()) {
+        selected = subgroup.rows.find(isSelected);
+        if (selected !== undefined) break;
       }
     }
     visible = selected === undefined ? [] : [selected];
   }
+
+  function canDrop(row: SessionListEntry): boolean {
+    return project !== undefined && (row.shape === "chat" || row.projectId === project.projectId);
+  }
+
   return (
-    <div className="meridian-session-list__group">
-      {props.initiallyFolded === undefined ? null : (
+    <div
+      className="meridian-session-list__group"
+      onDragOver={(event) => {
+        if (dragging.current !== undefined && canDrop(dragging.current)) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "move";
+        }
+      }}
+      onDrop={(event) => {
+        const row = dragging.current;
+        if (row === undefined || !canDrop(row) || project === undefined) return;
+        event.preventDefault();
+        event.stopPropagation();
+        dragging.current = undefined;
+        if (row.shape === "chat") {
+          setEdit({
+            kind: "convert",
+            source: "row",
+            sessionId: row.sessionId,
+            initialPath: project.folderPath,
+          });
+        } else if (row.group?.groupId !== group?.groupId) {
+          perform(
+            callDaemon(bridge, "session.group.move", {
+              sessionId: row.sessionId,
+              groupId: group?.groupId ?? null,
+            }),
+          );
+        }
+      }}
+    >
+      {props.initiallyFolded === undefined ? null : isRenaming ? (
+        <SessionNameField edit={edit} initialName={group.name} />
+      ) : (
         <button
           className="meridian-session-list__fold"
           type="button"
           aria-expanded={!isFolded}
-          onClick={() => {
+          onContextMenu={group === undefined ? undefined : menu.open}
+          onClick={(event) => {
+            if (group !== undefined && event.detail > 1) {
+              setEdit({ kind: "renameGroup", groupId: group.groupId });
+            }
             setFolded(!isFolded);
           }}
         >
@@ -53,6 +108,9 @@ export function SessionRowGroup(props: {
           <HoverLabel text={label} textRole="visible-text">
             <span className="meridian-session-list__name">{label}</span>
           </HoverLabel>
+          {group !== undefined && isFolded ? (
+            <StatusDot state={groupActivity(rows, nowMilliseconds)} />
+          ) : null}
           {tally === undefined
             ? null
             : TALLY_STATES.map((state) =>
@@ -66,16 +124,57 @@ export function SessionRowGroup(props: {
               )}
         </button>
       )}
+      {menu.anchor !== undefined && group !== undefined && project !== undefined ? (
+        <Menu.Root
+          open
+          onOpenChange={(open) => {
+            if (!open) menu.dismiss();
+          }}
+        >
+          <OverlayMenuPopup anchor={menu.anchor} className="meridian-session-menu">
+            <Menu.Item
+              className="meridian-session-menu__row"
+              onClick={() => setEdit({ kind: "renameGroup", groupId: group.groupId })}
+            >
+              Rename group…
+            </Menu.Item>
+            <Menu.Item
+              className="meridian-session-menu__row"
+              onClick={() =>
+                destinations.openDraft({ ...projectDestinationOf(project), groupId: group.groupId })
+              }
+            >
+              New session in group
+            </Menu.Item>
+            <Menu.Item
+              className="meridian-session-menu__row"
+              onClick={() =>
+                perform(callDaemon(bridge, "session.group.ungroup", { groupId: group.groupId }))
+              }
+            >
+              Ungroup
+            </Menu.Item>
+          </OverlayMenuPopup>
+        </Menu.Root>
+      ) : null}
+      {groups !== undefined &&
+      edit?.kind === "newGroup" &&
+      edit.row.projectId === project?.projectId ? (
+        <SessionNameField edit={edit} initialName="" />
+      ) : null}
       {isFolded || groups === undefined
         ? null
-        : Array.from(groups, ([id, group]) => (
+        : Array.from(groups, ([id, subgroup]) => (
             <SessionRowGroup
               key={id}
-              label={`${group.name} · ${formatCount(group.rows.length)}`}
+              label={`${subgroup.name} · ${formatCount(subgroup.count)}`}
+              group={{ groupId: id, name: subgroup.name }}
+              project={project}
               initiallyFolded={false}
-              rows={group.rows}
+              rows={subgroup.rows}
               current={current}
               onOpen={onOpen}
+              cancelOpen={props.cancelOpen}
               nowMilliseconds={nowMilliseconds}
             />
           ))}
@@ -87,6 +186,7 @@ export function SessionRowGroup(props: {
                 row={row}
                 isCurrent={current === row.sessionId}
                 onOpen={onOpen}
+                cancelOpen={props.cancelOpen}
                 age={sessionRowAge(row, nowMilliseconds)}
                 activity={drawnSessionActivityOf(row, nowMilliseconds)}
               />
@@ -99,3 +199,12 @@ export function SessionRowGroup(props: {
 }
 
 const TALLY_STATES = ["running", "waiting", "done"] as const;
+
+function groupActivity(
+  rows: readonly SessionListEntry[],
+  now: number,
+): SessionListEntry["activity"] {
+  const states = new Set(rows.map((row) => drawnSessionActivityOf(row, now)));
+  const priority = ["waiting", "failed", "running", "done"] as const;
+  return priority.find((state) => states.has(state)) ?? "idle";
+}

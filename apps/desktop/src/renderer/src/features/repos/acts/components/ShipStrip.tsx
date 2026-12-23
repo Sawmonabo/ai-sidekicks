@@ -14,7 +14,7 @@ import { requestWords } from "#renderer/lib/change-request.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import type { useBranchContext } from "../hooks/useBranchContext.js";
+import type { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { usePreview, useShipAction } from "../hooks/useShipAction.js";
 import { ShipForm } from "./ShipForm.js";
 

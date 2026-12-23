@@ -6,8 +6,22 @@
 
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
-import { parseRoute } from "#renderer/routing/routes.js";
-import type { OpenWindow, OpenWindows } from "#renderer/services/window/open-windows.js";
+import {
+  consoleWindowId,
+  isConsoleWindowId,
+  paneWindowId,
+  tornOffWindowId,
+} from "#shared/window/frame-name.js";
+import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import { railDestinationFor, routeSessionId, sessionRoute } from "#renderer/routing/readers.js";
+import { isViewRoute, type SessionView } from "#renderer/store/window/layout/views.js";
+import { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
+import { formatRoute, type AppRoute, parseRoute } from "#renderer/routing/routes.js";
+import {
+  WindowNotOpenedError,
+  type OpenWindow,
+  type OpenWindows,
+} from "#renderer/services/window/open-windows.js";
 import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 
@@ -27,18 +41,306 @@ export class WindowStores {
   #usedLastFirst: readonly OpenWindowStore[] = [];
   #latestReport: MainProcessState | undefined;
   #hasServiceAnswered = false;
+  readonly #requests = new PaneOpenRequests();
+  readonly #windows: OpenWindows;
+  readonly #detach = new Map<WindowStore, () => void>();
+  #drag: { source: WindowStore; view: SessionView; floating?: string } | undefined;
+  readonly #closing = new Set<string>();
+
+  public constructor(windows: OpenWindows) {
+    this.#windows = windows;
+  }
+
+  /** The window that receives app commands from the focused pane or session. */
+  public commandWindow(): OpenWindowStore | undefined {
+    const current = this.#usedLastFirst[0];
+    if (!current || !current.store.getState().detachedPane) return current;
+    const id = current.store.activeSessionId;
+    return (id && this.showing(id)) || current;
+  }
+
+  /** The last window that can host the sessions list. */
+  public lastConsole(): OpenWindowStore | undefined {
+    return this.#usedLastFirst.find(({ openWindow }) => isConsoleWindowId(openWindow.windowId));
+  }
+
+  /** Find a session even when another view has focus. */
+  public showing(sessionId: string): OpenWindowStore | undefined {
+    return this.#usedLastFirst.find(
+      ({ store, openWindow }) =>
+        isConsoleWindowId(openWindow.windowId) &&
+        openWindow.windowId !== this.#drag?.floating &&
+        store.getState().layout.views.some((view) => routeSessionId(view.route) === sessionId),
+    );
+  }
+
+  /** A new window opens on the picker, with the sessions list underneath. */
+  public newWindow(): void {
+    const { windowId } = this.#windows.open(consoleWindowId(crypto.randomUUID()));
+    this.#heldByWindowId.get(windowId)?.store.toggleNewSessionPicker();
+  }
+
+  /** Open beside the selected view, or focus the existing copy. */
+  public openBeside(store: WindowStore, sessionId: string, cursor?: string): void {
+    const route = {
+      kind: "session",
+      sessionId,
+      ...(cursor === undefined ? {} : { messageAnchorCursor: cursor }),
+    } as const;
+    if (this.showing(sessionId)) {
+      store.navigate(route);
+      return;
+    }
+    store.leaveGuard.leave(route, () => {
+      if (this.showing(sessionId)) {
+        store.navigate(route);
+        return;
+      }
+      const { layout } = store.getState();
+      store.insertView({ id: crypto.randomUUID(), route, width: 1 }, layout.focused + 1);
+    });
+  }
+
+  /** Move an existing view or open an unseen session by itself. */
+  public openInNewWindow(sessionId: string): void {
+    const source = this.showing(sessionId);
+    const layout = source?.store.getState().layout;
+    if (source && layout?.views.length === 1) {
+      this.#windows.open(source.openWindow.windowId);
+      source.store.navigate(sessionRoute(sessionId, undefined));
+      return;
+    }
+    const view = layout?.views.find((each) => routeSessionId(each.route) === sessionId);
+    const opened = this.#windows.open(consoleWindowId(crypto.randomUUID()), {
+      hash: formatRoute(view?.route ?? sessionRoute(sessionId, undefined)),
+    });
+    if (view && source) {
+      source.store.removeView(view.id);
+      this.#heldByWindowId
+        .get(opened.windowId)
+        ?.store.restoreViews({ views: [view], focused: 0 }, view.route);
+    }
+  }
+
+  /** One drag spans all the windows, but its session belongs to the source until release. */
+  public get drag() {
+    return this.#drag;
+  }
+
+  /** Remember the live view for a cross-window drop without putting a session id on the clipboard. */
+  public startDrag(source: WindowStore, view: SessionView): void {
+    this.finishDrag();
+    this.#drag = { source, view };
+  }
+
+  /** Display the view in its own window as the pointer crosses onto the desktop. */
+  public floatView(): string | undefined {
+    const drag = this.#drag;
+    if (!drag || drag.floating) return drag?.floating;
+    const windowId = tornOffWindowId(crypto.randomUUID());
+    drag.floating = windowId;
+    try {
+      this.#windows.open(windowId, { hash: formatRoute(drag.view.route) });
+    } catch (error) {
+      delete drag.floating;
+      if (!(error instanceof WindowNotOpenedError)) throw error;
+      this.#couldNotOpen(drag.source);
+      return undefined;
+    }
+    this.#heldByWindowId
+      .get(windowId)
+      ?.store.restoreViews({ views: [drag.view], focused: 0 }, drag.view.route);
+    return windowId;
+  }
+
+  /** Going back over a window cancels a provisional tear-off. */
+  public dockView(): void {
+    const drag = this.#drag;
+    if (!drag?.floating) return;
+    const id = drag.floating;
+    delete drag.floating;
+    this.#windows.close(id);
+  }
+
+  /** Commit to a gap or to the desktop, or put the view back on a canceled gesture. */
+  public finishDrag(target?: { windowId: string; index: number } | "desktop"): void {
+    const drag = this.#drag;
+    if (!drag) return;
+    if (target === "desktop") {
+      const id = this.floatView();
+      this.#drag = undefined;
+      if (id) this.moveView(drag.source, drag.view, id, 0);
+      return;
+    }
+    this.dockView();
+    this.#drag = undefined;
+    if (target) this.moveView(drag.source, drag.view, target.windowId, target.index);
+  }
+
+  /** Move a dragged session to a window at the drop position. */
+  public moveView(source: WindowStore, view: SessionView, targetId: string, index: number): void {
+    const target = this.#heldByWindowId.get(targetId)?.store;
+    if (!target) return;
+    target.leaveGuard.leave(view.route, () => {
+      if (
+        !source.getState().layout.views.includes(view) ||
+        target !== this.#heldByWindowId.get(targetId)?.store
+      )
+        return;
+      target.insertView(view, index);
+      if (source !== target) {
+        this.closeView(source, view.id);
+        this.#windows.open(targetId);
+      }
+    });
+  }
+
+  /** File menu and keyboard close the focused view in the foreground native window. */
+  public closeCurrent(): void {
+    const current = this.#usedLastFirst[0];
+    if (current) this.closeView(current.store);
+  }
+
+  /** Close only the named view. A window closes when its last view leaves. */
+  public closeView(store: WindowStore, id?: string): void {
+    const current = this.#usedLastFirst.find((each) => each.store === store);
+    if (!current) return;
+    const { layout, route, detachedPane } = store.getState();
+    if (detachedPane) {
+      this.returnPane(current);
+      return;
+    }
+    const toClose = id ?? layout.views[layout.focused]?.id;
+    if (isViewRoute(route) && layout.views.length > 1 && toClose) {
+      store.removeView(toClose);
+      return;
+    }
+    this.#windows.close(current.openWindow.windowId);
+  }
+
+  /** Only the focused session of each window offers a pane to detach. */
+  public registerDetach(store: WindowStore, act: () => void): Unsubscribe {
+    this.#detach.set(store, act);
+    return () => {
+      if (this.#detach.get(store) === act) this.#detach.delete(store);
+    };
+  }
+
+  /** Detach the focused pane, or take a detached one back to its session. */
+  public togglePaneWindow(): void {
+    const current = this.#usedLastFirst[0];
+    if (!current) return;
+    if (current.store.getState().detachedPane) this.returnPane(current);
+    else this.#detach.get(current.store)?.();
+  }
+
+  /** Reuse one native window per pane and session. */
+  public showPane(
+    sessionId: string,
+    address: BlockPaneAddress,
+    create: boolean,
+    restored = false,
+  ): boolean {
+    const id = paneWindowId(address.kind, sessionId);
+    if (!create && !this.#heldByWindowId.has(id)) return false;
+    try {
+      this.#windows.open(id, { hash: formatRoute(sessionRoute(sessionId, undefined)) });
+    } catch (error) {
+      if (!(error instanceof WindowNotOpenedError)) throw error;
+      if (restored) throw error;
+      this.#couldNotOpen(this.lastConsole()?.store);
+      return false;
+    }
+    this.#heldByWindowId.get(id)?.store.showDetachedPane(address, restored);
+    return true;
+  }
+
+  /** Close and return are the same operation, even after the original view disappeared. */
+  public returnPane({ store, openWindow }: OpenWindowStore): void {
+    const { detachedPane: address } = store.getState();
+    const sessionId = store.activeSessionId;
+    if (!address || !sessionId || store.getState().isReturningPane) return;
+    const destination = this.showing(sessionId) ?? this.lastConsole();
+    const route = sessionRoute(sessionId, undefined);
+    const finish = (): void => {
+      this.#closePane(openWindow.windowId);
+      this.#requests.request({ sessionId, address, returnToEnd: true });
+    };
+    if (destination) {
+      this.#windows.open(destination.openWindow.windowId);
+      store.setReturningPane(true);
+      destination.store.navigate(route, {
+        afterCommit: finish,
+        afterCancel: () => store.setReturningPane(false),
+      });
+    } else {
+      this.#windows.open(consoleWindowId(crypto.randomUUID()), { hash: formatRoute(route) });
+      finish();
+    }
+  }
+
+  /** Raise the selected view with DOM focus, keeping the row under its own scroll controller. */
+  public stepFocus(step: 1 | -1): void {
+    const current = this.commandWindow();
+    if (!current) return;
+    const { layout, route } = current.store.getState();
+    const next = layout.focused + step;
+    if (!isViewRoute(route) || !layout.views[next]) return;
+    current.store.focusView(next);
+    current.openWindow.window.document
+      .querySelectorAll<HTMLElement>("[data-session-view]")
+      [next]?.focus({ preventScroll: true });
+  }
 
   /**
    * Hold a store for each window `openWindows` has open, now and on each open, close and focus
    * move, until the returned call. A store is built on its window's first open and kept until the
    * window closes.
    */
-  public follow(openWindows: OpenWindows): Unsubscribe {
+  public follow(): Unsubscribe {
+    const openWindows = this.#windows;
     const hold = (): void => {
+      const closed = this.#usedLastFirst.filter(
+        ({ openWindow, store }) =>
+          store.getState().detachedPane &&
+          !this.#closing.has(openWindow.windowId) &&
+          !openWindows.list().includes(openWindow),
+      );
       this.#holdOnly(openWindows.list());
+      const focused = this.#usedLastFirst[0]?.store;
+      const id = focused?.activeSessionId;
+      if (focused?.getState().detachedPane && id) {
+        const source = this.showing(id)?.store;
+        if (source && isViewRoute(source.getState().route)) {
+          const index = source
+            .getState()
+            .layout.views.findIndex((view) => routeSessionId(view.route) === id);
+          source.focusView(index);
+        }
+      }
+      for (const pane of closed) this.returnPane(pane);
     };
     hold();
-    return openWindows.subscribe(hold);
+    const stopFollowing = openWindows.subscribe(hold);
+    const stopForwarding = this.#requests.onArrival(({ sessionId, address, returnToEnd }) => {
+      if (returnToEnd) return;
+      const origin = this.#usedLastFirst[0]?.store;
+      if (!origin?.getState().detachedPane || origin.activeSessionId !== sessionId) return;
+      // A detached pane can navigate inside itself, even after its conversation closed.
+      if (this.showPane(sessionId, address, false)) {
+        this.#requests.takeRequest(sessionId);
+        return;
+      }
+      origin.navigate(sessionRoute(sessionId, undefined), {
+        afterCancel: () => {
+          this.#requests.takeRequest(sessionId);
+        },
+      });
+    });
+    return () => {
+      stopForwarding();
+      stopFollowing();
+    };
   }
 
   /** Every open window with its store, the one used last first. The same array until it moves. */
@@ -93,12 +395,54 @@ export class WindowStores {
     this.#publish();
   }
 
+  #couldNotOpen(source: WindowStore | undefined): void {
+    source?.showToast({
+      title: "Couldn't open a new window",
+      ink: "refused",
+      leaving: { kind: "close" },
+    });
+  }
+
+  #closePane(windowId: string): void {
+    this.#closing.add(windowId);
+    try {
+      this.#windows.close(windowId);
+    } finally {
+      this.#closing.delete(windowId);
+    }
+  }
+
+  #releaseSession(sessionId: string): void {
+    for (const { store, openWindow } of this.#usedLastFirst) {
+      if (!store.getState().detachedPane) store.forgetSession(sessionId);
+      else if (store.activeSessionId === sessionId) {
+        if (this.#usedLastFirst.length === 1) {
+          this.#windows.open(consoleWindowId(crypto.randomUUID()));
+        }
+        this.#closePane(openWindow.windowId);
+      }
+    }
+  }
+
   #storeFor(openWindow: OpenWindow): WindowStore {
     const held = this.#heldByWindowId.get(openWindow.windowId);
     if (held !== undefined) {
       return held.store;
     }
     const store = new WindowStore({
+      paneOpenRequests: this.#requests,
+      releaseSession: (sessionId) => this.#releaseSession(sessionId),
+      redirect: (route, move) => {
+        let destination = this.#destination(route);
+        if (!destination && !isConsoleWindowId(openWindow.windowId)) {
+          if (!this.lastConsole()) this.#windows.open(consoleWindowId(crypto.randomUUID()));
+          destination = this.lastConsole();
+        }
+        if (!destination || destination.openWindow === openWindow) return false;
+        this.#windows.open(destination.openWindow.windowId);
+        destination.store.navigate(route, move);
+        return true;
+      },
       initialRoute: parseRoute(openWindow.window.location.hash),
       ...(openWindow.openingCause === undefined ? {} : { openingCause: openWindow.openingCause }),
       ownerDocument: openWindow.window.document,
@@ -107,12 +451,26 @@ export class WindowStores {
       store.publishMainProcessReport(this.#latestReport);
     }
     const stopHearingRoute = store.readable.subscribe((state, previous) => {
-      if (state.route !== previous.route) {
+      if (
+        state.route !== previous.route ||
+        state.layout !== previous.layout ||
+        state.detachedPane !== previous.detachedPane
+      ) {
+        this.#usedLastFirst = [...this.#usedLastFirst];
         this.#publish();
       }
     });
     this.#heldByWindowId.set(openWindow.windowId, { store, stopHearingRoute });
     return store;
+  }
+
+  #destination(route: AppRoute): OpenWindowStore | undefined {
+    if (route.kind === "session") return this.showing(route.sessionId);
+    const rail = railDestinationFor(route);
+    if (!rail || rail === "sessions") return undefined;
+    return this.#usedLastFirst.find(
+      ({ store }) => railDestinationFor(store.getState().route) === rail,
+    );
   }
 
   #publish(): void {

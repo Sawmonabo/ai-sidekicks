@@ -22,11 +22,15 @@ use sidekicks_contracts::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, safe_int_column, text_column,
+};
 
-use crate::manifest_write::{MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, read_manifest};
+use crate::manifest_write::{
+    MANIFEST_COLUMN_COUNT, MANIFEST_COLUMNS, read_manifest, stored_workspace_path,
+};
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::{ArtifactError, artifact_not_found};
 
@@ -80,6 +84,7 @@ static ARTIFACT_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The version a read lands on, as its rows hold it.
 struct StoredVersion {
     manifest: ArtifactManifest,
+    workspace_path: Option<ComposedText>,
     content_hash: ContentHash,
     natural_size: Option<ArtifactPictureSize>,
     pdf_preview: Option<ArtifactPdfPreview>,
@@ -129,6 +134,7 @@ pub async fn read_artifact(
     let response = match window {
         None => ArtifactReadResponse::Deferred(ArtifactReadDeferred {
             manifest: stored.manifest,
+            workspace_path: stored.workspace_path,
             version_number: stored.version_number,
             version_count: stored.version_count,
             natural_size: stored.natural_size,
@@ -142,6 +148,7 @@ pub async fn read_artifact(
                     .await??;
             ArtifactReadResponse::Inline(ArtifactReadInline {
                 manifest: stored.manifest,
+                workspace_path: stored.workspace_path,
                 version_number: stored.version_number,
                 version_count: stored.version_count,
                 natural_size: stored.natural_size,
@@ -197,9 +204,11 @@ fn read_version(
         .query_row(
             named_params! { "@artifactId": artifact_id.text().as_str() },
             |row| {
-                Ok(row
-                    .get::<_, Option<String>>(0)?
-                    .zip(row.get::<_, Option<String>>(1)?))
+                Ok(row.get::<_, Option<String>>(0)?.zip(optional_text_column(
+                    row,
+                    1,
+                    stored_workspace_path,
+                )?))
             },
         )
         .optional()?
@@ -214,14 +223,14 @@ fn read_version(
             .prepare_cached(&ARTIFACT_SQL)?
             .query_row(
                 named_params! { "@artifactId": artifact_id.text().as_str() },
-                |row| read_stored_version(row, ONLY_VERSION, ONLY_VERSION),
+                |row| read_stored_version(row, ONLY_VERSION, ONLY_VERSION, None),
             )
             .optional()?);
     };
     let version_count: SafeInt<1> = connection.prepare_cached(VERSION_COUNT_SQL)?.query_row(
         named_params! {
             "@repoMountId": repo_mount_id,
-            "@workspacePath": workspace_path,
+            "@workspacePath": workspace_path.as_str(),
         },
         |row| safe_int_column(row, 0),
     )?;
@@ -234,10 +243,17 @@ fn read_version(
         .query_row(
             named_params! {
                 "@repoMountId": repo_mount_id,
-                "@workspacePath": workspace_path,
+                "@workspacePath": workspace_path.as_str(),
                 "@versionNumber": i64::from(version_number),
             },
-            |row| read_stored_version(row, version_number, version_count),
+            |row| {
+                read_stored_version(
+                    row,
+                    version_number,
+                    version_count,
+                    Some(workspace_path.clone()),
+                )
+            },
         )
         .optional()?)
 }
@@ -248,12 +264,14 @@ fn read_stored_version(
     row: &rusqlite::Row<'_>,
     version_number: SafeInt<1>,
     version_count: SafeInt<1>,
+    workspace_path: Option<ComposedText>,
 ) -> rusqlite::Result<StoredVersion> {
     let width = optional_safe_int(row, MANIFEST_COLUMN_COUNT + 1)?;
     let height = optional_safe_int(row, MANIFEST_COLUMN_COUNT + 2)?;
     let session_id = text_column(row, MANIFEST_COLUMN_COUNT + 3, |text| SessionId::new(&text))?;
     Ok(StoredVersion {
         manifest: read_manifest(row, session_id)?,
+        workspace_path,
         content_hash: text_column(row, MANIFEST_COLUMN_COUNT, ContentHash::from_stored)?,
         natural_size: width
             .zip(height)

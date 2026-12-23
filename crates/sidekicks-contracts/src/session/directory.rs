@@ -29,6 +29,7 @@ use crate::session::methods::{
 };
 use crate::session::name::SESSION_NAME_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::True;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
@@ -123,6 +124,25 @@ pub struct SessionListGroup {
     pub name: FreeFormText<SESSION_NAME_MAX_LEN>,
 }
 
+/// A session with damaged history opens read-only through its last readable event, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionListDamage {
+    /// No event can be read.
+    Damaged {},
+    /// History up to this instant can still be read.
+    Degraded {
+        /// The time of the last readable event.
+        #[garde(dive)]
+        last_applied_at: WireInstant,
+    },
+}
+
 /// Declares one arm of [`SessionListEntry`]: the members every row draws, then the arm's own.
 macro_rules! session_list_entry_arm {
     ($(#[$attribute:meta])+ pub struct $name:ident { $($arm:tt)* }) => {
@@ -156,6 +176,23 @@ macro_rules! session_list_entry_arm {
             pub first_message_preview: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
             /// Its lifecycle state; archived and closed sessions sit in the `Archived` group.
             pub state: SessionState,
+            /// A create that never finished can still be deleted after an archive or close.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "True")]
+            pub is_create_unfinished: Option<True>,
+            /// Present only while the session needs a history recovery decision.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "SessionListDamage")]
+            #[garde(dive)]
+            pub history_damage: Option<Box<SessionListDamage>>,
             /// The row's state word.
             pub activity: SessionActivity,
             /// When the daemon last published `activity`.
@@ -651,6 +688,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionActivity>(),
         Definition::read::<SessionExchange>(),
         Definition::read::<SessionListGroup>(),
+        Definition::read::<SessionListDamage>(),
         Definition::read::<SessionListEntry>(),
         Definition::read::<SessionSubscribeResponse>(),
         Definition::read::<SessionListChange>(),

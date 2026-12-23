@@ -19,34 +19,34 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::search::TRANSCRIPT_SEARCH_EVENTS;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{IndexRowKind, IndexRowTag, find_page_end};
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
     optional_text_column, unsigned_integer_column, wrong_type_failure,
 };
 use sidekicks_store::events::content::codec::{
-    StoredBodyPlace, stored_body_encoding_sql, stored_body_length_sql,
+    StoredBodyPlace, stored_body_encoding_sql, stored_body_length_sql, stored_body_place_sql,
 };
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
+use sidekicks_store::transcript::rejoin::row_condition_sql;
 
 use crate::search::index::columns::{
     index_key_of, index_key_sql, index_row_kind_of, source_rowid_of,
 };
 
-// The log rows the index holds: a person's message, an agent's message and a tool call, each
-// stored once settled. A thinking update is narration a later event supersedes, so it is never
-// indexed.
-const INDEXED_EVENT_TYPES: [SessionEventType; 3] = [
-    SessionEventType::UserMessageSent,
-    SessionEventType::AgentMessageSent,
-    SessionEventType::AgentToolCallInvoked,
-];
-
-/// The log rows the index holds, as a SQL list: a person's message, an agent's message and a
-/// tool call, each stored once settled, never a thinking update or a streamed chunk.
-pub(crate) static INDEXED_EVENT_TYPES_SQL: LazyLock<String> =
-    LazyLock::new(|| sql_list_of(INDEXED_EVENT_TYPES.map(SessionEventType::as_str)));
+/// The event types searched inside a conversation, including the ones omitted across sessions.
+pub(crate) static INDEXED_EVENT_TYPES_SQL: LazyLock<String> = LazyLock::new(|| {
+    sql_list_of(
+        TRANSCRIPT_SEARCH_EVENTS
+            .iter()
+            .copied()
+            .map(SessionEventType::as_str),
+    )
+});
 
 /// The most rows one batch handed to the index carries. A durable commit costs about the same
 /// whatever its size, so a batch takes as many rows as can comfortably sit in memory while one
@@ -62,13 +62,15 @@ pub(crate) const INDEX_BATCH_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
     let user_message = SessionEventType::UserMessageSent.as_str();
     let agent_message = SessionEventType::AgentMessageSent.as_str();
+    let reasoning = SessionEventType::AgentThinkingUpdated.as_str();
     let tool_call = SessionEventType::AgentToolCallInvoked.as_str();
     format!(
         "CASE
            WHEN NOT json_valid(event.payload) THEN NULL
            WHEN event.type = '{user_message}' THEN json_extract(event.payload, '$.message')
-           WHEN event.type = '{agent_message}' AND event.content_payload IS NOT NULL THEN ''
+           WHEN event.type IN ('{agent_message}', '{reasoning}') THEN CASE WHEN event.content_payload IS NOT NULL THEN '' END
            WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
+           ELSE event.payload
          END"
     )
 });
@@ -78,17 +80,34 @@ static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
 // `StoredBodyPlace` reads it: the row's rowid when it holds a body, its encoding and its length.
 static EVENT_BODY_SQL: LazyLock<String> = LazyLock::new(|| {
     let agent_message = SessionEventType::AgentMessageSent.as_str();
+    let reasoning = SessionEventType::AgentThinkingUpdated.as_str();
     let tool_call = SessionEventType::AgentToolCallInvoked.as_str();
     format!(
         "CASE WHEN event.type = '{tool_call}' THEN ' ' ELSE '' END,
            CASE WHEN json_valid(event.payload)
-                 AND event.type IN ('{agent_message}', '{tool_call}')
+                 AND event.type IN ('{agent_message}', '{reasoning}', '{tool_call}')
                  AND event.content_payload IS NOT NULL
                 THEN event.rowid END,
            CASE WHEN json_valid(event.payload) THEN {encoding} END,
            CASE WHEN json_valid(event.payload) THEN {length} END",
         encoding = stored_body_encoding_sql("event"),
         length = stored_body_length_sql("event"),
+    )
+});
+
+// A provider can continue a message across events. Each piece is read one frame at a time,
+// using the same row anchor and damage boundaries as the transcript.
+static CONTINUATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {} FROM session_events AS first
+           JOIN session_events AS piece
+             ON piece.session_id = first.session_id
+            AND piece.joins_sequence = coalesce(first.joins_sequence, first.sequence)
+            AND piece.sequence > first.sequence
+          WHERE first.rowid = ? AND piece.content_payload IS NOT NULL AND {}
+          ORDER BY piece.sequence",
+        stored_body_place_sql("piece"),
+        outside_skipped_ranges_sql("piece"),
     )
 });
 
@@ -104,7 +123,7 @@ const LAST_ROWID_BEFORE_SQL: &str = "
 const NO_TAG_SQL: &str = "NULL AS tag_fold, NULL AS session_last_activity_at";
 
 // The body columns a row other than a log row holds none of.
-const NO_BODY_SQL: &str = "NULL, NULL, NULL, NULL";
+const NO_BODY_SQL: &str = "NULL, NULL, NULL, NULL, FALSE, NULL, NULL";
 
 // Where the body columns start, after the key, owner, text, log position and tag columns.
 const BODY_COLUMN: usize = 7;
@@ -149,6 +168,9 @@ pub(crate) struct SourceRow {
     /// Where a log row's stored body sits, read only through [`IndexRowReader::for_each_page`];
     /// `None` on a row without one.
     pub(crate) body: Option<StoredBodyPlace>,
+    continuation_bytes: usize,
+    /// Reasoning and system messages belong only to a find in the open session.
+    pub(crate) transcript_only: bool,
     /// A log row's id and position in its session's log; `None` on a title, group or tag.
     pub(crate) log_row: Option<LogRowPosition>,
     /// A tag row's fold and its session's last activity; `None` on every other row.
@@ -163,7 +185,10 @@ impl SourceRow {
             .as_ref()
             .and_then(|body| body.content_length)
             .map_or(0, |length| usize::try_from(length).unwrap_or(usize::MAX));
-        self.text.len().saturating_add(body_len)
+        self.text
+            .len()
+            .saturating_add(body_len)
+            .saturating_add(self.continuation_bytes)
     }
 }
 
@@ -241,12 +266,19 @@ enum RowChoice {
 pub(crate) struct IndexRowReader<'connection> {
     /// The connection the rows are read on.
     reader: &'connection Connection,
+    find_descriptor: Option<&'connection ProviderDescriptorLookup>,
 }
 
 impl<'connection> IndexRowReader<'connection> {
     /// A reader over `reader`.
-    pub(crate) fn new(reader: &'connection Connection) -> Self {
-        Self { reader }
+    pub(crate) fn new(
+        reader: &'connection Connection,
+        find_descriptor: Option<&'connection ProviderDescriptorLookup>,
+    ) -> Self {
+        Self {
+            reader,
+            find_descriptor,
+        }
     }
 
     /// The highest rowid of the `kind` rows' source table, 0 when it holds none.
@@ -302,7 +334,7 @@ impl<'connection> IndexRowReader<'connection> {
                 .reader
                 .prepare_cached(&row_sql(kind, RowChoice::Keys))?;
             let read = statement.query_map(named_params! { "@rowids": rowids }, |row| {
-                source_row_of(kind, row)
+                source_row_of(kind, row, self.find_descriptor)
             })?;
             for row in read {
                 let row = row?;
@@ -333,7 +365,7 @@ impl<'connection> IndexRowReader<'connection> {
             .prepare_cached(&row_sql(kind, RowChoice::Between))?;
         let read = statement.query_map(
             named_params! { "@after_rowid": after_rowid, "@through_rowid": through_rowid },
-            |row| source_row_of(kind, row),
+            |row| source_row_of(kind, row, self.find_descriptor),
         )?;
         for row in read {
             let row = row?;
@@ -365,19 +397,17 @@ impl<'connection> IndexRowReader<'connection> {
         let Some(body) = &row.body else {
             return Ok(each(page).break_value());
         };
-        let mut is_frame_held = false;
-        let streamed = body
-            .stream_column(self.reader, BODY_COLUMN + 1, |frame| {
-                // A frame after the first starts a page: the held one ends before the word it would
-                // cut, and that word begins the next, so a word on a frame's edge stays one token.
-                if is_frame_held {
+        let streamed = self
+            .stream_body(row, body, |frame| {
+                // Small streamed pieces can split even a single word. Assemble them to the
+                // size of a stored frame before choosing a token boundary.
+                if !page.is_empty() && page.len() + frame.len() > PAGE_MAX_BYTES {
                     let cut_word = page.split_off(find_page_end(&page));
                     if let ControlFlow::Break(stop) = each(mem::replace(&mut page, cut_word)) {
                         return ControlFlow::Break(stop);
                     }
                 }
                 page.push_str(frame);
-                is_frame_held = true;
                 ControlFlow::Continue(())
             })
             .map_err(|error| {
@@ -391,6 +421,28 @@ impl<'connection> IndexRowReader<'connection> {
             ControlFlow::Break(stop) => Ok(Some(stop)),
             ControlFlow::Continue(()) => Ok(each(page).break_value()),
         }
+    }
+
+    fn stream_body<Stop>(
+        &self,
+        row: &SourceRow,
+        body: &StoredBodyPlace,
+        mut each: impl FnMut(&str) -> ControlFlow<Stop>,
+    ) -> rusqlite::Result<ControlFlow<Stop>> {
+        let first = body.stream_column(self.reader, BODY_COLUMN + 1, &mut each)?;
+        if first.is_break() || row.continuation_bytes == 0 {
+            return Ok(first);
+        }
+        let mut statement = self.reader.prepare_cached(&CONTINUATIONS_SQL)?;
+        let mut pieces = statement.query([source_rowid_of(row.key)])?;
+        while let Some(piece) = pieces.next()? {
+            if let Some(place) = StoredBodyPlace::read(piece, 0)?
+                && let ControlFlow::Break(stop) = place.stream_column(self.reader, 0, &mut each)?
+            {
+                return Ok(ControlFlow::Break(stop));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -422,17 +474,42 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
         IndexRowKind::Event => format!(
             "SELECT {key} AS key, session.rowid AS owner_key,
            {event_text} AS text, event.id AS event_id, event.sequence, {NO_TAG_SQL},
-           {event_body}
+           {event_body},
+           CASE WHEN event.join_key IS NOT NULL THEN (
+              SELECT coalesce(sum(CASE WHEN json_valid(piece.payload) THEN {piece_length} END), 0)
+                FROM session_events AS piece
+               WHERE piece.session_id = event.session_id
+                 AND piece.joins_sequence = coalesce(event.joins_sequence, event.sequence)
+                 AND piece.sequence > event.sequence AND {piece_readable}) ELSE 0 END,
+           event.type,
+           CASE WHEN event.type IN ({scoped_types}) THEN (
+             SELECT json_extract(creation.payload, '$.mainAgent.agentId')
+               FROM session_events AS creation WHERE creation.session_id = event.session_id
+                AND creation.type = '{created}' AND json_valid(creation.payload) LIMIT 1) END
       FROM session_events AS event
       JOIN sessions AS session ON session.id = event.session_id
      WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
-       AND {outside_skipped}
+       AND {outside_skipped} AND {is_row}
        {chosen}",
             key = index_key_sql("event.rowid", IndexRowKind::Event),
             event_text = EVENT_TEXT_SQL.as_str(),
             event_body = EVENT_BODY_SQL.as_str(),
+            piece_length = stored_body_length_sql("piece"),
+            piece_readable = outside_skipped_ranges_sql("piece"),
             types = INDEXED_EVENT_TYPES_SQL.as_str(),
             outside_skipped = outside_skipped_ranges_sql("event"),
+            is_row = row_condition_sql("event"),
+            scoped_types = sql_list_of(
+                [
+                    SessionEventType::SessionGoalUpdated,
+                    SessionEventType::SessionGoalCleared,
+                    SessionEventType::SessionNoticePosted,
+                    SessionEventType::ApprovalReviewerFlagged,
+                    SessionEventType::AgentTurnRerouted
+                ]
+                .map(SessionEventType::as_str)
+            ),
+            created = SessionEventType::SessionCreated.as_str(),
             chosen = chosen_rows_sql(choice, "event.rowid"),
         ),
         IndexRowKind::Title => format!(
@@ -490,11 +567,15 @@ fn damage_of(
 // A row read from its columns: its body's place, not its body, which is read only when wanted.
 // Its key, owner and sequence are read first, so a later value that does not read as its type
 // hands the row back damaged.
-fn source_row_of(kind: IndexRowKind, row: &Row<'_>) -> rusqlite::Result<SourceRowRead> {
+fn source_row_of(
+    kind: IndexRowKind,
+    row: &Row<'_>,
+    find_descriptor: Option<&ProviderDescriptorLookup>,
+) -> rusqlite::Result<SourceRowRead> {
     let key = unsigned_integer_column(row, 0)?;
     let owner_key = unsigned_integer_column(row, 1)?;
     let sequence: Option<i64> = row.get(4)?;
-    match whole_source_row_of(kind, row, key, owner_key, sequence) {
+    match whole_source_row_of(kind, row, key, owner_key, sequence, find_descriptor) {
         Ok(whole) => Ok(SourceRowRead::Whole(whole)),
         Err(error) => damage_of(error, key, owner_key, sequence).map(SourceRowRead::Damaged),
     }
@@ -507,11 +588,43 @@ fn whole_source_row_of(
     key: u64,
     owner_key: u64,
     sequence: Option<i64>,
+    find_descriptor: Option<&ProviderDescriptorLookup>,
 ) -> rusqlite::Result<SourceRow> {
     let event_id: Option<String> = row.get(3)?;
     let tag_fold: Option<String> = row.get(5)?;
     let session_last_activity_ms = optional_text_column(row, 6, |text| last_activity_ms(&text))?;
     let mut text = row_text_column(row, 2)?;
+    let event_type: Option<String> = row.get(BODY_COLUMN + 5)?;
+    let transcript_only = match event_type
+        .as_deref()
+        .and_then(SessionEventType::from_wire_name)
+    {
+        None
+        | Some(
+            SessionEventType::UserMessageSent
+            | SessionEventType::AgentMessageSent
+            | SessionEventType::AgentToolCallInvoked,
+        ) => false,
+        Some(SessionEventType::AgentThinkingUpdated) => true,
+        Some(kind) => {
+            let lead: Option<String> = row.get(BODY_COLUMN + 6)?;
+            let payload = serde_json::from_str(&text).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            text = super::system_messages::message_text(
+                kind,
+                &payload,
+                lead.as_deref(),
+                find_descriptor,
+            )
+            .unwrap_or_default();
+            true
+        }
+    };
     let body = StoredBodyPlace::read(row, BODY_COLUMN + 1)?;
     if body.is_some() {
         text.push_str(row.get_ref(BODY_COLUMN)?.as_str()?);
@@ -522,6 +635,8 @@ fn whole_source_row_of(
         owner_key,
         text,
         body,
+        continuation_bytes: row.get(BODY_COLUMN + 4)?,
+        transcript_only,
         log_row: event_id
             .zip(sequence)
             .map(|(event_id, sequence)| LogRowPosition { event_id, sequence }),
@@ -615,7 +730,7 @@ mod tests {
         );
 
         let reader = log.session_log.reader();
-        let rows = IndexRowReader::new(&reader);
+        let rows = IndexRowReader::new(&reader, None);
         let mut room = empty_index_batch_room();
         let texts: Vec<String> = rows
             .read_rows_between(IndexRowKind::Event, 0, i64::MAX, &mut room, |_| true)

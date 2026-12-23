@@ -13,8 +13,8 @@ use sidekicks_store::database::sql_list::sql_list_of_every;
 /// a client publish's lookup by its key, an attachment's payload read and a manifest's file name,
 /// the list's two, a read's five, the chat versions' read of a path's newest hash and their two
 /// reads of a chat folder's mount, the payload store's reference count and referenced keys,
-/// staging's two reads, a workflow payload's key, a step attachment and saved outputs.
-pub const ARTIFACT_STATEMENT_CAPACITY: usize = 22;
+/// staging's four reads, a workflow payload's key, a step attachment and saved outputs.
+pub const ARTIFACT_STATEMENT_CAPACITY: usize = 24;
 
 /// The questions' list and the artifact tables' own part.
 pub(crate) fn schema_parts() -> SchemaParts {

@@ -26,6 +26,7 @@ export type ReviewDestination =
       readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
     }
   | "notes"
+  | "changes"
   | { readonly path: string }
   | { readonly requestNumber: number };
 

@@ -10,6 +10,7 @@ export const PANE_KINDS = [
   "transcript",
   "inspector",
   "diff",
+  "file",
   "browser",
   "terminal",
   "agents",

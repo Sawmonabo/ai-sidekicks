@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { SessionSnapshotListResponse } from "@ai-sidekicks/contracts/session/restore";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
@@ -9,7 +9,9 @@ import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -43,40 +45,40 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
   const clock = useClock();
   const bridge = usePlatformBridge();
   const prompt = useRestorePrompt(session, SNAPSHOTS);
-  const [read, setRead] = useState<PushDrivenRead<SessionSnapshotListResponse>>();
-  useEffect(() => {
-    const snapshots = new PushDrivenRead<SessionSnapshotListResponse>({
-      origin: "session-snapshots",
-      clock,
-      read: async (signal) =>
-        unwrapDaemonReply(
-          await callDaemon(
-            bridge,
-            "session.snapshot.list",
-            {
-              sessionId: heldIdAsWireId(session.sessionId),
-            },
-            { signal },
+  const { read, state } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    session,
+    SNAPSHOTS,
+    () =>
+      new PushDrivenRead<SessionSnapshotListResponse>({
+        shouldRetryFailedReads: true,
+        origin: "session-snapshots",
+        clock,
+        read: async (signal) =>
+          unwrapDaemonReply(
+            await callDaemon(
+              bridge,
+              "session.snapshot.list",
+              {
+                sessionId: heldIdAsWireId(session.sessionId),
+              },
+              { signal },
+            ),
           ),
-        ),
-      subscribe: (refresh) =>
-        subscribeToSessionEventKinds(
-          session,
-          [
-            "agent.queueItem.admitted",
-            "agent.turn.started",
-            "agent.turn.steered",
-            "agent.run.rolledBack",
-            "session.restore.completed",
-          ],
-          refresh,
-        ),
-    });
-    snapshots.start();
-    setRead(snapshots);
-    return () => snapshots.dispose();
-  }, [clock, bridge, session]);
-  const state = usePushDrivenRead(read);
+        subscribe: (refresh) =>
+          subscribeToSessionEventKinds(
+            session,
+            [
+              "agent.queueItem.admitted",
+              "agent.turn.started",
+              "agent.turn.steered",
+              "agent.run.rolledBack",
+              "session.restore.completed",
+            ],
+            refresh,
+          ),
+      }),
+  );
   if (state.kind === "failed") {
     const { code, reason, detail } = state.refusal;
     return (
@@ -89,7 +91,7 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
         <button
           type="button"
           className="meridian-clickable-word"
-          onClick={() => read?.refresh("user-request")}
+          onClick={() => read.refresh("user-request")}
         >
           Try again
         </button>
@@ -97,7 +99,7 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
     );
   }
   if (state.kind === "not-loaded") {
-    return <AnnouncedLine element="div" politeness="polite" words="Loading…" isBusy />;
+    return <LoadingNotice clock={clock} placement="inline" title="Loading…" />;
   }
   if (state.value.snapshots.length === 0) {
     return <div>No snapshots</div>;
@@ -107,7 +109,9 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
       {state.value.snapshots.map(({ name, snapshotId }) => (
         <li key={snapshotId}>
           <div className="meridian-snapshots__row">
-            <span>{name}</span>
+            <HoverLabel text={name} textRole="visible-text">
+              <span className="meridian-inspector__name">{name}</span>
+            </HoverLabel>
             <button
               type="button"
               className="meridian-clickable-word"

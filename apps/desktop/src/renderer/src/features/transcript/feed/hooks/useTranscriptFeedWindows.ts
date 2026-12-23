@@ -7,6 +7,7 @@
 // binding, reveal engine and history reader are minted here, since the reader is asked by the
 // viewport and measured in it.
 
+import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -73,11 +74,13 @@ import { PreparedBodies } from "../../rows/prepared-bodies.js";
 import { DrawnWindowSources } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { OffListTables } from "../../rows/markdown/table-window/off-list.js";
 import { type TranscriptRowRenderer } from "../../rows/renderer.js";
+import { useReadingPlace } from "../../viewport/hooks/useReadingPlace.js";
 import { useMessageAnchorRowKey } from "./useMessageAnchorRowKey.js";
 import { useTranscriptFolds, type TranscriptFolds } from "./useTranscriptFolds.js";
 
 /** What the window chain is derived from: the session's store and the frame's clock. */
 export interface TranscriptFeedWindowsInputs {
+  readonly uiStateStore?: UiStateStore | undefined;
   readonly sessionStore: SessionStore;
   readonly child?: ChildRunLink | undefined;
   /** The frame scheduler's clock, minted once by the mount that holds this chain. */
@@ -132,6 +135,7 @@ export interface TranscriptFeedWindows {
    * feed's first frame waits until none would.
    */
   readonly holdsRowJoiningView: () => boolean;
+  readonly rowKeyByEventId: ReadonlyMap<string, string>;
   /** The history past the store's window, or `undefined` for a composition with no read. */
   readonly history: TranscriptHistory | undefined;
   /** How reading back toward a linked message the log lacks stands, or `undefined` for none. */
@@ -318,9 +322,16 @@ export function useTranscriptFeedWindows(
   const history = useTranscriptHistory(inputs.sessionStore, inputs.readTranscriptPage);
   // Resolved from the same windows the viewport is handed, so the landing reaches it on the
   // render that brings the row.
+  const place = useReadingPlace(
+    inputs.sessionStore,
+    inputs.child === undefined ? inputs.uiStateStore : undefined,
+    rowKeyByEventId,
+    inputs.messageAnchorCursor !== undefined,
+  );
+  const saved = firstReadSettled ? place?.saved : undefined;
   const { landingRowKey, readBack } = useMessageAnchorRowKey({
     sessionStore: inputs.sessionStore,
-    messageAnchorCursor: inputs.messageAnchorCursor,
+    messageAnchorCursor: inputs.messageAnchorCursor ?? saved?.cursor,
     history,
     rowKeyByEventId,
     unfurledWindow,
@@ -375,7 +386,7 @@ export function useTranscriptFeedWindows(
       childValues,
       isChangingRow,
       landingRowKey,
-      messageReadBack: readBack,
+      messageReadBack: saved ? undefined : readBack,
       rememberedRowHeights,
       heightKindOf,
       bodyLengthOf,
@@ -396,6 +407,7 @@ export function useTranscriptFeedWindows(
       childValues,
       isChangingRow,
       landingRowKey,
+      saved,
       readBack,
       rememberedRowHeights,
       heightKindOf,
@@ -412,7 +424,13 @@ export function useTranscriptFeedWindows(
       frameScheduler,
     ],
   );
-  const viewport = useTranscriptViewport(viewportOptions);
+  // Once the daemon has discarded this row, subsequent scrolling can establish a new place.
+  const readingPlace =
+    saved && place && readBack === "not-in-history" ? { ...place, saved: undefined } : place;
+  const viewport = useTranscriptViewport(
+    viewportOptions,
+    firstReadSettled ? readingPlace : undefined,
+  );
   // The reader pinning the follow again (Jump to latest, arriving at the tail, a send) puts each
   // long run's window that stops short of its newest calls back on them, so the tail followed is
   // the run's.
@@ -597,7 +615,8 @@ export function useTranscriptFeedWindows(
     toggleCall: preparedRows.toggleCall,
     holdsRowJoiningView: preparedRows.holdsRowJoiningView,
     history,
-    messageReadBack: readBack,
+    rowKeyByEventId,
+    messageReadBack: saved ? undefined : readBack,
     openRunStretch,
     unfoldRow,
     deriveRowSourceWindows,

@@ -9,10 +9,12 @@ import {
   registerComposer,
   scratchControls,
 } from "#renderer/registries/composer/registry.js";
+import { ConvertToProjectForm } from "../strip/components/ConvertToProjectForm.js";
 import { QuestionOptions } from "../question-card/QueuedQuestions.js";
 import { QuestionProvider, SessionPrompts } from "../question-card/SessionQuestions.js";
 import { childControls } from "#renderer/registries/transcript/child.js";
 import { ChildControls } from "../steer/components/ChildControls.js";
+import { composerDraftKey } from "../draft-line/draft-key.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
 import { DraftComposer, MessageComposer } from "../Composer.js";
 import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
@@ -29,9 +31,11 @@ export function registerComposerView(): void {
   });
   registerComposer("composer", {
     approvals: QuestionProvider,
+    convert: ConvertToProjectForm,
     pending: SessionPrompts,
     questionOptions: QuestionOptions,
     open: (props) => createElement(MessageComposer, props),
+    draftKey: composerDraftKey,
     promote: promoteDraft,
     draft: (props) => createElement(DraftComposer, props),
     draftMessages: (props) => {

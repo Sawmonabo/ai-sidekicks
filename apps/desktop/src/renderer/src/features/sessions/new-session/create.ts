@@ -95,6 +95,7 @@ export function pendingCreate(choice: SessionStartChoice): PendingCreate | undef
     ? undefined
     : {
         ...controls,
+        ...(project.groupId === undefined ? {} : { groupId: project.groupId }),
         binding: { kind: "project", projectId: project.projectId, executionMode },
       };
 }

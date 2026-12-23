@@ -148,11 +148,11 @@ describe("a safe start", () => {
     // Main keeps each window's place again.
     expect(main.safeStartEnds()).toBe(1);
     expect(frames.windowNamed("window/kept-first").location.hash).toBe("#/settings");
-    // Restored, the kept layout follows the open windows again, the used-last one where it is now.
+    // Restored, the kept layout follows the open windows again, including the first one.
     await untilInsideAct(() =>
       expect
         .poll(async () => withUiStateStore(readKeptWindows))
-        .toEqual([{ windowId: FIXTURE_WINDOW_ID, route: { kind: "sessions" } }, ...OTHERS_KEPT]),
+        .toEqual([USED_LAST_KEPT, ...OTHERS_KEPT]),
     );
   });
 

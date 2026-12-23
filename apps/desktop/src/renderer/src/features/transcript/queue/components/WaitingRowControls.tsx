@@ -52,6 +52,7 @@ export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Elem
     <>
       {props.waitingRows.editingRowKey === props.rowKey ? null : (
         <MessageFiles
+          sessionId={props.waitingRows.sessionStore.sessionId}
           files={sent?.files}
           attachments={item?.kind === "message" ? item.attachments : undefined}
         />

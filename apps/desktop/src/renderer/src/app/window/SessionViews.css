@@ -1,0 +1,49 @@
+.meridian-session-views {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}
+
+.meridian-session-views__view {
+  display: grid;
+  position: relative;
+  flex-basis: 0;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  outline: none;
+}
+
+.meridian-session-views__view + .meridian-session-views__view {
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-session-views__view[data-reorder-lifted] {
+  background: var(--meridian-ground);
+  box-shadow: var(--meridian-shadow-float);
+}
+
+.meridian-session-views__view:is([data-drop-before], [data-drop-after])::after {
+  position: absolute;
+  inset-block: 0;
+  z-index: 2;
+  width: var(--meridian-leading-edge);
+  background: var(--meridian-accent);
+  content: "";
+  pointer-events: none;
+}
+
+.meridian-session-views__view[data-drop-before]::after {
+  inset-inline-start: 0;
+}
+
+.meridian-session-views__view[data-drop-after]::after {
+  inset-inline-end: 0;
+}
+
+.meridian-frame__screen[data-drop-after] {
+  box-shadow: inset var(--meridian-leading-edge) 0 var(--meridian-accent);
+}

@@ -5,6 +5,8 @@
 
 import "./DiffPane.css";
 
+import { StoredFile } from "./StoredFile/StoredFile.js";
+import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
@@ -30,7 +32,10 @@ type DiffPaneContext = PaneContextOf<"diff">;
  * `routing/panes/address.ts` fails to compile in the table below until its copy exists. A
  * workflow run is drawn by its own body and never reaches this copy.
  */
-type DiffCheckoutKind = Exclude<DiffPaneContext["entity"]["kind"], "workflow-run" | "cloud-task">;
+type DiffCheckoutKind = Exclude<
+  DiffPaneContext["entity"]["kind"],
+  "workflow-run" | "cloud-task" | "artifact"
+>;
 
 /** What the pane says when no diff has been asked for, per subject kind; never blank. */
 const EMPTY_STATE_COPY: Readonly<
@@ -73,7 +78,16 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
       sessionId={sessionId}
       entity={entity.kind === "cloud-task" ? undefined : entity}
     >
-      {entity.kind === "cloud-task" || entity.kind === "workflow-run" ? (
+      {entity.kind === "artifact" ? (
+        <StoredFile
+          key={JSON.stringify([entity.id, entity.line])}
+          sessionId={sessionId}
+          line={entity.line}
+          artifactId={entity.id as ArtifactId}
+          name={entity.name}
+          bridge={context.bridge}
+        />
+      ) : entity.kind === "cloud-task" || entity.kind === "workflow-run" ? (
         context.sessionStore === undefined ? (
           // The session's store is still opening; the read names the session it asks about.
           <div className="meridian-diff-pane__empty-state">

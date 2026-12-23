@@ -5,6 +5,12 @@
 
 import { useEffect } from "react";
 
+import type { WindowStores } from "../window/stores.js";
+import {
+  PANE_LAYOUT_COMMAND_GROUP,
+  SESSIONS_COMMAND_GROUP,
+} from "#renderer/registries/commands/groups.js";
+import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
@@ -23,6 +29,7 @@ import { useBridgeCommands } from "#renderer/features/settings/index.js";
 
 /** What the app's commands act through. */
 export interface AppCommandsInput {
+  readonly windowStores: WindowStores;
   /** The store of the window used last; `undefined` while no window is open. */
   readonly windowStoreUsedLast: () => WindowStore | undefined;
   /** The document of the window used last, where a feature's command finds its mounted target. */
@@ -42,6 +49,7 @@ export interface AppCommandsInput {
 /** Register the app's commands and hydrate the keyboard map. */
 export function useAppCommands(input: AppCommandsInput): void {
   const {
+    windowStores,
     windowStoreUsedLast,
     documentUsedLast,
     keyboardMap,
@@ -75,12 +83,66 @@ export function useAppCommands(input: AppCommandsInput): void {
           appearance.chooseNextScheme();
         },
       }),
+      {
+        id: "window.new",
+        title: "New window",
+        group: SESSIONS_COMMAND_GROUP,
+        run: () => windowStores.newWindow(),
+      },
+      {
+        id: "window.close",
+        title: "Close session view",
+        group: SESSIONS_COMMAND_GROUP,
+        run: () => windowStores.closeCurrent(),
+      },
+      {
+        id: "window.focusLeft",
+        title: "Focus session on the left",
+        group: SESSIONS_COMMAND_GROUP,
+        when: WHEN_SESSION_ACTIVE,
+        run: () => windowStores.stepFocus(-1),
+      },
+      {
+        id: "window.focusRight",
+        title: "Focus session on the right",
+        group: SESSIONS_COMMAND_GROUP,
+        when: WHEN_SESSION_ACTIVE,
+        run: () => windowStores.stepFocus(1),
+      },
+      {
+        id: "paneLayout.toggleWindow",
+        title: "Open in new window",
+        group: PANE_LAYOUT_COMMAND_GROUP,
+        when: WHEN_SESSION_ACTIVE,
+        run: () => windowStores.togglePaneWindow(),
+      },
       ...bridgeCommands,
     ];
     const withdrawCommands = commandContributionRegistry.contribute({
       owner: "app",
       commands: appCommands,
-      keyBindings: [],
+      keyBindings: [
+        { chord: "$mod+Shift+n", commandId: "window.new", allowInTextInput: true },
+        { chord: "$mod+w", commandId: "window.close", allowInTextInput: true },
+        {
+          chord: "$mod+Alt+ArrowLeft",
+          commandId: "window.focusLeft",
+          when: WHEN_SESSION_ACTIVE,
+          allowInTextInput: true,
+        },
+        {
+          chord: "$mod+Alt+ArrowRight",
+          commandId: "window.focusRight",
+          when: WHEN_SESSION_ACTIVE,
+          allowInTextInput: true,
+        },
+        {
+          chord: "$mod+Shift+a",
+          commandId: "paneLayout.toggleWindow",
+          when: WHEN_SESSION_ACTIVE,
+          allowInTextInput: true,
+        },
+      ],
     });
     // Published for as long as the commands are registered.
     const withdrawRefusalSink = publishCommandRefusalSink(() => {
@@ -104,6 +166,7 @@ export function useAppCommands(input: AppCommandsInput): void {
     };
   }, [
     bridgeCommands,
+    windowStores,
     windowStoreUsedLast,
     documentUsedLast,
     screenRegistry,

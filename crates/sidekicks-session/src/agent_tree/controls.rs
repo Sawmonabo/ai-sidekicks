@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::children::{
@@ -41,7 +41,9 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 use crate::agent_tree::read::{AgentTreeReadError, resolve_child};
+use crate::agent_tree::store::read_node;
 use crate::agent_tree::sweep::{AgentTreeSweep, AgentTreeSweepError, SweepRoot};
+use crate::agents::projection::read_agent_row;
 use crate::driver_resolution::read_session_provider;
 use crate::interventions::service::InterventionService;
 use crate::interventions::service::errors::InterventionError;
@@ -353,16 +355,41 @@ impl ChildRunControls {
             .stop_descendants(session_id, SweepRoot::Session, None, read_bound, actor)
             .await?;
         // A failed stop carries its failure on its own row, so only the stopped are named.
-        let reached = children
+        let reached: Vec<_> = children
             .iter()
             .filter_map(|outcome| match outcome {
                 ChildStopOutcome::Stopped { child, .. } => Some(child.clone()),
                 ChildStopOutcome::AlreadyEnded { .. } | ChildStopOutcome::Failed { .. } => None,
             })
             .collect();
+        let (reached, names) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let mut names = Vec::new();
+                for member in &reached {
+                    let name = match member {
+                        AgentTreeMember::Agent { agent_id } => {
+                            read_agent_row(reader, agent_id)?.map(|row| row.name.into_string())
+                        }
+                        AgentTreeMember::ProviderChild { child_handle, .. } => {
+                            read_node(reader, child_handle)?
+                                .and_then(|node| node.name.or(node.role))
+                        }
+                    };
+                    if let Some(name) = name {
+                        names.push(name);
+                    }
+                }
+                Ok::<_, ChildRunControlError>((reached, names))
+            })
+            .await?;
         let draft = SessionEventDraft::of_session(
             session_id,
-            &SessionEvent::AgentChildrenStopped(AgentChildrenStoppedPayload { word, reached }),
+            &SessionEvent::AgentChildrenStopped(AgentChildrenStoppedPayload {
+                word,
+                reached,
+                names,
+            }),
         )
         .map_err(SessionEventEmitError::from)?;
         self.appender

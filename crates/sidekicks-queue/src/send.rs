@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -26,14 +27,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_provider::driver::attachments::{
-    AttachmentResolver, ProviderAttachment, resolve_message_attachments,
-};
-use sidekicks_session::auto_title::AttachmentKind;
+use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_session::changes::refuse_unchangeable_session;
+use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
     RecordedQueueItemState,
@@ -211,7 +209,7 @@ impl QueueSends {
         };
         let is_compaction = matches!(item, QueueSendItem::Compaction { .. });
         let is_review = matches!(item, QueueSendItem::Review { .. });
-        let attachment_kinds = self.read_attachment_kinds(session_id, &item).await?;
+        let attachments = self.read_attachments(session_id, &item).await?;
         let mut attempt = 1;
         loop {
             let (live_run_id, interrupted_run_id) = self.read_lead_runs(session_id).await?;
@@ -256,7 +254,7 @@ impl QueueSends {
                 item: new_item(session_id, &item, run_id, None, retries.is_some()),
                 route,
                 retries: retries.clone(),
-                attachment_kinds: attachment_kinds.clone(),
+                attachments: attachments.clone(),
             };
             #[cfg(test)]
             self.route_write_pause.pass().await;
@@ -484,10 +482,10 @@ impl QueueSends {
                     .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
                 let mentions = message.mentions.clone();
                 let item = QueueSendItem::Message { message, device_id };
-                let attachment_kinds = self.read_attachment_kinds(session_id, &item).await?;
+                let attachments = self.read_attachments(session_id, &item).await?;
                 let item = new_item(session_id, &item, run_id, Some(replaces.id), false);
                 let edited = self
-                    .edit(hold, &replaces, item, attachment_kinds, mentions)
+                    .edit(hold, &replaces, item, attachments, mentions)
                     .await;
                 // What was taken back goes again, edited or not.
                 self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
@@ -568,7 +566,7 @@ impl QueueSends {
             item,
             route,
             retries,
-            attachment_kinds: Vec::new(),
+            attachments: Vec::new(),
         };
         match self.record(send).await {
             Ok(recorded) => Ok(recorded),
@@ -587,7 +585,7 @@ impl QueueSends {
         hold: &KeyHold<'_, SessionId>,
         replaces: &QueueItemRecord,
         item: NewQueueItem,
-        attachment_kinds: Vec<AttachmentKind>,
+        attachments: Vec<MessageAttachmentSummary>,
         mentions: Vec<SessionMention>,
     ) -> Result<QueueItemRecord, QueueError> {
         let run_id = item.target_run_id;
@@ -618,7 +616,7 @@ impl QueueSends {
                 replaces: Box::new(replaces.clone()),
             },
             retries: None,
-            attachment_kinds,
+            attachments,
         };
         match self.record(send).await {
             Ok(recorded) => Ok(recorded),
@@ -711,36 +709,22 @@ impl QueueSends {
             .await
     }
 
-    // What each file of `item` is when it is a message of files alone, read from the files' stored
-    // types in one read; empty, reading nothing, for any other send. A file whose stored copy no
-    // longer reads counts as a file.
-    async fn read_attachment_kinds(
+    async fn read_attachments(
         &self,
         session_id: SessionId,
         item: &QueueSendItem,
-    ) -> Result<Vec<AttachmentKind>, QueueRecordError> {
+    ) -> Result<Vec<MessageAttachmentSummary>, QueueRecordError> {
         let QueueSendItem::Message { message, .. } = item else {
             return Ok(Vec::new());
         };
-        if !is_blank(message.body.content.as_str()) {
-            return Ok(Vec::new());
-        }
-        let files = resolve_message_attachments(
+        let summaries = read_attachment_summaries(
             self.deps.attachments.as_ref(),
             &session_id,
             &message.body.attachment_ids(),
         )
         .await
         .map_err(|error| QueueRecordError::Attachments(Box::new(error)))?;
-        Ok(files
-            .iter()
-            .map(|file| match file {
-                ProviderAttachment::Resolved(resolved) => {
-                    AttachmentKind::of_media_type(resolved.media_type.as_str())
-                }
-                ProviderAttachment::Unresolved(_) => AttachmentKind::File,
-            })
-            .collect())
+        Ok(summaries.into_iter().map(|(_, file)| file).collect())
     }
 
     async fn read_item(&self, item_id: QueueItemId) -> Result<Option<QueueItemRecord>, QueueError> {

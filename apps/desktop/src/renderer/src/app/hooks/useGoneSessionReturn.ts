@@ -6,6 +6,9 @@
 
 import { useEffect } from "react";
 
+import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { type SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
 
@@ -17,11 +20,33 @@ export function useGoneSessionReturn(
   frameStore: WindowStore,
   registry: SessionStoreRegistry,
 ): void {
+  const { directory } = useAttention();
+  const layout = useWindowStore(frameStore, (state) => state.layout);
+  useEffect(() => {
+    if (directory.status !== "served") return;
+    for (const { route, wasRestored } of layout.views) {
+      if (!wasRestored || route.kind !== "session") continue;
+      const entry = listedSessionOf(directory, route.sessionId);
+      if (
+        !entry ||
+        entry.state === "archived" ||
+        entry.state === "closed" ||
+        entry.state === "purgeRequested"
+      ) {
+        frameStore.dropSessionView(route.sessionId);
+        registry.close(route.sessionId);
+      }
+    }
+  }, [directory, frameStore, layout, registry]);
   useEffect(
     () =>
       registry.subscribeToReadFailures((sessionId) => {
         if (registry.isGone(sessionId)) {
-          frameStore.leaveGoneSession(sessionId);
+          if (frameStore.getState().detachedPane) {
+            if (frameStore.activeSessionId === sessionId) frameStore.dropSessionView(sessionId);
+          } else {
+            frameStore.leaveGoneSession(sessionId);
+          }
         }
       }),
     [frameStore, registry],

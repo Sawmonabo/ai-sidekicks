@@ -10,6 +10,7 @@
 import { screen, type IpcMainInvokeEvent } from "electron";
 import * as z from "zod/mini";
 
+import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
 import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
@@ -46,6 +47,7 @@ type WindowChannel =
   | typeof BRIDGE_CHANNELS.readAppearance
   | typeof BRIDGE_CHANNELS.readNavigationRequest
   | typeof BRIDGE_CHANNELS.setMinimumSize
+  | typeof BRIDGE_CHANNELS.trackViewDrag
   | typeof BRIDGE_CHANNELS.bringWindowForward
   | typeof BRIDGE_CHANNELS.pasteInWindow
   | typeof BRIDGE_CHANNELS.setDefaultSizes
@@ -66,6 +68,13 @@ const defaultSizesSchema: z.ZodMiniType<WindowDefaultSizes> = z.strictObject({
 });
 
 const windowIdSchema = z.string();
+
+const dragRequestSchema = z.strictObject({
+  candidates: z.array(windowIdSchema),
+  moving: z.optional(windowIdSchema),
+  gripX: z.int(),
+  gripY: z.int(),
+});
 
 const minimumSizeRequestSchema = z.strictObject({
   windowId: windowIdSchema,
@@ -109,6 +118,29 @@ export function windowAnswers(
         return;
       }
       floors.hold(baseWindow, size);
+    },
+    [BRIDGE_CHANNELS.trackViewDrag]: (event, request) => {
+      requireConsoleDocument(event);
+      const { candidates, moving, gripX, gripY } = dragRequestSchema.parse(request);
+      const { x, y } = screen.getCursorScreenPoint();
+      for (const windowId of candidates) {
+        if (!isConsoleWindowId(windowId) || windowId === moving) continue;
+        const candidate = context.openWindows.windowWithId(windowId);
+        if (!candidate?.isVisible() || candidate.isMinimized()) continue;
+        const area = candidate.getContentBounds();
+        if (x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height) {
+          return { windowId, x: x - area.x };
+        }
+      }
+      if (moving && isConsoleWindowId(moving)) {
+        const window = context.openWindows.windowWithId(moving);
+        if (window) {
+          const frame = window.getBounds();
+          const area = window.getContentBounds();
+          window.setPosition(x - gripX - (area.x - frame.x), y - gripY - (area.y - frame.y));
+        }
+      }
+      return null;
     },
     [BRIDGE_CHANNELS.bringWindowForward]: (event, request) => {
       requireConsoleDocument(event);

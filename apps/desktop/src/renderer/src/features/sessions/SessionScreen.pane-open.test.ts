@@ -113,7 +113,7 @@ describe("SessionScreen — a pane another screen asked for", () => {
       expect(panesOnScreen(container)).toStrictEqual(arranged);
     });
     // Each ask was taken once: nothing is left held to open again.
-    expect(frameStore.paneOpenRequests.take(SESSION_ID)).toBeUndefined();
+    expect(frameStore.paneOpenRequests.takeRequest(SESSION_ID)).toBeUndefined();
 
     // A reload: the saved arrangement brings back Review on the run and points last asked.
     await waitFor(() => {

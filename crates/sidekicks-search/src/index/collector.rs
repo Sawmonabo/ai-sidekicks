@@ -15,7 +15,7 @@ use crate::index::cursor::{
 use crate::index::long_row::matches::{LongRowMatch, matching_long_rows};
 use crate::index::membership::GroupMembership;
 use crate::index::phrase::Phrase;
-use crate::index::schema::{IndexFields, Owner, owner_of, owner_value};
+use crate::index::schema::{IndexFields, Owner, TRANSCRIPT_ONLY_KIND, owner_of, owner_value};
 use crate::index::scorer::{phrase_ceiling, phrase_idf, row_score};
 use crate::index::version::{IndexVersion, SegmentColumns};
 
@@ -98,7 +98,7 @@ impl PreparedQuery {
         within: Option<&SessionSet>,
     ) -> tantivy::Result<Vec<(LongRowMatch, f64)>> {
         let matches = matching_long_rows(version, &self.phrases, |row| {
-            within.is_none_or(|set| set.holds_owner(row.owner))
+            row.kind != TRANSCRIPT_ONLY_KIND && within.is_none_or(|set| set.holds_owner(row.owner))
         })?;
         Ok(matches
             .into_iter()
@@ -331,7 +331,7 @@ pub(crate) fn top_sessions(
             let cutoff = top.cutoff();
             if within.is_none_or(|set| set.holds_owner(columns.owner.get_val(doc)))
                 && alive.is_none_or(|alive| alive.is_alive(doc))
-                && columns.piece.get_val(doc) == 0
+                && is_global_row(columns, doc)
                 && all_on(cursors, doc)
             {
                 frequencies_into(cursors, &mut frequencies);
@@ -438,6 +438,10 @@ impl PartialEq for RankKey {
 
 impl Eq for RankKey {}
 
+fn is_global_row(columns: &SegmentColumns, doc: DocId) -> bool {
+    columns.piece.get_val(doc) == 0 && columns.kind.get_val(doc) != TRANSCRIPT_ONLY_KIND
+}
+
 // The sessions a row counts toward, each with its place: the owning session, or each member of
 // the owning group.
 #[expect(
@@ -531,7 +535,7 @@ fn visit_matches_in(
             docs.len() as u64,
         )?;
         for doc in docs {
-            if !is_alive(doc) || columns.piece.get_val(doc) != 0 {
+            if !is_alive(doc) || !is_global_row(columns, doc) {
                 continue;
             }
             match gated.at(doc)? {
@@ -565,7 +569,7 @@ fn visit_matches_in(
     let mut doc = cursors[lead].doc();
     'rows: while doc != TERMINATED {
         let owner_allowed = within.is_none_or(|set| set.holds_owner(columns.owner.get_val(doc)));
-        if !is_alive(doc) || !owner_allowed || columns.piece.get_val(doc) != 0 {
+        if !is_alive(doc) || !owner_allowed || !is_global_row(columns, doc) {
             doc = cursors[lead].advance();
             continue;
         }

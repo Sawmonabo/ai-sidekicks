@@ -1,0 +1,5 @@
+.meridian-reader__plan {
+  min-block-size: 0;
+  overflow: auto;
+  padding-inline: var(--meridian-space-3);
+}

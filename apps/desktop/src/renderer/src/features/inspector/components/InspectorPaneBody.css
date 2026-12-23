@@ -1,0 +1,105 @@
+.meridian-inspector,
+.meridian-inspector > section,
+.meridian-inspector__list {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-inspector {
+  padding: var(--meridian-space-3);
+  gap: var(--meridian-space-4);
+  font-size: var(--meridian-text-sm);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.meridian-inspector > section + section {
+  border-top: 1px solid var(--meridian-edge);
+  padding-block-start: var(--meridian-space-3);
+}
+
+.meridian-inspector h3 {
+  font: inherit;
+  font-weight: 600;
+  margin: 0;
+}
+
+.meridian-inspector__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.meridian-inspector__list .meridian-inspector__list {
+  padding-block-start: var(--meridian-space-2);
+  padding-inline-start: var(--meridian-space-3);
+}
+
+.meridian-inspector__list [data-deferred="true"],
+.meridian-inspector__label {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-inspector__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-inspector__name {
+  min-inline-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.meridian-inspector__label {
+  flex-shrink: 0;
+}
+
+button.meridian-inspector__row {
+  width: 100%;
+  padding: var(--meridian-space-1) 0;
+  border: 0;
+  border-radius: var(--meridian-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+}
+
+button.meridian-inspector__row:hover {
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-inspector__bucket {
+  inline-size: 100%;
+}
+
+.meridian-inspector__matches {
+  max-block-size: 40vh;
+  overflow-y: auto;
+}
+
+.meridian-inspector__link-menu {
+  padding: var(--meridian-space-1);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-sm);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-inspector__link-menu [role="menuitem"] {
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  cursor: pointer;
+}
+
+.meridian-inspector__link-menu [data-highlighted] {
+  background: var(--meridian-surface-sunken);
+}

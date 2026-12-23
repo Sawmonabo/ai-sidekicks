@@ -54,7 +54,7 @@ export function HookListing({
       {listing.policy.managedOnly ? (
         <span className="meridian-inspection__note">
           This computer's hooks for {providerNameOf(providers, listing.provider)} are set by an
-          organization policy
+          organization policy.
         </span>
       ) : null}
       {!listing.policy.managedOnly && !listing.hooks.length && !listing.errors.length ? (

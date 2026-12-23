@@ -68,6 +68,10 @@ impl IndexBatchBuilder {
                 return Ok(());
             }
         };
+        if row.transcript_only && row.text.is_empty() && row.body.is_none() {
+            self.batch.removed_keys.push(row.key);
+            return Ok(());
+        }
         // A page is held until the next arrives, so a row of one page goes whole.
         let mut held: Option<String> = None;
         let mut long_row: Option<LongRowDocuments> = None;
@@ -77,8 +81,9 @@ impl IndexBatchBuilder {
             let Some(earlier) = held.replace(page) else {
                 return ControlFlow::Continue(());
             };
-            let documents = long_row
-                .get_or_insert_with(|| LongRowDocuments::new(row.key, row.kind, row.owner_key));
+            let documents = long_row.get_or_insert_with(|| {
+                LongRowDocuments::new(row.key, row.kind, row.owner_key, row.transcript_only)
+            });
             match self.add_page(documents, &earlier, row.key, applied_through, flush) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(failure) => ControlFlow::Break(failure),
@@ -102,6 +107,7 @@ impl IndexBatchBuilder {
                 key: row.key,
                 kind: row.kind,
                 owner_key: row.owner_key,
+                transcript_only: row.transcript_only,
                 text: last,
                 tag: row.tag,
             });
@@ -228,7 +234,7 @@ mod tests {
         .concat();
         log.session_log.reply("m1", None, &reply);
         let reader = log.session_log.reader();
-        let rows = IndexRowReader::new(&reader);
+        let rows = IndexRowReader::new(&reader, None);
         let mut room = empty_index_batch_room();
         let [read] = rows
             .read_rows_between(IndexRowKind::Event, 0, i64::MAX, &mut room, |_| true)
@@ -281,7 +287,7 @@ mod tests {
             found.match_counts,
             [u32::try_from(mark_matches(&reply, &found_words).len()).expect("a few marks")]
         );
-        let lines = HitLineReader::new(rows, 100)
+        let lines = HitLineReader::new(rows, 100, false)
             .read_lines(&[&[key]], &words(&["alpha-beta"]), 1)
             .expect("the hit line reads");
         let [list_lines] = lines.as_slice() else {
@@ -315,7 +321,7 @@ mod tests {
         let (damaged, _) = session_log.reply("m2", None, &"words ".repeat(PAGE_MAX_BYTES));
         session_log.damage_frame(damaged, 5);
         let reader = session_log.reader();
-        let rows = IndexRowReader::new(&reader);
+        let rows = IndexRowReader::new(&reader, None);
         let mut room = empty_index_batch_room();
         let [earlier, read] = rows
             .read_rows_between(IndexRowKind::Event, 0, i64::MAX, &mut room, |_| true)

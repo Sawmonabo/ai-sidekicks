@@ -40,6 +40,7 @@ export const BRIDGE_CHANNELS = {
   readNavigationRequest: "window.readNavigationRequest",
   setMinimumSize: "window.setMinimumSize",
   bringWindowForward: "window.bringForward",
+  trackViewDrag: "window.trackViewDrag",
   pasteInWindow: "window.paste",
   setDefaultSizes: "window.setDefaultSizes",
   endSafeStart: "window.endSafeStart",
@@ -80,6 +81,9 @@ export const APPEARANCE_VALUE_CHANNEL = "window.appearance";
 
 /** The channel main asks the console document on to open a window again, carrying its id. */
 export const REOPEN_WINDOW_CHANNEL = "window.reopen";
+
+/** Main's menu actions and quit request, which carries its own acknowledgment port. */
+export const WINDOW_ACTION_CHANNEL = "window.action";
 
 /**
  * The channel main pushes each navigation request on, to the console document, once it has read
@@ -165,11 +169,13 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "window.subscribeAppearance": [BRIDGE_CHANNELS.readAppearance],
   "window.setMinimumSize": [BRIDGE_CHANNELS.setMinimumSize],
   "window.bringForward": [BRIDGE_CHANNELS.bringWindowForward],
+  "window.trackViewDrag": [BRIDGE_CHANNELS.trackViewDrag],
   "window.paste": [BRIDGE_CHANNELS.pasteInWindow],
   "window.setDefaultSizes": [BRIDGE_CHANNELS.setDefaultSizes],
   "window.endSafeStart": [BRIDGE_CHANNELS.endSafeStart],
   // Pushed by main alone, on `REOPEN_WINDOW_CHANNEL`: the page asks nothing.
   "window.subscribeToReopenRequest": [],
+  "window.subscribeToWindowAction": [],
   // The request main held reads first; every later one is pushed on `NAVIGATION_REQUEST_CHANNEL`.
   "window.subscribeToNavigationRequest": [BRIDGE_CHANNELS.readNavigationRequest],
   // Pushed by main alone, on `MACHINE_CLOCK_CHANNEL`: the first delivery is the preload's newest.

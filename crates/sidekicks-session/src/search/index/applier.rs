@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{IndexBatch, SearchIndex, SearchIndexError};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -37,6 +38,7 @@ pub enum SearchIndexApplyError {
 /// `Arc`: one task runs the applies, and searches read where the floor log stood.
 pub(crate) struct SearchIndexApplier {
     index: Arc<SearchIndex>,
+    find_descriptor: ProviderDescriptorLookup,
     reads: Arc<DatabaseReadPool>,
     // The last outbox id a run read and applied.
     last_read_id: AtomicU64,
@@ -47,11 +49,16 @@ pub(crate) struct SearchIndexApplier {
 
 impl SearchIndexApplier {
     /// An applier past the outbox id `index`'s newest commit records, reading through `reads`.
-    pub(crate) fn new(index: Arc<SearchIndex>, reads: Arc<DatabaseReadPool>) -> Self {
+    pub(crate) fn new(
+        index: Arc<SearchIndex>,
+        reads: Arc<DatabaseReadPool>,
+        find_descriptor: ProviderDescriptorLookup,
+    ) -> Self {
         let last_read_id = AtomicU64::new(index.last_applied_outbox_id());
         Self {
             index,
             reads,
+            find_descriptor,
             last_read_id,
             floor_position: AtomicI64::new(0),
         }
@@ -75,17 +82,21 @@ impl SearchIndexApplier {
         loop {
             let after_id = self.last_read_id.load(Ordering::Acquire);
             let reading_index = Arc::clone(&self.index);
+            let find_descriptor = Arc::clone(&self.find_descriptor);
             let OutboxRead {
                 batch,
                 floor_position,
             } = self
                 .reads
                 .read(ReadLength::Long, move |connection| {
-                    OutboxReader::new(connection).read(after_id, &mut |batch: &IndexBatch| {
-                        reading_index
-                            .apply(batch)
-                            .map_err(SearchIndexApplyError::from)
-                    })
+                    OutboxReader::new(connection, Some(&find_descriptor)).read(
+                        after_id,
+                        &mut |batch: &IndexBatch| {
+                            reading_index
+                                .apply(batch)
+                                .map_err(SearchIndexApplyError::from)
+                        },
+                    )
                 })
                 .await?;
             if let Some(batch) = batch {

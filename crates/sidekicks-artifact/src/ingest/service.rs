@@ -163,10 +163,13 @@ enum ChunkOutcome {
 
 /// The ingest streams of every session, and the reaper pass that ends the abandoned ones.
 pub struct ArtifactIngestService {
-    appender: Arc<SessionEventAppender>,
+    /// Publishes an ingested copy together with the change that replaces its source.
+    pub(crate) appender: Arc<SessionEventAppender>,
     reads: Arc<DatabaseReadPool>,
-    pipeline: Arc<ArtifactPipeline>,
-    clock: Arc<dyn WallClock>,
+    /// The shared worker, spool and payload store.
+    pub(crate) pipeline: Arc<ArtifactPipeline>,
+    /// Wall clock for the generated manifest.
+    pub(crate) clock: Arc<dyn WallClock>,
     registry: Mutex<Registry>,
     stream_lock: KeyedLock<String>,
     start_key_lock: KeyedLock<StartKey>,

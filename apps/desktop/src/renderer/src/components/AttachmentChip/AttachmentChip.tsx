@@ -8,7 +8,8 @@ import "./AttachmentChip.css";
 /** A file or held review, removable in the box and read-only on a message. */
 export function AttachmentChip(props: {
   readonly name: string;
-  readonly open?: () => void;
+  readonly open?: (() => void) | undefined;
+  readonly review?: boolean;
   readonly markCount?: number | undefined;
   readonly sizeBytes: number | undefined;
   readonly copying?: Clock | undefined;
@@ -18,22 +19,31 @@ export function AttachmentChip(props: {
     props.markCount !== undefined || props.sizeBytes === undefined
       ? undefined
       : formatByteQuantity(props.sizeBytes);
-  return (
-    <span className="meridian-attachment-chip">
+  const content = (
+    <>
       <Glyph
-        name={props.markCount === undefined && props.open === undefined ? "artifact" : "comment"}
+        name={props.review === true || props.markCount !== undefined ? "comment" : "artifact"}
       />
-      {props.open === undefined ? (
-        <WireFigure value={props.name} />
-      ) : (
-        <button type="button" className="meridian-clickable-word" onClick={props.open}>
-          {props.name}
-        </button>
-      )}
+      <WireFigure value={props.name} truncate hoverLabel={props.name} />
       {size === undefined ? null : props.copying === undefined ? (
         <WireFigure value={size.text} hoverLabel={size.exactText} />
       ) : (
         <LoadingNotice title="Copying…" placement="inline" clock={props.copying} />
+      )}
+    </>
+  );
+  return (
+    <span className="meridian-attachment-chip">
+      {props.open === undefined ? (
+        content
+      ) : (
+        <button
+          type="button"
+          className="meridian-clickable-word meridian-attachment-chip__open"
+          onClick={props.open}
+        >
+          {content}
+        </button>
       )}
       {props.remove === undefined ? null : (
         <button

@@ -5,7 +5,9 @@
 use sidekicks_search::index::IndexRowKind;
 use sidekicks_store::database::schema::{SESSION_EVENTS_TABLE, SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
-use sidekicks_store::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
+use sidekicks_store::events::session::skipped_ranges::{
+    DAMAGED_EVENTS_SKIPPED_TYPE, outside_skipped_ranges_sql,
+};
 
 use crate::search::index::columns::index_key_sql;
 use crate::search::index::outbox::OutboxOperation;
@@ -59,6 +61,34 @@ fn session_row_outbox_sql(row_key_sql: &str, kind: IndexRowKind, session_id_sql:
     )
 }
 
+// A changed piece changes its row. If the opening piece is gone the first readable
+// continuation becomes the opening, just as it does in the transcript.
+fn joined_anchor_sql(source: &str, anchor: &str) -> String {
+    format!(
+        "coalesce(
+      (SELECT piece.rowid FROM session_events AS piece
+        WHERE piece.session_id = {source}.session_id AND piece.sequence = {anchor} AND {readable}),
+      (SELECT piece.rowid FROM session_events AS piece
+        WHERE piece.session_id = {source}.session_id AND piece.joins_sequence = {anchor}
+          AND {readable} ORDER BY piece.sequence LIMIT 1))",
+        readable = outside_skipped_ranges_sql("piece"),
+    )
+}
+
+fn joined_event_outbox_sql(source: &str, anchor: &str) -> String {
+    let event = <&'static str>::from(IndexRowKind::Event);
+    let row = <&'static str>::from(OutboxOperation::Row);
+    format!(
+        "INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
+  SELECT {key}, '{event}', session.rowid, '{row}'
+    FROM sessions AS session
+    JOIN session_events AS first ON first.rowid = {first}
+   WHERE session.id = {source}.session_id AND {source}.join_key IS NOT NULL AND {anchor} IS NOT NULL;",
+        first = joined_anchor_sql(source, anchor),
+        key = index_key_sql("first.rowid", IndexRowKind::Event),
+    )
+}
+
 fn search_index_schema_sql() -> String {
     let kinds = sql_list_of_every::<IndexRowKind>();
     let operations = sql_list_of_every::<OutboxOperation>();
@@ -73,6 +103,18 @@ fn search_index_schema_sql() -> String {
         IndexRowKind::Event,
         "NEW.session_id",
     );
+    let old_event = session_row_outbox_sql(
+        &index_key_sql("OLD.rowid", IndexRowKind::Event),
+        IndexRowKind::Event,
+        "OLD.session_id",
+    );
+    let changed_join = joined_event_outbox_sql("NEW", "NEW.joins_sequence");
+    let deleted_join = joined_event_outbox_sql("OLD", "coalesce(OLD.joins_sequence, OLD.sequence)");
+    let skipped_anchor = joined_anchor_sql(
+        "skipped",
+        "coalesce(skipped.joins_sequence, skipped.sequence)",
+    );
+    let skipped_anchor_key = index_key_sql("first.rowid", IndexRowKind::Event);
     let skipped_key = index_key_sql("skipped.rowid", IndexRowKind::Event);
     let title_key = index_key_sql("NEW.rowid", IndexRowKind::Title);
     let session_insert_members = group_members_outbox_sql("NEW.group_id");
@@ -151,6 +193,22 @@ CREATE TRIGGER trg_session_search_event_insert AFTER INSERT ON {SESSION_EVENTS_T
 WHEN NEW.type IN ({indexed_event_types})
 BEGIN
   {event_insert}
+  {changed_join}
+END;
+
+CREATE TRIGGER trg_session_search_event_update
+AFTER UPDATE OF type, payload, content_payload ON {SESSION_EVENTS_TABLE}
+WHEN OLD.type IN ({indexed_event_types}) OR NEW.type IN ({indexed_event_types})
+BEGIN
+  {event_insert}
+  {changed_join}
+END;
+
+CREATE TRIGGER trg_session_search_event_delete AFTER DELETE ON {SESSION_EVENTS_TABLE}
+WHEN OLD.type IN ({indexed_event_types})
+BEGIN
+  {old_event}
+  {deleted_join}
 END;
 
 -- A damaged session continued from its last good point skips a range of its log that no read takes
@@ -163,6 +221,17 @@ BEGIN
     FROM {SESSION_EVENTS_TABLE} AS skipped
     JOIN sessions AS session ON session.id = skipped.session_id
    WHERE skipped.session_id = NEW.session_id
+     AND skipped.type IN ({indexed_event_types})
+     AND skipped.sequence BETWEEN json_extract(NEW.payload, '$.fromSequence')
+                              AND json_extract(NEW.payload, '$.toSequence');
+
+  INSERT INTO session_search_outbox (index_key, kind, owner_key, operation)
+  SELECT DISTINCT {skipped_anchor_key}, '{event}', session.rowid, '{row}'
+    FROM {SESSION_EVENTS_TABLE} AS skipped
+    JOIN sessions AS session ON session.id = skipped.session_id
+    JOIN {SESSION_EVENTS_TABLE} AS first ON first.rowid = {skipped_anchor}
+   WHERE skipped.session_id = NEW.session_id
+     AND skipped.join_key IS NOT NULL
      AND skipped.type IN ({indexed_event_types})
      AND skipped.sequence BETWEEN json_extract(NEW.payload, '$.fromSequence')
                               AND json_extract(NEW.payload, '$.toSequence');
@@ -266,7 +335,7 @@ pub(crate) fn add_titled_session(connection: &rusqlite::Connection, session_id: 
         Some("Billing fix"),
         None,
     );
-    crate::search::index::outbox::OutboxReader::new(connection)
+    crate::search::index::outbox::OutboxReader::new(connection, None)
         .highest_id_given()
         .expect("the outbox's highest id reads")
 }

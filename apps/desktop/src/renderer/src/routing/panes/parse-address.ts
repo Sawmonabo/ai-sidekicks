@@ -104,7 +104,7 @@ export function parsePaneAddress(
  * snapshot is written through, so route resolution never admits an id the layout path refuses.
  * `crates/sidekicks-contracts/js` has no schema for it: `EntityRef.id` is kind-agnostic and wire-verbatim.
  * A workflow run is Review's comparison and must carry both snapshot points; anything else a
- * candidate carries is dropped.
+ * candidate carries except the transient file label is dropped.
  */
 function readEntityRefCandidate(
   candidate: unknown,
@@ -112,9 +112,21 @@ function readEntityRefCandidate(
   if (typeof candidate !== "object" || candidate === null) {
     return undefined;
   }
-  const { kind, id, from, to, attempt } = candidate as Readonly<Record<string, unknown>>;
+  const { kind, id, from, to, attempt, name, line } = candidate as Readonly<
+    Record<string, unknown>
+  >;
   if (typeof kind !== "string" || typeof id !== "string" || !isSingleNameIdentifierShaped(id)) {
     return undefined;
+  }
+  // An in-memory label paints the path immediately. Saved layouts carry the id alone.
+  if (kind === "artifact") {
+    const file = {
+      kind,
+      id,
+      ...(typeof name === "string" ? { name } : {}),
+      ...(typeof line === "number" && Number.isSafeInteger(line) && line > 0 ? { line } : {}),
+    } as const;
+    return file;
   }
   if (kind === "cloud-task") {
     return typeof attempt === "number" &&

@@ -1,3 +1,4 @@
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useEffect, useMemo, useRef } from "react";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -23,6 +24,7 @@ export function useMountedTranscript(
   transcript: MountedTranscript = mountedTranscript,
   isActive = true,
 ): void {
+  const { isFocused } = useSessionViews();
   const ownerDocument = useOwnerWindow().document;
   const actsRef = useRef(acts);
   actsRef.current = acts;
@@ -37,14 +39,14 @@ export function useMountedTranscript(
   );
   const adoptionRef = useRef<TranscriptAdoption | undefined>(undefined);
   useEffect(() => {
-    if (!isActive) return undefined;
+    if (!isActive || !isFocused) return undefined;
     const adoption = transcript.adopt(forwarding, ownerDocument, holdsRunGroupRef.current);
     adoptionRef.current = adoption;
     return () => {
       adoptionRef.current = undefined;
       adoption.release();
     };
-  }, [transcript, forwarding, ownerDocument, isActive]);
+  }, [transcript, forwarding, ownerDocument, isActive, isFocused]);
   useEffect(() => {
     adoptionRef.current?.publishHoldsRunGroup(holdsRunGroup);
   }, [holdsRunGroup]);

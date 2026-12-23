@@ -67,6 +67,8 @@ export interface SessionStoreState {
   readonly shape: SessionShape | undefined;
   /** Present on the unattended runs’ own session. */
   readonly workflowDefinitionId?: SessionRecord["workflowDefinitionId"];
+  /** Basic facts from the opening record. The directory follows later mute changes. */
+  readonly identity?: SessionBaseState["identity"];
   /** An absent override lets the machine choose the bound. */
   readonly maxStepsPerTurn: number | undefined;
   /** The pending working-folder move as its newest read said; unknown until one lands. */
@@ -176,6 +178,7 @@ export interface SessionBaseState {
   /** Whether the session is a chat or a project, as the session's record says. */
   readonly shape: SessionShape;
   readonly workflowDefinitionId?: SessionRecord["workflowDefinitionId"];
+  readonly identity?: Pick<SessionRecord, "addresses" | "createdAt" | "muted"> | undefined;
   readonly maxStepsPerTurn?: number | undefined;
   /** The pending working-folder move the session's record carried. */
   readonly pendingWorkingFolderRead?: PendingWorkingFolderRead;
@@ -343,6 +346,7 @@ export function establishedState(input: {
     sessionId: input.sessionId,
     initialized: true,
     shape: input.baseState.shape,
+    identity: input.baseState.identity,
     workflowDefinitionId: input.baseState.workflowDefinitionId,
     maxStepsPerTurn: input.baseState.maxStepsPerTurn,
     pendingWorkingFolderRead: input.baseState.pendingWorkingFolderRead,

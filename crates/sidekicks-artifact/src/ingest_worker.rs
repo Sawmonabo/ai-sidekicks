@@ -8,6 +8,7 @@ use sidekicks_std::standard_error::write_error_line;
 use first_page::{FirstPageError, render_first_page};
 
 mod child;
+mod cover;
 mod first_page;
 
 pub(crate) use child::DrawnFirstPage;
@@ -18,6 +19,7 @@ pub const INGEST_MODE: &str = "ingest";
 
 const MEASURE_STEP: &str = "measure";
 const DRAW_STEP: &str = "draw";
+const COVER_STEP: &str = "cover";
 
 #[derive(Debug, thiserror::Error)]
 enum IngestWorkerError {
@@ -31,6 +33,8 @@ enum IngestWorkerError {
     Streams(#[from] io::Error),
     #[error(transparent)]
     FirstPage(#[from] FirstPageError),
+    #[error(transparent)]
+    Cover(#[from] cover::CoverError),
 }
 
 /// Runs one step over the admitted number of bytes. Reports any failure on standard error.
@@ -45,11 +49,9 @@ pub fn run_ingest_worker(step: &str, length: &str) -> ExitCode {
 }
 
 fn run_step(step: &str, length: &str) -> Result<(), IngestWorkerError> {
-    let draw = match step {
-        MEASURE_STEP => false,
-        DRAW_STEP => true,
-        _ => return Err(IngestWorkerError::UnknownStep),
-    };
+    if !matches!(step, MEASURE_STEP | DRAW_STEP | COVER_STEP) {
+        return Err(IngestWorkerError::UnknownStep);
+    }
     // A growing Vec would briefly hold a second copy outside the reservation.
     let size = length.parse::<usize>()?;
     let mut bytes = Vec::new();
@@ -57,11 +59,14 @@ fn run_step(step: &str, length: &str) -> Result<(), IngestWorkerError> {
     bytes.resize(size, 0);
     let mut input = io::stdin().lock();
     input.read_exact(&mut bytes)?;
-    if input.read(&mut [0])? != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the input grew").into());
-    }
     let mut output = io::BufWriter::new(io::stdout().lock());
-    render_first_page(&bytes, draw, &mut output)?;
+    if step == COVER_STEP {
+        cover::rewrite(&bytes, input, &mut output)?;
+    } else if input.read(&mut [0])? != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the input grew").into());
+    } else {
+        render_first_page(&bytes, step == DRAW_STEP, &mut output)?;
+    }
     output.flush()?;
     Ok(())
 }

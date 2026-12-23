@@ -41,6 +41,8 @@ export interface ApplicationMenuParts {
   ) => AboutPanelOptionsOptions;
   /** The menus before File. */
   readonly leadingMenus: readonly MenuItemConstructorOptions[];
+  /** File ends with Quit on systems without a separate app menu. */
+  readonly fileMenuEnd: readonly MenuItemConstructorOptions[];
   /** The menus after Window, given the app's name. */
   readonly trailingMenus: (appName: string) => readonly MenuItemConstructorOptions[];
 }
@@ -70,6 +72,7 @@ export interface MainOperatingSystem
   readonly titleBar: Pick<BaseWindowConstructorOptions, "titleBarStyle" | "titleBarOverlay">;
   /** Whether the app keeps running once the last window a person sees closes. */
   readonly keepsRunningWithNoWindow: boolean;
+  readonly usesNativeViewDrag?: boolean;
   /** The application menu's and the About panel's parts that differ by system. */
   readonly applicationMenu: ApplicationMenuParts;
   /** Whether the app keeps an icon in the menu bar for its whole life. */

@@ -11,7 +11,7 @@ import { measureUtf8ByteLength } from "./text/utf8-byte-length.js";
 
 /** Content-addressed LRU cache with a byte cap; an entry larger than the cap is not stored. */
 export class ByteBoundedCache<TValue> {
-  readonly #byteCap: number;
+  #byteCap: number;
   readonly #measureValueBytes: ((value: TValue) => number) | undefined;
   readonly #hearRemoved: ((value: TValue) => void) | undefined;
   readonly #entriesByKey = new Map<string, CacheEntry<TValue>>();
@@ -32,6 +32,12 @@ export class ByteBoundedCache<TValue> {
     this.#byteCap = byteCap;
     this.#measureValueBytes = measureValueBytes;
     this.#hearRemoved = hearRemoved;
+  }
+
+  /** Surrender unused entries when visible pictures need their share of the same memory. */
+  public resize(byteCap: number): void {
+    this.#byteCap = byteCap;
+    this.#evictToCap();
   }
 
   /** The value for this key, or `undefined`; a hit moves the entry to most recently used. */

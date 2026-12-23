@@ -20,6 +20,7 @@ import {
   RAIL_ENTRY_TEMPLATES,
 } from "../NavigationRail/NavigationRail.js";
 import { railDestinationFor } from "#renderer/routing/readers.js";
+import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { formatRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { WindowSize } from "#shared/window/size.js";
 import { useReportWindowFloor } from "./hooks/useReportWindowFloor.js";
@@ -50,11 +51,9 @@ export interface FrameChromeProps {
 /** The rail, banners and routed screen, with the background made inert under a modal overlay. */
 export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
   useRefusalBannerAnnouncements(props.banners);
-  // The session screen fills the region and scrolls inside its panes, so the region never
-  // overflows there and draws no bar: a bar watches every change beneath it and lays out the page
-  // to measure it, after each row the conversation draws.
+  // Views and panes own their scrollers. Do not watch a streaming conversation twice.
   const screenScrollbarRef = useDrawOverlayScrollbar<HTMLElement>(undefined, {
-    isEnabled: props.route.kind !== "session" && props.route.kind !== "draft",
+    isEnabled: !isViewRoute(props.route),
   });
   const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
   const { floorRef, isBelowFloor } = useReportWindowFloor(props.onWindowFloorChange);
@@ -103,9 +102,9 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
             </div>
           )}
           <main className="meridian-frame__screen" ref={screenScrollbarRef}>
-            {/* Keyed by the route so navigating away from a crash clears the boundary's error. */}
+            {/* A focus move within the session row keeps every conversation mounted. */}
             <ErrorBoundary
-              key={formatRoute(props.route)}
+              key={isViewRoute(props.route) ? "views" : formatRoute(props.route)}
               regionName={screenNameFor(props.route)}
               clock={clock}
             >

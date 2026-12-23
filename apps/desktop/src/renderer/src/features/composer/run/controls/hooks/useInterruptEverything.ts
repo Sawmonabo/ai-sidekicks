@@ -1,3 +1,4 @@
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
@@ -39,7 +40,11 @@ export function useInterruptEverything(
       ),
     [bridge, session, stops],
   );
-  useEffect(() => (active ? interruptEverything.publish(stop) : undefined), [active, stop]);
+  const { isCommandTarget } = useSessionViews();
+  useEffect(
+    () => (active && isCommandTarget ? interruptEverything.publish(stop) : undefined),
+    [active, isCommandTarget, stop],
+  );
   return {
     stop,
     busy,

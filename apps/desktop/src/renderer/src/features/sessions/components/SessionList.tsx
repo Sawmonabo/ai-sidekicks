@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
@@ -7,6 +7,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import type { ScheduledHandle } from "#renderer/lib/clock.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
@@ -18,6 +19,7 @@ import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { useSessionActions } from "../hooks/useSessionActions.js";
 import { PendingClonesContext } from "../SessionDestinationsProvider.js";
 import { NewSessionControl } from "../new-session/components/NewSessionControl.js";
 import { sessionRowsChangeAt } from "../rows/list-row.js";
@@ -46,21 +48,49 @@ export function SessionList(
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   const destinations = useSessionDestinations();
   const pending = useContext(PendingClonesContext);
+  const { edit } = useSessionActions();
+  const clock = useClock();
+  const opening = useRef<ScheduledHandle | undefined>(undefined);
+  const cancelOpen = useCallback(() => {
+    if (opening.current !== undefined) {
+      clock.cancel(opening.current);
+      opening.current = undefined;
+    }
+  }, [clock]);
   useLayoutEffect(() => {
-    if (isOpen && frameStore.getState().newSessionPicker === undefined) {
+    if (!isOpen) cancelOpen();
+    return cancelOpen;
+  }, [cancelOpen, isOpen]);
+  const onOpen = useCallback(
+    (sessionId: string, waitForRename: boolean) => {
+      cancelOpen();
+      if (!waitForRename) {
+        destinations.openSession(sessionId);
+        return;
+      }
+      // A second press edits the row in place before navigation would unmount the list.
+      opening.current = clock.scheduleTimeout(() => {
+        opening.current = undefined;
+        destinations.openSession(sessionId);
+      }, 300);
+    },
+    [cancelOpen, clock, destinations],
+  );
+  useLayoutEffect(() => {
+    if (isOpen && edit === undefined && frameStore.getState().newSessionPicker === undefined) {
       search.current?.focus({ preventScroll: true });
     }
-  }, [frameStore, isOpen]);
+  }, [frameStore, isOpen, edit]);
 
   const groups = useMemo(
     () => sessionDirectoryRows(sessions, projects, query),
     [sessions, projects, query],
   );
   const recentProjects = useMemo(() => projects.filter(canUseProjectFolder), [projects]);
-  const nowMilliseconds = useDrawnInstant(useClock(), sessions, (instant) =>
+  const nowMilliseconds = useDrawnInstant(clock, sessions, (instant) =>
     sessionRowsChangeAt(sessions, instant),
   );
-  const groupProps = { current, nowMilliseconds, onOpen: destinations.openSession };
+  const groupProps = { current, nowMilliseconds, onOpen, cancelOpen };
   function close(): void {
     frameStore.toggleSessionsTrackList("sessions");
   }
@@ -72,7 +102,12 @@ export function SessionList(
     <div
       className="meridian-session-list"
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || frameStore.getState().newSessionPicker !== undefined) {
+        if (
+          event.key !== "Escape" ||
+          event.defaultPrevented ||
+          !event.currentTarget.contains(event.target as Node) ||
+          frameStore.getState().newSessionPicker !== undefined
+        ) {
           return;
         }
         event.preventDefault();
@@ -159,6 +194,7 @@ export function SessionList(
             {...groupProps}
             key={project.projectId}
             label={project.name}
+            project={project}
             tally={project.sessionTally}
             initiallyFolded={false}
             rows={rows}

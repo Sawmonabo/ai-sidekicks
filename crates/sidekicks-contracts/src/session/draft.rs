@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::agent::definition::binding::ProviderToken;
 use crate::artifacts::attachment_reference::AttachmentReferenceList;
 use crate::artifacts::id::ArtifactId;
+use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
+use crate::artifacts::operations::ArtifactPictureSize;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
@@ -22,6 +24,7 @@ use crate::repo::mount::WorkspaceId;
 use crate::run::queue::QueuedSkillPick;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::attachment::Bytes;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
@@ -192,6 +195,14 @@ pub enum SessionAttachmentItem {
         client_staging_id: ClientUuid,
         /// The file's path.
         path: FilesystemPath,
+        /// Display name for a paste or a covered copy held under a private temporary name.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "BoundedText<1, FILE_PATH_MAX_LEN>")]
+        file_name: Option<BoundedText<1, FILE_PATH_MAX_LEN>>,
     },
     /// A resource a tool server publishes.
     McpResource {
@@ -442,6 +453,64 @@ pub struct SessionAttachmentCoverResponse {
     pub attachment: SessionAttachmentSummary,
 }
 
+/// A second preview of the same pick with the boxes permanently drawn into its pixels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionAttachmentPreviewCover {
+    /// The preview's digest. A changed source cannot be covered using stale coordinates.
+    pub digest: NonEmptyText,
+    /// Boxes in oriented picture pixels.
+    pub boxes: BoundedVec<SessionAttachmentCoverBox, 1, { usize::MAX }>,
+}
+
+/// Preview a local file in a draft before a session exists. Never writes to the picked file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionAttachmentPreviewRequest {
+    /// Only a caller on this machine can name a file on it.
+    pub path: FilesystemPath,
+    /// When present, return only the covered picture.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionAttachmentPreviewCover")]
+    pub cover: Option<SessionAttachmentPreviewCover>,
+}
+
+/// One ordered part of the preview, including one zero-length part for an empty file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionAttachmentPreviewChunk {
+    /// Media type of the pick.
+    pub mime_type: NonEmptyText,
+    /// Total preview bytes. A PDF sends only the first page's picture.
+    pub size_bytes: SafeInt<0>,
+    /// Identifies these bytes on a subsequent cover.
+    pub digest: NonEmptyText,
+    /// The oriented pixel dimensions, used to map a drag to the worker's coordinate system.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ArtifactPictureSize")]
+    pub natural_size: Option<ArtifactPictureSize>,
+    /// A PDF's page count when its first page was drawn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub page_count: Option<SafeInt<1>>,
+    /// The next bytes, starting at the end of the preceding part.
+    pub bytes: Bytes<0, ARTIFACT_CHUNK_MAX_BYTES>,
+}
+
 methods! {
     /// The composer store's methods, each with its types.
     pub const SESSION_DRAFT_METHOD_DESCRIPTORS = [
@@ -459,6 +528,14 @@ methods! {
             result: SubscribeAcknowledgmentResponse,
             emission: HeldSessionDraft,
             refusals: [SessionNotFound],
+        },
+        /// Reads a local pick before the first send has created a session.
+        SessionAttachmentPreview = subscription "session.attachment.preview" {
+            mutating: false,
+            params: SessionAttachmentPreviewRequest,
+            result: SubscribeAcknowledgmentResponse,
+            emission: SessionAttachmentPreviewChunk,
+            refusals: [SessionAttachmentRefused, ArtifactTooLarge, ArtifactIngestCapacityExhausted],
         },
         /// Stages files for the next message; each refused item rides in the reply.
         SessionAttachmentAdd = mutation "session.attachment.add" {
@@ -479,7 +556,8 @@ methods! {
             mutating: true,
             params: SessionAttachmentCoverRequest,
             result: SessionAttachmentCoverResponse,
-            refusals: [],
+            refusals: [ArtifactNotFound, SessionNotFound, SessionAttachmentRefused,
+                ArtifactTooLarge, ArtifactIngestCapacityExhausted],
         },
     ];
 }
@@ -510,6 +588,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionAttachmentCoverBox>(),
         Definition::read::<SessionAttachmentCoverRequest>(),
         Definition::read::<SessionAttachmentCoverResponse>(),
+        Definition::read::<SessionAttachmentPreviewCover>(),
+        Definition::read::<SessionAttachmentPreviewRequest>(),
+        Definition::read::<SessionAttachmentPreviewChunk>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&SESSION_DRAFT_METHOD_DESCRIPTORS],

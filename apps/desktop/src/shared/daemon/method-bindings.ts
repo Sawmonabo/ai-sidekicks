@@ -172,6 +172,11 @@ import {
   type SessionGoalMethodTypes,
 } from "@ai-sidekicks/contracts/session/goal";
 import {
+  SESSION_GROUP_METHOD_DESCRIPTORS,
+  type SessionGroupMethodDescriptors,
+  type SessionGroupMethodTypes,
+} from "@ai-sidekicks/contracts/session/groups";
+import {
   SESSION_IMPORT_METHOD_DESCRIPTORS,
   type SessionImportMethodDescriptors,
   type SessionImportMethodTypes,
@@ -181,6 +186,11 @@ import {
   type SessionInspectorMethodDescriptors,
   type SessionInspectorMethodTypes,
 } from "@ai-sidekicks/contracts/session/inspector";
+import {
+  SESSION_LINK_METHOD_DESCRIPTORS,
+  type SessionLinkMethodDescriptors,
+  type SessionLinkMethodTypes,
+} from "@ai-sidekicks/contracts/session/links";
 import {
   SESSION_METHOD_DESCRIPTORS,
   type SessionMethodDescriptors,
@@ -322,8 +332,10 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   SessionDirectoryMethodDescriptors &
   SessionDraftMethodDescriptors &
   SessionGoalMethodDescriptors &
+  SessionGroupMethodDescriptors &
   SessionImportMethodDescriptors &
   SessionInspectorMethodDescriptors &
+  SessionLinkMethodDescriptors &
   SessionMethodDescriptors &
   SessionRestoreMethodDescriptors &
   VoiceMethodDescriptors &
@@ -379,8 +391,10 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   SessionDirectoryMethodTypes &
   SessionDraftMethodTypes &
   SessionGoalMethodTypes &
+  SessionGroupMethodTypes &
   SessionImportMethodTypes &
   SessionInspectorMethodTypes &
+  SessionLinkMethodTypes &
   SessionMethodTypes &
   SessionRestoreMethodTypes &
   VoiceMethodTypes &
@@ -500,8 +514,10 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...SESSION_DIRECTORY_METHOD_DESCRIPTORS,
     ...SESSION_DRAFT_METHOD_DESCRIPTORS,
     ...SESSION_GOAL_METHOD_DESCRIPTORS,
+    ...SESSION_GROUP_METHOD_DESCRIPTORS,
     ...SESSION_IMPORT_METHOD_DESCRIPTORS,
     ...SESSION_INSPECTOR_METHOD_DESCRIPTORS,
+    ...SESSION_LINK_METHOD_DESCRIPTORS,
     ...SESSION_METHOD_DESCRIPTORS,
     ...SESSION_RESTORE_METHOD_DESCRIPTORS,
     ...VOICE_METHOD_DESCRIPTORS,

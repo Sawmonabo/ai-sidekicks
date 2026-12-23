@@ -531,6 +531,8 @@ pub struct AgentChildrenStoppedPayload {
     /// The agents the stop reached, in dispatch order; one whose stop failed or that had already
     /// ended is left out.
     pub reached: Vec<AgentTreeMember>,
+    /// The names known at the stop, in the same order as the members.
+    pub names: Vec<String>,
 }
 
 literal! {

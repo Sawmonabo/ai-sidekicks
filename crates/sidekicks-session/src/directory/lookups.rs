@@ -49,7 +49,15 @@ pub fn never_activated_sql(session_id_sql: &str) -> String {
 // create never finished.
 static UNFINISHED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT 1 FROM sessions WHERE id = @sessionId AND state IN ({}) AND {}",
+        "SELECT 1 FROM sessions WHERE id = @sessionId AND {}",
+        unfinished_create_sql("@sessionId", "state")
+    )
+});
+
+/// The condition shared by the list's delete action and the recovery service's admission check.
+pub(super) fn unfinished_create_sql(session_id_sql: &str, state_sql: &str) -> String {
+    format!(
+        "CASE WHEN {state_sql} IN ({}) THEN {} ELSE 0 END",
         sql_list_of(
             [
                 SessionState::Provisioning,
@@ -59,9 +67,9 @@ static UNFINISHED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
             ]
             .map(<&'static str>::from)
         ),
-        never_activated_sql("@sessionId")
+        never_activated_sql(session_id_sql)
     )
-});
+}
 
 /// Whether the session's create never finished, read on `reader`: it is `provisioning`, or was
 /// archived, closed or left marked by a failed purge since, and was never activated. Fails when

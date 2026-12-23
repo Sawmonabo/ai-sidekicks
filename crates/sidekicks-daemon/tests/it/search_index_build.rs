@@ -36,6 +36,7 @@ async fn a_close_during_a_build_settles_once_the_build_has_exited() {
     let folder = tempfile::tempdir().expect("the test makes a temporary folder");
     let index_folder = folder.path().join(SEARCH_INDEX_FOLDER_NAME);
     let live = LiveIndex::start(LiveIndexOptions {
+        find_descriptor: std::sync::Arc::new(|_| None),
         database_path: database.path(),
         index_folder: index_folder.clone(),
         program: daemon_program(),

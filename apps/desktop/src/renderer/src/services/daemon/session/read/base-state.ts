@@ -89,6 +89,7 @@ function windowBaseStateOf(
   return {
     ...(newest === undefined ? {} : { cursor: newest.sequence }),
     shape: record.session.shape,
+    identity: identityOf(record),
     workflowDefinitionId: record.session.workflowDefinitionId,
     maxStepsPerTurn: record.session.maxStepsPerTurn,
     pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
@@ -117,6 +118,7 @@ function repairBaseStateOf(
       : (reopening.headCursor ?? record.transcriptCursors.earliest);
   return {
     shape: record.session.shape,
+    identity: identityOf(record),
     workflowDefinitionId: record.session.workflowDefinitionId,
     maxStepsPerTurn: record.session.maxStepsPerTurn,
     pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
@@ -124,6 +126,10 @@ function repairBaseStateOf(
     standingEvents: standingEventsOf(record),
     streamAfterCursor: openableCursor(position, refusedCursors),
   };
+}
+
+function identityOf({ session }: SessionReadResponse): SessionBaseState["identity"] {
+  return { addresses: session.addresses, createdAt: session.createdAt, muted: session.muted };
 }
 
 /** The record's live runs as run entities, their facts holding through its newest position. */

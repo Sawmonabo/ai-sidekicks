@@ -24,6 +24,7 @@
  * its open command list scrolls in what is left.
  */
 .meridian-session-screen__conversation {
+  position: relative;
   display: grid;
   grid-template-rows: auto minmax(var(--meridian-conversation-height-floor), 1fr) minmax(0, auto);
   min-width: 0;

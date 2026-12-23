@@ -5,7 +5,7 @@ use std::path::Path;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::{
-    DiffFile, DiffFileStep, DiffFileUnreadableReason, GitDiffSummaryResponse,
+    DiffFile, DiffFileStep, DiffFileUnreadableReason, GitDiffPath, GitDiffSummaryResponse,
 };
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -203,8 +203,13 @@ fn field<'a>(remaining: &mut &'a [u8]) -> Result<&'a str, DiffError> {
     Ok(value)
 }
 
-fn summary(mut remaining: &[u8], unreadable: usize) -> Result<GitDiffSummaryResponse, DiffError> {
-    let mut files = unreadable;
+fn summary(
+    mut remaining: &[u8],
+    unreadable: Vec<FilePatch>,
+    include_paths: bool,
+) -> Result<GitDiffSummaryResponse, DiffError> {
+    let mut files = unreadable.len();
+    let mut paths = include_paths.then(Vec::new);
     let mut additions = 0_u64;
     let mut deletions = 0_u64;
     while !remaining.is_empty() {
@@ -212,17 +217,37 @@ fn summary(mut remaining: &[u8], unreadable: usize) -> Result<GitDiffSummaryResp
         let (added, rest) = record.split_once('\t').ok_or(DiffError::Incomplete)?;
         let (deleted, path) = rest.split_once('\t').ok_or(DiffError::Incomplete)?;
         // A rename has an empty path followed by two separate NUL-terminated names.
-        if path.is_empty() {
+        let path = if path.is_empty() {
             field(&mut remaining)?;
-            field(&mut remaining)?;
-        }
+            field(&mut remaining)?
+        } else {
+            path
+        };
         files += 1;
+        let previous = (additions, deletions);
         if (added, deleted) != ("-", "-") {
             additions = add_lines(additions, added)?;
             deletions = add_lines(deletions, deleted)?;
         }
+        if let Some(paths) = &mut paths {
+            paths.push(GitDiffPath {
+                path: FilesystemPath::new(path.to_owned())?,
+                additions: SafeInt::new(additions - previous.0).ok_or(DiffError::Incomplete)?,
+                deletions: SafeInt::new(deletions - previous.1).ok_or(DiffError::Incomplete)?,
+            });
+        }
+    }
+    if let Some(paths) = &mut paths {
+        for file in unreadable {
+            paths.push(GitDiffPath {
+                path: FilesystemPath::new(file.path)?,
+                additions: SafeInt::from_usize(0),
+                deletions: SafeInt::from_usize(0),
+            });
+        }
     }
     Ok(GitDiffSummaryResponse {
+        paths,
         additions: SafeInt::new(additions).ok_or(DiffError::Incomplete)?,
         deletions: SafeInt::new(deletions).ok_or(DiffError::Incomplete)?,
         files: SafeInt::from_usize(files),

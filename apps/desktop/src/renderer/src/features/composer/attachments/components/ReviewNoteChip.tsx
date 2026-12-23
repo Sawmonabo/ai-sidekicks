@@ -84,6 +84,7 @@ export function ReviewNoteChip({
           </>
         ) : (
           <AttachmentChip
+            review
             name={name}
             sizeBytes={undefined}
             open={() => void open()}

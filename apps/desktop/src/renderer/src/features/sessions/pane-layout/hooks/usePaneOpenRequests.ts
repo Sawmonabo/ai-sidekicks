@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { PaneLayoutStore } from "../store.js";
 
@@ -20,6 +22,7 @@ export function usePaneOpenRequests(
   options: PaneOpenRequestsOptions,
 ): (restoredSessionId: string) => void {
   const { layout, requests, sessionId } = options;
+  const paneWindows = useLatestRef(useSessionViews().paneWindows);
   // The session whose arrangement this layout last restored; a session switch re-reads the
   // record, so arrivals wait again until that read lands.
   const restoredSessionIdRef = useRef<string | undefined>(undefined);
@@ -40,10 +43,13 @@ export function usePaneOpenRequests(
 
   return useCallback(
     (restoredSessionId: string) => {
+      for (const pane of layout.snapshot().panes) {
+        if (paneWindows.current?.isDetached(pane.kind)) layout.close(pane.paneId);
+      }
       restoredSessionIdRef.current = restoredSessionId;
       openHeldPane(layout, requests, restoredSessionId);
     },
-    [layout, requests],
+    [layout, requests, paneWindows],
   );
 }
 
@@ -52,8 +58,11 @@ function openHeldPane(
   requests: PaneOpenRequests,
   sessionId: string,
 ): void {
-  const address = requests.take(sessionId);
-  if (address !== undefined) {
-    layout.open(address);
+  const request = requests.takeRequest(sessionId);
+  if (!request) return;
+  const id = layout.open(request.address, { restoreFocus: request.restoreFocus });
+  if (request.returnToEnd) {
+    if (request.address.kind === "terminal") layout.placeTerminal("below");
+    else layout.reorderPane(id, layout.snapshot().panes.length);
   }
 }

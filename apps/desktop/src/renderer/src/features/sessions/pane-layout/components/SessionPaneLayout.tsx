@@ -18,6 +18,8 @@ import { type PaneEdgeReading } from "#renderer/components/PaneEdge/PaneEdge.js"
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { isEditableTarget, isUnclaimedEscape } from "#renderer/lib/editable-target.js";
 import { revealInRow } from "#renderer/lib/scroll/chokepoint.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
@@ -68,6 +70,30 @@ export interface SessionPaneLayoutProps {
 export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Element {
   const { layout } = props;
   const state = usePaneLayoutState(layout);
+  const { paneWindows, isFocused } = useSessionViews();
+  const detach = useCallback(
+    (pane: SessionPane) => {
+      const address = parsePaneAddress(pane.kind, pane.entity);
+      if ("code" in address || address.kind === "transcript") return;
+      if (paneWindows?.detach(address)) layout.close(pane.paneId);
+    },
+    [layout, paneWindows],
+  );
+  useEffect(() => {
+    if (!isFocused || !paneWindows) return undefined;
+    return paneWindows.registerDetach(() => {
+      const { panes, focusedPaneId } = layout.snapshot();
+      const pane = panes.find((each) => each.paneId === focusedPaneId);
+      if (pane) detach(pane);
+    });
+  }, [layout, isFocused, paneWindows, detach]);
+  const setFloor = paneWindows?.setFloor;
+  useLayoutEffect(() => {
+    setFloor?.(
+      Math.max(0, ...state.panes.map((pane) => PANE_WIDTH_RULE_BY_KIND[pane.kind].floorRem)),
+    );
+    return () => setFloor?.(0);
+  }, [state.panes, setFloor]);
   const layoutRef = useRef<HTMLDivElement>(null);
   const conversationRef = useRef<HTMLDivElement>(null);
   const blockRef = useRef<HTMLDivElement>(null);
@@ -255,7 +281,9 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       if (
         isUnclaimedEscape(event) &&
         !isEditableTarget(event.target) &&
-        state.panes.some((pane) => pane.paneId === focusedPaneId && pane.kind === "diff")
+        state.panes.some(
+          (pane) => pane.paneId === focusedPaneId && (pane.kind === "diff" || pane.kind === "file"),
+        )
       ) {
         acts.closeFocusedPane();
         event.preventDefault();
@@ -375,6 +403,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         onResizingChange={setIsResizing}
         onFocus={focusPane}
         onClose={closePane}
+        onDetach={paneWindows && props.isSessionOpen ? detach : undefined}
         onToggleFullWidth={toggleFullWidth}
       />
     );

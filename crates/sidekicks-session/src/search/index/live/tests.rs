@@ -237,7 +237,7 @@ async fn index_behind_its_database(
             )
             .expect("the session is deleted");
     }
-    let highest_id_given = OutboxReader::new(&connection)
+    let highest_id_given = OutboxReader::new(&connection, None)
         .highest_id_given()
         .expect("the outbox's highest id reads");
     let index_folder = folder.join(SEARCH_INDEX_FOLDER_NAME);
@@ -252,7 +252,11 @@ async fn index_behind_its_database(
     let shared = LiveIndexShared::new(Arc::clone(&reads), Arc::clone(&services.scheduler));
     let index: Arc<SearchIndex> = Arc::from(index);
     let open = OpenIndex {
-        applier: Arc::new(SearchIndexApplier::new(Arc::clone(&index), reads)),
+        applier: Arc::new(SearchIndexApplier::new(
+            Arc::clone(&index),
+            reads,
+            Arc::new(|_| None),
+        )),
         index,
     };
     (shared, open, highest_id_given)

@@ -19,11 +19,12 @@ export interface SessionFrameProps {
   readonly review?: ReviewMenu | undefined;
   readonly previewReason?: string | undefined;
   readonly draftShape?: SessionShape;
+  readonly reader?: ReactNode;
   readonly transcript: ReactNode;
   readonly composer: ReactNode;
   readonly resting?: boolean;
   readonly workingLine?: ReactNode;
-  readonly panes?: Omit<SessionPaneLayoutProps, "conversation" | "sessionId">;
+  readonly panes?: Omit<SessionPaneLayoutProps, "conversation" | "sessionId"> | undefined;
 }
 
 /** The same header, conversation and composer space before and after the first send. */
@@ -63,6 +64,7 @@ export function SessionFrame(props: SessionFrameProps): React.JSX.Element {
           </ErrorBoundary>
         </div>
       )}
+      {props.reader}
     </div>
   );
   return (

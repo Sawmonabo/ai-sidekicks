@@ -1,3 +1,8 @@
+import {
+  PROCESS_SIGNAL_WORDS,
+  UNNAMED_PROCESS_SIGNAL,
+} from "@ai-sidekicks/contracts/transcript/search";
+
 // How a process's end reads on screen, in the renderer and in main alike: a signal in words, so its
 // name stays in the logs, a provider process's exit code, signal or silence after the provider's
 // name, and any process's end as a line of its own. Any signal the system has can arrive; one no
@@ -18,7 +23,7 @@ export type ProcessEnd =
  * (`SIGKILL` reads `killed by the system`).
  */
 export function signalWords(signal: string): string {
-  return SIGNAL_WORDS.get(signal) ?? "stopped by a system signal";
+  return SIGNAL_WORDS.get(signal) ?? UNNAMED_PROCESS_SIGNAL;
 }
 
 /**
@@ -60,19 +65,4 @@ function processEndCause(end: ProcessEnd): string {
   }
 }
 
-// The signals that end a process unasked, in words.
-const SIGNAL_WORDS: ReadonlyMap<string, string> = new Map([
-  ["SIGKILL", "killed by the system"],
-  ["SIGTERM", "told to stop"],
-  ["SIGINT", "interrupted"],
-  ["SIGHUP", "its terminal closed"],
-  ["SIGQUIT", "told to quit"],
-  ["SIGABRT", "stopped on an internal error"],
-  ["SIGSEGV", "crashed on a memory error"],
-  ["SIGBUS", "crashed on a memory error"],
-  ["SIGILL", "crashed on an invalid instruction"],
-  ["SIGFPE", "crashed on an arithmetic error"],
-  ["SIGPIPE", "its output was closed"],
-  ["SIGXCPU", "ran past its processor time limit"],
-  ["SIGXFSZ", "ran past its file size limit"],
-]);
+const SIGNAL_WORDS: ReadonlyMap<string, string> = new Map(PROCESS_SIGNAL_WORDS);

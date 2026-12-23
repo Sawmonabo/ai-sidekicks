@@ -317,6 +317,7 @@ impl QuestionsService {
         }
         let turn = SessionEventDraft::new(
             UserMessageSentPayload {
+                attachments: Vec::new(),
                 mentions: Vec::new(),
                 session_id,
                 queue_item_id: None,

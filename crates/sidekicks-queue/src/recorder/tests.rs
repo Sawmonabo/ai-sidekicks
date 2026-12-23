@@ -292,7 +292,7 @@ fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSe
         item,
         route: SendRoute::LiveRun,
         retries,
-        attachment_kinds: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 

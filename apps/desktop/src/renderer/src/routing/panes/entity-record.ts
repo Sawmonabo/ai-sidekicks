@@ -21,6 +21,9 @@ export function encodePaneEntity(entity: EntityRef): PaneEntityRecord {
   return {
     entityKind: entity.kind,
     entityId: entity.id,
+    ...(entity.kind === "artifact" && "line" in entity && typeof entity.line === "number"
+      ? { line: entity.line }
+      : {}),
     ...(entity.kind === "cloud-task" && "attempt" in entity && typeof entity.attempt === "number"
       ? { attempt: entity.attempt }
       : {}),
@@ -40,6 +43,7 @@ export function readPaneEntityCandidate(entry: Readonly<Record<string, unknown>>
   if (kind === undefined && id === undefined) {
     return undefined;
   }
+  if (kind === "artifact") return { kind, id, line: entry["line"] };
   if (kind === "cloud-task") {
     return { kind, id, attempt: entry["attempt"] };
   }

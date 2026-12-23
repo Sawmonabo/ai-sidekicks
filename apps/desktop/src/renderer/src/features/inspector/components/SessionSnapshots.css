@@ -1,5 +1,4 @@
 .meridian-snapshots {
-  margin-block-start: var(--meridian-space-3);
   font-size: var(--meridian-text-sm);
   overflow-wrap: anywhere;
 }

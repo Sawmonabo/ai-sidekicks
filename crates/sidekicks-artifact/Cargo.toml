@@ -7,12 +7,6 @@ description = "Artifacts and plans: publishing, ingesting and storing what a run
 license.workspace = true
 publish.workspace = true
 
-[package.metadata.cargo-shear]
-ignored = [
-  # An attachment's covered copy.
-  "webp",
-]
-
 [lib]
 doctest = false
 
@@ -49,6 +43,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 unicode-properties.workspace = true
+webp.workspace = true
 zune-jpeg.workspace = true
 
 [dev-dependencies]
@@ -65,10 +60,6 @@ sidekicks-store = { workspace = true, features = ["test-support"] }
 sidekicks-workspace = { workspace = true, features = ["test-support"] }
 # The paused clock the admission's and the ingest service's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
-
-# Resolve the attachment preview dependencies until its rendering code uses them.
-[target."cfg(false)".dependencies]
-webp.workspace = true
 
 [features]
 # Helpers other crates' tests use: the artifact test store and the plans service's fixtures.

@@ -2,7 +2,6 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--meridian-space-2);
-  margin-block-start: var(--meridian-space-3);
   font-size: var(--meridian-text-sm);
   font-variant-numeric: tabular-nums;
 }

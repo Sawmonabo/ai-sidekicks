@@ -1,11 +1,8 @@
 /* The loaded transcript feed's grid. */
 
-/*
- * The whole feed for one session: the find strip and window notice, then the scrolling window.
- * A grid, because a flex child that could grow would take height back from the window whenever
- * the strip toggles, moving every row on screen.
- */
+/* Opening Find leaves the measured viewport in place. */
 .meridian-transcript-feed {
+  position: relative;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   min-width: 0;
@@ -13,11 +10,28 @@
   height: 100%;
 }
 
-/*
- * Everything above the window: the find strip, its unreachable-match counts, and the notice of
- * rows the window let go. One box so the first track holds however many are up; a grid so each
- * keeps its feed-item box, stretched, with no margin collapsing into a neighbor's.
- */
+.meridian-transcript-feed__find {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: var(--meridian-space-2);
+  inset-inline-end: var(--meridian-space-2);
+  max-width: calc(100% - 2 * var(--meridian-space-2));
+  background: var(--meridian-surface-sunken);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  box-shadow: var(--meridian-shadow-float);
+}
+
+::highlight(meridian-find-match) {
+  color: var(--meridian-text);
+  background-color: color-mix(in srgb, var(--meridian-accent) 20%, var(--meridian-surface));
+}
+
+::highlight(meridian-find-current) {
+  color: var(--meridian-accent-ink);
+  background-color: var(--meridian-accent);
+}
+
 .meridian-transcript-feed__head {
   display: grid;
   min-width: 0;

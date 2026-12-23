@@ -41,6 +41,7 @@ export interface PictureShowing {
  */
 export class DiagramPictures {
   readonly #outcomes: ByteBoundedCache<DiagramOutcome>;
+  #availableBytes: number;
   readonly #connection: DiagramWorkerConnection;
   /** Drawings asked for and not started. */
   readonly #waiting = new Map<string, PendingDrawing>();
@@ -61,12 +62,24 @@ export class DiagramPictures {
     startWorker: DiagramWorkerStart,
     freeUnusedMemory: () => void,
   ) {
+    this.#availableBytes = byteCap - LABEL_WIDTH_CACHE_BYTES;
     this.#outcomes = new ByteBoundedCache<DiagramOutcome>(
-      byteCap - LABEL_WIDTH_CACHE_BYTES,
+      this.#availableBytes,
       measureOutcomeBytes,
     );
     this.#connection = new DiagramWorkerConnection(startWorker, this.#labelMeasurer);
     this.#cacheRelease = new RendererCacheRelease(freeUnusedMemory);
+  }
+
+  /** Visible picture buffers and cached diagrams draw from one machine-wide budget. */
+  public reservePicture(bytes: number): (() => void) | undefined {
+    if (bytes > this.#availableBytes) return undefined;
+    this.#availableBytes -= bytes;
+    this.#outcomes.resize(this.#availableBytes);
+    return () => {
+      this.#availableBytes += bytes;
+      this.#outcomes.resize(this.#availableBytes);
+    };
   }
 
   /**

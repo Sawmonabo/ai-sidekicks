@@ -39,6 +39,7 @@ import {
 } from "#renderer/features/repos/index.js";
 import {
   registerPaneLayoutCommands,
+  registerSessionSearch,
   registerSessionsScreen,
   SessionScreen,
 } from "#renderer/features/sessions/index.js";
@@ -89,6 +90,7 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   registerTerminalCommands(commands);
   registerWorkflowCommands(commands, workflowCommandTargets);
   registerPaneLayoutCommands(commands);
+  registerSessionSearch(commands);
   registerPreviewKeys(commands);
 
   projectors.registerAll(RUN_LIFECYCLE_PROJECTORS, RUN_LIFECYCLE_PROJECTOR_OWNER);

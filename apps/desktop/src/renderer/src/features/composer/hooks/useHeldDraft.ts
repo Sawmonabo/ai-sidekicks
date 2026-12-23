@@ -4,6 +4,8 @@
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -70,6 +72,7 @@ export function useHeldDraft(
   draftStore: DraftStore,
 ): HeldDraftBinding {
   const clock = useClock();
+  const ownerWindow = useOwnerWindow();
   const { sessionId } = sessionStore;
   const { heldDraft, staging } = useMemo(
     () => sessionComposition(bridge, sessionStore, draftStore, clock),
@@ -81,16 +84,20 @@ export function useHeldDraft(
       return undefined;
     }
     heldDraft.start(() => followSessionDraft(bridge, wireSessionId, heldDraft.take));
-    const ownerWindow = globalThis.window;
+    const withdraw = pendingSaves.register(async () => {
+      const failure = await heldDraft.flush();
+      if (failure) throw new Error(failure.code);
+    });
     const saveOnClose = (): void => {
       heldDraft.saveNow();
     };
     ownerWindow.addEventListener("pagehide", saveOnClose);
     return () => {
       ownerWindow.removeEventListener("pagehide", saveOnClose);
+      withdraw();
       heldDraft.stop();
     };
-  }, [bridge, sessionId, heldDraft]);
+  }, [bridge, sessionId, heldDraft, ownerWindow]);
   const reading = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
   return { heldDraft, staging, reading };
 }

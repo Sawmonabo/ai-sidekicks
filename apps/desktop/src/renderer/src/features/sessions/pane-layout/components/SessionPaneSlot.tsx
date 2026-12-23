@@ -61,6 +61,7 @@ export interface SessionPaneSlotProps {
   readonly onSetTerminalHeight: (heightPx: number | undefined) => void;
   readonly onResizingChange: (isResizing: boolean) => void;
   readonly onFocus: (paneId: string) => void;
+  readonly onDetach?: ((pane: SessionPane) => void) | undefined;
   readonly onClose: (paneId: string) => void;
   readonly onToggleFullWidth: (paneId: string) => void;
 }
@@ -100,6 +101,11 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
               },
             }
           : {}),
+        ...(props.onDetach
+          ? {
+              window: { label: "Open in new window", toggle: () => props.onDetach?.(pane) },
+            }
+          : {}),
         onClose: () => {
           onClose(pane.paneId);
         },
@@ -119,6 +125,8 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
       }),
       [
         onClose,
+        props.onDetach,
+        pane,
         pane.kind,
         props.fileColumnWidthPx,
         props.onSetFileColumnWidth,
@@ -185,6 +193,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         data-full-width={isFullWidth ? "" : undefined}
         ref={registerSlot}
         style={style}
+        onPointerDownCapture={onFocusCapture}
         onFocusCapture={onFocusCapture}
       >
         <PaneControlsContext.Provider value={controls}>

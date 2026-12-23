@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 
 use rusqlite::Connection;
 use rusqlite::types::Value;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{GroupMembers, IndexBatch, IndexRowKind, RemovedOwner};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::{text_column, unsigned_integer_column};
@@ -39,8 +40,8 @@ pub(crate) enum OutboxOperation {
 }
 
 /// The statements an outbox reader prepares: its own five, the index row reads by key of each of
-/// the four row kinds, and the rowid floor log's position.
-pub const OUTBOX_STATEMENT_CAPACITY: usize = 5 + 4 + 1;
+/// the four row kinds, the continuation reader and the rowid floor log's position.
+pub const OUTBOX_STATEMENT_CAPACITY: usize = 5 + 4 + 1 + 1;
 
 /// What one read of the outbox found.
 #[derive(Clone, Debug)]
@@ -126,10 +127,13 @@ pub(crate) struct OutboxReader<'connection> {
 
 impl<'connection> OutboxReader<'connection> {
     /// A reader over `reader`.
-    pub(crate) fn new(reader: &'connection Connection) -> Self {
+    pub(crate) fn new(
+        reader: &'connection Connection,
+        find_descriptor: Option<&'connection ProviderDescriptorLookup>,
+    ) -> Self {
         Self {
             reader,
-            rows: IndexRowReader::new(reader),
+            rows: IndexRowReader::new(reader, find_descriptor),
             floor_log: RowidFloorLog::new(reader),
         }
     }

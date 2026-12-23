@@ -1,20 +1,15 @@
 import { useCallback } from "react";
 import type { GitDiffSummaryResponse } from "@ai-sidekicks/contracts/git/local";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
-import { WORKING_FOLDER_STREAM } from "#shared/daemon/streams.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { requestWords } from "#renderer/lib/change-request.js";
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
+import { useWorkingChanges } from "#renderer/services/daemon/session/hooks/useWorkingChanges.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
 import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { projectOfSession } from "#renderer/store/projects/list.js";
-import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import type { PaneLayoutStore } from "../../pane-layout/store.js";
@@ -35,7 +30,6 @@ export function useReviewMenu(
   store: SessionStore | undefined,
   entry: SessionListEntry | undefined,
 ): ReviewMenu {
-  const clock = useClock();
   const current = useLatestRef(store);
   const project = projectOfSession(useProjectList(projectListFeedFor(bridge)), entry);
   const sessionId =
@@ -44,33 +38,7 @@ export function useReviewMenu(
     entry.sessionId === store?.sessionId
       ? entry.sessionId
       : undefined;
-  const { state, read } = useWindowTriggeredRead(
-    bridge.transportReconnect,
-    bridge,
-    sessionId,
-    () =>
-      sessionId === undefined
-        ? undefined
-        : new PushDrivenRead<GitDiffSummaryResponse>({
-            clock,
-            origin: "review-summary",
-            shouldRetryFailedReads: true,
-            read: async (signal) =>
-              unwrapDaemonReply(
-                await callDaemon(bridge, "git.diff.summary", { sessionId }, { signal }),
-              ),
-            subscribe: (refresh) =>
-              openReopeningSubscription({
-                signal: bridge.transportReconnect,
-                subject: WORKING_FOLDER_STREAM,
-                clock,
-                open: (deliver, ended) =>
-                  bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended),
-                onFrame: refresh,
-                onReopened: refresh,
-              }),
-          }),
-  );
+  const { state, read } = useWorkingChanges(bridge, store, sessionId, false);
   const host = useChangeRequests(
     bridge,
     sessionId,
@@ -113,7 +81,13 @@ export function useReviewMenu(
   const toggle = useCallback(() => {
     if (state.kind === "failed") read?.refresh("user-request");
     if (reason !== undefined) return;
-    const pane = layout.snapshot().panes.find((pane) => pane.kind === "diff");
+    const pane = layout
+      .snapshot()
+      .panes.find(
+        (pane) =>
+          pane.kind === "diff" &&
+          (pane.entity?.kind === "workspace" || pane.entity?.kind === "worktree"),
+      );
     if (pane) layout.close(pane.paneId);
     else void open();
   }, [state.kind, read, reason, layout, open]);

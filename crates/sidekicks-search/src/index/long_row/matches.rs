@@ -9,7 +9,7 @@ use tantivy::DocId;
 use crate::index::cursor::{CursorPurpose, PhraseCursor, RowsAsked, open_phrase_cursor};
 use crate::index::long_row::rows::LongRow;
 use crate::index::phrase::Phrase;
-use crate::index::schema::{EDGE_PIECE, EVENT_KIND, Owner, PAGE_PIECE, owner_value};
+use crate::index::schema::{EDGE_PIECE, Owner, PAGE_PIECE, is_transcript_row, owner_value};
 use crate::index::version::IndexVersion;
 
 /// A live row longer than a page that every phrase of a query matches.
@@ -143,8 +143,9 @@ pub(crate) fn long_row_match_counts(
     session_key: u64,
 ) -> tantivy::Result<Vec<(u64, u32)>> {
     let owner = owner_value(Owner::Session(session_key));
-    let keeps =
-        |row: Option<&LongRow>| row.is_some_and(|row| row.owner == owner && row.kind == EVENT_KIND);
+    let keeps = |row: Option<&LongRow>| {
+        row.is_some_and(|row| row.owner == owner && is_transcript_row(row.kind))
+    };
     let mut matched: HashMap<u64, Vec<bool>> = HashMap::new();
     let mut note_match = |key: u64, index: usize| {
         matched

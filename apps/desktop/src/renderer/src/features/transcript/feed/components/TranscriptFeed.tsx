@@ -7,6 +7,7 @@
 // `Loading…` past the loading line's delay, or nothing while the line under the session header
 // says the window is behind.
 
+import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import "./TranscriptFeed.css";
 
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
@@ -14,6 +15,7 @@ import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore }
 import { TranscriptCommands } from "./TranscriptCommands.js";
 import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import { FindMarksContext } from "../../find/hooks/useFindMarks.js";
 import { DimmedRowsContext } from "../../viewport/dimmed-rows.js";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -73,6 +75,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 
 /** What the feed is a log of and the row body it draws each row through. */
 export interface TranscriptFeedProps {
+  readonly uiStateStore?: UiStateStore | undefined;
   readonly sessionStore: SessionStore;
   readonly child?: ChildRunLink | undefined;
   readonly isActive?: boolean;
@@ -133,6 +136,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     props.readChildPage,
   );
   const windows = useTranscriptFeedWindows({
+    uiStateStore: props.uiStateStore,
     child: props.child,
     sessionStore: props.sessionStore,
     clock,
@@ -190,8 +194,12 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const isWindowDegraded = useSessionDegraded(props.sessionStore);
   const isDependentReadFailed = useDependentReadFailed(props.sessionStore);
   const fullBodyReads = useFullBodyReads(props.sessionStore, props.readTranscriptBody);
-  // Find counts every row the window holds, and a step opens the fold that hides its match.
+  // A step opens the fold that hides its match and reads history only when needed.
   const findAndJump = useTranscriptFindAndJump({
+    sessionStore: props.sessionStore,
+    history,
+    rowKeyByEventId: windows.rowKeyByEventId,
+    rowsByKey: windows.unfurledWindow.rowsByKey,
     childRunId: props.child?.childRunId,
     locate: command.locate,
     systemMessageByRowId: windows.unfurledWindow.systemMessageByRowId,
@@ -199,10 +207,42 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     rows: windows.unfurledWindow.rows,
     areRowsShown: isDrawable,
     unfoldRow: windows.unfoldRow,
+    revealMatch: (row) => {
+      if (row.content?.status === "large") fullBodyReads?.open(row.id);
+      if (folds.foldedCallRowIds.has(row.id)) folds.toggleCall(row.id);
+      if (
+        (row.type === "agent.thinking.updated" ||
+          row.type === "user.message.sent" ||
+          row.type === "agent.toolCall.invoked") &&
+        !folds.openedOutputRowIds.has(row.id)
+      ) {
+        folds.openOutput(row.id);
+      }
+      if (
+        windows.unfurledWindow.systemMessageByRowId.get(row.id)?.summary !== undefined &&
+        !folds.openedSummaryRowIds.has(row.id)
+      ) {
+        folds.toggleSummary(row.id);
+      }
+    },
     jumpToRow: viewport.jumpToRow,
     focusTranscriptViewport: viewport.focusScrollContainer,
   });
-  const { find, onStep } = findAndJump;
+  const { find, onStep, currentRow, missingCursor } = findAndJump;
+  const isFindTargetMissing = useUntilNextAct(missingCursor);
+  const { scrollController, rowStartPx } = viewport;
+  const marks = useMemo(
+    () =>
+      find.isOpen && find.result.query.trim() !== ""
+        ? {
+            query: find.result.query,
+            currentRow,
+            viewport: { scrollController, rowStartPx },
+            visit: find.selected ?? {},
+          }
+        : undefined,
+    [find.isOpen, find.result.query, find.selected, currentRow, scrollController, rowStartPx],
+  );
 
   // The store's wheel, so one agent wears one color on every row. `assignmentFor` never
   // allocates: an actor the wheel never admitted, the person or a device among them, gets
@@ -321,7 +361,8 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   }, [runGroupByHeaderKey, foldedRunGroupKeys, holdRowNearestMiddle, unfoldEveryRunGroup]);
   useTranscriptStructureActs(
     {
-      openFind: find.open,
+      openFind: findAndJump.onOpen,
+      closeFind: findAndJump.onClose,
       stepFind: onStep,
       jumpToTail: viewport.jumpToTail,
       foldEveryRun,
@@ -437,7 +478,19 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
             reveal={revealChannel}
           />
         ) : null}
-        <TranscriptFeedHeader findAndJump={findAndJump} />
+        {find.isOpen ? (
+          <div className="meridian-transcript-feed__find">
+            <TranscriptFeedHeader findAndJump={findAndJump} />
+            {find.refusal === undefined ? null : (
+              <InlineRefusal
+                code={find.refusal.code}
+                detail="Couldn't search this session"
+                attempt={find.refusal}
+                onTryAgain={find.refresh}
+              />
+            )}
+          </div>
+        ) : null}
         {command.refusal === undefined ? null : (
           <InlineRefusal
             code={command.refusal.code}
@@ -447,50 +500,52 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
         )}
       </div>
       <div className="meridian-transcript-feed__body">
-        <RowToggleProvider rowToggle={rowToggle}>
-          <RowRevealProvider channel={revealChannel}>
-            <FullBodyReadsContext value={fullBodyReads}>
-              <ListedBodiesContext value={windows.offListTables}>
-                <PreparedBodiesContext value={windows.preparedBodies}>
-                  <DrawnWindowSourcesContext value={windows.drawnWindowSources}>
-                    <WaitingRowsContext value={waitingRowsChannel}>
-                      <DimmedRowsContext value={dimmedRows}>
-                        <TranscriptViewport
-                          binding={viewport}
-                          renderRow={renderRow}
-                          feedLabel={props.feedLabel}
-                          emptyTitle={props.child === undefined ? undefined : "No output yet"}
-                          firstReadSettled={windows.firstReadSettled}
-                          isShown={isDrawable}
-                          hasActiveTurn={hasActiveTurn}
-                          earlierHistoryControl={
-                            history === undefined ? undefined : <LoadEarlier history={history} />
-                          }
-                          tailLine={
-                            queueReadRefusal === undefined ? undefined : (
-                              <InlineRefusal
-                                code={queueReadRefusal.code}
-                                detail="Couldn't load queued messages"
-                                isQuiet
-                                onTryAgain={queue.readAgain}
-                                attempt={queueReadRefusal}
-                              />
-                            )
-                          }
-                          missingTarget={missingTargetOf(
-                            isGoneSessionStanding ? props.goneSessionTarget : undefined,
-                            isMessageNotFoundStanding,
-                            arrivalKey,
-                          )}
-                        />
-                      </DimmedRowsContext>
-                    </WaitingRowsContext>
-                  </DrawnWindowSourcesContext>
-                </PreparedBodiesContext>
-              </ListedBodiesContext>
-            </FullBodyReadsContext>
-          </RowRevealProvider>
-        </RowToggleProvider>
+        <FindMarksContext value={marks}>
+          <RowToggleProvider rowToggle={rowToggle}>
+            <RowRevealProvider channel={revealChannel}>
+              <FullBodyReadsContext value={fullBodyReads}>
+                <ListedBodiesContext value={windows.offListTables}>
+                  <PreparedBodiesContext value={windows.preparedBodies}>
+                    <DrawnWindowSourcesContext value={windows.drawnWindowSources}>
+                      <WaitingRowsContext value={waitingRowsChannel}>
+                        <DimmedRowsContext value={dimmedRows}>
+                          <TranscriptViewport
+                            binding={viewport}
+                            renderRow={renderRow}
+                            feedLabel={props.feedLabel}
+                            emptyTitle={props.child === undefined ? undefined : "No output yet"}
+                            firstReadSettled={windows.firstReadSettled}
+                            isShown={isDrawable}
+                            hasActiveTurn={hasActiveTurn}
+                            earlierHistoryControl={
+                              history === undefined ? undefined : <LoadEarlier history={history} />
+                            }
+                            tailLine={
+                              queueReadRefusal === undefined ? undefined : (
+                                <InlineRefusal
+                                  code={queueReadRefusal.code}
+                                  detail="Couldn't load queued messages"
+                                  isQuiet
+                                  onTryAgain={queue.readAgain}
+                                  attempt={queueReadRefusal}
+                                />
+                              )
+                            }
+                            missingTarget={missingTargetOf(
+                              isGoneSessionStanding ? props.goneSessionTarget : undefined,
+                              isMessageNotFoundStanding || isFindTargetMissing,
+                              missingCursor ?? arrivalKey,
+                            )}
+                          />
+                        </DimmedRowsContext>
+                      </WaitingRowsContext>
+                    </DrawnWindowSourcesContext>
+                  </PreparedBodiesContext>
+                </ListedBodiesContext>
+              </FullBodyReadsContext>
+            </RowRevealProvider>
+          </RowToggleProvider>
+        </FindMarksContext>
         {isDrawable || isWindowDegraded || isDependentReadFailed ? null : (
           <div className="meridian-transcript-feed__loading">
             <LoadingNotice title="Loading…" clock={clock} />

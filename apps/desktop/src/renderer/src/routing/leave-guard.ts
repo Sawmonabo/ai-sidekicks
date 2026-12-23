@@ -24,6 +24,7 @@ export class LeaveGuard {
   #registration: LeaveGuardRegistration | undefined;
   // The registration whose ask is in flight; cleared by its answer or its removal.
   #askingRegistration: LeaveGuardRegistration | undefined;
+  #cancelMove: (() => void) | undefined;
 
   /** `reportAskFailure` hears an ask that threw or rejected; the window stays where it was. */
   public constructor(reportAskFailure: (failure: unknown) => void) {
@@ -47,6 +48,8 @@ export class LeaveGuard {
       }
       if (this.#askingRegistration === registration) {
         this.#askingRegistration = undefined;
+        this.#cancelMove?.();
+        this.#cancelMove = undefined;
       }
     };
   }
@@ -56,8 +59,9 @@ export class LeaveGuard {
    * registered one stays on `to`, after a yes otherwise, never on a no, never for a move made
    * while an ask is in flight, which is dropped, and never once the asking screen unregistered.
    */
-  public leave(to: AppRoute, commit: () => void): boolean {
+  public leave(to: AppRoute, commit: () => void, cancel?: () => void): boolean {
     if (this.#askingRegistration !== undefined) {
+      cancel?.();
       return false;
     }
     const registration = this.#registration;
@@ -70,17 +74,19 @@ export class LeaveGuard {
       answer = registration.ask();
     } catch (failure: unknown) {
       this.#reportAskFailure(failure);
+      cancel?.();
       return false;
     }
     this.#askingRegistration = registration;
+    this.#cancelMove = cancel;
     void answer.then(
       (isLeaving) => {
-        if (this.#settleAsk(registration) && isLeaving) {
-          commit();
-        }
+        if (!this.#settleAsk(registration)) return;
+        if (isLeaving) commit();
+        else cancel?.();
       },
       (failure: unknown) => {
-        this.#settleAsk(registration);
+        if (this.#settleAsk(registration)) cancel?.();
         this.#reportAskFailure(failure);
       },
     );
@@ -93,6 +99,7 @@ export class LeaveGuard {
       return false;
     }
     this.#askingRegistration = undefined;
+    this.#cancelMove = undefined;
     return true;
   }
 }

@@ -152,7 +152,15 @@ async fn each_refused_file_carries_its_own_cause() {
     ));
 
     let missing = folder.path().join("missing.txt");
-    let copy_cause = refused_cause(&staging, &store, StagingSource::File { path: missing }).await;
+    let copy_cause = refused_cause(
+        &staging,
+        &store,
+        StagingSource::File {
+            path: missing,
+            file_name: None,
+        },
+    )
+    .await;
     assert!(matches!(
         copy_cause,
         SessionAttachmentRefusalCause::CopyFailed(failure)
@@ -324,12 +332,16 @@ async fn refused_cause(
 fn file(folder: &tempfile::TempDir, name: &str, contents: &str) -> StagingSource {
     let path: PathBuf = folder.path().join(name);
     std::fs::write(&path, contents).expect("the test writes its file");
-    StagingSource::File { path }
+    StagingSource::File {
+        path,
+        file_name: None,
+    }
 }
 
 /// The folder at `path`, to stage by its path.
 fn folder_source(path: &Path) -> StagingSource {
     StagingSource::File {
+        file_name: None,
         path: path.to_owned(),
     }
 }

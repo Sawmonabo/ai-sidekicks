@@ -19,6 +19,8 @@ import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { isUnreadableRecordRefusal } from "#renderer/store/persistence/durable-view-state.js";
 
+import { ChatArtifactList } from "./components/ChatArtifactList.js";
+import { ArtifactReader } from "./components/ArtifactReader/ArtifactReader.js";
 import { CloneLine } from "./clone/components/CloneLine.js";
 import { PendingProviderSwitch } from "./lead/components/PendingProviderSwitch.js";
 import { cloningSessionFor } from "./start.js";
@@ -37,6 +39,7 @@ import {
 import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
+import { canEditSession } from "./rows/lifecycle.js";
 import { SessionFrame } from "./SessionFrame.js";
 
 /** The stores and pane registry that belong to this session's window. */
@@ -141,7 +144,8 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
 
   const { sessionStore } = props;
   const isChat = entry?.shape === "chat";
-  const preview = usePreview(props.bridge, isChat ? undefined : sessionStore);
+  const isReadOnly = entry !== undefined && !canEditSession(entry);
+  const preview = usePreview(props.bridge, isChat || isReadOnly ? undefined : sessionStore);
   const previewReason = isChat
     ? "Chats have no page or dev server. Convert to a project to preview one."
     : preview.pages?.pages.length || preview.servers?.length
@@ -159,7 +163,13 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     () => sessionStore?.snapshot().workflowDefinitionId ?? entry?.workflowDefinitionId,
   );
   const isWorkflow = workflowDefinitionId !== undefined;
-  const review = useReviewMenu(props.bridge, props.frameStore, layout, sessionStore, entry);
+  const review = useReviewMenu(
+    props.bridge,
+    props.frameStore,
+    layout,
+    isReadOnly ? undefined : sessionStore,
+    entry,
+  );
   const WorkflowSession = workflowSession.renderer();
   const composer = findComposerRenderers();
 
@@ -183,21 +193,35 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     throw new Error("no body is registered for the transcript pane kind");
   }
 
-  const screen = (
+  const frame = (
     <SessionFrame
+      reader={
+        props.sessionStore === undefined ? null : (
+          <ArtifactReader
+            key={sessionId}
+            session={props.sessionStore}
+            frameStore={props.frameStore}
+            bridge={props.bridge}
+          />
+        )
+      }
       sessionId={sessionId}
-      review={isWorkflow ? undefined : review}
+      review={isWorkflow || isReadOnly ? undefined : review}
       previewReason={previewReason}
-      panes={{
-        openPreview,
-        toggleReview: isWorkflow ? undefined : review.toggle,
-        layout,
-        registry,
-        paneContextFor,
-        isSessionOpen: props.sessionStore !== undefined,
-        uiStateStore: props.uiStateStore,
-        onPaneSizesRefused: paneSizesRefused,
-      }}
+      panes={
+        isReadOnly
+          ? undefined
+          : {
+              openPreview,
+              toggleReview: isWorkflow ? undefined : review.toggle,
+              layout,
+              registry,
+              paneContextFor,
+              isSessionOpen: props.sessionStore !== undefined,
+              uiStateStore: props.uiStateStore,
+              onPaneSizesRefused: paneSizesRefused,
+            }
+      }
       transcript={
         isWorkflow && wireSessionId !== undefined && WorkflowSession !== undefined ? (
           <WorkflowSession
@@ -215,7 +239,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         )
       }
       workingLine={
-        props.sessionStore === undefined ? null : (
+        isReadOnly || props.sessionStore === undefined ? null : (
           <>
             {clone === undefined ? null : (
               <CloneLine
@@ -233,7 +257,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       }
       resting={props.sessionStore === undefined}
       composer={
-        composer === undefined ? null : isWorkflow ? (
+        isReadOnly || composer === undefined ? null : isWorkflow ? (
           props.sessionStore === undefined ? null : (
             createElement(composer.pending)
           )
@@ -255,7 +279,16 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       }
     />
   );
-  return composer === undefined ||
+  const screen =
+    isChat && props.sessionStore !== undefined && !isReadOnly ? (
+      <ChatArtifactList key={sessionId} session={props.sessionStore} frameStore={props.frameStore}>
+        {frame}
+      </ChatArtifactList>
+    ) : (
+      frame
+    );
+  return isReadOnly ||
+    composer === undefined ||
     props.sessionStore === undefined ||
     wireSessionId === undefined ? (
     screen

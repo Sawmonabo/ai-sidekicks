@@ -1,0 +1,23 @@
+.meridian-written {
+  padding-block: var(--meridian-space-3);
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text-muted);
+}
+.meridian-written summary {
+  cursor: pointer;
+}
+.meridian-written ul {
+  margin: var(--meridian-space-1) 0 0;
+  padding-inline-start: var(--meridian-space-3);
+  list-style: none;
+}
+.meridian-written button {
+  display: flex;
+  max-inline-size: 100%;
+  padding: var(--meridian-space-1);
+  color: var(--meridian-text);
+  font-family: var(--meridian-font-mono);
+}
+.meridian-written button:hover {
+  text-decoration: underline;
+}

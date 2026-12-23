@@ -1,0 +1,355 @@
+//! The words of persisted system messages. Only fields shown in the conversation are
+//! searchable. A payload, event name, identifier or hidden diagnostic is never indexed whole.
+
+use serde_json::Value;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::transcript::search as words;
+use sidekicks_provider::driver::ProviderDescriptorLookup;
+
+/// The search text of one system message, absent for rows the conversation does not draw.
+pub(super) fn message_text(
+    kind: SessionEventType,
+    event: &Value,
+    lead: Option<&str>,
+    find_descriptor: Option<&ProviderDescriptorLookup>,
+) -> Option<String> {
+    let descriptor = event["provider"]
+        .as_str()
+        .and_then(|id| find_descriptor?(id));
+    let provider = descriptor
+        .map(|description| description.name)
+        .or_else(|| event["provider"].as_str());
+    let settings = descriptor.map_or("settings", |description| description.settings_file_word);
+    let for_lead = event["agentId"].as_str() == lead;
+    let text = |key: &str| event[key].as_str();
+    Some(match kind {
+        SessionEventType::SessionCreated => format!(
+            "{} {}",
+            words::FORKED_FROM_LABEL,
+            event["parent"]["title"].as_str()?
+        ),
+        SessionEventType::AgentProviderBindingChanged => words::PROVIDER_SWITCH_LABEL.into(),
+        SessionEventType::AgentProviderBindingChangeFailed => {
+            let provider = event["attempted"]["providerName"]
+                .as_str()
+                .or_else(|| event["from"]["providerName"].as_str())?;
+            let name = find_descriptor
+                .and_then(|find| find(provider))
+                .map_or(provider, |entry| entry.name);
+            format!("Switch to {name} failed")
+        }
+        SessionEventType::SessionContextCompacted => {
+            with_detail(words::COMPACTION_LABEL, text("summary"))
+        }
+        SessionEventType::SessionRestoreCompleted => restore(event)?,
+        SessionEventType::AgentRunStepLimitReached => {
+            format!("{} · {}", words::STEP_LIMIT_LABEL, event["count"].as_u64()?)
+        }
+        SessionEventType::SessionSpendLimitReached => {
+            let amount = event["spendLimitUsdMicros"].as_u64()?;
+            let dollars = if (1..=500_000).contains(&amount) {
+                format!("0.{:04}", (amount + 50) / 100)
+            } else {
+                let cents = (amount + 5_000) / 10_000;
+                format!("{}.{:02}", cents / 100, cents % 100)
+            };
+            format!("{} · ${dollars}", words::SPEND_LIMIT_LABEL)
+        }
+        SessionEventType::SessionExchangeEnded => {
+            let mut line = format!(
+                "{} · exchange with {} ended",
+                words::TURN_INTERRUPTED_LABEL,
+                text("peerName")?
+            );
+            if let Some(count) = event["undeliveredMessageCount"]
+                .as_u64()
+                .filter(|count| *count > 0)
+            {
+                let noun = if count == 1 { "message" } else { "messages" };
+                line = format!("{line} · {count} {noun} not delivered");
+            }
+            line
+        }
+        SessionEventType::AgentTurnInterrupted if text("cause") == Some("spendLimit") => {
+            words::SPEND_INTERRUPTION_LABEL.into()
+        }
+        SessionEventType::AgentTurnInterrupted
+            if text("cause").is_none() && text("origin") == Some("provider") =>
+        {
+            words::TURN_INTERRUPTED_LABEL.into()
+        }
+        SessionEventType::AgentChildrenStopped => {
+            let label = match text("word")? {
+                "stopped" => words::CHILDREN_STOPPED_LABEL,
+                "interrupted" => words::CHILDREN_INTERRUPTED_LABEL,
+                _ => return None,
+            };
+            let names = event["names"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            with_detail(label, Some(&names))
+        }
+        SessionEventType::AgentRunTokenLimitReached => format!(
+            "{} · {}",
+            words::TOKEN_LIMIT_LABEL,
+            event["tokenLimit"].as_u64()?
+        ),
+        SessionEventType::SessionNoticePosted => notice(event, for_lead, provider, settings)?,
+        SessionEventType::GitSettled => git(event)?,
+        SessionEventType::SessionSideQuestionAnswered => format!(
+            "{}\n{}\n{}",
+            words::SIDE_QUESTION_LABEL,
+            text("question")?,
+            text("answer")?
+        ),
+        SessionEventType::SessionGoalUpdated if for_lead => match text("status")? {
+            "active" if event["replaced"] == true => words::GOAL_UPDATED_LABEL.into(),
+            "active" => words::GOAL_SET_LABEL.into(),
+            "paused" => words::GOAL_PAUSED_LABEL.into(),
+            "blocked" => words::GOAL_BLOCKED_LABEL.into(),
+            "budgetLimited" => words::GOAL_BUDGET_LABEL.into(),
+            "usageLimited" => words::GOAL_USAGE_LABEL.into(),
+            "complete" => words::GOAL_COMPLETED_LABEL.into(),
+            "impossible" => with_detail(words::GOAL_IMPOSSIBLE_LABEL, text("reason")),
+            _ => return None,
+        },
+        SessionEventType::SessionGoalCleared if for_lead => words::GOAL_CLEARED_LABEL.into(),
+        SessionEventType::ApprovalReviewerFlagged if for_lead => {
+            let label = if text("signal") == Some("reviewWarning") {
+                words::REVIEW_WARNING_LABEL
+            } else {
+                words::REVIEW_REQUIRED_LABEL
+            };
+            with_detail(label, text("text"))
+        }
+        SessionEventType::AgentTurnRerouted if text("agentId").is_none() || for_lead => {
+            let sentence = match text("sentence") {
+                Some(sentence) => sentence.to_owned(),
+                None => format!("{} to {}", text("fromModel")?, text("toModel")?),
+            };
+            let detail = text("explanation").or_else(|| match text("cause")? {
+                "safety" => Some(match text("safetyCategory") {
+                    Some("cyber") => "Safety check · cybersecurity",
+                    Some("bio") => "Safety check · biology",
+                    _ => "Safety check",
+                }),
+                "modelUnavailable" => Some("Model unavailable"),
+                "modelBlocked" => Some("Model blocked"),
+                "outOfCredits" => Some("Out of credits"),
+                _ => None,
+            });
+            with_detail(
+                &format!("{} · {sentence}", words::MODEL_SWITCHED_LABEL),
+                detail,
+            )
+        }
+        SessionEventType::AgentRunRecoveryStepsAdded => {
+            let count = event["count"].as_u64()?;
+            let step = if count == 1 { "step" } else { "steps" };
+            format!(
+                "Added {count} {step} from {}'s record after the restart",
+                provider?
+            )
+        }
+        SessionEventType::AgentRunFailed => {
+            let exit = event.get("processExit")?;
+            with_detail(
+                &format!(
+                    "{}\n{}",
+                    words::TURN_ENDED_LABEL,
+                    process_end(provider?, exit)
+                ),
+                exit["outputTail"].as_str(),
+            )
+        }
+        SessionEventType::SessionSweptToCheckout => words::SWEPT_TO_CHECKOUT_LABEL.into(),
+        _ => return None,
+    })
+}
+
+fn with_detail(label: &str, detail: Option<&str>) -> String {
+    detail.map_or_else(|| label.to_owned(), |text| format!("{label}\n{text}"))
+}
+
+fn process_end(provider: &str, end: &Value) -> String {
+    if let Some(code) = end["exitCode"].as_i64() {
+        format!("{provider} ended unexpectedly · Exited with code {code}")
+    } else if let Some(signal) = end["signal"].as_str() {
+        let reason = words::PROCESS_SIGNAL_WORDS
+            .iter()
+            .find_map(|&(name, words)| (name == signal).then_some(words))
+            .unwrap_or(words::UNNAMED_PROCESS_SIGNAL);
+        format!("{provider} ended unexpectedly · {reason}")
+    } else if let Some(seconds) = end["silentSeconds"].as_u64() {
+        let minutes = (seconds + 30) / 60;
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        format!("{provider} stopped answering · No reply for {minutes} {unit}")
+    } else if let Some(line) = end["startFailure"]
+        .as_str()
+        .and_then(|text| text.lines().next())
+    {
+        format!("{provider} could not start · {line}")
+    } else {
+        provider.to_owned()
+    }
+}
+
+fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str) -> Option<String> {
+    let text = |key: &str| event[key].as_str();
+    Some(match text("kind")? {
+        "toolMemoryCapReached" => format!("Stopped at the memory cap · {}", text("command")?),
+        "toolMemoryCapUnavailable" => {
+            format!("Couldn’t apply the memory cap · {}", text("command")?)
+        }
+        "voiceStarted" => format!(
+            "{} · {} Space to talk",
+            words::VOICE_STARTED_LABEL,
+            text("mode")?
+        ),
+        "voiceEnded" => words::VOICE_ENDED_LABEL.into(),
+        "goalNotMet" if for_lead => words::GOAL_NOT_MET_LABEL.into(),
+        "goalCheckUnfinished" if for_lead => words::GOAL_CHECK_UNFINISHED_LABEL.into(),
+        "conversationReloaded" => words::CONVERSATION_RELOADED_LABEL.into(),
+        "reviewStarted" => {
+            let target = match text("target")? {
+                "workingTree" => "working tree",
+                other => other,
+            };
+            format!("{} · {target}", words::REVIEW_STARTED_LABEL)
+        }
+        "reviewFinished" => words::REVIEW_FINISHED_LABEL.into(),
+        "fastOutputUnavailable" => {
+            with_detail(words::FAST_OUTPUT_UNAVAILABLE_LABEL, text("reason"))
+        }
+        "levelUnavailable" => match text("level")? {
+            "sandboxed" => format!(
+                "{} could not start its sandbox · commands are blocked",
+                provider?
+            ),
+            level => {
+                let name = if level == "readonly" {
+                    "Read-only"
+                } else {
+                    level
+                };
+                format!("{name} isn't available on this {} account", provider?)
+            }
+        },
+        "steeredWordsBlocked" => with_detail("Blocked by hook", text("words")),
+        "chromiumFetching" => format!("Fetching Chromium {}…", text("version")?),
+        "distributionRemoved" => format!(
+            "{} is no longer on this computer, so this session cannot run.",
+            text("distro")?
+        ),
+        "distributionRestartFailed" => with_detail(
+            &format!(
+                "{} stopped and could not start again. Restarting Windows usually brings it back.",
+                text("distro")?
+            ),
+            text("error"),
+        ),
+        "wslNotAnswering" => words::WSL_NOT_ANSWERING_LABEL.into(),
+        "providerMissing" => {
+            let place = match event.get("place") {
+                None => String::new(),
+                Some(place) if place == "windows" => " on Windows".into(),
+                Some(place) => format!(" in {}", place["distro"].as_str()?),
+            };
+            format!("{} is not installed{place}.", provider?)
+        }
+        "providerRestarted" => {
+            format!("{}\n{} is back", words::PROVIDER_RESTARTED_LABEL, provider?)
+        }
+        "providerCrashLoop" => format!(
+            "{}\n{}",
+            words::PROVIDER_CRASH_LOOP_LABEL,
+            process_end(provider?, event)
+        ),
+        "settingsIgnored" if for_lead => {
+            let provider = provider?;
+            let fallback = format!("its {settings}");
+            let file = text("file").unwrap_or(&fallback);
+            if let Some(line) = event["line"].as_u64() {
+                format!(
+                    "{provider} ignored its {settings} · line {line} of {}",
+                    file.rsplit(['/', '\\']).next()?
+                )
+            } else {
+                with_detail(
+                    &format!("{provider} ignored {file}"),
+                    text("key").or_else(|| text("text")),
+                )
+            }
+        }
+        "mainCheckoutOperationAppeared" => {
+            let operation = match text("operation")? {
+                "cherryPick" => "Cherry-pick",
+                "merge" => "Merge",
+                "rebase" => "Rebase",
+                "bisect" => "Bisect",
+                "revert" => "Revert",
+                _ => return None,
+            };
+            format!("{operation} {}", words::MAIN_CHECKOUT_OPERATION_LABEL)
+        }
+        "worktreeRebuilt" => format!("{} {}", words::WORKTREE_REBUILT_LABEL, text("branch")?),
+        "workflowCommand" => text("message")?.to_owned(),
+        "capturesLeftBehind" => format!("{} {}", words::CAPTURES_LEFT_BEHIND_LABEL, text("path")?),
+        _ => return None,
+    })
+}
+
+fn git(event: &Value) -> Option<String> {
+    let text = |key: &str| event[key].as_str();
+    Some(match text("cause")? {
+        "committed" => format!("Committed · {} · {}", text("shortId")?, text("subject")?),
+        "pushed" => "Pushed".into(),
+        "pulled" => "Pulled".into(),
+        "failed" => with_detail(&format!("{} failed", text("action")?), text("detail")),
+        cause @ ("pullRequestOpened" | "reviewPosted") => {
+            let prefix = if text("hostKind") == Some("gitlab") {
+                "MR !"
+            } else {
+                "PR #"
+            };
+            let request = format!("{prefix}{}", event["requestNumber"].as_u64()?);
+            if cause == "pullRequestOpened" {
+                format!("{request} opened")
+            } else {
+                match text("verdict")? {
+                    "approve" => format!("{request} approved"),
+                    "comment" => format!("Commented on {request}"),
+                    "requestChanges" => format!("Changes requested on {request}"),
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn restore(event: &Value) -> Option<String> {
+    let result = &event["result"];
+    let failures = &result["failures"];
+    Some(match result["outcome"].as_str()? {
+        "resendUnapplied" => format!(
+            "Resend failed · {} · conversation and files restored",
+            result["reason"].as_str()?
+        ),
+        "restoreFinished" if result["restored"] == "conversation" => format!(
+            "Files not restored · {}",
+            failures["files"]["reason"].as_str()?
+        ),
+        "restoreFinished" if result["restored"] == "files" => {
+            let restored = format!("Files restored to {}", event["snapshotName"].as_str()?);
+            match failures["conversation"]["reason"].as_str() {
+                Some(reason) => format!("{restored} · conversation not restored · {reason}"),
+                None => restored,
+            }
+        }
+        _ => return None,
+    })
+}

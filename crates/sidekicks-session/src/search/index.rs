@@ -12,3 +12,4 @@ pub mod outbox;
 pub mod rebuild;
 pub(crate) mod rows;
 pub(crate) mod schema;
+mod system_messages;

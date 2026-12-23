@@ -432,6 +432,7 @@ impl CloudMethods {
         });
         let sent = SessionEventDraft::new(
             UserMessageSentPayload {
+                attachments: Vec::new(),
                 mentions: Vec::new(),
                 session_id: session,
                 queue_item_id: None,

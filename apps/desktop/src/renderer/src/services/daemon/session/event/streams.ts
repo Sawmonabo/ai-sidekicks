@@ -26,6 +26,7 @@ import {
   REVIEW_NOTE_STREAM,
   DATA_EXPORT_STREAM,
   RETENTION_STREAM,
+  RELATED_SESSION_STREAM,
   WORKING_FOLDER_STREAM,
   WORKTREE_COPY_STREAM,
   WORKTREE_SETUP_STREAM,
@@ -42,6 +43,7 @@ import {
   TURN_USAGE_STREAM,
   SESSION_CONTEXT_STREAM,
   SESSION_DRAFT_STREAM,
+  SESSION_ATTACHMENT_PREVIEW_STREAM,
   SESSION_EVENT_STREAM,
   SESSION_IMPORT_STREAM,
   SESSION_MCP_SERVER_STREAM,
@@ -167,6 +169,7 @@ export type MachineNoticeStreamName =
   | typeof REVIEW_NOTE_STREAM
   | typeof RETENTION_STREAM
   | typeof DATA_EXPORT_STREAM
+  | typeof RELATED_SESSION_STREAM
   | typeof WORKING_FOLDER_STREAM
   | typeof WORKTREE_SETUP_STREAM
   | typeof WORKTREE_COPY_STREAM
@@ -239,6 +242,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [GIT_ACTION_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
+    [RELATED_SESSION_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
     [WORKING_FOLDER_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
@@ -259,6 +265,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     } satisfies SessionEventStream),
     [AGENT_LIST_STREAM]: Object.freeze({
       scope: "session-agents",
+    } satisfies SessionEventStream),
+    [SESSION_ATTACHMENT_PREVIEW_STREAM]: Object.freeze({
+      scope: "composer-offers",
     } satisfies SessionEventStream),
     [SESSION_DRAFT_STREAM]: Object.freeze({
       scope: "session-draft",

@@ -40,6 +40,8 @@ export interface PendingCopy {
   readonly sizeBytes: number;
   readonly source: () => Promise<PreparedFile>;
   readonly copy?: Promise<CopyResult>;
+  /** Name of the selected file when main holds its covered copy under an opaque name. */
+  readonly fileName?: string;
 }
 
 /** The answer for one file. Only an unanswered add can be replayed under its original id. */
@@ -99,6 +101,7 @@ export interface StagingCalls {
 export interface StagingItem {
   readonly clientStagingId: string;
   readonly path: FilePathRef;
+  readonly fileName?: string;
 }
 
 /** Nothing copying and nothing refused. */
@@ -117,6 +120,7 @@ export class ComposerStaging {
   readonly #changes = new Emitter<void>("composer staging");
   #snapshot: ComposerStagingSnapshot = NOTHING_STAGING;
   #picker: Promise<boolean> | undefined;
+  #covering: Promise<boolean> | undefined;
   #destination: ComposerStaging | undefined;
   #discarded = false;
 
@@ -143,12 +147,12 @@ export class ComposerStaging {
 
   /** The choice already in progress at Send, false if the picker failed to open or answer. */
   public get picking(): Promise<boolean> | undefined {
-    return this.#picker;
+    return this.#covering ?? this.#picker;
   }
 
   /** Keep the native dialog with its draft even across a switch of views. */
   public choose(open: () => Promise<readonly OfferedFile[]>): void {
-    if (this.#picker !== undefined || this.#destination !== undefined || this.#discarded) {
+    if (this.picking !== undefined || this.#destination !== undefined || this.#discarded) {
       return;
     }
     this.#picker = this.#choose(open);
@@ -156,6 +160,15 @@ export class ComposerStaging {
 
   /** Transfer everything still in the draft. A clone may finish before a native dialog does. */
   public transferTo(destination: ComposerStaging, includeRefusals = true): void {
+    if (this.#covering !== undefined) {
+      // A clone can finish during a cover. Its composer must not start copying the original.
+      destination.#covering = this.#covering;
+      void this.#covering.then(() => {
+        destination.#covering = undefined;
+        this.transferTo(destination, includeRefusals);
+      });
+      return;
+    }
     this.#destination = destination;
     const { refusals, pickerRefusal, pickCount } = this.#snapshot;
     destination.restore(this.takePending());
@@ -254,6 +267,51 @@ export class ComposerStaging {
     } else if (files.length > 0) {
       this.#stage(files, this.#snapshot.refusals, files.length, true);
     }
+  }
+
+  /** A press of Send during the rewrite waits for the new copy or stops on failure. */
+  public async cover(update: () => Promise<void>): Promise<void> {
+    if (this.picking || this.#destination || this.#discarded)
+      throw new Error("File is no longer staged");
+    const saving = update();
+    this.#covering = saving.then(
+      () => true,
+      () => false,
+    );
+    try {
+      await saving;
+    } finally {
+      this.#covering = undefined;
+    }
+  }
+
+  /** Replace a pick in place. A retry of this copy must keep the same token and display name. */
+  public replacePick(pick: PendingCopy, ref: FilePathRef, sizeBytes: number): PendingCopy {
+    const replacement = {
+      ...this.#pick({ ref, name: pick.name, sizeBytes }),
+      fileName: pick.name,
+    };
+    this.#publish({
+      ...this.#snapshot,
+      pending: this.#snapshot.pending.map((each) => (each === pick ? replacement : each)),
+    });
+    return replacement;
+  }
+
+  /** A draft subscription may have landed the same replacement before the cover reply. */
+  public replaceFile(previous: ArtifactId, replacement: SessionAttachmentSummary): void {
+    const { extras, files } = this.#heldDraft.snapshot();
+    if (!extras.attachments?.includes(previous)) return;
+    this.#heldDraft.replaceExtras(
+      {
+        ...extras,
+        attachments: extras.attachments.map((id) =>
+          id === previous ? replacement.artifactId : id,
+        ),
+      },
+      files.map((file) => (file.artifactId === previous ? replacement : file)),
+    );
+    this.#heldDraft.saveNow();
   }
 
   /** Drop one in-memory pick before a session has been made. */
@@ -413,7 +471,11 @@ export class ComposerStaging {
       if (source.status === "refused") {
         results.set(file.clientStagingId, this.#failed(file, source.cause, source.file));
       } else {
-        items.push({ clientStagingId: file.clientStagingId, path: source.ref });
+        items.push({
+          clientStagingId: file.clientStagingId,
+          path: source.ref,
+          ...(file.fileName === undefined ? {} : { fileName: file.fileName }),
+        });
         offered.push(file);
       }
     });
@@ -468,6 +530,7 @@ export class ComposerStaging {
             name,
             sizeBytes,
             source,
+            ...(pick.fileName === undefined ? {} : { fileName: pick.fileName }),
           }
         : this.#pick(file);
     return {

@@ -99,6 +99,16 @@ static MANIFEST_BY_PUBLISH_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
 // The metadata member that records the media type beside the producer's own.
 const MEDIA_TYPE_MEMBER: &str = "mediaType";
 
+/// A stored workspace path that is empty, which no write stores.
+#[derive(Debug, thiserror::Error)]
+#[error("the stored workspace path is empty")]
+pub(crate) struct StoredPathEmptyError;
+
+/// Decode the managed path from the manifest table, independently of display metadata.
+pub(crate) fn stored_workspace_path(text: String) -> Result<ComposedText, StoredPathEmptyError> {
+    ComposedText::new(text).ok_or(StoredPathEmptyError)
+}
+
 /// A stored manifest column whose text is not a value of its type; names the column.
 #[derive(Debug, thiserror::Error)]
 #[error("the stored manifest's {0} is not a valid value")]

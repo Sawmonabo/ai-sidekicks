@@ -271,7 +271,7 @@ function rowMatches(
 
 /**
  * The text a row draws, read from what the window holds, or `undefined` for a row whose text the
- * window does not hold: a reply or a reasoning body.
+ * window does not hold.
  */
 function drawnTextOf(
   row: ProjectedTranscriptRow,
@@ -301,6 +301,8 @@ function drawnTextOf(
       return toolRowHeadingText(toolRowHeadingOf(row, row.content));
     case "agent-message":
     case "thinking":
+      return row.content?.status === "available" ? row.content.body.slice(0) : undefined;
+    case "workflow":
     case undefined:
       return undefined;
   }

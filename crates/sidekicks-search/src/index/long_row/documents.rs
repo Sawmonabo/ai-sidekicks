@@ -17,6 +17,8 @@ pub struct LongRowDocument {
     pub(crate) key: u64,
     /// What the row holds.
     pub(crate) kind: IndexRowKind,
+    /// Whether only a find inside this conversation may answer this row.
+    pub(crate) transcript_only: bool,
     /// The row's owner key, as an `IndexRow` carries it.
     pub(crate) owner_key: u64,
     /// Which piece of the row it is and where it sits.
@@ -35,6 +37,7 @@ pub struct LongRowDocument {
 pub struct LongRowDocuments {
     key: u64,
     kind: IndexRowKind,
+    transcript_only: bool,
     owner_key: u64,
     // The row's place of the next page's first place.
     next_place: u32,
@@ -49,11 +52,17 @@ pub struct LongRowDocuments {
 
 impl LongRowDocuments {
     /// The documents of the row at `key`, of `kind`, owned by `owner_key`, before its first page.
-    pub fn new(key: u64, kind: IndexRowKind, owner_key: u64) -> LongRowDocuments {
+    pub fn new(
+        key: u64,
+        kind: IndexRowKind,
+        owner_key: u64,
+        transcript_only: bool,
+    ) -> LongRowDocuments {
         LongRowDocuments {
             key,
             kind,
             owner_key,
+            transcript_only,
             next_place: 0,
             last_page_places: None,
             window: VecDeque::new(),
@@ -152,6 +161,7 @@ impl LongRowDocuments {
             key: self.key,
             kind: self.kind,
             owner_key: self.owner_key,
+            transcript_only: self.transcript_only,
             piece,
             joined,
             token_count,

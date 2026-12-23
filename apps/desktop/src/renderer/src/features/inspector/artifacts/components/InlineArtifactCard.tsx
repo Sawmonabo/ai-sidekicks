@@ -13,7 +13,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { codeWords } from "#renderer/lib/code-words.js";
 import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
-import { type ArtifactManifestRow } from "../model.js";
+import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
 import type { ArtifactInlineCardProps } from "#renderer/registries/inline-cards/registry.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -22,7 +22,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 export interface InlineArtifactCardProps {
   readonly card: ArtifactInlineCardProps;
   /** The manifest row to render. The card draws no body without one. */
-  readonly manifest?: ArtifactManifestRow;
+  readonly manifest?: ArtifactManifest;
 }
 
 /** The card: the artifact's identity, and its manifest face when a row is supplied. */
@@ -52,7 +52,7 @@ export function InlineArtifactCard(props: InlineArtifactCardProps): React.JSX.El
 }
 
 /** The card's body: the manifest's type and size. */
-function renderManifestFace(manifest: ArtifactManifestRow): React.JSX.Element {
+function renderManifestFace(manifest: ArtifactManifest): React.JSX.Element {
   const size = formatByteQuantity(manifest.size);
   return (
     <div className="meridian-artifact-card__body">

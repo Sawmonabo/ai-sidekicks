@@ -5,6 +5,7 @@ import { findComposerRenderers } from "#renderer/registries/composer/registry.js
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { sessionDestinationActs, type CloneDraft } from "./destination-acts.js";
+import { SessionActionsContext, useWindowSessionActions } from "./hooks/useSessionActions.js";
 import { useDraftStart } from "./hooks/useDraftStart.js";
 import type { SessionStart } from "./start.js";
 
@@ -23,6 +24,7 @@ export function SessionDestinationsProvider({
 }): React.JSX.Element {
   const { frameStore, draftStore } = context;
   const clock = useClock();
+  const actions = useWindowSessionActions(context);
   const [pending, setPending] = useState<readonly CloneDraft[]>([]);
   const destinations = useMemo(
     () =>
@@ -56,7 +58,7 @@ export function SessionDestinationsProvider({
             <CloneStart context={context} draft={draft} />
           </ErrorBoundary>
         ))}
-        {children}
+        <SessionActionsContext value={actions}>{children}</SessionActionsContext>
       </PendingClonesContext>
     </SessionDestinationsContext>
   );

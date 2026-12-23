@@ -11,6 +11,7 @@ import { useMountedTranscript } from "#renderer/features/transcript/hooks/useMou
 function namedActs(name: string, fired: string[]): TranscriptActs {
   return {
     openFind: () => fired.push(`${name}:openFind`),
+    closeFind: () => fired.push(`${name}:closeFind`),
     stepFindNext: () => fired.push(`${name}:stepFindNext`),
     stepFindPrevious: () => fired.push(`${name}:stepFindPrevious`),
     jumpToLatest: () => fired.push(`${name}:jumpToLatest`),

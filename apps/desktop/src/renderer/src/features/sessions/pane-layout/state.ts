@@ -32,6 +32,8 @@ export interface SessionPane {
   readonly entity: EntityRef | undefined;
   /** The pane focused when this one opened, which takes focus back when this one closes. */
   readonly returnFocusPaneId: string | undefined;
+  /** A live opener, never saved to disk. */
+  readonly restoreFocus?: (() => void) | undefined;
 }
 
 /** The pane opened or brought forward last, and a count that rises on every open. */

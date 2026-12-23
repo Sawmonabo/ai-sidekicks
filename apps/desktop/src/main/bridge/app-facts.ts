@@ -18,7 +18,11 @@ import type { MainOperatingSystem } from "../operating-system/contract.js";
 export function readAppFacts(
   operatingSystem: Pick<
     MainOperatingSystem,
-    "platform" | "hasPrimarySelection" | "machineClock" | "microphoneSettings"
+    | "platform"
+    | "hasPrimarySelection"
+    | "usesNativeViewDrag"
+    | "machineClock"
+    | "microphoneSettings"
   >,
 ): AppFacts {
   return {
@@ -29,6 +33,7 @@ export function readAppFacts(
       : { microphoneSettings: operatingSystem.microphoneSettings }),
     arch: supportedArch(process.arch),
     hasPrimarySelection: operatingSystem.hasPrimarySelection,
+    ...(operatingSystem.usesNativeViewDrag ? { usesNativeViewDrag: true } : {}),
     locale: app.getLocale(),
     physicalMemoryBytes: totalmem(),
     ...operatingSystem.machineClock.read(),

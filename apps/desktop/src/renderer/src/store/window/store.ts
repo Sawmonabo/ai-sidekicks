@@ -13,6 +13,8 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { ExtendedRefusal, RefusalExtensions } from "#renderer/lib/refusal/extensions.js";
+import { isViewRoute, showRoute, type SessionViews, type SessionView } from "./layout/views.js";
+import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import { ModalDialogClaims } from "./modal-dialog-claims.js";
 import { PaneOpenRequests } from "./pane-open-requests.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
@@ -85,6 +87,7 @@ export interface GoneSessionRaise {
 export interface RouteMove {
   /** Runs only once the move has happened, never after a no. */
   readonly afterCommit?: () => void;
+  readonly afterCancel?: () => void;
   /**
    * A stable key of the control pressed, so a step back off a session gone by then can draw its
    * line on that control.
@@ -105,6 +108,9 @@ export type SessionsTrackList = "sessions" | "notifications";
  * report.
  */
 export interface WindowStoreState {
+  readonly layout: SessionViews;
+  readonly isReturningPane: boolean;
+  readonly detachedPane: BlockPaneAddress | undefined;
   readonly route: AppRoute;
   /** How the current route is written to the window's history. */
   readonly routeHistoryWrite: RouteHistoryWrite;
@@ -157,6 +163,10 @@ export interface WindowStoreState {
 
 /** Construction options for {@link WindowStore}. */
 export interface WindowStoreOptions {
+  /** Find an existing destination before asking the current screen to give up its edits. */
+  readonly redirect?: (route: AppRoute, move: RouteMove) => boolean;
+  readonly releaseSession?: (sessionId: string) => void;
+  readonly paneOpenRequests?: PaneOpenRequests;
   readonly initialRoute?: AppRoute;
   /** What named `initialRoute`; absent for a window opened on its start screen. */
   readonly openingCause?: WindowOpeningCause;
@@ -172,7 +182,9 @@ export class WindowStore {
    * here because a caller-supplied register could publish into a cell no dialog's claim reached.
    */
   readonly #modalDialogClaims: ModalDialogClaims;
-  readonly #paneOpenRequests = new PaneOpenRequests();
+  readonly #paneOpenRequests: PaneOpenRequests;
+  readonly #redirect: WindowStoreOptions["redirect"];
+  readonly #releaseSession: WindowStoreOptions["releaseSession"];
   /** The route shown before the current one, where a move off a gone session returns. */
   #routeShownBefore: AppRoute | undefined = undefined;
   /**
@@ -200,8 +212,14 @@ export class WindowStore {
   public constructor(options: WindowStoreOptions = {}) {
     const initialRoute = options.initialRoute ?? DEFAULT_ROUTE;
     this.#openingCause = options.openingCause;
+    this.#redirect = options.redirect;
+    this.#releaseSession = options.releaseSession;
+    this.#paneOpenRequests = options.paneOpenRequests ?? new PaneOpenRequests();
     this.#store = createStore<WindowStoreState>(() => ({
       route: initialRoute,
+      layout: showRoute({ views: [], focused: 0 }, initialRoute),
+      detachedPane: undefined,
+      isReturningPane: false,
       routeHistoryWrite: "push",
       // Seeded from the opening route so a window opened at a session has it in hand at once.
       lastOpenedSessionId: routeSessionId(initialRoute),
@@ -218,6 +236,141 @@ export class WindowStore {
     this.#modalDialogClaims = new ModalDialogClaims((isAnyHeld) => {
       this.#setModalDialogOpen(isAnyHeld);
     });
+  }
+
+  /** A return may be waiting for the destination's unsaved-changes prompt. */
+  public setReturningPane(isReturningPane: boolean): void {
+    this.#store.setState({ isReturningPane });
+  }
+
+  /** Make this window the independent host for a pane of the session it opened on. */
+  public showDetachedPane(address: BlockPaneAddress, wasRestored = false): void {
+    const { layout } = this.getState();
+    this.#store.setState({
+      detachedPane: address,
+      layout: { ...layout, views: layout.views.map((view) => ({ ...view, wasRestored })) },
+    });
+  }
+
+  /** Restore the row and its selected destination together, without adding history. */
+  public restoreViews(layout: SessionViews, route: AppRoute): void {
+    const focused = layout.views[layout.focused];
+    this.#openingCause = "kept-layout";
+    this.#store.setState({
+      layout,
+      route,
+      routeHistoryWrite: "replace",
+      sessionsTrackList: route.kind === "sessions" ? "sessions" : undefined,
+      lastOpenedSessionId: focused && routeSessionId(focused.route),
+    });
+  }
+
+  /** A first send can settle after focus moved to a neighboring view. */
+  public promoteDraft(draftId: string, sessionId: string): void {
+    const { layout, route } = this.getState();
+    if (route.kind === "draft" && route.draftId === draftId) {
+      this.replaceRoute({ kind: "session", sessionId });
+      return;
+    }
+    const index = layout.views.findIndex(
+      (view) => view.route.kind === "draft" && view.route.draftId === draftId,
+    );
+    const view = layout.views[index];
+    if (!view) return;
+    const views = [...layout.views];
+    views[index] = { ...view, route: { kind: "session", sessionId } };
+    this.#store.setState({ layout: { ...layout, views } });
+  }
+
+  /** Move focus between views without replaying a message link or replacing a session. */
+  public focusView(index: number): void {
+    const { layout, route } = this.getState();
+    const view = layout.views[index];
+    if (!view || (index === layout.focused && view.route === route)) return;
+    this.#store.setState({
+      layout: { views: layout.views, focused: index },
+      route: view.route,
+      routeWriteCount: this.getState().routeWriteCount + 1,
+      routeHistoryWrite: "replace",
+      lastOpenedSessionId: routeSessionId(view.route),
+      newSessionPicker: undefined,
+    });
+  }
+
+  /** Place a new or moved view in this window. A drag within it preserves the mounted view. */
+  public insertView(view: SessionView, index: number): void {
+    const views = this.getState().layout.views.filter((each) => each.id !== view.id);
+    views.splice(index, 0, view);
+    this.#store.setState({
+      layout: { views, focused: views.indexOf(view) },
+      route: view.route,
+      routeWriteCount: this.getState().routeWriteCount + 1,
+      routeHistoryWrite: "replace",
+      lastOpenedSessionId: routeSessionId(view.route),
+      newSessionPicker: undefined,
+    });
+  }
+
+  /** Set the adjacent shares at the end of a divider drag. */
+  public resizeViews(index: number, fraction: number): void {
+    const { layout } = this.getState();
+    const views = [...layout.views];
+    const left = views[index];
+    const right = views[index + 1];
+    if (!left || !right) return;
+    const total = left.width + right.width;
+    views[index] = { ...left, width: total * fraction };
+    views[index + 1] = { ...right, width: total * (1 - fraction) };
+    this.#store.setState({ layout: { ...layout, views } });
+  }
+
+  /** Remove a view and select its neighbor when it had focus. An empty window shows the list. */
+  public removeView(id: string): void {
+    const { layout, route, lastOpenedSessionId } = this.getState();
+    const index = layout.views.findIndex((view) => view.id === id);
+    if (index < 0) return;
+    const views = layout.views.filter((view) => view.id !== id);
+    const focused = Math.max(
+      0,
+      Math.min(views.length - 1, layout.focused - (index < layout.focused ? 1 : 0)),
+    );
+    const next = views[focused]?.route;
+    const visible = isViewRoute(route);
+    this.#store.setState({
+      layout: { views, focused },
+      ...(visible
+        ? {
+            route: next ?? DEFAULT_ROUTE,
+            routeHistoryWrite: "replace",
+            routeWriteCount: this.getState().routeWriteCount + 1,
+          }
+        : {}),
+      ...(visible && !next ? { sessionsTrackList: "sessions" } : {}),
+      lastOpenedSessionId: next ? routeSessionId(next) : visible ? undefined : lastOpenedSessionId,
+    });
+  }
+
+  /** Remove a retired session, including its pane windows and any way back to it. */
+  public dropSessionView(sessionId: string): void {
+    if (this.#releaseSession) {
+      this.#releaseSession(sessionId);
+    } else {
+      this.forgetSession(sessionId);
+    }
+  }
+
+  /** Forget this window's references to a retired session without closing the window. */
+  public forgetSession(sessionId: string): void {
+    const view = this.getState().layout.views.find(
+      (each) => routeSessionId(each.route) === sessionId,
+    );
+    if (view) this.removeView(view.id);
+    if (this.lastOpenedSessionId === sessionId)
+      this.#store.setState({ lastOpenedSessionId: undefined });
+    if (this.#routeShownBefore && routeSessionId(this.#routeShownBefore) === sessionId) {
+      this.#routeShownBefore = undefined;
+    }
+    if (this.#lastOpenedSessionIdBefore === sessionId) this.#lastOpenedSessionIdBefore = undefined;
   }
 
   /** Read-only handle for components. No setter escapes the class. */
@@ -292,7 +445,9 @@ export class WindowStore {
     const pressedControl = this.#pressedControl;
     const openingCause = this.#openingCause;
     const { routeHistoryWrite: arrival } = this.#store.getState();
-    if (this.activeSessionId !== sessionId) {
+    const { layout } = this.getState();
+    if (layout.views.length > 1 || this.activeSessionId !== sessionId) {
+      this.forgetSession(sessionId);
       return;
     }
     const hasScreenBefore = before !== undefined && routeSessionId(before) !== sessionId;
@@ -301,10 +456,12 @@ export class WindowStore {
     if (!hasScreenBefore) {
       target = openingCause === "address" ? "session-not-here" : "session";
       this.#setRoute(DEFAULT_ROUTE, "replace");
+      this.forgetSession(sessionId);
       this.#store.setState({ sessionsTrackList: "sessions" });
       lastOpenedSessionId = undefined;
     } else {
       this.#setRoute(before, arrival === "push" ? "back" : "replace");
+      this.forgetSession(sessionId);
       target = "session";
       // A screen that names no session keeps the one in hand, which must not be the gone one.
       const kept = this.#store.getState().lastOpenedSessionId;
@@ -469,10 +626,16 @@ export class WindowStore {
 
   /** Send a move through the leave guard; true when it committed now. */
   #moveTo(route: AppRoute, routeHistoryWrite: RouteHistoryWrite, move: RouteMove = {}): boolean {
-    return this.#leaveGuard.leave(route, () => {
-      this.#setRoute(route, routeHistoryWrite, move);
-      move.afterCommit?.();
-    });
+    if (this.#redirect?.(route, move)) return false;
+    return this.#leaveGuard.leave(
+      route,
+      () => {
+        if (this.#redirect?.(route, move)) return;
+        this.#setRoute(route, routeHistoryWrite, move);
+        move.afterCommit?.();
+      },
+      move.afterCancel,
+    );
   }
 
   /**
@@ -482,6 +645,7 @@ export class WindowStore {
   #setRoute(route: AppRoute, routeHistoryWrite: RouteHistoryWrite, move: RouteMove = {}): void {
     const {
       route: shown,
+      layout,
       routeWriteCount,
       lastOpenedSessionId,
       goneSessionRaise,
@@ -499,6 +663,7 @@ export class WindowStore {
       move.carriesGoneSessionRaise === true && goneSessionRaise?.standsAt === routeWriteCount;
     this.#store.setState({
       route,
+      layout: showRoute(layout, route),
       routeHistoryWrite,
       routeWriteCount: nextWriteCount,
       newSessionPicker: undefined,

@@ -44,6 +44,13 @@
   overflow: hidden;
 }
 
+.meridian-pane__subject {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--meridian-text-sm);
+  font-weight: 600;
+}
+
 .meridian-pane__crumbs {
   display: flex;
   gap: var(--meridian-space-1);

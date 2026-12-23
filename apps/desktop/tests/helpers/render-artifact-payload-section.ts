@@ -12,10 +12,10 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import { bridgeOnClock } from "./fixture/bridge.js";
-import type { ArtifactOperations } from "#renderer/features/inspector/artifacts/services/reads.js";
+import type { ArtifactOperations } from "#renderer/services/artifacts/list/reads.js";
 import { ArtifactPayloadSection } from "#renderer/features/inspector/artifacts/components/ArtifactPayloadSection.js";
 import { SESSION_ID } from "./artifact-list-readers.js";
-import { useArtifactList } from "#renderer/features/inspector/artifacts/hooks/useArtifactList.js";
+import { useArtifactList } from "#renderer/services/artifacts/hooks/useArtifactList.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 
@@ -94,7 +94,7 @@ function BoundArtifactPayloadSection({
   return createElement(
     "div",
     null,
-    ...rows.map((row) =>
+    ...rows.map(({ manifest: row }) =>
       createElement("p", { key: row.id, className: "meridian-artifact-row" }, row.id),
     ),
     createElement(

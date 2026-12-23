@@ -88,6 +88,8 @@ export const DiffRowView: React.MemoExoticComponent<
           {file && props.look === "review" && props.toggleFile ? (
             <DiffFileHeader
               file={file}
+              sessionId={props.review?.session.sessionId}
+              line={props.review?.target?.path === file.path ? props.review.target.line : undefined}
               folded={props.folded === true}
               toggle={() => props.toggleFile?.(file.path)}
             />

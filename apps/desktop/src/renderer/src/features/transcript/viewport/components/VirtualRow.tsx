@@ -6,6 +6,8 @@
 // "entry 4 001 of 3 950".
 
 import { memo, useCallback, useContext } from "react";
+import { FilesWritten } from "../../rows/FilesWritten.js";
+import { useFindMarks } from "../../find/hooks/useFindMarks.js";
 import { DimmedRowsContext } from "../dimmed-rows.js";
 
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
@@ -47,13 +49,15 @@ export const VirtualRow: React.MemoExoticComponent<(props: VirtualRowProps) => R
     // highlight inside it; `WindowedListRow` takes one ref, so both are composed here.
     const dimmed = useContext(DimmedRowsContext)?.has(props.row.key);
     const attachPreservedSelection = usePreservedRowSelection(props.row.key);
+    const markedRow = useFindMarks(props.row.key);
     const attachRow = props.attachRow;
     const attachRowElement = useCallback(
       (element: HTMLElement | null): void => {
+        markedRow.current = element;
         attachRow(element);
         attachPreservedSelection(element);
       },
-      [attachRow, attachPreservedSelection],
+      [attachRow, attachPreservedSelection, markedRow],
     );
 
     return (
@@ -76,6 +80,7 @@ export const VirtualRow: React.MemoExoticComponent<(props: VirtualRowProps) => R
           clock={props.clock}
         >
           <RowBody row={props.row} renderRow={props.renderRow} />
+          {props.rowIndex === props.totalRowCount - 1 && <FilesWritten />}
         </ErrorBoundary>
       </WindowedListRow>
     );

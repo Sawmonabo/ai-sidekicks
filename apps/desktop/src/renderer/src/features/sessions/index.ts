@@ -5,8 +5,11 @@
 
 export { SessionDestinationsProvider } from "./SessionDestinationsProvider.js";
 export { SessionList } from "./components/SessionList.js";
+export { SessionSearch } from "./search/SessionSearch.js";
+export { registerSessionSearch } from "./contributions/search.js";
 export { registerPaneLayoutCommands } from "./contributions/commands.js";
 export { registerSessionsScreen } from "./contributions/screens.js";
 export { useIsFocusInPane } from "./pane-layout/hooks/useIsFocusInPane.js";
 export { paneWindowWidthsPx } from "./pane-layout/widths.js";
 export { SessionScreen } from "./SessionScreen.js";
+export { DetachedPane } from "./pane-layout/components/DetachedPane.js";

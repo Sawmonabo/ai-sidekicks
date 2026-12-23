@@ -35,3 +35,11 @@
   color: var(--meridian-text);
   font-size: var(--meridian-text-xs);
 }
+
+.meridian-composer-attachments__text {
+  max-inline-size: 100%;
+  min-block-size: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

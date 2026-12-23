@@ -74,7 +74,7 @@ export function PaletteResultList(props: PaletteResultListProps): React.JSX.Elem
     <div
       ref={scrollerScrollbarRef}
       id={scrollerId}
-      className="command-palette__list meridian-focus-inset"
+      className="command-palette__list meridian-palette__list meridian-focus-inset"
       tabIndex={0}
       role="group"
       aria-label="Matching commands"
@@ -190,7 +190,7 @@ function renderTitle(title: string, matchedIndices: readonly number[] | undefine
       const text = title.slice(runStart, characterIndex);
       segments.push(
         runIsMatch ? (
-          <span className="command-palette__match" key={`${String(runStart)}-match`}>
+          <span className="meridian-palette__match" key={`${String(runStart)}-match`}>
             {text}
           </span>
         ) : (

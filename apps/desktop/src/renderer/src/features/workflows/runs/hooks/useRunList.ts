@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { WorkflowRunListRequest } from "@ai-sidekicks/contracts/workflow/run/list";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import type { PushDrivenRead, PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { createRunListRead, type WorkflowReadSources } from "../../reading.js";
@@ -10,7 +10,7 @@ import type { RunListAnswer, RunListAsk } from "../list-pages.js";
 export function useRunList(
   sources: WorkflowReadSources,
   filters: RunFilters,
-  sessionId?: SessionId,
+  scope?: Pick<WorkflowRunListRequest, "sessionId" | "workspaceId">,
 ): RunListHold {
   const [pagesAsked, setPagesAsked] = useState({ filters, pageCount: 1 });
   const pageCount = pagesAsked.filters === filters ? pagesAsked.pageCount : 1;
@@ -19,8 +19,8 @@ export function useRunList(
   const { read: listRead, state: listState } = useWindowTriggeredRead(
     sources.bridge.transportReconnect,
     sources,
-    sessionId,
-    () => createRunListRead(sources, () => listAskRef.current, sessionId),
+    scope?.sessionId ?? scope?.workspaceId,
+    () => createRunListRead(sources, () => listAskRef.current, scope),
   );
   useEffect(() => {
     if (listAskRef.current !== listAsk) {

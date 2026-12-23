@@ -70,6 +70,9 @@ export type Unsubscribe = () => void;
  */
 export type NavigationRequest = AppLinkTarget;
 
+/** Acts directed to the shared console by a menu, a pane close or an app quit. */
+export type WindowAction = "new" | "close" | "flush" | { readonly returnPane: string };
+
 /** Opaque reference to a file path; the renderer never sees the raw path, main dereferences it. */
 export type FilePathRef = string & { readonly __brand: "FilePathRef" };
 
@@ -576,7 +579,7 @@ export interface PreloadApi {
      * lasts until `session.attachment.add` has copied it, or the page that pasted it goes; empty
      * bytes are refused.
      */
-    savePastedImage(bytes: ArrayBuffer): Promise<FilePathRef>;
+    savePastedImage(bytes: ArrayBuffer, previous?: FilePathRef): Promise<FilePathRef>;
     /** Open a web address in the system browser; refused unless it is `http:` or `https:`. */
     openExternal(url: string): Promise<void>;
     /**
@@ -694,6 +697,13 @@ export interface PreloadApi {
      * closed while the ask crossed.
      */
     bringForward(windowId: string): Promise<void>;
+    /** Hit test visible session windows in front-to-back order and place a floating view. */
+    trackViewDrag(request: {
+      readonly candidates: readonly string[];
+      readonly moving?: string;
+      readonly gripX: number;
+      readonly gripY: number;
+    }): Promise<{ readonly windowId: string; readonly x: number } | null>;
     /**
      * Pastes the system clipboard into the focused field of an open window, as its Edit menu's
      * Paste does; nothing for a window that closed while the ask crossed.
@@ -714,6 +724,8 @@ export interface PreloadApi {
      * or a second launch.
      */
     subscribeToReopenRequest(handler: (windowId: string) => void): Unsubscribe;
+    /** A quit waits on the handler's promise before releasing the renderer. */
+    subscribeToWindowAction(handler: (action: WindowAction) => Promise<void>): Unsubscribe;
     /**
      * Main's ask to bring a session or a workflow run forward. A request that came before the
      * subscription, a link that launched the app among them, is the first delivery.
@@ -818,10 +830,12 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       setAppearance: () => stubThrow("window.setAppearance"),
       subscribeAppearance: () => stubThrow("window.subscribeAppearance"),
       setMinimumSize: () => stubThrow("window.setMinimumSize"),
+      trackViewDrag: () => stubThrow("window.trackViewDrag"),
       bringForward: () => stubThrow("window.bringForward"),
       paste: () => stubThrow("window.paste"),
       setDefaultSizes: () => stubThrow("window.setDefaultSizes"),
       endSafeStart: () => stubThrow("window.endSafeStart"),
+      subscribeToWindowAction: () => stubThrow("window.subscribeToWindowAction"),
       subscribeToReopenRequest: () => stubThrow("window.subscribeToReopenRequest"),
       subscribeToNavigationRequest: () => stubThrow("window.subscribeToNavigationRequest"),
     },

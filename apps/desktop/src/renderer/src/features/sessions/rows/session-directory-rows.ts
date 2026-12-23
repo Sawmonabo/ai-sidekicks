@@ -1,8 +1,10 @@
 import { placedPath } from "#renderer/lib/place.js";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
+import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import { isRetiredSession } from "./lifecycle.js";
 import { sessionRowDetail } from "./list-row.js";
 
 /**
@@ -21,7 +23,7 @@ export function sessionDirectoryRows(
   const rowsByProject = new Map<string, SessionListEntry[]>();
   for (const row of sessions) {
     const project = row.shape === "project" ? byId.get(row.projectId) : undefined;
-    if (row.state === "archived" || row.state === "closed" || project?.state === "archived") {
+    if (isRetiredSession(row) || project?.state === "archived") {
       archived.push(row);
     } else if (row.shape === "chat") {
       chats.push(row);
@@ -40,7 +42,10 @@ export function sessionDirectoryRows(
         const project = row.shape === "project" ? byId.get(row.projectId) : undefined;
         const path =
           project === undefined ? undefined : placedPath(project.folderPath, project.place);
-        return { row, rank: searchRank(row, path, needle) };
+        const matchesGroup =
+          project?.name.toLowerCase().includes(needle) ||
+          (row.shape === "project" && row.group?.name.toLowerCase().includes(needle));
+        return { row, rank: matchesGroup ? 0 : searchRank(row, path, needle) };
       })
       .filter(({ rank }) => rank !== Infinity)
       .sort((left, right) => left.rank - right.rank || comparePins(left.row, right.row))
@@ -49,11 +54,16 @@ export function sessionDirectoryRows(
   const listed = projects
     .filter((project) => project.state !== "archived")
     .map((project): ListedProject => {
-      const groups = new Map<string, { name: string; rows: SessionListEntry[] }>();
+      const groups = new Map<SessionGroupId, ListedGroup>();
       const loose: SessionListEntry[] = [];
       for (const row of rowsByProject.get(project.projectId) ?? []) {
         if (row.shape === "project" && row.group !== undefined) {
-          const group = groups.get(row.group.groupId) ?? { name: row.group.name, rows: [] };
+          const group: ListedGroup = groups.get(row.group.groupId) ?? {
+            name: row.group.name,
+            rows: [],
+            count: 0,
+          };
+          group.count += 1;
           group.rows.push(row);
           groups.set(row.group.groupId, group);
         } else {
@@ -77,11 +87,14 @@ export function sessionDirectoryRows(
 /** A project, including groups above the sessions that belong directly to it. */
 interface ListedProject {
   readonly project: ProjectListEntry;
-  readonly groups: ReadonlyMap<
-    string,
-    { readonly name: string; readonly rows: SessionListEntry[] }
-  >;
+  readonly groups: ReadonlyMap<SessionGroupId, ListedGroup>;
   readonly rows: readonly SessionListEntry[];
+}
+
+interface ListedGroup {
+  readonly name: string;
+  rows: SessionListEntry[];
+  count: number;
 }
 
 /** A search keeps the headers and the daemon's totals while filtering and ranking their rows. */

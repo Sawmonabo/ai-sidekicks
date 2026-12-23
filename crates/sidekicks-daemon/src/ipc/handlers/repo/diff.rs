@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
-use sidekicks_contracts::git::hosting::GitSessionRequest;
 use sidekicks_contracts::git::local::{
-    DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, GitDiffSummaryResponse,
-    WorkflowRunSnapshotPoint,
+    DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, GitDiffSummaryRequest,
+    GitDiffSummaryResponse, WorkflowRunSnapshotPoint,
 };
 use sidekicks_contracts::git::methods::{GitDiffRead, GitDiffSummary};
 use sidekicks_contracts::git::shared::HostingAddress;
@@ -129,15 +128,10 @@ pub(crate) fn register_git_diff(
         },
     )?;
     builder.register::<GitDiffSummary, _>(
-        move |request: GitSessionRequest, context: HandlerContext| {
+        move |request: GitDiffSummaryRequest, context: HandlerContext| {
             let review = Arc::clone(&service);
-            async move {
-                read(context, WORKING_FOLDER_FAILURE, || {
-                    review.summary(request.session_id)
-                })
-                .await
-            }
-            .boxed()
+            async move { read(context, WORKING_FOLDER_FAILURE, || review.summary(request)).await }
+                .boxed()
         },
     )
 }
@@ -195,13 +189,17 @@ impl Review {
         })
     }
 
-    async fn summary(&self, session_id: SessionId) -> Result<GitDiffSummaryResponse, ReviewError> {
-        let project = self.project(session_id).await?;
+    async fn summary(
+        &self,
+        request: GitDiffSummaryRequest,
+    ) -> Result<GitDiffSummaryResponse, ReviewError> {
+        let project = self.project(request.session_id).await?;
         Ok(read_summary(
             &self.git,
             project.place.as_ref(),
             &project.root,
             project.capture,
+            request.include_paths,
         )
         .await?)
     }

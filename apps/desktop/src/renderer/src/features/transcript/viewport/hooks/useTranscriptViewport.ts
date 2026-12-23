@@ -16,6 +16,8 @@ import {
 } from "react";
 
 import { useDirectlyPlacedVirtualizer } from "#renderer/hooks/useDirectlyPlacedVirtualizer.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import type { ReadingPlace } from "./useReadingPlace.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useStopObservingRemovedItems } from "#renderer/hooks/useStopObservingRemovedItems.js";
@@ -212,6 +214,7 @@ export interface UseTranscriptViewportOptions extends ViewportConditions {
  */
 export function useTranscriptViewport(
   options: UseTranscriptViewportOptions,
+  place?: ReadingPlace,
 ): TranscriptViewportBinding {
   const {
     clock,
@@ -271,11 +274,24 @@ export function useTranscriptViewport(
   // row work here, so this relies on the render never being thrown away, which holds while no
   // transition or deferred value reaches the feed: a second render of the same rows and link
   // runs nothing.
+  const restoredPoint =
+    place?.saved && landingRowKey
+      ? {
+          rowKey: landingRowKey,
+          offsetWithinViewportPx: place.saved.offset,
+        }
+      : saved;
   const savedRow =
-    saved !== undefined && rows.some((row) => row.key === saved.rowKey) ? saved : undefined;
+    restoredPoint && rows.some((row) => row.key === restoredPoint.rowKey)
+      ? restoredPoint
+      : undefined;
   controller.reconcile(
     { rows, isChangingRow },
-    { landingRowKey: savedRow?.rowKey ?? landingRowKey, readBack: messageReadBack },
+    {
+      landingRowKey: savedRow?.rowKey ?? landingRowKey,
+      readBack: messageReadBack,
+      isRestoring: savedRow !== undefined,
+    },
   );
   useLayoutEffect(
     () => () => {
@@ -341,6 +357,28 @@ export function useTranscriptViewport(
   // identity the rest because the veto is raised and dropped inside one synchronous write. It
   // cannot spin: a residual whose blocker still stands answers `undefined`.
   const readingMode = snapshot.reading.mode;
+  const currentPlace = useLatestRef(place);
+  useLayoutEffect(() => {
+    const save = (): void => {
+      const target = currentPlace.current;
+      if (!target || controller.isDisposed || !controller.landing.hasSettled) return;
+      // Do not replace a kept point with the tail while its history page is still coming.
+      if (target.saved && restored.current !== controller) return;
+      target.keep(controller.anchor.state);
+    };
+    const release = pendingSaves.register(save);
+    const afterScroll = (event: Event): void => {
+      if (event.target === scrollContainerRef.current) save();
+    };
+    ownerWindow.document.addEventListener("scrollend", afterScroll, true);
+    ownerWindow.addEventListener("pagehide", save);
+    return () => {
+      save();
+      release();
+      ownerWindow.document.removeEventListener("scrollend", afterScroll, true);
+      ownerWindow.removeEventListener("pagehide", save);
+    };
+  }, [controller, currentPlace, ownerWindow]);
   const lastPrune = snapshot.lastPrune;
   useEffect(() => {
     if (controller.isDisposed) {
@@ -362,7 +400,7 @@ export function useTranscriptViewport(
     if (
       savedRow !== undefined &&
       restored.current !== controller &&
-      !controller.landing.isPending &&
+      controller.landing.hasSettled &&
       controller.rowStartPx(savedRow.rowKey) !== undefined
     ) {
       restored.current = controller;

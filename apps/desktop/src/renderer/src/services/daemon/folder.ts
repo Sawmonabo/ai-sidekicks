@@ -1,5 +1,6 @@
 import type { ProjectId, ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { ExecutionMode, RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
+import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import type { PickedFolder } from "#shared/preload-api.js";
@@ -20,6 +21,7 @@ export type ProjectFolder = Pick<
 export interface ProjectDestination {
   readonly projectId: ProjectId;
   readonly name: string;
+  readonly groupId?: SessionGroupId;
   readonly executionMode?: ExecutionMode;
 }
 

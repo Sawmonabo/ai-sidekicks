@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::IndexRowKind;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::helper_mode::input_watch::run_until_input_ends;
@@ -22,8 +23,8 @@ use crate::search::index::rows::IndexRowReader;
 /// The argument the daemon's own program is started with to run the search index's build.
 pub const SEARCH_INDEX_BUILD_MODE: &str = "index";
 
-// The build's statements: each kind's highest rowid and its rows in a rowid range.
-const BUILD_STATEMENT_CAPACITY: usize = 2 * IndexRowKind::VARIANTS.len();
+// Each kind's highest rowid and its rows in a rowid range, plus the continuation reader.
+const BUILD_STATEMENT_CAPACITY: usize = 2 * IndexRowKind::VARIANTS.len() + 1;
 
 /// Why the `index` mode's build failed.
 #[derive(Debug, thiserror::Error)]
@@ -49,13 +50,14 @@ enum SearchIndexBuildModeError {
 /// and in place, 1 with why on standard error when the build fails, and 1 as soon as standard input
 /// ends, the build's thread ending with the process. Runs before the daemon's runtime, log or
 /// allocator timer would start.
-pub fn run_search_index_build() -> ExitCode {
-    run_until_input_ends(|| build_from_arguments(env::args_os().skip(2)))
+pub fn run_search_index_build(find_descriptor: ProviderDescriptorLookup) -> ExitCode {
+    run_until_input_ends(move || build_from_arguments(env::args_os().skip(2), &find_descriptor))
 }
 
 // Builds the index from the database the arguments name, closing the database after.
 fn build_from_arguments(
     mut arguments: impl Iterator<Item = OsString>,
+    find_descriptor: &ProviderDescriptorLookup,
 ) -> Result<(), SearchIndexBuildModeError> {
     let (Some(database_path), Some(index_folder), Some(last_outbox_id)) =
         (arguments.next(), arguments.next(), arguments.next())
@@ -69,7 +71,7 @@ fn build_from_arguments(
     let reader = open_database_reader(&PathBuf::from(database_path), BUILD_STATEMENT_CAPACITY)?;
     let built = build_search_index(
         &PathBuf::from(index_folder),
-        &IndexRowReader::new(&reader),
+        &IndexRowReader::new(&reader, Some(find_descriptor)),
         last_outbox_id,
     );
     let closed = reader.close().map_err(|(_, close_failure)| close_failure);

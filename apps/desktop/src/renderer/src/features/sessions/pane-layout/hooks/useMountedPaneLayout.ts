@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 
 import type { PaneLayoutActs } from "../acts.js";
@@ -11,5 +12,9 @@ export function useMountedPaneLayout(
   mountedLayouts: MountedPaneLayouts = mountedPaneLayouts,
 ): void {
   const ownerDocument = useOwnerWindow().document;
-  useEffect(() => mountedLayouts.adopt(acts, ownerDocument), [acts, mountedLayouts, ownerDocument]);
+  const { isFocused } = useSessionViews();
+  useEffect(
+    () => (isFocused ? mountedLayouts.adopt(acts, ownerDocument) : undefined),
+    [isFocused, acts, mountedLayouts, ownerDocument],
+  );
 }

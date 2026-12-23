@@ -8,6 +8,7 @@
 import { useEffect, useState } from "react";
 
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { type UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
@@ -119,6 +120,11 @@ export function usePaneLayoutPersistence(options: PaneLayoutPersistenceOptions):
         placedDuringRead.terminalPlace ||= state.terminalPlace !== placedBefore.terminalPlace;
         placedBefore = state;
       });
+      await pendingSaves.beforeLayoutRead(sessionId);
+      if (superseded) {
+        watchActsDuringRead();
+        return;
+      }
       const readOutcome = await uiStateStore.readOutcome(sessionId, PANE_LAYOUT_RECORD_KEY);
       watchActsDuringRead();
       if (superseded) {

@@ -689,14 +689,14 @@ interface SessionFileSearchResponse {
   searchedFileCount: number;
 }
 
-// TranscriptSearch — transcript.search. The same search over one session's own rows, answering the
-// session's find box, a page at a time. Hits come newest first, and `beforeCursor` continues from
-// the previous page's `nextCursor`. `matchCount` counts the whole session, so the box's `N of M`
-// speaks for all of it, and the box loads the history a hit sits in only when the person steps to
-// it.
+// TranscriptSearch — transcript.search. Count matching rows strictly between the cursors,
+// covering the whole session when both are absent. Continue from nextCursor as afterCursor
+// for oldest first or beforeCursor for newest first. Reversed or equal bounds are refused.
 interface TranscriptSearchRequest {
   sessionId: SessionId;
   query: string;
+  order: "newestFirst" | "oldestFirst";
+  afterCursor?: EventCursor;
   beforeCursor?: EventCursor;
   limit?: number; // at most TRANSCRIPT_READ_LIMIT_MAX (transcript-payloads.md §Plan-010)
 }
@@ -879,7 +879,7 @@ The console's `session.*` operations beyond the [Plan-005](../../plans/005-local
 
 `session.goal.update` and `session.goal.clear` are registered in orchestration-payloads.md §Plan-013's method registry, where the goal's delivery contract lives, and are listed here only so the console's session surface reads whole in one place.
 
-**Every search read goes over one index.** The palette's search box and a session's own find box are answered by ONE daemon search over session titles, message text, tool calls, session group names and tags, so the find box counts tool rows through it: `session.search`, the cross-session form, returns hits grouped by session, each hit carrying its own message anchor, in the index's own ranked order with no cap; `transcript.search`, the single-session form, pages that session's hits newest first and counts every match in the session, so the find box counts the whole session and loads the history a hit sits in only when the person steps to it. Both shapes are in the §Plan-001 block above. `transcript.search` sits in the `transcript` namespace with the session's other row reads and is registered in [§Transcript Method-Name Registry](./transcript-payloads.md#transcript-method-name-registry). The renderer walks no rows it does not hold, which is the whole reason the read is daemon-side. The index behind both is the daemon's own full-text index on Tantivy over session titles, message text, tool calls, session group names and tags, fed from the daemon's SQLite database through an outbox ([ADR-041](../../decisions/041-session-search-on-tantivy.md), [Session Search Index Tables §Session Search Index](../schemas/local-sqlite-session-search-tables.md#session-search-index)).
+**Every search read goes over one index.** The palette's search box and a session's own find box are answered by ONE daemon search over session titles, message text, tool calls, session group names and tags, so the find box counts tool rows through it: `session.search`, the cross-session form, returns hits grouped by session, each hit carrying its own message anchor, in the index's own ranked order with no cap; `transcript.search`, the single-session form, pages that session's hits in either direction and counts matching rows inside the requested bounds, so the find box counts the whole session and loads the history a hit sits in only when the person steps to it. Both shapes are in the §Plan-001 block above. `transcript.search` sits in the `transcript` namespace with the session's other row reads and is registered in [§Transcript Method-Name Registry](./transcript-payloads.md#transcript-method-name-registry). The renderer walks no rows it does not hold, which is the whole reason the read is daemon-side. The index behind both is the daemon's own full-text index on Tantivy over session titles, message text, tool calls, session group names and tags, fed from the daemon's SQLite database through an outbox ([ADR-041](../../decisions/041-session-search-on-tantivy.md), [Session Search Index Tables §Session Search Index](../schemas/local-sqlite-session-search-tables.md#session-search-index)).
 
 **A session's address mints no read.** The addresses another session writes to when it messages this one ride `SessionRecord` above as `addresses`, one `{place?, address}` per place where Claude Code is installed, the session's own place first, because the one surface that shows it — the inspector's `Copy address` — already reads that record, and a second verb would be a second source for one fact. Each is an inbox the daemon holds for the session, present for the session's whole life. The two operations two sessions actually talk through are tools the daemon serves to the providers and are registered in orchestration-payloads.md §Plan-013's registry note, not here.
 

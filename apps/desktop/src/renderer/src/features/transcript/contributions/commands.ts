@@ -2,6 +2,7 @@
 // transcript is mounted when one is pressed. They are contributed at composition so they and
 // their chords exist from the first frame. A closed transcript takes no press.
 
+import { performTerminalFind } from "#renderer/registries/commands/terminal.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -11,7 +12,10 @@ import {
   type TranscriptActs,
   type MountedTranscript,
 } from "#renderer/registries/transcript/registry.js";
-import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
+import {
+  WHEN_FIND_FOCUSED,
+  WHEN_SESSION_ACTIVE,
+} from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { TRANSCRIPT_KEY_BINDINGS } from "./keybindings.js";
 import { TRANSCRIPT_OWNER } from "./screens.js";
 
@@ -36,6 +40,7 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.find",
       title: "Find in this session",
+      description: "Finds text in the conversation or the focused terminal.",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       keywords: ["search", "grep"],
@@ -44,18 +49,36 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.findNext",
       title: "Next match",
+      description: "Moves to the next match in the open find box.",
       name: "Find next match",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       run: acts.stepFindNext,
     },
     {
+      id: "transcript.findNextInBox",
+      title: "Next match in Find",
+      description: "Moves forward while typing in the find box.",
+      group: TRANSCRIPT_COMMAND_GROUP,
+      when: WHEN_FIND_FOCUSED,
+      run: acts.stepFindNext,
+    },
+    {
       id: "transcript.findPrevious",
       title: "Previous match",
+      description: "Moves to the previous match in the open find box.",
       name: "Find previous match",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       run: acts.stepFindPrevious,
+    },
+    {
+      id: "transcript.closeFind",
+      title: "Close find",
+      description: "Closes the find box and clears its marks.",
+      group: TRANSCRIPT_COMMAND_GROUP,
+      when: WHEN_SESSION_ACTIVE,
+      run: acts.closeFind,
     },
     {
       id: "transcript.scrollToTail",
@@ -99,6 +122,14 @@ export function registerTranscriptCommands(
     owner: TRANSCRIPT_OWNER,
     commands: createTranscriptCommands(
       forwardActs((act) => {
+        if (
+          (act === "openFind" ||
+            act === "closeFind" ||
+            act === "stepFindNext" ||
+            act === "stepFindPrevious") &&
+          performTerminalFind(act)
+        )
+          return;
         transcript.perform(act, readCommandWindow());
       }),
     ),

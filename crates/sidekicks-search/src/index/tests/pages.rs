@@ -127,7 +127,7 @@ fn other_rows() -> Vec<IndexRow> {
 
 // The row at `ROW_KEY` as its documents, its pages in order.
 fn long_row(pages: &[&str]) -> Vec<LongRowDocument> {
-    let mut long_row = LongRowDocuments::new(ROW_KEY, IndexRowKind::Event, SESSION);
+    let mut long_row = LongRowDocuments::new(ROW_KEY, IndexRowKind::Event, SESSION, false);
     let mut documents = Vec::new();
     for page in pages {
         long_row.add_page(page, &mut |document| documents.push(document));
