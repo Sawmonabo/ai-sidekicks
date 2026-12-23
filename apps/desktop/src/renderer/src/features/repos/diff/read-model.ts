@@ -49,6 +49,8 @@ export function diffModelFromRead(
   const comparedStates: ComparedStates = { baseRef: response.base, headRef: response.head };
   return {
     ...comparedStates,
+    headCommitId: response.headCommitId,
+    requestUrl: response.requestUrl,
     baseCommitId: response.baseCommitId,
     commits: response.commits,
     files: response.files.map((file) => ({

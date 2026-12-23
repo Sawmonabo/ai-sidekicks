@@ -19,7 +19,7 @@ mod position;
 mod review;
 
 pub(super) use discussions::{reply, resolve};
-pub(super) use review::submit;
+pub(super) use review::{reconcile, submit};
 
 const HEAD_CHANGED: &str = "The merge request moved on. Reload the diff.";
 
@@ -38,7 +38,8 @@ pub(super) struct MergeRequest {
     pub(super) target_branch: String,
     author: User,
     description: Option<String>,
-    web_url: HostingAddress,
+    /// The request address returned with the head and base.
+    pub(super) web_url: HostingAddress,
     sha: GitObjectId,
     /// GitLab fills these in when its diff is ready.
     pub(super) diff_refs: Option<DiffRefs>,
@@ -108,7 +109,7 @@ pub(super) async fn details(
         )?;
         let mut detail = ChangeRequestDetail {
             number: summary.number,
-            url: Some(request.web_url),
+            url: request.web_url,
             state: summary.state,
             is_draft: summary.is_draft,
             mergeable: summary.mergeable,

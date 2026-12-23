@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::free_form_string::FilesystemPath;
+use crate::git::shared::HostingAddress;
 use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -104,6 +105,14 @@ review_note_comparison! {
     pub struct CommittedReviewNoteComparison {
         /// The head commit.
         pub head_commit_id: GitObjectId,
+        /// The hosting address the displayed request was read from.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "HostingAddress")]
+        pub request_url: Option<HostingAddress>,
     }
 }
 
@@ -289,7 +298,7 @@ methods! {
             mutating: true,
             params: SessionReviewNoteUpdateRequest,
             result: SessionReviewNoteResponse,
-            refusals: [SessionNotFound, SessionReviewNoteNotFound],
+            refusals: [SessionNotFound, SessionReviewNoteNotFound, GitActionUnavailable],
         },
         /// Discards held notes.
         SessionReviewNoteDelete = mutation "session.reviewNote.delete" {

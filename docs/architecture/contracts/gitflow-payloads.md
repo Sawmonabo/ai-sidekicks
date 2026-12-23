@@ -65,6 +65,8 @@ type GitDiffReadRequest =
 interface GitDiffReadResponse {
   head: string;
   base: string;
+  headCommitId?: string; // the full branch or request tip, even while viewing one commit
+  requestUrl?: string; // the exact request that supplied the commits, on changeRequest
   baseCommitId?: string; // merge base or first parent used in the branch or request comparison
   files: Array<{
     path: string;
@@ -210,6 +212,7 @@ interface ChangeRequestSummary {
   reviewDecision?: "approved" | "changesRequested" | "reviewRequired";
 }
 interface ChangeRequestDetail extends ChangeRequestSummary {
+  url: string; // the hosting address binds review actions to this request
   headCommitId: string;
   author: string;
   viewerIsAuthor: boolean;
@@ -260,6 +263,7 @@ interface GitLabelListResponse {
 interface GitReviewSubmitRequest {
   sessionId: SessionId;
   changeRequestNumber: number;
+  requestUrl: string;
   headCommitId: string; // refuse if the request has advanced since the reader viewed it
   verdict: "comment" | "approve" | "requestChanges";
   body?: string;
@@ -276,6 +280,7 @@ interface GitReviewSubmitResponse {
 interface GitReviewThreadResolveRequest {
   sessionId: SessionId;
   changeRequestNumber: number;
+  requestUrl: string;
   threadId: string;
 }
 interface GitReviewThreadResolveResponse {
@@ -285,6 +290,7 @@ interface GitReviewThreadResolveResponse {
 interface GitReviewThreadReplyRequest {
   sessionId: SessionId;
   changeRequestNumber: number;
+  requestUrl: string;
   threadId: string;
   body: string;
 }
@@ -298,6 +304,7 @@ interface GitReviewThreadReplyResponse {
 interface GitCheckLogReadRequest {
   sessionId: SessionId;
   changeRequestNumber: number;
+  requestUrl: string;
   checkId: string;
 }
 interface GitCheckLogReadResponse {
@@ -339,6 +346,7 @@ interface ReviewNoteComparison {
   headCommitId?: string; // exactly one of headCommitId and workingTreeBlobId
   workingTreeBlobId?: string;
   requestNumber?: number;
+  requestUrl?: string; // accompanies the number on a request comparison
 }
 interface ReviewNote {
   noteId: string;

@@ -24,7 +24,7 @@ mod checks;
 mod review;
 
 pub(super) use checks::check_log;
-pub(super) use review::{reply, resolve, submit};
+pub(super) use review::{reconcile, reply, resolve, submit};
 
 const COMMENTS: &str = "id author { login } body createdAt";
 const THREADS: &str = "id path line diffSide isResolved isOutdated";
@@ -338,7 +338,7 @@ impl PullRequest {
         let summary = self.summary()?;
         Ok(ChangeRequestDetail {
             number: summary.number,
-            url: summary.url,
+            url: summary.url.ok_or(HostingError::Refused)?,
             state: summary.state,
             is_draft: summary.is_draft,
             mergeable: summary.mergeable,

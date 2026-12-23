@@ -1,4 +1,7 @@
-import type { ChangeRequestDetail } from "@ai-sidekicks/contracts/git/hosting";
+import type {
+  ChangeRequestDetail,
+  GitReviewSubmitRequest,
+} from "@ai-sidekicks/contracts/git/hosting";
 import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
 import type { ReviewNote, ReviewNoteSide } from "@ai-sidekicks/contracts/review-note";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -30,13 +33,27 @@ export interface HostedReview extends ReviewSession {
   readonly request: ChangeRequestDetail;
 }
 
+/** The request and tip the reviewer saw when the form opened. */
+export type ReviewTarget = Pick<
+  GitReviewSubmitRequest,
+  "changeRequestNumber" | "requestUrl" | "headCommitId"
+>;
+
 /** The facts at an editable checkout diff. Workflow and conversation comparisons omit these. */
 export interface ReviewAnnotations {
   readonly session: ReviewSession;
   readonly hosted: HostedReview | undefined;
   readonly comparison: CheckoutComparison;
   readonly notes: readonly ReviewNote[];
+  readonly filePath: string | undefined;
   readonly target: ReviewLine | undefined;
+}
+
+/** Reopen the full range even if a force push removed the selected commit. */
+export function selectAllCommits(comparison: CheckoutComparison): CheckoutComparison {
+  if (comparison.scope === "changes" || comparison.commitId === undefined) return comparison;
+  const { commitId: _selected, ...whole } = comparison;
+  return whole;
 }
 
 /** A removed line on a rename is part of the old file. */

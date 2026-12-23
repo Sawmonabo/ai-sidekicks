@@ -7,10 +7,16 @@ import type {
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestWords } from "#renderer/lib/change-request.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
-import { noteLocation, type HostedReview, type ReviewSession } from "../review.js";
+import {
+  noteLocation,
+  type HostedReview,
+  type ReviewSession,
+  type ReviewTarget,
+} from "../review.js";
 import { HostingLink } from "./HostingLink.js";
 
 const VERDICTS = [
@@ -86,31 +92,37 @@ export function ReviewSend({
   kind,
   posted,
   enabled,
-  headCommitId,
+  target,
 }: {
   readonly review: HostedReview;
   readonly notes: readonly ReviewNote[];
   readonly kind: GitHostKind | undefined;
   readonly posted: () => void;
   readonly enabled: boolean;
-  readonly headCommitId: HostedReview["request"]["headCommitId"];
+  readonly target: ReviewTarget;
 }): React.JSX.Element {
   const { bridge, request, sessionId } = review;
   const words = requestWords(kind);
-  const [verdict, setVerdict] = useState<ReviewSubmitVerdict>("comment");
+  // Keep the review text through a reload. A verdict belongs to the reviewed tip alone.
+  const { value: verdict, publish: setVerdict } = useSubjectScopedState<ReviewSubmitVerdict>(
+    review.session,
+    target.headCommitId,
+    () => "comment",
+  );
   const [summary, setSummary] = useState("");
   const [result, setResult] = useState<{
     readonly response: GitReviewSubmitResponse;
     readonly locations: ReadonlyMap<string, string>;
   }>();
-  const { pending, reading, run } = useReviewAct(bridge, String(request.number));
+  const { pending, reading, run } = useReviewAct(bridge, target.requestUrl);
   const selfApproval = request.viewerIsAuthor && verdict === "approve";
   const hasNotes = notes.some(
     (note) =>
       !note.stranded &&
       "headCommitId" in note.comparison &&
       (note.comparison.requestNumber === undefined ||
-        note.comparison.requestNumber === request.number),
+        (note.comparison.requestNumber === target.changeRequestNumber &&
+          note.comparison.requestUrl === target.requestUrl)),
   );
   const canPost =
     enabled &&
@@ -171,8 +183,7 @@ export function ReviewSend({
               () =>
                 callDaemon(bridge, "git.review.submit", {
                   sessionId,
-                  changeRequestNumber: request.number,
-                  headCommitId,
+                  ...target,
                   verdict,
                   ...(summary.trim() ? { body: summary } : {}),
                 }),

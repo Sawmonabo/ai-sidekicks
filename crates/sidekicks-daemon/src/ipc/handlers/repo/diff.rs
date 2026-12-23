@@ -13,6 +13,7 @@ use sidekicks_contracts::git::local::{
     WorkflowRunSnapshotPoint,
 };
 use sidekicks_contracts::git::methods::{GitDiffRead, GitDiffSummary};
+use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -69,6 +70,8 @@ struct Project<'a> {
 
 struct Comparison {
     head: String,
+    head_commit_id: Option<GitObjectId>,
+    request_url: Option<HostingAddress>,
     base: String,
     base_commit_id: Option<GitObjectId>,
     commits: Option<Vec<DiffCommit>>,
@@ -223,6 +226,8 @@ impl Review {
         let place = project.place.as_ref();
         let Comparison {
             head,
+            head_commit_id,
+            request_url,
             base,
             base_commit_id,
             commits,
@@ -233,6 +238,8 @@ impl Review {
                 offer_paths(&self.git, place, root, &mut changes.files).await?;
                 Comparison {
                     head: "Working folder".to_owned(),
+                    head_commit_id: None,
+                    request_url: None,
                     base: changes.base,
                     base_commit_id: None,
                     commits: None,
@@ -317,6 +324,8 @@ impl Review {
             .await?;
         Ok(GitDiffReadResponse {
             head: label(head)?,
+            head_commit_id,
+            request_url,
             base: label(base)?,
             base_commit_id,
             files,
@@ -340,6 +349,8 @@ impl Review {
             .await?;
         Ok(Comparison {
             head: pair.head.name,
+            head_commit_id: Some(pair.head.commit),
+            request_url: pair.request_url,
             base: pair.base.name,
             base_commit_id: Some(comparison.base_commit_id),
             commits: Some(commits),
@@ -398,6 +409,8 @@ impl Review {
             .collect::<Result<_, _>>()?;
         Ok(GitDiffReadResponse {
             head: point_name(to),
+            head_commit_id: None,
+            request_url: None,
             base: point_name(from),
             base_commit_id: None,
             files,

@@ -8,6 +8,9 @@ use sidekicks_contracts::git::hosting::{
     GitReviewThreadResolveRequest, ReviewThread, ReviewThreadComment, ReviewThreadState,
 };
 use sidekicks_contracts::git::shared::{HostHandle, HostingAddress};
+use sidekicks_contracts::review_note::{
+    ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteSide,
+};
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -61,6 +64,36 @@ pub(super) async fn threads(
         .filter(|discussion| !discussion.individual_note)
         .filter_map(|discussion| discussion.into_thread(refs).transpose())
         .collect()
+}
+
+/// A vanished draft alone cannot confirm an interrupted write. Match each note to a distinct
+/// discussion opened by this account since the draft was written.
+pub(super) async fn confirm_posts(
+    host: &GitHosting<'_>,
+    path: &str,
+    author: u64,
+    notes: &[ReviewNote],
+    uncertain: &[ReviewNoteId],
+) -> Result<(), HostingError> {
+    let discussions: Vec<Discussion> = host.api_pages(&format!("{path}/discussions")).await?;
+    let mut posts: Vec<_> = discussions
+        .into_iter()
+        .filter_map(|discussion| discussion.notes.into_iter().next())
+        .filter(|post| !post.system && post.author.id == author)
+        .collect();
+    for id in uncertain {
+        let held = notes
+            .iter()
+            .find(|note| note.note_id == *id)
+            .ok_or(HostingError::Refused)?;
+        let Some(index) = posts.iter().position(|post| post.matches_draft(held)) else {
+            return Err(HostingError::Host(
+                "Couldn't verify a published comment. Your draft is still held. Check GitLab before retrying.".into()
+            ));
+        };
+        posts.swap_remove(index);
+    }
+    Ok(())
 }
 
 /// Adds a reply under the selected merge request, returning GitLab's refusal on failure.
@@ -171,6 +204,27 @@ impl Discussion {
 }
 
 impl Note {
+    fn matches_draft(&self, note: &ReviewNote) -> bool {
+        let (Some(position), ReviewNoteComparison::Committed(comparison)) =
+            (&self.position, &note.comparison)
+        else {
+            return false;
+        };
+        let line = match note.side {
+            ReviewNoteSide::Added => position.new_line,
+            ReviewNoteSide::Removed => position.old_line,
+        };
+        self.body == note.body.as_str()
+            && position.refs.head_sha == comparison.head_commit_id
+            && position.new_path.as_ref() == Some(&note.path)
+            && line == Some(note.line)
+            && WireInstant::try_from(self.created_at.clone())
+                .ok()
+                .and_then(|created| created.timestamp())
+                .zip(note.updated_at.timestamp())
+                .is_some_and(|(created, written)| created >= written)
+    }
+
     fn into_comment(self) -> Result<ReviewThreadComment, HostingError> {
         Ok(ReviewThreadComment {
             comment_id: handle(self.id),

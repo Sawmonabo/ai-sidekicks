@@ -7,6 +7,7 @@ import type {
   DiffFile as WireDiffFile,
   DiffCommit,
   DiffFileUnreadableReason,
+  GitDiffReadResponse,
 } from "@ai-sidekicks/contracts/git/local";
 
 import type { FilePathRef } from "#shared/preload-api.js";
@@ -121,7 +122,9 @@ export interface DiffFile {
 
 /** A whole diff, as the pane and the inline card render it. */
 export interface DiffModel {
-  /** Wire-verbatim compared states. */
+  /** The reviewed tip and address stay with the patch through host updates. */
+  readonly headCommitId?: GitDiffReadResponse["headCommitId"];
+  readonly requestUrl?: GitDiffReadResponse["requestUrl"];
   readonly baseCommitId?: DiffCommit["commitId"] | undefined;
   readonly commits?: readonly DiffCommit[] | undefined;
   readonly baseRef: string;

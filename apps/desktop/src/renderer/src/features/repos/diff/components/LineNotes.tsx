@@ -104,7 +104,7 @@ export function LineNotes({
             threads?.map((thread) => (
               <ReviewThreadCard
                 review={hosted}
-                key={thread.threadId}
+                key={JSON.stringify([hosted.request.url, thread.threadId])}
                 thread={thread}
                 selected={target?.threadId === thread.threadId}
               />

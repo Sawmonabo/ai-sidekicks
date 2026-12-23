@@ -12,7 +12,7 @@ use sidekicks_contracts::git::hosting::{
     GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
     ResolvedThreadState,
 };
-use sidekicks_contracts::git::shared::ChangeRequestNumber;
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::ReviewNote;
@@ -33,8 +33,10 @@ mod api;
 mod github;
 mod gitlab;
 mod log;
+mod publication;
 mod requests;
 
+pub use publication::{HostDraft, ReviewJournal};
 pub use requests::SummaryCache;
 
 /// Why the hosting operation could not be completed.
@@ -43,6 +45,9 @@ pub enum HostingError {
     /// The repository could not be read.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// Draft identities could not be recorded before publication.
+    #[error("Could not save the review's pending drafts")]
+    Journal(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The host table could not be reached.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
@@ -401,13 +406,17 @@ impl<'repo> GitHosting<'repo> {
     }
 
     /// Rejects a write or log read that no longer belongs to the active branch.
-    pub async fn require_request(&self, number: ChangeRequestNumber) -> Result<(), HostingError> {
+    pub async fn require_request(
+        &self,
+        number: ChangeRequestNumber,
+        url: &HostingAddress,
+    ) -> Result<(), HostingError> {
         let branch = self.branch().await?.ok_or(HostingError::NotAvailable)?;
         if self
             .summaries(&branch)
             .await?
             .iter()
-            .any(|row| row.number == number)
+            .any(|row| row.number == number && row.url.as_ref() == Some(url))
         {
             Ok(())
         } else {
@@ -440,10 +449,14 @@ impl<'repo> GitHosting<'repo> {
         &self,
         request: &GitReviewSubmitRequest,
         notes: &[ReviewNote],
+        journal: &impl ReviewJournal,
     ) -> Result<GitReviewSubmitResponse, HostingError> {
+        if !journal.pending().is_empty() {
+            return publication::reconcile(self, request, notes, journal).await;
+        }
         match self.kind {
-            GitHostKind::Github => github::submit(self, request, notes).await,
-            GitHostKind::Gitlab => gitlab::submit(self, request, notes).await,
+            GitHostKind::Github => github::submit(self, request, notes, journal).await,
+            GitHostKind::Gitlab => gitlab::submit(self, request, notes, journal).await,
         }
     }
 
@@ -505,12 +518,13 @@ impl<'repo> GitHosting<'repo> {
                         "--repo",
                         &self.repository,
                         "--json",
-                        "headRefName,headRefOid,baseRefName,baseRefOid",
+                        "headRefName,headRefOid,baseRefName,baseRefOid,url",
                     ],
                 )
                 .await?;
                 let request: PullRequest = serde_json::from_slice(&output)?;
                 BranchPair {
+                    request_url: Some(request.url),
                     head: ComparisonEnd {
                         name: request.head_ref_name,
                         commit: request.head_ref_oid,
@@ -525,6 +539,7 @@ impl<'repo> GitHosting<'repo> {
                 let request = gitlab::read(self, number).await?;
                 let refs = request.diff_refs.ok_or(HostingError::Refused)?;
                 BranchPair {
+                    request_url: Some(request.web_url),
                     head: ComparisonEnd {
                         name: request.source_branch,
                         commit: refs.head_sha,
@@ -573,6 +588,7 @@ impl<'repo> GitHosting<'repo> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PullRequest {
+    url: HostingAddress,
     head_ref_name: String,
     head_ref_oid: GitObjectId,
     base_ref_name: String,

@@ -88,6 +88,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       ),
   );
   const target = review?.target;
+  const path = target?.path ?? review?.filePath;
   const viewControls = useDiffViewControls();
   // The selected file and gap expansion belong to the model and are dropped with it, so a stale
   // selected path cannot narrow the rows to nothing. The split toggle is the pane's and is not
@@ -96,14 +97,14 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   const clock = useBridgeClock();
   const { selectedFilePath, selectFilePath } = modelViewState;
   useLayoutEffect(() => {
-    if (!target || !diff.files.some((file) => file.path === target.path)) return;
-    selectFilePath(target.path);
+    if (!path || !diff.files.some((file) => file.path === path)) return;
+    selectFilePath(path);
     setFolded((previous) => {
       const next = new Set(previous);
-      next.delete(target.path);
+      next.delete(path);
       return next;
     });
-  }, [diff, target, setFolded, selectFilePath]);
+  }, [diff, path, target, setFolded, selectFilePath]);
   function toggleFile(path: string): void {
     setFolded((previous) => {
       const next = new Set(previous);
@@ -194,6 +195,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
           itemFailure={isSingleFile ? "inline" : undefined}
         >
           <DiffRenderer
+            key={review?.filePath}
             model={diff}
             review={review}
             folded={folded}

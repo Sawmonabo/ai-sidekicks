@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use sidekicks_contracts::git::local::DiffCommit;
-use sidekicks_contracts::git::shared::GitShortObjectId;
+use sidekicks_contracts::git::shared::{GitShortObjectId, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::run::id::RunId;
@@ -26,6 +26,8 @@ pub struct ComparisonEnd {
 
 /// The two branches used for a local comparison or returned by the host.
 pub struct BranchPair {
+    /// The request that supplied these commits, absent on a local branch.
+    pub request_url: Option<HostingAddress>,
     /// The base against which the branch's work is compared.
     pub base: ComparisonEnd,
     /// The branch carrying the changes.
@@ -99,6 +101,7 @@ pub async fn local_branches(
     let head = commit(git, place, root, "HEAD").await?;
     let base_id = commit(git, place, root, &base).await?;
     Ok(BranchPair {
+        request_url: None,
         base: ComparisonEnd {
             name: base,
             commit: base_id,

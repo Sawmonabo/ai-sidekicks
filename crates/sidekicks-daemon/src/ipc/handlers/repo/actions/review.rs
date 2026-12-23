@@ -38,7 +38,8 @@ pub(super) fn register(
                 let checkout = service.checkout(request.session_id).await?;
                 let read = || async {
                     let host = checkout.hosting().await?;
-                    host.require_request(request.change_request_number).await?;
+                    host.require_request(request.change_request_number, &request.request_url)
+                        .await?;
                     host.check_log(&request).await
                 };
                 tokio::select! {
@@ -59,7 +60,7 @@ pub(super) fn register(
             async move {
                 let checkout = service.checkout(request.session_id).await?;
                 let host = checkout.hosting().await.map_err(read_failure)?;
-                host.require_request(request.change_request_number)
+                host.require_request(request.change_request_number, &request.request_url)
                     .await
                     .map_err(refusal)?;
                 let response = host.reply(&request).await.map_err(refusal)?;
@@ -76,7 +77,7 @@ pub(super) fn register(
             async move {
                 let checkout = service.checkout(request.session_id).await?;
                 let host = checkout.hosting().await.map_err(read_failure)?;
-                host.require_request(request.change_request_number)
+                host.require_request(request.change_request_number, &request.request_url)
                     .await
                     .map_err(refusal)?;
                 let response = host.resolve(&request).await.map_err(refusal)?;
@@ -108,14 +109,17 @@ async fn submit(
 ) -> Result<GitReviewSubmitResponse, HandlerError> {
     let session_id = request.session_id;
     let number = request.change_request_number;
-    let mut held = notes.begin_review(session_id, number).await?;
+    let mut held = notes.begin_review(request).await?;
     let checkout = actions.checkout(session_id).await?;
     let host = checkout.hosting().await.map_err(read_failure)?;
-    host.require_request(number).await.map_err(refusal)?;
-    let failures = if held
-        .notes()
-        .iter()
-        .any(|note| note.side == ReviewNoteSide::Removed)
+    host.require_request(number, &request.request_url)
+        .await
+        .map_err(refusal)?;
+    let failures = if !held.has_pending()
+        && held
+            .notes()
+            .iter()
+            .any(|note| note.side == ReviewNoteSide::Removed)
     {
         let pair = host.comparison(number).await.map_err(read_failure)?;
         held.check_removed_lines(pair.base.commit, pair.head.commit)
@@ -135,10 +139,12 @@ async fn submit(
             failures,
         })
     } else {
-        host.submit(request, held.notes()).await.map(|mut result| {
-            result.failures.extend(failures);
-            result
-        })
+        host.submit(request, held.notes(), &held)
+            .await
+            .map(|mut result| {
+                result.failures.extend(failures);
+                result
+            })
     };
     let (outcome, posted) = match &response {
         Ok(result) => {

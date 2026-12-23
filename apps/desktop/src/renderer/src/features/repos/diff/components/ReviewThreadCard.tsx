@@ -25,7 +25,12 @@ export function ReviewThreadCard({
   const locale = useClockLocale();
   const [reply, setReply] = useState<string>();
   const { pending, reading, run } = useReviewAct(bridge, threadId);
-  const target = { sessionId, changeRequestNumber: request.number, threadId };
+  const target = {
+    sessionId,
+    changeRequestNumber: request.number,
+    requestUrl: request.url,
+    threadId,
+  };
   const count = comments.length - 1;
   const where =
     thread.path === undefined

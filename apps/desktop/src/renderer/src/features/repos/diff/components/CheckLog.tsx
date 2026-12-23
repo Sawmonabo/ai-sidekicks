@@ -31,7 +31,7 @@ export function CheckLog({
   type Reply = DaemonReply<GitCheckLogReadResponse>;
   const { value } = useSubjectRead<Reply, Reply | undefined>(
     bridge,
-    JSON.stringify([sessionId, request.number, request.headCommitId, check.checkId]),
+    JSON.stringify([sessionId, request.url, request.headCommitId, check.checkId]),
     (_key, signal) =>
       callDaemon(
         bridge,
@@ -39,6 +39,7 @@ export function CheckLog({
         {
           sessionId,
           changeRequestNumber: request.number,
+          requestUrl: request.url,
           checkId: check.checkId,
         },
         { signal },

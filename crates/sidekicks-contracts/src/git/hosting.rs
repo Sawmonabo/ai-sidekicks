@@ -245,14 +245,6 @@ macro_rules! change_request {
         pub struct $name {
             /// Its number on the host.
             pub number: ChangeRequestNumber,
-            /// Its address on the host.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "HostingAddress")]
-            pub url: Option<HostingAddress>,
             /// Where it stands.
             pub state: ChangeRequestState,
             /// Whether it is a draft.
@@ -280,7 +272,16 @@ macro_rules! change_request {
 
 change_request! {
     /// A change request as the header and the ship strip read it.
-    pub struct ChangeRequestSummary {}
+    pub struct ChangeRequestSummary {
+        /// Its address on the host.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "HostingAddress")]
+        pub url: Option<HostingAddress>,
+    }
 }
 
 /// `git.changeRequest.subscribe`: the session's branch and the depth to read at.
@@ -384,6 +385,8 @@ change_request! {
     /// asked and have not answered; `headCommitId` is what the host holds now, so a request that
     /// moved past the loaded diff can be told apart.
     pub struct ChangeRequestDetail {
+        /// The address identifying this request across repository and host switches.
+        pub url: HostingAddress,
         /// The author on the hosting service.
         pub author: NonEmptyText,
         /// Whether the person wrote it.
@@ -566,6 +569,8 @@ pub struct GitReviewSubmitRequest {
     pub session_id: SessionId,
     /// The change request.
     pub change_request_number: ChangeRequestNumber,
+    /// The address of the request the person selected.
+    pub request_url: HostingAddress,
     /// The head the reader reviewed. A newer head requires a fresh review.
     pub head_commit_id: GitObjectId,
     /// The verdict.
@@ -629,6 +634,8 @@ pub struct GitReviewThreadResolveRequest {
     pub session_id: SessionId,
     /// The change request.
     pub change_request_number: ChangeRequestNumber,
+    /// The address of the request the person selected.
+    pub request_url: HostingAddress,
     /// The thread.
     pub thread_id: HostHandle,
 }
@@ -658,6 +665,8 @@ pub struct GitReviewThreadReplyRequest {
     pub session_id: SessionId,
     /// The change request.
     pub change_request_number: ChangeRequestNumber,
+    /// The address of the request the person selected.
+    pub request_url: HostingAddress,
     /// The thread.
     pub thread_id: HostHandle,
     /// The reply.
@@ -690,6 +699,8 @@ pub struct GitCheckLogReadRequest {
     pub session_id: SessionId,
     /// The change request.
     pub change_request_number: ChangeRequestNumber,
+    /// The address of the request the person selected.
+    pub request_url: HostingAddress,
     /// The check.
     pub check_id: HostHandle,
 }

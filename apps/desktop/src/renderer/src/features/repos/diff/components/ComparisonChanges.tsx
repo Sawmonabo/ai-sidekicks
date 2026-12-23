@@ -42,10 +42,16 @@ export function ComparisonChanges({
       </div>
     );
   }
-  if (state.value.files.length === 0) {
+  const filePath = review?.filePath;
+  const missing = filePath && !state.value.files.some((file) => file.path === filePath);
+  if (missing || state.value.files.length === 0) {
     return (
       <div className="meridian-diff-pane__empty-state">
-        <Nothing kind="empty" placement="block" title={empty} />
+        <Nothing
+          kind="empty"
+          placement="block"
+          title={missing ? `No uncommitted changes in ${filePath}` : empty}
+        />
       </div>
     );
   }

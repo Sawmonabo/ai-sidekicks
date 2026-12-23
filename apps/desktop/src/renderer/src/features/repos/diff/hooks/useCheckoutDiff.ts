@@ -7,19 +7,26 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import type { DiffModel } from "../model.js";
 import { diffModelFromRead } from "../read-model.js";
-import type { CheckoutComparison, ReviewLine, ReviewSession } from "../review.js";
+import {
+  selectAllCommits,
+  type CheckoutComparison,
+  type ReviewLine,
+  type ReviewSession,
+} from "../review.js";
 
 /** Changing a host status or focus never replaces the comparison. A manual reread keeps it drawn. */
 export function useCheckoutDiff(
   review: ReviewSession,
   change: WorkingTreeChange | undefined,
 ): Reading & {
-  readonly selection: Selection | undefined;
+  readonly isCurrent: boolean;
+  readonly filePath: string | undefined;
+  readonly target: ReviewLine | undefined;
   readonly showNotes: boolean;
   readonly select: (comparison: CheckoutComparison, target?: ReviewLine) => void;
   readonly openNote: (note: ReviewNote) => void;
   readonly openNotes: () => void;
-  readonly reload: () => void;
+  readonly reload: (requestNumber?: number) => void;
 } {
   const { bridge, session, sessionId } = review;
   const [selection, setSelection] = useState<Selection>();
@@ -32,19 +39,21 @@ export function useCheckoutDiff(
       setShowNotes(destination === "notes");
       if (destination === "notes") return;
       if ("requestNumber" in destination) {
-        setSelection({
+        setSelection((previous) => ({
           comparison: {
             sessionId,
             scope: "changeRequest",
             changeRequestNumber: destination.requestNumber,
           },
-          revision: 0,
-        });
+          revision: (previous?.revision ?? 0) + 1,
+        }));
       } else {
         setSelection((previous) => ({
           comparison: { sessionId, scope: "changes" },
           revision: (previous?.revision ?? 0) + 1,
-          supplied: { status: "served", ...destination },
+          ...("path" in destination
+            ? { filePath: destination.path }
+            : { supplied: { status: "served" as const, ...destination } }),
         }));
       }
     }
@@ -56,15 +65,19 @@ export function useCheckoutDiff(
   }, [requests, sessionId]);
   function select(comparison: CheckoutComparison, target?: ReviewLine): void {
     setShowNotes(false);
-    setSelection((previous) => ({
-      comparison,
-      revision: previous?.revision ?? 0,
-      ...(target === undefined ? {} : { target }),
-    }));
+    setSelection((previous) => {
+      const changed = selectedCommit(previous?.comparison) !== selectedCommit(comparison);
+      return {
+        comparison,
+        revision: (previous?.revision ?? 0) + (changed ? 1 : 0),
+        ...(target === undefined ? {} : { target }),
+      };
+    });
   }
+  // Switching commits and reloading keep the old patch and its own anchors until success.
   const { value }: { value: Reading } = useSubjectRead<DaemonReply<GitDiffReadResponse>, Reading>(
     session,
-    JSON.stringify(selection?.comparison),
+    selection && JSON.stringify(selectAllCommits(selection.comparison)),
     (_key, signal) => {
       if (!selection) return undefined;
       if (selection.supplied) return Promise.resolve(selection.supplied);
@@ -80,6 +93,8 @@ export function useCheckoutDiff(
         }
         return {
           state: { kind: "loaded", value: diffModelFromRead(reply.value, reply.fileRefs) },
+          comparison: selection?.comparison,
+          revision: selection?.revision,
           change,
         };
       },
@@ -89,33 +104,53 @@ export function useCheckoutDiff(
   // A note opened directly from the composer has no loaded history to consult yet.
   useEffect(() => {
     const anchor = selection?.target?.comparison;
-    if (!selection || !anchor || !("headCommitId" in anchor) || value.state.kind !== "loaded")
+    if (
+      !selection ||
+      value.revision !== selection.revision ||
+      !anchor ||
+      !("headCommitId" in anchor) ||
+      value.state.kind !== "loaded"
+    )
       return;
     const { comparison } = selection;
     if (comparison.scope === "changes" || comparison.commitId !== undefined) return;
-    const { commits, baseCommitId } = value.state.value;
-    if (commits?.[0]?.commitId === anchor.headCommitId && baseCommitId === anchor.base) return;
+    const { commits, baseCommitId, headCommitId, requestUrl } = value.state.value;
+    if (requestUrl !== anchor.requestUrl) return;
+    if (headCommitId === anchor.headCommitId && baseCommitId === anchor.base) return;
     if (!commits?.some((commit) => commit.commitId === anchor.headCommitId)) return;
     setSelection((previous) =>
       previous === selection
-        ? { ...selection, comparison: { ...comparison, commitId: anchor.headCommitId } }
+        ? {
+            ...selection,
+            comparison: { ...comparison, commitId: anchor.headCommitId },
+            revision: selection.revision + 1,
+          }
         : previous,
     );
   }, [selection, value]);
+  const isCurrent = value.state.kind === "loaded" && value.revision === selection?.revision;
   return {
     ...value,
-    selection,
+    comparison: value.comparison ?? selection?.comparison,
+    isCurrent,
+    filePath: isCurrent ? selection?.filePath : undefined,
+    target: isCurrent ? selection?.target : undefined,
     showNotes,
     select,
     openNotes: () => setShowNotes(true),
-    reload: () =>
+    reload: (requestNumber) => {
+      setShowNotes(false);
       setSelection(
         (previous) =>
           previous && {
-            comparison: previous.comparison,
+            comparison:
+              requestNumber === undefined
+                ? selectAllCommits(previous.comparison)
+                : { scope: "changeRequest", sessionId, changeRequestNumber: requestNumber },
             revision: previous.revision + 1,
           },
-      ),
+      );
+    },
     openNote: (note) => {
       const { scope, base, requestNumber } = note.comparison;
       if (scope === "changeRequest" && requestNumber !== undefined) {
@@ -131,6 +166,7 @@ export function useCheckoutDiff(
 
 interface Selection {
   readonly comparison: CheckoutComparison;
+  readonly filePath?: string;
   readonly supplied?: DaemonReply<GitDiffReadResponse>;
   readonly target?: ReviewLine;
   readonly revision: number;
@@ -138,6 +174,12 @@ interface Selection {
 
 interface Reading {
   readonly state: PushDrivenReadState<DiffModel>;
+  readonly comparison?: CheckoutComparison | undefined;
+  readonly revision?: number | undefined;
   readonly change?: WorkingTreeChange | undefined;
   readonly refreshFailed?: boolean;
+}
+
+function selectedCommit(comparison: CheckoutComparison | undefined): string | undefined {
+  return comparison && "commitId" in comparison ? comparison.commitId : undefined;
 }

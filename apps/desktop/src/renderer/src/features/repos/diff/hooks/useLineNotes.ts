@@ -35,16 +35,20 @@ export function useLineNotes(diff: DiffModel, review: ReviewAnnotations | undefi
           if (!file.workingBlobId) return;
           anchor = { scope: comparison.scope, base, workingTreeBlobId: file.workingBlobId };
         } else {
-          const headCommitId = comparison.commitId ?? diff.commits?.[0]?.commitId;
+          const headCommitId = comparison.commitId ?? diff.headCommitId;
           if (!headCommitId) return;
-          anchor = {
-            scope: comparison.scope,
-            base,
-            headCommitId,
-            ...(comparison.scope === "changeRequest"
-              ? { requestNumber: comparison.changeRequestNumber }
-              : {}),
-          };
+          if (comparison.scope === "changeRequest") {
+            if (!diff.requestUrl) return;
+            anchor = {
+              scope: comparison.scope,
+              base,
+              headCommitId,
+              requestNumber: comparison.changeRequestNumber,
+              requestUrl: diff.requestUrl,
+            };
+          } else {
+            anchor = { scope: comparison.scope, base, headCommitId };
+          }
         }
         clear();
         write({

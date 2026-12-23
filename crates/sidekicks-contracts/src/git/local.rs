@@ -450,6 +450,22 @@ pub struct DiffCommit {
 pub struct GitDiffReadResponse {
     /// The head end.
     pub head: NonEmptyText,
+    /// The branch or request tip, even when the comparison shows only one commit.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "GitObjectId")]
+    pub head_commit_id: Option<GitObjectId>,
+    /// The address of the change request whose patch was read.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "HostingAddress")]
+    pub request_url: Option<HostingAddress>,
     /// The base end.
     pub base: NonEmptyText,
     /// The actual merge base or the selected commit's first parent.

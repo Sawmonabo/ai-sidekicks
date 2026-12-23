@@ -16,20 +16,24 @@ export function CommitPicker({
   readonly change: (commit?: DiffCommit) => void;
 }): React.JSX.Element {
   const menu = useRef<HTMLDetailsElement>(null);
+  const picked = commits.find((commit) => commit.commitId === selected);
   function pick(commit?: DiffCommit): void {
     if (menu.current) menu.current.open = false;
     change(commit);
   }
   return (
     <details ref={menu}>
-      <summary>
-        {commits.find((commit) => commit.commitId === selected)?.subject ?? "All commits"}
-      </summary>
-      <button type="button" className="meridian-clickable-word" onClick={() => pick()}>
+      <summary>{picked ? `${picked.shortId} ${picked.subject}` : "All commits"}</summary>
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        aria-pressed={!picked}
+        onClick={() => pick()}
+      >
         All commits
       </button>
       {commits.map((commit) => (
-        <CommitRow key={commit.commitId} commit={commit} pick={pick} />
+        <CommitRow key={commit.commitId} commit={commit} selected={commit === picked} pick={pick} />
       ))}
     </details>
   );
@@ -37,9 +41,11 @@ export function CommitPicker({
 
 function CommitRow({
   commit,
+  selected,
   pick,
 }: {
   readonly commit: DiffCommit;
+  readonly selected: boolean;
   readonly pick: (commit: DiffCommit) => void;
 }): React.JSX.Element {
   const copy = useClipboardCopy({ text: commit.commitId });
@@ -47,11 +53,14 @@ function CommitRow({
   return (
     <div className="meridian-review__line">
       <CopyButton clipboardCopy={copy} label={commit.shortId} />
-      <button type="button" className="meridian-clickable-word" onClick={() => pick(commit)}>
-        {commit.subject}
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        aria-pressed={selected}
+        onClick={() => pick(commit)}
+      >
+        {commit.subject} {commit.agent?.name} {formatDateTime(commit.landedAt, locale)}
       </button>
-      {commit.agent?.name}
-      {formatDateTime(commit.landedAt, locale)}
     </div>
   );
 }

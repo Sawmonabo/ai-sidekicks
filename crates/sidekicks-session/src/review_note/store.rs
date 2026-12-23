@@ -21,9 +21,9 @@ use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use serde_json::json;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::git::hosting::ReviewNoteFailure;
+use sidekicks_contracts::git::hosting::{GitReviewSubmitRequest, ReviewNoteFailure};
 use sidekicks_contracts::git::local::GitSettledPayload;
-use sidekicks_contracts::git::shared::ChangeRequestNumber;
+use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::{
@@ -48,19 +48,22 @@ use sidekicks_store::database::statement::{
     StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_safe_int_column, optional_text_column, returned_parsed, safe_int_column,
-    text_column,
+    StoredJsonFault, closed_word, optional_safe_int_column, optional_text_column, returned_parsed,
+    safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
+use sidekicks_workspace::git::process::hosting::HostDraft;
 
 use crate::directory::lookups::{
     SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, session_exists, write_while_session_exists,
 };
 use crate::follower_wakes::{FollowerReadFailure, SessionFollowerWakes, send_each_read};
 use crate::review_note::diff_line::{NoteLocation, NotedLineError, NotedLineReader};
+
+mod publication;
 
 /// The statements the store's reads prepare on a read connection: the session's notes, one note,
 /// and whether the session has a row.
@@ -71,7 +74,8 @@ macro_rules! select_notes {
     ($rest:literal) => {
         concat!(
             "SELECT note_id, scope, base, head_commit_id, working_tree_blob_id, request_number,
-                    path, old_path, side, line, start_line, quote, body, created_at, updated_at
+                    path, old_path, side, line, start_line, quote, body, created_at, updated_at,
+                    request_url, publication
                FROM session_review_notes ",
             $rest
         )
@@ -87,9 +91,9 @@ const SELECT_NOTE_SQL: &str =
 // A note added again under its id is kept as held.
 const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, note_id, scope, base,
     head_commit_id, working_tree_blob_id, request_number, path, old_path, side, line, start_line,
-    quote, body, created_at, updated_at)
+    quote, body, created_at, updated_at, request_url)
   VALUES (@sessionId, @noteId, @scope, @base, @headCommitId, @workingTreeBlobId, @requestNumber,
-    @path, @oldPath, @side, @line, @startLine, @quote, @body, @createdAt, @createdAt)
+    @path, @oldPath, @side, @line, @startLine, @quote, @body, @createdAt, @createdAt, @requestUrl)
   ON CONFLICT (session_id, note_id) DO NOTHING";
 
 const UPDATE_BODY_SQL: &str =
@@ -136,8 +140,7 @@ pub(crate) trait ReviewNoteFolders: Send + Sync {
 /// Why a review note call was refused or failed; a refused change keeps nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewNoteStoreError {
-    /// The session holds no such note (`session.reviewNote.notFound`), or the session is unknown
-    /// (`session.notFound`).
+    /// The session or note is missing, or a pending publication prevents editing the note.
     #[error(transparent)]
     Refused(#[from] DomainError),
     /// The session is unknown (`session.notFound`), or the write was not kept.
@@ -179,6 +182,7 @@ impl FollowerReadFailure for ReviewNoteStoreError {
 
 /// One stored note, its line not yet looked up.
 struct StoredNote {
+    publication: Option<(HostingAddress, HostDraft)>,
     note_id: ReviewNoteId,
     comparison: ReviewNoteComparison,
     path: FilesystemPath,
@@ -272,9 +276,8 @@ impl SessionReviewNoteStore {
         })
     }
 
-    /// Replaces a held note's words and answers the note. Refused `session.notFound` for an
-    /// unknown session and `session.reviewNote.notFound` for a note it does not hold; fails as a
-    /// read, a write or a line read fails.
+    /// Replaces a held note's words unless a prior publication needs confirmation.
+    /// Fails on an unknown session, missing note, read or write failure.
     pub async fn update(
         &self,
         request: SessionReviewNoteUpdateRequest,
@@ -285,6 +288,17 @@ impl SessionReviewNoteStore {
             body,
         } = request;
         let _change = self.changes.acquire(session_id).await;
+        if self
+            .read_note(session_id, note_id)
+            .await?
+            .is_some_and(|note| note.publication.is_some())
+        {
+            return Err(DomainError::new(
+                "Check the previous submission with Submit review before editing this note.",
+                RefusalCode::GitActionUnavailable,
+            )
+            .into());
+        }
         let updated_at = WireInstant::now();
         let change = WriteStatement {
             sql: Cow::Borrowed(UPDATE_BODY_SQL),
@@ -353,29 +367,53 @@ impl SessionReviewNoteStore {
     /// belonging to this request are eligible. Fails if the draft read fails.
     pub async fn begin_review(
         &self,
-        session_id: SessionId,
-        number: ChangeRequestNumber,
+        request: &GitReviewSubmitRequest,
     ) -> Result<HeldReview<'_>, ReviewNoteStoreError> {
+        let session_id = request.session_id;
+        let number = request.change_request_number;
         let hold = self.changes.acquire(session_id).await;
-        let ReviewNoteSet { mut notes } = self.read_notes(session_id).await?;
-        notes.retain(|note| {
-            let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
-                return false;
-            };
-            !note.stranded
-                && match comparison.scope {
-                    ReviewNoteScope::Changes => false,
-                    ReviewNoteScope::Branch => comparison.request_number.is_none(),
-                    ReviewNoteScope::ChangeRequest => comparison
-                        .request_number
-                        .is_some_and(|id| id.get() == number.get()),
+        let mut pending = Vec::new();
+        let mut held = Vec::new();
+        let stored = self.stored_notes(session_id).await?;
+        let mut eligible = Vec::new();
+        for mut note in stored {
+            if let Some((url, draft)) = note.publication.take() {
+                if url == request.request_url {
+                    pending.push((note.note_id, draft));
+                    held.push(note_of(note, None).await?);
                 }
-        });
+                continue;
+            }
+            let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
+                continue;
+            };
+            let matches = match comparison.scope {
+                ReviewNoteScope::Changes => false,
+                ReviewNoteScope::Branch => {
+                    comparison.request_number.is_none() && comparison.request_url.is_none()
+                }
+                ReviewNoteScope::ChangeRequest => {
+                    comparison.request_url.as_ref() == Some(&request.request_url)
+                        && comparison
+                            .request_number
+                            .is_some_and(|id| id.get() == number.get())
+                }
+            };
+            if matches {
+                eligible.push(note);
+            }
+        }
+        if pending.is_empty() {
+            held = self.resolve_lines(session_id, eligible).await?.notes;
+            held.retain(|note| !note.stranded);
+        }
         Ok(HeldReview {
             hold,
             number,
+            request_url: request.request_url.clone(),
+            pending,
             store: self,
-            notes,
+            notes: held,
         })
     }
 
@@ -439,12 +477,26 @@ impl SessionReviewNoteStore {
         &self,
         session_id: SessionId,
     ) -> Result<ReviewNoteSet, ReviewNoteStoreError> {
-        let stored = self
-            .pool
+        let stored = self.stored_notes(session_id).await?;
+        self.resolve_lines(session_id, stored).await
+    }
+
+    async fn stored_notes(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<StoredNote>, ReviewNoteStoreError> {
+        self.pool
             .read(ReadLength::Long, move |connection| {
                 Ok::<_, ReviewNoteStoreError>(read_stored_notes(connection, &session_id)?)
             })
-            .await?;
+            .await
+    }
+
+    async fn resolve_lines(
+        &self,
+        session_id: SessionId,
+        stored: Vec<StoredNote>,
+    ) -> Result<ReviewNoteSet, ReviewNoteStoreError> {
         if stored.is_empty() {
             return Ok(ReviewNoteSet { notes: Vec::new() });
         }
@@ -496,12 +548,19 @@ impl SessionReviewNoteStore {
 pub struct HeldReview<'a> {
     hold: KeyHold<'a, SessionId>,
     number: ChangeRequestNumber,
+    request_url: HostingAddress,
+    pending: Vec<(ReviewNoteId, HostDraft)>,
     store: &'a SessionReviewNoteStore,
     notes: Vec<ReviewNote>,
 }
 
 impl HeldReview<'_> {
-    /// The eligible notes, oldest first.
+    /// Whether a previous submission needs reconciliation before any further writes.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The previous submission to check, or the eligible notes to post, oldest first.
     pub fn notes(&self) -> &[ReviewNote] {
         &self.notes
     }
@@ -523,6 +582,7 @@ impl HeldReview<'_> {
             base: NonEmptyText::new(base.as_str().to_owned()).expect("a commit id"),
             head_commit_id: head,
             request_number: SafeInt::new(self.number.get()),
+            request_url: Some(self.request_url.clone()),
         });
         let mut failures = Vec::new();
         for note in std::mem::take(&mut self.notes) {
@@ -569,7 +629,7 @@ impl HeldReview<'_> {
             // Keep the ids for idempotence and release the private draft text.
             linkage.transactional_prelude.push(WriteStatement {
                 sql: Cow::Borrowed(
-                    "UPDATE session_review_notes SET sent=1, body='', quote=''
+                    "UPDATE session_review_notes SET sent=1, body='', quote='', publication=NULL
                     WHERE session_id=@sessionId AND sent=0
                     AND note_id IN (SELECT value FROM json_each(@noteIds))",
                 ),
@@ -626,7 +686,7 @@ fn review_note_not_found(note_id: ReviewNoteId) -> DomainError {
 
 // The insert of the note `request` adds, quoting `quote`, made now.
 fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> WriteStatement {
-    let (scope, base, head_commit_id, working_tree_blob_id, request_number) =
+    let (scope, base, head_commit_id, working_tree_blob_id, request_number, request_url) =
         match &request.comparison {
             ReviewNoteComparison::Committed(committed) => (
                 committed.scope,
@@ -634,6 +694,7 @@ fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> Wri
                 Some(committed.head_commit_id.as_str()),
                 None,
                 committed.request_number,
+                committed.request_url.as_ref().map(|url| url.0.as_str()),
             ),
             ReviewNoteComparison::WorkingTree(working_tree) => (
                 working_tree.scope,
@@ -641,6 +702,7 @@ fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> Wri
                 None,
                 Some(working_tree.working_tree_blob_id.as_str()),
                 working_tree.request_number,
+                None,
             ),
         };
     let created_at = WireInstant::now();
@@ -654,6 +716,7 @@ fn insert_statement(request: &SessionReviewNoteAddRequest, quote: String) -> Wri
             nullable_text_binding("@headCommitId", head_commit_id),
             nullable_text_binding("@workingTreeBlobId", working_tree_blob_id),
             optional_integer_binding("@requestNumber", request_number),
+            nullable_text_binding("@requestUrl", request_url),
             text_binding("@path", request.path.as_str()),
             nullable_text_binding(
                 "@oldPath",
@@ -719,6 +782,11 @@ fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
                 base,
                 head_commit_id,
                 request_number,
+                request_url: optional_text_column(row, 15, |text| {
+                    sidekicks_contracts::web_address::WebAddress::new(&text)
+                        .map(HostingAddress)
+                        .ok_or(StoredNoteMemberInvalid("request url"))
+                })?,
             })
         }
         (None, Some(working_tree_blob_id)) => {
@@ -738,6 +806,9 @@ fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
         }
     };
     Ok(StoredNote {
+        publication: optional_text_column(row, 16, |text| {
+            serde_json::from_str(&text).map_err(StoredJsonFault::from)
+        })?,
         note_id: text_column(row, 0, |text| ReviewNoteId::new(&text))?,
         comparison,
         path: text_column(row, 6, FilesystemPath::new)?,

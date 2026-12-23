@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestWords } from "#renderer/lib/change-request.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
@@ -22,8 +23,13 @@ import { BasePicker } from "../../acts/components/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "../../acts/hooks/useBranchContext.js";
 import { useCheckoutDiff } from "../hooks/useCheckoutDiff.js";
-import { diffFileChangeCounts } from "../model.js";
-import type { HostedReview, ReviewSession } from "../review.js";
+import { diffFileChangeCounts, type DiffModel } from "../model.js";
+import {
+  selectAllCommits,
+  type HostedReview,
+  type ReviewSession,
+  type ReviewTarget,
+} from "../review.js";
 import { CommitPicker } from "./CommitPicker.js";
 import { ComparisonChanges } from "./ComparisonChanges.js";
 import { HeldNote } from "./HeldNote.js";
@@ -64,12 +70,10 @@ export function CheckoutReview({
   const held = useReviewNotes(session, bridge);
   const { notes } = held;
   const checkout = useCheckoutDiff(review, branch.change);
-  const { select, selection, state, showNotes } = checkout;
-  const comparison = selection?.comparison;
+  const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;
   const showingRequest = comparison?.scope === "changeRequest";
   const [base, setBase] = useState<string>();
-  const [picked, setPicked] = useState<number>();
   const host = useChangeRequests(
     bridge,
     sessionId,
@@ -82,21 +86,43 @@ export function CheckoutReview({
   const words = requestWords(kind);
   const requests = host.requests ?? context?.changeRequests ?? [];
   const newest = requests.find((item) => item.state === "open") ?? requests[0];
-  const number =
-    showingRequest && !showNotes
-      ? comparison.changeRequestNumber
-      : (requests.find((item) => item.number === picked)?.number ?? newest?.number);
+  const defaultRequest = showingRequest ? comparison.changeRequestNumber : newest?.number;
+  const { value: picked, publish: setPicked } = useSubjectScopedState(
+    session,
+    showNotes && host.details && newest ? "notes" : undefined,
+    () => defaultRequest,
+  );
+  const number = showNotes ? picked : defaultRequest;
   const request = host.details?.find((item) => item.number === number);
   const hosted: HostedReview | undefined = request && {
     ...review,
     request,
   };
-  const loadedHead = diff?.commits?.[0]?.commitId;
   const sameRequest = showingRequest && comparison.changeRequestNumber === number;
-  const moved = sameRequest && request && loadedHead && request.headCommitId !== loadedHead;
+  const patch = sameRequest ? diff : undefined;
+  // The Notes tab can post without opening this request's patch. Pin its form independently.
+  const { value: target, publish: pin } = useSubjectScopedState(
+    session,
+    request && String(request.number),
+    () => request && reviewTarget(request, patch),
+  );
+  const anchor = checkout.target?.comparison;
+  const wrongRequest =
+    anchor?.scope === "changeRequest" &&
+    "headCommitId" in anchor &&
+    anchor.requestUrl !== diff?.requestUrl;
+  const moved =
+    request &&
+    (target?.requestUrl !== request.url ||
+      target?.headCommitId !== request.headCommitId ||
+      (patch !== undefined &&
+        (patch.requestUrl !== request.url ||
+          patch.headCommitId !== request.headCommitId ||
+          wrongRequest)));
+  const ready = sameRequest ? checkout.isCurrent : showNotes;
   const reason = moved
     ? `${words.name} moved on — reload`
-    : branch.change && branch.change !== checkout.change
+    : !showNotes && branch.change && branch.change !== checkout.change
       ? "Tree changed — reload"
       : undefined;
   const visibleNotes = useMemo(
@@ -106,17 +132,19 @@ export function CheckoutReview({
         if (comparison.scope === "changes") return true;
         if (
           comparison.scope === "changeRequest" &&
-          note.comparison.requestNumber !== comparison.changeRequestNumber
+          (note.comparison.requestNumber !== comparison.changeRequestNumber ||
+            !("headCommitId" in note.comparison) ||
+            note.comparison.requestUrl !== diff?.requestUrl)
         )
           return false;
         if (
           "headCommitId" in note.comparison &&
-          note.comparison.headCommitId !== (comparison.commitId ?? loadedHead)
+          note.comparison.headCommitId !== (comparison.commitId ?? diff?.headCommitId)
         )
           return false;
         return note.comparison.base === (diff?.baseCommitId ?? diff?.baseRef);
       }),
-    [notes, comparison, loadedHead, diff],
+    [notes, comparison, diff],
   );
   const counts = useMemo(
     () =>
@@ -132,8 +160,11 @@ export function CheckoutReview({
     [diff],
   );
   function openRequest(changeRequestNumber: number): void {
-    setPicked(changeRequestNumber);
     select({ scope: "changeRequest", changeRequestNumber, sessionId });
+  }
+  function reload(): void {
+    if (request) pin(reviewTarget(request));
+    checkout.reload(showNotes ? number : undefined);
   }
   function openBranch(selected = base): void {
     setBase(selected);
@@ -189,9 +220,9 @@ export function CheckoutReview({
             Notes {notes.length}
           </button>
         )}
-        {!showNotes && (
+        {(!showNotes || hosted) && (
           <HoverLabel textRole="description" text={reason}>
-            <button type="button" className="meridian-clickable-word" onClick={checkout.reload}>
+            <button type="button" className="meridian-clickable-word" onClick={reload}>
               {reason && "● "}Reload
             </button>
           </HoverLabel>
@@ -211,10 +242,10 @@ export function CheckoutReview({
         )}
         {checkout.refreshFailed && !showNotes && (
           <div>
-            Couldn't load working folder <TryAgainButton onPress={checkout.reload} />
+            Couldn't load working folder <TryAgainButton onPress={reload} />
           </div>
         )}
-        {(showNotes || showingRequest) && requests.length > 1 && (
+        {(showNotes || showingRequest) && (requests.length > 1 || (newest && !request)) && (
           <div className="meridian-review__line">
             {requests.map((item) => (
               <button
@@ -254,9 +285,12 @@ export function CheckoutReview({
                 commits={diff.commits}
                 selected={comparison.commitId}
                 change={(commit) => {
-                  const { commitId: selected, ...whole } = comparison;
-                  if (selected !== commit?.commitId) {
-                    select(commit ? { ...whole, commitId: commit.commitId } : whole);
+                  if (comparison.commitId !== commit?.commitId) {
+                    select(
+                      commit
+                        ? { ...comparison, commitId: commit.commitId }
+                        : selectAllCommits(comparison),
+                    );
                   }
                 }}
               />
@@ -275,22 +309,22 @@ export function CheckoutReview({
           showingRequest &&
           hosted && (
             <HostedRequest
-              key={hosted.request.number}
+              key={hosted.request.url}
               review={hosted}
               kind={kind}
-              diff={diff}
+              diff={moved ? undefined : diff}
               jump={(line) => select(comparison, line)}
             />
           )
         )}
-        {(showNotes || showingRequest) && hosted?.request.state === "open" && (
+        {(showNotes || showingRequest) && hosted?.request.state === "open" && target && (
           <ReviewSend
-            key={hosted.request.number}
+            key={`send:${target.requestUrl}`}
             review={hosted}
             notes={notes}
             kind={kind}
-            headCommitId={(sameRequest ? loadedHead : undefined) ?? hosted.request.headCommitId}
-            enabled={held.ready && !host.failed && !moved && (showNotes || diff !== undefined)}
+            target={target}
+            enabled={held.ready && !host.failed && !moved && ready}
             posted={() => openRequest(hosted.request.number)}
           />
         )}
@@ -298,14 +332,15 @@ export function CheckoutReview({
       {!showNotes && comparison && (
         <ComparisonChanges
           state={state}
-          readAgain={checkout.reload}
+          readAgain={reload}
           empty="nothing to review"
           review={{
             session: review,
             comparison,
             notes: visibleNotes,
-            hosted,
-            target: selection?.target,
+            hosted: moved ? undefined : hosted,
+            filePath: checkout.filePath,
+            target: wrongRequest ? undefined : checkout.target,
           }}
         />
       )}
@@ -321,4 +356,12 @@ export function CheckoutReview({
       )}
     </div>
   );
+}
+
+function reviewTarget(request: HostedReview["request"], patch?: DiffModel): ReviewTarget {
+  return {
+    changeRequestNumber: request.number,
+    requestUrl: patch?.requestUrl ?? request.url,
+    headCommitId: patch?.headCommitId ?? request.headCommitId,
+  };
 }
