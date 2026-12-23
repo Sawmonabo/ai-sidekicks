@@ -82,6 +82,11 @@ pub enum ShellCommandEnd {
     /// The shell marked an end or its prompt with no command started, so the command never ran:
     /// the tool answers that it did not run.
     NotStarted,
+    /// The start deadline passed with no shell mark confirming what happened to the input.
+    StartUnconfirmed {
+        /// The terminal accepted the interrupt, but the shell did not confirm a new prompt.
+        interrupt_accepted: bool,
+    },
     /// The shell marked its next prompt with no end mark: the tool answers that the command ended
     /// with no exit code.
     PromptWithoutEnd,
@@ -244,51 +249,56 @@ async fn run_command(
         if let Some((capture, window)) = &window {
             capture.command_began(window, true).await;
         }
-        let start_timed_out = tokio::select! {
-            biased;
-            _ = seen.wait_for(|now| now.command_starts > at_write.command_starts ||
-                now.command_ends > at_write.command_ends || now.prompts > at_write.prompts) => false,
-            _ = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
-            () = tokio::time::sleep_until(start_deadline) => true,
-        };
-        if start_timed_out {
-            let cleared = match input.admit_run_write(
-                run.clone(),
-                "\x03".to_owned(),
-                Arc::clone(&marks),
-                at_write,
-                None,
-            ) {
-                Ok(write) => write.answered().await,
-                Err(error) => Err(error.into()),
+        let mut interrupt_accepted = None;
+        let mut shell_ended = false;
+        let (command_end, window_end) = loop {
+            // The mark reader holds this same lock while recording the first end and
+            // advancing the counters. A late start keeps the capture open for its own end.
+            let started = {
+                let _reading = lock(&marks.command);
+                let now = *seen.borrow_and_update();
+                if let Some((end, window_end)) = read_end(
+                    now,
+                    at_write,
+                    shell_ended || *progress.borrow() != ShellOutputEnd::Running,
+                    interrupt_accepted,
+                    tracking.as_deref(),
+                ) {
+                    if matches!(
+                        end,
+                        ShellCommandEnd::NotStarted | ShellCommandEnd::StartUnconfirmed { .. }
+                    ) && now.command_starts == 0
+                    {
+                        marks.no_command_marks();
+                    }
+                    break (end, window_end);
+                }
+                now.command_starts > at_write.command_starts
             };
-            if let Err(error) = cleared
-                && *seen.borrow() == at_write
-            {
-                tracing::warn!(
-                    ?error,
-                    "a shell did not accept the interrupt for its unfinished line"
-                );
-            }
-        }
-        // A start can race the deadline. If it got there first, the interrupt was
-        // withheld and this job still owns its window through its end.
-        let no_marks = start_timed_out
-            && *seen.borrow() == at_write
-            && *progress.borrow() == ShellOutputEnd::Running;
-        let is_marked = no_marks
-            || tokio::select! {
+            tokio::select! {
                 biased;
-                marked = seen.wait_for(|now| {
-                    now.command_ends > at_write.command_ends || now.prompts > at_write.prompts
-                }) => marked.is_ok(),
-                _ended = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
-            };
-        let (command_end, window_end) =
-            read_end(*seen.borrow(), at_write, is_marked, tracking.as_deref());
-        if command_end == ShellCommandEnd::NotStarted && at_write.command_starts == 0 {
-            marks.no_command_marks();
-        }
+                _ = seen.changed() => {}
+                _ = progress.wait_for(|state| *state != ShellOutputEnd::Running) => shell_ended = true,
+                () = tokio::time::sleep_until(start_deadline), if !started => {
+                    let interrupt = match input.admit_run_write(
+                        run.clone(),
+                        "\x03".to_owned(),
+                        Arc::clone(&marks),
+                        at_write,
+                        None,
+                    ) {
+                        Ok(write) => write.answered().await,
+                        Err(error) => Err(error.into()),
+                    };
+                    if let Err(error) = &interrupt
+                        && *seen.borrow() == at_write
+                    {
+                        tracing::warn!(?error, "a shell did not accept the interrupt for its unfinished line");
+                    }
+                    interrupt_accepted = Some(interrupt.is_ok());
+                }
+            }
+        };
         let close = async {
             if let Some((capture, window)) = window {
                 capture.close_window(window, window_end).await;
@@ -338,41 +348,49 @@ impl Drop for Reservation<'_> {
     }
 }
 
-// The command's end from the marks `now` against those `at_write`: an end or a prompt with no
-// start is a command that never ran, an end mark its exit, a prompt alone an end untold; without
-// either mark, `is_marked` false, the shell ended.
+// An end or prompt confirms the line is finished. A timeout alone cannot do that.
 fn read_end(
     now: ShellMarksSeen,
     at_write: ShellMarksSeen,
-    is_marked: bool,
+    shell_ended: bool,
+    interrupt_accepted: Option<bool>,
     command: Option<&ShellCommand>,
-) -> (ShellCommandEnd, CommandWindowEnd) {
+) -> Option<(ShellCommandEnd, CommandWindowEnd)> {
     let is_started = now.command_starts > at_write.command_starts;
-    let observed = || {
-        if !is_marked {
-            ShellCommandEnd::ShellEnded
-        } else if !is_started {
+    let has_end = now.command_ends > at_write.command_ends;
+    let observed = if has_end || now.prompts > at_write.prompts {
+        if !is_started {
             ShellCommandEnd::NotStarted
-        } else if now.command_ends > at_write.command_ends {
+        } else if has_end {
             ShellCommandEnd::Exited {
                 exit_code: now.last_exit_code,
             }
         } else {
             ShellCommandEnd::PromptWithoutEnd
         }
+    } else if shell_ended {
+        ShellCommandEnd::ShellEnded
+    } else if !is_started {
+        ShellCommandEnd::StartUnconfirmed {
+            interrupt_accepted: interrupt_accepted?,
+        }
+    } else {
+        return None;
     };
     // Once a run lets go, the person can finish another command before this task wakes.
-    let end = command.map_or_else(observed, |command| *command.marked.get_or_init(observed));
+    let end = command.map_or(observed, |command| *command.marked.get_or_init(|| observed));
     let window_end = match end {
         ShellCommandEnd::Exited { exit_code } => CommandWindowEnd::Exited {
             exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
             signal: None,
         },
         ShellCommandEnd::ShellEnded if is_started => CommandWindowEnd::Untold,
-        ShellCommandEnd::PromptWithoutEnd => CommandWindowEnd::Untold,
+        ShellCommandEnd::PromptWithoutEnd | ShellCommandEnd::StartUnconfirmed { .. } => {
+            CommandWindowEnd::Untold
+        }
         ShellCommandEnd::NotStarted | ShellCommandEnd::ShellEnded => CommandWindowEnd::Unrun,
     };
-    (end, window_end)
+    Some((end, window_end))
 }
 
 // Opens the command's window on the registered capture, none where nothing is registered; a

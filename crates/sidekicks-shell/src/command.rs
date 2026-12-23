@@ -224,13 +224,21 @@ impl ShellCommand {
                  Call shell_wait {} to wait again.",
                 serde_json::json!({ "command_id": command })
             ),
+            Some(ShellCommandEnd::StartUnconfirmed { interrupt_accepted }) => {
+                failed = true;
+                let detail = if interrupt_accepted {
+                    "The terminal accepted an interrupt but the shell did not confirm a new prompt."
+                } else {
+                    "The interrupt failed. The unfinished line may still be in the shell."
+                };
+                format!(
+                    "Shell {terminal} did not confirm that the command started. {detail} Check the shell before retrying."
+                )
+            }
             Some(_) if output.stopped => self.start.stopped_message(),
             Some(ShellCommandEnd::NotStarted) => {
                 failed = true;
-                format!(
-                    "Not run: shell {terminal} did not start the command; it may have been \
-                         waiting for more input, such as a closing quote. Its line was cleared."
-                )
+                format!("Not run: shell {terminal} did not start the command.")
             }
             Some(ShellCommandEnd::Exited {
                 exit_code: Some(code),
@@ -371,7 +379,7 @@ impl ShellCommand {
     /// Reports whether the person stopped the command, including one stopped before submission.
     pub(crate) fn finish(&self, end: ShellCommandEnd) -> bool {
         let mut output = lock(&self.output);
-        self.marked.get_or_init(|| end);
+        let end = *self.marked.get_or_init(|| end);
         output.checks = None;
         output.console = None;
         if let Some(running) = self.running.upgrade() {
@@ -389,6 +397,7 @@ impl ShellCommand {
             let code = match end {
                 ShellCommandEnd::Exited { exit_code } => exit_code.and_then(ExitCode::new),
                 ShellCommandEnd::NotStarted
+                | ShellCommandEnd::StartUnconfirmed { .. }
                 | ShellCommandEnd::PromptWithoutEnd
                 | ShellCommandEnd::ShellEnded => None,
             };
