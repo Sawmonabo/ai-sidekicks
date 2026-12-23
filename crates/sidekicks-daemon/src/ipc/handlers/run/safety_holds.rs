@@ -115,22 +115,22 @@ impl RunSafetyHolds {
 
 impl RunStatePublisher for RunSafetyHolds {
     fn publish(&self, hold: RunSafetyBufferingUpdatedPayload) {
-        self.update(hold.session_id, hold.active, LiveUpdate::Hold(hold));
+        self.update(hold.session_id, hold.active, &LiveUpdate::Hold(hold));
     }
 
     fn publish_session_send(&self, send: RunSessionSend, open: bool) {
-        self.update(send.session_id, open, LiveUpdate::Send(send));
+        self.update(send.session_id, open, &LiveUpdate::Send(send));
     }
 }
 
 impl RunSafetyHolds {
-    fn update(&self, session_id: SessionId, open: bool, update: LiveUpdate) {
+    fn update(&self, session_id: SessionId, open: bool, update: &LiveUpdate) {
         let mut sessions = self.lock();
         let session = sessions.by_session.entry(session_id).or_default();
         if open {
             session.active.keep(update.clone());
         } else {
-            session.active.0.retain(|kept| !kept.same_subject(&update));
+            session.active.0.retain(|kept| !kept.same_subject(update));
         }
         for stream in session.streams.values() {
             stream.add(update.clone(), &session.active);

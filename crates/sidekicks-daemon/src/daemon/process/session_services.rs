@@ -664,7 +664,7 @@ pub(crate) fn build_session_services(
     let chat_version_recording = {
         let chat_versions = Arc::clone(&chat_versions);
         tokio::spawn(async move {
-            chat_versions.record_reported_writes(workspace_writes).await;
+            Box::pin(chat_versions.record_reported_writes(workspace_writes)).await;
         })
     };
     let mcp_first_observations = tokio::spawn(mcp_first_observations);

@@ -414,6 +414,6 @@ fn command_error(error: HandlerError) -> AgentToolError {
             ))
         }
         HandlerError::Refused(refusal) => AgentToolError::Refused(refusal.message),
-        error => AgentToolError::failed(error),
+        HandlerError::Internal(error) => AgentToolError::Failed(error),
     }
 }

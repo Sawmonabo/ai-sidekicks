@@ -147,8 +147,7 @@ impl Changes {
                         let mut paths = std::mem::take(members.command_paths).into_map();
                         let mut entries = paths
                             .remove(&provider)
-                            .map(|values| values.as_slice().to_vec())
-                            .unwrap_or_default();
+                            .map_or_default(|values| values.into_iter().collect::<Vec<_>>());
                         entries.retain(|entry| !same_place(entry.place.as_ref(), place.as_ref()));
                         if let Some(path) = command_path {
                             entries.push(ProviderCommandPath { place, path });
@@ -211,7 +210,7 @@ impl Changes {
                     }
                 }
                 self.knobs(provider, move |knobs| {
-                    knobs.available_for_new_sessions = Some(available_for_new_sessions)
+                    knobs.available_for_new_sessions = Some(available_for_new_sessions);
                 })
                 .await
             }
@@ -220,7 +219,7 @@ impl Changes {
                 helpers_at_once,
             } => {
                 self.knobs(provider, move |knobs| {
-                    knobs.helpers_at_once = Some(helpers_at_once)
+                    knobs.helpers_at_once = Some(helpers_at_once);
                 })
                 .await
             }
@@ -237,7 +236,7 @@ impl Changes {
                     return Err(invalid_value().into());
                 }
                 self.knobs(provider, move |knobs| {
-                    knobs.helper_depth = Some(helper_depth)
+                    knobs.helper_depth = Some(helper_depth);
                 })
                 .await
             }
@@ -257,7 +256,7 @@ impl Changes {
                     return Err(invalid_value().into());
                 }
                 self.knobs(provider, move |knobs| {
-                    knobs.auto_compact_percent = Some(auto_compact_percent)
+                    knobs.auto_compact_percent = Some(auto_compact_percent);
                 })
                 .await
             }
@@ -286,7 +285,7 @@ impl Changes {
                     )
                 })?;
                 row.check_value(place.as_ref(), value.as_ref())
-                    .map_err(|_| invalid_value())?;
+                    .map_err(|error| invalid_value().with_source(error))?;
                 let place = if matches!(value, Some(ProviderValue::Switch(_))) {
                     installations
                         .key(ProviderPlaceRequest {

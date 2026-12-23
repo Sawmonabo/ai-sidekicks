@@ -44,8 +44,11 @@ type Reply = Result<Response, Failure>;
 
 /// The same tools, registrations and provider decisions used by hosted sessions.
 pub(crate) struct ToolSources {
+    /// Resolves the caller's provider to its registered driver.
     pub(crate) providers: Arc<ProviderRegistry>,
+    /// Handles terminal tool calls through the same callbacks as hosted sessions.
     pub(crate) host: Arc<CallbackToolHost>,
+    /// Session tools registered for the current daemon.
     pub(crate) offered: &'static [AgentTool],
 }
 
@@ -111,7 +114,7 @@ impl Bridge {
         let (parts, body) = request.into_parts();
         let values = parts.headers.get_all(header::AUTHORIZATION);
         let mut authorization = values.iter();
-        if !token.admits(authorization.next().map(|value| value.as_bytes()))
+        if !token.admits(authorization.next().map(header::HeaderValue::as_bytes))
             || authorization.next().is_some()
         {
             return Err(Failure(
@@ -140,7 +143,7 @@ impl Bridge {
                     .await
             }
             "/session.receive" => {
-                peer::receive(parse_received(&bytes, Vec::new())?);
+                peer::receive(&parse_received(&bytes, Vec::new())?);
                 Ok(Json(serde_json::json!({})).into_response())
             }
             "/tool.run" => {

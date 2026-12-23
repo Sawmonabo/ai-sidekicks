@@ -110,9 +110,13 @@ impl SessionMessageService {
                 .await
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?
             {
-                SessionMessageState::Queued => continue,
+                SessionMessageState::Queued => {}
                 SessionMessageState::Delivered => return Ok(SessionInboxRoute::Consumed),
-                _ => {
+                SessionMessageState::Sent
+                | SessionMessageState::Held
+                | SessionMessageState::Refused
+                | SessionMessageState::NotDelivered
+                | SessionMessageState::Replied => {
                     return Err(SessionSendError::Refused(
                         "The peer message was not delivered.".into(),
                     ));

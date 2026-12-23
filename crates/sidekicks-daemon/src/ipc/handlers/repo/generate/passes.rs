@@ -63,7 +63,9 @@ impl Model {
         bound
             .checked_sub(INSTRUCTIONS.len() + READ.len().max(form.prompt().len()) + 3)
             .filter(|size| *size >= 4)
-            .ok_or_else(|| failed("The model’s window cannot hold the generation instructions."))
+            .ok_or_else(|| {
+                failed("The model’s window cannot hold the generation instructions.").into()
+            })
     }
 
     async fn pass(
@@ -95,8 +97,17 @@ impl Model {
             .await
             .map_err(generation_error)?
         {
-            GenerationReply::Answer(text) => serde_json::from_str(&text)
-                .map_err(|_| failed("The provider returned an unreadable answer.")),
+            GenerationReply::Answer(text) => serde_json::from_str(&text).map_err(|error| {
+                // A serde error can quote the answer, including the contents of a patch.
+                failed("The provider returned an unreadable answer.")
+                    .with_source(format!(
+                        "{:?} at line {}, column {}",
+                        error.classify(),
+                        error.line(),
+                        error.column()
+                    ))
+                    .into()
+            }),
             GenerationReply::Refused(words) => Err(refused(&words)),
         }
     }
@@ -162,9 +173,7 @@ struct Batch<'model> {
 impl Batch<'_> {
     async fn append(&mut self, label: &str, mut text: &str) -> Result<(), HandlerError> {
         if label.len() + 4 > self.budget {
-            return Err(failed(
-                "The model’s window cannot hold a changed file’s name.",
-            ));
+            return Err(failed("The model’s window cannot hold a changed file’s name.").into());
         }
         // Start a whole file on the next pass where possible. Oversized files are
         // split at UTF-8 boundaries and every piece is identified by the same path.
@@ -192,9 +201,7 @@ impl Batch<'_> {
             self.notes = format!("{}\n{}\n", reduced.title.as_str(), reduced.description);
         }
         if self.notes.len() + words.len() > self.budget {
-            return Err(failed(
-                "The provider’s summaries exceeded its own context window.",
-            ));
+            return Err(failed("The provider’s summaries exceeded its own context window.").into());
         }
         self.notes.push_str(&words);
         Ok(())

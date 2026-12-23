@@ -49,26 +49,26 @@ enum Reply {
 
 impl Reply {
     async fn receive(stream: &mut WslStream, redaction: &RunRedaction) -> Result<Self, PortError> {
-        match stream.read_reply().await? {
-            Self::Failed {
-                message,
-                code,
-                detail,
-            } => {
-                let message = redaction.scrub(&message).into_owned();
-                if let Some(code) = code {
-                    let mut failure = DomainError::new(message, code);
-                    if let Some(detail) = detail {
-                        let mut fields = Value::Object(*detail);
-                        redaction.scrub_json(&mut fields);
-                        failure = failure.with_detail(fields);
-                    }
-                    Err(failure.into())
-                } else {
-                    Err(message.into())
-                }
+        let reply = stream.read_reply().await?;
+        let Self::Failed {
+            message,
+            code,
+            detail,
+        } = reply
+        else {
+            return Ok(reply);
+        };
+        let message = redaction.scrub(&message).into_owned();
+        if let Some(code) = code {
+            let mut failure = DomainError::new(message, code);
+            if let Some(detail) = detail {
+                let mut fields = Value::Object(*detail);
+                redaction.scrub_json(&mut fields);
+                failure = failure.with_detail(fields);
             }
-            reply => Ok(reply),
+            Err(failure.into())
+        } else {
+            Err(message.into())
         }
     }
 
@@ -279,7 +279,7 @@ impl StepActionApproval for Approval {
                     allowed,
                 })
                 .await
-                .map_err(|_| "The workflow command ended.")?;
+                .map_err(|mpsc::error::SendError(_)| "The workflow command ended.")?;
             tokio::select! {
                 ()=check.cancel.cancelled()=>Err("The step was canceled.".into()),
                 result=wait=>{result?;Ok(StepActionVerdict::Allowed)}

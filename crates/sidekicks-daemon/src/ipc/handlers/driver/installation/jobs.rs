@@ -183,7 +183,10 @@ impl Installations {
                     return fail(&error.to_string(), lookup.installer);
                 }
                 Err(error) => {
-                    tracing::warn!(%error,"no marker was available for the requested update")
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "no marker was available for the requested update"
+                    );
                 }
             }
         }

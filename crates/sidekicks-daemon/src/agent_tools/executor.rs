@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use sidekicks_agent::tools::bridge;
 use sidekicks_agent::tools::group::AgentTool;
 use sidekicks_agent::tools::session::{self, list, options, read, search};
+use sidekicks_agent::tools::shell;
 use sidekicks_provider::callback_tools::host::{CallbackToolExecutor, CallbackToolPortError};
 use sidekicks_provider::driver::callback_tool::CallbackToolSessionLink;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
@@ -34,7 +35,7 @@ static ANSWERED_SESSION_TOOLS: LazyLock<Vec<AgentTool>> = LazyLock::new(|| {
     session::TOOLS
         .into_iter()
         .chain(bridge::TOOLS)
-        .chain(sidekicks_agent::tools::shell::TOOLS)
+        .chain(shell::TOOLS)
         .chain(super::workflow::tools())
         .collect()
 });
@@ -212,7 +213,6 @@ impl SessionToolExecutor {
     ) -> Result<String, AgentToolError> {
         let caller = &call.session_id;
         let name = call.tool_name.as_str();
-        use sidekicks_agent::tools::shell;
         if call.terminal.is_some() && matches!(name, shell::LIST | shell::RUN | shell::WAIT) {
             return Err(AgentToolError::Refused(
                 "Only a hosted session has shared shells.".to_owned(),

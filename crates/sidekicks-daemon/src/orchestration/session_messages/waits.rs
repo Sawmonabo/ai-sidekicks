@@ -407,11 +407,10 @@ impl SessionMessageService {
                 format!("@{name}")
             },
             result: Some(result),
-            body: match end {
-                SessionWaitEnd::Finished { answer } => {
-                    answer.split_once('\n').map(|(_, rest)| rest.to_owned())
-                }
-                _ => None,
+            body: if let SessionWaitEnd::Finished { answer } = end {
+                answer.split_once('\n').map(|(_, rest)| rest.to_owned())
+            } else {
+                None
             },
             failed: matches!(
                 end,
@@ -531,9 +530,12 @@ pub(super) fn read_outcome(
                 .optional()?
                 .flatten();
             SessionWaitEnd::NeedsPerson {
-                what: what.unwrap_or_else(|| match state {
-                    RunState::WaitingForApproval => "approval".into(),
-                    _ => "an answer".into(),
+                what: what.unwrap_or_else(|| {
+                    if state == RunState::WaitingForApproval {
+                        "approval".into()
+                    } else {
+                        "an answer".into()
+                    }
                 }),
             }
         }
@@ -551,7 +553,11 @@ pub(super) fn read_outcome(
                 .unwrap_or_else(|| format!("The turn {}.", <&'static str>::from(state)));
             SessionWaitEnd::Failed { notice }
         }
-        _ => return Ok((Some(run_id), None)),
+        RunState::Queued
+        | RunState::Starting
+        | RunState::Running
+        | RunState::Pausing
+        | RunState::Paused => return Ok((Some(run_id), None)),
     };
     Ok((Some(run_id), Some(end)))
 }

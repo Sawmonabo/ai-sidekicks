@@ -61,7 +61,7 @@ use crate::daemon::process::workspace_services::{
 };
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
 use crate::daemon::status_methods::StatusMethodsDeps;
-use crate::ipc::handlers::driver::DriverMethodSources;
+use crate::ipc::handlers::driver::{DriverMethodSources, rules};
 use crate::ipc::handlers::mcp::McpMethodSources;
 use crate::ipc::handlers::repo::diff::register_git_diff;
 use crate::ipc::handlers::session::controls::SessionControlMethods;
@@ -517,8 +517,7 @@ pub(crate) async fn register_method_inputs(
     browser.follow_processes(move |id| {
         let (terminals, mut roots) = shell_roots
             .upgrade()
-            .map(|table| table.process_roots(id))
-            .unwrap_or_default();
+            .map_or_default(|table| table.process_roots(id));
         roots.extend(provider_roots.exclusive_process_id(id));
         (terminals, roots)
     });
@@ -630,7 +629,6 @@ pub(crate) async fn register_method_inputs(
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         price_list: Arc::clone(&providers.ports.price_list),
     });
-    use crate::ipc::handlers::driver::rules;
     rules::register(
         builder,
         rules::RuleMethods {

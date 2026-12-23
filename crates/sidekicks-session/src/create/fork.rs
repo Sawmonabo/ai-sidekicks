@@ -3,6 +3,7 @@
 //! the workspace, even after the parent was purged.
 
 use std::borrow::Cow;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -141,13 +142,22 @@ impl SessionForks {
     ) -> Result<SessionForkResponse, ForkError> {
         let service = Arc::clone(self);
         let key = request.client_idempotency_key.clone();
-        self.creation.key_lock.run_held(key.clone(), async move {
-            service.fork_held(request, settings).await
-        }, move |outcome: &Result<SessionForkResponse, ForkError>| {
-            if let Err(error) = outcome {
-                tracing::error!(%error, key = key.as_str(), "fork failed after the caller disconnected");
-            }
-        }).await?
+        self.creation
+            .key_lock
+            .run_held(
+                key.clone(),
+                async move { Box::pin(service.fork_held(request, settings)).await },
+                move |outcome: &Result<SessionForkResponse, ForkError>| {
+                    if let Err(error) = outcome {
+                        tracing::error!(
+                            error = error as &(dyn Error + 'static),
+                            key = key.as_str(),
+                            "fork failed after the caller disconnected"
+                        );
+                    }
+                },
+            )
+            .await?
     }
 
     async fn fork_held(

@@ -519,12 +519,10 @@ impl AgentCalls for BackgroundTasks {
     }
 
     fn resume(&self, call: AgentCall) -> BoxFuture<'_, ()> {
-        async move {
-            self.messages
-                .stop
-                .run_until_cancelled(self.resume_mcp(call))
-                .await;
-        }
-        .boxed()
+        self.messages
+            .stop
+            .run_until_cancelled(self.resume_mcp(call))
+            .map(drop)
+            .boxed()
     }
 }

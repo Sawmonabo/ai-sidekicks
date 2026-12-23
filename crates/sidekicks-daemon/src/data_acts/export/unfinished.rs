@@ -18,7 +18,7 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 // The file in a running export's folder that says the export has not ended, holding its job's id.
 pub(super) const UNFINISHED_MARKER_FILE_NAME: &str = ".sidekicks-export-unfinished";
 
-// The file in the data folder that names the running export's folder.
+/// The file in the data folder that names the running export's folder.
 pub(crate) const RUNNING_EXPORT_RECORD_FILE_NAME: &str = "running-export.json";
 
 // The marker and the record are the service's own, read by no one else.

@@ -129,20 +129,25 @@ impl Generate {
 fn generation_error(error: DriverError) -> HandlerError {
     let error = HandlerError::from(error);
     if let HandlerError::Refused(refusal) = &error {
-        match refusal.code {
+        if matches!(
+            refusal.code,
             RefusalCode::ProviderAccountNotAuthenticated
-            | RefusalCode::ProviderAccountAllowanceExhausted
-            | RefusalCode::ProviderTimeout
-            | RefusalCode::ProviderNotInstalled
-            | RefusalCode::SystemInternalError => return error,
-            RefusalCode::ProviderAccountNotFound | RefusalCode::ProviderAccountNotRegistered => {
-                return DomainError::new(
-                    &refusal.message,
-                    RefusalCode::ProviderAccountNotAuthenticated,
-                )
-                .into();
-            }
-            _ => {}
+                | RefusalCode::ProviderAccountAllowanceExhausted
+                | RefusalCode::ProviderTimeout
+                | RefusalCode::ProviderNotInstalled
+                | RefusalCode::SystemInternalError
+        ) {
+            return error;
+        }
+        if matches!(
+            refusal.code,
+            RefusalCode::ProviderAccountNotFound | RefusalCode::ProviderAccountNotRegistered
+        ) {
+            return DomainError::new(
+                &refusal.message,
+                RefusalCode::ProviderAccountNotAuthenticated,
+            )
+            .into();
         }
         if let Some(words) = refusal
             .detail
@@ -150,16 +155,18 @@ fn generation_error(error: DriverError) -> HandlerError {
             .and_then(|fields| fields.get("providerFailureDetail"))
             .and_then(Value::as_str)
         {
-            return failed(words);
+            return failed(words).into();
         }
     }
+    // Provider words belong in the response. Logging the driver error can echo private input.
     match read_provider_failure_words(&error) {
         Some(words) => failed(words.as_str()),
         None => failed(&error.to_string()),
     }
+    .into()
 }
 
-fn failed(words: &str) -> HandlerError {
+fn failed(words: &str) -> DomainError {
     let detail = GitGenerateFailedDetails {
         provider_failure_detail: read_provider_words(words).unwrap_or_else(|| {
             read_provider_words("The provider did not return any text.").expect("nonempty")
@@ -167,7 +174,6 @@ fn failed(words: &str) -> HandlerError {
     };
     DomainError::new("Couldn’t generate text", RefusalCode::GitGenerateFailed)
         .with_detail(json!(detail))
-        .into()
 }
 
 fn refused(words: &str) -> HandlerError {

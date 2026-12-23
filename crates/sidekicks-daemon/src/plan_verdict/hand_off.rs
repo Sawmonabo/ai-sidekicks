@@ -356,14 +356,13 @@ impl HandOffSeeding for PlanHandOff {
                 .read_plan_text(plan_id)
                 .await?
                 .ok_or(PlanTextGone)?;
-            self.verdicts
-                .write_seed_manifest(
-                    hand_off.session_id,
-                    hand_off.planning_session_id,
-                    plan_id,
-                    text,
-                )
-                .await?;
+            Box::pin(self.verdicts.write_seed_manifest(
+                hand_off.session_id,
+                hand_off.planning_session_id,
+                plan_id,
+                text,
+            ))
+            .await?;
             self.record_step(plan_id, PlanHandOffStep::Activation);
             Ok(())
         }

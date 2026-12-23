@@ -30,7 +30,7 @@ pub(super) struct Hint {
 }
 
 /// Retains a digest only, without creating an arrival or a transcript row.
-pub(super) fn receive(hint: Hint) {
+pub(super) fn receive(hint: &Hint) {
     let key = (hint.session_id, blake3::hash(hint.text.as_bytes()));
     lock(&HINTS).put(key, Instant::now());
 }

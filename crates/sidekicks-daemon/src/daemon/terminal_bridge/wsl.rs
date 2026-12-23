@@ -35,7 +35,9 @@ use crate::daemon::run_folder::prepare_run_folder;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Request {
+    /// Bind the endpoint on demand and confirm it is ready.
     Ensure,
+    /// Check one local caller and relay its connection to the host.
     Accept,
 }
 

@@ -338,10 +338,10 @@ pub(crate) fn check_folder_contents(data: &Path, paths: Vec<PathBuf>) -> io::Res
                 }
                 if path == workspaces
                     && child.depth() == 1
-                    && !child
+                    && child
                         .file_name()
                         .to_str()
-                        .is_some_and(|name| SessionId::new(name).is_ok())
+                        .is_none_or(|name| SessionId::new(name).is_err())
                 {
                     return Err(io::Error::other(format!(
                         "the workspace entry {} does not belong to a session",

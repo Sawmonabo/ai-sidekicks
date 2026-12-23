@@ -18,16 +18,27 @@ use tokio::sync::oneshot;
 /// The parties to a send, and the original tool row where later readings belong.
 #[derive(Clone, Debug)]
 pub(crate) struct SendContext {
+    /// Origin of the delivery and destination of any answer.
     pub(crate) sender_session_id: SessionId,
+    /// Session that receives the message.
     pub(crate) target_session_id: SessionId,
+    /// Sender label shown with the incoming message.
     pub(crate) sender_name: String,
+    /// Receiver label kept for the sender's progress and answer.
     pub(crate) target_name: String,
+    /// Whether delivery goes to a terminal session outside the hosted queue.
     pub(crate) is_terminal_target: bool,
+    /// Whether the sender has no hosted session log for its side of the exchange.
     pub(crate) is_terminal_caller: bool,
+    /// The sending run, when a run initiated the message.
     pub(crate) run_id: Option<RunId>,
+    /// The original tool call to update as the delivery advances.
     pub(crate) tool_call_id: Option<ToolCallId>,
+    /// Whether the caller asked to follow the receiving turn to its outcome.
     pub(crate) waiting: bool,
+    /// The sending draft's staged files, before copying them to the receiver.
     pub(crate) composer_attachments: Vec<sidekicks_contracts::artifacts::id::ArtifactId>,
+    /// Mentions in a person's message. An empty list still identifies a composer send.
     pub(crate) composer_mentions: Option<Vec<SessionId>>,
 }
 
@@ -215,7 +226,7 @@ impl SendStates {
                 message_id,
                 turn_record,
             } => {
-                turn = turn_record.clone();
+                turn.clone_from(turn_record);
                 (message_id, State::Delivered)
             }
             Reading::Arrived(arrival) => {

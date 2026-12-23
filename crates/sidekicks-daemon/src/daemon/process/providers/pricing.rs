@@ -252,7 +252,10 @@ impl CallPrices {
             match result {
                 Ok(waiting) => prices.set_calls_held(waiting),
                 Err(error) => {
-                    tracing::warn!(%error,"unpriced voice calls could not be read or updated")
+                    tracing::warn!(
+                        error = error.as_ref() as &dyn std::error::Error,
+                        "unpriced voice calls could not be read or updated"
+                    );
                 }
             }
             tokio::select! {

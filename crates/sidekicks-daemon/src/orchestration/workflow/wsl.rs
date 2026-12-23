@@ -73,8 +73,9 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     let request = serde_json::from_value(arguments)?;
     let services = SERVICES.get_or_try_init(|| Services::new(spawner)).await?;
-    match request {
-        Request::Launch => services.launcher.serve(git, stream).await,
-        other => sidekicks_workflow::wsl::serve(spawner, &services.packages, other, stream).await,
+    if matches!(request, Request::Launch) {
+        services.launcher.serve(git, stream).await
+    } else {
+        sidekicks_workflow::wsl::serve(spawner, &services.packages, request, stream).await
     }
 }

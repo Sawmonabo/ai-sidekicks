@@ -92,40 +92,35 @@ impl LimitChanges {
             let weak = weak.clone();
             let following = followers.follow_all(move |event| {
                 let envelope = &event.envelope;
-                let mut reports = Reports::default();
-                match envelope.event_type() {
-                    SessionEventType::UsageTokenCountRecorded
-                    | SessionEventType::UsageCostUpdated
-                    | SessionEventType::AgentRunRunning => reports.spend = true,
-                    SessionEventType::SessionNoticePosted
-                        if envelope
+                let kind = envelope.event_type();
+                let reports = Reports {
+                    spend: matches!(
+                        kind,
+                        SessionEventType::UsageTokenCountRecorded
+                            | SessionEventType::UsageCostUpdated
+                            | SessionEventType::AgentRunRunning
+                    ) || (kind == SessionEventType::SessionNoticePosted
+                        && envelope
                             .payload()
                             .get("kind")
-                            .is_some_and(|kind| kind == "voiceEnded") =>
-                    {
-                        reports.spend = true;
-                    }
-                    SessionEventType::AgentRunInterrupted
-                        if envelope
+                            .is_some_and(|kind| kind == "voiceEnded")),
+                    interrupted: kind == SessionEventType::AgentRunInterrupted
+                        && envelope
                             .payload()
                             .get("trigger")
-                            .is_some_and(|cause| cause == "spendLimit") =>
-                    {
-                        reports.interrupted = true;
-                    }
-                    SessionEventType::AgentRunStopped
-                        if envelope
+                            .is_some_and(|cause| cause == "spendLimit"),
+                    stopped: kind == SessionEventType::AgentRunStopped
+                        && envelope
                             .payload()
                             .get("trigger")
-                            .is_some_and(|cause| cause == "tokenLimit") =>
-                    {
-                        reports.stopped = true;
-                    }
-                    _ => return Ok(()),
+                            .is_some_and(|cause| cause == "tokenLimit"),
+                };
+                if !reports.spend && !reports.interrupted && !reports.stopped {
+                    return Ok(());
                 }
                 if let Some(service) = weak.upgrade() {
                     let session_id = envelope.session_id();
-                    if reports.spend && envelope.event_type() != SessionEventType::AgentRunRunning {
+                    if reports.spend && kind != SessionEventType::AgentRunRunning {
                         service.queue.admission().note_spend_change(session_id);
                     }
                     let mut pending = lock(&service.pending);

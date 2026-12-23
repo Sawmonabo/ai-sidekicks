@@ -40,6 +40,7 @@ use sidekicks_session::staged_attachments::StagedAttachments;
 use sidekicks_session::tags::SessionTagService;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_shell::table::ShellTable;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_workspace::clone::service::CloneService;
@@ -371,7 +372,7 @@ pub(crate) fn register_method_tables(
     )?;
     let mcp_servers = Arc::new(services.mcp_servers);
     let attachments = Arc::new(SessionAttachmentMethods {
-        turns: Default::default(),
+        turns: KeyedLock::default(),
         signals: Arc::clone(&services.runs.queue.signals),
         store: services.staged_attachments,
         drafts: services.drafts,

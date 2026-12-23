@@ -1,7 +1,7 @@
 //! Sending one session's message to another: the target resolved by the directory, the named
 //! files read all or none and staged as the receiving session's own attachments, and the message
 //! handed to the receiving driver, whose `sent` opens the send's entry.
-use std::path::PathBuf;
+use std::path::Path;
 
 use sidekicks_agent::tools::session::send::SessionSendResult;
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -31,10 +31,15 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLe
 /// An approved message, with paths resolved against the sending session's folder.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionMessageSend {
+    /// The sender and receiver resolved before copying any files.
     pub(crate) context: SendContext,
+    /// Stable across retries so a committed message is delivered only once.
     pub(crate) message_id: QueueItemId,
+    /// The sender's permission level carried to the receiving driver.
     pub(crate) sender_level: PermissionLevel,
+    /// Message text without the composer's addressing prefix.
     pub(crate) body: String,
+    /// Files to copy in order before handing off the message.
     pub(crate) files: Vec<FilesystemPath>,
 }
 
@@ -53,18 +58,25 @@ pub(crate) enum SessionSendError {
     /// The receiver's driver failed the delivery.
     #[error(transparent)]
     Driver(#[from] DriverError),
+    /// The session's message or wait store failed.
     #[error(transparent)]
     Messaging(#[from] SessionMessagingError),
+    /// The session log could not commit the update.
     #[error(transparent)]
     Event(#[from] sidekicks_store::events::session::appender::SessionEventAppendError),
+    /// The update could not be encoded for the session log.
     #[error(transparent)]
     Draft(#[from] sidekicks_store::events::session::appender::SessionEventDraftError),
+    /// SQLite could not read the session or delivery record.
     #[error(transparent)]
     Query(#[from] rusqlite::Error),
+    /// The database reader could not run the query.
     #[error(transparent)]
     Read(#[from] DatabaseReadError),
+    /// A service needed for the handoff failed.
     #[error(transparent)]
     Internal(#[from] Box<dyn std::error::Error + Send + Sync>),
+    /// The reason delivery was refused, ready to show the caller.
     #[error("{0}")]
     Refused(String),
 }
@@ -114,8 +126,10 @@ impl SessionMessageService {
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?
             .into_iter()
             .map(|file| match file {
-                ProviderAttachment::Resolved(file) => file_path(file.path),
-                other => Err(SessionSendError::Refused(compose_attachment_text(&other))),
+                ProviderAttachment::Resolved(file) => file_path(&file.path),
+                unresolved @ ProviderAttachment::Unresolved(_) => Err(SessionSendError::Refused(
+                    compose_attachment_text(&unresolved),
+                )),
             })
             .collect()
     }
@@ -180,9 +194,9 @@ impl SessionMessageService {
                         .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
                 for file in &mut attachments {
                     let path = home
-                        .mounted_path(&self.paths.1, std::path::Path::new(file.as_str()))
+                        .mounted_path(&self.paths.1, Path::new(file.as_str()))
                         .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-                    *file = file_path(path)?;
+                    *file = file_path(&path)?;
                 }
             }
         }
@@ -323,19 +337,19 @@ impl SessionMessageService {
         let target = context.target_session_id;
         let inserted = self.states.open(&delivery, context);
         let sent = self.deliver(delivery, inserted).await;
-        if !matches!(
+        if matches!(
             sent,
             Ok(SessionMessageSent::Sent | SessionMessageSent::Queued)
         ) {
-            self.states.close(&message_id.to_string());
-        } else {
             let _subscribers = self.incoming.send(target);
+        } else {
+            self.states.close(&message_id.to_string());
         }
         sent
     }
 }
 
-fn file_path(path: PathBuf) -> Result<FilesystemPath, SessionSendError> {
+fn file_path(path: &Path) -> Result<FilesystemPath, SessionSendError> {
     FilesystemPath::new(path.to_string_lossy().into_owned())
         .map_err(|error| SessionSendError::Internal(Box::new(error)))
 }

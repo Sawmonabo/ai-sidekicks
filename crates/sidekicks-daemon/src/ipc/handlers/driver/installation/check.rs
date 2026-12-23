@@ -134,7 +134,7 @@ impl Installations {
                 .await
             {
                 Ok(build) => return Ok(Some(build)),
-                Err(DriverError::ExecutableUnresolvable(_)) => continue,
+                Err(DriverError::ExecutableUnresolvable(_)) => {}
                 Err(error) => return Err(io::Error::other(error)),
             }
         }
@@ -174,17 +174,16 @@ impl Installations {
                     let version = parsed_version
                         .clone()
                         .unwrap_or_else(|| raw_version.clone());
-                    let latest =
-                        previous
-                            .as_ref()
-                            .and_then(|previous| match &previous.installation {
-                                ProviderInstallation::Installed { latest_version, .. } => {
-                                    latest_version.clone().filter(|latest| {
-                                        sidekicks_provider::installation::is_newer(&version, latest)
-                                    })
-                                }
-                                _ => None,
-                            });
+                    let latest = previous.and_then(|previous| {
+                        let ProviderInstallation::Installed { latest_version, .. } =
+                            previous.installation
+                        else {
+                            return None;
+                        };
+                        latest_version.filter(|latest| {
+                            sidekicks_provider::installation::is_newer(&version, latest)
+                        })
+                    });
                     (
                         ProviderInstallation::Installed {
                             raw_version,
@@ -306,12 +305,13 @@ impl Installations {
 
 /// The installed build’s version, preserving unparsed versions.
 pub(super) fn version_of(installation: &ProviderInstallation) -> Option<ProviderVersion> {
-    match installation {
-        ProviderInstallation::Installed {
-            raw_version,
-            parsed_version,
-            ..
-        } => Some(parsed_version.as_ref().unwrap_or(raw_version).clone()),
-        _ => None,
-    }
+    let ProviderInstallation::Installed {
+        raw_version,
+        parsed_version,
+        ..
+    } = installation
+    else {
+        return None;
+    };
+    Some(parsed_version.as_ref().unwrap_or(raw_version).clone())
 }

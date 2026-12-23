@@ -91,7 +91,7 @@ impl SessionMessageService {
             .apply_intervention(request, actor.clone())
             .await?;
         if let Some((session, run, peer)) = exchange
-            && applied(&response)
+            && interrupt_result(&response).is_ok()
         {
             self.interrupt_peer(session, Some(run), peer, actor)
                 .await
@@ -231,19 +231,7 @@ impl SessionMessageService {
             .apply_intervention(request, actor)
             .await
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-        if applied(&response) {
-            return Ok(());
-        }
-        let reason = match response {
-            AgentRunInterveneResponse::Rejected {
-                rejection_reason, ..
-            } => rejection_reason.as_str().to_owned(),
-            AgentRunInterveneResponse::Failed { failure_reason, .. } => {
-                failure_reason.as_str().to_owned()
-            }
-            _ => "The provider did not confirm the stop.".to_owned(),
-        };
-        Err(SessionSendError::Refused(reason))
+        interrupt_result(&response).map_err(|reason| SessionSendError::Refused(reason.to_owned()))
     }
 
     async fn interrupt_peer(
@@ -393,9 +381,19 @@ fn handler_error(error: SessionSendError) -> HandlerError {
     HandlerError::Internal(Box::new(error))
 }
 
-fn applied(response: &AgentRunInterveneResponse) -> bool {
-    matches!(
-        response,
-        AgentRunInterveneResponse::Applied { .. } | AgentRunInterveneResponse::Degraded { .. }
-    )
+fn interrupt_result(response: &AgentRunInterveneResponse) -> Result<(), &str> {
+    match response {
+        AgentRunInterveneResponse::Applied { .. } | AgentRunInterveneResponse::Degraded { .. } => {
+            Ok(())
+        }
+        AgentRunInterveneResponse::Rejected {
+            rejection_reason, ..
+        } => Err(rejection_reason.as_str()),
+        AgentRunInterveneResponse::Failed { failure_reason, .. } => Err(failure_reason.as_str()),
+        AgentRunInterveneResponse::Requested { .. }
+        | AgentRunInterveneResponse::Accepted { .. }
+        | AgentRunInterveneResponse::Expired { .. } => {
+            Err("The provider did not confirm the stop.")
+        }
+    }
 }

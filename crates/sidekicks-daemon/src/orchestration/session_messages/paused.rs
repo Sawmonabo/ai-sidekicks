@@ -287,7 +287,11 @@ impl SessionMessageService {
                 SessionMessageState::Refused => SessionMessageSent::Refused {
                     words: previous.reason.unwrap_or_default(),
                 },
-                _ => SessionMessageSent::Sent,
+                SessionMessageState::Sent
+                | SessionMessageState::Delivered
+                | SessionMessageState::Held
+                | SessionMessageState::NotDelivered
+                | SessionMessageState::Replied => SessionMessageSent::Sent,
             });
         }
         let result = if !context.is_terminal_target && !self.accepting(target).await? {

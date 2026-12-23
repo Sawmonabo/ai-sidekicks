@@ -87,13 +87,13 @@ struct Part {
 }
 
 impl Part {
-    fn conversations(&mut self, provider: &str, account: Option<ProviderAccountId>) {
+    fn conversations(&mut self, provider: &str, account: Option<&ProviderAccountId>) {
         if let Some(descriptor) = descriptor_of(provider) {
             for components in descriptor.account_home_conversation_folders {
                 self.roots.push((
                     Root::Conversations {
                         provider: provider.to_owned(),
-                        account: account.clone(),
+                        account: account.cloned(),
                         components: components.iter().map(|part| (*part).to_owned()).collect(),
                     },
                     None,
@@ -137,7 +137,7 @@ fn list_parts(store: &Connection, trigger: BackupTrigger) -> MirrorResult<HashMa
                 parts
                     .entry(place)
                     .or_default()
-                    .conversations(&account.provider, Some(id.clone()));
+                    .conversations(&account.provider, Some(&id));
             }
         }
     }
@@ -339,22 +339,21 @@ async fn update_root(
         if entry.size.is_some() {
             stream.reply(&previous.is_none()).await?;
         }
-        let entry_id = match previous {
-            Some(previous) => previous,
-            None => {
-                insert_entry.execute(params![id, entry.relative, metadata])?;
-                let entry_id = mirror.last_insert_rowid();
-                let mut remaining = entry.size.unwrap_or_default();
-                let mut number = 0_i64;
-                while remaining > 0 {
-                    let count = chunk_size(remaining);
-                    stream.read_exact(&mut buffer[..count]).await?;
-                    insert_chunk.execute((entry_id, number, &buffer[..count]))?;
-                    remaining -= count as u64;
-                    number += 1;
-                }
-                entry_id
+        let entry_id = if let Some(previous) = previous {
+            previous
+        } else {
+            insert_entry.execute(params![id, entry.relative, metadata])?;
+            let entry_id = mirror.last_insert_rowid();
+            let mut remaining = entry.size.unwrap_or_default();
+            let mut number = 0_i64;
+            while remaining > 0 {
+                let count = chunk_size(remaining);
+                stream.read_exact(&mut buffer[..count]).await?;
+                insert_chunk.execute((entry_id, number, &buffer[..count]))?;
+                remaining -= count as u64;
+                number += 1;
             }
+            entry_id
         };
         mirror
             .prepare_cached("INSERT INTO kept_entries VALUES (?1)")?

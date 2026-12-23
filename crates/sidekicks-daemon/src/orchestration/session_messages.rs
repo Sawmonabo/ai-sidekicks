@@ -47,16 +47,26 @@ pub(crate) mod waits;
 
 /// A shared sender and intake for the providers' asynchronous delivery readings.
 pub(crate) struct SessionMessageService {
+    /// Resolves hosted and terminal sessions to their current drivers.
     pub(crate) directory: Arc<SessionDirectory>,
+    /// In-flight sends and their receiving turns, shared with the provider callbacks.
     pub(crate) states: SendStates,
+    /// Removes delivery notes once a driver has taken them.
     pub(crate) writer: Arc<DatabaseWriter>,
+    /// Records updates across both sessions and wakes followers after a commit.
     pub(crate) log: Arc<EventLogService>,
+    /// Appends a single session's delivery or tool update.
     pub(crate) appender: Arc<SessionEventAppender>,
+    /// Refreshes both sessions' previews after a message changes.
     pub(crate) list_feed: Arc<SessionListFeed>,
+    /// Orders handoffs, pause changes and queue drains for the same sessions.
     pub(crate) deliveries: KeyedLock<SessionId>,
     open_sessions: Arc<OpenSessions>,
+    /// Interrupts an exchange without keeping the session controls alive.
     pub(crate) interventions: Weak<InterventionService>,
+    /// Publishes a send's progress to followers of the calling run.
     pub(crate) run_states: Arc<dyn RunStatePublisher>,
+    /// Ends outstanding message work when the daemon shuts down.
     pub(crate) stop: CancellationToken,
     staging: Arc<StagedAttachmentStore>,
     attachments: Arc<dyn AttachmentResolver>,
@@ -64,6 +74,7 @@ pub(crate) struct SessionMessageService {
     alarm: ArmedInstant,
     arming: Mutex<()>,
     reminders: SessionReminderStore,
+    /// Keeps waits recoverable after the calling tool returns or the daemon restarts.
     pub(crate) waits: SessionWaitStore,
     pending: PendingCalls,
     notes: notes::PendingNotes,

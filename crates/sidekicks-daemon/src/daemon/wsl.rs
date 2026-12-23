@@ -203,7 +203,10 @@ impl Guest {
                     .await
             }
             sidekicks_workspace::wsl::Request::SERVICE => {
-                sidekicks_workspace::wsl::serve(&self.git, arguments, stream).await
+                Box::pin(sidekicks_workspace::wsl::serve(
+                    &self.git, arguments, stream,
+                ))
+                .await
             }
             sidekicks_workspace::file_watch::wsl::Request::SERVICE => {
                 sidekicks_workspace::file_watch::wsl::serve(&self.spawner, arguments, stream).await

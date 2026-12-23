@@ -20,6 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::methods::SessionRenameRequest;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
@@ -140,8 +141,8 @@ impl SessionToolExecutor {
         } else {
             let project = self.project(call, &request).await?;
             let lead = self.lead(call, listing, &request, None).await?;
-            let create = match project {
-                Some(project_id) => SessionCreateRequest::Project(SessionCreateProjectRequest {
+            let create = if let Some(project_id) = project {
+                SessionCreateRequest::Project(SessionCreateProjectRequest {
                     client_idempotency_key: key,
                     binding: SessionProjectBinding {
                         kind: ProjectBindingKind::Value,
@@ -152,27 +153,24 @@ impl SessionToolExecutor {
                     permission_level: Some(level),
                     session_mode: None,
                     group_id: None,
-                }),
-                None => {
-                    if request.group.is_some()
-                        || request.branch.is_some()
-                        || request.worktree.is_some()
-                    {
-                        return Err(AgentToolError::Refused(
-                            "Choose a project for this session.".into(),
-                        ));
-                    }
-                    SessionCreateRequest::Chat(SessionCreateChatRequest {
-                        client_idempotency_key: key,
-                        binding: SessionChatBinding {
-                            kind: ChatBindingKind::Value,
-                        },
-                        lead,
-                        permission_level: Some(level),
-                        session_mode: None,
-                        group_id: None,
-                    })
+                })
+            } else {
+                if request.group.is_some() || request.branch.is_some() || request.worktree.is_some()
+                {
+                    return Err(AgentToolError::Refused(
+                        "Choose a project for this session.".into(),
+                    ));
                 }
+                SessionCreateRequest::Chat(SessionCreateChatRequest {
+                    client_idempotency_key: key,
+                    binding: SessionChatBinding {
+                        kind: ChatBindingKind::Value,
+                    },
+                    lead,
+                    permission_level: Some(level),
+                    session_mode: None,
+                    group_id: None,
+                })
             };
             let id = self
                 .actions
@@ -374,7 +372,7 @@ impl SessionToolExecutor {
             && request.model.is_none()
         {
             if let Some(effort) = &request.effort {
-                lead.effort = Some(effort.clone())
+                lead.effort = Some(effort.clone());
             }
             return Ok(lead);
         }
@@ -391,7 +389,7 @@ impl SessionToolExecutor {
         let model_name = request
             .model
             .as_ref()
-            .map(|name| name.as_str())
+            .map(FreeFormText::as_str)
             .or_else(|| {
                 (provider == caller)
                     .then(|| listing.caller(call)?.model.as_deref())
@@ -458,8 +456,8 @@ impl SessionToolExecutor {
                 Ok(Some((root, current, inherited)))
             })
             .await?;
-        let branch = request.branch.as_ref().map(|name| name.as_str());
-        let worktree = request.worktree.as_ref().map(|name| name.as_str());
+        let branch = request.branch.as_ref().map(FreeFormText::as_str);
+        let worktree = request.worktree.as_ref().map(FreeFormText::as_str);
         let Some((repo, current, parent)) = checkout else {
             if branch.is_some() || worktree.is_some() {
                 return Err(AgentToolError::Refused(

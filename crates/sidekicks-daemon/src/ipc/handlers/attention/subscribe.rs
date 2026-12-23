@@ -96,7 +96,7 @@ impl ProjectionReader {
                 .await
                 .expect("the reader holds the launcher");
         } else {
-            std::future::pending().await
+            std::future::pending::<()>().await;
         }
     }
 

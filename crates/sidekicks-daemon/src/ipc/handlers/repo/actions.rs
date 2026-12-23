@@ -175,9 +175,12 @@ impl Actions {
         Checkout::open(self.git.clone(), Arc::clone(&self.reads), session)
             .await
             .map(Arc::new)
-            .map_err(|error| match error {
-                ActionError::Folder(WorkingFolderReadError::Refused(error)) => error.into(),
-                error => read_failure(error),
+            .map_err(|error| {
+                if let ActionError::Folder(WorkingFolderReadError::Refused(refusal)) = error {
+                    refusal.into()
+                } else {
+                    read_failure(error)
+                }
             })
     }
 
@@ -188,9 +191,9 @@ impl Actions {
         let checkout = self.checkout(session).await?;
         read_with_one_retry(
             || checkout.context(),
-            |error| match error {
-                ActionError::Hosting(cause) => cause.is_retryable(),
-                _ => matches!(error, ActionError::Git(_) | ActionError::Read(_)),
+            |error| {
+                matches!(error, ActionError::Git(_) | ActionError::Read(_))
+                    || matches!(error, ActionError::Hosting(cause) if cause.is_retryable())
             },
         )
         .await
@@ -212,9 +215,12 @@ impl Actions {
             .await?
             .plan(request, original_steps)
             .await
-            .map_err(|error| match error {
-                ActionError::Unavailable => changed(),
-                error => read_failure(error),
+            .map_err(|error| {
+                if matches!(error, ActionError::Unavailable) {
+                    changed()
+                } else {
+                    read_failure(error)
+                }
             })
     }
 

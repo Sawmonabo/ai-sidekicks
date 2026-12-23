@@ -139,7 +139,7 @@ impl SessionInspector {
                 },
                 Err(moved_back) => ProviderSessionError::AutoMemoryNotMovedBack {
                     session_id,
-                    stored,
+                    stored: Box::new(stored),
                     moved_back,
                 },
             });

@@ -91,8 +91,8 @@ async fn read_lead(
                 };
                 let pinned = if session.is_none() {
                     if let Some(id) = &request.provider_account_id
-                        && !query_registered_account(&snapshot, id)?
-                            .is_some_and(|account| account.provider == provider)
+                        && query_registered_account(&snapshot, id)?
+                            .is_none_or(|account| account.provider != provider)
                     {
                         return Err(DomainError::new(
                             "The provider account is not registered",

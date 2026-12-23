@@ -342,14 +342,13 @@ impl StepLauncher {
             }
         };
         let mut scratch = None;
-        let temporary_folder = match temporary_folder {
-            Some(path) => path,
-            None => {
-                let folder = tokio::task::spawn_blocking(tempfile::tempdir).await??;
-                let path = folder.path().to_path_buf();
-                scratch = Some(folder);
-                path
-            }
+        let temporary_folder = if let Some(path) = temporary_folder {
+            path
+        } else {
+            let folder = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+            let path = folder.path().to_path_buf();
+            scratch = Some(folder);
+            path
         };
         if launch.cancel.is_cancelled() {
             return Err("The step was canceled before it started.".into());

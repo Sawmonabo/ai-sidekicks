@@ -108,9 +108,8 @@ impl PlanHandOff {
         )
         .await;
         let failure = match attempt {
-            Ok(None) => return Ok(()),
+            Ok(None | Some((_, true, false))) => return Ok(()),
             Ok(Some((_, _, true))) => return self.end_under_lock(hold, fresh).await,
-            Ok(Some((_, true, false))) => return Ok(()),
             Ok(Some((record, false, false))) => {
                 match self.run_steps_within(deadline, &record).await {
                     Ok(()) => return Ok(()),

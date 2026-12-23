@@ -169,6 +169,13 @@ fn send_error(error: SessionSendError) -> HandlerError {
         SessionSendError::Refused(reason) => refused(reason),
         SessionSendError::Provider(error) => error.into(),
         SessionSendError::Staging(error) => error,
-        other => HandlerError::Internal(Box::new(other)),
+        SessionSendError::Internal(error) => HandlerError::Internal(error),
+        other @ (SessionSendError::Directory(_)
+        | SessionSendError::Driver(_)
+        | SessionSendError::Messaging(_)
+        | SessionSendError::Event(_)
+        | SessionSendError::Draft(_)
+        | SessionSendError::Query(_)
+        | SessionSendError::Read(_)) => HandlerError::Internal(Box::new(other)),
     }
 }

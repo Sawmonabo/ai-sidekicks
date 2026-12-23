@@ -110,27 +110,26 @@ impl HostedSignIn {
     async fn refresh(self: &Arc<Self>, session: &mut Session) -> Result<(), AccountError> {
         let client = session.client.as_ref().ok_or("no account is signed in")?;
         let keychain = self.services.keychain.as_ref();
-        let (key, refresh_token) = match &session.credentials {
-            Some(credentials) => (
+        let (key, refresh_token) = if let Some(credentials) = &session.credentials {
+            (
                 Arc::clone(&credentials.key),
                 credentials.refresh_token.clone(),
-            ),
-            None => {
-                let key = keychain
-                    .read(KEY_ITEM)
-                    .await?
-                    .as_ref()
-                    .and_then(item_seed)
-                    .and_then(|seed| DpopKey::from_scalar(&seed).ok());
-                let token = stored_refresh_token(keychain).await?;
-                let (Some(key), Some(token)) = (key, token) else {
-                    // An interrupted sign-out may have removed only the key.
-                    self.clear_sign_in(session, SignOut::Local).await?;
-                    self.revocations.send_pending().await;
-                    return Err("the saved sign-in is incomplete".into());
-                };
-                (Arc::new(key), token)
-            }
+            )
+        } else {
+            let key = keychain
+                .read(KEY_ITEM)
+                .await?
+                .as_ref()
+                .and_then(item_seed)
+                .and_then(|seed| DpopKey::from_scalar(&seed).ok());
+            let token = stored_refresh_token(keychain).await?;
+            let (Some(key), Some(token)) = (key, token) else {
+                // An interrupted sign-out may have removed only the key.
+                self.clear_sign_in(session, SignOut::Local).await?;
+                self.revocations.send_pending().await;
+                return Err("the saved sign-in is incomplete".into());
+            };
+            (Arc::new(key), token)
         };
         let request = OAuthRefreshTokenRequest {
             grant_type: OAuthRefreshTokenGrant::Value,

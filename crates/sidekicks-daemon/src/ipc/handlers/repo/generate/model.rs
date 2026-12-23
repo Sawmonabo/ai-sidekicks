@@ -150,8 +150,8 @@ impl Generate {
             .map_err(generation_error)?;
         Ok(Model {
             target,
-            driver,
             limits,
+            driver,
         })
     }
 }

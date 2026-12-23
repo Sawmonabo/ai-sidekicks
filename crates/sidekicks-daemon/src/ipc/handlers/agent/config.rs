@@ -28,9 +28,7 @@ pub(crate) fn register_agent_config_update(
             let queue = Arc::clone(&queue);
             async move {
                 let actor = calling_person(&context, AgentConfigUpdate::DESCRIPTOR.method)?;
-                Ok(switches
-                    .update(request, actor, &interventions, &queue)
-                    .await?)
+                Ok(Box::pin(switches.update(request, actor, &interventions, &queue)).await?)
             }
             .boxed()
         },

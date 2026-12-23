@@ -53,7 +53,7 @@ pub(crate) async fn serve(
                 Ok(socket) => socket.serve_native(bridge, token).await,
                 Err(error) => {
                     tracing::error!(%error, "the terminal bridge could not bind");
-                    std::future::pending().await
+                    std::future::pending::<()>().await;
                 }
             }
         };
@@ -86,7 +86,10 @@ impl Socket {
         }
         let address_file = folder.folder_path.join("bridge.address");
         let text = address.into_os_string().into_string().map_err(|path| {
-            io::Error::other(format!("the terminal socket address is not text: {path:?}"))
+            io::Error::other(format!(
+                "the terminal socket address is not text: {}",
+                PathBuf::from(path).display()
+            ))
         })?;
         write_file_atomically(&address_file, text, RUN_FOLDER_FILE_MODE)
             .await

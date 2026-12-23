@@ -7,6 +7,7 @@ use sidekicks_artifact::publish::workflow::WorkflowPayloads;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_workflow::engine::ports::tool_call::StepToolCaller;
 use sidekicks_workflow::engine::ports::{EnginePorts, PortError, step_http_client};
 use sidekicks_workflow::engine::{WorkflowEngine, WorkflowEngineServices};
 use sidekicks_workflow::runs::deletion::WorkflowRunDeletion;
@@ -110,6 +111,8 @@ impl WorkflowRuntime {
 // The services that hold these callbacks are themselves held by the running engine.
 struct WorkflowAnswers(Weak<WorkflowEngine>);
 
+type WorkflowLaunchResult = Result<WorkflowRuntime, PortError>;
+
 /// Keeps the services a workflow shares with the rest of startup until the session is built.
 pub(crate) fn prepare_workflows(
     start: &MethodInputsStart<'_>,
@@ -118,8 +121,8 @@ pub(crate) fn prepare_workflows(
     &SessionServices,
     OfferedSessionTools,
     Arc<dyn SessionRunBinder>,
-    Arc<dyn sidekicks_workflow::engine::ports::tool_call::StepToolCaller>,
-) -> Result<WorkflowRuntime, PortError>
+    Arc<dyn StepToolCaller>,
+) -> WorkflowLaunchResult
 + use<> {
     let git = start.git.clone();
     let spawner = start.spawner.clone();

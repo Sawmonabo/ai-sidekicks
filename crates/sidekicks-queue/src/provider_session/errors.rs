@@ -331,7 +331,7 @@ pub enum ProviderSessionError {
         /// The session.
         session_id: SessionId,
         /// Why the store failed.
-        stored: SessionWriteError,
+        stored: Box<SessionWriteError>,
         /// Why the move back failed.
         #[source]
         moved_back: DriverError,

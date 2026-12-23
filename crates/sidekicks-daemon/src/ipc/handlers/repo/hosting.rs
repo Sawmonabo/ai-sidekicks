@@ -25,8 +25,11 @@ use sidekicks_workspace::git::process::{
 
 /// The registered host list and the runner that locates signed-in hosting tools.
 pub(crate) struct GitHosts {
+    /// Checks whether a hosting tool is signed in before adding a host.
     pub(crate) git: GitRunner,
+    /// Lists registered hosts and checks for an existing registration.
     pub(crate) reads: Arc<DatabaseReadPool>,
+    /// Saves and removes host registrations.
     pub(crate) writer: Arc<DatabaseWriter>,
 }
 

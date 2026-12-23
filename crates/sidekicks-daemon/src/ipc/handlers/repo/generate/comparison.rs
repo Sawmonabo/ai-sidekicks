@@ -1,7 +1,8 @@
 //! Keep the branch, history and patches on the same checkout and revision. Only a path
 //! whose contents could not be read is omitted from the model input.
 
-use std::fmt::Write as _;
+use std::error::Error;
+use std::fmt::{Display, Write as _};
 
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::VcsType;
@@ -40,7 +41,7 @@ impl Generate {
         let place = folder.place.as_ref();
         let changes = read_changes(&self.git, place, root, None)
             .await
-            .map_err(|error| failed(&error.to_string()))?;
+            .map_err(comparison_error)?;
         let mut context = format!("Branch: {}\n", changes.base);
         let (form, committed) = if let Some(base) = base {
             let head = changes
@@ -49,11 +50,11 @@ impl Generate {
                 .ok_or_else(|| failed("The branch has no commits."))?;
             let host = GitHosting::open(&self.git, place, root, &self.sources.pool)
                 .await
-                .map_err(|error| failed(&error.to_string()))?;
+                .map_err(comparison_error)?;
             let committed = host
                 .proposed_changes(base, head)
                 .await
-                .map_err(|error| failed(&error.to_string()))?;
+                .map_err(comparison_error)?;
             writeln!(context, "Target branch: {}", base.as_str()).expect("writing to a string");
             (Form::ChangeRequest(host.kind()), committed)
         } else {
@@ -74,7 +75,7 @@ impl Generate {
                 .git
                 .run(place, GitCall::read(background_read(root, &arguments)))
                 .await
-                .map_err(|error| failed(&error.to_string()))?;
+                .map_err(comparison_error)?;
             context.push_str("Recent commit subjects, newest first:\n");
             context.push_str(&String::from_utf8_lossy(&log.stdout));
         }
@@ -85,4 +86,8 @@ impl Generate {
             working: changes.files,
         })
     }
+}
+
+fn comparison_error(error: impl Display + Into<Box<dyn Error + Send + Sync>>) -> HandlerError {
+    failed(&error.to_string()).with_source(error).into()
 }

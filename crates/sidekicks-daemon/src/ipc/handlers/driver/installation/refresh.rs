@@ -195,7 +195,7 @@ impl Installations {
         else {
             return Ok(None);
         };
-        *latest_version = available.clone();
+        latest_version.clone_from(&available);
         let mut statements = vec![record_check(
             &key.0,
             key.1.as_ref(),

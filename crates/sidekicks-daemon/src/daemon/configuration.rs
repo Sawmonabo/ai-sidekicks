@@ -162,13 +162,17 @@ impl RunTokenLimitReader for ConfigurationStore {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<TokensPerRun>, QueueError>> {
         let configured = self.current.borrow().tokens_per_run;
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, QueueError>(effective_tokens_per_run(
-                    connection, session_id, configured,
-                )?)
-            })
-            .boxed()
+        async move {
+            self.reads
+                .read(ReadLength::Short, move |connection| {
+                    Ok::<_, DatabaseReadError>(effective_tokens_per_run(
+                        connection, session_id, configured,
+                    ))
+                })
+                .await?
+                .map_err(QueueError::from)
+        }
+        .boxed()
     }
 }
 

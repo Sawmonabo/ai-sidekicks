@@ -191,7 +191,8 @@ impl ArtifactPipeline {
         } else {
             None
         };
-        let writing = self.record_with_preview(manifest, page, record);
+        // Keep the nested preview and manifest write out of each producer's future.
+        let writing = Box::pin(self.record_with_preview(manifest, page, record));
         match spool {
             Some(path) => self.payloads.admit(path, &hash, writing).await,
             None => self.payloads.reference(&hash, bytes, writing).await,

@@ -60,7 +60,6 @@ impl SessionToolExecutor {
         let tool = call.tool_name.as_str();
         row.failed = outcome.is_err();
         let result = match outcome {
-            Err(AgentToolError::Refused(words)) => words.clone(),
             Err(AgentToolError::Failed(_)) => "Failed".into(),
             Ok(_) if row.result.as_deref() == Some("Waiting") => return Ok(()),
             Ok(_) if row.result.is_some() => return self.write_row(call, row).await,
@@ -70,7 +69,7 @@ impl SessionToolExecutor {
             Ok(words) if tool == ask::DESCRIPTION.name => {
                 ask::SessionAskResult::visible_answer(words).to_owned()
             }
-            Ok(words) => words.clone(),
+            Ok(words) | Err(AgentToolError::Refused(words)) => words.clone(),
         };
         if let Some((first, rest)) = result.split_once('\n') {
             row.result = Some(first.to_owned());

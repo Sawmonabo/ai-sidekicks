@@ -76,8 +76,7 @@ impl SessionToolExecutor {
             target_session_id,
             sender_name: listing
                 .caller(call)
-                .map(SessionDirectoryEntry::label)
-                .unwrap_or_else(|| call.session_id.to_string()),
+                .map_or_else(|| call.session_id.to_string(), SessionDirectoryEntry::label),
             target_name: target.label(),
             is_terminal_caller: call.terminal.is_some(),
             is_terminal_target: target.origin.is_typed_in_terminal(),
@@ -220,8 +219,11 @@ impl SessionToolExecutor {
 }
 
 fn send_error(error: SessionSendError) -> AgentToolError {
-    match error {
-        SessionSendError::Refused(words) => AgentToolError::Refused(words),
-        other => AgentToolError::failed(other),
+    if let SessionSendError::Refused(words) = error {
+        AgentToolError::Refused(words)
+    } else if let SessionSendError::Internal(error) = error {
+        AgentToolError::Failed(error)
+    } else {
+        AgentToolError::failed(error)
     }
 }

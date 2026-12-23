@@ -80,7 +80,7 @@ impl WaitDeadline {
             duration
         };
         Self {
-            poll_until: now + (duration - duration / 10),
+            poll_until: now + duration.saturating_sub(duration / 10),
             answer_by: now + budget,
         }
     }

@@ -206,19 +206,17 @@ fn read_result(
         HydratedSessionEventContent::Available { body, .. } => body,
         HydratedSessionEventContent::Unavailable { .. } => String::new(),
     };
-    let result = match SessionEvent::from_envelope(&row.event).map_err(AgentToolError::failed)? {
-        SessionEvent::AgentToolCallCompleted(done) => (
-            done.tool_name.into_string(),
-            BackgroundResult::Completed(body),
-        ),
-        SessionEvent::AgentToolCallFailed(failed) => (
-            failed.tool_name.into_string(),
-            match failed.end_cause {
-                Some(cause) => BackgroundResult::Stopped(cause),
-                None => BackgroundResult::Failed(body),
-            },
-        ),
-        _ => return Err(unknown(id)),
+    let event = SessionEvent::from_envelope(&row.event).map_err(AgentToolError::failed)?;
+    let (tool, result) = if let SessionEvent::AgentToolCallCompleted(done) = event {
+        (done.tool_name, BackgroundResult::Completed(body))
+    } else if let SessionEvent::AgentToolCallFailed(failed) = event {
+        let result = match failed.end_cause {
+            Some(cause) => BackgroundResult::Stopped(cause),
+            None => BackgroundResult::Failed(body),
+        };
+        (failed.tool_name, result)
+    } else {
+        return Err(unknown(id));
     };
-    Ok(Some((original, result.0, result.1)))
+    Ok(Some((original, tool.into_string(), result)))
 }

@@ -227,10 +227,10 @@ fn read_summary(
     for (bucket, mut row) in grouped {
         match request.group_by {
             Some(ProviderAccountUsageGrouping::Day) => {
-                row.day = bucket.map(closed_word).transpose()?
+                row.day = bucket.map(closed_word).transpose()?;
             }
             Some(ProviderAccountUsageGrouping::Model) => {
-                row.model = bucket.map(closed_word).transpose()?
+                row.model = bucket.map(closed_word).transpose()?;
             }
             None => {}
         }

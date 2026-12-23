@@ -238,7 +238,10 @@ fn mark_refusal(cause: SessionAttachmentRefusalCause) -> HandlerError {
         SessionAttachmentRefusalCause::IngestBusy(_) => {
             RefusalCode::ArtifactIngestCapacityExhausted
         }
-        _ => RefusalCode::SessionAttachmentRefused,
+        SessionAttachmentRefusalCause::CountLimit(_)
+        | SessionAttachmentRefusalCause::Limit(_)
+        | SessionAttachmentRefusalCause::ProviderRefused(_)
+        | SessionAttachmentRefusalCause::CopyFailed(_) => RefusalCode::SessionAttachmentRefused,
     };
     DomainError::new("The marked picture could not be attached.", code)
         .with_detail(cause)

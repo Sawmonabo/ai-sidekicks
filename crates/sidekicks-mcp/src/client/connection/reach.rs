@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -24,72 +25,75 @@ use crate::sign_in::service::SignInService;
 
 impl McpServerConnection {
     /// A standing connection also registers its stable address digest for task recovery.
-    pub(in crate::client) async fn reach(
+    /// Keep the transport handshake out of callers that can reuse an open connection.
+    pub(in crate::client) fn reach<'opening>(
         mut scope: McpConnectionScope,
         reach: McpServerReach,
-        spawner: &Spawner,
-        sign_ins: Option<&SignInService>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        match reach {
-            McpServerReach::Stdio {
-                startup_timeout,
-                sandbox_profiles,
-                distribution,
-                program,
-                arguments,
-                process_environment,
-                server_environment,
-                working_folder,
-            } => {
-                scope.distribution = distribution.map(|place| (place, spawner.clone()));
-                let sandbox = scope
-                    .sandbox
-                    .as_ref()
-                    .map(|sandbox| sandbox.provider.clone());
-                let server = McpStdioServer {
-                    program: PathBuf::from(program),
-                    arguments,
-                    environment: server_environment,
-                    working_folder,
+        spawner: &'opening Spawner,
+        sign_ins: Option<&'opening SignInService>,
+    ) -> BoxFuture<'opening, Result<Self, Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move {
+            match reach {
+                McpServerReach::Stdio {
                     startup_timeout,
-                };
-                let connection = Self::start_stdio(
-                    spawner,
-                    server,
-                    McpServerBaseEnvironment::ProviderProcess(&process_environment),
-                    scope,
                     sandbox_profiles,
-                )
-                .await
-                .map_err(|error| start_error(sandbox, error))?;
-                Ok(connection)
+                    distribution,
+                    program,
+                    arguments,
+                    process_environment,
+                    server_environment,
+                    working_folder,
+                } => {
+                    scope.distribution = distribution.map(|place| (place, spawner.clone()));
+                    let sandbox = scope
+                        .sandbox
+                        .as_ref()
+                        .map(|sandbox| sandbox.provider.clone());
+                    let server = McpStdioServer {
+                        program: PathBuf::from(program),
+                        arguments,
+                        environment: server_environment,
+                        working_folder,
+                        startup_timeout,
+                    };
+                    let connection = Self::start_stdio(
+                        spawner,
+                        server,
+                        McpServerBaseEnvironment::ProviderProcess(&process_environment),
+                        scope,
+                        sandbox_profiles,
+                    )
+                    .await
+                    .map_err(|error| start_error(sandbox, error))?;
+                    Ok(connection)
+                }
+                McpServerReach::Address {
+                    startup_timeout,
+                    distribution,
+                    address,
+                    headers,
+                } => {
+                    scope.distribution = distribution.map(|place| (place, spawner.clone()));
+                    let headers = read_headers(headers)?;
+                    let start = McpConnectionStart::http(startup_timeout);
+                    let (start, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
+                        Some(sign_ins) => {
+                            let (digest, authorizer) = start
+                                .wait_for(sign_ins.connection_authorizer(
+                                    &address,
+                                    headers.contains_key(&reqwest::header::AUTHORIZATION),
+                                ))
+                                .await??;
+                            (start.at_address(&digest), authorizer)
+                        }
+                        None => (start, Arc::new(NoAuthorization)),
+                    };
+                    let connection =
+                        Self::connect_http(&address, headers, authorizer, start, scope).await?;
+                    Ok(connection)
+                }
             }
-            McpServerReach::Address {
-                startup_timeout,
-                distribution,
-                address,
-                headers,
-            } => {
-                scope.distribution = distribution.map(|place| (place, spawner.clone()));
-                let headers = read_headers(headers)?;
-                let start = McpConnectionStart::http(startup_timeout);
-                let (start, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
-                    Some(sign_ins) => {
-                        let (digest, authorizer) = start
-                            .wait_for(sign_ins.connection_authorizer(
-                                &address,
-                                headers.contains_key(&reqwest::header::AUTHORIZATION),
-                            ))
-                            .await??;
-                        (start.at_address(&digest), authorizer)
-                    }
-                    None => (start, Arc::new(NoAuthorization)),
-                };
-                let connection =
-                    Self::connect_http(&address, headers, authorizer, start, scope).await?;
-                Ok(connection)
-            }
-        }
+        })
     }
 }
 
