@@ -22,6 +22,7 @@ export type RunDocumentRead =
       readonly versionNumber: number;
       readonly document: WorkflowDocument;
       readonly versions: ReadonlyMap<WorkflowVersionId, WorkflowDocument>;
+      readonly versionNumbers: ReadonlyMap<WorkflowVersionId, number>;
     }
   | { readonly kind: "failed"; readonly refusal: Refusal };
 
@@ -32,8 +33,8 @@ export interface RunDocumentHold {
 }
 
 /**
- * Read the pinned version even after its workflow is deleted. The builder also needs each
- * version that supplied reused output, all from the same version list.
+ * Read the pinned version even after its workflow is deleted. Where a caller passes steps,
+ * resolve the versions that supplied their reused outputs from the same version list.
  */
 export function useRunDocument(
   bridge: PlatformBridge,
@@ -43,16 +44,17 @@ export function useRunDocument(
   saved?: WorkflowDefinitionReadResponse,
 ): RunDocumentHold {
   const ids = useMemo(() => {
-    if (workflowVersionId === undefined) return [];
-    const versions = new Set([workflowVersionId]);
+    const versions = new Set<WorkflowVersionId>();
+    if (workflowVersionId === undefined) return versions;
+    versions.add(workflowVersionId);
     for (const step of steps ?? [])
       if (step.reusedVersionId !== undefined) versions.add(step.reusedVersionId);
-    return [...versions];
+    return versions;
   }, [workflowVersionId, steps]);
   const [readRevision, setReadRevision] = useState(0);
   const { value: read } = useSubjectRead<RunDocumentRead, RunDocumentRead>(
     bridge,
-    ids.length === 0 ? undefined : JSON.stringify(ids),
+    ids.size === 0 ? undefined : JSON.stringify([...ids]),
     (_subject, signal) =>
       workflowVersionId === undefined || definitionId === undefined
         ? undefined
@@ -72,17 +74,18 @@ async function readPinnedVersions(
   bridge: PlatformBridge,
   definitionId: WorkflowDefinitionId,
   workflowVersionId: WorkflowVersionId,
-  ids: readonly WorkflowVersionId[],
+  ids: ReadonlySet<WorkflowVersionId>,
   signal: AbortSignal,
   saved: WorkflowDefinitionReadResponse | undefined,
 ): Promise<RunDocumentRead> {
   const versions = new Map<WorkflowVersionId, WorkflowDocument>();
-  if (saved !== undefined && ids.includes(saved.workflowVersionId)) {
+  if (saved !== undefined && ids.has(saved.workflowVersionId)) {
     versions.set(saved.workflowVersionId, saved.document);
-    if (ids.length === 1)
+    if (ids.size === 1)
       return {
         kind: "read",
         versions,
+        versionNumbers: new Map([[saved.workflowVersionId, saved.versionNumber]]),
         document: saved.document,
         versionNumber: saved.versionNumber,
       };
@@ -96,9 +99,12 @@ async function readPinnedVersions(
   if (chain.status === "refused") {
     return recordedReadFailure(chain.refusal);
   }
-  const numbers = new Map(
-    chain.value.versions.map((entry) => [entry.workflowVersionId, entry.versionNumber]),
-  );
+  const numbers = new Map<WorkflowVersionId, number>();
+  for (const entry of chain.value.versions) {
+    if (ids.has(entry.workflowVersionId)) {
+      numbers.set(entry.workflowVersionId, entry.versionNumber);
+    }
+  }
   for (const id of ids) {
     const versionNumber = numbers.get(id);
     if (versionNumber === undefined) {
@@ -123,6 +129,7 @@ async function readPinnedVersions(
   return {
     kind: "read",
     versions,
+    versionNumbers: numbers,
     document: versions.get(workflowVersionId)!,
     versionNumber: numbers.get(workflowVersionId)!,
   };

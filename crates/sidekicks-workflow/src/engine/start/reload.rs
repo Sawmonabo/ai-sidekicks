@@ -392,7 +392,7 @@ impl RunReloader {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|pin_data| {
-                        hash_pin_data(pin_data).map_err(|error| error.to_string())
+                        hash_pin_data(pin_data, &reloaded.graph).map_err(|error| error.to_string())
                     });
                 match pins {
                     Ok(pins) => {
@@ -627,7 +627,7 @@ fn read_session_runs(
         }
         let built = version_graph(&version.definition_body).and_then(|built| {
             let repins = repins.into_iter().collect::<Result<Vec<_>, _>>()?;
-            match hash_pin_data(pin_data.unwrap_or_default()) {
+            match hash_pin_data(pin_data.unwrap_or_default(), &built.2) {
                 Ok(pins) => Ok((built, pins, repins)),
                 Err(error) => Err(Box::new(uncoded_step_error(error.to_string()))),
             }

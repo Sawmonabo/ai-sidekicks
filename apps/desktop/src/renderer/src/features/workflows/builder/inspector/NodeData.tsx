@@ -9,10 +9,8 @@ import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { readWorkflowPin } from "#renderer/services/workflow-input.js";
 import { ActionButton } from "../../components/ActionButton.js";
-import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import { useStepPayloadRead } from "../../runs/page/step/hooks/useStepPayloadRead.js";
 import { PayloadJson } from "../../runs/page/step/components/StepPayload/PayloadJson.js";
 import { PayloadTable } from "../../runs/page/step/components/StepPayload/PayloadTable.js";
@@ -64,7 +62,6 @@ function Items(
 ): React.JSX.Element {
   const { items, inspection, which, step } = props;
   const { editing, node } = inspection;
-  const { document, saved } = editing;
   const [mode, setMode] = useState<"Table" | "JSON" | "Schema">(
     which === "Schema" ? "Schema" : "Table",
   );
@@ -82,35 +79,13 @@ function Items(
   );
   const current = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const copy = usePayloadJsonCopy(items, `${which} of ${node.name}`);
-  function apply(next: WorkflowPinnedItem[] | null): void {
-    const pinData = { ...document.pinData };
-    if (next === null) delete pinData[node.id];
-    else pinData[node.id] = next;
-    const announcement = next === null ? "Unpinned output" : "Pinned output";
-    if (saved === undefined) editing.change({ ...document, pinData }, announcement);
-    else editing.metadata({ pinData }, announcement);
-    setSource(undefined);
-    setFailure(undefined);
-  }
-  const write = useWorkflowCall(
-    (next: WorkflowPinnedItem[] | null) =>
-      callDaemon(inspection.location.sources.bridge, "workflow.pinData.update", {
-        definitionId: saved!.id,
-        nodeId: node.id,
-        items: next,
-      }),
-    (_result, next) => {
-      apply(next);
-    },
-  );
   function pin(next: WorkflowPinnedItem[] | null): void {
-    if (
-      saved === undefined ||
-      (!saved.document.nodes.some((row) => row.id === node.id) &&
-        saved.document.trigger.id !== node.id)
-    )
-      apply(next);
-    else write.take(next);
+    void editing.pin(node.id, next).then((applied) => {
+      if (applied) {
+        setSource(undefined);
+        setFailure(undefined);
+      }
+    });
   }
   function save(): void {
     try {
@@ -265,9 +240,6 @@ function Items(
           </>
         ))}
       {failure !== undefined && <small role="alert">{failure}</small>}
-      {write.state.kind === "refused" && (
-        <small role="alert">{refusedActWords("save test data", write.state.refusal)}</small>
-      )}
     </>
   );
 }

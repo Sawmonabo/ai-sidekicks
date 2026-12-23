@@ -229,6 +229,13 @@ pub(super) fn move_run(
         live.remove_step(step.execution_index.get());
     }
     let tools = Arc::clone(&graph.tools);
+    let pins = live
+        .scope
+        .pins
+        .iter()
+        .filter(|(id, _)| graph.can_pin(id))
+        .map(|(id, pin)| (id.clone(), pin.clone()))
+        .collect();
     live.walk = live.walk.rebuilt(graph, covered, kept, &again);
     live.outputs.relabel(
         nodes
@@ -254,7 +261,7 @@ pub(super) fn move_run(
         ),
         nodes,
         tools,
-        pins: scope.pins.clone(),
+        pins,
         run_started_at: scope.run_started_at,
         time_zone: scope.time_zone.clone(),
         environment_rows: Arc::clone(&scope.environment_rows),

@@ -2,6 +2,7 @@ import { Tabs } from "@base-ui/react/tabs";
 import { useState } from "react";
 
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { WORKFLOW_STEP_TABS } from "@ai-sidekicks/contracts/workflow/run/step/methods";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
@@ -15,10 +16,10 @@ import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { readWorkflowPayloadItems } from "#renderer/services/artifacts/workflow-payload-items.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
+import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks/useWorkflowChecks.js";
 import { costWithPayer } from "#renderer/features/workflows/runs/cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
@@ -33,7 +34,7 @@ import {
 } from "#renderer/features/workflows/runs/steps.js";
 import type { HeldStepAnswer } from "../held-answer.js";
 import { stepKeyText, type StepAddress } from "../address.js";
-import { PIN_CARRIES_FILE_REFUSAL, pinAvailability, pinnedItemsOf } from "../pin.js";
+import { pinAvailability, readPinnedItems } from "../pin.js";
 import { RunControl } from "#renderer/features/workflows/components/RunControl.js";
 import { useGoneSessionLine } from "#renderer/features/workflows/hooks/useGoneSessionLine.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
@@ -42,6 +43,8 @@ import type {
   SessionPointerOutcome,
 } from "#renderer/features/workflows/open-session.js";
 import type { ReviewOpener } from "../../components/OpenInReview.js";
+import { findDocumentNode } from "../../document-node.js";
+import type { RunDocumentRead } from "../../hooks/useRunDocument.js";
 import { StepBlocker } from "./StepBlocker.js";
 import type { RunArtifacts } from "../../hooks/useRunArtifacts.js";
 import { StepError } from "./StepError.js";
@@ -65,14 +68,12 @@ const STEP_TAB_LABELS: Readonly<Record<StepTab, string>> = {
 /** What the step panel draws one node's steps from, and where its acts lead. */
 export interface StepPanelProps {
   readonly run: WorkflowRunReadResponse;
-  /**
-   * The version the run pinned, once read: it names the node's outputs for
-   * `Pin this output as builder test data`.
-   */
-  readonly document: WorkflowDocument | undefined;
+  /** The run's pinned version and the versions whose step data it reused. */
+  readonly documents:
+    | Pick<Extract<RunDocumentRead, { kind: "read" }>, "versions" | "versionNumbers">
+    | undefined;
+  readonly kinds: readonly WorkflowNodeKindSpec[] | undefined;
   readonly nodeId: string;
-  /** A step's node kind in the pinned version, `undefined` until the version is read. */
-  readonly nodeKind: (nodeId: string) => string | undefined;
   readonly nodeName: (nodeId: string) => string;
   readonly payerOf: (providerAccountId: string) => PayerReading;
   readonly bridge: PlatformBridge;
@@ -143,7 +144,7 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
           </ActionButton>
         </header>
         {picked === undefined ? (
-          <StepActs {...props} step={undefined} />
+          <StepActs {...props} step={undefined} document={undefined} />
         ) : (
           <StepBody
             {...props}
@@ -163,10 +164,26 @@ function StepBody(
   const { run, step, bridge } = props;
   const [tab, setTab] = useState<StepTab>(step.status === "failed" ? "error" : "output");
   const [view, setView] = useState<StepPayloadView>("table");
-  const kind = props.nodeKind(step.nodeId);
+  const versionId = step.reusedVersionId ?? run.workflowVersionId;
+  const document = props.documents?.versions.get(versionId);
+  const versionNumber = props.documents?.versionNumbers.get(versionId);
+  const node = findDocumentNode(document, step.nodeId);
+  const kind = node?.kind;
+  const currentName = props.nodeName(step.nodeId);
   const sources = sourceWords(run, step, props.nodeName);
+  if (step.reusedVersionId !== undefined) {
+    const data = step.pinHash === undefined ? "output" : "pinned data";
+    const from = node !== undefined && node.name !== currentName ? `${node.name} in ` : "";
+    sources.unshift(
+      versionNumber === undefined
+        ? [`Reused ${data} from an earlier run.`]
+        : [`Reused ${data} from ${from}version v`, { wire: formatCount(versionNumber) }, "."],
+    );
+  } else if (step.pinHash !== undefined) {
+    sources.unshift(["This step used pinned data."]);
+  }
   const childRunId = step.childWorkflowRunId;
-  const label = `${STEP_TAB_LABELS[tab]} of ${props.nodeName(step.nodeId)}`;
+  const label = `${STEP_TAB_LABELS[tab]} of ${currentName}`;
   const artifactLabel = `${label} · ${props.execution} · ${STEP_STATUS_WORDS[step.status]}`;
 
   return (
@@ -174,9 +191,7 @@ function StepBody(
       {step.status === "stopped" ? (
         <p className="meridian-workflow-step__note">{restartLabel(kind)}</p>
       ) : null}
-      {step.permissionLevel !== undefined && (
-        <StepPermission step={step} document={props.document} />
-      )}
+      {step.permissionLevel !== undefined && <StepPermission step={step} document={document} />}
       {sources.map((source, index) => (
         <p key={index} className="meridian-workflow-step__note">
           <FigureSentence parts={source} />
@@ -256,7 +271,7 @@ function StepBody(
           ) : null}
         </Tabs.Panel>
       </Tabs.Root>
-      <StepActs {...props} step={step} />
+      <StepActs {...props} step={step} document={document} />
     </>
   );
 }
@@ -269,8 +284,14 @@ function StepBody(
  * stays, since a pin can be repeated. A pin still reading its artifact when the panel closes stops
  * there and sends nothing.
  */
-function StepActs(props: StepPanelProps & { readonly step: WorkflowStep | undefined }) {
+function StepActs(
+  props: StepPanelProps & {
+    readonly step: WorkflowStep | undefined;
+    readonly document: WorkflowDocument | undefined;
+  },
+) {
   const { run, step, bridge } = props;
+  const checks = useWorkflowChecks(step !== undefined);
   const goneFixSessionLine = useGoneSessionLine("step-fix-session");
   // Each press is a new retry, so each carries a key of its own.
   const retry = useWorkflowCall(
@@ -341,7 +362,15 @@ function StepActs(props: StepPanelProps & { readonly step: WorkflowStep | undefi
       </span>
       <RunControl
         label="Pin this output as builder test data"
-        availability={step === undefined ? PIN_NOT_REACHED : pinAvailability(props.document, step)}
+        availability={
+          step === undefined
+            ? PIN_NOT_REACHED
+            : pinAvailability(
+                props.document,
+                step,
+                checks.state === "ready" ? props.kinds : undefined,
+              )
+        }
         act={pin.state}
         onPress={() => {
           if (step !== undefined) {
@@ -481,21 +510,13 @@ async function pinOutput(
   step: WorkflowStep,
   signal: AbortSignal,
 ): Promise<DaemonReply<unknown>> {
-  const { outputRef } = step;
-  const read =
-    outputRef.kind === "inline"
-      ? ({ status: "served", value: outputRef.items } as const)
-      : await readWorkflowPayloadItems(bridge, outputRef.artifactId, signal);
+  const read = await readPinnedItems(bridge, step, signal);
   if (read.status === "refused") {
     return read;
-  }
-  const items = pinnedItemsOf(read.value);
-  if (items === undefined) {
-    return { status: "refused", refusal: PIN_CARRIES_FILE_REFUSAL };
   }
   return callDaemon(bridge, "workflow.pinData.update", {
     definitionId: run.definitionId,
     nodeId: step.nodeId,
-    items,
+    items: read.value,
   });
 }

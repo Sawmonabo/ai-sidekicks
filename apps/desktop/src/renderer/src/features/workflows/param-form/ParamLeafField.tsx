@@ -230,6 +230,7 @@ function FolderPicker(
   const [refusal, setRefusal] = useState<Refusal | undefined>(undefined);
   const { onAnswerChange, pickFolder } = props;
   const picked = readPickedFolder(props.answer);
+  const name = picked?.name ?? (typeof props.answer === "string" ? props.answer : undefined);
   const browse = (): void => {
     setIsChoosing(true);
     setRefusal(undefined);
@@ -258,7 +259,7 @@ function FolderPicker(
       >
         Browse…
       </ActionButton>
-      {picked === undefined ? null : <WireFigure value={picked.name} />}
+      {name === undefined || name === "" ? null : <WireFigure value={name} />}
       {refusal === undefined ? null : <InlineRefusal {...refusal} />}
     </div>
   );

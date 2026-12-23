@@ -1,10 +1,12 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
+import type { WorkflowVersionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { workflowPinHash } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -15,13 +17,16 @@ import { layoutCanvas } from "../canvas/node-box.js";
 import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
 import { createRunRead } from "../reading.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
-import { RunNow, type PartialExecution } from "../start/RunNow.js";
+import { PackageWarnings } from "../components/PackageWarnings.js";
+import { WorkflowRefusal } from "../components/WorkflowRefusal.js";
+import { useWorkflowStart, type PartialExecution } from "../hooks/useWorkflowStart.js";
+import { RunNow, needsRepositoryChoice } from "../start/RunNow.js";
 import { RUN_STATUS_WORDS } from "../words.js";
 import { DefinitionSettings } from "./components/DefinitionSettings.js";
 import { Versions } from "./components/Versions.js";
 import type { BuilderLocation, EditorStart } from "./author.js";
 import { useEditing } from "./hooks/useEditing.js";
-import { dirtyNodes } from "./document.js";
+import { dirtyNodes, workflowNodes } from "./document.js";
 import { WorkflowCanvas } from "./graph/WorkflowCanvas.js";
 import { Inspector } from "./inspector/Inspector.js";
 
@@ -33,15 +38,12 @@ export function WorkflowEditor(props: {
   const { location, start } = props;
   const { sources, files, openRun } = location;
   const editing = useEditing(start, location);
-  const { document, saved, change, unsaved, selected, save } = editing;
+  const { document, saved, change, unsaved, selected, save, canSave } = editing;
   const [versionOpen, setVersionOpen] = useState(location.version !== undefined);
   const [initialVersion] = useState(location.version?.versionNumber);
-  const [saveOpen, setSaveOpen] = useState(false);
+  const [saveDialog, setSaveDialog] = useState<"save" | "retryPackages">();
   const [pending, setPending] = useState<"manual" | PartialExecution>();
-  const [showRun, setShowRun] = useState<"manual" | PartialExecution>(
-    location.pendingRun ?? "manual",
-  );
-  const [runOpen, setRunOpen] = useState(location.pendingRun !== undefined);
+  const created = useRef(location.pendingRun);
   const summary = location.definitions.find((row) => row.id === saved?.id);
   const latest = summary?.lastRun?.workflowRunId;
   const [copied] = useState(location.copy?.workflowRunId);
@@ -97,38 +99,116 @@ export function WorkflowEditor(props: {
   const cancel = useWorkflowCall((workflowRunId: WorkflowRunId) =>
     callDaemon(sources.bridge, "workflow.run.cancel", { workflowRunId }),
   );
-  const consume = location.onConsume;
-  useEffect(() => {
-    consume?.();
-  }, [consume]);
+  const trigger = document.trigger;
+  const launchRun = useWorkflowStart(sources.bridge, afterStart);
+  const { panel, setPanel } = launchRun;
+  const starting = launchRun.state.kind === "sending";
+  const hasPackageWarnings = saved !== undefined && saved.packageWarnings.length > 0;
+  const runnable =
+    trigger !== undefined &&
+    !starting &&
+    !editing.saving &&
+    editing.unfinished.size === 0 &&
+    editing.issues.length === 0 &&
+    (unsaved !== undefined || !hasPackageWarnings);
   useAnnounceWhenChanged(run === undefined ? undefined : RUN_STATUS_WORDS[run.status], "polite");
-  function afterStart(id: string): void {
-    setStarted({ id: id as WorkflowRunId, previous: latest });
-    setRunOpen(false);
+  function afterStart(id: WorkflowRunId): void {
+    setStarted({ id, previous: latest });
     location.refresh();
   }
+  function launch(
+    execution: "manual" | PartialExecution,
+    workflowVersionId: WorkflowVersionId,
+  ): void {
+    if (trigger === undefined) return;
+    if (execution !== "manual" && !needsRepositoryChoice(trigger) && !trigger.inputs?.length) {
+      launchRun.take({ definition: { workflowVersionId, name: document.name }, execution });
+      return;
+    }
+    setPanel(execution);
+  }
+  // Creating a workflow replaces the builder route. Consume its one pending action on that version.
+  const openCreated = useLatestRef(() => {
+    const request = created.current;
+    if (request === undefined) return;
+    created.current = undefined;
+    const { route, routeWriteCount } = location.frameStore.getState();
+    if (
+      request.routeWriteCount !== routeWriteCount ||
+      route.kind !== "workflows" ||
+      route.tab !== "builder" ||
+      route.definitionId !== location.definitionId
+    )
+      return;
+    if (saved?.workflowVersionId !== request.workflowVersionId || unsaved !== undefined) {
+      editing.report("The workflow changed after saving. Review it before starting a run.");
+    } else if (!hasPackageWarnings) {
+      launch(request.execution, saved.workflowVersionId);
+    }
+  });
+  const consume = location.onConsume;
+  useEffect(() => {
+    openCreated.current();
+    consume?.();
+  }, [consume, openCreated]);
   function startRun(execution: "manual" | PartialExecution): void {
     if (unsaved !== undefined || saved === undefined) {
       setPending(execution);
-      setSaveOpen(true);
+      setSaveDialog("save");
       return;
     }
-    setShowRun(execution);
-    setRunOpen(true);
+    launch(execution, saved.workflowVersionId);
   }
   function commit(): void {
-    save(() => {
-      setSaveOpen(false);
-      if (pending !== undefined) {
-        if (saved === undefined) location.afterCreate?.(pending);
-        setShowRun(pending);
-        setRunOpen(true);
-      }
+    save((version) => {
+      setSaveDialog(undefined);
       setPending(undefined);
+      if (pending === undefined || version.packageWarnings.length > 0) return;
+      if (saved === undefined) {
+        location.afterCreate?.({
+          routeWriteCount: location.frameStore.getState().routeWriteCount,
+          workflowVersionId: version.workflowVersionId,
+          execution: pending,
+        });
+      } else {
+        launch(pending, version.workflowVersionId);
+      }
     });
   }
-  const maySave = !editing.saving && editing.unfinished.size === 0 && unsaved !== undefined;
-  const trigger = document.trigger;
+  function saveButton(mode: "save" | "retryPackages"): React.JSX.Element {
+    const retry = mode === "retryPackages";
+    const enabled = retry ? editing.canRetryPackages : canSave;
+    return (
+      <WorkflowPopover
+        label={retry ? "Retry package lock" : "Save"}
+        title={
+          retry
+            ? "Retry locking packages and save a version if the locks change?"
+            : `Save as version ${(saved?.versionNumber ?? 0) + 1}?`
+        }
+        disabled={!enabled}
+        open={saveDialog === mode}
+        onOpenChange={(open) => {
+          if (editing.saving) return;
+          setSaveDialog(open ? mode : undefined);
+          if (!open) setPending(undefined);
+        }}
+      >
+        <div className="meridian-workflow-line">
+          <Popover.Close disabled={editing.saving}>Cancel</Popover.Close>
+          <ActionButton tone="primary" disabled={!enabled} onClick={commit}>
+            {retry ? "Retry" : "Save"}
+          </ActionButton>
+        </div>
+      </WorkflowPopover>
+    );
+  }
+  const failures = (
+    <>
+      {editing.failure !== undefined && <strong role="alert">{editing.failure}</strong>}
+      {editing.draftFailure !== undefined && <strong role="alert">{editing.draftFailure}</strong>}
+    </>
+  );
   const inspector =
     selected === undefined || !editing.inspectorOpen ? undefined : (
       <Inspector
@@ -166,7 +246,7 @@ export function WorkflowEditor(props: {
         }
       }}
     >
-      <div className="meridian-workflow-line">
+      <div className="meridian-workflow-line" inert={editing.saving}>
         <input
           className="meridian-workflow-name"
           placeholder="Workflow name"
@@ -197,23 +277,7 @@ export function WorkflowEditor(props: {
             />
           </WorkflowPopover>
         )}
-        <WorkflowPopover
-          label="Save"
-          title={`Save as version ${(saved?.versionNumber ?? 0) + 1}?`}
-          disabled={!maySave}
-          open={saveOpen}
-          onOpenChange={(open) => {
-            setSaveOpen(open);
-            if (!open) setPending(undefined);
-          }}
-        >
-          <div className="meridian-workflow-line">
-            <Popover.Close>Cancel</Popover.Close>
-            <ActionButton tone="primary" disabled={editing.saving} onClick={commit}>
-              Save
-            </ActionButton>
-          </div>
-        </WorkflowPopover>
+        {saveButton("save")}
         {running && run !== undefined ? (
           <ActionButton
             disabled={cancel.state.kind === "sending"}
@@ -228,18 +292,14 @@ export function WorkflowEditor(props: {
             bridge={sources.bridge}
             definitionId={saved.id}
             saved={saved}
-            onStarted={afterStart}
-            open={runOpen}
-            onOpenChange={(open) => {
-              setRunOpen(open);
-              if (!open) setShowRun("manual");
-            }}
-            {...(showRun === "manual" ? {} : { execution: showRun })}
+            start={launchRun}
+            disabled={!runnable}
+            hasPreviousInput={runId !== undefined}
           />
         ) : (
           <ActionButton
             tone="primary"
-            disabled={!maySave}
+            disabled={!canSave || !runnable}
             onClick={() => {
               startRun("manual");
             }}
@@ -326,15 +386,11 @@ export function WorkflowEditor(props: {
           runDocument={overlay}
           dirty={dirty}
           sources={sources}
-          startRun={
-            running || editing.unfinished.size > 0 || editing.issues.length > 0
-              ? undefined
-              : startRun
-          }
+          startRun={running || !runnable || panel !== undefined ? undefined : startRun}
           askSave={
-            maySave
+            canSave
               ? () => {
-                  setSaveOpen(true);
+                  setSaveDialog("save");
                 }
               : undefined
           }
@@ -346,14 +402,24 @@ export function WorkflowEditor(props: {
         {editing.unfinished.size > 0 && (
           <ActionButton onClick={editing.discardInputs}>Discard incomplete edits</ActionButton>
         )}
-        {editing.failure !== undefined && <strong role="alert">{editing.failure}</strong>}
+        {editing.leave === undefined && failures}
         {pins.issue !== undefined && <strong role="alert">{pins.issue}</strong>}
         {cancel.state.kind === "refused" && (
           <strong role="alert">{refusedActWords("cancel this run", cancel.state.refusal)}</strong>
         )}
-        {saved?.packageWarnings.map((warning) => (
-          <small key={warning.nodeId}>{warning.detail}</small>
-        ))}
+        {panel === undefined && launchRun.state.kind === "refused" && (
+          <WorkflowRefusal
+            action="start this run"
+            refusal={launchRun.state.refusal}
+            nodes={workflowNodes(document)}
+          />
+        )}
+        {saved !== undefined && hasPackageWarnings && (
+          <>
+            <PackageWarnings definition={saved} />
+            {unsaved === undefined && saveButton("retryPackages")}
+          </>
+        )}
         {trigger === undefined && document.nodes.length === 0
           ? null
           : editing.issues.map((issue, index) => <span key={index}>{issue}</span>)}
@@ -362,7 +428,7 @@ export function WorkflowEditor(props: {
         <Dialog.Root
           open
           onOpenChange={(open) => {
-            if (!open) editing.leave?.(false);
+            if (!open && !editing.saving) editing.leave?.("stay");
           }}
         >
           <OverlayDialogPopup
@@ -371,11 +437,13 @@ export function WorkflowEditor(props: {
           >
             <Dialog.Title>Leave the builder?</Dialog.Title>
             <Dialog.Description>{unsaved}</Dialog.Description>
+            {failures}
             <div className="meridian-workflow-line">
-              <Dialog.Close>Stay</Dialog.Close>
+              <Dialog.Close disabled={editing.saving}>Stay</Dialog.Close>
               <ActionButton
+                disabled={editing.saving}
                 onClick={() => {
-                  editing.leave?.(true);
+                  editing.leave?.("draft");
                 }}
               >
                 {editing.unfinished.size > 0
@@ -384,10 +452,10 @@ export function WorkflowEditor(props: {
               </ActionButton>
               <ActionButton
                 tone="primary"
-                disabled={!maySave}
+                disabled={!canSave}
                 onClick={() => {
                   save(() => {
-                    editing.leave?.(true);
+                    editing.leave?.("saved");
                   });
                 }}
               >

@@ -186,7 +186,7 @@ impl WorkflowRunStarter {
                 .await?;
             locks.check(&body.nodes)?;
         }
-        let pins = hash_run_pins(pin_data_json.as_deref(), pins_mode)?;
+        let pins = hash_run_pins(pin_data_json.as_deref(), pins_mode, &graph)?;
         Ok(CheckedStart {
             sandbox_background_browser,
             fire: None,

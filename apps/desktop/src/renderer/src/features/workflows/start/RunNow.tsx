@@ -1,44 +1,42 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useContext, useId, useState } from "react";
+import { useId, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type {
   WorkflowDefinitionId,
-  WorkflowNodeId,
+  WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
-import type { WorkflowNodeExecuteScope } from "@ai-sidekicks/contracts/workflow/run/control";
+import { PackageWarnings } from "../components/PackageWarnings.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { HeldStartContext } from "./held.js";
+import { WorkflowRefusal } from "../components/WorkflowRefusal.js";
 import { WorkflowPopover } from "../components/WorkflowPopover.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { ParamLeafField } from "../param-form/ParamLeafField.js";
 import { readPickedFolder } from "../param-form/answers.js";
 import { useWorkflowQuery } from "../hooks/useWorkflowQuery.js";
-import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
+import type { WorkflowStart, PartialExecution } from "../hooks/useWorkflowStart.js";
 import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
 
-/** A partial execution and the nodes whose prior output is stale. */
-export interface PartialExecution {
-  readonly nodeId: WorkflowNodeId;
-  readonly scope: WorkflowNodeExecuteScope;
-  readonly dirtyNodeIds?: WorkflowNodeId[];
+/** Partial runs inherit the trigger's repository unless only a parent could supply it. */
+export function needsRepositoryChoice(trigger: WorkflowTriggerNode): boolean {
+  return trigger.kind === "trigger.chat" || trigger.kind === "trigger.subWorkflow";
 }
 
 /** Ask for inputs before starting a saved version. Library rows read the document only on demand. */
 export function RunNow(props: StartProps): React.JSX.Element {
-  const [show, setShow] = useState(false);
-  const open = props.open ?? show;
-  const change = props.onOpenChange ?? setShow;
+  const { start } = props;
+  const open = start.panel !== undefined;
+  const execution = start.panel === "manual" ? undefined : start.panel;
   const clock = useClock();
   const { bridge, definitionId, saved } = props;
   const query = useWorkflowQuery(
     bridge,
-    open && saved === undefined ? definitionId : undefined,
+    open && saved === undefined ? props.latestVersionId : undefined,
     async (signal) =>
       unwrapDaemonReply(
         await callDaemon(bridge, "workflow.definition.read", { definitionId }, { signal }),
@@ -46,29 +44,32 @@ export function RunNow(props: StartProps): React.JSX.Element {
   );
   const definition = saved ?? (query.state.kind === "loaded" ? query.state.value : undefined);
   const label =
-    props.execution === undefined
+    execution === undefined
       ? "Run now"
-      : props.execution.scope === "node"
+      : execution.scope === "node"
         ? "Run this node"
         : "Run from here";
   return (
     <WorkflowPopover
       open={open}
-      onOpenChange={change}
+      onOpenChange={(show) => {
+        start.setPanel(show ? (start.panel ?? "manual") : undefined);
+      }}
       label={label}
-      primary={saved !== undefined && props.execution === undefined}
+      primary={saved !== undefined && execution === undefined}
+      disabled={props.disabled === true}
     >
-      {open && definition !== undefined ? (
+      {open && definition !== undefined && definition.packageWarnings.length > 0 ? (
+        <PackageWarnings definition={definition} />
+      ) : open && definition !== undefined ? (
         <RunForm
-          key={definition.workflowVersionId}
+          key={JSON.stringify([definition.workflowVersionId, execution?.nodeId, execution?.scope])}
+          hasPreviousInput={props.hasPreviousInput === true}
           definition={definition}
           bridge={bridge}
-          execution={props.execution}
+          execution={execution}
           label={label}
-          onStarted={(id) => {
-            change(false);
-            props.onStarted(id);
-          }}
+          start={start}
         />
       ) : query.state.kind === "failed" ? (
         <div role="alert">
@@ -82,62 +83,54 @@ export function RunNow(props: StartProps): React.JSX.Element {
   );
 }
 
-interface StartProps {
+type StartProps = (
+  | { readonly saved: WorkflowDefinitionReadResponse; readonly latestVersionId?: never }
+  | {
+      readonly saved?: never;
+      readonly latestVersionId: WorkflowDefinitionReadResponse["workflowVersionId"];
+    }
+) & {
   readonly bridge: PlatformBridge;
   readonly definitionId: WorkflowDefinitionId;
-  readonly saved?: WorkflowDefinitionReadResponse;
-  readonly execution?: PartialExecution;
-  readonly onStarted: (id: string) => void;
-  readonly open?: boolean;
-  readonly onOpenChange?: (open: boolean) => void;
-}
+  readonly disabled?: boolean;
+  readonly hasPreviousInput?: boolean;
+  readonly start: WorkflowStart;
+};
 
 function RunForm(props: {
   readonly definition: WorkflowDefinitionReadResponse;
   readonly bridge: PlatformBridge;
   readonly execution: PartialExecution | undefined;
+  readonly hasPreviousInput: boolean;
   readonly label: string;
-  readonly onStarted: (id: string) => void;
+  readonly start: WorkflowStart;
 }): React.JSX.Element {
-  const { definition, execution, bridge } = props;
-  const followHeldStart = useContext(HeldStartContext);
+  const { definition, execution, bridge, start } = props;
   const trigger = definition.document.trigger;
   const fields = trigger.inputs ?? [];
-  const asksRepository =
-    execution === undefined ||
-    trigger.kind === "trigger.chat" ||
-    trigger.kind === "trigger.subWorkflow";
+  const asksRepository = execution === undefined || needsRepositoryChoice(trigger);
+  const canReuse = execution !== undefined && props.hasPreviousInput && fields.length > 0;
+  const [reuse, setReuse] = useState(false);
+  const refusedInputs =
+    start.state.kind === "refused" ? start.state.refusal.workflowInputs : undefined;
+  const reuseInput = canReuse && reuse && refusedInputs === undefined;
   const [repository, setRepository] = useState(
-    typeof trigger.params["project"] === "string" ? trigger.params["project"] : "",
+    execution === undefined && typeof trigger.params["project"] === "string"
+      ? trigger.params["project"]
+      : "",
   );
   const [answers, setAnswers] = useState<Record<string, unknown>>(() =>
     Object.fromEntries(fields.map((field) => [field.name, field.default])),
   );
   const [issues, setIssues] = useState<Record<string, string>>({});
   const prefix = useId();
-  const start = useWorkflowCall(
-    (values: Record<string, unknown>) => {
-      const common = {
-        clientIdempotencyKey: crypto.randomUUID(),
-        workflowVersionId: definition.workflowVersionId,
-        ...(repository === "" ? {} : { projectId: repository as ProjectId }),
-        ...(fields.length === 0 ? {} : { input: [{ json: values }] }),
-      };
-      const reply =
-        execution === undefined
-          ? callDaemon(bridge, "workflow.run.start", { ...common, mode: "manual" })
-          : callDaemon(bridge, "workflow.node.execute", { ...common, ...execution });
-      followHeldStart?.(definition.document.name, reply);
-      return reply;
-    },
-    (result: { workflowRunId: string }) => {
-      props.onStarted(result.workflowRunId);
-    },
-  );
+  function inputNeeded(name: string): string {
+    return `${name} is needed before this can run.`;
+  }
   function submit(): void {
     const errors: Record<string, string> = {};
     const values = Object.fromEntries(
-      fields.map((field) => {
+      (reuseInput ? [] : fields).map((field) => {
         const answer = answers[field.name];
         if (
           field.required === true &&
@@ -145,7 +138,7 @@ function RunForm(props: {
             answer === null ||
             (typeof answer === "string" && answer.trim() === ""))
         ) {
-          errors[field.name] = `${field.name} is needed before this can run.`;
+          errors[field.name] = inputNeeded(field.name);
         }
         const picked = field.type === "path" ? readPickedFolder(answer) : undefined;
         return [
@@ -155,14 +148,15 @@ function RunForm(props: {
       }),
     );
     setIssues(errors);
-    if (Object.keys(errors).length === 0) start.take(values);
+    if (Object.keys(errors).length > 0) return;
+    start.take({
+      definition,
+      execution,
+      ...(asksRepository && repository !== "" ? { projectId: repository as ProjectId } : {}),
+      ...(reuseInput || fields.length === 0 ? {} : { input: [{ json: values }] }),
+    });
   }
   const busy = start.state.kind === "sending";
-  const failedNodes =
-    start.state.kind === "refused" ? start.state.refusal.workflowNodes : undefined;
-  const names = [trigger, ...definition.document.nodes]
-    .filter((node) => failedNodes?.includes(node.id))
-    .map((node) => node.name);
   return (
     <form
       className="meridian-workflow-fields"
@@ -171,37 +165,80 @@ function RunForm(props: {
         submit();
       }}
     >
-      {asksRepository && (
-        <RepositoryField bridge={bridge} value={repository} onChange={setRepository} />
-      )}
-      {fields.map((field, index) => (
-        <ParamLeafField
-          key={field.name}
-          controlId={`${prefix}-${index}`}
-          field={{
-            id: field.name,
-            label: field.name + (field.required === true ? "" : " (optional)"),
-            type: field.type,
-            ...(field.type === "select"
-              ? { options: field.options.map((value) => ({ label: value, value })) }
-              : {}),
-          }}
-          answer={answers[field.name]}
-          issue={issues[field.name]}
-          isDisabled={busy}
-          pickFolder={() => bridge.native.showOpenDialog({ purpose: "pickFolder" })}
-          onAnswerChange={(value) => {
-            setAnswers({ ...answers, [field.name]: value });
-          }}
-        />
-      ))}
+      <fieldset disabled={busy} className="meridian-workflow-fields">
+        {asksRepository && (
+          <RepositoryField
+            bridge={bridge}
+            value={repository}
+            onChange={(next) => {
+              start.reset();
+              setReuse(false);
+              setIssues({});
+              setRepository(next);
+            }}
+          />
+        )}
+        {canReuse && (
+          <label>
+            <input
+              type="checkbox"
+              checked={reuseInput}
+              disabled={refusedInputs !== undefined}
+              onChange={(event) => {
+                start.reset();
+                setReuse(event.target.checked);
+                setIssues({});
+              }}
+            />
+            Reuse previous input from this repository when available
+          </label>
+        )}
+        {!reuseInput &&
+          fields.map((field, index) => (
+            <ParamLeafField
+              key={field.name}
+              controlId={`${prefix}-${index}`}
+              field={{
+                id: field.name,
+                label: field.name,
+                required: field.required === true,
+                type: field.type,
+                ...(field.type === "select"
+                  ? { options: field.options.map((value) => ({ label: value, value })) }
+                  : {}),
+              }}
+              answer={answers[field.name]}
+              issue={
+                issues[field.name] ??
+                (refusedInputs?.includes(field.name) ? inputNeeded(field.name) : undefined)
+              }
+              isDisabled={busy}
+              pickFolder={() => bridge.native.showOpenDialog({ purpose: "pickFolder" })}
+              onAnswerChange={(value) => {
+                setReuse(false);
+                start.reset();
+                setIssues((previous) => {
+                  const refused = (refusedInputs ?? []).map((name) => [name, inputNeeded(name)]);
+                  const { [field.name]: _resolved, ...rest } = {
+                    ...previous,
+                    ...Object.fromEntries(refused),
+                  };
+                  return rest;
+                });
+                setAnswers((current) => ({ ...current, [field.name]: value }));
+              }}
+            />
+          ))}
+      </fieldset>
       {start.state.kind === "refused" && (
-        <p role="alert">
-          {refusedActWords("start this run", start.state.refusal)} {names.join(", ")}
-        </p>
+        <WorkflowRefusal
+          action="start this run"
+          refusal={start.state.refusal}
+          nodes={[trigger, ...definition.document.nodes]}
+        />
       )}
       <div className="meridian-workflow-line">
-        <Popover.Close>Cancel</Popover.Close>
+        <Popover.Close disabled={busy}>Cancel</Popover.Close>
         <ActionButton tone="primary" type="submit" disabled={busy}>
           {props.label}
         </ActionButton>

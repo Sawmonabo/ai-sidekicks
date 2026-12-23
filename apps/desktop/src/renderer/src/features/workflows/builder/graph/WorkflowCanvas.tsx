@@ -38,7 +38,7 @@ import { ActionButton } from "../../components/ActionButton.js";
 import type { WorkflowReadSources } from "../../reading.js";
 import { useInViewMarks } from "../../runs/hooks/useInViewMarks.js";
 import { flowingEdgeIds, runGraphNodeViews } from "../../runs/page/graph/node-views.js";
-import type { PartialExecution } from "../../start/RunNow.js";
+import type { PartialExecution } from "../../hooks/useWorkflowStart.js";
 import { nodeKindWords } from "../../words.js";
 import { removeSelection, replaceNode, sameConnection, workflowNodes } from "../document.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
@@ -119,6 +119,10 @@ function Canvas({
   const counts = new Map(run?.edgeItemCounts.map((row) => [row.edgeId, row.itemCount]));
   const catalog = editing.callbackTools.state;
   const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
+  const unresolvedPackages = useMemo(
+    () => new Set(editing.saved?.packageWarnings.map((warning) => warning.nodeId)),
+    [editing.saved],
+  );
   const boxes: Box[] = nodes.map((node) => {
     const kind = kindOf(kinds, node);
     const handles = graph.nodeHandles[node.id];
@@ -141,6 +145,7 @@ function Canvas({
         node,
         kind,
         handles,
+        packagesNotLocked: unresolvedPackages.has(node.id),
         agents: editing.agents,
         callbackTools: catalog.kind === "loaded" ? catalog.value : undefined,
         view,

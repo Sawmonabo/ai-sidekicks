@@ -16,6 +16,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { WorkflowPopover } from "../../components/WorkflowPopover.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import { RunStatusChip } from "../../components/RunStatusChip.js";
+import { useWorkflowStart } from "../../hooks/useWorkflowStart.js";
 import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import { nodeKindWords } from "../../words.js";
 import { RunNow } from "../../start/RunNow.js";
@@ -36,6 +37,7 @@ export function DefinitionListItem(props: {
   const { definition, bridge, edit, refresh, now } = props;
   const { id, name, schedule, lastSkippedFire: skip, lastRun, runCount } = definition;
   const locale = useClockLocale();
+  const start = useWorkflowStart(bridge, props.openRun);
   const duplicate = useWorkflowCall(
     async () => {
       const latest = await callDaemon(bridge, "workflow.definition.read", { definitionId: id });
@@ -124,7 +126,12 @@ export function DefinitionListItem(props: {
       </td>
       <td>
         <div className="meridian-workflow-line">
-          <RunNow bridge={bridge} definitionId={id} onStarted={props.openRun} />
+          <RunNow
+            bridge={bridge}
+            definitionId={id}
+            latestVersionId={definition.latestWorkflowVersionId}
+            start={start}
+          />
           <WorkflowPopover label="Actions" title={name}>
             <ActionButton
               onClick={() => {

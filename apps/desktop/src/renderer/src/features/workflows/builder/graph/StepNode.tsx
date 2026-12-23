@@ -1,3 +1,4 @@
+import { PACKAGES_NOT_LOCKED } from "../../components/PackageWarnings.js";
 import { workflowHandlePlacement } from "../../canvas/handles.js";
 import { useEffect, useState } from "react";
 import { Handle, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
@@ -28,6 +29,7 @@ export type StepBox = Node<
     readonly callbackTools: readonly CallbackToolEntry[] | undefined;
     readonly stale: boolean;
     readonly pinned: boolean;
+    readonly packagesNotLocked: boolean;
     readonly rename: (name: string) => void;
   },
   "step"
@@ -115,7 +117,11 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
         )}
         {view?.outputCount !== undefined && <span>{formatCompactCount(view.outputCount)}</span>}
       </div>
-      <small>{summary ?? kind?.displayName ?? nodeKindWords(node.kind)}</small>
+      <small>
+        {data.packagesNotLocked
+          ? PACKAGES_NOT_LOCKED
+          : (summary ?? kind?.displayName ?? nodeKindWords(node.kind))}
+      </small>
       <small>
         {data.pinned ? "Pinned" : (view?.stateWords ?? kind?.displayName)}
         {data.stale ? " · Stale" : ""}

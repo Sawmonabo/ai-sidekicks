@@ -216,7 +216,7 @@ impl StepDispatch {
             return DispatchedStep { cancel, reports };
         };
         if let Some(pin) = scope.pins.get(&node.id) {
-            let mut outputs = pinned_outputs(pin, kind.spec.main_output_count(&node.params));
+            let mut outputs = pinned_outputs(pin);
             shape_outputs(
                 node,
                 &main_input_lengths(&kind.spec, &ready.inputs),

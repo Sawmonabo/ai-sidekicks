@@ -16,6 +16,7 @@ use crate::tag::TagList;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
+use crate::wire::record::Record;
 use crate::wire::text::{NonEmptyText, branded_text};
 use crate::wire::{Never, True};
 use crate::workflow::definition::builder::{
@@ -34,6 +35,7 @@ use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowNodeKindId,
     WorkflowVersionId,
 };
+use crate::workflow::definition::item::WorkflowPinnedItem;
 use crate::workflow::definition::versions::{
     WorkflowCodePackageWarning, WorkflowVersionDiffReadRequest, WorkflowVersionDiffReadResponse,
     WorkflowVersionListRequest, WorkflowVersionListResponse, WorkflowVersionReadRequest,
@@ -504,6 +506,16 @@ pub struct WorkflowDefinitionListResponse {
 
 // workflow.definition.update and workflow.definition.delete
 
+/// What the builder is saving. Other clients send complete documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkflowBuilderSave {
+    /// Merge draft pin edits with current pins and consume the draft.
+    Draft,
+    /// Retry the saved version's package locks without applying any pending edits.
+    RetryPackages,
+}
+
 /// The `workflow.definition.update` input (Save, Restore, a schedule change): it writes a new
 /// version only while `expectedVersionNumber` is the latest, else refuses `workflow.version.stale`,
 /// and identical content and locks keep the current version. A Restore
@@ -521,6 +533,14 @@ pub struct WorkflowDefinitionUpdateRequest {
     /// The document.
     #[garde(dive)]
     pub document: WorkflowDocument,
+    /// Absent when supplying a complete document with a replacement pin map.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowBuilderSave")]
+    pub builder_save: Option<WorkflowBuilderSave>,
     /// On a Restore, the older version the document repeats.
     #[serde(
         default,
@@ -545,6 +565,9 @@ pub struct WorkflowDefinitionUpdateResponse {
     pub workflow_version_id: WorkflowVersionId,
     /// The hash of its hashed body.
     pub content_hash: WorkflowContentHash,
+    /// The pins on the saved nodes after applying this edit and concurrent pin changes.
+    #[garde(dive)]
+    pub pin_data: Record<String, Vec<WorkflowPinnedItem>>,
     /// Each Code step without a package lock and why. Empty when all packages are locked.
     pub package_warnings: Vec<WorkflowCodePackageWarning>,
     /// When it was saved.
@@ -760,7 +783,7 @@ methods! {
             mutating: true,
             params: WorkflowPinDataUpdateRequest,
             result: WorkflowPinDataUpdateResponse,
-            refusals: [WorkflowDefinitionNotFound],
+            refusals: [WorkflowDefinitionNotFound, WorkflowDefinitionRefused, WorkflowVersionStale],
         },
         /// Holds the builder's unsaved draft so it survives a reload.
         WorkflowDraftUpdate = mutation "workflow.draft.update" {
@@ -831,6 +854,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowSkippedFire>(),
         Definition::read::<WorkflowDefinitionSummary>(),
         Definition::read::<WorkflowDefinitionListResponse>(),
+        Definition::read::<WorkflowBuilderSave>(),
         Definition::read::<WorkflowDefinitionUpdateRequest>(),
         Definition::read::<WorkflowDefinitionUpdateResponse>(),
         Definition::read::<WorkflowDefinitionDeleteRequest>(),

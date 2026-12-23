@@ -46,9 +46,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
   }
   const { retry, ...withoutRetry } = node;
   const path = `${node.id}/settings`;
-  const count = editing.graph.nodeHandles[node.id]?.outputs.filter(
-    (handle) => handle.type === "main",
-  ).length;
+  const canPin = editing.graph.nodeHandles[node.id]?.canPin === true;
   return (
     <aside className="meridian-workflow-inspector" aria-label="Node inspector">
       <div className="meridian-workflow-line">
@@ -247,7 +245,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
         ) : tab === "Error" ? (
           <p role="alert">{step?.error?.message ?? "This node has no error."}</p>
         ) : (
-          <NodeData key={tab} inspection={props} step={step} which={tab} canPin={count === 1} />
+          <NodeData key={tab} inspection={props} step={step} which={tab} canPin={canPin} />
         )}
       </div>
     </aside>

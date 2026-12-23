@@ -14,9 +14,15 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   WorkflowDraftDocument,
+  WorkflowNodeId,
   WorkflowTriggerNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowPinnedItem } from "@ai-sidekicks/contracts/workflow/definition/item";
+import type {
+  WorkflowDefinitionCreateResponse,
+  WorkflowDefinitionReadResponse,
+  WorkflowDefinitionUpdateResponse,
+} from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowGraphCheckInput } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
@@ -33,6 +39,7 @@ import {
   validationIssues,
   workflowNodes,
 } from "../document.js";
+import { canPinNode } from "../../runs/page/step/pin.js";
 import { WorkflowDraftWriter } from "../drafts.js";
 
 /** Document, selection and typed edits shared by the canvas, toolbar and inspector. */
@@ -50,13 +57,14 @@ export interface WorkflowEditing {
   readonly graph: WorkflowGraphCheckInput;
   readonly issues: readonly string[];
   readonly failure: string | undefined;
+  readonly draftFailure: string | undefined;
   readonly unsaved: string | undefined;
   readonly saving: boolean;
   readonly unfinished: ReadonlyMap<string, string>;
   readonly holdInput: (key: string, value: string | undefined) => void;
   readonly discardInputs: () => void;
   readonly flush: () => Promise<boolean>;
-  readonly leave: ((allow: boolean) => void) | undefined;
+  readonly leave: ResolveLeave | undefined;
   readonly select: (ids: readonly string[]) => void;
   readonly updateSelection: (part: keyof Selection, changes: readonly SelectionChange[]) => void;
   readonly deleteSelection: () => void;
@@ -65,17 +73,20 @@ export interface WorkflowEditing {
     announcement?: string,
     coalesce?: string,
   ) => void;
-  readonly metadata: (
-    patch: Pick<WorkflowDraftDocument, "tags" | "pinData">,
-    announcement?: string,
-  ) => void;
+  readonly tagsChanged: (tags: string[]) => void;
+  readonly pin: (nodeId: WorkflowNodeId, items: WorkflowPinnedItem[] | null) => Promise<boolean>;
   readonly setting: (patch: Partial<WorkflowDefinitionReadResponse>) => void;
   readonly report: (detail: string | undefined) => void;
   readonly undo: (() => void) | undefined;
   readonly redo: (() => void) | undefined;
-  readonly save: (then?: () => void) => void;
+  readonly canSave: boolean;
+  readonly canRetryPackages: boolean;
+  readonly save: (then?: (version: SavedVersion) => void) => void;
   readonly restore: (document: WorkflowDraftDocument, version: number) => void;
 }
+type ResolveLeave = (choice: "stay" | "draft" | "saved") => void;
+
+type SavedVersion = Pick<WorkflowDefinitionUpdateResponse, "workflowVersionId" | "packageWarnings">;
 
 interface Selection {
   readonly nodes: ReadonlySet<string>;
@@ -108,11 +119,12 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     definitionId,
   } = location;
   const announce = useAnnounce();
-  const [history, setHistory] = useState<History>({
+  const [initial] = useState(() => localDraft(start.document, start.saved));
+  const [history, setHistory] = useState<History>(() => ({
     past: [],
-    current: { document: start.document, restoredVersion: start.restoredVersion },
+    current: { document: initial, restoredVersion: start.restoredVersion },
     future: [],
-  });
+  }));
   const { past, current, future } = history;
   const hasAgent = current.document.nodes.some(
     (node) => kindOf(start.kinds, node)?.category === "agent",
@@ -137,14 +149,14 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
         : undefined,
     [registry.state],
   );
-  const { document, issues: agentIssues } = useMemo(
+  const { document: draft, issues: agentIssues } = useMemo(
     () =>
       agents === undefined
         ? { document: current.document, issues: [] }
         : clearMissingAgents(current.document, start.kinds, agents),
     [current.document, start.kinds, agents],
   );
-  const missingAgent = current.document !== document;
+  const missingAgent = current.document !== draft;
   const [selection, setSelection] = useState<Selection>(() => ({
     nodes: new Set(),
     edges: new Set(),
@@ -153,7 +165,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   const [saved, setSaved] = useState(start.saved);
   const [saving, setSaving] = useState(false);
   const [failure, report] = useState<string>();
-  const [leave, setLeave] = useState<(allow: boolean) => void>();
+  const [leave, setLeave] = useState<ResolveLeave>();
   const [unfinished, setUnfinished] = useState<ReadonlyMap<string, string>>(new Map());
   const [draftFailure, setDraftFailure] = useState<string>();
   const writer = useMemo(
@@ -161,7 +173,19 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     [bridge, clock],
   );
   const promoted = useRef<string | undefined>(undefined);
-  const graph = useMemo(() => graphInput(document, start.kinds), [document, start.kinds]);
+  const graph = useMemo(() => graphInput(draft, start.kinds), [draft, start.kinds]);
+  const document = useMemo(() => {
+    const tags = saved?.document.tags;
+    const tagged = tags === undefined ? draft : { ...draft, tags };
+    if (saved?.document.pinData === undefined && draft.pinData === undefined) return tagged;
+    const pins = { ...saved?.document.pinData, ...draft.pinData };
+    return {
+      ...tagged,
+      pinData: Object.fromEntries(
+        Object.entries(pins).filter(([id]) => graph.nodeHandles[id]?.canPin),
+      ),
+    };
+  }, [draft, saved, graph]);
   const selected =
     selection.nodes.size === 1 && selection.edges.size === 0
       ? workflowNodes(document).find((node) => selection.nodes.has(node.id))
@@ -175,24 +199,26 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     [graph, document, start.kinds, catalog, agentIssues],
   );
   const changes = useMemo(
-    () => unsavedWords(document, saved?.document ?? blankWorkflow(), saved?.versionNumber),
-    [document, saved],
+    () =>
+      unsavedWords(document, saved?.document ?? blankWorkflow(), saved?.versionNumber) ??
+      (Object.keys(draft.pinData ?? {}).length > 0 ? "Unsaved test data." : undefined),
+    [document, draft, saved],
   );
   const unsaved =
     unfinished.size > 0 ? "Finish editing the incomplete fields before saving." : changes;
-  const status = useLatestRef({ saving, unsaved, draftFailure, saved, document });
+  const status = useLatestRef({ saving, unsaved, draftFailure, saved, document: draft });
   useEffect(() => {
     if (start.keepDraft && start.saved !== undefined) {
       writer.schedule(
         {
           definitionId: start.saved.id,
           basedOnVersionNumber: start.saved.versionNumber,
-          document: start.document,
+          document: initial,
         },
         false,
       );
     }
-  }, [start, writer]);
+  }, [initial, start.keepDraft, start.saved, writer]);
   useEffect(
     () => () => {
       void writer.flush();
@@ -213,10 +239,10 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
         ask: () => {
           if (status.current.saving) return Promise.resolve(false);
           return new Promise<boolean>((resolve) => {
-            setLeave(() => (allow: boolean) => {
-              if (!allow || promoted.current !== undefined) {
+            setLeave(() => (choice: Parameters<ResolveLeave>[0]) => {
+              if (choice !== "draft") {
                 setLeave(undefined);
-                resolve(allow);
+                resolve(choice === "saved");
                 return;
               }
               const { saved, document, draftFailure } = status.current;
@@ -289,14 +315,67 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   }
   function change(next: WorkflowDraftDocument, announcement?: string, group?: string): void {
     if (next === document) return;
+    const local = localDraft(next, saved);
     if (group === "viewport") {
-      apply({ ...history, current: { ...current, document: next } });
+      apply({ ...history, current: { ...current, document: local } });
       return;
     }
-    commit({ document: next, group }, announcement);
+    commit({ document: local, group }, announcement);
   }
-  async function saveVersion(then?: () => void): Promise<void> {
-    if (saving || unsaved === undefined || unfinished.size > 0) return;
+  async function pin(nodeId: WorkflowNodeId, items: WorkflowPinnedItem[] | null): Promise<boolean> {
+    if (saving) return false;
+    const announcement = items === null ? "Unpinned output" : "Pinned output";
+    if (saved === undefined || !canPinNode(saved.document, nodeId, start.kinds)) {
+      change(withPin(document, nodeId, items), announcement);
+      return true;
+    }
+    // Drain edits before the same write updates the saved pin and drops its draft override.
+    setSaving(true);
+    try {
+      await writer.flush();
+      const reply = await callDaemon(bridge, "workflow.pinData.update", {
+        definitionId: saved.id,
+        nodeId,
+        items,
+      });
+      if (reply.status === "refused") {
+        report(refusedActWords("save test data", reply.refusal));
+        return false;
+      }
+      function clearOverride(revision: Revision): Revision {
+        if (revision.document.pinData?.[nodeId] === undefined) return revision;
+        return { ...revision, document: withPin(revision.document, nodeId, null) };
+      }
+      setHistory(({ past, current, future }) => ({
+        past: past.map(clearOverride),
+        current: clearOverride(current),
+        future: future.map(clearOverride),
+      }));
+      setSaved((latest) =>
+        latest === undefined
+          ? latest
+          : {
+              ...latest,
+              document: withPin(latest.document, nodeId, items),
+            },
+      );
+      report(undefined);
+      announce(announcement);
+      return true;
+    } finally {
+      setSaving(false);
+    }
+  }
+  const complete = !saving && unfinished.size === 0;
+  const canSave = complete && unsaved !== undefined;
+  const canRetryPackages =
+    complete &&
+    unsaved === undefined &&
+    draftFailure === undefined &&
+    saved !== undefined &&
+    saved.packageWarnings.length > 0;
+  async function saveVersion(then?: (version: SavedVersion) => void): Promise<void> {
+    if (!canSave && !canRetryPackages) return;
     if (hasAgent && agents === undefined) {
       report("Load the sidekick list before saving this workflow.");
       return;
@@ -305,43 +384,50 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       report("Resolve the issues below before saving.");
       return;
     }
-    const ready = { ...document, trigger: document.trigger };
+    const ready = { ...localDraft(document, saved), trigger: document.trigger };
     setSaving(true);
     try {
       await writer.flush();
-      const result =
-        saved === undefined
-          ? unwrapDaemonReply(
-              await callDaemon(bridge, "workflow.definition.create", {
-                document: ready,
-                origin: { kind: "newWorkflowDraft" },
-              }),
-            )
-          : unwrapDaemonReply(
-              await callDaemon(bridge, "workflow.definition.update", {
-                definitionId: saved.id,
-                expectedVersionNumber: saved.versionNumber,
-                document: ready,
-                ...(current.restoredVersion === undefined
-                  ? {}
-                  : { restoredVersionNumber: current.restoredVersion }),
-              }),
-            );
-      const next: WorkflowDefinitionReadResponse = {
-        ...(saved ?? { permissionLevel: "yolo", backgroundBrowser: "settingsDefault" }),
-        ...result,
-        id: result.definitionId,
-        name: ready.name,
-        document: ready,
-      };
+      let result: WorkflowDefinitionCreateResponse;
+      if (saved === undefined) {
+        result = unwrapDaemonReply(
+          await callDaemon(bridge, "workflow.definition.create", {
+            document: ready,
+            origin: { kind: "newWorkflowDraft" },
+          }),
+        );
+      } else {
+        const { pinData, ...version } = unwrapDaemonReply(
+          await callDaemon(bridge, "workflow.definition.update", {
+            definitionId: saved.id,
+            expectedVersionNumber: saved.versionNumber,
+            builderSave: canRetryPackages ? "retryPackages" : "draft",
+            document: ready,
+            ...(canRetryPackages || current.restoredVersion === undefined
+              ? {}
+              : { restoredVersionNumber: current.restoredVersion }),
+          }),
+        );
+        result = version;
+        setSaved((latest) => {
+          if (latest === undefined) return latest;
+          const { tags } = latest.document;
+          return {
+            ...latest,
+            ...version,
+            name: ready.name,
+            document: { ...ready, pinData, ...(tags === undefined ? {} : { tags }) },
+          };
+        });
+      }
       writer.saved();
       setDraftFailure(undefined);
-      setSaved(next);
       report(undefined);
-      setHistory({ ...history, current: { document: ready } });
+      const { pinData: _savedPins, ...body } = ready;
+      setHistory({ ...history, current: { document: body } });
       location.refresh();
       announce(`Saved version ${result.versionNumber}`);
-      if (saved === undefined) {
+      if (saved === undefined && leave === undefined) {
         promoted.current = result.definitionId;
         frameStore.replaceRoute({
           kind: "workflows",
@@ -349,7 +435,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
           definitionId: result.definitionId,
         });
       }
-      then?.();
+      then?.(result);
     } catch (error: unknown) {
       const refused = coerceToRefusal(error, "workflow-save");
       report(
@@ -375,14 +461,16 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     isSelectionToolOnly,
     graph,
     issues,
+    draftFailure,
     failure:
-      draftFailure ??
       failure ??
       (missingAgent
         ? "A sidekick was removed. Review the affected steps before saving."
         : undefined),
     unsaved,
     saving,
+    canSave,
+    canRetryPackages,
     leave,
     select,
     updateSelection: (part, changes) => {
@@ -418,19 +506,16 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       setUnfinished(new Map());
     },
     report,
-    metadata: (patch, announcement) => {
-      const revise = (revision: Revision): Revision => ({
-        ...revision,
-        document: { ...revision.document, ...patch },
-      });
-      apply(
-        { past: past.map(revise), current: revise(current), future: future.map(revise) },
-        announcement,
+    tagsChanged: (tags) => {
+      setSaved((latest) =>
+        latest === undefined ? latest : { ...latest, document: { ...latest.document, tags } },
       );
-      if (saved !== undefined) setSaved({ ...saved, document: { ...saved.document, ...patch } });
     },
+    pin,
     setting: (patch) => {
-      if (saved !== undefined) setSaved({ ...saved, ...patch } as WorkflowDefinitionReadResponse);
+      setSaved((latest) =>
+        latest === undefined ? latest : ({ ...latest, ...patch } as WorkflowDefinitionReadResponse),
+      );
     },
     undo:
       previous === undefined
@@ -454,7 +539,34 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       void saveVersion(then);
     },
     restore: (doc, version) => {
-      commit({ document: doc, restoredVersion: version }, `Loaded version ${version}`);
+      const { pinData: _pins, ...body } = doc;
+      commit({ document: body, restoredVersion: version }, `Loaded version ${version}`);
     },
   };
+}
+
+// History and draft writes hold only local pins. A layout edit must never save a snapshot of
+// definition pins that a run page may since have changed or removed.
+function localDraft(
+  document: WorkflowDraftDocument,
+  saved: WorkflowDefinitionReadResponse | undefined,
+): WorkflowDraftDocument {
+  if (saved === undefined) return document;
+  const { pinData, tags: _tags, ...body } = document;
+  if (pinData === undefined) return body;
+  const edits = Object.entries(pinData).filter(
+    ([id, items]) => saved.document.pinData?.[id] !== items,
+  );
+  return edits.length === 0 ? body : { ...body, pinData: Object.fromEntries(edits) };
+}
+
+function withPin<T extends WorkflowDraftDocument>(
+  document: T,
+  nodeId: WorkflowNodeId,
+  items: WorkflowPinnedItem[] | null,
+): T {
+  const pinData = { ...document.pinData };
+  if (items === null) delete pinData[nodeId];
+  else pinData[nodeId] = items;
+  return { ...document, pinData };
 }

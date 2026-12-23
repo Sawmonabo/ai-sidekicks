@@ -21,7 +21,7 @@ use super::WorkflowRunStartError;
 use super::stored_payloads::StartPayloads;
 use crate::definitions::stored_document::parse_stored_pin_data;
 use crate::engine::ports::StepPayloadArtifacts;
-use crate::engine::tick::RunPin;
+use crate::engine::tick::{RunGraph, RunPin};
 use crate::runs::step_payload::StepPayloadReadError;
 
 /// The pins a run's started event names: inline, or stored as one payload.
@@ -36,6 +36,7 @@ pub(crate) type StartedPins = (
 pub(crate) fn hash_run_pins(
     pin_data_json: Option<&str>,
     mode: WorkflowRunMode,
+    graph: &RunGraph,
 ) -> Result<HashMap<WorkflowNodeId, RunPin>, WorkflowRunStartError> {
     if mode != WorkflowRunMode::Manual {
         return Ok(HashMap::new());
@@ -45,20 +46,21 @@ pub(crate) fn hash_run_pins(
             .map(parse_stored_pin_data)
             .transpose()?
             .unwrap_or_default(),
+        graph,
     )
 }
 
-/// The pins `pin_data` holds, each node's items with their content hash. Refuses items that do not
-/// canonicalize.
+/// Hash only pins the run's version can use, before planning or recording the run. Refuses
+/// items that do not canonicalize.
 pub(crate) fn hash_pin_data(
     pin_data: Record<String, Vec<WorkflowPinnedItem>>,
+    graph: &RunGraph,
 ) -> Result<HashMap<WorkflowNodeId, RunPin>, WorkflowRunStartError> {
     pin_data
         .into_map()
         .into_iter()
-        // An empty key names no node, so no step gives its pin, as with a key naming a node the
-        // version lacks.
         .filter_map(|(node_id, items)| Some((WorkflowNodeId::new(node_id)?, items)))
+        .filter(|(node_id, _)| graph.can_pin(node_id))
         .map(|(node_id, items)| {
             let hash = hash_canonical_json(
                 &serde_json::to_value(&items).map_err(CanonicalizationRefusal::from)?,

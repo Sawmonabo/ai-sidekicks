@@ -6,7 +6,7 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { HeldStartContext, type FollowHeldStart } from "./start/held.js";
 import { ActionButton } from "./components/ActionButton.js";
 import { WorkflowRefusal } from "./components/WorkflowRefusal.js";
-import type { PartialExecution } from "./start/RunNow.js";
+import type { PendingRun } from "./builder/author.js";
 import type { WorkflowVersionsHandoff } from "./handoffs.js";
 import { WorkflowPopover } from "./components/WorkflowPopover.js";
 import { WorkflowLibrary } from "./definitions/WorkflowLibrary.js";
@@ -68,7 +68,7 @@ function AnsweredWorkflowsScreen(props: {
       },
     );
   }, [frameStore]);
-  const [pendingRun, setPendingRun] = useState<"manual" | PartialExecution>();
+  const [pendingRun, setPendingRun] = useState<PendingRun>();
   const consume = useCallback(() => {
     setCopy(undefined);
     setVersion(undefined);
@@ -196,7 +196,11 @@ function AnsweredWorkflowsScreen(props: {
               openRun={screen.openRun}
               copy={copy?.definitionId === route.definitionId ? copy : undefined}
               version={version?.definitionId === route.definitionId ? version : undefined}
-              pendingRun={pendingRun}
+              pendingRun={
+                pendingRun?.routeWriteCount === frameStore.getState().routeWriteCount
+                  ? pendingRun
+                  : undefined
+              }
               afterCreate={setPendingRun}
               onConsume={consume}
               showRuns={(filter) => {

@@ -4,9 +4,10 @@
 
 use std::borrow::Cow;
 
+use rusqlite::OptionalExtension as _;
 use rusqlite::types::Value;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::wire::record::{Record, RecordKey as _};
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowBackgroundBrowserUpdateRequest, WorkflowBackgroundBrowserUpdateResponse,
     WorkflowDefinitionSettingResponse, WorkflowLayoutUpdateRequest,
@@ -14,13 +15,21 @@ use sidekicks_contracts::workflow::definition::builder::{
     WorkflowPinDataUpdateRequest, WorkflowPinDataUpdateResponse, WorkflowProviderUpdateRequest,
     WorkflowProviderUpdateResponse, WorkflowTagsUpdateRequest,
 };
-use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowDocument, WorkflowNode, WorkflowNodeId, WorkflowTriggerNode,
+};
 use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::definition::layout::WorkflowDrawing;
+use sidekicks_contracts::workflow::definition::refusals::WorkflowDefinitionFinding;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{safe_int_column, text_column};
 use sidekicks_store::database::writer::WriteError;
 
 use super::{WorkflowDefinitionStore, WorkflowDefinitionStoreError, json_text};
+use crate::definitions::drafts::clear_draft_pin_statement;
+use crate::definitions::errors::DefinitionRefusal;
+use crate::definitions::stored_document::parse_stored_workflow_body;
 use crate::not_found::WorkflowNotFound;
 
 const UPDATE_LAYOUT_SQL: &str = "UPDATE workflow_definitions SET layout_json = @value,
@@ -41,12 +50,18 @@ const UPDATE_PROVIDER_SQL: &str = "UPDATE workflow_definitions
   SET provider = @value, updated_at = @updated_at
   WHERE id = @definition_id AND deleted_at IS NULL";
 
+const PIN_TARGET_SQL: &str = "SELECT definition_body,
+    (SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = definition.id)
+  FROM workflow_definitions AS definition WHERE id = ?1 AND deleted_at IS NULL";
+
 // A merge patch sets the node's items, or removes the node at a JSON null, in one statement, so a
 // concurrent pin onto another node is never lost; an empty map is stored as nothing pinned.
 const UPDATE_PIN_DATA_SQL: &str = "UPDATE workflow_definitions SET pin_data_json = NULLIF(
     json_patch(COALESCE(pin_data_json, '{}'), json_object(@node_id, json(@items_json))), '{}'
   ), updated_at = @updated_at
-  WHERE id = @definition_id AND deleted_at IS NULL";
+  WHERE id = @definition_id AND deleted_at IS NULL
+    AND (SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = @definition_id)
+      = @expected_version_number";
 
 /// The portable layout written at a save. The ranker runs off the socket thread.
 pub(super) async fn canvas_json(
@@ -72,6 +87,31 @@ pub(super) fn stored_pin_data_json(
 }
 
 impl WorkflowDefinitionStore {
+    /// Nodes whose kind at the saved version can produce one pinned stream.
+    pub(super) fn pin_targets<'a>(
+        &self,
+        trigger: &'a WorkflowTriggerNode,
+        nodes: &'a [WorkflowNode],
+    ) -> Vec<&'a WorkflowNodeId> {
+        let can_pin = |node: &WorkflowNode| {
+            !node.id.is_prototype_key()
+                && self
+                    .node_kinds
+                    .kind_of(node)
+                    .is_some_and(|kind| kind.spec.can_pin(&node.params))
+        };
+        can_pin(&WorkflowNode::from(trigger))
+            .then_some(&trigger.id)
+            .into_iter()
+            .chain(
+                nodes
+                    .iter()
+                    .filter(|node| can_pin(node))
+                    .map(|node| &node.id),
+            )
+            .collect()
+    }
+
     /// Stores the canvas layout on the definition, minting no version; saved versions keep the
     /// layout they were written with. Each setting fails with
     /// [`WorkflowDefinitionStoreError::NotFound`] for a workflow not in the library.
@@ -159,8 +199,39 @@ impl WorkflowDefinitionStore {
         request: &WorkflowPinDataUpdateRequest,
     ) -> Result<WorkflowPinDataUpdateResponse, WorkflowDefinitionStoreError> {
         let definition_id = request.definition_id;
+        let (body, version) = self
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                let target = connection
+                    .prepare_cached(PIN_TARGET_SQL)?
+                    .query_row([definition_id.text().as_str()], |row| {
+                        Ok((
+                            text_column(row, 0, |text| parse_stored_workflow_body(&text))?,
+                            safe_int_column::<1>(row, 1)?,
+                        ))
+                    })
+                    .optional()?;
+                target.ok_or_else(|| {
+                    WorkflowDefinitionStoreError::from(WorkflowNotFound::Definition {
+                        definition_id,
+                    })
+                })
+            })
+            .await?;
+        if request.items.is_some()
+            && !self
+                .pin_targets(&body.trigger, &body.nodes)
+                .contains(&&request.node_id)
+        {
+            return Err(DefinitionRefusal::Refused {
+                findings: vec![WorkflowDefinitionFinding::PinRequiresSingleOutput {
+                    node_ids: vec![request.node_id.clone()],
+                }],
+            }
+            .into());
+        }
         let updated_at = WireInstant::now();
-        self.write_to_live_definition(
+        let statements = vec![
             WriteStatement {
                 sql: Cow::Borrowed(UPDATE_PIN_DATA_SQL),
                 bindings: StatementBindings::Named(vec![
@@ -171,12 +242,24 @@ impl WorkflowDefinitionStore {
                     ),
                     text_binding("@updated_at", updated_at.as_str()),
                     text_binding("@definition_id", definition_id.text().as_str()),
+                    (
+                        Cow::Borrowed("@expected_version_number"),
+                        Value::Integer(i64::from(version)),
+                    ),
                 ]),
                 expected_row_count: Some(1),
             },
-            definition_id,
-        )
-        .await?;
+            clear_draft_pin_statement(definition_id, &request.node_id, &updated_at),
+        ];
+        match self.writer.write(statements).await {
+            Ok(_) => self.changes_for_clients.definition(definition_id),
+            Err(WriteError::Refused { .. }) => {
+                return Err(self
+                    .refusal_for_missed_version(definition_id, version)
+                    .await);
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(WorkflowPinDataUpdateResponse {
             definition_id,
             node_id: request.node_id.clone(),

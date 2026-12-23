@@ -4,14 +4,12 @@
 //! write leaves nothing behind.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
-use sidekicks_contracts::jsonrpc::issue::{ISSUES_MAX, IssuePathSegment};
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::schema::ReceivedCheckError;
@@ -20,19 +18,17 @@ use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentSchemaVersion, WorkflowEdge,
-    WorkflowName, WorkflowNode, WorkflowTriggerNode, WorkflowVersionId,
-    pick_workflow_document_hashed_body,
+    WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentSchemaVersion, WorkflowName,
+    WorkflowVersionId, pick_workflow_document_hashed_body,
 };
+use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::definition::layout::WorkflowLayoutError;
 use sidekicks_contracts::workflow::definition::methods::{
-    WorkflowCreateOrigin, WorkflowDefinitionCreateRequest, WorkflowDefinitionCreateResponse,
-    WorkflowDefinitionDeleteResponse, WorkflowDefinitionUpdateRequest,
-    WorkflowDefinitionUpdateResponse,
-};
-use sidekicks_contracts::workflow::definition::refusals::{
-    WorkflowDefinitionFinding, check_workflow_graph,
+    WorkflowBuilderSave, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
+    WorkflowDefinitionCreateResponse, WorkflowDefinitionDeleteResponse,
+    WorkflowDefinitionUpdateRequest, WorkflowDefinitionUpdateResponse,
 };
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_store::database::connection::read_pool::{
@@ -48,16 +44,13 @@ use tokio::task::JoinError;
 
 use crate::definitions::content_hash::{WorkflowDocumentHash, hash_workflow_body};
 use crate::definitions::drafts::clear_workflow_draft_statement;
-use crate::definitions::errors::{
-    DefinitionRefusal, name_taken, name_taken_finding, refuse_unless_empty,
-};
+use crate::definitions::errors::{DefinitionRefusal, name_taken, refuse_unless_empty};
 use crate::definitions::kept_values::KeptArtifactsLeftBehind;
 use crate::definitions::library::{WorkflowLibrary, name_holder_statement};
-use crate::definitions::store::params::check_node_params;
 use crate::definitions::store::settings::{canvas_json, stored_pin_data_json};
+use crate::definitions::stored_document::parse_stored_pin_data;
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
-use crate::expressions::save_check::check_expressions;
 use crate::kinds::NodeKindTable;
 use crate::kinds::code::Program;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
@@ -66,10 +59,10 @@ use crate::packages::{CodePackages, locks::CodeLocks};
 mod deletion;
 mod params;
 mod settings;
+mod validation;
 
-/// The statements the store's reads run on a read connection beyond the library's: the latest
-/// version a refused save is told about.
-pub const WORKFLOW_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 1;
+/// The latest version for a refused save and the current document for a pin.
+pub const WORKFLOW_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 2;
 
 // A permission level is left to the column's default, so a new workflow starts at `yolo`; the
 // provider is the prefill the create's caller passes.
@@ -91,14 +84,19 @@ const INSERT_FIRST_VERSION_SQL: &str = "INSERT INTO workflow_versions (
   )";
 
 // Matches only while the expected version is still the latest, so the staleness check and the
-// save are one write and no second save can slip a version in between. Preserve omitted tags
-// and pins. A save that only retries a package lock leaves the current canvas where it was.
+// save are one write and no second save can slip a version in between. Merge a draft's edits
+// with the live pins, dropping pins whose targets disappeared or changed their outputs.
 const UPDATE_CURRENT_BODY_SQL: &str = "UPDATE workflow_definitions SET
     name = @name, name_folded = @name_folded, content_hash = @content_hash,
     schema_version = @schema_version, definition_body = @definition_body,
-    layout_json = CASE WHEN @has_layout OR content_hash <> @content_hash OR layout_json IS NULL
-      THEN @layout_json ELSE layout_json END, tags = COALESCE(@tags, tags),
-    pin_data_json = CASE WHEN @carries_pin_data THEN @pin_data_json ELSE pin_data_json END,
+    layout_json = CASE WHEN @retry_packages THEN layout_json WHEN @has_layout OR content_hash <> @content_hash OR layout_json IS NULL
+      THEN @layout_json ELSE layout_json END, tags = CASE WHEN @retry_packages THEN tags ELSE COALESCE(@tags, tags) END,
+    pin_data_json = CASE WHEN @retry_packages THEN pin_data_json WHEN @replace_pins OR pin_data_json IS NULL THEN @pin_data_json
+      ELSE NULLIF((
+        SELECT json_group_object(pin.key, json(pin.value))
+        FROM json_each(json_patch(pin_data_json, COALESCE(@pin_data_json, '{}'))) AS pin
+        WHERE pin.key IN (SELECT value FROM json_each(@pin_targets))
+      ), '{}') END,
     updated_at = @updated_at
   WHERE id = @id AND deleted_at IS NULL
     AND (SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = @id)
@@ -121,7 +119,9 @@ const INSERT_NEXT_VERSION_SQL: &str = "INSERT INTO workflow_versions (
     AND (content_hash <> @content_hash OR code_locks_json <> @code_locks_json)";
 
 // The latest version once a save has run: the one it wrote, or the expected one it left latest.
-const SAVED_VERSION_SQL: &str = "SELECT id, version_number, created_at FROM workflow_versions
+const SAVED_VERSION_SQL: &str = "SELECT id, version_number, created_at,
+    (SELECT pin_data_json FROM workflow_definitions WHERE id = @definition_id)
+  FROM workflow_versions
   WHERE definition_id = @definition_id ORDER BY version_number DESC LIMIT 1";
 
 // Returns a row for a version of a workflow in the library, the one a Duplicate may copy.
@@ -237,6 +237,7 @@ struct SavedVersion {
     workflow_version_id: WorkflowVersionId,
     version_number: SafeInt<1>,
     created_at: WireInstant,
+    pin_data: Record<String, Vec<WorkflowPinnedItem>>,
 }
 
 impl WorkflowDefinitionStore {
@@ -305,6 +306,7 @@ impl WorkflowDefinitionStore {
                 Some(&document.trigger),
                 &document.nodes,
                 &document.edges,
+                document.pin_data.as_ref(),
                 None,
             )
             .await?;
@@ -328,8 +330,13 @@ impl WorkflowDefinitionStore {
         };
         // The free copy name read stands for the name check before the write.
         refuse_unless_empty(
-            self.document_findings(Some(&document.trigger), &document.nodes, &document.edges)
-                .await?,
+            self.document_findings(
+                Some(&document.trigger),
+                &document.nodes,
+                &document.edges,
+                document.pin_data.as_ref(),
+            )
+            .await?,
         )?;
         let mut hashed_body = pick_workflow_document_hashed_body(document);
         let (previous, source_provider) = self
@@ -398,6 +405,7 @@ impl WorkflowDefinitionStore {
             Some(&document.trigger),
             &document.nodes,
             &document.edges,
+            document.pin_data.as_ref(),
             Some(request.definition_id),
         )
         .await?;
@@ -417,27 +425,29 @@ impl WorkflowDefinitionStore {
             canonical_body,
             content_hash,
         } = hash_workflow_body(&pick_workflow_document_hashed_body(document))?;
-        let locks = if request.restored_version_number.is_some()
+        let retry_packages = request.builder_save == Some(WorkflowBuilderSave::RetryPackages);
+        let restored = request.restored_version_number.filter(|_| !retry_packages);
+        let locks = if retry_packages
+            || restored.is_some()
             || document
                 .nodes
                 .iter()
                 .any(|node| Program::of(node).is_some())
         {
-            let source = request
-                .restored_version_number
-                .unwrap_or(request.expected_version_number);
+            let source = restored.unwrap_or(request.expected_version_number);
+            let retry_body = retry_packages.then(|| content_hash.clone());
             let previous = self
                 .pool
                 .read(ReadLength::Short, move |connection| {
                     Ok::<_, WorkflowDefinitionStoreError>(
                         WorkflowVersions::new(connection)
-                            .locks_by_number(definition_id, source)
+                            .locks_by_number(definition_id, source, retry_body.as_ref())
                             .optional()?,
                     )
                 })
                 .await?;
             let Some(previous) = previous else {
-                if let Some(version_number) = request.restored_version_number {
+                if let Some(version_number) = restored {
                     return Err(WorkflowNotFound::Version(WorkflowVersionAddress::Number {
                         definition_id,
                         version_number,
@@ -473,8 +483,18 @@ impl WorkflowDefinitionStore {
                 ),
                 nullable_text_binding("@tags", document.tags.as_ref().map(json_text).as_deref()),
                 (
-                    Cow::Borrowed("@carries_pin_data"),
-                    Value::Integer(i64::from(document.pin_data.is_some())),
+                    Cow::Borrowed("@retry_packages"),
+                    Value::Integer(i64::from(retry_packages)),
+                ),
+                (
+                    Cow::Borrowed("@replace_pins"),
+                    Value::Integer(i64::from(
+                        request.builder_save.is_none() && document.pin_data.is_some(),
+                    )),
+                ),
+                text_binding(
+                    "@pin_targets",
+                    &json_text(&self.pin_targets(&document.trigger, &document.nodes)),
                 ),
                 nullable_text_binding(
                     "@pin_data_json",
@@ -521,7 +541,7 @@ impl WorkflowDefinitionStore {
             insert_version,
             read_saved_version,
         ];
-        if author.agent_id.is_none() {
+        if author.agent_id.is_none() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
             statements.push(clear_workflow_draft_statement(Some(definition_id)));
         }
         let results = match self.writer.write(statements).await {
@@ -548,6 +568,7 @@ impl WorkflowDefinitionStore {
         }
         Ok(WorkflowDefinitionUpdateResponse {
             package_warnings: locks.warnings(&document.nodes),
+            pin_data: saved.pin_data,
             definition_id,
             version_number: saved.version_number,
             workflow_version_id: saved.workflow_version_id,
@@ -686,101 +707,6 @@ impl WorkflowDefinitionStore {
         }))
     }
 
-    /// Checks a document as a save does, without writing or resolving packages. Pass the
-    /// workflow being edited to allow its own name.
-    pub(crate) async fn refuse_findings(
-        &self,
-        name: &WorkflowName,
-        trigger: Option<&WorkflowTriggerNode>,
-        nodes: &[WorkflowNode],
-        edges: &[WorkflowEdge],
-        saved_definition_id: Option<WorkflowDefinitionId>,
-    ) -> Result<(), WorkflowDefinitionStoreError> {
-        let mut findings = self.document_findings(trigger, nodes, edges).await?;
-        let name = name.as_str().to_owned();
-        let is_name_held = self
-            .pool
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, WorkflowDefinitionStoreError>(
-                    WorkflowLibrary::new(connection)
-                        .name_holder(&name, saved_definition_id)?
-                        .is_some(),
-                )
-            })
-            .await?;
-        if is_name_held {
-            findings.push(name_taken_finding());
-        }
-        refuse_unless_empty(findings)
-    }
-
-    // The graph check over the document's trigger, nodes and edges, each node's handles resolved
-    // once from its kind, then the check of each node's params against its kind's param list, then
-    // the check of every expression, each command line read inside the bound. A tool binding that
-    // does not read as one refuses the save first, as the request's own read would.
-    async fn document_findings(
-        &self,
-        trigger: Option<&WorkflowTriggerNode>,
-        nodes: &[WorkflowNode],
-        edges: &[WorkflowEdge],
-    ) -> Result<Vec<WorkflowDefinitionFinding>, WorkflowDefinitionStoreError> {
-        let trigger = trigger.map(WorkflowNode::from);
-        let mut node_handles = HashMap::new();
-        let mut shell_line_params = HashMap::new();
-        let mut param_findings = Vec::new();
-        let mut unreadable = Vec::new();
-        let document_place = || IssuePathSegment::Member("document".to_owned());
-        let node_places = trigger
-            .iter()
-            .map(|_| {
-                vec![
-                    document_place(),
-                    IssuePathSegment::Member("trigger".to_owned()),
-                ]
-            })
-            .chain((0..nodes.len()).map(|index| {
-                vec![
-                    document_place(),
-                    IssuePathSegment::Member("nodes".to_owned()),
-                    IssuePathSegment::index(index),
-                ]
-            }));
-        for (node, node_place) in trigger.iter().chain(nodes).zip(node_places) {
-            if let Some(rules) = self.node_kinds.kind_rules(node) {
-                node_handles.insert(node.id.clone(), rules.handles);
-                if let Some(param) = rules.shell_line_param {
-                    shell_line_params.insert(node.id.clone(), param);
-                }
-            }
-            if let Some(kind) = self.node_kinds.kind_of(node) {
-                let faults = check_node_params(
-                    node,
-                    &node_place,
-                    &kind.spec.params,
-                    self.offers_callback.as_ref(),
-                )?;
-                param_findings.extend(faults.findings);
-                unreadable.extend(faults.unreadable);
-            }
-        }
-        if !unreadable.is_empty() {
-            unreadable.truncate(ISSUES_MAX);
-            return Err(DefinitionRefusal::Unreadable { issues: unreadable }.into());
-        }
-        let mut findings = check_workflow_graph(trigger.as_ref(), nodes, edges, &node_handles);
-        findings.extend(param_findings);
-        findings.extend(
-            check_expressions(
-                trigger.as_ref(),
-                nodes,
-                |node| shell_line_params.get(&node.id).copied(),
-                &self.shell_line_bound,
-            )
-            .await?,
-        );
-        Ok(findings)
-    }
-
     // A save whose staleness check matched no row: the workflow is gone, or another save came
     // first.
     async fn refusal_for_missed_version(
@@ -833,6 +759,9 @@ fn saved_version_of(results: &[StatementResult]) -> SavedVersion {
         created_at: text(2)
             .and_then(|created_at| WireInstant::try_from(created_at).ok())
             .expect("a version's save time is the instant the store wrote"),
+        pin_data: text(3)
+            .map(|text| parse_stored_pin_data(&text).expect("the store wrote checked pinned items"))
+            .unwrap_or_default(),
     }
 }
 

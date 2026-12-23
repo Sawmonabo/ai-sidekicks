@@ -85,6 +85,11 @@ pub fn main_output_count(outputs: &[WorkflowOutputHandleSpec]) -> usize {
 }
 
 impl WorkflowNodeKindSpec {
+    /// Test data replaces the kind's single main output, independent of error routing.
+    pub fn can_pin(&self, params: &JsonRecord) -> bool {
+        self.main_output_count(params) == 1
+    }
+
     /// The outputs a configured node produces, excluding a separate error output.
     pub fn main_output_count(&self, params: &JsonRecord) -> usize {
         if self.outputs_derive_from_params {
@@ -131,6 +136,7 @@ impl WorkflowNodeKindSpec {
         }
         WorkflowNodeHandles {
             category: self.category,
+            can_pin: self.can_pin(params),
             inputs,
             outputs,
             needs_repository: self.needs_repository(),

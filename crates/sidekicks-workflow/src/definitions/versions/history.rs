@@ -73,7 +73,7 @@ const COPY_SOURCE: &str = "SELECT version.code_locks_json, definition.provider
 const INSTALLATION: &str = "SELECT code_locks_json, definition_id, version_number
     FROM workflow_versions WHERE id = ?1";
 const LOCKS_BY_NUMBER: &str = "SELECT code_locks_json FROM workflow_versions
-    WHERE definition_id = ?1 AND version_number = ?2";
+    WHERE definition_id = ?1 AND version_number = ?2 AND (?3 IS NULL OR content_hash = ?3)";
 
 /// Why a version read failed.
 #[derive(Debug, thiserror::Error)]
@@ -169,14 +169,19 @@ impl<'connection> WorkflowVersions<'connection> {
             })
     }
 
-    /// The source locks of a save or Restore. Fails on a missing row or unreadable lock.
+    /// The source locks for a save. A package retry must match the saved body before resolution.
     pub(crate) fn locks_by_number(
         &self,
         definition: WorkflowDefinitionId,
         number: SafeInt<1>,
+        retry_body: Option<&WorkflowContentHash>,
     ) -> rusqlite::Result<CodeLocks> {
         self.reader.prepare_cached(LOCKS_BY_NUMBER)?.query_row(
-            rusqlite::params![definition.text().as_str(), i64::from(number)],
+            rusqlite::params![
+                definition.text().as_str(),
+                i64::from(number),
+                retry_body.map(|hash| hash.0.as_str())
+            ],
             locks_from_row,
         )
     }

@@ -279,6 +279,7 @@ fn handles_of(kind: &str) -> Option<Value> {
     };
     let mut handles = json!({
         "category": category,
+        "canPin": matches!(kind, "trigger.manual" | "trigger.chat" | "developer.git" | "agent.run"),
         "inputs": inputs,
         "outputs": outputs,
         "needsRepository": kind == "developer.git",

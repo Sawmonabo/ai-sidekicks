@@ -210,9 +210,9 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
             <StepPanel
               run={run}
               onOpenArtifact={artifacts.open}
-              document={document}
+              documents={documentRead.kind === "read" ? documentRead : undefined}
+              kinds={catalog.state.kind === "loaded" ? catalog.state.value.kinds : undefined}
               nodeId={page.selectedNodeId}
-              nodeKind={nodeKind}
               nodeName={nodeName}
               payerOf={props.payerOf}
               bridge={props.sources.bridge}

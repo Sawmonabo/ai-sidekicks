@@ -9,11 +9,12 @@ import { describe, expect, it } from "vitest";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
-import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type {
-  WorkflowStep,
-  WorkflowStepProcessExit,
-} from "@ai-sidekicks/contracts/workflow/run/step/record";
+  WorkflowDocument,
+  WorkflowVersionId,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -21,12 +22,12 @@ import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
 import { inlinePayloadRead } from "#test/helpers/artifact-list-readers.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
+import { workflowVersionIdOf } from "#fixtures/data/workflow/definitions.js";
 import {
   WORKFLOW_DEFINITION_RECORDS,
   WORKFLOW_RUN_IDS,
   WORKFLOW_RUN_RECORDS,
 } from "#fixtures/data/workflow/run/records.js";
-import { withoutWait } from "#fixtures/data/workflow/run/writes.js";
 import type { SessionPointerOutcome } from "#renderer/features/workflows/open-session.js";
 import { StepPanel } from "./StepPanel.js";
 
@@ -47,31 +48,21 @@ function fixtureRun(workflowRunId: string): WorkflowRunReadResponse {
   return record.read;
 }
 
-/** The failed run's summary step, as one record of `node` at `status` with the given members. */
-function summaryRecord(
-  run: WorkflowRunReadResponse,
-  members: Partial<Pick<WorkflowStep, SummaryMember>> &
-    ({ status: "failed"; processExit?: WorkflowStepProcessExit } | { status: "succeeded" }),
-): WorkflowStep {
-  const summary = run.steps.find((step) => step.nodeId === "summary");
-  if (summary === undefined) {
-    throw new Error("the fixture's failed run has no summary step");
-  }
-  const { error: _error, processExit: _exit, ...bare } = withoutWait(summary, members.status);
-  return { ...bare, ...members };
-}
-
-type SummaryMember = "executionIndex" | "attempt" | "error" | "cost" | "advisories" | "outputRef";
-
 /** The panel over `nodeId`; every payload read answers empty, every other call as the fixture. */
 function renderPanel(
   run: WorkflowRunReadResponse,
   options: {
     readonly document?: WorkflowDocument;
+    readonly source?: { id: WorkflowVersionId; document: WorkflowDocument };
+    readonly kinds?: WorkflowNodeKindSpec[];
     readonly artifactText?: string;
     readonly onOpenSession?: (sessionId: string) => Promise<SessionPointerOutcome>;
   } = {},
 ): readonly RecordedDaemonCall[] {
+  const versions = new Map<WorkflowVersionId, WorkflowDocument>();
+  if (options.source !== undefined) versions.set(options.source.id, options.source.document);
+  if (options.document !== undefined) versions.set(run.workflowVersionId, options.document);
+  const versionNumbers = new Map([...versions.keys()].map((id, index) => [id, index + 1]));
   const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
     if (call.method === "workflow.step.read") {
       const { nodeId, executionIndex, which } = call.params as Record<string, unknown>;
@@ -86,9 +77,9 @@ function renderPanel(
     <LiveAnnouncerProvider>
       <StepPanel
         run={run}
-        document={options.document}
+        documents={{ versions, versionNumbers }}
+        kinds={options.kinds}
         nodeId="summary"
-        nodeKind={() => undefined}
         nodeName={(nodeId) => nodeId}
         payerOf={() => ({ kind: "unread" })}
         bridge={bridge}
@@ -110,10 +101,12 @@ function renderPanel(
 
 describe("the step panel", () => {
   it("pins output as stored, read from its artifact, and refuses a file or a second output", async () => {
-    const succeeded = fixtureRun(WORKFLOW_RUN_IDS.failed);
+    const succeeded = fixtureRun(WORKFLOW_RUN_IDS.succeeded);
+    const step = succeeded.steps.find((entry) => entry.nodeId === "summary");
+    if (step?.status !== "succeeded") throw new Error("the summary step must have succeeded");
     const withOutput = (outputRef: WorkflowStep["outputRef"]): WorkflowRunReadResponse => ({
       ...succeeded,
-      steps: [summaryRecord(succeeded, { status: "succeeded", attempt: 1, outputRef })],
+      steps: [{ ...step, outputRef }],
     });
     const items: WorkflowItem[] = [{ json: { summary: "Two cases skipped." } }];
     const artifactOutput = {
@@ -123,7 +116,34 @@ describe("the step panel", () => {
       itemCount: 1,
     } as const;
 
-    const calls = renderPanel(withOutput(artifactOutput), { artifactText: JSON.stringify(items) });
+    const earlier = workflowVersionIdOf(succeeded.definitionId, 1);
+    const version = WORKFLOW_DEFINITION_RECORDS.flatMap((record) => record.versions).find(
+      (entry) => entry.versionId === earlier,
+    );
+    if (version === undefined) throw new Error("the fixture daemon holds no saved version");
+    const summary: WorkflowNodeKindSpec = {
+      kind: "files.write",
+      version: 1,
+      displayName: "Save the notes",
+      category: "files",
+      description: "Write a file",
+      icon: "workflow",
+      inputs: [{ type: "main", id: "inputs/main/0", label: "Input" }],
+      outputs: [{ type: "main", id: "outputs/main/0", label: "Output" }],
+      outputsDeriveFromParams: false,
+      params: [],
+    };
+    const pinned: WorkflowDocument = {
+      ...version.document,
+      nodes: version.document.nodes.map((node) =>
+        node.id === "summary" ? { ...node, onError: "continueErrorOutput" } : node,
+      ),
+    };
+    const options = { document: pinned, kinds: [summary] };
+    const calls = renderPanel(withOutput(artifactOutput), {
+      ...options,
+      artifactText: JSON.stringify(items),
+    });
     fireEvent.click(screen.getByRole("button", { name: "Pin this output as builder test data" }));
     await waitFor(() => {
       expect(calls.filter((call) => call.method === "workflow.pinData.update")).toStrictEqual([
@@ -147,6 +167,7 @@ describe("the step panel", () => {
       { json: { log: "build-17.log" }, binary: { data: FILE_REF } },
     ];
     const fileCalls = renderPanel(withOutput(artifactOutput), {
+      ...options,
       artifactText: JSON.stringify(fileItems),
     });
     fireEvent.click(screen.getByRole("button", { name: "Pin this output as builder test data" }));
@@ -156,7 +177,7 @@ describe("the step panel", () => {
     expect(fileCalls.some((call) => call.method === "workflow.pinData.update")).toBe(false);
     cleanup();
 
-    renderPanel(withOutput({ kind: "inline", items: fileItems }));
+    renderPanel(withOutput({ kind: "inline", items: fileItems }), options);
     expect(
       screen
         .getByRole("button", { name: "Pin this output as builder test data" })
@@ -164,21 +185,41 @@ describe("the step panel", () => {
     ).toBe("true");
     cleanup();
 
-    const version = WORKFLOW_DEFINITION_RECORDS.flatMap((record) => record.versions)[0];
-    if (version === undefined) {
-      throw new Error("the fixture daemon holds no saved version");
-    }
-    const twoOutputs: WorkflowDocument = {
-      ...version.document,
-      edges: ["0", "1"].map((port) => ({
-        id: `summary-${port}`,
-        source: "summary" as WorkflowStep["nodeId"],
-        sourceHandle: `outputs/main/${port}`,
-        target: "next" as WorkflowStep["nodeId"],
-        targetHandle: "inputs/main/0",
-      })),
+    const output = withOutput({ kind: "inline", items });
+    renderPanel(output, { document: pinned, kinds: [{ ...summary, version: 2 }] });
+    expect(screen.getByText("This step’s outputs are unavailable")).toBeDefined();
+    cleanup();
+
+    const twoOutputs: WorkflowNodeKindSpec = {
+      ...summary,
+      outputs: [
+        { type: "main", id: "outputs/main/0", label: "Yes" },
+        { type: "main", id: "outputs/main/1", label: "No" },
+      ],
     };
-    renderPanel(withOutput({ kind: "inline", items }), { document: twoOutputs });
+    const reused: WorkflowStep = {
+      ...step,
+      status: "skipped",
+      outputRef: { kind: "inline", items },
+      reusedVersionId: earlier,
+    };
+    const newer: WorkflowDocument = {
+      ...pinned,
+      nodes: pinned.nodes.map((node) =>
+        node.id === "summary" ? { ...node, kindVersion: 2, name: "New summary" } : node,
+      ),
+    };
+    renderPanel(
+      { ...output, steps: [reused] },
+      {
+        document: newer,
+        source: { id: earlier, document: version.document },
+        kinds: [twoOutputs, { ...summary, version: 2 }],
+      },
+    );
+    expect(screen.getByText(/Reused output from Save the notes in version/u).textContent).toBe(
+      "Reused output from Save the notes in version v1.",
+    );
     expect(screen.getByText("Only a step with one main output can be pinned")).toBeDefined();
   });
 

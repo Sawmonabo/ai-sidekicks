@@ -8,20 +8,24 @@ import { REOPEN_FAILED_FALLBACK } from "#renderer/services/transport/reopening-s
 export function WorkflowRefusal(props: {
   readonly action: string;
   readonly refusal: ExtendedRefusal;
+  readonly nodes?: readonly { readonly id: string; readonly name: string }[];
   readonly onTryAgain?: () => void;
 }): React.JSX.Element {
   const { refusal } = props;
   const fallback = [CALL_REJECTED_FALLBACK, REOPEN_FAILED_FALLBACK].find(
     (entry) => entry.code === refusal.code,
   );
+  const detail =
+    fallback?.detail ??
+    (refusal.origin === "workflows" ? refusal.detail : refusedActWords(props.action, refusal));
+  const names = props.nodes
+    ?.filter(({ id }) => refusal.workflowNodes?.includes(id))
+    .map(({ name }) => name);
   return (
     <InlineRefusal
       isQuiet
       code={refusal.code}
-      detail={
-        fallback?.detail ??
-        (refusal.origin === "workflows" ? refusal.detail : refusedActWords(props.action, refusal))
-      }
+      detail={names?.length ? `${detail} · ${names.join(", ")}` : detail}
       attempt={refusal}
       onTryAgain={props.onTryAgain}
     />

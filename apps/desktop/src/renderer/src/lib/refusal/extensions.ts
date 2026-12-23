@@ -14,6 +14,7 @@ import {
   type WorkflowDefinitionFinding,
 } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import {
+  WORKFLOW_RUN_INPUT_REQUIRED_CODE,
   WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE,
   WORKFLOW_RUN_PROVIDER_REQUIRED_CODE,
   WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE,
@@ -85,6 +86,8 @@ export interface RefusalExtensions {
   readonly workflowFindings?: readonly WorkflowDefinitionFinding[];
   /** The steps a start refusal named, resolved against the version the person is starting. */
   readonly workflowNodes?: readonly string[];
+  /** Trigger fields the service could not fill for a workflow start. */
+  readonly workflowInputs?: readonly string[];
   /** Registered by `wire/rejection.ts`: when a retry is allowed. */
   readonly retry?: WireRetryHint;
   /** Registered by `wire/rejection.ts`: the way back the refusal named for its account. */
@@ -138,8 +141,17 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
   const place = readConversionPlace(code, source);
   const folder = readFolder(code, source);
   const provider = readProvider(code, source);
-  const workflowFindings = readWorkflowFindings(code, source, "findings");
-  const workflowNodes = readWorkflowNodes(code, source, "nodeIds");
+  const workflowFindings = readWorkflowList<WorkflowDefinitionFinding>(
+    source,
+    "findings",
+    code === WORKFLOW_DEFINITION_REFUSED_CODE,
+  );
+  const workflowNodes = readWorkflowList<string>(source, "nodeIds", namesWorkflowNodes(code));
+  const workflowInputs = readWorkflowList<string>(
+    source,
+    "inputNames",
+    code === WORKFLOW_RUN_INPUT_REQUIRED_CODE,
+  );
   const skillPath = readSkillPath(code, source, "path");
   const providerFailureDetail =
     code === "session.sideQuestion.refused"
@@ -174,6 +186,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(skillPath === undefined ? {} : { skillPath }),
     ...(workflowFindings === undefined ? {} : { workflowFindings }),
     ...(workflowNodes === undefined ? {} : { workflowNodes }),
+    ...(workflowInputs === undefined ? {} : { workflowInputs }),
   };
 }
 
@@ -366,32 +379,24 @@ function carriedRetryHint(candidate: unknown): WireRetryHint | undefined {
   );
 }
 
-function readWorkflowFindings(
-  code: unknown,
+function readWorkflowList<T>(
   source: unknown,
   member: string,
-): readonly WorkflowDefinitionFinding[] | undefined {
-  if (code !== WORKFLOW_DEFINITION_REFUSED_CODE) return undefined;
-  const list = readGuardedProperty(source, member);
-  return Array.isArray(list) ? list : undefined;
+  matches: boolean,
+): readonly T[] | undefined {
+  if (!matches) return undefined;
+  const values = readGuardedProperty(source, member);
+  return Array.isArray(values) ? values : undefined;
 }
-function readWorkflowNodes(
-  code: unknown,
-  source: unknown,
-  member: string,
-): readonly string[] | undefined {
-  switch (code) {
-    case WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE:
-    case WORKFLOW_RUN_PROVIDER_REQUIRED_CODE:
-    case WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE:
-    case WORKFLOW_RUN_HANDLE_UNDECLARED_CODE:
-    case WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE: {
-      const list = readGuardedProperty(source, member);
-      return Array.isArray(list) ? list : undefined;
-    }
-    default:
-      return undefined;
-  }
+
+function namesWorkflowNodes(code: unknown): boolean {
+  return (
+    code === WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE ||
+    code === WORKFLOW_RUN_PROVIDER_REQUIRED_CODE ||
+    code === WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE ||
+    code === WORKFLOW_RUN_HANDLE_UNDECLARED_CODE ||
+    code === WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE
+  );
 }
 
 /** One reader per registered member; the mapped type keeps registry and interface identical. */
@@ -409,8 +414,20 @@ const REFUSAL_EXTENSION_READERS: {
       : undefined,
   distro: (candidate, code) => readDistribution(code, candidate),
   place: (candidate, code) => readConversionPlace(code, candidate),
-  workflowFindings: (candidate, code) => readWorkflowFindings(code, candidate, "workflowFindings"),
-  workflowNodes: (candidate, code) => readWorkflowNodes(code, candidate, "workflowNodes"),
+  workflowFindings: (candidate, code) =>
+    readWorkflowList<WorkflowDefinitionFinding>(
+      candidate,
+      "workflowFindings",
+      code === WORKFLOW_DEFINITION_REFUSED_CODE,
+    ),
+  workflowNodes: (candidate, code) =>
+    readWorkflowList<string>(candidate, "workflowNodes", namesWorkflowNodes(code)),
+  workflowInputs: (candidate, code) =>
+    readWorkflowList<string>(
+      candidate,
+      "workflowInputs",
+      code === WORKFLOW_RUN_INPUT_REQUIRED_CODE,
+    ),
   retry: carriedRetryHint,
   remedy: (candidate) => readRemedy(readGuardedProperty(candidate, "remedy")),
   cause: (candidate) => readCause(readGuardedProperty(candidate, "cause")),

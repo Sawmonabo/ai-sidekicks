@@ -3,16 +3,21 @@ import "@xyflow/react/dist/base.css";
 import "./WorkflowBuilder.css";
 import { useEffect, useState } from "react";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { readWorkflowPayloadItems } from "#renderer/services/artifacts/workflow-payload-items.js";
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import {
+  callDaemon,
+  unwrapDaemonReply,
+  type DaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import { useWorkflowChecks } from "../param-form/hooks/useWorkflowChecks.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
-import { pinnedItemsOf, pinAvailability, PIN_CARRIES_FILE_REFUSAL } from "../runs/page/step/pin.js";
+import { pinAvailability, readPinnedItems } from "../runs/page/step/pin.js";
 import { ActionButton } from "../components/ActionButton.js";
 import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
-import type { WorkflowPinDataUpdateRequest } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import { useWorkflowQuery } from "../hooks/useWorkflowQuery.js";
 import { useKindList } from "../hooks/useKindList.js";
 import { blankWorkflow, withLayout } from "./document.js";
@@ -27,6 +32,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
   const checks = useWorkflowChecks(true);
   const catalog = useKindList(bridge);
   const pinned = useRunDocument(bridge, copy?.definitionId, copy?.workflowVersionId);
+  const pinScope = useReadScope(bridge, `copy/${copy?.workflowRunId ?? ""}`);
   const initial = useWorkflowQuery(bridge, definitionId ?? "new-workflow", async (signal) => {
     const target = definitionId === undefined ? {} : { definitionId };
     const [draft, version] = await Promise.all([
@@ -37,23 +43,28 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
     ]);
     const saved = version === undefined ? undefined : unwrapDaemonReply(version);
     const held = unwrapDaemonReply(draft).draft;
-    const output = copy?.steps[0]?.outputRef;
-    const items =
-      output === undefined
-        ? undefined
-        : output.kind === "inline"
-          ? output.items
-          : unwrapDaemonReply(await readWorkflowPayloadItems(bridge, output.artifactId, signal));
-    const pins = items === undefined ? undefined : pinnedItemsOf(items);
-    if (items !== undefined && pins === undefined) throw PIN_CARRIES_FILE_REFUSAL;
-    return { saved, held, pins };
+    return { saved, held };
   });
   const [opened, setOpened] = useState<EditorStart>();
   const [choice, choose] = useState<"draft" | "saved">();
   const pin = useWorkflowCall(
-    ({ request }: { request: WorkflowPinDataUpdateRequest; next: EditorStart }) =>
-      callDaemon(bridge, "workflow.pinData.update", request),
-    (_reply, { next }) => {
+    async ({ saved, step, next }: CopyRun): Promise<DaemonReply<EditorStart>> => {
+      const read = await readPinnedItems(bridge, step, pinScope.openRound().signal);
+      if (read.status === "refused") return read;
+      const pinData = { [step.nodeId]: read.value };
+      if (next.restoredVersion !== saved.versionNumber) {
+        return { status: "served", value: { ...next, document: { ...next.document, pinData } } };
+      }
+      const reply = await callDaemon(bridge, "workflow.pinData.update", {
+        definitionId: saved.id,
+        nodeId: step.nodeId,
+        items: read.value,
+      });
+      if (reply.status === "refused") return reply;
+      const document = { ...saved.document, pinData: { ...saved.document.pinData, ...pinData } };
+      return { status: "served", value: { ...next, saved: { ...saved, document } } };
+    },
+    (next) => {
       setOpened(next);
     },
   );
@@ -97,7 +108,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
     (copy !== undefined && pinned.read.kind !== "read")
   )
     return <LoadingNotice clock={clock} title="Loading workflow…" />;
-  const { saved, held, pins } = initial.state.value;
+  const { saved, held } = initial.state.value;
   const kinds = catalog.state.value.kinds;
   const stale =
     held?.basedOnVersionNumber !== undefined && held.basedOnVersionNumber !== saved?.versionNumber;
@@ -130,26 +141,19 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
   }
   const usingCopy = copy !== undefined && choice !== "draft" && choice !== "saved";
   const source = usingCopy && pinned.read.kind === "read" ? pinned.read : undefined;
-  const step = copy?.steps[0];
   const target = choice === "saved" ? saved?.document : (held?.document ?? saved?.document);
   const document = source?.document ?? target ?? blankWorkflow();
-  const prepared =
-    !usingCopy || step === undefined || pins === undefined
-      ? document
-      : {
-          ...document,
-          ...(saved?.document.tags === undefined ? {} : { tags: saved.document.tags }),
-          pinData: { ...saved?.document.pinData, [step.nodeId]: pins },
-        };
   const next: EditorStart = {
     saved,
-    document: withLayout(prepared, kinds),
+    document: withLayout(document, kinds),
     kinds,
     keepDraft: choice !== undefined || usingCopy,
     ...(source === undefined ? {} : { restoredVersion: source.versionNumber }),
   };
   if (copy !== undefined && source !== undefined && saved !== undefined) {
-    const eligibility = step === undefined ? undefined : pinAvailability(source.document, step);
+    const step = copy.steps.find((step) => step.nodeId === source.document.trigger.id);
+    const eligibility =
+      step === undefined ? undefined : pinAvailability(source.document, step, kinds);
     const busy = pin.state.kind === "sending";
     return (
       <section className="meridian-workflow-empty">
@@ -174,13 +178,7 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
             tone="primary"
             disabled={busy || eligibility?.kind !== "allowed"}
             onClick={() => {
-              if (pins === undefined || step === undefined) return;
-              if (source.versionNumber === saved.versionNumber) {
-                pin.take({
-                  request: { definitionId: saved.id, nodeId: step.nodeId, items: pins },
-                  next,
-                });
-              } else setOpened(next);
+              if (step !== undefined) pin.take({ saved, step, next });
             }}
           >
             Copy and pin
@@ -191,4 +189,10 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
   }
   setOpened(next);
   return <LoadingNotice clock={clock} title="Loading workflow…" />;
+}
+
+interface CopyRun {
+  readonly saved: WorkflowDefinitionReadResponse;
+  readonly step: WorkflowStep;
+  readonly next: EditorStart;
 }

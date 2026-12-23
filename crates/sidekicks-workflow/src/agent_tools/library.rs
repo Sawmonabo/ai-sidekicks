@@ -218,6 +218,7 @@ impl WorkflowTools {
                 draft.trigger.as_ref(),
                 &draft.nodes,
                 &draft.edges,
+                draft.pin_data.as_ref(),
                 None,
             )
             .await
@@ -281,6 +282,7 @@ impl WorkflowTools {
         let request = WorkflowDefinitionUpdateRequest {
             definition_id,
             document: input.document,
+            builder_save: None,
             expected_version_number: input.expected_version_number,
             restored_version_number: input.restored_version_number,
         };
@@ -349,9 +351,11 @@ impl WorkflowTools {
             .map_err(|reason| Error::Refused(format!("Not saved: {reason}")))?;
         let off = input.expression.as_str() == "off";
         document.trigger.params = params;
+        document.pin_data = None;
         let request = WorkflowDefinitionUpdateRequest {
             definition_id,
             document,
+            builder_save: None,
             expected_version_number: input.expected_version_number,
             restored_version_number: None,
         };

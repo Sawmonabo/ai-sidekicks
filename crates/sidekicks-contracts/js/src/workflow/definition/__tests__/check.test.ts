@@ -27,6 +27,7 @@ function node(id: string, kind: string): WorkflowNode {
 
 const AGENT_HANDLES: WorkflowNodeHandles = {
   category: "agent",
+  canPin: true,
   inputs: [{ type: "main", id: "inputs/main/0", label: "In" }],
   outputs: [{ type: "main", id: "outputs/main/0", label: "Out" }],
   needsRepository: false,

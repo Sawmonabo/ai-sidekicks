@@ -268,7 +268,7 @@ macro_rules! workflow_draft_arms {
             )]
             #[schemars(with = "SafeInt<1>")]
             pub based_on_version_number: Option<SafeInt<1>>,
-            /// The whole unsaved document.
+            /// The unsaved document. Its pins are local edits layered over the definition's pins.
             #[garde(dive)]
             pub document: WorkflowDraftDocument,
             $($members)*

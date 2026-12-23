@@ -13,7 +13,7 @@ use sidekicks_contracts::workflow::definition::builder::{
     WorkflowDraftUpdateRequest, WorkflowDraftUpdateResponse,
 };
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowDraftDocument,
+    WorkflowDefinitionId, WorkflowDraftDocument, WorkflowNodeId,
 };
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::{
@@ -44,6 +44,29 @@ const UPSERT_DRAFT_SQL: &str = "INSERT INTO workflow_drafts
     updated_at = excluded.updated_at";
 
 const DELETE_DRAFT_SQL: &str = "DELETE FROM workflow_drafts WHERE definition_id = @definition_id";
+
+const CLEAR_DRAFT_PIN_SQL: &str = "UPDATE workflow_drafts
+  SET document_json = json_patch(document_json, json_object('pinData', json_object(@node_id, NULL))),
+      updated_at = @updated_at
+  WHERE definition_id = @definition_id
+    AND EXISTS (SELECT 1 FROM json_each(document_json, '$.pinData') WHERE key = @node_id)";
+
+/// Supersede only the local override for the node pinned or unpinned on the definition.
+pub(crate) fn clear_draft_pin_statement(
+    definition_id: WorkflowDefinitionId,
+    node_id: &WorkflowNodeId,
+    updated_at: &WireInstant,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(CLEAR_DRAFT_PIN_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@definition_id", definition_id.text().as_str()),
+            text_binding("@node_id", node_id.as_str()),
+            text_binding("@updated_at", updated_at.as_str()),
+        ]),
+        expected_row_count: None,
+    }
+}
 
 /// Why a draft was not read or stored; a refused store keeps nothing.
 #[derive(Debug, thiserror::Error)]

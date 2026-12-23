@@ -245,7 +245,7 @@ impl WorkflowRunStarter {
         )
         .await
         .map_err(WorkflowRunStartError::SourcePins)?;
-        checked.pins = hash_pin_data(pin_data)?;
+        checked.pins = hash_pin_data(pin_data, &checked.graph)?;
         let graph = Arc::clone(&checked.graph);
         let trigger_id = checked.trigger_node.node_id.clone();
         let (plan, trigger_input) = self

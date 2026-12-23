@@ -47,7 +47,7 @@ enum SourceStart {
 /// run that also settled them, covers every node, `D` among them, writes no trigger row, and
 /// records the source run as the run it retries, with the mode of the first run of its retries that
 /// is not a retry, and honors the pins on `C` its source run's start event stores, never the pins
-/// on `D` its workflow holds now.
+/// on `D` its workflow holds now. Neither the removed node nor the two-output `B` can be pinned.
 /// Mutations: leave a node the source run never reached out of the plan, which leaves `D`
 /// uncovered; read the nodes' newest settled steps across the workflow's runs
 /// (`read_settled_steps`) in place of the source run's, which names the later run; seed nothing
@@ -89,7 +89,11 @@ async fn a_retry_reuses_the_source_runs_steps_before_the_failed_one(
     );
     let mut started = json!({ "workflowRunId": SOURCE_RUN_ID });
     if let SourceStart::Manual = source_start {
-        started["pinData"] = json!({ "C": [{ "json": {} }] });
+        started["pinData"] = json!({
+            "removed": [{ "json": {} }],
+            "B": [{ "json": {} }],
+            "C": [{ "json": {} }],
+        });
     }
     fixture
         .rows
@@ -230,8 +234,13 @@ async fn a_retry_reuses_the_source_runs_steps_before_the_failed_one(
 /// `C`.
 fn chain_body() -> Value {
     let node = |id: &str, order: u32| {
+        let kind = if id == "B" {
+            "test.split"
+        } else {
+            "human.approval"
+        };
         json!({
-            "id": id, "kind": "human.approval", "kindVersion": 1, "name": id, "order": order,
+            "id": id, "kind": kind, "kindVersion": 1, "name": id, "order": order,
             "params": {}
         })
     };

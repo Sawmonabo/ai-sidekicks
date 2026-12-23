@@ -135,6 +135,8 @@ workflow_definition_findings! {
     HandleTypeMismatch,
     /// More edges into an input than it takes.
     InputConnectionsExceeded,
+    /// Test data pinned onto a node without exactly one declared main output.
+    PinRequiresSingleOutput,
     /// A name another workflow in the library holds, in any letter case.
     NameTaken,
     /// A step that needs a repository under a trigger whose `Repository` is `None`.
@@ -168,6 +170,8 @@ const LOOP_KIND: &str = "flow.loopItems";
 pub struct WorkflowNodeHandles {
     /// The kind's category.
     pub category: WorkflowNodeKindCategory,
+    /// Whether a pin can supply the node's output before any error branch is added.
+    pub can_pin: bool,
     /// The node's input handles.
     pub inputs: Vec<WorkflowInputHandleSpec>,
     /// The node's output handles.

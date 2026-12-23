@@ -6,12 +6,13 @@ use serde_json::{Value, json};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::builder::{
-    SavedWorkflowDraftUpdateRequest, WorkflowDraftUpdateRequest,
+    SavedWorkflowDraftUpdateRequest, WorkflowDraft, WorkflowDraftUpdateRequest,
+    WorkflowPinDataUpdateRequest,
 };
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
 use sidekicks_contracts::workflow::definition::methods::{
-    WorkflowCreateOrigin, WorkflowDefinitionCreateRequest, WorkflowDefinitionCreateResponse,
-    WorkflowDefinitionUpdateRequest,
+    WorkflowBuilderSave, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
+    WorkflowDefinitionCreateResponse, WorkflowDefinitionUpdateRequest,
 };
 use sidekicks_contracts::workflow::definition::refusals::WorkflowDefinitionFinding;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
@@ -28,7 +29,9 @@ use crate::definitions::errors::DefinitionRefusal;
 use crate::definitions::library::WORKFLOW_LIBRARY_STATEMENT_CAPACITY;
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::ports::kept_payloads::KeptPayloads;
-use crate::kinds::{NodeKind, NodeKindTable, PassThroughExecutor, command_test_kind, test_kind};
+use crate::kinds::{
+    NodeKind, NodeKindTable, PassThroughExecutor, command_test_kind, main_test_kind, test_kind,
+};
 use crate::schema::schema_parts;
 
 /// A shell-line bound far past every command line here.
@@ -48,10 +51,75 @@ async fn a_save_clears_its_draft_and_a_refused_name_leaves_nothing() {
     hold_draft(&drafts, nightly).await;
     hold_draft(&drafts, weekly).await;
 
+    // A pin from a run supersedes that node's draft pin, leaving local pins on new nodes.
+    let mut change = update(nightly, "Nightly");
+    let retry = WorkflowDefinitionUpdateRequest {
+        builder_save: Some(WorkflowBuilderSave::RetryPackages),
+        document: saved_document("Nightly", "notes.md"),
+        ..change.clone()
+    };
+    store
+        .update(&retry, &author())
+        .await
+        .expect("retry the saved body");
+    assert!(
+        drafts
+            .read(Some(nightly))
+            .await
+            .expect("draft")
+            .draft
+            .is_some()
+    );
+    change.builder_save = Some(WorkflowBuilderSave::Draft);
+    let pin = WorkflowPinDataUpdateRequest {
+        definition_id: nightly,
+        node_id: change.document.trigger.id.clone(),
+        items: Some(serde_json::from_value(json!([{ "json": "current" }])).expect("valid items")),
+    };
+    store
+        .update_pin_data(&pin)
+        .await
+        .expect("the trigger accepts a pin");
+    let Some(WorkflowDraft::Saved(held)) = drafts.read(Some(nightly)).await.expect("draft").draft
+    else {
+        panic!("a pin leaves the draft held");
+    };
+    let edits = held
+        .document
+        .pin_data
+        .expect("the new node still has its pin");
+    assert!(!edits.as_map().contains_key("trigger"));
+    assert!(edits.as_map().contains_key("call"));
+    let local_pin = WorkflowPinDataUpdateRequest {
+        node_id: held.document.nodes[0].id.clone(),
+        ..pin
+    };
+    assert!(matches!(
+        store.update_pin_data(&local_pin).await,
+        Err(WorkflowDefinitionStoreError::Refused(
+            DefinitionRefusal::Refused { .. }
+        ))
+    ));
+    let mut invalid = change.clone();
+    invalid.document.pin_data = Some(edits.clone());
+    assert!(matches!(
+        store.update(&invalid, &author()).await,
+        Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings }))
+            if matches!(findings.as_slice(), [WorkflowDefinitionFinding::PinRequiresSingleOutput { .. }])
+    ));
+    change.document.nodes = held.document.nodes;
+    change.document.edges = held.document.edges;
+    change.document.pin_data = Some(edits);
     let saved = store
-        .update(&update(nightly, "Nightly"), &author())
+        .update(&change, &author())
         .await
         .expect("the save commits");
+    assert_eq!(
+        serde_json::to_value(saved.pin_data).expect("pins"),
+        json!({
+            "trigger": [{ "json": "current" }], "call": [{ "json": "local" }]
+        })
+    );
     assert_eq!(saved.version_number.get(), 2);
     let cleared = drafts.read(Some(nightly)).await.expect("the draft reads");
     assert_eq!(cleared.draft, None);
@@ -231,7 +299,7 @@ fn saved_document(name: &str, path: &str) -> WorkflowDocument {
 }
 
 /// The store and the draft store over one test database holding the workflow tables, the store
-/// reading command lines inside a bound of `shell_line_limit` bytes, knowing two kinds, the
+/// reading command lines inside a bound of `shell_line_limit` bytes, knowing a manual trigger, the
 /// command step `developer.shell`, whose line is its `command` param, and [`call_kind`], and
 /// deleting kept artifacts through the payload store answered beside them.
 pub(super) async fn open_stores(
@@ -259,8 +327,17 @@ pub(super) async fn open_stores(
             Arc::clone(&pool),
             Arc::clone(&writer),
             Arc::new(
-                NodeKindTable::new(vec![command_test_kind(), call_kind()])
-                    .expect("the test's kinds table builds"),
+                NodeKindTable::new(vec![
+                    main_test_kind(
+                        "trigger.manual",
+                        "trigger",
+                        (0, 1),
+                        Box::new(PassThroughExecutor),
+                    ),
+                    command_test_kind(),
+                    call_kind(),
+                ])
+                .expect("the test's kinds table builds"),
             ),
             Box::new(|_| false),
             Arc::new(ShellLineReadingBound::new(shell_line_limit)),
@@ -336,13 +413,21 @@ async fn create(store: &WorkflowDefinitionStore, name: &str) -> WorkflowDefiniti
 }
 
 async fn hold_draft(drafts: &WorkflowDraftStore, definition_id: WorkflowDefinitionId) {
+    let mut held = document("Unsaved", "draft.md");
+    held["nodes"][0] = json!({
+        "id": "call", "kind": "http.call", "kindVersion": 1, "name": "Call",
+        "order": 0, "params": {}, "onError": "continueErrorOutput"
+    });
+    held["edges"][0]["target"] = json!("call");
+    held["pinData"] = json!({
+        "trigger": [{ "json": "old" }], "call": [{ "json": "local" }]
+    });
     drafts
         .update(&WorkflowDraftUpdateRequest::Saved(
             SavedWorkflowDraftUpdateRequest {
                 definition_id,
                 based_on_version_number: SafeInt::new(1),
-                document: serde_json::from_value(document("Unsaved", "draft.md"))
-                    .expect("the test's draft reads"),
+                document: serde_json::from_value(held).expect("the test's draft reads"),
             },
         ))
         .await
@@ -363,6 +448,7 @@ fn update(definition_id: WorkflowDefinitionId, name: &str) -> WorkflowDefinition
         definition_id,
         expected_version_number: SafeInt::new(1).expect("one is a version number"),
         document: saved_document(name, "changed.md"),
+        builder_save: None,
         restored_version_number: None,
     }
 }

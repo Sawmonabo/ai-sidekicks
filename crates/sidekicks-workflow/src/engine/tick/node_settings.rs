@@ -50,11 +50,9 @@ pub(crate) fn main_input_lengths(
     main_inputs(spec, inputs).map(Vec::len).collect()
 }
 
-/// The outputs a pinned node gives in place of running: its `pin`'s items on the first main output
-/// and every other of its `main_output_count` outputs empty. A run holds pins only when manual.
-pub(crate) fn pinned_outputs(pin: &RunPin, main_output_count: usize) -> Vec<Vec<WorkflowItem>> {
-    let items = pin.items.iter().cloned().map(pinned_item).collect();
-    place_on_first_output(items, main_output_count)
+/// The single output of a node whose pin the run's graph accepted.
+pub(crate) fn pinned_outputs(pin: &RunPin) -> Vec<Vec<WorkflowItem>> {
+    vec![pin.items.iter().cloned().map(pinned_item).collect()]
 }
 
 /// The outputs of a step that gives `items` whole: `items` on the first main output and every

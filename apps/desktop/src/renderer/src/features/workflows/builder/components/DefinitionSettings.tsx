@@ -43,7 +43,7 @@ export function DefinitionSettings(props: {
     (next: string[]) =>
       callDaemon(bridge, "workflow.tags.update", { definitionId: saved!.id, tags: next }),
     (_result, next) => {
-      editing.metadata({ tags: next });
+      editing.tagsChanged(next);
       setTag("");
       location.refresh();
     },

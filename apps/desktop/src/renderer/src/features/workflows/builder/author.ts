@@ -5,11 +5,18 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
-import type { PartialExecution } from "../start/RunNow.js";
+import type { PartialExecution } from "../hooks/useWorkflowStart.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import type { WorkflowFiles } from "../definitions/hooks/useWorkflowFiles.js";
 import type { WorkflowVersionsHandoff } from "../handoffs.js";
 import type { WorkflowReadSources } from "../reading.js";
+
+/** A run requested while saving a new definition, scoped to the version just created. */
+export interface PendingRun {
+  readonly routeWriteCount: number;
+  readonly workflowVersionId: WorkflowDefinitionReadResponse["workflowVersionId"];
+  readonly execution: "manual" | PartialExecution;
+}
 
 /** The builder tab and its navigation to saved workflows and runs. */
 export interface BuilderLocation {
@@ -23,8 +30,8 @@ export interface BuilderLocation {
   readonly openRun: (id: string) => void;
   readonly copy?: WorkflowRunReadResponse | undefined;
   readonly version?: WorkflowVersionsHandoff | undefined;
-  readonly pendingRun?: "manual" | PartialExecution | undefined;
-  readonly afterCreate?: (next: "manual" | PartialExecution) => void;
+  readonly pendingRun?: PendingRun | undefined;
+  readonly afterCreate?: (next: PendingRun) => void;
   readonly onConsume?: () => void;
   readonly showRuns: (target: WorkflowVersionsHandoff) => void;
 }

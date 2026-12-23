@@ -56,7 +56,12 @@ export function useRunPage(options: {
     () => createRunRead(sources, workflowRunId as WorkflowRunId),
   );
   const run = runState.kind === "loaded" ? runState.value : undefined;
-  const document = useRunDocument(sources.bridge, run?.definitionId, run?.workflowVersionId);
+  const document = useRunDocument(
+    sources.bridge,
+    run?.definitionId,
+    run?.workflowVersionId,
+    run?.steps,
+  );
   // `undefined` until a person picks or closes, so the page opens on its default.
   const [picked, setPicked] = useState<{ readonly nodeId: string | undefined } | undefined>();
   // The step the page opened on, kept once the run is first read: a wait answered elsewhere

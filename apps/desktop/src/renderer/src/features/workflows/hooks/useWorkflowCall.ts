@@ -16,6 +16,8 @@ export interface WorkflowCall<TRequest, TResult> {
   readonly state: WorkflowCallState<TResult>;
   /** Send the call; a press while one is in flight is ignored, so one press is one call. */
   readonly take: (request: TRequest) => void;
+  /** Clear a settled result when closing the control that displayed it. */
+  readonly reset: () => void;
 }
 
 /**
@@ -60,5 +62,8 @@ export function useWorkflowCall<TRequest, TResult>(
     },
     [latestSend, latestOnDone],
   );
-  return { state, take };
+  const reset = useCallback(() => {
+    if (!isSending.current) setState({ kind: "idle" });
+  }, []);
+  return { state, take, reset };
 }
