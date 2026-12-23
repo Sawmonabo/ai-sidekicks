@@ -35,7 +35,8 @@ import { DefinitionSettings } from "./components/DefinitionSettings.js";
 import { Versions } from "./components/Versions.js";
 import type { BuilderLocation, EditorStart } from "./author.js";
 import { useEditing, type WorkflowEditing } from "./hooks/useEditing.js";
-import { dirtyNodes, workflowNodes } from "./document.js";
+import { workflowNodes } from "../canvas/nodes.js";
+import { dirtyNodes } from "./document.js";
 import { WorkflowCanvas } from "./graph/WorkflowCanvas.js";
 import { Inspector } from "./inspector/Inspector.js";
 
@@ -85,17 +86,17 @@ export function WorkflowEditor(props: {
     }
     return { hashes };
   }, [document.pinData]);
-  const dirty = useMemo(
+  const overlay = useMemo(
     () =>
       run !== undefined && pinned.kind === "read" && pins.hashes !== undefined
-        ? dirtyNodes(document, run, pinned.versions, pins.hashes)
+        ? {
+            run,
+            document: pinned.document,
+            dirty: dirtyNodes(document, run, pinned.versions, pins.hashes),
+          }
         : undefined,
     [document, run, pinned, pins],
   );
-  const overlay =
-    run !== undefined && pinned.kind === "read" && pins.hashes !== undefined
-      ? pinned.document
-      : undefined;
   const control = run === undefined ? undefined : builderRunControl(run);
   const trigger = document.trigger;
   const hasCanvasContent =
@@ -223,10 +224,10 @@ export function WorkflowEditor(props: {
         node={selected}
         editing={editing}
         kinds={start.kinds}
-        run={overlay === undefined ? undefined : run}
-        runDocument={overlay}
+        run={overlay?.run}
+        runDocument={overlay?.document}
         location={location}
-        stale={dirty?.has(selected.id) === true}
+        stale={overlay?.dirty.has(selected.id) === true}
       />
     );
   return (
@@ -396,9 +397,9 @@ export function WorkflowEditor(props: {
         <WorkflowCanvas
           kinds={start.kinds}
           editing={editing}
-          run={run}
-          runDocument={overlay}
-          dirty={dirty}
+          run={overlay?.run}
+          runDocument={overlay?.document}
+          dirty={overlay?.dirty}
           sources={sources}
           startRun={
             control !== undefined || !runnable || panel !== undefined ? undefined : startRun

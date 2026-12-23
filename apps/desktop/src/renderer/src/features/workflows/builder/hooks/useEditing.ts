@@ -1,5 +1,6 @@
 import { clearMissingAgents } from "../agents.js";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import { workflowNodes } from "../../canvas/nodes.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
 import {
@@ -39,7 +40,6 @@ import {
   removeSelection,
   unsavedWords,
   validationIssues,
-  workflowNodes,
   type WorkflowIssue,
 } from "../document.js";
 import { canPinNode } from "../../runs/page/step/pin.js";

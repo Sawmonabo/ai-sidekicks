@@ -191,6 +191,10 @@ export type WorkflowStep =
        */
       outputRef: WorkflowPayloadRef;
       /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
+      /**
        * Its log.
        */
       logRef: WorkflowPayloadRef;
@@ -304,6 +308,10 @@ export type WorkflowStep =
        * The output it produced.
        */
       outputRef: WorkflowPayloadRef;
+      /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
       /**
        * Its log.
        */
@@ -420,6 +428,10 @@ export type WorkflowStep =
            */
           outputRef: WorkflowPayloadRef;
           /**
+           * Item counts in output order, including empty outputs. The payload joins their items.
+           */
+          outputItemCounts: number[];
+          /**
            * Its log.
            */
           logRef: WorkflowPayloadRef;
@@ -531,6 +543,10 @@ export type WorkflowStep =
            */
           outputRef: WorkflowPayloadRef;
           /**
+           * Item counts in output order, including empty outputs. The payload joins their items.
+           */
+          outputItemCounts: number[];
+          /**
            * Its log.
            */
           logRef: WorkflowPayloadRef;
@@ -640,6 +656,10 @@ export type WorkflowStep =
            * The output it produced.
            */
           outputRef: WorkflowPayloadRef;
+          /**
+           * Item counts in output order, including empty outputs. The payload joins their items.
+           */
+          outputItemCounts: number[];
           /**
            * Its log.
            */
@@ -755,6 +775,10 @@ export type WorkflowStep =
            */
           outputRef: WorkflowPayloadRef;
           /**
+           * Item counts in output order, including empty outputs. The payload joins their items.
+           */
+          outputItemCounts: number[];
+          /**
            * Its log.
            */
           logRef: WorkflowPayloadRef;
@@ -869,6 +893,10 @@ export type WorkflowStep =
            */
           outputRef: WorkflowPayloadRef;
           /**
+           * Item counts in output order, including empty outputs. The payload joins their items.
+           */
+          outputItemCounts: number[];
+          /**
            * Its log.
            */
           logRef: WorkflowPayloadRef;
@@ -978,6 +1006,10 @@ export type WorkflowStep =
            * The output it produced.
            */
           outputRef: WorkflowPayloadRef;
+          /**
+           * Item counts in output order, including empty outputs. The payload joins their items.
+           */
+          outputItemCounts: number[];
           /**
            * Its log.
            */
@@ -1091,6 +1123,10 @@ export type WorkflowStep =
        * The output it produced.
        */
       outputRef: WorkflowPayloadRef;
+      /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
       /**
        * Its log.
        */
@@ -1206,6 +1242,10 @@ export type WorkflowStep =
        */
       outputRef: WorkflowPayloadRef;
       /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
+      /**
        * Its log.
        */
       logRef: WorkflowPayloadRef;
@@ -1319,6 +1359,10 @@ export type WorkflowStep =
        * The output it produced.
        */
       outputRef: WorkflowPayloadRef;
+      /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
       /**
        * Its log.
        */
@@ -1434,6 +1478,10 @@ export type WorkflowStep =
        */
       outputRef: WorkflowPayloadRef;
       /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
+      /**
        * Its log.
        */
       logRef: WorkflowPayloadRef;
@@ -1548,6 +1596,10 @@ export type WorkflowStep =
        */
       outputRef: WorkflowPayloadRef;
       /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
+      /**
        * Its log.
        */
       logRef: WorkflowPayloadRef;
@@ -1661,6 +1713,10 @@ export type WorkflowStep =
        * The output it produced.
        */
       outputRef: WorkflowPayloadRef;
+      /**
+       * Item counts in output order, including empty outputs. The payload joins their items.
+       */
+      outputItemCounts: number[];
       /**
        * Its log.
        */

@@ -16,6 +16,7 @@ import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definiti
 import { parseWorkflowHandle } from "@ai-sidekicks/contracts/workflow/definition/handle-parsing";
 import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
 
+import { workflowNodes } from "#renderer/features/workflows/canvas/nodes.js";
 import { deriveNodeBoxSize } from "#renderer/features/workflows/canvas/node-box.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatCompactCount } from "#renderer/lib/wire/figures.js";
@@ -125,7 +126,7 @@ export function nodeHandleIds(
     outputs.set(edge.source, (outputs.get(edge.source) ?? new Set()).add(edge.sourceHandle));
   }
   const byNode = new Map<string, NodeHandleIds>();
-  for (const node of [document.trigger, ...document.nodes]) {
+  for (const node of workflowNodes(document)) {
     const kind = kinds.get(node.id);
     const inlets = inputs.get(node.id) ?? new Set<string>();
     const outlets = outputs.get(node.id) ?? new Set<string>();
@@ -164,7 +165,7 @@ export function toRunGraphFlowEdges(
 ): Edge[] {
   const countByEdge = new Map(itemCounts.map((entry) => [entry.edgeId, entry.itemCount]));
   const disabledNodeIds = new Set(
-    [document.trigger, ...document.nodes]
+    workflowNodes(document)
       .filter((node) => node.disabled === true)
       .map((node) => node.id),
   );

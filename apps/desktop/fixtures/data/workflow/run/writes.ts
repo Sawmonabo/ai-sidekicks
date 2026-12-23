@@ -9,10 +9,7 @@ import type { WorkflowVersionId } from "@ai-sidekicks/contracts/workflow/definit
 import type { RequestStampReader } from "#renderer/services/daemon/scenario/reply.fixture.js";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowStepStatus } from "@ai-sidekicks/contracts/workflow/run/status";
-import type {
-  WorkflowStep,
-  WorkflowStepResolutionKind,
-} from "@ai-sidekicks/contracts/workflow/run/step/record";
+import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type {
   WorkflowRunMode,
   WorkflowTriggerKind,
@@ -25,7 +22,12 @@ import {
   WORKFLOW_STARTED_BY_PERSON,
   isParked,
 } from "./records.js";
-import { WORKFLOW_FIX_SESSION, WORKFLOW_OWN_SESSION, type WorkflowRunRecord } from "./seeds.js";
+import {
+  singleOutput,
+  WORKFLOW_FIX_SESSION,
+  WORKFLOW_OWN_SESSION,
+  type WorkflowRunRecord,
+} from "./seeds.js";
 import type { AnsweredRequests } from "#renderer/services/daemon/scenario/reply.fixture.js";
 import { readMember, readString } from "../../requests.js";
 
@@ -103,11 +105,14 @@ function applyWrites(run: WorkflowRunRecord, answered: AnsweredRequests): Workfl
     const executionIndex = readMember(answer, "executionIndex");
     applied =
       typeof executionIndex === "number"
-        ? settleWait(applied, executionIndex, decision)
+        ? settleWait(applied, executionIndex, { kind: decision })
         : decideChain(applied, decision);
   }
   for (const answer of forRun("workflow.humanForm.submit")) {
-    applied = settleWait(applied, readMember(answer, "executionIndex") as number, "answered");
+    applied = settleWait(applied, readMember(answer, "executionIndex") as number, {
+      kind: "answered",
+      json: readMember(answer, "fields"),
+    });
   }
   for (const answer of answered("question.resolve")) {
     applied = answerQuestion(applied, answer);
@@ -133,16 +138,34 @@ function applyWrites(run: WorkflowRunRecord, answered: AnsweredRequests): Workfl
 function settleWait(
   run: WorkflowRunRecord,
   executionIndex: number,
-  resolution: WorkflowStepResolutionKind,
+  answer: { kind: ApprovalDecision } | { kind: "answered"; json: unknown },
 ): WorkflowRunRecord {
   const steps = run.read.steps.map((step): WorkflowStep => {
     if (step.executionIndex !== executionIndex || step.status !== "waiting") {
       return step;
     }
+    if (step.inputRef.kind !== "inline") throw new Error("Seeded waits need inline input.");
+    const input = step.inputRef.items;
+    const output =
+      answer.kind === "answered"
+        ? singleOutput({
+            kind: "inline",
+            items: [
+              { json: answer.json, ...(input.length > 0 ? { pairedItem: { item: 0 } } : {}) },
+            ],
+          })
+        : {
+            outputRef: {
+              kind: "inline" as const,
+              items: input.map((value, item) => ({ ...value, pairedItem: { item } })),
+            },
+            outputItemCounts: answer.kind === "approved" ? [input.length, 0] : [0, input.length],
+          };
     return {
       ...withoutWait(step, "succeeded"),
+      ...output,
       finishedAt: NOW,
-      resolution: { kind: resolution, at: NOW },
+      resolution: { kind: answer.kind, at: NOW },
     };
   });
   const { finishedAt: _finished, error: _error, review: _review, ...read } = run.read;
@@ -186,7 +209,13 @@ function answerQuestion(run: WorkflowRunRecord, answer: unknown): WorkflowRunRec
   const replyStep = run.read.steps.find(
     (step) => step.status === "waiting" && step.question?.questionId === questionId,
   );
-  return replyStep === undefined ? run : settleWait(run, replyStep.executionIndex, "answered");
+  if (replyStep === undefined) return run;
+  const answers = readMember(answer, "answers");
+  if (!Array.isArray(answers) || readMember(answers[0], "kind") !== "typed") {
+    throw new Error("A workflow reply needs a typed answer.");
+  }
+  const reply = readString(answers[0], "text");
+  return settleWait(run, replyStep.executionIndex, { kind: "answered", json: { reply } });
 }
 
 /**

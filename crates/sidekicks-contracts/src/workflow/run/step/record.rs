@@ -370,6 +370,8 @@ macro_rules! workflow_step {
                 /// The output it produced.
                 #[garde(dive)]
                 pub output_ref: WorkflowPayloadRef,
+                /// Item counts in output order, including empty outputs. The payload joins their items.
+                pub output_item_counts: Vec<SafeInt<0>>,
                 /// Its log.
                 #[garde(dive)]
                 pub log_ref: WorkflowPayloadRef,

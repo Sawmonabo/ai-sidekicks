@@ -3,7 +3,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useEffect, useMemo, useState } from "react";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { useWorkflowQuery } from "../../hooks/useWorkflowQuery.js";
-import { workflowNodes } from "../document.js";
+import { workflowNodes } from "../../canvas/nodes.js";
 import type { Inspection } from "./context.js";
 
 /** Debounce expression keystrokes. Every result belongs to one exact input and item. */

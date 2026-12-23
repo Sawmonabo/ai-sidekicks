@@ -3,6 +3,7 @@ import { useId, useState } from "react";
 import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { useKindList } from "../hooks/useKindList.js";
 import { useWorkflowChecks } from "../param-form/hooks/useWorkflowChecks.js";
+import { workflowNodes } from "../canvas/nodes.js";
 import { kindOf } from "../canvas/kinds.js";
 import { Popover } from "@base-ui/react/popover";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
@@ -281,7 +282,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
         <WorkflowRefusal
           action="start this run"
           refusal={start.state.refusal}
-          nodes={[trigger, ...definition.document.nodes]}
+          nodes={workflowNodes(definition.document)}
         />
       )}
       <div className="meridian-workflow-line">

@@ -25,6 +25,7 @@ import type {
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { latestStepByNode } from "../runs/page/graph/node-views.js";
+import { workflowNodes } from "../canvas/nodes.js";
 import { kindOf } from "../canvas/kinds.js";
 import { layoutCanvas } from "../canvas/node-box.js";
 import { codeWords } from "#renderer/lib/code-words.js";
@@ -33,11 +34,6 @@ import { codeWords } from "#renderer/lib/code-words.js";
 export interface WorkflowIssue {
   readonly nodeIds: readonly WorkflowNodeId[];
   readonly message: string;
-}
-
-/** The trigger and ordinary nodes in drawing order. */
-export function workflowNodes(document: WorkflowDraftDocument): readonly WorkflowTriggerNode[] {
-  return document.trigger === undefined ? document.nodes : [document.trigger, ...document.nodes];
 }
 
 /** Bind imported expressions and lay out unplaced nodes, preserving authored positions. */

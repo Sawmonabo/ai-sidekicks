@@ -3,6 +3,7 @@
 
 import type { NodeHandleIds } from "./elements.js";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import { workflowNodes } from "#renderer/features/workflows/canvas/nodes.js";
 import { layoutCanvas } from "#renderer/features/workflows/canvas/node-box.js";
 import type {
   WorkflowCanvasPoint,
@@ -17,7 +18,7 @@ export function placeRunGraphNodes(
   handles: ReadonlyMap<string, NodeHandleIds>,
 ): ReadonlyMap<string, WorkflowCanvasPoint> {
   const saved = document.layout?.nodes;
-  const nodes = [document.trigger, ...document.nodes];
+  const nodes = workflowNodes(document);
   const placed =
     saved !== undefined && nodes.every(({ id }) => Object.hasOwn(saved, id))
       ? saved

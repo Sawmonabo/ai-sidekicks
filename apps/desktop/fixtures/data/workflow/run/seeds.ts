@@ -125,6 +125,14 @@ interface StepSeed {
   readonly childWorkflowRunId?: string;
 }
 
+/** A fixture step with a single output, whether stored inline or as an artifact. */
+export function singleOutput(
+  outputRef: WorkflowPayloadRef,
+): Pick<WorkflowStep, "outputRef" | "outputItemCounts"> {
+  const count = outputRef.kind === "inline" ? outputRef.items.length : outputRef.itemCount;
+  return { outputRef, outputItemCounts: [count] };
+}
+
 function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[] {
   return seeds.map((seed, index): WorkflowStep => {
     const previous = seeds[index - 1];
@@ -149,9 +157,9 @@ function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[]
       startedAt: minutesAgo(seed.startedMinutesAgo),
       ...(finished ? { finishedAt: minutesAgo(seed.finishedMinutesAgo ?? 0) } : {}),
       inputRef: inline({ from: previous?.nodeId ?? "trigger" }),
-      outputRef:
-        seed.outputRef ??
-        (finished && !stopped ? inline({ ok: true, node: seed.nodeId }) : inline()),
+      ...(seed.status === "succeeded" || seed.status === "skipped"
+        ? singleOutput(seed.outputRef ?? inline({ ok: true, node: seed.nodeId }))
+        : { outputRef: inline(), outputItemCounts: [] }),
       logRef: stopped
         ? inline()
         : inline(`started ${seed.nodeId}`, ...(finished ? [`finished ${seed.nodeId}`] : [])),
@@ -242,24 +250,21 @@ function statusOfStep(seed: StepSeed): StepStatus {
   }
 }
 
-/**
- * How many items went through each edge: a finished step's output, counted at the edges that
- * leave its node, the way the daemon sums every pass.
- */
+// Seeded runs are linear. Only a step that received its predecessor's output used the edge.
 function edgeItemCounts(
   document: WorkflowDocument | undefined,
   runSteps: readonly WorkflowStep[],
 ): WorkflowEdgeItemCount[] {
   return (document?.edges ?? []).flatMap((edge) => {
-    const step = runSteps.find(
-      (candidate) => candidate.nodeId === edge.source && candidate.finishedAt !== undefined,
-    );
-    if (step === undefined) {
-      return [];
+    let itemCount: number | undefined;
+    for (const step of runSteps) {
+      const source = step.source[0];
+      if (step.nodeId === edge.target && source?.nodeId === edge.source) {
+        const count = runSteps[source.executionIndex]?.outputItemCounts[0];
+        if (count !== undefined) itemCount = (itemCount ?? 0) + count;
+      }
     }
-    const itemCount =
-      step.outputRef.kind === "inline" ? step.outputRef.items.length : step.outputRef.itemCount;
-    return [{ edgeId: edge.id, itemCount }];
+    return itemCount === undefined ? [] : [{ edgeId: edge.id, itemCount }];
   });
 }
 

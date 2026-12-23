@@ -1,7 +1,7 @@
 //! The run and step records as the client reads them. Each status has its own members on
 //! the wire, so a settled step never carries a live wait and a parked run never gains a duration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -267,6 +267,7 @@ pub(super) fn step_response(
                 finished_at: step.finished_at,
                 input_ref: step.input_ref,
                 output_ref: step.output_ref,
+                output_item_counts: step.output_item_counts,
                 log_ref: step.log_ref,
                 cost: step.cost,
                 error: step.error,
@@ -462,11 +463,22 @@ fn count_edge_items(
         .map(|step| (step.execution_index, &step.output_item_counts))
         .collect();
     let mut counts = HashMap::new();
+    // A retry can consume the same feed again. A loop or an edited upstream step
+    // produces a new execution even when the receiving step keeps its attempt number.
+    let mut deliveries = HashSet::new();
     for step in steps {
         for (slot, source) in step.source.iter().enumerate() {
             let Some(source) = source else {
                 continue;
             };
+            if !deliveries.insert((
+                source.execution_index,
+                source.output_index,
+                &step.node_id,
+                slot,
+            )) {
+                continue;
+            }
             let key = (&source.node_id, source.output_index, &step.node_id, slot);
             let index = usize::try_from(source.output_index.get())
                 .map_err(|_overflow| ReadError::Invalid("output index"))?;

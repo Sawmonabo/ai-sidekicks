@@ -22,6 +22,7 @@ import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
 import { inlinePayloadRead } from "#test/helpers/artifact-list-readers.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
+import { singleOutput } from "#fixtures/data/workflow/run/seeds.js";
 import { workflowVersionIdOf } from "#fixtures/data/workflow/definitions.js";
 import {
   WORKFLOW_DEFINITION_RECORDS,
@@ -108,7 +109,7 @@ describe("the step panel", () => {
     if (step?.status !== "succeeded") throw new Error("the summary step must have succeeded");
     const withOutput = (outputRef: WorkflowStep["outputRef"]): WorkflowRunReadResponse => ({
       ...succeeded,
-      steps: [{ ...step, outputRef }],
+      steps: [{ ...step, ...singleOutput(outputRef) }],
     });
     const items: WorkflowItem[] = [{ json: { summary: "Two cases skipped." } }];
     const artifactOutput = {
@@ -202,7 +203,7 @@ describe("the step panel", () => {
     const reused: WorkflowStep = {
       ...step,
       status: "skipped",
-      outputRef: { kind: "inline", items },
+      ...singleOutput({ kind: "inline", items }),
       reusedVersionId: earlier,
     };
     const newer: WorkflowDocument = {

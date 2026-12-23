@@ -7,7 +7,8 @@ import type {
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { SPACE_SCALE_REM } from "#renderer/styles/palette.js";
 import { readCanvasUnits } from "../../canvas/measures.js";
-import { freeNodeName, withLayout, workflowNodes } from "../document.js";
+import { workflowNodes } from "../../canvas/nodes.js";
+import { freeNodeName, withLayout } from "../document.js";
 
 /** A canvas unit, fixed under text size changes and scaled by the viewport. */
 export const GRID: number = readCanvasUnits(SPACE_SCALE_REM, "space-4");

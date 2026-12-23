@@ -43,7 +43,8 @@ import { useInViewMarks } from "../../runs/hooks/useInViewMarks.js";
 import { flowingEdgeIds, runGraphNodeViews } from "../../runs/page/graph/node-views.js";
 import type { PartialExecution } from "../../hooks/useWorkflowStart.js";
 import { nodeKindWords } from "../../words.js";
-import { replaceNode, sameConnection, workflowNodes } from "../document.js";
+import { workflowNodes } from "../../canvas/nodes.js";
+import { replaceNode, sameConnection } from "../document.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 import {
   connectionIssue,
@@ -103,16 +104,7 @@ export function WorkflowCanvas({
   const countFigure = useMemo(() => widestCompactCount(), []);
   const nodes = workflowNodes(document);
   const status =
-    runDocument === undefined || run === undefined
-      ? []
-      : runGraphNodeViews(
-          runDocument,
-          run.steps,
-          run.edgeItemCounts,
-          sources.clock.now(),
-          locale,
-          nodes,
-        );
+    run === undefined ? [] : runGraphNodeViews(nodes, run.steps, sources.clock.now(), locale);
   const views = new Map(status.map((view) => [view.node.id, view]));
   const flowing =
     runDocument === undefined || run === undefined

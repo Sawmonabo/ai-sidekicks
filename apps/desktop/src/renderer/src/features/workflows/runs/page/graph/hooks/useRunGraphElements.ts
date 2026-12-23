@@ -18,6 +18,7 @@ import {
 import { placeRunGraphNodes } from "../layout.js";
 import { flowingEdgeIds, runGraphNodeViews } from "../node-views.js";
 import { currentStep } from "#renderer/features/workflows/runs/steps.js";
+import { workflowNodes } from "#renderer/features/workflows/canvas/nodes.js";
 import { kindOf } from "#renderer/features/workflows/canvas/kinds.js";
 import { widestCompactCount } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -49,22 +50,23 @@ export function useRunGraphElements(
 ): RunGraphElements {
   const clockLocale = useClockLocale();
   const { steps, edgeItemCounts } = run;
+  const orderedNodes = useMemo(() => workflowNodes(document), [document]);
   const catalog = useMemo(() => {
     const byNode = new Map<string, WorkflowNodeKindSpec>();
-    for (const node of [document.trigger, ...document.nodes]) {
+    for (const node of orderedNodes) {
       const kind = kindOf(kinds, node);
       if (kind !== undefined) byNode.set(node.id, kind);
     }
     return byNode;
-  }, [document, kinds]);
+  }, [orderedNodes, kinds]);
   const handles = useMemo(() => nodeHandleIds(document, catalog), [document, catalog]);
   const edges = useMemo(
     () => toRunGraphFlowEdges(document, edgeItemCounts, flowingEdgeIds(document, steps)),
     [document, edgeItemCounts, steps],
   );
   const views = useMemo(
-    () => runGraphNodeViews(document, steps, edgeItemCounts, nowMs, clockLocale),
-    [document, steps, edgeItemCounts, nowMs, clockLocale],
+    () => runGraphNodeViews(orderedNodes, steps, nowMs, clockLocale),
+    [orderedNodes, steps, nowMs, clockLocale],
   );
   // Every box and gap keeps room for the widest compact count, so no count ever moves a node.
   const countFigure = useMemo(() => widestCompactCount(), []);

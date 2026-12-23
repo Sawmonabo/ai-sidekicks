@@ -14,7 +14,6 @@ import type {
   WorkflowWaitCause,
 } from "@ai-sidekicks/contracts/workflow/run/status";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
-import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { formatCount, formatDayClock } from "#renderer/lib/wire/figures.js";
 import { joinFigureSentence, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
@@ -60,43 +59,15 @@ export interface RunGraphNodeView {
 /** The words a node's resume instant follows, on the box and in its accessible name. */
 export const RUN_GRAPH_RESUME_WORDS = "Resumes at";
 
-/**
- * Whether a step in each status ran through to an output of its own: a success, or a skip,
- * which passes a disabled node's input on or hands on no items.
- */
-const HAS_OWN_OUTPUT: Readonly<Record<WorkflowStepStatus, boolean>> = {
-  pending: false,
-  running: false,
-  waiting: false,
-  waitingMemory: false,
-  succeeded: true,
-  failed: false,
-  stopped: false,
-  skipped: true,
-  canceled: false,
-};
-
-/**
- * Every node of the document, the trigger first, each carrying the state of its latest step.
- *
- * A node's latest step is the one with the highest `executionIndex` among its steps, so a node
- * that ran in a loop shows its last pass and a retried node its last attempt. A resume instant's
- * day is counted from `nowMs`, and the instant is written in `locale`. The builder can supply its
- * edited nodes for labels while output counts still follow the connections that ran.
- */
+/** Each node shows its latest execution, even while the builder is editing its name. */
 export function runGraphNodeViews(
-  document: WorkflowDocument,
+  nodes: readonly WorkflowNode[],
   steps: readonly WorkflowStep[],
-  edgeItemCounts: readonly WorkflowEdgeItemCount[],
   nowMs: number,
   locale: string,
-  nodes: readonly WorkflowNode[] = [document.trigger, ...document.nodes],
 ): readonly RunGraphNodeView[] {
-  const latestByNode = latestStepByNode(steps);
-  const firstOutputCounts = firstOutputItemCounts(document, edgeItemCounts);
-  return nodes.map((node) =>
-    nodeView(node, latestByNode.get(node.id), firstOutputCounts.get(node.id), nowMs, locale),
-  );
+  const latest = latestStepByNode(steps);
+  return nodes.map((node) => nodeView(node, latest.get(node.id), nowMs, locale));
 }
 
 /**
@@ -132,37 +103,9 @@ export function latestStepByNode(steps: readonly WorkflowStep[]): Map<string, Wo
   return latest;
 }
 
-/**
- * Each node's first-output count, read off an edge leaving its first output handle: every edge
- * off one handle carries the same count, summed over every pass, and an edge nothing went
- * through carries 0, as the edge itself reads.
- */
-function firstOutputItemCounts(
-  document: WorkflowDocument,
-  edgeItemCounts: readonly WorkflowEdgeItemCount[],
-): ReadonlyMap<string, number> {
-  const countByEdge = new Map(edgeItemCounts.map((entry) => [entry.edgeId, entry.itemCount]));
-  const counts = new Map<string, number>();
-  for (const edge of document.edges) {
-    if (isFirstOutputHandle(edge.sourceHandle)) {
-      counts.set(edge.source, countByEdge.get(edge.id) ?? 0);
-    }
-  }
-  return counts;
-}
-
-// A handle id that reads as written, not by the parse's fallback, naming the first main output.
-function isFirstOutputHandle(handleId: string): boolean {
-  const handle = parseWorkflowHandle(handleId);
-  return (
-    handle.isTypeKnown && handle.mode === "outputs" && handle.type === "main" && handle.index === 0
-  );
-}
-
 function nodeView(
   node: WorkflowNode,
   step: WorkflowStep | undefined,
-  firstOutputEdgeCount: number | undefined,
   nowMs: number,
   locale: string,
 ): RunGraphNodeView {
@@ -179,7 +122,7 @@ function nodeView(
     step === undefined || step.attempt === 1
       ? undefined
       : ["Attempt ", { wire: formatCount(step.attempt) }];
-  const outputCount = step === undefined ? undefined : ownOutputCount(step, firstOutputEdgeCount);
+  const outputCount = step?.outputItemCounts[0];
   const errorLine = status === "failed" ? failureLine(step) : undefined;
   return {
     node,
@@ -208,23 +151,6 @@ function nodeView(
       .filter(isPresent)
       .join(" · "),
   };
-}
-
-/**
- * The count of a step that ran through: its first output's edge count where an edge leaves
- * that handle, else the count its output holds, inline or as an artifact.
- */
-function ownOutputCount(
-  step: WorkflowStep,
-  firstOutputEdgeCount: number | undefined,
-): number | undefined {
-  if (!HAS_OWN_OUTPUT[step.status]) {
-    return undefined;
-  }
-  if (firstOutputEdgeCount !== undefined) {
-    return firstOutputEdgeCount;
-  }
-  return step.outputRef.kind === "inline" ? step.outputRef.items.length : step.outputRef.itemCount;
 }
 
 /**
