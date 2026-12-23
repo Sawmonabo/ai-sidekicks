@@ -19,6 +19,9 @@ use crate::driver::contract::error::DriverError;
 pub struct ReportedToolServer {
     /// The server's name, as the provider reported it.
     pub server_name: McpServerName,
+    /// The declaration this process reported, when the report named its source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<McpServerBindingRef>,
     /// Its last status; `None` where the provider reported it switched off.
     pub status: Option<McpServerStatus>,
     /// The provider's own words on why it is not working, sanitized, where it failed or waits
@@ -32,6 +35,8 @@ pub struct ReportedToolServer {
 pub struct ProjectToolServer {
     /// The server's name, as the provider reported it.
     pub server_name: McpServerName,
+    /// The declaration this process reported, when the report named its source.
+    pub binding: Option<McpServerBindingRef>,
     /// Its status; `unknown` for a server switched off.
     pub status: McpServerStatus,
     /// The provider's own words on why it is not working, where it is on and gave any.

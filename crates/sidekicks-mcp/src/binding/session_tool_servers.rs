@@ -193,33 +193,18 @@ impl McpSessionToolServers {
             })
     }
 
-    /// The bindings of `provider` whose switch the daemon keeps and whose `On for runs` is off,
-    /// which no session of the app starts, read once the table's first fill of the provider ended
-    /// as [`Self::compose`] reads it. Fails as `compose` fails.
+    /// The bindings whose daemon switch is off for runs, read as [`Self::compose`] reads them.
+    /// Match against the session's own load since accounts at one root can load different servers.
     pub async fn read_off_for_runs(
         &self,
         provider: &ProviderId,
-        project: Option<&AttachedProjectRoot>,
     ) -> Result<Vec<McpServerBindingRef>, McpSessionToolServersError> {
-        let root = project
-            .map(attached_root_path)
-            .transpose()
-            .map_err(McpSessionToolServersError::RootPath)?;
         Ok(self
             .read_rows(provider)
             .await?
             .into_iter()
             .filter(|row| {
                 row.declaration.is_switch_kept_by_daemon
-                    && (matches!(row.declaration.binding, McpServerBindingRef::Plugin { .. })
-                        || self
-                            .table
-                            .resolve(
-                                provider,
-                                root.as_ref(),
-                                row.declaration.binding.server_name(),
-                            )
-                            .is_none_or(|binding| binding == row.declaration.binding))
                     && row
                         .stored
                         .as_ref()

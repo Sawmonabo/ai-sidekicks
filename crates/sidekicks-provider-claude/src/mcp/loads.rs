@@ -49,8 +49,8 @@ use crate::spawn::arguments::CLAUDE_MCP_CONFIG_FLAG;
 use crate::spawn::environment::compose_claude_person_config_environment;
 use crate::spawn::launch::control_only::compose_claude_control_only_arguments;
 
-// The account read owns connectors. A folder probe never requests them.
-const CONNECTORS_SWITCH_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
+/// The account read owns connectors. A folder probe never requests them.
+pub(super) const CONNECTORS_SWITCH_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
 
 /// The policy facts that can be read from effective settings, without matching a server ourselves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -559,19 +559,12 @@ async fn read_load(
     scope: &McpProbeScope,
     account: Option<ProviderAccountId>,
 ) -> Result<(ClaudeMcpLoad, Vec<McpProbeReading>), DriverError> {
-    let answer = probe
-        .send_control_request(ClaudeControlRequest::McpStatus {})
-        .await?;
-    let reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
-    let rows = reply.servers.as_ref().ok_or_else(|| {
-        DriverError::Internal("Claude Code returned no MCP server listing.".into())
-    })?;
+    let (mut load, reply) = read_probe_load(probe, root, account).await?;
     let settings = probe
         .send_control_request(ClaudeControlRequest::GetSettings {})
         .await?;
-    let restrictions =
+    load.restrictions =
         ClaudeMcpRestrictions::read(&ClaudeSettingsReply::read(settings.response.as_deref()));
-    let load = ClaudeMcpLoad::read(&rows.0, root, account, &[], restrictions);
     let targets: Vec<_> = load
         .bindings
         .values()
@@ -588,4 +581,28 @@ async fn read_load(
         .collect();
     let statuses = loaded_statuses(probe, &reply, &targets).await?;
     Ok((load, statuses))
+}
+
+/// Claude Code's first load report, before reading policy or waiting for servers to connect.
+/// A missing server listing fails the read.
+pub(super) async fn read_probe_load(
+    probe: &dyn ClaudeProcessChannel,
+    root: Option<PlacedPath>,
+    account: Option<ProviderAccountId>,
+) -> Result<(ClaudeMcpLoad, ClaudeMcpStatusReply), DriverError> {
+    let answer = probe
+        .send_control_request(ClaudeControlRequest::McpStatus {})
+        .await?;
+    let reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
+    let rows = reply.servers.as_ref().ok_or_else(|| {
+        DriverError::Internal("Claude Code returned no MCP server listing.".into())
+    })?;
+    let load = ClaudeMcpLoad::read(
+        &rows.0,
+        root,
+        account,
+        &[],
+        ClaudeMcpRestrictions::default(),
+    );
+    Ok((load, reply))
 }

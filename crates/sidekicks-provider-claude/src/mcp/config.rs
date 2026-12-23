@@ -27,6 +27,7 @@ use crate::session::settings_file::ClaudeSettingsReadError;
 mod compose;
 mod edit;
 mod entry;
+mod launch_probe;
 mod lock;
 mod observe;
 mod person;
@@ -39,6 +40,7 @@ mod write;
 pub(crate) use self::compose::{ENV_MEMBER, HEADERS_MEMBER, compose_claude_mcp_entry};
 pub(crate) use self::edit::{ClaudeSwitchChange, edit_claude_project_switch_offs};
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
+pub(crate) use self::launch_probe::ClaudeLaunchProbe;
 pub(crate) use self::project_key::resolve_claude_config_project_key;
 pub(crate) use self::session_tool_servers::{
     ClaudeProjectToolServers, list_claude_session_config_homes, read_claude_project_switch_offs,

@@ -317,10 +317,9 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
     ) -> BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
         let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
         let unavailable = self.producer.read_servers_off_for_runs();
-        let root = self.root.clone();
         async move {
             let mut off = tool_servers
-                .read_off_for_runs(&provider, root.as_ref())
+                .read_off_for_runs(&provider)
                 .await
                 .map_err(|error| error.to_string())?;
             off.extend(unavailable.await?);

@@ -21,6 +21,9 @@ use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 /// administrator's MCP file it makes Claude Code exit at start instead.
 pub(crate) const CLAUDE_NO_MCP_SERVERS: &str = "--strict-mcp-config";
 
+/// An empty list keeps all of the person's settings files out of a process.
+pub(crate) const NO_SETTING_SOURCES: [&str; 2] = ["--setting-sources", ""];
+
 /// The flag that names a file of MCP servers Claude Code loads beside its own sources; given twice,
 /// the later file wins a name both hold.
 pub(crate) const CLAUDE_MCP_CONFIG_FLAG: &str = "--mcp-config";
@@ -214,7 +217,7 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     }
     // An empty list loads none of the person's files, so none of their allow rules applies.
     if !request.loads_settings_files {
-        arguments.extend(["--setting-sources", ""].map(str::to_owned));
+        arguments.extend(NO_SETTING_SOURCES.map(str::to_owned));
     }
     arguments
 }

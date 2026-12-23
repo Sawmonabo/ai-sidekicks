@@ -497,6 +497,7 @@ fn refuse_switch(words: Option<&str>, error: Option<ClaudeSessionError>) -> Driv
 fn list_server(server: ReportedToolServer, enabled: bool) -> ProjectToolServer {
     ProjectToolServer {
         server_name: server.server_name,
+        binding: server.binding,
         status: if enabled {
             server.status.unwrap_or(McpServerStatus::Unknown)
         } else {

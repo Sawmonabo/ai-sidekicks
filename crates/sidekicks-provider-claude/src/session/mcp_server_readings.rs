@@ -187,6 +187,7 @@ impl LiveClaudeSession {
                 );
                 ReportedToolServer {
                     server_name: emission.server_name.clone(),
+                    binding: readings.bindings.get(name).cloned(),
                     status,
                     reason: emission
                         .failure_text

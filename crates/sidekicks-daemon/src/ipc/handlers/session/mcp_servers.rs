@@ -22,7 +22,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::mcp::event::McpSubscribeEmission;
 use sidekicks_contracts::mcp::governance::McpServerStatusChangedNotice;
-use sidekicks_contracts::mcp::server::{McpServerName, McpServerStatus};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{
@@ -241,28 +241,30 @@ async fn switch_session_server(
     let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
     let _turn = switches.turns.acquire(session_id).await;
     if let Some(project_servers) = driver.project_mcp_servers() {
-        let off_for_runs =
-            read_off_for_runs(methods, &*project_servers, &provider, session_id).await?;
-        if off_for_runs.iter().any(|name| name == server_name.as_str()) {
-            return Err(not_a_session_server(&server_name).into());
-        }
+        let off_for_runs = read_off_for_runs(methods, &provider).await?;
         let folder = read_tool_server_folder(methods, session_id)
             .await?
             .ok_or_else(|| not_a_session_server(&server_name))?;
-        // A chat keeps a switch only of a server its list holds.
-        if matches!(folder, SessionToolServerFolder::Chat(_)) {
-            let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
-                .await
-                .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-            let is_listed = project_servers
-                .read(session_id, Some(folder.clone()), kept)
-                .await?
-                .is_some_and(|servers| {
-                    servers
-                        .iter()
-                        .any(|server| server.server_name == server_name)
-                });
-            if !is_listed {
+        // Chats switch only listed rows. A matching off switch also needs a report to
+        // distinguish a different declaration with the same name.
+        if matches!(folder, SessionToolServerFolder::Chat(_))
+            || off_for_runs.iter().any(|binding| {
+                project_servers.reported_server_name(binding) == server_name.as_str()
+            })
+        {
+            let list = compose_project_servers(
+                methods,
+                &*project_servers,
+                session_id,
+                Some(folder.clone()),
+                &off_for_runs,
+            )
+            .await?;
+            if !list
+                .servers
+                .iter()
+                .any(|server| server.server_name == server_name)
+            {
                 return Err(not_a_session_server(&server_name).into());
             }
         }
@@ -599,7 +601,16 @@ async fn compose_session_servers(
 ) -> Result<SessionMcpServerList, HandlerError> {
     let (provider, driver) = methods.sources.resolve_driver(session_id).await?;
     if let Some(project_servers) = driver.project_mcp_servers() {
-        return compose_project_servers(methods, &*project_servers, &provider, session_id).await;
+        let folder = read_tool_server_folder(methods, session_id).await?;
+        let off_for_runs = read_off_for_runs(methods, &provider).await?;
+        return compose_project_servers(
+            methods,
+            &*project_servers,
+            session_id,
+            folder,
+            &off_for_runs,
+        )
+        .await;
     }
     let tool_servers = read_session_tool_servers(methods, session_id, None)
         .await?
@@ -657,14 +668,13 @@ async fn compose_session_servers(
 async fn compose_project_servers(
     methods: &McpServerMethods,
     project_servers: &dyn ProjectMcpServers,
-    provider: &ProviderId,
     session_id: SessionId,
+    folder: Option<SessionToolServerFolder>,
+    off_for_runs: &[McpServerBindingRef],
 ) -> Result<SessionMcpServerList, HandlerError> {
-    let folder = read_tool_server_folder(methods, session_id).await?;
     let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    let off_for_runs = read_off_for_runs(methods, project_servers, provider, session_id).await?;
     // A kept report counts as reported even where no folder is in place to list it.
     let is_kept = kept.is_some();
     let listed = project_servers.read(session_id, folder, kept).await?;
@@ -674,9 +684,12 @@ async fn compose_project_servers(
         .unwrap_or_default()
         .into_iter()
         .filter(|server| {
-            !off_for_runs
-                .iter()
-                .any(|name| name == server.server_name.as_str())
+            !off_for_runs.iter().any(|binding| {
+                server.binding.as_ref().map_or_else(
+                    || project_servers.reported_server_name(binding) == server.server_name.as_str(),
+                    |loaded| loaded == binding,
+                )
+            })
         })
         .map(|server| SessionMcpServer {
             server_name: server.server_name,
@@ -694,27 +707,15 @@ async fn compose_project_servers(
     })
 }
 
-// Match the provider's effective binding before reducing it to its reported name.
 async fn read_off_for_runs(
     methods: &McpServerMethods,
-    project_servers: &dyn ProjectMcpServers,
     provider: &ProviderId,
-    session_id: SessionId,
-) -> Result<Vec<String>, HandlerError> {
-    let project = methods
+) -> Result<Vec<McpServerBindingRef>, HandlerError> {
+    methods
         .tool_servers
-        .project_root(session_id)
+        .read_off_for_runs(provider)
         .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    let bindings = methods
-        .tool_servers
-        .read_off_for_runs(provider, project.as_ref())
-        .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    Ok(bindings
-        .iter()
-        .map(|binding| project_servers.reported_server_name(binding))
-        .collect())
+        .map_err(|error| HandlerError::Internal(Box::new(error)))
 }
 
 // Where `session_id`'s switch of a tool server is kept: the project's of the folder it works in,

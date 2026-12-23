@@ -17,7 +17,7 @@ use sidekicks_std::file::remove_tree_awaited;
 const CLAUDE_PRIVATE_FILES_FOLDER: [&str; 2] = ["claude", "private"];
 
 /// Read and write for the daemon's user alone.
-const PRIVATE_FILE_MODE: u32 = 0o600;
+pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// One process's private file, removed on a blocking thread when this drops, the telemetry token
 /// it carries refused with it: the process holds it until its reap, and a start that fails drops

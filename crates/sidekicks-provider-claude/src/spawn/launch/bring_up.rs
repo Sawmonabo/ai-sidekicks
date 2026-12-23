@@ -23,7 +23,8 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use crate::DESCRIPTOR;
 use crate::hooks::registration::compose_claude_initialize_request;
 use crate::mcp::config::{
-    list_claude_session_config_homes, read_claude_session_tool_servers, record_unread_switches,
+    ClaudeLaunchProbe, list_claude_session_config_homes, read_claude_session_tool_servers,
+    record_unread_switches,
 };
 use crate::session::added_folders::{
     ClaudeAddedFolder, ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, read_claude_added_folders,
@@ -173,6 +174,8 @@ pub(crate) async fn bring_up_claude_process(
     let start_permissions =
         compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[])?;
     let mut settings = compose_claude_spawn_settings(legs);
+    let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
+    let loads_settings_files = matches!(request.pre_approvals, ClaudePreApprovals::Kept);
     let has_managed_mcp_file = super::installed_build::has_managed_mcp_file(executable).await;
     let mut uses_launch_switches = false;
     let mut persons_servers = None;
@@ -193,8 +196,16 @@ pub(crate) async fn bring_up_claude_process(
             &homes,
             &folder,
             legs.on_mcp_server_status.as_ref(),
-            request.account.read(),
             has_managed_mcp_file,
+            ClaudeLaunchProbe {
+                launcher,
+                executable,
+                account: request.account.read(),
+                settings: &settings,
+                loads_settings_files,
+                working_directory: &legs.working_directory,
+                data_folder: &sources.data_folder,
+            },
         )
         .await
         {
@@ -217,7 +228,6 @@ pub(crate) async fn bring_up_claude_process(
             }
         }
     }
-    let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
     launch_held_rules.uses_launch_switches = uses_launch_switches;
     if let Some(read) = &mut persons_servers {
         launch_held_rules.withheld_users = std::mem::take(&mut read.withheld_users);
@@ -248,7 +258,7 @@ pub(crate) async fn bring_up_claude_process(
         tool_servers,
         conversation: request.conversation,
         messaging_socket: request.messaging_socket,
-        loads_settings_files: matches!(request.pre_approvals, ClaudePreApprovals::Kept),
+        loads_settings_files,
         offers_tools: !matches!(
             request.visibility,
             ClaudeRunVisibility::Hidden {

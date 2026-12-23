@@ -21,6 +21,7 @@ use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use super::edit::{ClaudeSwitchChange, edit_claude_project_switch_offs};
+use super::launch_probe::ClaudeLaunchProbe;
 use super::project_key::resolve_claude_config_project_key;
 use super::{
     ClaudePersonConfigFiles, DISABLED_MCP_SERVERS_MEMBER, DISABLED_MCPJSON_SERVERS_KEY,
@@ -94,8 +95,8 @@ pub(crate) async fn read_claude_session_tool_servers(
     homes: &ClaudeSessionConfigHomes,
     working_folder: &Path,
     status_sink: Option<&McpServerStatusProducer>,
-    provider_account_id: Option<ProviderAccountId>,
     managed: bool,
+    probe: ClaudeLaunchProbe<'_>,
 ) -> io::Result<ClaudeSessionToolServers> {
     let project_key = resolve_claude_config_project_key(&working_folder.to_string_lossy())
         .await
@@ -106,7 +107,6 @@ pub(crate) async fn read_claude_session_tool_servers(
         .await
         .map_err(io::Error::other)?;
     let session = sink.read_switch_offs().await;
-    let bindings = sink.resolved_server_bindings();
     let personal = &homes.person.person_config;
     let own = &homes.own.person_config;
     let (person_file, account_file) =
@@ -129,6 +129,22 @@ pub(crate) async fn read_claude_session_tool_servers(
             .map(|name| name.as_str().to_owned())
             .collect(),
         SessionSwitchOffs::Unread => return Err(io::Error::other("unread chat switches")),
+    };
+    // Reports for this root can belong to another profile or worktree. A shared config
+    // cannot withhold just the user declaration, so ask this launch's provider first.
+    let bindings = if shares_config && !managed {
+        probe
+            .shared_bindings(
+                &homes.own,
+                working_folder,
+                &project_key,
+                sink.project_root(),
+                &off,
+                &server_names,
+            )
+            .await?
+    } else {
+        sink.resolved_server_bindings()
     };
     // A managed file excludes personal declarations. A user's app switch must never
     // disable an administrator's server or an admitted project server with that name.
@@ -164,7 +180,7 @@ pub(crate) async fn read_claude_session_tool_servers(
         if !matches!(outcome, McpServerWriteOutcome::Applied { .. }) {
             emit_driver_diagnostic(&DriverDiagnosticRecord {
                 provider: DESCRIPTOR.provider_id(),
-                provider_account_id,
+                provider_account_id: probe.account,
                 kind: DriverDiagnosticKind::ToolServerSwitchOffsUnwritten,
                 raw_wire_type: None,
                 disposition_reason: "the process keeps these servers out in its launch settings"

@@ -132,8 +132,6 @@
         // Scripted diff patches kept as the fixtures' test data, read by no module until Review's
         // diff read of a session's changes lands.
         "fixtures/data/repos-diff-patches.ts",
-        // An agent's question card.
-        "src/renderer/src/features/composer/question-card/SessionQuestionCard.tsx",
         // The inspector's Artifacts section and its rows.
         "src/renderer/src/features/inspector/artifacts/components/ArtifactRow.tsx",
         "src/renderer/src/features/inspector/artifacts/components/ArtifactsSection.tsx",
