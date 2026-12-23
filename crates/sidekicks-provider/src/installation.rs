@@ -38,7 +38,9 @@ mod watch;
 pub use command::{
     CheckedBuild, InstallOutcome, installation_environment, read_build, run_installer,
 };
-pub use places::{command_override, import_places, preferred_distribution, same_place};
+pub use places::{
+    command_override, import_places, native_installation, preferred_distribution, same_place,
+};
 pub use watch::CommandWatch;
 
 /// The longest latest-version marker `ETag` a reading keeps, in code points.

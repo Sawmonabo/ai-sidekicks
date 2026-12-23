@@ -44,6 +44,20 @@ pub fn same_place(left: Option<&Place>, right: Option<&Place>) -> bool {
     ) || left == right
 }
 
+/// The last native check without starting a provider. Fails if the store cannot be read.
+pub async fn native_installation(
+    pool: &DatabaseReadPool,
+    provider: ProviderId,
+) -> Result<Option<ProviderInstallation>, DriverError> {
+    pool.read(ReadLength::Short, move |reader| {
+        super::read_native_installation(reader, &provider)
+            .map(|found| found.map(|(installation, _)| installation))
+            .map_err(ProviderAccountRegistryError::from)
+    })
+    .await
+    .map_err(|error| DriverError::Internal(Box::new(error)))
+}
+
 /// The first installed WSL 2 command in the system's order, with its default first, only when
 /// no native command is installed. Reads stored results without starting a distribution.
 pub fn preferred_distribution(

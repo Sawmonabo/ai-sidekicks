@@ -398,31 +398,6 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
-    let skills = skills::start(
-        resource_copy_spawner.clone(),
-        Arc::clone(&settings_reader),
-        database,
-        providers,
-        Arc::clone(&port.project_records),
-        repo,
-        &accounts,
-        home_folder,
-        work_stop.clone(),
-    )
-    .await?;
-    let definitions = crate::ipc::handlers::agent::definition::DefinitionMethods {
-        registry: sidekicks_agent::definition::registry::DefinitionRegistry::start(
-            Arc::clone(&skills),
-            Arc::clone(&reads),
-            Arc::clone(&database.writer),
-            data_folder.to_path_buf(),
-            work_stop.clone(),
-        )
-        .await
-        .map_err(MethodInputsError::Definitions)?,
-        reads: Arc::clone(&reads),
-        kinds: workflows.engine.kinds().kinds,
-    };
     budget::register(builder, database, &configuration, &session)?;
     let switches = agent_switches::register_switches(
         database,
@@ -450,16 +425,16 @@ pub(crate) async fn register_method_inputs(
             http: sidekicks_std::outbound_http::KeptOutboundClient::new(1),
             spawner: resource_copy_spawner.clone(),
             records: Arc::clone(&orphan_guard) as _,
-            stop: work_stop,
+            stop: work_stop.clone(),
         }))?;
     let session_places = native_session_places(&base_environment);
     register_driver_ports(
         &providers.ports,
         DriverPortOwners {
-            provider_accounts: accounts.reader,
-            provider_account_registry: accounts.registry,
-            session_account_moves: accounts.account_move_record,
-            account_home_lock: accounts.home_lock,
+            provider_accounts: Arc::clone(&accounts.reader),
+            provider_account_registry: Arc::clone(&accounts.registry),
+            session_account_moves: accounts.account_move_record.clone(),
+            account_home_lock: Arc::clone(&accounts.home_lock),
             run_engine: Arc::clone(&session.engine),
             inbound_dispatch: Arc::clone(&session.inbound_dispatch),
             queue_admission: session.queue.admission(),
@@ -495,6 +470,32 @@ pub(crate) async fn register_method_inputs(
             chat_versions: Arc::clone(&session.chat_versions),
         },
     )?;
+    // The plugin inventory reads account homes through the driver ports on its first refresh.
+    let skills = skills::start(
+        resource_copy_spawner.clone(),
+        Arc::clone(&settings_reader),
+        database,
+        providers,
+        Arc::clone(&port.project_records),
+        repo,
+        &accounts,
+        home_folder,
+        work_stop.clone(),
+    )
+    .await?;
+    let definitions = crate::ipc::handlers::agent::definition::DefinitionMethods {
+        registry: sidekicks_agent::definition::registry::DefinitionRegistry::start(
+            Arc::clone(&skills),
+            Arc::clone(&reads),
+            Arc::clone(&database.writer),
+            data_folder.to_path_buf(),
+            work_stop,
+        )
+        .await
+        .map_err(MethodInputsError::Definitions)?,
+        reads: Arc::clone(&reads),
+        kinds: workflows.engine.kinds().kinds,
+    };
     mcp_sign_ins.service.start_signed_in_seed();
     let shells = Arc::new(
         build_shell_table(ShellTableStart {

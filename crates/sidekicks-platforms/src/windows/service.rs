@@ -191,14 +191,16 @@ impl ScheduledService for Scheduler {
 
 /// Starts the interactive listener after a service restart while someone is still signed in.
 pub(crate) fn service_started() -> io::Result<()> {
+    if can_reach_display(&[]) {
+        return Ok(());
+    }
     with_account(|account| {
         let tasks = account.tasks()?;
         let signed_out = tasks.while_signed_out()?;
         if matches!(
             signed_out,
             WhileSignedOut::On | WhileSignedOut::WslSessionsWait
-        ) && !can_reach_display(&[])
-            && let Some(login) = tasks.login
+        ) && let Some(login) = tasks.login
         {
             run_login_task(&login)?;
         }

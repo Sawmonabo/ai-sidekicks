@@ -414,7 +414,7 @@ impl DaemonProcess {
         }
         // Before the socket, any session's recovery and the capability reads, so a lasting provider
         // service is joined, or started on the same socket, before anything reaches for it.
-        apply_stored_rows(&providers.registry, &settings, &self.work_stop).await;
+        apply_stored_rows(&providers.registry, &settings, &reads, &self.work_stop).await;
         self.check_stop("applying the providers' stored settings")?;
         if !is_isolated {
             providers

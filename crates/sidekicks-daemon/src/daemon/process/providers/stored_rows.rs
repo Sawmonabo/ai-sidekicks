@@ -9,13 +9,16 @@ use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderSettingVa
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::declaration::{ProviderDeclarationId, ProviderValue};
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::settings::ProviderInstallation;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ApplyRowValueParams;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::installation::native_installation;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::machine_settings::file::MachineSettingsFile;
@@ -30,11 +33,14 @@ use crate::daemon::machine_settings::file::MachineSettingsFile;
 pub(crate) async fn apply_stored_rows(
     registry: &ProviderRegistry,
     settings_file: &MachineSettingsFile,
+    pool: &DatabaseReadPool,
     stop: &CancellationToken,
 ) {
     let applying = async {
         match settings_file.read().await {
-            Ok(reading) => apply_row_values(registry, &reading.settings.provider_settings).await,
+            Ok(reading) => {
+                apply_row_values(registry, &reading.settings.provider_settings, pool).await;
+            }
             Err(error) => tracing::error!(
                 error = &error as &(dyn std::error::Error + 'static),
                 "the providers' stored settings could not be read, so none was applied"
@@ -49,8 +55,27 @@ pub(crate) async fn apply_stored_rows(
 
 // Applies to every driver its rows' values, all drivers at once: each value `stored` holds for a
 // row over the driver's default for it, place by place.
-async fn apply_row_values(registry: &ProviderRegistry, stored: &ProviderSettingValues) {
+async fn apply_row_values(
+    registry: &ProviderRegistry,
+    stored: &ProviderSettingValues,
+    pool: &DatabaseReadPool,
+) {
     join_all(registry.drivers().map(|(provider, driver)| async move {
+        // A successful command check applies these switches when an installation appears.
+        // Still retire disabled services, even if the program was removed in the meantime.
+        let absent = match native_installation(pool, provider.clone()).await {
+            Ok(installation) => matches!(
+                installation,
+                None | Some(ProviderInstallation::NotInstalled {})
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "Could not read the provider installation before applying settings"
+                );
+                false
+            }
+        };
         let stored_rows = stored
             .as_map()
             .get(provider)
@@ -75,6 +100,9 @@ async fn apply_row_values(registry: &ProviderRegistry, stored: &ProviderSettingV
                 }
             }
             for (place, value) in values {
+                if absent && matches!(value, Some(ProviderValue::Switch(true))) {
+                    continue;
+                }
                 let applied = driver
                     .apply_row_value(ApplyRowValueParams {
                         row_id: row_id.clone(),

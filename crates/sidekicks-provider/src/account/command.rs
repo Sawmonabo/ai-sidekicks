@@ -11,7 +11,7 @@ use crate::account::errors::ProviderAccountRegistryError;
 use crate::command_search::ProviderCommandSearch;
 use crate::driver::contract::error::DriverError;
 use crate::driver::{HelperModeServices, ProviderDescriptor};
-use crate::installation::{preferred_distribution, read_native_installation};
+use crate::installation::{native_installation, preferred_distribution};
 use crate::wsl::{GuestAccountRequest, GuestHome, account_guest};
 
 /// Prepares the preferred distribution only when the native provider is absent. The provider
@@ -26,14 +26,8 @@ pub async fn preferred_guest(
     if !wsl::is_host(spawner) {
         return Ok(None);
     }
-    let provider = descriptor.provider_id();
-    let native = pool
-        .read(ReadLength::Short, move |reader| {
-            read_native_installation(reader, &provider).map_err(ProviderAccountRegistryError::from)
-        })
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    if matches!(native, Some((ProviderInstallation::Installed { .. }, _))) {
+    let native = native_installation(pool, descriptor.provider_id()).await?;
+    if matches!(native, Some(ProviderInstallation::Installed { .. })) {
         return Ok(None);
     }
     let distributions = wsl::distributions(spawner)
