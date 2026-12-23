@@ -1,8 +1,9 @@
 import { useEditorKeys } from "../hooks/useEditorKeys.js";
-import { useMemo, useRef, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   ControlButton,
+  getViewportForBounds,
   Controls,
   MarkerType,
   MiniMap,
@@ -10,6 +11,7 @@ import {
   ReactFlow,
   SelectionMode,
   useReactFlow,
+  useStore,
   type Connection,
   type EdgeTypes,
   type NodeTypes,
@@ -71,6 +73,7 @@ type Box = StepBox | CanvasNote;
 const NODE_TYPES: NodeTypes = { step: StepNode, note: StickyNote };
 const EDGE_TYPES: EdgeTypes = { link: LinkEdge };
 const GRID_SIZE: [number, number] = [GRID, GRID];
+const FIT_OPTIONS = { maxZoom: 1 };
 
 /** Draw and edit the workflow in the viewport shared with the builder toolbar. */
 export function WorkflowCanvas({
@@ -194,6 +197,73 @@ export function WorkflowCanvas({
         },
       },
     });
+  // Deleting a dragged node unmounts its drag handler before the final position change.
+  // Drop the whole gesture so Undo restores only positions saved in the document.
+  if (moving.size > 0 && boxes.filter((box) => moving.has(box.id)).length !== moving.size) {
+    setMoving(new Map());
+  }
+  // Fit a loaded graph once. A first insertion opens the inspector and changes the available area.
+  const [fitOnOpen] = useState(() => layout?.viewport === undefined && boxes.length > 0);
+  const inspectedId = editing.inspectorOpen ? selected?.id : undefined;
+  const canvasWidth = useStore((state) => state.width);
+  const canvasHeight = useStore((state) => state.height);
+  const minZoom = useStore((state) => state.minZoom);
+  // Opening the inspector takes space from the canvas. Reveal a clipped step once without
+  // moving the document or following the person's subsequent pans and drags.
+  const reveal = useEffectEvent((id: WorkflowNodeId) => {
+    const box = boxes.find((node) => node.id === id);
+    const canvas = root.current;
+    if (
+      canvas === null ||
+      canvas.querySelector(".react-flow__node.dragging") !== null ||
+      box?.width === undefined ||
+      box.height === undefined
+    )
+      return;
+    const { x, y, zoom } = flow.getViewport();
+    const left = box.position.x * zoom + x;
+    const top = box.position.y * zoom + y;
+    const right = left + box.width * zoom;
+    const bottom = top + box.height * zoom;
+    const origin = canvas.getBoundingClientRect();
+    let overlapsPanel = false;
+    let topSpace = GRID;
+    let bottomSpace = GRID;
+    for (const panel of canvas.querySelectorAll(".react-flow__panel")) {
+      const rect = panel.getBoundingClientRect();
+      // A clipped step may move across the canvas when centered. Reserve both edges then.
+      if (
+        rect.right > origin.left + left &&
+        rect.left < origin.left + right &&
+        rect.bottom + GRID > origin.top + top &&
+        rect.top - GRID < origin.top + bottom
+      )
+        overlapsPanel = true;
+      if (panel.classList.contains("top"))
+        topSpace = Math.max(topSpace, rect.bottom - origin.top + GRID);
+      if (panel.classList.contains("bottom"))
+        bottomSpace = Math.max(bottomSpace, origin.bottom - rect.top + GRID);
+    }
+    if (
+      !overlapsPanel &&
+      left >= GRID &&
+      top >= GRID &&
+      right <= canvasWidth - GRID &&
+      bottom <= canvasHeight - GRID
+    )
+      return;
+    const bounds = { ...box.position, width: box.width, height: box.height };
+    void flow.setViewport(
+      getViewportForBounds(bounds, canvasWidth, canvasHeight, minZoom, zoom, {
+        x: `${GRID}px`,
+        top: `${topSpace}px`,
+        bottom: `${bottomSpace}px`,
+      }),
+    );
+  });
+  useLayoutEffect(() => {
+    if (inspectedId !== undefined && canvasWidth > 0 && canvasHeight > 0) reveal(inspectedId);
+  }, [inspectedId, canvasWidth, canvasHeight]);
   const edges: CanvasLink[] = [];
   for (const edge of document.edges) {
     const { input, output } = connectionPorts(graph, edge);
@@ -417,7 +487,8 @@ export function WorkflowCanvas({
             nodeTypes={NODE_TYPES}
             edgeTypes={EDGE_TYPES}
             {...(layout?.viewport === undefined ? {} : { defaultViewport: layout.viewport })}
-            fitView={layout?.viewport === undefined && boxes.length > 0}
+            fitView={fitOnOpen}
+            fitViewOptions={FIT_OPTIONS}
             onNodesChange={onNodesChange}
             onEdgesChange={(changes) => {
               editing.updateSelection(
@@ -510,7 +581,7 @@ export function WorkflowCanvas({
             colorMode="light"
           >
             <Background gap={GRID / 2} />
-            <Controls showInteractive={false}>
+            <Controls showInteractive={false} fitViewOptions={FIT_OPTIONS}>
               <HoverLabel text="Add a note" textRole="name" side="right">
                 <ControlButton
                   type="button"
@@ -538,7 +609,7 @@ export function WorkflowCanvas({
             </Controls>
             {boxes.length > 0 && <MiniMap pannable zoomable />}
             {selected !== undefined && (
-              <Panel position="top-center">
+              <Panel position="top-center" className="meridian-workflow-selection">
                 <div className="meridian-workflow-line">
                   {!editing.isSelectionToolOnly && (
                     <>
@@ -570,14 +641,6 @@ export function WorkflowCanvas({
                       </ActionButton>
                     </>
                   )}
-                  <ActionButton
-                    tone="raised"
-                    onClick={() => {
-                      change(replaceNode(document, { ...selected, disabled: !selected.disabled }));
-                    }}
-                  >
-                    {selected.disabled ? "Enable" : "Disable"}
-                  </ActionButton>
                   {trigger?.id !== selected.id && (
                     <ActionButton
                       tone="raised"
@@ -589,18 +652,30 @@ export function WorkflowCanvas({
                     </ActionButton>
                   )}
                   {!editing.inspectorOpen && (
-                    <ActionButton
-                      tone="raised"
-                      onClick={() => {
-                        editing.setInspectorOpen(true);
-                      }}
-                    >
-                      Open inspector
-                    </ActionButton>
+                    <>
+                      <ActionButton
+                        tone="raised"
+                        onClick={() => {
+                          change(
+                            replaceNode(document, { ...selected, disabled: !selected.disabled }),
+                          );
+                        }}
+                      >
+                        {selected.disabled ? "Enable" : "Disable"}
+                      </ActionButton>
+                      <ActionButton
+                        tone="raised"
+                        onClick={() => {
+                          editing.setInspectorOpen(true);
+                        }}
+                      >
+                        Open inspector
+                      </ActionButton>
+                      <ActionButton tone="raised" onClick={editing.deleteSelection}>
+                        Delete
+                      </ActionButton>
+                    </>
                   )}
-                  <ActionButton tone="raised" onClick={editing.deleteSelection}>
-                    Delete
-                  </ActionButton>
                 </div>
               </Panel>
             )}

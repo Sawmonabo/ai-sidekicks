@@ -194,6 +194,7 @@ export function isToolOnly(graph: WorkflowGraphCheckInput, id: WorkflowNodeId): 
 const ISSUE_WORDS: Partial<Record<WorkflowDefinitionFinding["rule"], string>> = {
   nameTaken: "Another workflow already has this name.",
   triggerMissing: "Pick a trigger.",
+  emptyDocument: "Add a step after the trigger.",
   orphan: "Connect this node to the workflow.",
   cycle: "This connection would create a cycle.",
   nodeNameDuplicate: "Give each node a different name.",

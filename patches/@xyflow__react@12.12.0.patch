@@ -1,30 +1,270 @@
 diff --git a/dist/esm/index.js b/dist/esm/index.js
-index 422889fc98ea26cf4c4b45d6d7b84479550f4728..eedf467af2da514a5f1c50491b1ada853b90154c 100644
+index 422889fc98ea26cf4c4b45d6d7b84479550f4728..235a4e3c4431bec71644a623fd8a8fe9dd4ed9b5 100644
 --- a/dist/esm/index.js
 +++ b/dist/esm/index.js
-@@ -1284,9 +1284,7 @@ function useResizeHandler(domNode) {
+@@ -470,16 +470,17 @@ keyCode = null, options = { target: defaultDoc, actInsideInputWithModifier: true
+             };
+             target?.addEventListener('keydown', downHandler);
+             target?.addEventListener('keyup', upHandler);
+-            window.addEventListener('blur', resetHandler);
+-            window.addEventListener('contextmenu', resetHandler);
++            const view = target?.defaultView ?? target?.ownerDocument?.defaultView ?? target;
++            view?.addEventListener('blur', resetHandler);
++            view?.addEventListener('contextmenu', resetHandler);
+             return () => {
+                 target?.removeEventListener('keydown', downHandler);
+                 target?.removeEventListener('keyup', upHandler);
+-                window.removeEventListener('blur', resetHandler);
+-                window.removeEventListener('contextmenu', resetHandler);
++                view?.removeEventListener('blur', resetHandler);
++                view?.removeEventListener('contextmenu', resetHandler);
+             };
+         }
+-    }, [keyCode, setKeyPressed]);
++    }, [keyCode, setKeyPressed, options?.target]);
+     return keyPressed;
+ }
+ // utils
+@@ -1236,7 +1237,7 @@ function useReactFlow() {
+ }
+
+ const selected = (item) => item.selected;
+-const win$1 = typeof window !== 'undefined' ? window : undefined;
++const ownerWindow = (state) => state.domNode?.ownerDocument.defaultView;
+ /**
+  * Hook for handling global key events.
+  *
+@@ -1245,8 +1246,9 @@ const win$1 = typeof window !== 'undefined' ? window : undefined;
+ function useGlobalKeyHandler({ deleteKeyCode, multiSelectionKeyCode, }) {
+     const store = useStoreApi();
+     const { deleteElements } = useReactFlow();
+-    const deleteKeyPressed = useKeyPress(deleteKeyCode, { actInsideInputWithModifier: false });
+-    const multiSelectionKeyPressed = useKeyPress(multiSelectionKeyCode, { target: win$1 });
++    const view = useStore(ownerWindow);
++    const deleteKeyPressed = useKeyPress(deleteKeyCode, { target: view?.document, actInsideInputWithModifier: false });
++    const multiSelectionKeyPressed = useKeyPress(multiSelectionKeyCode, { target: view });
+     useEffect(() => {
+         if (deleteKeyPressed) {
+             const { edges, nodes } = store.getState();
+@@ -1279,14 +1281,13 @@ function useResizeHandler(domNode) {
+         };
+         if (domNode.current) {
+             updateDimensions();
+-            window.addEventListener('resize', updateDimensions);
+-            const resizeObserver = new ResizeObserver(() => updateDimensions());
++            const view = domNode.current.ownerDocument.defaultView;
++            view.addEventListener('resize', updateDimensions);
++            const resizeObserver = new view.ResizeObserver(() => updateDimensions());
              resizeObserver.observe(domNode.current);
              return () => {
-                 window.removeEventListener('resize', updateDimensions);
+-                window.removeEventListener('resize', updateDimensions);
 -                if (resizeObserver && domNode.current) {
 -                    resizeObserver.unobserve(domNode.current);
 -                }
++                view.removeEventListener('resize', updateDimensions);
 +                resizeObserver.disconnect();
              };
          }
      }, []);
+@@ -1309,7 +1310,8 @@ function ZoomPane({ onPaneContextMenu, zoomOnScroll = true, zoomOnPinch = true,
+     const store = useStoreApi();
+     const zoomPane = useRef(null);
+     const { userSelectionActive, lib, connectionInProgress } = useStore(selector$i, shallow);
+-    const zoomActivationKeyPressed = useKeyPress(zoomActivationKeyCode);
++    const view = useStore(ownerWindow);
++    const zoomActivationKeyPressed = useKeyPress(zoomActivationKeyCode, { target: view?.document });
+     const panZoom = useRef();
+     useResizeHandler(zoomPane);
+     const onTransformChange = useCallback((transform) => {
+@@ -2108,12 +2110,12 @@ function NodesSelection({ onSelectionContextMenu, noPanClassName, disableKeyboar
+             } }) }));
+ }
+
+-const win = typeof window !== 'undefined' ? window : undefined;
+ const selector$d = (s) => {
+     return { nodesSelectionActive: s.nodesSelectionActive, userSelectionActive: s.userSelectionActive };
+ };
+ function FlowRendererComponent({ children, onPaneClick, onPaneMouseEnter, onPaneMouseMove, onPaneMouseLeave, onPaneContextMenu, onPaneScroll, paneClickDistance, deleteKeyCode, selectionKeyCode, selectionOnDrag, selectionMode, onSelectionStart, onSelectionEnd, multiSelectionKeyCode, panActivationKeyCode, zoomActivationKeyCode, elementsSelectable, zoomOnScroll, zoomOnPinch, panOnScroll: _panOnScroll, panOnScrollSpeed, panOnScrollMode, zoomOnDoubleClick, panOnDrag: _panOnDrag, autoPanOnSelection, defaultViewport, translateExtent, minZoom, maxZoom, preventScrolling, onSelectionContextMenu, noWheelClassName, noPanClassName, disableKeyboardA11y, onViewportChange, isControlledViewport, }) {
+     const { nodesSelectionActive, userSelectionActive } = useStore(selector$d, shallow);
++    const win = useStore(ownerWindow);
+     const selectionKeyPressed = useKeyPress(selectionKeyCode, { target: win });
+     const panActivationKeyPressed = useKeyPress(panActivationKeyCode, { target: win });
+     const panOnDrag = panActivationKeyPressed || _panOnDrag;
+@@ -2146,11 +2148,10 @@ function useVisibleNodeIds(onlyRenderVisible) {
+ const selector$b = (s) => s.updateNodeInternals;
+ function useResizeObserver() {
+     const updateNodeInternals = useStore(selector$b);
+-    const [resizeObserver] = useState(() => {
+-        if (typeof ResizeObserver === 'undefined') {
+-            return null;
+-        }
+-        return new ResizeObserver((entries) => {
++    const view = useStore(ownerWindow);
++    const resizeObserver = useMemo(() => {
++        if (!view?.ResizeObserver) return null;
++        return new view.ResizeObserver((entries) => {
+             const updates = new Map();
+             entries.forEach((entry) => {
+                 const id = entry.target.getAttribute('data-id');
+@@ -2162,7 +2163,7 @@ function useResizeObserver() {
+             });
+             updateNodeInternals(updates);
+         });
+-    });
++    }, [view, updateNodeInternals]);
+     useEffect(() => {
+         return () => {
+             resizeObserver?.disconnect();
+@@ -2193,7 +2194,7 @@ function useNodeObserver({ node, nodeType, hasDimensions, resizeObserver, }) {
+             resizeObserver?.observe(nodeRef.current);
+             observedNode.current = nodeRef.current;
+         }
+-    }, [isInitialized, node.hidden]);
++    }, [isInitialized, node.hidden, resizeObserver]);
+     useEffect(() => {
+         return () => {
+             if (observedNode.current) {
+@@ -2201,7 +2202,7 @@ function useNodeObserver({ node, nodeType, hasDimensions, resizeObserver, }) {
+                 observedNode.current = null;
+             }
+         };
+-    }, []);
++    }, [resizeObserver]);
+     useEffect(() => {
+         if (nodeRef.current) {
+             /*
 diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
-index 422889fc98ea26cf4c4b45d6d7b84479550f4728..eedf467af2da514a5f1c50491b1ada853b90154c 100644
+index 422889fc98ea26cf4c4b45d6d7b84479550f4728..235a4e3c4431bec71644a623fd8a8fe9dd4ed9b5 100644
 --- a/dist/esm/index.mjs
 +++ b/dist/esm/index.mjs
-@@ -1284,9 +1284,7 @@ function useResizeHandler(domNode) {
+@@ -470,16 +470,17 @@ keyCode = null, options = { target: defaultDoc, actInsideInputWithModifier: true
+             };
+             target?.addEventListener('keydown', downHandler);
+             target?.addEventListener('keyup', upHandler);
+-            window.addEventListener('blur', resetHandler);
+-            window.addEventListener('contextmenu', resetHandler);
++            const view = target?.defaultView ?? target?.ownerDocument?.defaultView ?? target;
++            view?.addEventListener('blur', resetHandler);
++            view?.addEventListener('contextmenu', resetHandler);
+             return () => {
+                 target?.removeEventListener('keydown', downHandler);
+                 target?.removeEventListener('keyup', upHandler);
+-                window.removeEventListener('blur', resetHandler);
+-                window.removeEventListener('contextmenu', resetHandler);
++                view?.removeEventListener('blur', resetHandler);
++                view?.removeEventListener('contextmenu', resetHandler);
+             };
+         }
+-    }, [keyCode, setKeyPressed]);
++    }, [keyCode, setKeyPressed, options?.target]);
+     return keyPressed;
+ }
+ // utils
+@@ -1236,7 +1237,7 @@ function useReactFlow() {
+ }
+
+ const selected = (item) => item.selected;
+-const win$1 = typeof window !== 'undefined' ? window : undefined;
++const ownerWindow = (state) => state.domNode?.ownerDocument.defaultView;
+ /**
+  * Hook for handling global key events.
+  *
+@@ -1245,8 +1246,9 @@ const win$1 = typeof window !== 'undefined' ? window : undefined;
+ function useGlobalKeyHandler({ deleteKeyCode, multiSelectionKeyCode, }) {
+     const store = useStoreApi();
+     const { deleteElements } = useReactFlow();
+-    const deleteKeyPressed = useKeyPress(deleteKeyCode, { actInsideInputWithModifier: false });
+-    const multiSelectionKeyPressed = useKeyPress(multiSelectionKeyCode, { target: win$1 });
++    const view = useStore(ownerWindow);
++    const deleteKeyPressed = useKeyPress(deleteKeyCode, { target: view?.document, actInsideInputWithModifier: false });
++    const multiSelectionKeyPressed = useKeyPress(multiSelectionKeyCode, { target: view });
+     useEffect(() => {
+         if (deleteKeyPressed) {
+             const { edges, nodes } = store.getState();
+@@ -1279,14 +1281,13 @@ function useResizeHandler(domNode) {
+         };
+         if (domNode.current) {
+             updateDimensions();
+-            window.addEventListener('resize', updateDimensions);
+-            const resizeObserver = new ResizeObserver(() => updateDimensions());
++            const view = domNode.current.ownerDocument.defaultView;
++            view.addEventListener('resize', updateDimensions);
++            const resizeObserver = new view.ResizeObserver(() => updateDimensions());
              resizeObserver.observe(domNode.current);
              return () => {
-                 window.removeEventListener('resize', updateDimensions);
+-                window.removeEventListener('resize', updateDimensions);
 -                if (resizeObserver && domNode.current) {
 -                    resizeObserver.unobserve(domNode.current);
 -                }
++                view.removeEventListener('resize', updateDimensions);
 +                resizeObserver.disconnect();
              };
          }
      }, []);
+@@ -1309,7 +1310,8 @@ function ZoomPane({ onPaneContextMenu, zoomOnScroll = true, zoomOnPinch = true,
+     const store = useStoreApi();
+     const zoomPane = useRef(null);
+     const { userSelectionActive, lib, connectionInProgress } = useStore(selector$i, shallow);
+-    const zoomActivationKeyPressed = useKeyPress(zoomActivationKeyCode);
++    const view = useStore(ownerWindow);
++    const zoomActivationKeyPressed = useKeyPress(zoomActivationKeyCode, { target: view?.document });
+     const panZoom = useRef();
+     useResizeHandler(zoomPane);
+     const onTransformChange = useCallback((transform) => {
+@@ -2108,12 +2110,12 @@ function NodesSelection({ onSelectionContextMenu, noPanClassName, disableKeyboar
+             } }) }));
+ }
+
+-const win = typeof window !== 'undefined' ? window : undefined;
+ const selector$d = (s) => {
+     return { nodesSelectionActive: s.nodesSelectionActive, userSelectionActive: s.userSelectionActive };
+ };
+ function FlowRendererComponent({ children, onPaneClick, onPaneMouseEnter, onPaneMouseMove, onPaneMouseLeave, onPaneContextMenu, onPaneScroll, paneClickDistance, deleteKeyCode, selectionKeyCode, selectionOnDrag, selectionMode, onSelectionStart, onSelectionEnd, multiSelectionKeyCode, panActivationKeyCode, zoomActivationKeyCode, elementsSelectable, zoomOnScroll, zoomOnPinch, panOnScroll: _panOnScroll, panOnScrollSpeed, panOnScrollMode, zoomOnDoubleClick, panOnDrag: _panOnDrag, autoPanOnSelection, defaultViewport, translateExtent, minZoom, maxZoom, preventScrolling, onSelectionContextMenu, noWheelClassName, noPanClassName, disableKeyboardA11y, onViewportChange, isControlledViewport, }) {
+     const { nodesSelectionActive, userSelectionActive } = useStore(selector$d, shallow);
++    const win = useStore(ownerWindow);
+     const selectionKeyPressed = useKeyPress(selectionKeyCode, { target: win });
+     const panActivationKeyPressed = useKeyPress(panActivationKeyCode, { target: win });
+     const panOnDrag = panActivationKeyPressed || _panOnDrag;
+@@ -2146,11 +2148,10 @@ function useVisibleNodeIds(onlyRenderVisible) {
+ const selector$b = (s) => s.updateNodeInternals;
+ function useResizeObserver() {
+     const updateNodeInternals = useStore(selector$b);
+-    const [resizeObserver] = useState(() => {
+-        if (typeof ResizeObserver === 'undefined') {
+-            return null;
+-        }
+-        return new ResizeObserver((entries) => {
++    const view = useStore(ownerWindow);
++    const resizeObserver = useMemo(() => {
++        if (!view?.ResizeObserver) return null;
++        return new view.ResizeObserver((entries) => {
+             const updates = new Map();
+             entries.forEach((entry) => {
+                 const id = entry.target.getAttribute('data-id');
+@@ -2162,7 +2163,7 @@ function useResizeObserver() {
+             });
+             updateNodeInternals(updates);
+         });
+-    });
++    }, [view, updateNodeInternals]);
+     useEffect(() => {
+         return () => {
+             resizeObserver?.disconnect();
+@@ -2193,7 +2194,7 @@ function useNodeObserver({ node, nodeType, hasDimensions, resizeObserver, }) {
+             resizeObserver?.observe(nodeRef.current);
+             observedNode.current = nodeRef.current;
+         }
+-    }, [isInitialized, node.hidden]);
++    }, [isInitialized, node.hidden, resizeObserver]);
+     useEffect(() => {
+         return () => {
+             if (observedNode.current) {
+@@ -2201,7 +2202,7 @@ function useNodeObserver({ node, nodeType, hasDimensions, resizeObserver, }) {
+                 observedNode.current = null;
+             }
+         };
+-    }, []);
++    }, [resizeObserver]);
+     useEffect(() => {
+         if (nodeRef.current) {
+             /*

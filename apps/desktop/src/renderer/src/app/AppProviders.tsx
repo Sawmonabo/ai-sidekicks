@@ -8,15 +8,13 @@
 // owner on one name, a colliding projector claim), and the console document's unhandled errors are
 // recorded from then on, before any bridge resolves.
 
-import { useState } from "react";
-
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import { windowDiagnosticCapture } from "#renderer/lib/diagnostic-capture/capture.js";
 import { routeWindowTripwiresToDiagnosticCapture } from "#renderer/lib/diagnostic-capture/tripwire-route.js";
 import { ForwardingClock } from "#renderer/lib/forwarding-clock.js";
-import { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
+import type { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
 import { type WindowOpener } from "#renderer/services/window/open-windows.js";
 import { commandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { entityProjectorRegistry } from "#renderer/registries/entity-projectors/registry.js";
@@ -55,6 +53,7 @@ export interface AppProvidersProps {
   readonly composition?: BridgeComposition;
   /** How the console document opens a window a person sees. */
   readonly openWindow: WindowOpener;
+  readonly frames: OpenWindowFrames;
 }
 
 /**
@@ -62,8 +61,7 @@ export interface AppProvidersProps {
  * the open windows, since the console document the stack mounts in never paints.
  */
 export function AppProviders(props: AppProvidersProps): React.JSX.Element {
-  const { openWindow } = props;
-  const [frames] = useState(() => new OpenWindowFrames());
+  const { openWindow, frames } = props;
   const openWindows = useOpenWindows(openWindow, frames);
   return (
     <PlatformBridgeProvider

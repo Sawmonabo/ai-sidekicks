@@ -208,6 +208,13 @@
   --xy-minimap-node-background-color: var(--meridian-edge-strong);
   --xy-attribution-background-color: var(--meridian-surface);
 }
+.meridian-workflow-drawing .meridian-workflow-selection {
+  inline-size: max-content;
+  max-inline-size: calc(100% - 2 * var(--meridian-space-4));
+}
+.meridian-workflow-selection .meridian-workflow-line {
+  justify-content: center;
+}
 .meridian-workflow-drawing :is(.react-flow__controls, .react-flow__minimap) {
   overflow: hidden;
   background: var(--meridian-surface-raised);
@@ -329,6 +336,9 @@
   border: 1px solid var(--meridian-edge-strong);
   border-radius: 50%;
   background: var(--meridian-surface-raised);
+}
+.meridian-workflow-node .react-flow__handle.target:not(.connectablestart, .connectionindicator) {
+  visibility: hidden;
 }
 .meridian-workflow-node .react-flow__handle[data-tool="true"] {
   border-radius: 0;

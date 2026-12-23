@@ -5,18 +5,18 @@ export interface RepositoryChoices {
   readonly hasFailed: boolean;
 }
 
-/** Projects usable as a run's repository, from the window's shared list. */
+/** Projects usable as a run's repository. Pass a control ID when the form supplies its own label. */
 export function RepositoryField(props: {
   readonly choices: RepositoryChoices;
   readonly value: string;
   readonly onChange: (value: string) => void;
-  readonly label?: string;
+  readonly controlId?: string;
 }): React.JSX.Element {
   const { options, isReading, hasFailed } = props.choices;
-  return (
-    <label>
-      {props.label ?? "Repository"}
+  const field = (
+    <>
       <select
+        id={props.controlId}
         value={props.value}
         disabled={isReading}
         onChange={(event) => {
@@ -36,6 +36,7 @@ export function RepositoryField(props: {
         ))}
       </select>
       {hasFailed && <small role="alert">Couldn’t load projects</small>}
-    </label>
+    </>
   );
+  return props.controlId === undefined ? <label>Repository{field}</label> : field;
 }

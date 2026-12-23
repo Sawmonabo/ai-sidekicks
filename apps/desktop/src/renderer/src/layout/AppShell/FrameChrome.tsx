@@ -123,7 +123,7 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
           <main className="meridian-frame__screen" ref={screenScrollbarRef}>
             {/* A focus move within the session row keeps every conversation mounted. */}
             <ErrorBoundary
-              key={isViewRoute(props.route) ? "views" : formatRoute(props.route)}
+              subjectKey={isViewRoute(props.route) ? "views" : formatRoute(props.route)}
               regionName={screenNameFor(props.route)}
               clock={clock}
             >

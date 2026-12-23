@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import {
   isWorkflowConditionMet,
@@ -156,6 +156,7 @@ function Parameter({
   readonly value: unknown;
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
+  const controlId = useId();
   const [fixed, setFixed] = useState<unknown>();
   const focusExpression = useRef(false);
   const [source, setSource] = useState<{ raw: string; parsed: unknown }>();
@@ -201,7 +202,7 @@ function Parameter({
       );
     if (field.type === "project")
       return (
-        <RepositoryParameter label={field.label} inspection={inspection} value={text} set={set} />
+        <RepositoryParameter controlId={controlId} inspection={inspection} value={text} set={set} />
       );
     if (field.type === "boolean")
       return (
@@ -328,7 +329,11 @@ function Parameter({
       }}
     >
       <div className="meridian-workflow-line">
-        <span>{heading}</span>
+        {field.type === "project" && !expression ? (
+          <label htmlFor={controlId}>{heading}</label>
+        ) : (
+          <span>{heading}</span>
+        )}
         {!literal && (
           <ActionButton
             disabled={!canUseExpression}
@@ -355,14 +360,14 @@ function Parameter({
 
 function RepositoryParameter(props: {
   readonly inspection: Inspection;
-  readonly label: string;
+  readonly controlId: string;
   readonly value: string;
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
   const choices = useRepositoryChoices(props.inspection.location.sources.bridge);
   return (
     <RepositoryField
-      label={props.label}
+      controlId={props.controlId}
       choices={choices}
       value={props.value}
       onChange={(next) => {

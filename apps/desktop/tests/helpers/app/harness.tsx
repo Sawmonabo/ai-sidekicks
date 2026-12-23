@@ -7,6 +7,7 @@ import { act, render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { onTestFinished } from "vitest";
 
+import { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
 import { AppProviders } from "#renderer/app/AppProviders.js";
 import { createFixtureComposition } from "#renderer/app/fixture/composition.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
@@ -86,7 +87,13 @@ export async function renderAppSettled(
     frames.removeAll();
   });
   grantNoIdleTimeWithoutIdleCallbacks();
-  await renderSettled(<AppProviders composition={composition} openWindow={frames.open} />);
+  await renderSettled(
+    <AppProviders
+      composition={composition}
+      openWindow={frames.open}
+      frames={new OpenWindowFrames()}
+    />,
+  );
   return frames.windowNamed(FIXTURE_WINDOW_ID);
 }
 

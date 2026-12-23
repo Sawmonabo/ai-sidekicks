@@ -1,8 +1,120 @@
 diff --git a/dist/esm/index.js b/dist/esm/index.js
-index 200b772..889f1a2 100644
+index 200b77265eca746bb1b712e41a9a92ab58f57c6d..fc73247de7e74a81d48dafcb135fe4914d15e4fe 100644
 --- a/dist/esm/index.js
 +++ b/dist/esm/index.js
-@@ -2966,9 +2966,9 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
+@@ -2135,7 +2135,11 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+     let lastPos = { x: null, y: null };
+     let autoPanId = 0;
+     let dragItems = new Map();
+-    let autoPanStarted = false;
++    let autoPanSession;
++    function stopAutoPan() {
++        autoPanSession = undefined;
++        cancelAnimationFrame(autoPanId);
++    }
+     let mousePosition = { x: 0, y: 0 };
+     let containerBounds = null;
+     let dragStarted = false;
+@@ -2220,25 +2224,26 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+                 }
+             }
+         }
+-        async function autoPan() {
++        async function autoPan(session) {
+             if (!containerBounds) {
+                 return;
+             }
+             const { transform, panBy, autoPanSpeed, autoPanOnNodeDrag } = getStoreItems();
+             if (!autoPanOnNodeDrag) {
+-                autoPanStarted = false;
+-                cancelAnimationFrame(autoPanId);
++                stopAutoPan();
+                 return;
+             }
+             const [xMovement, yMovement] = calcAutoPan(mousePosition, containerBounds, autoPanSpeed);
+             if (xMovement !== 0 || yMovement !== 0) {
+                 lastPos.x = (lastPos.x ?? 0) - xMovement / transform[2];
+                 lastPos.y = (lastPos.y ?? 0) - yMovement / transform[2];
+-                if (await panBy({ x: xMovement, y: yMovement })) {
++                if (await panBy({ x: xMovement, y: yMovement }) && session === autoPanSession) {
+                     updateNodes(lastPos);
+                 }
+             }
+-            autoPanId = requestAnimationFrame(autoPan);
++            if (session === autoPanSession) {
++                autoPanId = requestAnimationFrame(() => autoPan(session));
++            }
+         }
+         function startDrag(event) {
+             const { nodeLookup, multiSelectionActive, nodesDraggable, transform, snapGrid, snapToGrid, selectNodesOnDrag, onNodeDragStart, onSelectionDragStart, unselectNodesAndEdges, } = getStoreItems();
+@@ -2273,6 +2278,11 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+             .on('start', (event) => {
+             const { domNode, nodeDragThreshold, transform, snapGrid, snapToGrid } = getStoreItems();
+             containerBounds = domNode?.getBoundingClientRect() || null;
++            if (event.active) {
++                abortDrag = true;
++                stopAutoPan();
++                return;
++            }
+             abortDrag = false;
+             nodePositionsChanged = false;
+             dragEvent = event.sourceEvent;
+@@ -2293,11 +2303,12 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+                 abortDrag = true;
+             }
+             if (abortDrag) {
++                stopAutoPan();
+                 return;
+             }
+-            if (!autoPanStarted && autoPanOnNodeDrag && dragStarted) {
+-                autoPanStarted = true;
+-                autoPan();
++            if (!autoPanSession && autoPanOnNodeDrag && dragStarted) {
++                autoPanSession = Symbol();
++                autoPan(autoPanSession);
+             }
+             if (!dragStarted) {
+                 // Calculate distance in client coordinates for consistent drag threshold behavior across zoom levels
+@@ -2316,15 +2327,11 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+             }
+         })
+             .on('end', (event) => {
+-            if (!dragStarted || abortDrag) {
+-                if (abortDrag && dragItems.size > 0) {
+-                    getStoreItems().updateNodePositions(dragItems, false);
+-                }
++            if (!dragStarted) {
+                 return;
+             }
+-            autoPanStarted = false;
++            stopAutoPan();
+             dragStarted = false;
+-            cancelAnimationFrame(autoPanId);
+             if (dragItems.size > 0) {
+                 const { nodeLookup, updateNodePositions, onNodeDragStop, onSelectionDragStop } = getStoreItems();
+                 if (nodePositionsChanged) {
+@@ -2339,7 +2346,9 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+                         dragging: false,
+                     });
+                     onDragStop?.(event.sourceEvent, dragItems, currentNode, currentNodes);
+-                    onNodeDragStop?.(event.sourceEvent, currentNode, currentNodes);
++                    if (currentNode) {
++                        onNodeDragStop?.(event.sourceEvent, currentNode, currentNodes);
++                    }
+                     if (!nodeId) {
+                         onSelectionDragStop?.(event.sourceEvent, currentNodes);
+                     }
+@@ -2356,6 +2365,9 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+         d3Selection.call(d3DragInstance);
+     }
+     function destroy() {
++        abortDrag = true;
++        dragStarted = false;
++        stopAutoPan();
+         d3Selection?.on('.drag', null);
+     }
+     return {
+@@ -2966,16 +2978,17 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
      /*
       * Cache the pane extent and refresh it from a ResizeObserver. Otherwise d3-zoom falls back to its
       * defaultExtent, which reads clientWidth/clientHeight and forces a synchronous layout while panning
@@ -15,7 +127,17 @@ index 200b772..889f1a2 100644
       */
      let cachedExtent = [
          [0, 0],
-@@ -3013,7 +3013,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
+         [bbox.width, bbox.height],
+     ];
+-    const extentResizeObserver = typeof ResizeObserver !== 'undefined'
+-        ? new ResizeObserver((entries) => {
++    const Observer = domNode.ownerDocument.defaultView?.ResizeObserver;
++    const extentResizeObserver = Observer
++        ? new Observer((entries) => {
+             const entry = entries[0];
+             if (entry) {
+                 cachedExtent = [
+@@ -3013,7 +3026,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
      // public functions
      function update({ noWheelClassName, noPanClassName, onPaneContextMenu, userSelectionActive, panOnScroll, panOnDrag, panOnScrollMode, panOnScrollSpeed, preventScrolling, zoomOnPinch, zoomOnScroll, zoomOnDoubleClick, panActivationKeyPressed = false, zoomActivationKeyPressed, lib, onTransformChange, connectionInProgress, paneClickDistance, selectionOnDrag, }) {
          if (userSelectionActive && !zoomPanValues.isZoomingOrPanning) {
@@ -24,7 +146,7 @@ index 200b772..889f1a2 100644
          }
          const isPanOnScroll = panOnScroll && !zoomActivationKeyPressed && !userSelectionActive;
          d3ZoomInstance.clickDistance(selectionOnDrag ? Infinity : !isNumeric(paneClickDistance) || paneClickDistance < 0 ? 0 : paneClickDistance);
-@@ -3091,6 +3091,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
+@@ -3091,6 +3104,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
      }
      function destroy() {
          d3ZoomInstance.on('zoom', null);
@@ -33,10 +155,122 @@ index 200b772..889f1a2 100644
      async function setViewportConstrained(viewport, extent, translateExtent) {
          const nextTransform = viewportToTransform(viewport);
 diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
-index 200b772..889f1a2 100644
+index 200b77265eca746bb1b712e41a9a92ab58f57c6d..fc73247de7e74a81d48dafcb135fe4914d15e4fe 100644
 --- a/dist/esm/index.mjs
 +++ b/dist/esm/index.mjs
-@@ -2966,9 +2966,9 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
+@@ -2135,7 +2135,11 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+     let lastPos = { x: null, y: null };
+     let autoPanId = 0;
+     let dragItems = new Map();
+-    let autoPanStarted = false;
++    let autoPanSession;
++    function stopAutoPan() {
++        autoPanSession = undefined;
++        cancelAnimationFrame(autoPanId);
++    }
+     let mousePosition = { x: 0, y: 0 };
+     let containerBounds = null;
+     let dragStarted = false;
+@@ -2220,25 +2224,26 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+                 }
+             }
+         }
+-        async function autoPan() {
++        async function autoPan(session) {
+             if (!containerBounds) {
+                 return;
+             }
+             const { transform, panBy, autoPanSpeed, autoPanOnNodeDrag } = getStoreItems();
+             if (!autoPanOnNodeDrag) {
+-                autoPanStarted = false;
+-                cancelAnimationFrame(autoPanId);
++                stopAutoPan();
+                 return;
+             }
+             const [xMovement, yMovement] = calcAutoPan(mousePosition, containerBounds, autoPanSpeed);
+             if (xMovement !== 0 || yMovement !== 0) {
+                 lastPos.x = (lastPos.x ?? 0) - xMovement / transform[2];
+                 lastPos.y = (lastPos.y ?? 0) - yMovement / transform[2];
+-                if (await panBy({ x: xMovement, y: yMovement })) {
++                if (await panBy({ x: xMovement, y: yMovement }) && session === autoPanSession) {
+                     updateNodes(lastPos);
+                 }
+             }
+-            autoPanId = requestAnimationFrame(autoPan);
++            if (session === autoPanSession) {
++                autoPanId = requestAnimationFrame(() => autoPan(session));
++            }
+         }
+         function startDrag(event) {
+             const { nodeLookup, multiSelectionActive, nodesDraggable, transform, snapGrid, snapToGrid, selectNodesOnDrag, onNodeDragStart, onSelectionDragStart, unselectNodesAndEdges, } = getStoreItems();
+@@ -2273,6 +2278,11 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+             .on('start', (event) => {
+             const { domNode, nodeDragThreshold, transform, snapGrid, snapToGrid } = getStoreItems();
+             containerBounds = domNode?.getBoundingClientRect() || null;
++            if (event.active) {
++                abortDrag = true;
++                stopAutoPan();
++                return;
++            }
+             abortDrag = false;
+             nodePositionsChanged = false;
+             dragEvent = event.sourceEvent;
+@@ -2293,11 +2303,12 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+                 abortDrag = true;
+             }
+             if (abortDrag) {
++                stopAutoPan();
+                 return;
+             }
+-            if (!autoPanStarted && autoPanOnNodeDrag && dragStarted) {
+-                autoPanStarted = true;
+-                autoPan();
++            if (!autoPanSession && autoPanOnNodeDrag && dragStarted) {
++                autoPanSession = Symbol();
++                autoPan(autoPanSession);
+             }
+             if (!dragStarted) {
+                 // Calculate distance in client coordinates for consistent drag threshold behavior across zoom levels
+@@ -2316,15 +2327,11 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+             }
+         })
+             .on('end', (event) => {
+-            if (!dragStarted || abortDrag) {
+-                if (abortDrag && dragItems.size > 0) {
+-                    getStoreItems().updateNodePositions(dragItems, false);
+-                }
++            if (!dragStarted) {
+                 return;
+             }
+-            autoPanStarted = false;
++            stopAutoPan();
+             dragStarted = false;
+-            cancelAnimationFrame(autoPanId);
+             if (dragItems.size > 0) {
+                 const { nodeLookup, updateNodePositions, onNodeDragStop, onSelectionDragStop } = getStoreItems();
+                 if (nodePositionsChanged) {
+@@ -2339,7 +2346,9 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+                         dragging: false,
+                     });
+                     onDragStop?.(event.sourceEvent, dragItems, currentNode, currentNodes);
+-                    onNodeDragStop?.(event.sourceEvent, currentNode, currentNodes);
++                    if (currentNode) {
++                        onNodeDragStop?.(event.sourceEvent, currentNode, currentNodes);
++                    }
+                     if (!nodeId) {
+                         onSelectionDragStop?.(event.sourceEvent, currentNodes);
+                     }
+@@ -2356,6 +2365,9 @@ function XYDrag({ onNodeMouseDown, getStoreItems, onDragStart, onDrag, onDragSto
+         d3Selection.call(d3DragInstance);
+     }
+     function destroy() {
++        abortDrag = true;
++        dragStarted = false;
++        stopAutoPan();
+         d3Selection?.on('.drag', null);
+     }
+     return {
+@@ -2966,16 +2978,17 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
      /*
       * Cache the pane extent and refresh it from a ResizeObserver. Otherwise d3-zoom falls back to its
       * defaultExtent, which reads clientWidth/clientHeight and forces a synchronous layout while panning
@@ -49,7 +283,17 @@ index 200b772..889f1a2 100644
       */
      let cachedExtent = [
          [0, 0],
-@@ -3013,7 +3013,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
+         [bbox.width, bbox.height],
+     ];
+-    const extentResizeObserver = typeof ResizeObserver !== 'undefined'
+-        ? new ResizeObserver((entries) => {
++    const Observer = domNode.ownerDocument.defaultView?.ResizeObserver;
++    const extentResizeObserver = Observer
++        ? new Observer((entries) => {
+             const entry = entries[0];
+             if (entry) {
+                 cachedExtent = [
+@@ -3013,7 +3026,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
      // public functions
      function update({ noWheelClassName, noPanClassName, onPaneContextMenu, userSelectionActive, panOnScroll, panOnDrag, panOnScrollMode, panOnScrollSpeed, preventScrolling, zoomOnPinch, zoomOnScroll, zoomOnDoubleClick, panActivationKeyPressed = false, zoomActivationKeyPressed, lib, onTransformChange, connectionInProgress, paneClickDistance, selectionOnDrag, }) {
          if (userSelectionActive && !zoomPanValues.isZoomingOrPanning) {
@@ -58,7 +302,7 @@ index 200b772..889f1a2 100644
          }
          const isPanOnScroll = panOnScroll && !zoomActivationKeyPressed && !userSelectionActive;
          d3ZoomInstance.clickDistance(selectionOnDrag ? Infinity : !isNumeric(paneClickDistance) || paneClickDistance < 0 ? 0 : paneClickDistance);
-@@ -3091,6 +3091,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
+@@ -3091,6 +3104,7 @@ function XYPanZoom({ domNode, minZoom, maxZoom, translateExtent, viewport, onPan
      }
      function destroy() {
          d3ZoomInstance.on('zoom', null);

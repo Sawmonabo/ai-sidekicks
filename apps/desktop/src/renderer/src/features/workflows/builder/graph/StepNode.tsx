@@ -67,6 +67,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       ];
     if (
       param.type === "collection" ||
+      param.type === "project" ||
       param.sensitive === true ||
       param.type === "secret" ||
       typeof value !== "string" ||
@@ -75,6 +76,14 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       return [];
     return [value.split("\n")[0]];
   })[0];
+  const detail = data.packagesNotLocked ? PACKAGES_NOT_LOCKED : summary;
+  const kindName = kind?.displayName ?? nodeKindWords(node.kind);
+  const [subtitle, remainingKind] = [detail, kindName].filter(
+    (line, index, lines) =>
+      line !== undefined && line !== "" && line !== node.name && lines.indexOf(line) === index,
+  );
+  const state = data.pinned ? "Pinned" : (view?.stateWords ?? remainingKind);
+  const flags = [data.stale && "Stale", node.disabled && "Disabled"].filter(Boolean).join(" · ");
   return (
     <div
       className="meridian-workflow-node"
@@ -120,22 +129,20 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
         )}
         {view?.outputCount !== undefined && <ItemCount count={view.outputCount} />}
       </div>
-      <small>
-        {data.packagesNotLocked
-          ? PACKAGES_NOT_LOCKED
-          : (summary ?? kind?.displayName ?? nodeKindWords(node.kind))}
-      </small>
-      <small>
-        {data.pinned ? "Pinned" : (view?.stateWords ?? kind?.displayName)}
-        {view?.attemptWords !== undefined && (
-          <>
-            {" · "}
-            <FigureSentence parts={view.attemptWords} />
-          </>
-        )}
-        {data.stale ? " · Stale" : ""}
-        {node.disabled ? " · Disabled" : ""}
-      </small>
+      {subtitle !== undefined && <small>{subtitle}</small>}
+      {(state !== undefined || flags !== "") && (
+        <small>
+          {state}
+          {view?.attemptWords !== undefined && (
+            <>
+              {" · "}
+              <FigureSentence parts={view.attemptWords} />
+            </>
+          )}
+          {state !== undefined && flags !== "" ? " · " : ""}
+          {flags}
+        </small>
+      )}
       {view?.errorLine !== undefined && (
         <small>
           <FigureSentence parts={view.errorLine} />
@@ -163,6 +170,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
                 key={handle.id}
                 id={handle.id}
                 type={input ? "target" : "source"}
+                isConnectableStart={!input || handles.category !== "trigger"}
                 position={position}
                 title={handle.label}
                 data-tool={tool}
