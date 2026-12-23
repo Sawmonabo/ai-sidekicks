@@ -83,7 +83,7 @@ impl Fixture {
     ) -> (McpServerConnection, TestServer) {
         let start = address_digest.map_or_else(
             || McpConnectionStart::stdio(None, None),
-            |digest| McpConnectionStart::http(None, Some(digest)),
+            |digest| McpConnectionStart::http(None).at_address(digest),
         );
         let (opened, server) = start_test_server(
             self.client

@@ -144,21 +144,27 @@ impl McpClient {
                 _copy: None,
             });
         }
-        let copy = if matches!(reach, McpServerReach::Stdio { .. }) {
-            Some(
-                self.resource_copies
-                    .acquire(McpBindingKey::of(binding))
-                    .await,
-            )
-        } else {
-            None
+        let opening = async {
+            let copy = if matches!(reach, McpServerReach::Stdio { .. }) {
+                Some(
+                    self.resource_copies
+                        .acquire(McpBindingKey::of(binding))
+                        .await,
+                )
+            } else {
+                None
+            };
+            let scope = self.connection_scope(session_id, binding.server_name().clone());
+            let connection = McpServerConnection::reach(scope, reach, spawner, None).await?;
+            Ok(ResourceConnection {
+                connection: Arc::new(connection),
+                shared: false,
+                _copy: copy,
+            })
         };
-        let scope = self.connection_scope(session_id, binding.server_name().clone());
-        let connection = McpServerConnection::reach(scope, reach, spawner, None).await?;
-        Ok(ResourceConnection {
-            connection: Arc::new(connection),
-            shared: false,
-            _copy: copy,
-        })
+        self.stopping
+            .run_until_cancelled(opening)
+            .await
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted))?
     }
 }

@@ -4,6 +4,7 @@
 //! resource's content, as Codex reads it on that conversation with `mcpServer/resource/read`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -20,7 +21,8 @@ use sidekicks_provider::driver::mcp_server::resources::{
 use super::config::server_entry::{
     ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER, CWD_MEMBER,
     ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
-    URL_MEMBER, read_stdio_variable_names,
+    STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER, URL_MEMBER, read_stdio_variable_names,
+    startup_timeout_seconds,
 };
 use super::sandbox_wrap::server_variable_names;
 use super::sign_in::CodexServerEntryReader;
@@ -230,6 +232,13 @@ pub(super) fn effective_reach(
             .unwrap_or_default())
     };
     let distribution = guest.map(|guest| guest.place.clone());
+    let startup_timeout = startup_timeout_seconds(
+        entry
+            .get(STARTUP_TIMEOUT_SEC_MEMBER)
+            .and_then(Value::as_f64),
+        entry.get(STARTUP_TIMEOUT_MS_MEMBER).and_then(Value::as_f64),
+    )
+    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
     let rules = if distribution.is_some() {
         PathRules::Posix
     } else {
@@ -262,6 +271,7 @@ pub(super) fn effective_reach(
             },
         );
         return Ok(McpServerReach::Stdio {
+            startup_timeout,
             sandbox_profiles: Vec::new(),
             distribution,
             program: program.to_owned(),
@@ -299,6 +309,7 @@ pub(super) fn effective_reach(
         headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
     }
     Ok(McpServerReach::Address {
+        startup_timeout,
         distribution,
         address,
         headers: headers.into_iter().collect(),

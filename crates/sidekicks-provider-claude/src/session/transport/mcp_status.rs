@@ -209,6 +209,7 @@ impl ClaudeMcpServerStatusConfig {
             None => BTreeMap::new(),
         };
         Some(McpServerReach::Address {
+            startup_timeout: None,
             distribution,
             address: McpServerAddress::new(self.url.as_deref()?)?,
             headers: headers.into_iter().collect(),

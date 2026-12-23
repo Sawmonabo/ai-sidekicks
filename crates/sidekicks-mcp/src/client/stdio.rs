@@ -23,6 +23,7 @@ use process_wrap::tokio::ChildWrapper;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::ProcessExit;
@@ -55,8 +56,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::client::connection::{
-    DEFAULT_STARTUP_TIMEOUT, McpConnectionError, McpConnectionScope, McpConnectionStart,
-    McpServerConnection, end_failed_start,
+    McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
 };
 use crate::client::raw_copy::{RawLineTee, RawReplyCopy};
 
@@ -146,7 +146,7 @@ impl McpServerSandbox {
             process: StdioProcess::observed(
                 child.ends,
                 Some(child.error),
-                scope,
+                &scope.server_name,
                 scrubber,
                 child.exit,
             ),
@@ -162,11 +162,11 @@ impl ServerPipes {
     async fn native(
         spawner: &Spawner,
         server: McpStdioServer,
-        scope: &McpConnectionScope,
+        server_name: McpServerName,
         scrubber: StreamScrubber,
-    ) -> Result<Self, McpConnectionError> {
+    ) -> io::Result<Self> {
         let daemon_pid = std::process::id();
-        let mut child = spawner
+        spawner
             .run(move || {
                 let program = find_server_program(&server)?;
                 let mut command = Command::new(program);
@@ -180,28 +180,24 @@ impl ServerPipes {
                 if let Some(working_folder) = &server.working_folder {
                     command.current_dir(working_folder);
                 }
-                wrap_group_child_command(command, daemon_pid).spawn()
+                let mut child = wrap_group_child_command(command, daemon_pid).spawn()?;
+                let output = child.inner_mut().stdout().take();
+                let input = child.inner_mut().stdin().take();
+                let error = child.inner_mut().stderr().take();
+                // A canceled caller drops the spawner's reply. Install the group reaper first.
+                let process = StdioProcess::supervise(child, error, &server_name, scrubber);
+                let (Some(output), Some(input)) = (output, input) else {
+                    return Err(io::Error::other(
+                        "the tool server's standard streams were not piped",
+                    ));
+                };
+                Ok(Self {
+                    input: Box::new(input),
+                    output: Box::new(output),
+                    process,
+                })
             })
-            .await
-            .and_then(|spawned| spawned)
-            .map_err(McpConnectionError::Start)?;
-        let streams = (
-            child.inner_mut().stdout().take(),
-            child.inner_mut().stdin().take(),
-            child.inner_mut().stderr().take(),
-        );
-        let process = StdioProcess::supervise(child, streams.2, scope, scrubber);
-        let (Some(output), Some(input)) = (streams.0, streams.1) else {
-            drop(process);
-            return Err(McpConnectionError::Start(io::Error::other(
-                "the tool server's standard streams were not piped",
-            )));
-        };
-        Ok(Self {
-            input: Box::new(input),
-            output: Box::new(output),
-            process,
-        })
+            .await?
     }
 
     async fn send_server(&mut self, server: McpStdioServer) -> io::Result<()> {
@@ -283,7 +279,7 @@ impl McpServerConnection {
     /// opens a connection over its standard streams, its output teed into the raw copy. Fails when
     /// the environment cannot be built, the process cannot start (`NotFound` for a program no
     /// search finds), or the server does not complete its start in time or its first tools read;
-    /// past the spawn, the error carries the process's exit.
+    /// past the spawn, the error carries the process's exit if it arrived before the deadline.
     pub(crate) async fn start_stdio(
         spawner: &Spawner,
         server: McpStdioServer,
@@ -322,22 +318,13 @@ impl McpServerConnection {
             ..server
         };
         let pipes = if let Some(sandbox) = scope.sandbox.take() {
-            let timeout = server.startup_timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
-            let deadline = tokio::time::Instant::now() + timeout;
-            let mut pipes = tokio::time::timeout_at(
-                deadline,
-                sandbox.start(spawner, &scope, scrubber, sandbox_profiles),
-            )
-            .await
-            .map_err(|_elapsed| McpConnectionError::StartupTimedOut { timeout })?
-            .map_err(McpConnectionError::Start)?;
-            let handshake = tokio::time::timeout_at(deadline, pipes.send_server(server)).await;
-            if let Err(error) = handshake
-                .map_err(|_elapsed| McpConnectionError::StartupTimedOut { timeout })
-                .and_then(|result| result.map_err(McpConnectionError::Start))
-            {
+            let mut pipes = start
+                .launch(sandbox.start(spawner, &scope, scrubber, sandbox_profiles))
+                .await?;
+            if let Err(error) = start.launch(pipes.send_server(server)).await {
                 drop((pipes.input, pipes.output));
-                return Err(end_failed_start(error, Some(pipes.process)).await);
+                start.hold(pipes.process);
+                return Err(start.end_failed_start(error).await);
             }
             pipes
         } else if let Some((place, _)) = scope.distribution.as_ref() {
@@ -354,13 +341,13 @@ impl McpServerConnection {
                 working_folder,
                 files: Vec::new(),
             };
-            let child = wsl::launch(spawner, place, command, None)
-                .await
-                .map_err(McpConnectionError::Start)?;
+            let child = start
+                .launch(wsl::launch(spawner, place, command, None))
+                .await?;
             let process = StdioProcess::observed(
                 child.ends,
                 Some(child.error),
-                &scope,
+                &scope.server_name,
                 scrubber,
                 async move { child.exit.await.map_err(io::Error::other)? },
             );
@@ -370,7 +357,14 @@ impl McpServerConnection {
                 process,
             }
         } else {
-            ServerPipes::native(spawner, server, &scope, scrubber).await?
+            start
+                .launch(ServerPipes::native(
+                    spawner,
+                    server,
+                    scope.server_name.clone(),
+                    scrubber,
+                ))
+                .await?
         };
         start.hold(pipes.process);
         let raw = RawReplyCopy::default();
@@ -393,18 +387,18 @@ impl McpServerConnection {
 
 impl StdioProcess {
     /// Waits on `child` in a task of its own, reading `error_output` into the service log under
-    /// `scope`'s server name and into the tail its end carries.
+    /// `server_name` and into the tail its end carries.
     pub(super) fn supervise(
         child: Box<dyn ChildWrapper>,
         error_output: Option<tokio::process::ChildStderr>,
-        scope: &McpConnectionScope,
+        server_name: &McpServerName,
         scrubber: StreamScrubber,
     ) -> Self {
         let (ends, asked) = ChildEnds::new();
         Self::observed(
             Arc::new(ends),
             error_output,
-            scope,
+            server_name,
             scrubber,
             supervise_child(child, asked),
         )
@@ -413,7 +407,7 @@ impl StdioProcess {
     fn observed(
         ends: Arc<ChildEnds>,
         error_output: Option<impl AsyncRead + Unpin + Send + 'static>,
-        scope: &McpConnectionScope,
+        server_name: &McpServerName,
         scrubber: StreamScrubber,
         exit: impl Future<Output = io::Result<sidekicks_platforms::ChildExit>> + Send + 'static,
     ) -> Self {
@@ -421,7 +415,7 @@ impl StdioProcess {
         let reader = error_output.map(|error_output| {
             tokio::spawn(read_error_output(
                 error_output,
-                scope.server_name.as_str().to_owned(),
+                server_name.as_str().to_owned(),
                 Arc::clone(&tail),
                 scrubber,
             ))
@@ -460,10 +454,10 @@ impl StdioProcess {
         }
     }
 
-    /// Kills the process's group and waits for its end.
-    pub(super) async fn kill(&self) -> ProcessEnd {
+    /// Ask for a group kill immediately, even if no time remains to wait for the exit.
+    pub(super) fn kill(&self) -> impl Future<Output = ProcessEnd> + '_ {
         self.ends.ask(ChildEnd::Kill);
-        self.end().await
+        self.end()
     }
 
     /// Ends a process whose input was just closed: 2 s for it to end, then `SIGTERM` to its group
@@ -674,8 +668,12 @@ mod tests {
             .stdout()
             .take()
             .expect("the output is piped");
-        let process =
-            StdioProcess::supervise(child, None, &scope, super::RunRedaction::new(&[]).stream());
+        let process = StdioProcess::supervise(
+            child,
+            None,
+            &scope.server_name,
+            super::RunRedaction::new(&[]).stream(),
+        );
         let (opened, _server) = start_test_server(
             scope,
             Box::new(|method, _params| match method {

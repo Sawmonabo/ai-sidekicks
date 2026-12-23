@@ -55,6 +55,8 @@ pub(super) struct PageCursors {
 /// How long a request may wait for its answer.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RequestWait {
+    /// The connection's single startup deadline bounds the whole listing.
+    Startup,
     /// An ordinary request: 60 s.
     Ordinary,
     /// A tool call: the connection's idle window, which progress on the call starts again and an
@@ -156,6 +158,7 @@ impl PageCursors {
 impl ServerRequests {
     fn request_options(wait: RequestWait) -> PeerRequestOptions {
         match wait {
+            RequestWait::Startup => PeerRequestOptions::no_options(),
             RequestWait::Ordinary => PeerRequestOptions::with_timeout(ORDINARY_REQUEST_TIMEOUT),
             RequestWait::ToolCall | RequestWait::HeldResult => {
                 PeerRequestOptions::no_options().with_max_total_timeout(TOOL_CALL_MAX_TOTAL_TIMEOUT)
@@ -195,7 +198,9 @@ impl ServerRequests {
                     }
                 }
             }
-            RequestWait::Ordinary | RequestWait::HeldResult => handle.await_response().await,
+            RequestWait::Startup | RequestWait::Ordinary | RequestWait::HeldResult => {
+                handle.await_response().await
+            }
         };
         pending.is_answered = true;
         Ok(read(&pending.id, answered))

@@ -26,7 +26,7 @@ use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::client::connection::{McpConnectionError, McpServerConnection};
+use crate::client::connection::{McpConnectionError, McpConnectionStart, McpServerConnection};
 use crate::client::http::{
     AuthorizationResult, DEFAULT_MAX_SSE_EVENT_SIZE, McpRequestAuthorizer, NoAuthorization,
     RefusalAnswer,
@@ -65,10 +65,9 @@ async fn an_event_past_the_bound_ends_the_stream_without_a_resume() {
 
     let connection = McpServerConnection::connect_http(
         &address,
-        Some(&test_digest(&address)),
         HashMap::new(),
         authorizer,
-        None,
+        McpConnectionStart::http(None).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await
@@ -98,10 +97,9 @@ async fn a_cut_before_any_event_id_leaves_the_standalone_stream_resuming() {
 
     let connection = McpServerConnection::connect_http(
         &address,
-        Some(&test_digest(&address)),
         HashMap::new(),
         Arc::new(NoAuthorization),
-        None,
+        McpConnectionStart::http(None).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await
@@ -151,10 +149,9 @@ async fn a_refused_request_is_sent_once_more_at_most(
 
     let opened = McpServerConnection::connect_http(
         &address,
-        Some(&test_digest(&address)),
         HashMap::new(),
         Arc::clone(&authorizer) as Arc<dyn McpRequestAuthorizer>,
-        None,
+        McpConnectionStart::http(None).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await;
@@ -212,10 +209,9 @@ async fn a_server_entry_setting_a_header_the_transport_sets_is_refused(#[case] n
 
     let opened = McpServerConnection::connect_http(
         &address,
-        Some(&test_digest(&address)),
         headers,
         Arc::new(NoAuthorization),
-        None,
+        McpConnectionStart::http(None).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await;

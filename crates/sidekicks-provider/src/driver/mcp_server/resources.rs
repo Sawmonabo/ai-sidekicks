@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -103,6 +104,8 @@ pub struct McpServerLaunch {
 pub enum McpServerReach {
     /// A program the daemon starts and talks to over its standard input and output.
     Stdio {
+        /// The provider's configured budget for launch, initialization and discovery.
+        startup_timeout: Option<Duration>,
         /// Personal sandbox profiles the driver applies at launch, in inheritance order.
         sandbox_profiles: Vec<Value>,
         /// The distribution that owns the child's paths and process group, if any.
@@ -120,6 +123,8 @@ pub enum McpServerReach {
     },
     /// A server at an address.
     Address {
+        /// The provider's configured budget for connection, initialization and discovery.
+        startup_timeout: Option<Duration>,
         /// The distribution whose loopback this address refers to, if any.
         distribution: Option<WslPlace>,
         /// The address.

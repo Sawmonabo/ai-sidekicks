@@ -134,6 +134,7 @@ impl ClaudeDriver {
         let reach = match compose_sent_entry(declared, &environment, Some(project)) {
             SentEntry::Sent(ClaudeToolServerEntry::Stdio { command, args, env }) => {
                 McpServerReach::Stdio {
+                    startup_timeout: None,
                     sandbox_profiles: Vec::new(),
                     distribution: guest.map(|guest| guest.place.clone()),
                     program: command,
@@ -145,6 +146,7 @@ impl ClaudeDriver {
             }
             SentEntry::Sent(ClaudeToolServerEntry::Http { url, headers }) => {
                 McpServerReach::Address {
+                    startup_timeout: None,
                     distribution: guest.map(|guest| guest.place.clone()),
                     address: McpServerAddress::new(&url).ok_or_else(|| {
                         unreachable("is declared at an address that does not read")

@@ -60,7 +60,6 @@ use crate::client::connection::{
     McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
 };
 use crate::client::raw_copy::RawReplyCopy;
-use crate::sign_in::address_digest::ServerAddressDigest;
 
 /// The bound rmcp's own HTTP client holds an SSE event to when the transport passes none, rmcp's
 /// `DEFAULT_MAX_SSE_EVENT_SIZE`, which it does not export.
@@ -202,18 +201,15 @@ struct BoundedEventBytes {
 }
 
 impl McpServerConnection {
-    /// Opens a connection to the server at `address`, whose keyed digest `digest`, where given, is
-    /// its endpoint, a connection given none making no task-augmented call, over the client's one
-    /// HTTP client, sending `headers` with every request and the headers `authorizer` makes for
-    /// each, its start held to `startup_timeout` or the 30 s default. Refused when `headers` names
+    /// Opens a connection at `address` within the remainder of `start`'s deadline, sending
+    /// `headers` and those `authorizer` makes for every request. Refused when `headers` names
     /// `Accept`, `Mcp-Session-Id` or `Last-Event-Id`, which the transport sets itself; fails when
     /// the server does not complete its start in time.
-    pub(crate) async fn connect_http(
+    pub(super) async fn connect_http(
         address: &McpServerAddress,
-        digest: Option<&ServerAddressDigest>,
         headers: HashMap<HeaderName, HeaderValue>,
         authorizer: Arc<dyn McpRequestAuthorizer>,
-        startup_timeout: Option<Duration>,
+        start: McpConnectionStart,
         scope: McpConnectionScope,
     ) -> Result<Self, McpConnectionError> {
         if let Some(name) = headers.keys().find(|name| {
@@ -225,7 +221,6 @@ impl McpServerConnection {
                 name: name.as_str().to_owned(),
             });
         }
-        let start = McpConnectionStart::http(startup_timeout, digest);
         let raw = RawReplyCopy::default();
         let client = McpHttpClient {
             distribution: scope.distribution.clone(),

@@ -341,13 +341,18 @@ impl ConfiguredServer {
         scope.binding = Some(self.server.binding.clone());
         scope.changed = Some(Arc::clone(&self.changed));
         scope.retired = Some(Arc::clone(&self.retired));
-        let opened = McpServerConnection::reach(
+        let opening = McpServerConnection::reach(
             scope,
             self.server.reach.clone(),
             &self.services.spawner,
             Some(&self.services.sign_ins),
-        )
-        .await;
+        );
+        let opened = tokio::select! {
+            biased;
+            () = client.stopping.cancelled() => return Err(closed()),
+            () = self.standing.closed() => return Err(closed()),
+            result = opening => result,
+        };
         let connection = match opened {
             Ok(connection) => Arc::new(connection),
             Err(error) => {

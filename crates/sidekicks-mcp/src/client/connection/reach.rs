@@ -17,7 +17,7 @@ use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_std::output_tail::NO_OUTPUT;
 
-use super::{McpConnectionError, McpConnectionScope, McpServerConnection};
+use super::{McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection};
 use crate::client::http::{McpRequestAuthorizer, NoAuthorization};
 use crate::client::stdio::{McpServerBaseEnvironment, McpStdioServer};
 use crate::sign_in::service::SignInService;
@@ -32,6 +32,7 @@ impl McpServerConnection {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         match reach {
             McpServerReach::Stdio {
+                startup_timeout,
                 sandbox_profiles,
                 distribution,
                 program,
@@ -50,7 +51,7 @@ impl McpServerConnection {
                     arguments,
                     environment: server_environment,
                     working_folder,
-                    startup_timeout: None,
+                    startup_timeout,
                 };
                 let connection = Self::start_stdio(
                     spawner,
@@ -64,27 +65,28 @@ impl McpServerConnection {
                 Ok(connection)
             }
             McpServerReach::Address {
+                startup_timeout,
                 distribution,
                 address,
                 headers,
             } => {
                 scope.distribution = distribution.map(|place| (place, spawner.clone()));
                 let headers = read_headers(headers)?;
-                let (digest, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
+                let start = McpConnectionStart::http(startup_timeout);
+                let (start, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
                     Some(sign_ins) => {
-                        let (digest, authorizer) = sign_ins
-                            .connection_authorizer(
+                        let (digest, authorizer) = start
+                            .wait_for(sign_ins.connection_authorizer(
                                 &address,
                                 headers.contains_key(&reqwest::header::AUTHORIZATION),
-                            )
-                            .await?;
-                        (Some(digest), authorizer)
+                            ))
+                            .await??;
+                        (start.at_address(&digest), authorizer)
                     }
-                    None => (None, Arc::new(NoAuthorization)),
+                    None => (start, Arc::new(NoAuthorization)),
                 };
                 let connection =
-                    Self::connect_http(&address, digest.as_ref(), headers, authorizer, None, scope)
-                        .await?;
+                    Self::connect_http(&address, headers, authorizer, start, scope).await?;
                 Ok(connection)
             }
         }
@@ -109,15 +111,10 @@ fn start_error(
     } else {
         (&error, NO_OUTPUT)
     };
-    let failure = match cause {
-        McpConnectionError::Start(error) => error.to_string(),
-        McpConnectionError::StartupTimedOut { .. } => cause.to_string(),
-        McpConnectionError::ProcessFailedStart { .. }
-        | McpConnectionError::Initialize(_)
-        | McpConnectionError::Tools(_)
-        | McpConnectionError::ReservedHeader { .. }
-        | McpConnectionError::Environment(_) => return Box::new(error),
+    let McpConnectionError::Start(launch) = cause else {
+        return Box::new(error);
     };
+    let failure = launch.to_string();
     let detail = sanitize_failure_reason(
         if tail == NO_OUTPUT { &failure } else { tail },
         PROVIDER_FAILURE_DETAIL_MAX_LEN,

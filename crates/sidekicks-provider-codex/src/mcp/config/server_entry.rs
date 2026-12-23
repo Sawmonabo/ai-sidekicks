@@ -248,6 +248,14 @@ pub(crate) fn sets_other_members(entry: &Value) -> bool {
         .is_some_and(|members| members.keys().any(|member| member != ENTRY_SWITCH_MEMBER))
 }
 
+/// Codex takes the seconds setting first, including when both units are present.
+pub(crate) fn startup_timeout_seconds(
+    seconds: Option<f64>,
+    milliseconds: Option<f64>,
+) -> Option<f64> {
+    seconds.or_else(|| milliseconds.map(|value| value / 1000.0))
+}
+
 /// The redacted declaration of `entry`; `None` for an entry that names no transport or does not
 /// read as a server entry.
 #[expect(
@@ -270,14 +278,9 @@ pub(crate) fn read_codex_server_entry(
             authorization_server_metadata_url: None,
             asks_offline_access_where_listed: false,
         });
-    let startup_timeout_sec = entry
-        .startup_timeout_sec
-        .or_else(|| {
-            entry
-                .startup_timeout_ms
-                .map(|milliseconds| milliseconds / 1000.0)
-        })
-        .and_then(PositiveNumber::new);
+    let startup_timeout_sec =
+        startup_timeout_seconds(entry.startup_timeout_sec, entry.startup_timeout_ms)
+            .and_then(PositiveNumber::new);
     let tool_timeout_sec = entry.tool_timeout_sec.and_then(PositiveNumber::new);
     let mut tool_defaults = McpServerToolDefaults {
         approval_mode: entry

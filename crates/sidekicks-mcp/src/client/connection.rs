@@ -68,14 +68,13 @@ const V1_TASK_STATUS_METHOD: &str = "notifications/tasks/status";
 /// The `_meta` key naming the task a 2025-11-25 server's request belongs to.
 const RELATED_TASK_META_KEY: &str = "io.modelcontextprotocol/related-task";
 
-/// How long a server may take to start when its entry names no start-up timeout (the providers'
-/// own default).
-pub(super) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a server may take to start when its entry names no start-up timeout.
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a connection to a tool server could not be opened.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpConnectionError {
-    /// The server's process could not start, or its standard streams were not piped.
+    /// The server's process or its sandbox helper did not become ready.
     #[error("the tool server's process could not start")]
     Start(#[source] io::Error),
     /// The server's entry sets a header the client sets itself.
@@ -218,19 +217,20 @@ impl McpConnectionStart {
         )
     }
 
-    /// A start at an address, from now, within `startup_timeout` or the default, whose endpoint
-    /// is the address's keyed digest `digest`, where given; a connection given none makes no
-    /// task-augmented call.
-    pub(super) fn http(
-        startup_timeout: Option<Duration>,
-        digest: Option<&ServerAddressDigest>,
-    ) -> Self {
+    /// A start at an address, from now, including the time to obtain request authorization.
+    pub(super) fn http(startup_timeout: Option<Duration>) -> Self {
         Self::new(
             startup_timeout,
             crate::client::requests::HTTP_TOOL_CALL_IDLE_TIMEOUT,
             None,
-            digest.map(McpServerEndpoint::at_address),
+            None,
         )
+    }
+
+    /// Only connections with a stable address digest can make task-augmented HTTP calls.
+    pub(super) fn at_address(mut self, digest: &ServerAddressDigest) -> Self {
+        self.endpoint = Some(McpServerEndpoint::at_address(digest));
+        self
     }
 
     fn new(
@@ -242,7 +242,8 @@ impl McpConnectionStart {
         let startup_timeout = startup_timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
         Self {
             startup_timeout,
-            startup_deadline: Instant::now() + startup_timeout,
+            // Tokio handles durations beyond the platform's representable clock range.
+            startup_deadline: tokio::time::sleep(startup_timeout).deadline(),
             tool_call_idle_timeout,
             process,
             endpoint,
@@ -252,6 +253,49 @@ impl McpConnectionStart {
     /// Holds `process` for the connection's life.
     pub(super) fn hold(&mut self, process: StdioProcess) {
         self.process = Some(process);
+    }
+
+    /// Every phase spends the same budget, even across multiple pages of discovery.
+    async fn wait_for<T>(&self, work: impl Future<Output = T>) -> Result<T, McpConnectionError> {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(self.startup_deadline) => {
+                Err(McpConnectionError::StartupTimedOut { timeout: self.startup_timeout })
+            }
+            result = work => Ok(result),
+        }
+    }
+
+    /// A timeout before the helper hands over its pipes is a launch failure.
+    pub(super) async fn launch<T>(
+        &self,
+        work: impl Future<Output = io::Result<T>>,
+    ) -> Result<T, McpConnectionError> {
+        self.wait_for(work)
+            .await
+            .unwrap_or_else(|error| Err(io::Error::new(io::ErrorKind::TimedOut, error)))
+            .map_err(McpConnectionError::Start)
+    }
+
+    /// Ask the supervisor to kill the process. Only wait for diagnostics within the budget.
+    pub(super) async fn end_failed_start(self, error: McpConnectionError) -> McpConnectionError {
+        let Some(process) = &self.process else {
+            return error;
+        };
+        match self.wait_for(process.kill()).await {
+            Ok(Ok(exit)) => McpConnectionError::ProcessFailedStart {
+                cause: Box::new(error),
+                exit: Box::new(exit),
+            },
+            Ok(Err(wait_error)) => {
+                tracing::warn!(
+                    error = &*wait_error as &(dyn std::error::Error + 'static),
+                    "a tool server's process that failed its start could not be waited for"
+                );
+                error
+            }
+            Err(_deadline) => error,
+        }
     }
 }
 
@@ -265,8 +309,8 @@ impl McpServerConnection {
     }
 
     /// Opens a connection over `transport`, whose replies already feed `raw`, as `start` says.
-    /// Fails when the server does not complete its start within its start-up timeout or its first
-    /// tools read; a stdio server's process is then ended and its exit carried by the error.
+    /// Fails when startup or the first tools read fails. A stdio server's process is then
+    /// killed and its exit included if it arrives before the deadline.
     pub(super) async fn open<T>(
         transport: T,
         raw: RawReplyCopy,
@@ -276,13 +320,6 @@ impl McpServerConnection {
     where
         T: rmcp::transport::Transport<RoleClient> + 'static,
     {
-        let McpConnectionStart {
-            startup_timeout,
-            startup_deadline,
-            tool_call_idle_timeout,
-            process,
-            endpoint,
-        } = start;
         let tool_revision = Arc::new(AtomicU64::new(1));
         let calls = Arc::new(CallsInFlight::default());
         let activity = Arc::new(ToolCallActivity::new());
@@ -308,16 +345,13 @@ impl McpServerConnection {
                 legacy_version: Some(ProtocolVersion::V_2025_11_25),
             },
         );
-        let started = match tokio::time::timeout_at(startup_deadline, lifecycle).await {
-            Ok(Ok(service)) => Ok(service),
-            Ok(Err(error)) => Err(McpConnectionError::Initialize(Box::new(error))),
-            Err(_elapsed) => Err(McpConnectionError::StartupTimedOut {
-                timeout: startup_timeout,
-            }),
-        };
-        let service = match started {
-            Ok(service) => service,
-            Err(error) => return Err(end_failed_start(error, process).await),
+        let service = match start.wait_for(lifecycle).await {
+            Ok(Ok(service)) => service,
+            Ok(Err(error)) => {
+                let error = McpConnectionError::Initialize(Box::new(error));
+                return Err(start.end_failed_start(error).await);
+            }
+            Err(error) => return Err(start.end_failed_start(error).await),
         };
         let initialize = raw.take_reply_to(INITIALIZE_METHOD);
         let declares_v1_tasks = initialize
@@ -344,11 +378,11 @@ impl McpServerConnection {
             requests: ServerRequests {
                 peer: service.peer().clone(),
                 raw,
-                tool_call_idle_timeout,
+                tool_call_idle_timeout: start.tool_call_idle_timeout,
                 activity,
             },
             scope,
-            endpoint,
+            endpoint: None,
             service,
             task_generation,
             can_cancel_tasks,
@@ -359,12 +393,16 @@ impl McpServerConnection {
             closing,
         };
         if task_generation == Some(McpTaskGeneration::V1)
-            && let Err(error) = connection.list_tools().await
+            && let Err(error) = start
+                .wait_for(connection.list_tools(RequestWait::Startup))
+                .await
+                .and_then(|result| result.map_err(McpConnectionError::Tools))
         {
             connection.service.cancellation_token().cancel();
-            return Err(end_failed_start(McpConnectionError::Tools(error), process).await);
+            return Err(start.end_failed_start(error).await);
         }
-        connection.process = process;
+        connection.endpoint = start.endpoint;
+        connection.process = start.process;
         Ok(connection)
     }
 
@@ -389,7 +427,7 @@ impl McpServerConnection {
     /// The latest tool hints and task support on this connection. A missing tool makes no
     /// promises. A failed listing propagates its request error and leaves the refresh due.
     pub(super) async fn tool(&self, name: &str) -> Result<(ToolMetadata, u64), McpRequestError> {
-        let listing = self.list_tools().await?;
+        let listing = self.list_tools(RequestWait::Ordinary).await?;
         Ok((
             listing.tools.get(name).copied().unwrap_or_default(),
             listing.revision,
@@ -404,6 +442,7 @@ impl McpServerConnection {
 
     async fn list_tools(
         &self,
+        wait: RequestWait,
     ) -> Result<tokio::sync::MutexGuard<'_, ToolListing>, McpRequestError> {
         let mut listing = self.tools.lock().await;
         let mut revision = self.tool_revision.load(Ordering::Acquire);
@@ -412,7 +451,7 @@ impl McpServerConnection {
         }
         let mut cursors = PageCursors::default();
         loop {
-            let tools = self.read_tools(&mut cursors, revision).await?;
+            let tools = self.read_tools(&mut cursors, revision, wait).await?;
             let current = self.tool_revision.load(Ordering::Acquire);
             if current == revision {
                 *listing = ToolListing { revision, tools };
@@ -428,15 +467,13 @@ impl McpServerConnection {
         &self,
         cursors: &mut PageCursors,
         revision: u64,
+        wait: RequestWait,
     ) -> Result<HashMap<String, ToolMetadata>, McpRequestError> {
         let mut readings = HashMap::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = cursor.map(|cursor| json!({ "cursor": cursor }));
-            let page = self
-                .requests
-                .send_raw("tools/list", params, RequestWait::Ordinary)
-                .await?;
+            let page = self.requests.send_raw("tools/list", params, wait).await?;
             let tools = page.get("tools").and_then(Value::as_array).ok_or_else(|| {
                 McpRequestError::Malformed {
                     method: "tools/list".to_owned(),
@@ -613,27 +650,4 @@ impl ClientHandler for McpClientHandler {
 fn compose_elicit_result(params: &Value, reply: &QuestionReply) -> Result<ElicitResult, ErrorData> {
     serde_json::from_value(compose_elicitation_result(params, reply))
         .map_err(|error| ErrorData::internal_error(error.to_string(), None))
-}
-
-/// `error`, with the stdio server's exit beside it once its process was ended.
-pub(super) async fn end_failed_start(
-    error: McpConnectionError,
-    process: Option<StdioProcess>,
-) -> McpConnectionError {
-    let Some(process) = process else {
-        return error;
-    };
-    match process.kill().await {
-        Ok(exit) => McpConnectionError::ProcessFailedStart {
-            cause: Box::new(error),
-            exit: Box::new(exit),
-        },
-        Err(wait_error) => {
-            tracing::warn!(
-                error = &*wait_error as &(dyn std::error::Error + 'static),
-                "a tool server's process that failed its start could not be waited for"
-            );
-            error
-        }
-    }
 }
