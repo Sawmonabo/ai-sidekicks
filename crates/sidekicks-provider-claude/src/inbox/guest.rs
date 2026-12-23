@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use futures::future::BoxFuture;
@@ -13,10 +13,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{
-    LocalSocketListener, LocalSocketListenerExt as _, Spawner, connect_socket, current_user_id,
+    LocalSocketListener, LocalSocketListenerExt as _, LocalSocketStream, Spawner, connect_socket,
+    current_user_id,
 };
 use sidekicks_std::mutex_lock::lock;
-use tokio::io::{AsyncReadExt as _, copy_bidirectional};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
 use uuid::Uuid;
 
 use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket_name};
@@ -35,6 +36,7 @@ pub(super) enum Operation {
     Accept(Uuid),
     Process,
     Connect(PathBuf),
+    WriteAnswer(PathBuf),
 }
 
 struct Registration(Uuid);
@@ -94,20 +96,26 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                 drop(listener);
                 forward(stream, connection).await
             }
-            Operation::Connect(address) => {
-                if !is_peer_socket(&address) {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                forward(stream, connect_socket(&address).await?).await
+            Operation::Connect(address) => forward(stream, peer(&address).await?).await,
+            Operation::WriteAnswer(address) => {
+                let _hold = wsl::hold_guest_request();
+                let mut sender = peer(&address).await?;
+                tokio::io::copy(&mut stream, &mut sender).await?;
+                sender.shutdown().await?;
+                stream.reply(&()).await
             }
         }
     })
 }
 
-async fn forward(
-    mut stream: WslStream,
-    mut connection: sidekicks_platforms::LocalSocketStream,
-) -> io::Result<()> {
+async fn peer(address: &Path) -> io::Result<LocalSocketStream> {
+    if !is_peer_socket(address) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    connect_socket(address).await
+}
+
+async fn forward(mut stream: WslStream, mut connection: LocalSocketStream) -> io::Result<()> {
     stream.reply(&()).await?;
     let _hold = wsl::hold_guest_request();
     copy_bidirectional(&mut stream, &mut connection).await?;

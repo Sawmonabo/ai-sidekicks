@@ -195,6 +195,7 @@ async fn the_stop_records_every_write_sent_before_it() {
             .expect("the test writes a file");
         writes
             .send(ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
+                distribution: None,
                 session_id,
                 relative_path: name.into(),
                 kind: ManagedWorkspaceWriteKind::File,

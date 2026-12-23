@@ -20,8 +20,11 @@ use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::installation::read_place_readings;
 use sidekicks_provider::wsl::Request;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::read::read_with_one_retry;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::{Notify, watch};
 use tokio_util::either::Either;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
@@ -71,9 +74,20 @@ impl Listener {
                     let place = place.clone();
                     let key = *key;
                     Box::pin(async move {
-                        let mut accepted = open(&spawner, &place, Operation::Accept(key)).await?;
-                        accepted.read_reply::<()>().await?;
-                        Ok(accepted)
+                        // A single failed peer should not tear down every other connection.
+                        read_with_one_retry(
+                            || async {
+                                let mut stream =
+                                    open(&spawner, &place, Operation::Accept(key)).await?;
+                                stream.read_reply::<()>().await?;
+                                Ok::<_, io::Error>(stream)
+                            },
+                            |error| {
+                                tracing::debug!(%error, "retrying a guest inbox accept");
+                                true
+                            },
+                        )
+                        .await
                     })
                 });
                 let result = tokio::select! {
@@ -152,16 +166,142 @@ impl ProcessSocket {
     }
 }
 
-struct Bound {
-    address: FilesystemPath,
+enum Status {
+    Opening,
+    Listening(FilesystemPath),
+    Unavailable,
+}
+
+struct Binding {
+    status: watch::Receiver<Status>,
     serving: AbortOnDropHandle<()>,
+}
+
+impl Binding {
+    fn address(&self) -> Option<FilesystemPath> {
+        if self.serving.is_finished() {
+            return None;
+        }
+        match &*self.status.borrow() {
+            Status::Listening(address) => Some(address.clone()),
+            Status::Opening | Status::Unavailable => None,
+        }
+    }
+
+    // One task owns the socket, including retries. Dropping it cancels a pending bind or
+    // accept without holding the session's close behind a distribution request.
+    fn start(
+        spawner: &Spawner,
+        owner: &Arc<ClaudeSessionInboxes>,
+        place: &WslPlace,
+        session: Option<SessionId>,
+        daemon: Option<watch::Receiver<Status>>,
+    ) -> Self {
+        let spawner = spawner.clone();
+        let place = place.clone();
+        let owner = Arc::downgrade(owner);
+        let (report, status) = watch::channel(Status::Opening);
+        let serving = AbortOnDropHandle::new(tokio::spawn(async move {
+            // The daemon must finish its sweep and be ready for receipts before the session
+            // accepts messages. A failed first attempt releases the launch immediately.
+            if let Some(mut daemon) = daemon {
+                loop {
+                    match &*daemon.borrow_and_update() {
+                        Status::Listening(_) => break,
+                        Status::Unavailable => {
+                            report.send_replace(Status::Unavailable);
+                        }
+                        Status::Opening => {}
+                    }
+                    if daemon.changed().await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let mut waits = RETRY_WAITS.into_iter();
+            loop {
+                let operation = Operation::Listen {
+                    place: place.clone(),
+                    session,
+                };
+                match request::<(Uuid, FilesystemPath)>(&spawner, &place, operation).await {
+                    Ok(((key, address), lease)) => {
+                        let Some(inboxes) = owner.upgrade() else {
+                            return;
+                        };
+                        let listener = Listener::Guest {
+                            spawner: spawner.clone(),
+                            place: place.clone(),
+                            key,
+                            lease,
+                            pending: None,
+                        };
+                        let serving = match session {
+                            Some(id) => Either::Left(inboxes.serve_session(listener, id, &address)),
+                            None => Either::Right(inboxes.serve_daemon(listener)),
+                        };
+                        drop(inboxes);
+                        report.send_replace(Status::Listening(address));
+                        let started = tokio::time::Instant::now();
+                        serving.await;
+                        if started.elapsed() >= RETRY_WAITS[0] {
+                            waits = RETRY_WAITS.into_iter();
+                        }
+                    }
+                    Err(error) => {
+                        record_inbox_failure(session, "binding a distribution inbox", &error);
+                    }
+                }
+                report.send_replace(Status::Unavailable);
+                let Some(wait) = waits.next() else {
+                    return;
+                };
+                tokio::time::sleep(wait).await;
+            }
+        }));
+        Self { status, serving }
+    }
 }
 
 #[derive(Default)]
 struct Bindings {
     sessions: HashMap<SessionId, Option<WslPlace>>,
-    listeners: HashMap<(WslPlace, Option<SessionId>), Bound>,
+    listeners: HashMap<(WslPlace, Option<SessionId>), Binding>,
+    changed: Arc<Notify>,
     observer: Option<AbortOnDropHandle<()>>,
+}
+
+impl Bindings {
+    fn listen(
+        &mut self,
+        spawner: &Spawner,
+        owner: &Arc<ClaudeSessionInboxes>,
+        place: &WslPlace,
+        session: SessionId,
+    ) -> watch::Receiver<Status> {
+        let mut start = |id, daemon| {
+            let key = (place.clone(), id);
+            if let Some(binding) = self.listeners.get(&key)
+                && !binding.serving.is_finished()
+            {
+                return binding.status.clone();
+            }
+            let binding = Binding::start(spawner, owner, place, id, daemon);
+            let status = binding.status.clone();
+            self.listeners.insert(key, binding);
+            status
+        };
+        let daemon = start(None, None);
+        start(Some(session), Some(daemon))
+    }
+
+    fn address(&self, place: &WslPlace, session: Option<SessionId>) -> Option<FilesystemPath> {
+        let daemon = self.listeners.get(&(place.clone(), None))?.address()?;
+        match session {
+            Some(id) => self.listeners.get(&(place.clone(), Some(id)))?.address(),
+            None => Some(daemon),
+        }
+    }
 }
 
 /// One set of guest listeners per driver. Session and guest ends drop their open streams.
@@ -170,7 +310,6 @@ pub(crate) struct DistributionInboxes {
     pool: Arc<DatabaseReadPool>,
     installation_changes: watch::Receiver<()>,
     bindings: Mutex<Bindings>,
-    opening: AsyncMutex<()>,
 }
 
 impl DistributionInboxes {
@@ -183,21 +322,22 @@ impl DistributionInboxes {
                 pool: Arc::clone(&services.pool),
                 installation_changes: services.ports.installation_changes.subscribe(),
                 bindings: Mutex::default(),
-                opening: AsyncMutex::default(),
             })
         })
     }
 
-    /// The distributions currently answering this session's inbox, in stable order.
-    pub(super) fn places(&self, session: &SessionId) -> Vec<WslPlace> {
-        let mut places = lock(&self.bindings)
+    /// The guest addresses currently answering this session's inbox, in stable order.
+    pub(super) fn addresses(&self, session: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
+        let state = lock(&self.bindings);
+        let mut addresses = state
             .listeners
-            .iter()
-            .filter(|((_, id), bound)| id.as_ref() == Some(session) && !bound.serving.is_finished())
-            .map(|((place, _), _)| place.clone())
+            .keys()
+            .filter(|(_, id)| id.as_ref() == Some(session))
+            .filter_map(|(place, id)| Some((place.clone(), state.address(place, *id)?)))
             .collect::<Vec<_>>();
-        places.sort_by(|left, right| left.distro.as_str().cmp(right.distro.as_str()));
-        places
+        drop(state);
+        addresses.sort_by(|(left, _), (right, _)| left.distro.as_str().cmp(right.distro.as_str()));
+        addresses
     }
 
     /// The socket path reported by the distribution that bound it.
@@ -206,10 +346,7 @@ impl DistributionInboxes {
         place: &WslPlace,
         session: Option<&SessionId>,
     ) -> Option<FilesystemPath> {
-        lock(&self.bindings)
-            .listeners
-            .get(&(place.clone(), session.copied()))
-            .map(|bound| bound.address.clone())
+        lock(&self.bindings).address(place, session.copied())
     }
 
     /// Closing the last session releases the shared listeners and observer as well.
@@ -219,6 +356,8 @@ impl DistributionInboxes {
         state.listeners.retain(|(_, id), _| *id != Some(session));
         if state.sessions.is_empty() {
             *state = Bindings::default();
+        } else {
+            state.changed.notify_one();
         }
     }
 
@@ -227,16 +366,18 @@ impl DistributionInboxes {
         *lock(&self.bindings) = Bindings::default();
     }
 
-    /// Follows running distributions while the session can receive messages.
+    /// Waits only for this session's first attempt in its own distribution. The observer
+    /// reconciles other places independently, including when the owner is native.
     pub(super) async fn bind(
         self: &Arc<Self>,
         owner: &Arc<ClaudeSessionInboxes>,
         session: SessionId,
         place: Option<&WslPlace>,
     ) {
-        {
+        let own = {
             let mut state = lock(&self.bindings);
             state.sessions.insert(session, place.cloned());
+            let changed = Arc::clone(&state.changed);
             state.observer.get_or_insert_with(|| {
                 let mut running = wsl::running_distributions(&self.spawner);
                 let mut installations = self.installation_changes.clone();
@@ -244,11 +385,12 @@ impl DistributionInboxes {
                 let owner = Arc::downgrade(owner);
                 AbortOnDropHandle::new(tokio::spawn(async move {
                     loop {
-                        let changed = tokio::select! {
+                        let update = tokio::select! {
+                            () = changed.notified() => Ok(()),
                             changed = running.changed() => changed,
                             changed = installations.changed() => changed,
                         };
-                        if changed.is_err() {
+                        if update.is_err() {
                             break;
                         }
                         let (Some(guests), Some(owner)) = (weak.upgrade(), owner.upgrade()) else {
@@ -258,24 +400,25 @@ impl DistributionInboxes {
                     }
                 }))
             });
+            state.changed.notify_one();
+            place.map(|place| state.listen(&self.spawner, owner, place, session))
+        };
+        if let Some(mut own) = own
+            && own
+                .wait_for(|status| !matches!(status, Status::Opening))
+                .await
+                .is_err()
+        {
+            tracing::debug!("the distribution closed during the session's first inbox bind");
         }
-        self.synchronize(owner).await;
     }
 
     async fn synchronize(&self, owner: &Arc<ClaudeSessionInboxes>) {
-        let _opening = self.opening.lock().await;
-        let running = wsl::running_distributions(&self.spawner).borrow().clone();
-        let sessions = {
-            let mut state = lock(&self.bindings);
-            state.listeners.retain(|(place, _), bound| {
-                running.contains(place) && !bound.serving.is_finished()
-            });
-            state.sessions.clone()
-        };
-        if running.is_empty() || sessions.is_empty() {
+        let running = wsl::running_distributions(&self.spawner);
+        if running.borrow().is_empty() {
+            lock(&self.bindings).listeners.clear();
             return;
         }
-        let mut places: HashSet<_> = sessions.values().flatten().cloned().collect();
         let readings = self
             .pool
             .read(ReadLength::Short, |reader| {
@@ -285,84 +428,53 @@ impl DistributionInboxes {
                 )?)
             })
             .await;
-        match readings {
-            Ok(readings) => {
-                for row in readings {
-                    if let Some(Place::Wsl(place)) = row.place
-                        && matches!(row.installation, ProviderInstallation::Installed { .. })
-                    {
-                        places.insert(place);
-                    }
-                }
-                lock(&self.bindings)
-                    .listeners
-                    .retain(|(place, _), _| places.contains(place));
-            }
-            Err(error) => record_inbox_failure(None, "reading distribution installations", &*error),
+        // Session and distribution membership may have changed during the database read.
+        let mut places = HashSet::new();
+        let has_readings = readings.is_ok();
+        if let Err(error) = &readings {
+            record_inbox_failure(None, "reading distribution installations", &**error);
         }
-        for place in running.into_iter().filter(|place| places.contains(place)) {
-            for session in std::iter::once(None).chain(sessions.keys().copied().map(Some)) {
-                if let Err(error) = self.listen(owner, &place, session).await {
-                    record_inbox_failure(session, "binding a distribution inbox", &error);
-                    if session.is_none() {
-                        break;
-                    }
-                }
+        for row in readings.into_iter().flatten() {
+            if let Some(Place::Wsl(place)) = row.place
+                && matches!(row.installation, ProviderInstallation::Installed { .. })
+            {
+                places.insert(place);
             }
         }
-    }
-
-    async fn listen(
-        &self,
-        owner: &Arc<ClaudeSessionInboxes>,
-        place: &WslPlace,
-        session: Option<SessionId>,
-    ) -> io::Result<()> {
-        let id = (place.clone(), session);
-        if lock(&self.bindings).listeners.contains_key(&id) {
-            return Ok(());
-        }
-        let operation = Operation::Listen {
-            place: place.clone(),
-            session,
-        };
-        let ((key, address), lease): ((Uuid, FilesystemPath), _) =
-            request(&self.spawner, place, operation).await?;
-        let listener = Listener::Guest {
-            spawner: self.spawner.clone(),
-            place: place.clone(),
-            key,
-            lease,
-            pending: None,
-        };
         let mut state = lock(&self.bindings);
-        if state.sessions.is_empty() || session.is_some_and(|id| !state.sessions.contains_key(&id))
-        {
-            return Ok(());
+        let running = running.borrow().clone();
+        places.extend(state.sessions.values().flatten().cloned());
+        state.listeners.retain(|(place, _), _| {
+            running.contains(place) && (!has_readings || places.contains(place))
+        });
+        let sessions: Vec<_> = state.sessions.keys().copied().collect();
+        for place in running.into_iter().filter(|place| places.contains(place)) {
+            for &session in &sessions {
+                state.listen(&self.spawner, owner, &place, session);
+            }
         }
-        let task = match session {
-            Some(id) => owner.serve_session(listener, id, &address),
-            None => owner.serve_daemon(listener),
-        };
-        state.listeners.insert(
-            id,
-            Bound {
-                address,
-                serving: AbortOnDropHandle::new(task),
-            },
-        );
-        Ok(())
     }
 }
 
-/// Connects to a process or peer inside a running distribution.
-pub(super) async fn connect(
+async fn connect(spawner: &Spawner, place: &WslPlace, path: &Path) -> io::Result<Connection> {
+    let ((), stream) = request(spawner, place, Operation::Connect(path.to_owned())).await?;
+    Ok(Either::Right(stream))
+}
+
+/// Waits for the guest to finish writing before dropping the stream can cancel its operation.
+pub(super) async fn write_answer(
     spawner: &Spawner,
     place: &WslPlace,
     path: &Path,
-) -> io::Result<Connection> {
-    let ((), stream) = request(spawner, place, Operation::Connect(path.to_owned())).await?;
-    Ok(Either::Right(stream))
+    answer: &[u8],
+) -> io::Result<()> {
+    tokio::time::timeout(CLAUDE_REQUEST_DEADLINE, async {
+        let mut stream = open(spawner, place, Operation::WriteAnswer(path.to_owned())).await?;
+        stream.write_all(answer).await?;
+        stream.shutdown().await?;
+        stream.read_reply().await
+    })
+    .await?
 }
 
 async fn request<T: serde::de::DeserializeOwned>(

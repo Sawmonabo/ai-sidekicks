@@ -36,6 +36,14 @@ use crate::wsl::Request;
 static CHANNELS: LazyLock<Mutex<HashMap<Uuid, Weak<LiveChannel>>>> = LazyLock::new(Mutex::default);
 static CHILDREN: LazyLock<Mutex<HashMap<Uuid, PinnedProcess>>> = LazyLock::new(Mutex::default);
 
+/// Finds a child by its launch key in this distribution. Fails after its registration ends.
+pub fn guest_child_process(key: Uuid) -> io::Result<PinnedProcess> {
+    lock(&CHILDREN)
+        .get(&key)
+        .cloned()
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
 /// A launch can bind a channel until the guest reaps that child. No pid supplied by the host
 /// is interpreted in a distribution.
 pub(crate) struct ChildRegistration(Uuid);
@@ -151,13 +159,7 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                 return Err(io::ErrorKind::NotConnected.into());
             };
             match operation {
-                Operation::Bind(key) => {
-                    let process = lock(&CHILDREN)
-                        .get(&key)
-                        .cloned()
-                        .ok_or(io::ErrorKind::NotFound)?;
-                    entry.channel.bind(process);
-                }
+                Operation::Bind(key) => entry.channel.bind(guest_child_process(key)?),
                 Operation::Send(party, request) => {
                     entry.channel.send_request(party, &request).await?
                 }

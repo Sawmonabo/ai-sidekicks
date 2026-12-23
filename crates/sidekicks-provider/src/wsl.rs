@@ -22,6 +22,7 @@ mod socket;
 mod watch;
 pub use watch::wait_for_change;
 
+pub use crate::command::channel::guest::guest_child_process;
 pub use command::{executable, inspect, read_build, run_installer};
 pub use home::{
     DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, account_guest, prepare_home,

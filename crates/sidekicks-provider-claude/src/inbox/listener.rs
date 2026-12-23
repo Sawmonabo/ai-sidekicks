@@ -33,7 +33,6 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::wsl::native_place;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, ReadHalf};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_util::either::Either;
 
 use crate::inbox::address::{fresh_process_socket, is_inbox_socket_name};
 use crate::inbox::distribution::{self, Connection, DistributionInboxes, Listener, ProcessSocket};
@@ -127,9 +126,13 @@ impl ClaudeSessionInboxes {
     /// until the session's release. A failed bind is recorded and the session runs without an
     /// inbox, as Claude Code runs where its own socket cannot be made.
     pub(crate) async fn bind(self: &Arc<Self>, session_id: SessionId, place: Option<&WslPlace>) {
+        self.bind_native(session_id).await;
         if let Some(distributions) = &self.distributions {
             distributions.bind(self, session_id, place).await;
         }
+    }
+
+    async fn bind_native(self: &Arc<Self>, session_id: SessionId) {
         if lock(&self.session_inboxes).contains_key(&session_id) {
             return;
         }
@@ -145,7 +148,8 @@ impl ClaudeSessionInboxes {
                 return;
             }
         };
-        let serving = self.serve_session(Listener::Native(listener), session_id, &address);
+        let serving =
+            tokio::spawn(self.serve_session(Listener::Native(listener), session_id, &address));
         lock(&self.session_inboxes).insert(session_id, serving);
     }
 
@@ -155,13 +159,13 @@ impl ClaudeSessionInboxes {
         listener: Listener,
         session_id: SessionId,
         address: &FilesystemPath,
-    ) -> JoinHandle<()> {
-        tokio::spawn(serve_session_inbox(
+    ) -> impl Future<Output = ()> + use<> {
+        serve_session_inbox(
             Arc::downgrade(self),
             session_id,
             address.as_str().to_owned(),
             listener,
-        ))
+        )
     }
 
     /// Mints the address the daemon will forward to before the process starts. A failure is
@@ -227,27 +231,27 @@ impl ClaudeSessionInboxes {
     /// Stops listening on the session's inbox, which removes its socket, for the session's close
     /// or delete.
     pub(crate) fn release(&self, session_id: SessionId) {
-        if let Some(distributions) = &self.distributions {
-            distributions.release(session_id);
-        }
         self.hosted
             .settle(session_id, None, self.session_message_readings.port());
         if let Some(serving) = lock(&self.session_inboxes).remove(&session_id) {
             serving.abort();
         }
+        if let Some(distributions) = &self.distributions {
+            distributions.release(session_id);
+        }
     }
 
     /// Stops listening on every inbox, the daemon's own included, for the driver's shutdown.
     pub(crate) fn release_all(&self) {
-        if let Some(distributions) = &self.distributions {
-            distributions.release_all();
-        }
         self.peer_replies.release_all();
         for (_, serving) in lock(&self.session_inboxes).drain() {
             serving.abort();
         }
         if let Some(serving) = self.daemon_inbox.get() {
             serving.abort();
+        }
+        if let Some(distributions) = &self.distributions {
+            distributions.release_all();
         }
     }
 
@@ -265,24 +269,24 @@ impl ClaudeSessionInboxes {
                     record_inbox_failure(None, "removing the sockets a stopped run left", &error);
                 }
                 let listener = bind_inbox(path).await?;
-                Ok::<_, io::Error>(self.serve_daemon(Listener::Native(listener)))
+                Ok::<_, io::Error>(tokio::spawn(self.serve_daemon(Listener::Native(listener))))
             })
             .await?;
         Ok(())
     }
 
     /// Every daemon inbox shares the receipt routes for messages sent across places.
-    pub(super) fn serve_daemon(&self, listener: Listener) -> JoinHandle<()> {
+    pub(super) fn serve_daemon(&self, listener: Listener) -> impl Future<Output = ()> + use<> {
         let forwarding = self
             .forwarding
             .get_or_init(|| Arc::new(ClaudeInboxForwarding::new()));
-        tokio::spawn(serve_daemon_inbox(
+        serve_daemon_inbox(
             Arc::clone(forwarding),
             Arc::clone(&self.session_message_readings),
             Arc::clone(&self.peer_replies),
             Arc::clone(&self.hosted),
             listener,
-        ))
+        )
     }
 
     // Carries one connection to the session's process, waking the session first where it sleeps;
@@ -513,6 +517,24 @@ pub(super) async fn bind_inbox(path: &Path) -> io::Result<LocalSocketListener> {
     }
 }
 
+// A native listener can retry in place. The guest's binding task must renew its lease
+// once an accept and its retry have both failed.
+async fn accept_connection(
+    listener: &mut Listener,
+    session: Option<SessionId>,
+) -> Option<Connection> {
+    loop {
+        match listener.accept().await {
+            Ok(connection) => return Some(connection),
+            Err(error) => record_inbox_failure(session, "accepting an inbox connection", &error),
+        }
+        if matches!(listener, Listener::Guest { .. }) {
+            return None;
+        }
+        tokio::time::sleep(ACCEPT_RETRY_WAIT).await;
+    }
+}
+
 // Accepts each connection to one session's inbox and carries it on its own task, until the
 // listener's task is aborted, which ends every connection with it.
 async fn serve_session_inbox(
@@ -525,18 +547,10 @@ async fn serve_session_inbox(
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let connection = match accepted {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        let step = "accepting an inbox connection";
-                        record_inbox_failure(Some(session_id), step, &error);
-                        if matches!(listener, Listener::Guest { .. }) {
-                            break;
-                        }
-                        tokio::time::sleep(ACCEPT_RETRY_WAIT).await;
-                        continue;
-                    }
+            accepted = accept_connection(&mut listener, Some(session_id)),
+                if connections.len() < MAX_CONNECTIONS => {
+                let Some(connection) = accepted else {
+                    return;
                 };
                 let Some(inboxes) = inboxes.upgrade() else {
                     return;
@@ -578,18 +592,10 @@ async fn serve_daemon_inbox(
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let connection = match accepted {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        let step = "accepting a connection to the daemon's inbox";
-                        record_inbox_failure(None, step, &error);
-                        if matches!(listener, Listener::Guest { .. }) {
-                            break;
-                        }
-                        tokio::time::sleep(ACCEPT_RETRY_WAIT).await;
-                        continue;
-                    }
+            accepted = accept_connection(&mut listener, None),
+                if connections.len() < MAX_CONNECTIONS => {
+                let Some(connection) = accepted else {
+                    return;
                 };
                 let forwarding = Arc::clone(&forwarding);
                 let readings = Arc::clone(&readings);
@@ -673,12 +679,10 @@ async fn pass_answers(
 
 // Writes one answer to the sender listening at `sender_socket`.
 async fn write_answer(route: &ClaudeReceiptRoute, answer: &[u8]) -> io::Result<()> {
-    let mut sender = match &route.guest {
-        Some((spawner, place)) => {
-            distribution::connect(spawner, place, &route.sender_socket).await?
-        }
-        None => Either::Left(connect_socket(&route.sender_socket).await?),
-    };
+    if let Some((spawner, place)) = &route.guest {
+        return distribution::write_answer(spawner, place, &route.sender_socket, answer).await;
+    }
+    let mut sender = connect_socket(&route.sender_socket).await?;
     sender.write_all(answer).await?;
     sender.shutdown().await
 }

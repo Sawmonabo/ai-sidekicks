@@ -17,8 +17,8 @@ use sidekicks_provider::port::session_directory_lookup::{DirectoryMatch, Session
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
 
 use super::{
-    ClaudePeerSendCheck, ClaudeTurnSenders, another_session, answer_goes_back, answer_peer_send,
-    own_address,
+    ClaudePeerRegistry, ClaudePeerSendCheck, ClaudeTurnSenders, another_session, answer_goes_back,
+    answer_peer_send, own_address,
 };
 use crate::hooks::pause::ClaudeHookAnswer;
 
@@ -102,6 +102,7 @@ async fn a_message_call_passes_to_a_helper_and_is_denied_to_another_session() {
             false,
             Expected::AnotherSession("builder", "builder"),
         ),
+        ("drafter", TurnMessages::None, false, Expected::Pass),
         (
             "reviewer",
             TurnMessages::None,
@@ -268,12 +269,14 @@ fn check(
     }
     ClaudePeerSendCheck {
         session_id: fixed_session_id(),
-        caller_process_id: CALLER_PROCESS_ID,
         to,
         senders,
         daemon_inbox: DAEMON_INBOX,
         agent_tree: helpers.map(|helpers| Arc::new(helpers) as Arc<dyn AgentTreeLookup>),
         directory,
-        registry_folders: async move { Ok(folders) }.boxed(),
+        registry: ClaudePeerRegistry::Native {
+            caller_process_id: CALLER_PROCESS_ID,
+            folders: async move { Ok(folders) }.boxed(),
+        },
     }
 }

@@ -164,6 +164,29 @@ impl RuleSources {
 }
 
 impl RuleFileRequest {
+    fn new(provider: ProviderId, input: &impl Serialize) -> Result<Self, DriverError> {
+        Ok(Self {
+            provider,
+            input: serde_json::to_value(input).map_err(internal)?,
+        })
+    }
+
+    /// Reads files for a running process. Fails if its server disconnected, without restarting it.
+    pub async fn send_if_running<T: serde::de::DeserializeOwned>(
+        spawner: &Spawner,
+        guest: &GuestHome,
+        provider: ProviderId,
+        input: &impl Serialize,
+    ) -> Result<T, DriverError> {
+        let request = Self::new(provider, input)?;
+        let reply: Result<Value, RuleRefusal> =
+            wsl::request_if_running(spawner, &guest.place, &request)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotConnected)))?;
+        serde_json::from_value(reply?).map_err(internal)
+    }
+
     /// Runs the driver's file operation in the distribution and decodes its result.
     /// Returns the guest's refusal or a transport error if it could not answer.
     pub async fn send<T: serde::de::DeserializeOwned>(
@@ -172,10 +195,7 @@ impl RuleFileRequest {
         provider: ProviderId,
         input: &impl Serialize,
     ) -> Result<T, DriverError> {
-        let request = RuleFileRequest {
-            provider,
-            input: serde_json::to_value(input).map_err(internal)?,
-        };
+        let request = Self::new(provider, input)?;
         let reply: Result<Value, RuleRefusal> = wsl::request(spawner, &guest.place, &request)
             .await
             .map_err(internal)?;

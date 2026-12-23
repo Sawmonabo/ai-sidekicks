@@ -8,8 +8,9 @@ use sidekicks_contracts::session::id::SessionId;
 /// The inbox addresses the daemon holds, per place, in each place's own form, so the provider's
 /// sessions there answer a message sent from them.
 pub trait SessionInboxAddresser: Send + Sync {
-    /// The distributions currently serving an inbox for this session.
-    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<WslPlace>;
+    /// Live guest addresses read together with their distribution so a disappearing listener
+    /// cannot be replaced by a guessed path.
+    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)>;
 
     /// `session_id`'s inbox in `place` (`None`: the computer's own system on macOS or Linux);
     /// answered for every place, a place the daemon's start did not list included.

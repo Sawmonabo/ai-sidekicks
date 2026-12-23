@@ -107,10 +107,12 @@ impl ClaudeRegisteredPlacesAddresser {
 }
 
 impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
-    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<WslPlace> {
+    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
         self.distributions
             .as_ref()
-            .map_or_else(Vec::new, |distributions| distributions.places(session_id))
+            .map_or_else(Vec::new, |distributions| {
+                distributions.addresses(session_id)
+            })
     }
 
     fn session_inbox_address(

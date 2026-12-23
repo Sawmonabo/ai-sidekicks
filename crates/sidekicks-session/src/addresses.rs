@@ -1,6 +1,5 @@
-//! A session's inbox addresses, one per place where a provider that messages other sessions is
-//! installed, the session's own place first. Each is derived from the session id alone, so it
-//! reads the same whether or not a process runs for the session, for the session's whole life.
+//! A session's inboxes, the session's own place first. Each address lasts across process
+//! restarts. A distribution supplies its own path while it can serve that address.
 
 use std::sync::Arc;
 
@@ -74,21 +73,27 @@ impl SessionInboxAddresses {
             let name_places = self.has_wsl_distribution
                 || matches!(own_place, Some(Place::Wsl(_)))
                 || !distributions.is_empty();
-            let address_in = |place: Option<&Place>| SessionAddress {
-                address: addresser.session_inbox_address(session_id, place),
-                place: place.cloned().filter(|_| name_places),
-            };
-            addresses.push(address_in(own_place));
-            if name_places {
-                for place in self.installed_places.iter().cloned().chain(
-                    distributions
-                        .into_iter()
-                        .map(|place| Some(Place::Wsl(place))),
-                ) {
-                    if !addresses.iter().any(|address| address.place == place) {
-                        addresses.push(address_in(place.as_ref()));
-                    }
-                }
+            let native = self.own_system.as_ref();
+            if own_place == native || self.installed_places.contains(&self.own_system) {
+                addresses.push(SessionAddress {
+                    address: addresser.session_inbox_address(session_id, native),
+                    place: native.cloned().filter(|_| name_places),
+                });
+            }
+            addresses.extend(
+                distributions
+                    .into_iter()
+                    .map(|(place, address)| SessionAddress {
+                        place: Some(Place::Wsl(place)),
+                        address,
+                    }),
+            );
+            if matches!(own_place, Some(Place::Wsl(_)))
+                && let Some(index) = addresses
+                    .iter()
+                    .position(|row| row.place.as_ref() == own_place)
+            {
+                addresses[..=index].rotate_right(1);
             }
         }
         SessionAddresses::new(addresses).expect("the address list accepts any length")

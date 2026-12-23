@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use sidekicks_platforms::Spawner;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::wsl::{guest_environment, guest_folders};
+use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileRequest};
@@ -16,10 +17,11 @@ use sidekicks_provider::driver::session_control::PurgeSessionParams;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_provider::spawned_version::parse_cli_version_report;
-use sidekicks_provider::wsl::{GuestHome, read_build};
+use sidekicks_provider::wsl::{GuestHome, guest_child_process, read_build};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::OnceCell;
+use uuid::Uuid;
 
 use super::conversation_file::read_local_outline;
 use super::purge::{ClaudePurgePlace, purge_claude_conversations};
@@ -28,13 +30,31 @@ use crate::DESCRIPTOR;
 use crate::agent_sdk::call::{AgentSdkRunError, ClaudeAgentSdkCalls};
 use crate::agent_sdk::fork::{ClaudeForkError, ClaudeForkRequest, fork_claude_conversation};
 use crate::delivery::requests::answers::read_claude_repository;
-use crate::spawn::environment::ClaudeEnvironmentSources;
+use crate::hooks::peer_send::check_registry;
+use crate::live_sessions::names_socket;
+use crate::spawn::environment::{ClaudeEnvironmentSources, claude_config_folder};
 
 /// A read or edit against the distribution's own paths. No host environment travels with it.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
     /// Resolve the project and worktree that supply settings.
     Repository(PathBuf),
+    /// Compare a send target with the daemon's inbox, following local folder links.
+    NamesSocket {
+        /// The recipient without the address scheme.
+        address: String,
+        /// The daemon's socket in this distribution.
+        socket: String,
+    },
+    /// Check a recipient against this distribution's live sessions.
+    PeerSend {
+        /// The caller's launch key in this server.
+        child: Uuid,
+        /// Accounts with a configuration folder in this distribution.
+        accounts: Vec<ProviderAccountId>,
+        /// The recipient as the hook saw it.
+        to: String,
+    },
     /// Carry deny and ask rules with their original, absolute Linux anchors.
     Deny { working: PathBuf, config: PathBuf },
     /// Read the conversation's active chain with the installed SDK.
@@ -60,6 +80,15 @@ impl Request {
         spawner: &Spawner,
         guest: &GuestHome,
     ) -> Result<T, DriverError> {
+        if matches!(self, Self::NamesSocket { .. } | Self::PeerSend { .. }) {
+            return RuleFileRequest::send_if_running(
+                spawner,
+                guest,
+                DESCRIPTOR.provider_id(),
+                &FileRequest::Session(self, None),
+            )
+            .await;
+        }
         RuleFileRequest::send(
             spawner,
             guest,
@@ -88,6 +117,31 @@ impl Request {
             .map_err(io::Error::other)
         };
         match self {
+            Self::NamesSocket { address, socket } => {
+                Ok(Value::Bool(names_socket(&address, &socket).await))
+            }
+            Self::PeerSend {
+                child,
+                accounts,
+                to,
+            } => {
+                let caller = guest_child_process(child)?;
+                let environment = guest_environment(spawner)?.snapshot();
+                let person = claude_config_folder(&environment, PathRules::NATIVE);
+                let mut folders: Vec<_> = person.into_iter().collect();
+                for account in accounts {
+                    let folder = home_path(data, &account);
+                    if !folders.contains(&folder) {
+                        folders.push(folder);
+                    }
+                }
+                let answer = check_registry(&folders, caller.id(), &to).await;
+                // A process reaped during the read can leave its pid to another session.
+                tokio::task::spawn_blocking(move || caller.record())
+                    .await??
+                    .ok_or(io::ErrorKind::NotConnected)?;
+                Ok(serde_json::to_value(answer)?)
+            }
             Self::Repository(folder) => {
                 let reading = read_claude_repository(&*services.repositories, &folder)
                     .await
@@ -113,7 +167,7 @@ impl Request {
                     home_folder: home,
                     person_settings_file: &person.user_settings,
                     config_folder: &config,
-                    path_rules: sidekicks_platforms::PathRules::NATIVE,
+                    path_rules: PathRules::NATIVE,
                 })
                 .await
                 .map_err(described)?;

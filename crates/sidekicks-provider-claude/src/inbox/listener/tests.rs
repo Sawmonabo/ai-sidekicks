@@ -222,7 +222,7 @@ async fn the_sweep_removes_only_the_daemons_sockets_no_process_answers() {
 }
 
 impl SessionInboxAddresser for ScratchAddresser {
-    fn distribution_inboxes(&self, _session_id: &SessionId) -> Vec<WslPlace> {
+    fn distribution_inboxes(&self, _session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
         Vec::new()
     }
 

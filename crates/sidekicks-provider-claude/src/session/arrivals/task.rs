@@ -11,7 +11,6 @@
 //! is closed at its caller's end: the lead's foreground commands at its turn's end, a helper's at
 //! the helper's end, and every command of the process, background ones too, at the process's end.
 
-use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -20,7 +19,6 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
@@ -59,10 +57,9 @@ use crate::hooks::edit_checkpoint::keep_copy_then_answer;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::hold_renewal::arm_hold_renewal;
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
-use crate::hooks::peer_send::{ClaudePeerSendCheck, answer_peer_send};
+use crate::hooks::peer_send::{ClaudePeerRegistry, ClaudePeerSendCheck, answer_peer_send};
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::intervention::ClaudeInterventions;
-use crate::live_sessions::read_claude_registry_folders;
 use crate::run::controls::claude_dialog_session;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::rewind::ClaudeConversationCuts;
@@ -72,6 +69,7 @@ use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::context_reading::ClaudeContextReadings;
 use crate::session::controls::ClaudeSessionControls;
 use crate::session::establishment::figures::ClaudeHeldFigures;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::session::inspector_reads::ClaudeInspectorReads;
@@ -129,12 +127,10 @@ pub(crate) struct ClaudeSessionTaskServices {
     /// The daemon's session directory, once registered, which the send hook looks another session
     /// up in.
     pub(crate) session_directory_lookup: Arc<PortRegistration<Arc<dyn SessionDirectoryLookup>>>,
-    /// The provider accounts, whose homes hold the live-session registries the send hook reads.
-    pub(crate) provider_account_registry: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
+    /// The accounts, login environment and distribution channel for the send hook.
+    pub(crate) sources: Arc<ClaudeSpawnSources>,
     /// The figures held for the installed build, which a model move reads the new reserve from.
     pub(crate) figures: Arc<ClaudeHeldFigures>,
-    /// The login environment, which names the person's own config folder.
-    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
     pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
     /// The windows of the commands that run with no wrapper, opened at their pre-tool hooks and
@@ -520,25 +516,14 @@ impl ClaudeSessionTask {
                         .as_ref()
                         .map(|guest| &guest.place),
                 );
-                let registry_folders = async {
-                    let accounts = services.provider_account_registry.require_port()?;
-                    let folders = read_claude_registry_folders(
-                        &services.base_environment.snapshot(),
-                        accounts,
-                    )
-                    .await?;
-                    Ok::<_, Box<dyn Error + Send + Sync>>(folders)
-                }
-                .boxed();
                 let answer = answer_peer_send(ClaudePeerSendCheck {
                     session_id,
-                    caller_process_id: live.process_identity.process_id,
                     to: &to,
                     senders: self.stream.turn_senders(),
                     daemon_inbox: daemon_inbox.as_str(),
                     agent_tree: services.agent_tree_lookup.port().cloned(),
                     directory: services.session_directory_lookup.port().cloned(),
-                    registry_folders,
+                    registry: ClaudePeerRegistry::for_process(&services.sources, live),
                 })
                 .await;
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
