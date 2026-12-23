@@ -21,10 +21,11 @@ use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_session::agents::projection::{
-    StoredPendingSwitch, read_session_agents, write_pending_switch,
+    StoredPendingSwitch, clear_pending_switch, read_session_agents, write_pending_switch,
 };
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout;
 
@@ -42,6 +43,7 @@ fn brief() -> Arc<ComposedBrief> {
 }
 
 struct Move {
+    locks: KeyedLock<AgentId>,
     fails_before_open: bool,
     brief: Arc<ComposedBrief>,
     driver: Arc<DriverCalls>,
@@ -49,10 +51,14 @@ struct Move {
 }
 
 impl AgentSwitchBoundary for Move {
+    fn switch_locks(&self) -> &KeyedLock<AgentId> {
+        &self.locks
+    }
+
     fn settle_before_run(
         self: Arc<Self>,
-        _: AgentId,
-        _: SwitchId,
+        agent_id: AgentId,
+        switch_id: SwitchId,
         mut target: RunTarget,
     ) -> BoxFuture<'static, Result<SettledRunBinding, Box<dyn Error + Send + Sync>>> {
         async move {
@@ -69,8 +75,10 @@ impl AgentSwitchBoundary for Move {
             }))
             .expect("a target binding");
             let hand_over = RunHandOver::new(
+                switch_id,
                 Arc::clone(&self.brief),
                 Box::new(move |taken| {
+                    assert!(self.locks.try_acquire(agent_id).is_err());
                     lock(&self.settlements).push((taken, self.driver.starts().len()));
                     async { Ok(()) }.boxed()
                 }),
@@ -85,13 +93,15 @@ impl AgentSwitchBoundary for Move {
 }
 
 #[rstest]
-#[case::delivered(false, false)]
-#[case::refused(false, true)]
-#[case::unreadable_switch(true, false)]
+#[case::delivered(false, false, false)]
+#[case::refused(false, true, false)]
+#[case::unreadable_switch(true, false, false)]
+#[case::canceled_while_waiting(false, false, true)]
 #[tokio::test]
 async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
     #[case] fails_before_open: bool,
     #[case] is_refused: bool,
+    #[case] is_canceled: bool,
 ) {
     let driver = Arc::new(DriverCalls::default());
     driver
@@ -99,6 +109,7 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         .store(usize::from(is_refused), Ordering::SeqCst);
     let fixture = fixture(recording_driver(&driver)).await;
     let boundary = Arc::new(Move {
+        locks: KeyedLock::new(),
         fails_before_open,
         brief: brief(),
         driver: Arc::clone(&driver),
@@ -133,7 +144,25 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         .await
         .expect("the switch waits for the next run");
 
+    let pause = is_canceled.then(|| fixture.queue.admission.head_read_pause.arm());
     let item = fixture.send().await.expect("the send is saved");
+    if let Some(pause) = pause {
+        timeout(WAIT, pause.reached)
+            .await
+            .expect("admission reaches the opening")
+            .expect("the opening waits");
+        let _hold = boundary.locks.acquire(agent.agent_id).await;
+        fixture
+            .log
+            .writer
+            .write(vec![clear_pending_switch(
+                &agent.agent_id,
+                &pending.switch.switch_id,
+            )])
+            .await
+            .expect("the person cancels before the opening is read");
+        pause.release.send(()).expect("the opening still waits");
+    }
     let run_id = fixture
         .stored_item(item)
         .target_run_id
@@ -148,12 +177,20 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         return;
     }
     assert_eq!(driver.starts(), [(run_id, item)]);
-    assert_eq!(*lock(&boundary.settlements), [(!is_refused, 1)]);
     let starts = lock(&driver.starts);
     let start = &starts[0];
     let RunOpeningItem::Message { content, .. } = &start.opening.item else {
         panic!("a hand-over opens with one message");
     };
+    if is_canceled {
+        assert!(lock(&boundary.settlements).is_empty());
+        assert_eq!(start.origin, OutboundTextOrigin::HumanText);
+        assert_eq!(content.as_str(), "Look again");
+        assert_eq!(start.model.as_ref(), Some(&agent.binding.model_id));
+        assert_eq!(fixture.stored_state(item), RecordedQueueItemState::Admitted);
+        return;
+    }
+    assert_eq!(*lock(&boundary.settlements), [(!is_refused, 1)]);
     assert_eq!(
         content.as_str(),
         boundary.brief.with_persons_message("Look again")

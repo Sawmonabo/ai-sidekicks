@@ -62,7 +62,7 @@ use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::RunStartRequest;
+use sidekicks_session::run::start_request::{DaemonStopRefusal, RunStartRequest};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
@@ -450,208 +450,244 @@ impl QueueAdmission {
         if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
             return Ok(());
         }
-        let mut pending = self.pending_reservation(run_id);
-        if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
-            let hold = self.deps.session_lock.hold_session(session_id).await;
-            return self.yield_queued_run(&hold, run_id).await;
-        }
-        let (binding, goal) = self.settle_before_run(session_id, run_id).await?;
-        let provider = binding.target.lead.binding.provider_name.clone();
-        let provider_account_id = binding.target.account.clone();
-        let driver = self.deps.providers.lookup(&provider)?;
-        match self
-            .take_place(
-                &provider,
-                provider_account_id.clone(),
-                driver.as_ref(),
-                session_id,
-                run_id,
-            )
-            .await?
-        {
-            Placed::Admitted => {}
-            Placed::Released => return Ok(()),
-            Placed::TimedOut => {
-                // The resend ends not delivered with the rest, its reservation dropped first.
-                drop(pending);
+        let mut has_ended_compaction = false;
+        loop {
+            let mut pending = self.pending_reservation(run_id);
+            if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                 let hold = self.deps.session_lock.hold_session(session_id).await;
-                // A turn its provider started while the run waited takes what waits for it.
+                return self.yield_queued_run(&hold, run_id).await;
+            }
+            let (binding, goal) = self.settle_before_run(session_id, run_id).await?;
+            let provider = binding.target.lead.binding.provider_name.clone();
+            let provider_account_id = binding.target.account.clone();
+            let driver = self.deps.providers.lookup(&provider)?;
+            match self
+                .take_place(
+                    &provider,
+                    provider_account_id.clone(),
+                    driver.as_ref(),
+                    session_id,
+                    run_id,
+                )
+                .await?
+            {
+                Placed::Admitted => {}
+                Placed::Released => return Ok(()),
+                Placed::TimedOut => {
+                    // The resend ends not delivered with the rest, its reservation dropped first.
+                    drop(pending);
+                    let hold = self.deps.session_lock.hold_session(session_id).await;
+                    // A turn its provider started while the run waited takes what waits for it.
+                    if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+                        return self.yield_queued_run(&hold, run_id).await;
+                    }
+                    // Its held compactions wait on, moved at the run's end as its leftovers.
+                    let (_compactions, messages) = self.partition_held_compactions(run_id).await?;
+                    return self
+                        .end_waiting_undelivered(
+                            &hold,
+                            run_id,
+                            messages,
+                            QueueItemNotDeliveredReason::TimedOut {},
+                            TIMED_OUT_DETAIL.clone(),
+                        )
+                        .await;
+                }
+            }
+            self.deps
+                .refused_turn_cuts
+                .cut_refused_turn(session_id, None)
+                .await;
+            if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+                self.release(run_id);
+                return Ok(());
+            }
+            let execution_posture = self
+                .deps
+                .provider_sessions
+                .read_execution_posture(session_id, provider_account_id, Some(&binding.target))
+                .await?;
+            let (opening, driver_opening) = loop {
+                match self.run_first_compactions(session_id, run_id).await? {
+                    CompactionsRun::Ran { has_ended } => has_ended_compaction |= has_ended,
+                    // The run stays queued for the daemon's next start.
+                    CompactionsRun::Stopped => return Ok(()),
+                }
+                // Taken under the lock, so a removal either lands first or finds the opening taken.
+                let hold = self.hold_session_for_opening(session_id).await;
                 if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                     return self.yield_queued_run(&hold, run_id).await;
                 }
-                // Its held compactions wait on, moved at the run's end as its leftovers.
-                let (_compactions, messages) = self.partition_held_compactions(run_id).await?;
-                return self
-                    .end_waiting_undelivered(
-                        &hold,
-                        run_id,
-                        messages,
-                        QueueItemNotDeliveredReason::TimedOut {},
-                        TIMED_OUT_DETAIL.clone(),
+                let is_placed = self.lock().places.contains_key(&run_id);
+                let mut candidates = if is_placed {
+                    self.read_waiting(run_id).await?
+                } else {
+                    Vec::new()
+                };
+                // An archive can commit while its withdrawal still waits for the plan lock.
+                // Leave that seed for the withdrawal, even if this start got the queue lock first.
+                if candidates.iter().any(|item| item.body.is_hand_off_seed())
+                    && !self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            Ok::<_, QueueError>(session_takes_messages(reader, &session_id)?)
+                        })
+                        .await?
+                {
+                    candidates.retain(|item| !item.body.is_hand_off_seed());
+                }
+                match self.take_opening(pending, &candidates) {
+                    // Handed behind a compaction, it starts a turn of the provider's own, whose run
+                    // takes it, so the run gives way once that run holds the session's turn.
+                    Some(opening) if self.deps.delivery.is_handed(&opening.id) => {
+                        self.deps.openings.remove(run_id);
+                        drop(hold);
+                        if !self
+                            .wait_out_handed_opening(session_id, run_id, opening.id)
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                        pending = self.pending_reservation(run_id);
+                    }
+                    Some(opening) => {
+                        if binding.hand_over.is_some()
+                            && matches!(opening.body, QueueItemBody::Review { .. })
+                        {
+                            // Reviews use a separate provider request. Leave it queued behind the
+                            // daemon's brief, so the review still runs as the provider's own next turn.
+                            self.deps.openings.remove(run_id);
+                            break (None, DriverOpening::for_brief());
+                        }
+                        if let Some(driver_opening) = DriverOpening::of(&opening) {
+                            break (Some(opening), driver_opening);
+                        }
+                        // A compaction that came first meanwhile runs before the run opens.
+                        self.deps.openings.remove(run_id);
+                        pending = self.pending_reservation(run_id);
+                    }
+                    // A run whose compactions, run, took every item ends as one the person emptied.
+                    None if has_ended_compaction && is_placed => {
+                        return self
+                            .stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
+                            .await;
+                    }
+                    None => return Ok(()),
+                }
+            };
+            let switch_hold = if let Some(hand_over) = &binding.hand_over {
+                let hold = hand_over
+                    .hold_if_pending(
+                        binding.target.lead.agent_id,
+                        self.switches.require_port()?.as_ref(),
+                        &self.deps.pool,
                     )
+                    .await
+                    .inspect_err(|_| {
+                        self.deps.openings.remove(run_id);
+                    })?;
+                if hold.is_none() {
+                    // Keep an undo's choice while the same run seeks a place for its new target.
+                    let _queue = self.deps.session_lock.hold_session(session_id).await;
+                    if let Some(item) = self.deps.openings.remove(run_id) {
+                        self.reserve_opening(run_id, item.id);
+                    }
+                    self.release(run_id);
+                    continue;
+                }
+                hold
+            } else {
+                None
+            };
+            let hand_over = binding.hand_over.clone();
+            let started = self
+                .deps
+                .engine
+                .start_run(RunStartRequest {
+                    turn: self.turn_start(
+                        session_id,
+                        run_id,
+                        &driver,
+                        driver_opening,
+                        execution_posture,
+                        Some(Arc::new(binding)),
+                    ),
+                    opening_words: opening.as_ref().and_then(|item| opening_words(&item.body)),
+                    provider,
+                    output_speed: opening
+                        .as_ref()
+                        .and_then(|item| item.body.as_message())
+                        .and_then(|message| message.output_speed_for_turn.clone()),
+                    running_statements: None,
+                })
+                .await;
+            if let Err(start_error) = started {
+                // The opening never reached the provider's turn: a run the engine ended, or failed to
+                // end, keeps the rest for the next run, and one an interrupt claimed leaves the
+                // opening to the interrupt's choice.
+                self.deps.openings.remove(run_id);
+                // A start that gave way to a newer lead run ended `stopped`, and what waited for it,
+                // the opening among it, goes on at that end.
+                if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = start_error {
+                    return Ok(());
+                }
+                if DaemonStopRefusal::is_among_causes(&start_error) {
+                    return Err(start_error.into());
+                }
+                let state = read_run_through::<QueueError>(&self.deps.pool, run_id)
+                    .await?
+                    .map(|run| run.state);
+                let is_unended = state == Some(RunState::Starting)
+                    && matches!(start_error, RunEngineError::Several(_));
+                if state != Some(RunState::Failed) && !is_unended {
+                    return Err(start_error.into());
+                }
+                // A setup failure also settles a standalone brief ahead of a review.
+                let undelivered = hand_over.filter(|pending| !pending.was_delivered());
+                if let Some(hand_over) = &undelivered {
+                    hand_over.settle(false).await?;
+                }
+                if let Some(opening) = opening
+                    && self
+                        .read_item(&opening)
+                        .await?
+                        .as_ref()
+                        .is_some_and(is_waiting)
+                {
+                    if undelivered.is_some() {
+                        self.deps
+                            .recorder
+                            .return_to_draft(std::slice::from_ref(&opening))
+                            .await?;
+                        self.deps.delivery.forget(&[opening.id]);
+                    } else {
+                        self.record_failed_opening(
+                            &opening,
+                            &start_error,
+                            QueueItemDeliveryFailureCause::StartFailed,
+                        )
+                        .await?;
+                    }
+                }
+                return Err(start_error.into());
+            }
+            drop(switch_hold);
+            // The provider can steer this turn only once it has begun. Its durable running event
+            // also keeps a reconnect from applying the same goal again.
+            if let Some(goal) = goal {
+                self.deps
+                    .provider_sessions
+                    .set_initial_goal(session_id, driver.as_ref(), goal)
                     .await;
             }
-        }
-        self.deps
-            .refused_turn_cuts
-            .cut_refused_turn(session_id, None)
-            .await;
-        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
-            self.release(run_id);
+            // Kept as the opening until this write lands, so a failed write never hands it again.
+            if let Some(opening) = opening {
+                self.record_admitted(&opening, run_id).await?;
+            }
+            self.deps.openings.remove(run_id);
             return Ok(());
         }
-        let execution_posture = self
-            .deps
-            .provider_sessions
-            .read_execution_posture(session_id, provider_account_id, Some(&binding.target))
-            .await?;
-        let mut has_ended_compaction = false;
-        let (opening, driver_opening) = loop {
-            match self.run_first_compactions(session_id, run_id).await? {
-                CompactionsRun::Ran { has_ended } => has_ended_compaction |= has_ended,
-                // The run stays queued for the daemon's next start.
-                CompactionsRun::Stopped => return Ok(()),
-            }
-            // Taken under the lock, so a removal either lands first or finds the opening taken.
-            let hold = self.hold_session_for_opening(session_id).await;
-            if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
-                return self.yield_queued_run(&hold, run_id).await;
-            }
-            let is_placed = self.lock().places.contains_key(&run_id);
-            let mut candidates = if is_placed {
-                self.read_waiting(run_id).await?
-            } else {
-                Vec::new()
-            };
-            // An archive can commit while its withdrawal still waits for the plan lock.
-            // Leave that seed for the withdrawal, even if this start got the queue lock first.
-            if candidates.iter().any(|item| item.body.is_hand_off_seed())
-                && !self
-                    .deps
-                    .pool
-                    .read(ReadLength::Short, move |reader| {
-                        Ok::<_, QueueError>(session_takes_messages(reader, &session_id)?)
-                    })
-                    .await?
-            {
-                candidates.retain(|item| !item.body.is_hand_off_seed());
-            }
-            match self.take_opening(pending, &candidates) {
-                // Handed behind a compaction, it starts a turn of the provider's own, whose run
-                // takes it, so the run gives way once that run holds the session's turn.
-                Some(opening) if self.deps.delivery.is_handed(&opening.id) => {
-                    self.deps.openings.remove(run_id);
-                    drop(hold);
-                    if !self
-                        .wait_out_handed_opening(session_id, run_id, opening.id)
-                        .await?
-                    {
-                        return Ok(());
-                    }
-                    pending = self.pending_reservation(run_id);
-                }
-                Some(opening) => {
-                    if binding.hand_over.is_some()
-                        && matches!(opening.body, QueueItemBody::Review { .. })
-                    {
-                        // Reviews use a separate provider request. Leave it queued behind the
-                        // daemon's brief, so the review still runs as the provider's own next turn.
-                        self.deps.openings.remove(run_id);
-                        break (None, DriverOpening::for_brief());
-                    }
-                    if let Some(driver_opening) = DriverOpening::of(&opening) {
-                        break (Some(opening), driver_opening);
-                    }
-                    // A compaction that came first meanwhile runs before the run opens.
-                    self.deps.openings.remove(run_id);
-                    pending = self.pending_reservation(run_id);
-                }
-                // A run whose compactions, run, took every item ends as one the person emptied.
-                None if has_ended_compaction && is_placed => {
-                    return self
-                        .stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
-                        .await;
-                }
-                None => return Ok(()),
-            }
-        };
-        let hand_over = binding.hand_over.clone();
-        let started = self
-            .deps
-            .engine
-            .start_run(RunStartRequest {
-                turn: self.turn_start(
-                    session_id,
-                    run_id,
-                    &driver,
-                    driver_opening,
-                    execution_posture,
-                    Some(Arc::new(binding)),
-                ),
-                opening_words: opening.as_ref().and_then(|item| opening_words(&item.body)),
-                provider,
-                output_speed: opening
-                    .as_ref()
-                    .and_then(|item| item.body.as_message())
-                    .and_then(|message| message.output_speed_for_turn.clone()),
-                running_statements: None,
-            })
-            .await;
-        if let Err(start_error) = started {
-            // The opening never reached the provider's turn: a run the engine ended, or failed to
-            // end, keeps the rest for the next run, and one an interrupt claimed leaves the
-            // opening to the interrupt's choice.
-            self.deps.openings.remove(run_id);
-            // A start that gave way to a newer lead run ended `stopped`, and what waited for it,
-            // the opening among it, goes on at that end.
-            if let RunEngineError::Refused(RunRefusal::TurnTaken { .. }) = start_error {
-                return Ok(());
-            }
-            let state = read_run_through::<QueueError>(&self.deps.pool, run_id)
-                .await?
-                .map(|run| run.state);
-            let is_unended = state == Some(RunState::Starting)
-                && matches!(start_error, RunEngineError::Several(_));
-            if let Some(opening) = opening
-                && (state == Some(RunState::Failed) || is_unended)
-                && self
-                    .read_item(&opening)
-                    .await?
-                    .as_ref()
-                    .is_some_and(is_waiting)
-            {
-                if let Some(hand_over) = hand_over.filter(|pending| !pending.was_delivered()) {
-                    hand_over.settle(false).await?;
-                    self.deps
-                        .recorder
-                        .return_to_draft(std::slice::from_ref(&opening))
-                        .await?;
-                    self.deps.delivery.forget(&[opening.id]);
-                } else {
-                    self.record_failed_opening(
-                        &opening,
-                        &start_error,
-                        QueueItemDeliveryFailureCause::StartFailed,
-                    )
-                    .await?;
-                }
-            }
-            return Err(start_error.into());
-        }
-        // The provider can steer this turn only once it has begun. Its durable running event
-        // also keeps a reconnect from applying the same goal again.
-        if let Some(goal) = goal {
-            self.deps
-                .provider_sessions
-                .set_initial_goal(session_id, driver.as_ref(), goal)
-                .await;
-        }
-        // Kept as the opening until this write lands, so a failed write never hands it again.
-        if let Some(opening) = opening {
-            self.record_admitted(&opening, run_id).await?;
-        }
-        self.deps.openings.remove(run_id);
-        Ok(())
     }
 
     // Waits until the session's process no longer comes back on its own, within the delivery

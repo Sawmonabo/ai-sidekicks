@@ -17,7 +17,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 use crate::app_server_protocol::{
     COMMAND_EXECUTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_STATUS_CHANGED_METHOD,
@@ -32,7 +32,7 @@ use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::{CodexServerRead, read_codex_loaded_servers};
 use crate::session::establishment::resumed_thread::{compose_reopen_params, request_thread_resume};
 use crate::session::inbound::CodexSessionInbound;
-use crate::session::slots::let_go_codex_thread;
+use crate::session::slots::{let_go_codex_thread, unsubscribe_codex_thread};
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::read_codex_object;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
@@ -51,6 +51,10 @@ struct HeldConversation {
     auto_memory: Option<bool>,
     // Set when its running-command list could not be read, so its next frame reads it again.
     is_list_read_owed: bool,
+    // A burst of completions while the previous list is in flight needs only one more read.
+    is_read_queued: bool,
+    // A close during a disconnect still owes the commands a stop on the next connection.
+    is_closing: bool,
     // Told apart from a later hold of the same conversation, so a stale read lets nothing go.
     generation: u64,
 }
@@ -60,8 +64,6 @@ struct ReleaseState {
     // By conversation; an entry leaves once its conversation is let go or its service is gone.
     held: HashMap<String, HeldConversation>,
     next_generation: u64,
-    // How many conversations each service holds here, for those waiting for none.
-    held_counts: HashMap<CodexServiceId, watch::Sender<usize>>,
 }
 
 // The members of a frame the release reads: the item's type on `item/completed` and the status's
@@ -82,6 +84,7 @@ struct TypedMember {
 #[derive(Default)]
 pub(crate) struct CodexConversationRelease {
     state: Mutex<ReleaseState>,
+    released: Notify,
     // Keep the resume and route installation together against a final unsubscribe or a new hold.
     subscriptions: KeyedLock<String>,
 }
@@ -106,7 +109,7 @@ impl CodexConversationRelease {
             let mut state = self.lock();
             state.next_generation += 1;
             let generation = state.next_generation;
-            state.held.insert(
+            let previous = state.held.insert(
                 thread_id.clone(),
                 HeldConversation {
                     service: Arc::downgrade(service),
@@ -116,10 +119,14 @@ impl CodexConversationRelease {
                     folders: settings.profile_folders,
                     auto_memory: settings.auto_memory,
                     is_list_read_owed: false,
+                    is_read_queued: false,
+                    is_closing: false,
                     generation,
                 },
             );
-            state.publish_count(service.id());
+            if previous.is_some_and(|held| held.service_id != service.id()) {
+                self.released.notify_waiters();
+            }
             generation
         };
         // A session whose task ended has no frames left to admit.
@@ -154,11 +161,10 @@ impl CodexConversationRelease {
             if held.service_id != service_id {
                 return false;
             }
-            let rereads = held.is_list_read_owed || is_list_change(method, params);
-            if !rereads {
+            if held.is_read_queued || !(held.is_list_read_owed || is_list_change(method, params)) {
                 return true;
             }
-            held.is_list_read_owed = false;
+            held.is_read_queued = true;
             held.generation
         };
         let release = Arc::clone(self);
@@ -178,12 +184,17 @@ impl CodexConversationRelease {
         session_id: &SessionId,
         is_released: impl Fn(&str) -> bool,
     ) -> impl Future<Output = Vec<String>> + 'service {
-        let held: Vec<String> = self.lock().held.keys().cloned().collect();
-        let released: Vec<String> = service
-            .threads_of(session_id)
-            .into_iter()
-            .filter(|thread_id| !held.contains(thread_id) && is_released(thread_id))
-            .collect();
+        let mut released = service.threads_of(session_id);
+        {
+            let state = self.lock();
+            released.retain(|thread_id| {
+                state
+                    .held
+                    .get(thread_id)
+                    .is_none_or(|held| held.service_id != service.id())
+            });
+        }
+        released.retain(|thread_id| is_released(thread_id));
         async move {
             join_all(
                 released
@@ -197,13 +208,19 @@ impl CodexConversationRelease {
 
     /// Answers once no conversation on the service `service_id` is held here.
     pub(crate) async fn when_none_held_on(&self, service_id: CodexServiceId) {
-        let mut count = {
-            let mut state = self.lock();
-            state.publish_count(service_id);
-            state.held_counts[&service_id].subscribe()
-        };
-        // The sender lives in the release itself, which outlives every wait on it.
-        let _ended = count.wait_for(|held| *held == 0).await;
+        loop {
+            // Listen before reading so even a release during this read wakes the waiter.
+            let released = self.released.notified();
+            if !self
+                .lock()
+                .held
+                .values()
+                .any(|held| held.service_id == service_id)
+            {
+                return;
+            }
+            released.await;
+        }
     }
 
     /// Subscribes again to each conversation held on a service whose connection was opened again,
@@ -232,6 +249,16 @@ impl CodexConversationRelease {
                 )
             })
             .collect();
+        let Ok(connection) = service.connection() else {
+            // Another disconnect leaves the holds for the next recovery.
+            return;
+        };
+        let is_current = || {
+            !connection.is_closed()
+                && service
+                    .connection()
+                    .is_ok_and(|live| Arc::ptr_eq(&connection, &live))
+        };
         for (thread_id, session_id, account, mut folders, auto_memory, generation) in held {
             let prepared = async {
                 folders
@@ -242,7 +269,6 @@ impl CodexConversationRelease {
                         None,
                     )
                     .await?;
-                let connection = service.connection()?;
                 let folder = &folders.working_directory;
                 let loaded =
                     read_codex_loaded_servers(&connection, folder, CodexServerRead::Disabled)
@@ -258,19 +284,28 @@ impl CodexConversationRelease {
                     loaded.disabled_servers(),
                 )
                 .await;
-                Ok::<_, CodexError>((connection, params))
+                Ok::<_, CodexError>(params)
             }
             .await;
             let subscription = self.subscriptions.acquire(thread_id.clone()).await;
-            if self.held_service(&thread_id, generation).is_none() {
+            if self
+                .lock()
+                .held
+                .get(&thread_id)
+                .is_none_or(|held| held.generation != generation)
+            {
                 continue;
             }
+            if !is_current() {
+                return;
+            }
             let resumed = match prepared {
-                Ok((connection, params)) => {
-                    request_thread_resume(&connection, &thread_id, &params).await
-                }
+                Ok(params) => request_thread_resume(&connection, &thread_id, &params).await,
                 Err(error) => Err(error),
             };
+            if !is_current() {
+                return;
+            }
             if let Err(error) = resumed {
                 CodexTransportDiagnostic::ConversationResumeFailed {
                     thread_id: thread_id.clone(),
@@ -289,20 +324,17 @@ impl CodexConversationRelease {
     /// Ends the commands of each conversation a closing session still holds, as its close does
     /// for its own, then reads each list again and lets each go once it is empty.
     pub(crate) async fn forget_session(self: &Arc<Self>, session_id: &SessionId) {
-        let held: Vec<(String, Weak<CodexService>, u64)> = self
+        let held: Vec<_> = self
             .lock()
             .held
-            .iter()
+            .iter_mut()
             .filter(|(_, held)| held.session_id == *session_id)
-            .map(|(thread_id, held)| (thread_id.clone(), held.service.clone(), held.generation))
+            .map(|(thread_id, held)| {
+                held.is_closing = true;
+                (thread_id.clone(), held.generation)
+            })
             .collect();
-        for (thread_id, service, generation) in held {
-            let connection = service
-                .upgrade()
-                .and_then(|service| service.connection().ok());
-            if let Some(connection) = connection {
-                end_codex_running_commands(&connection, &thread_id, true).await;
-            }
+        for (thread_id, generation) in held {
             self.release_once_idle(thread_id, generation).await;
         }
     }
@@ -321,21 +353,39 @@ impl CodexConversationRelease {
             let _subscription = self.subscriptions.acquire(thread_id.clone()).await;
             self.drop_if_current(&thread_id, generation);
         }
-        self.lock().publish_count(service_id);
     }
 
     // Reads the list and lets the conversation go once it is empty. An unreadable list keeps it
     // held, reported, and its next frame reads the list again: letting it go would end a command
     // that may still run. A service no longer running counts as empty.
     async fn release_once_idle(&self, thread_id: String, generation: u64) {
-        let Some(service) = self.held_service(&thread_id, generation) else {
-            return;
+        let _subscription = self.subscriptions.acquire(thread_id.clone()).await;
+        let (service, session_id, is_closing) = {
+            let mut state = self.lock();
+            let Some(held) = state
+                .held
+                .get_mut(&thread_id)
+                .filter(|held| held.generation == generation)
+            else {
+                return;
+            };
+            held.is_read_queued = false;
+            held.is_list_read_owed = false;
+            (held.service.upgrade(), held.session_id, held.is_closing)
         };
-        let connection = service
-            .as_ref()
-            .and_then(|service| service.connection().ok());
-        if let Some(connection) = &connection {
-            match list_codex_running_commands(connection, &thread_id).await {
+        if let Some(service) = &service {
+            // A redial clears the connection while the service and its commands still run.
+            // The service's exit forgets its holds, and a reconnect resumes them.
+            let Ok(connection) = service.connection() else {
+                if !service.is_serving() && service.connection().is_err() {
+                    self.drop_if_current(&thread_id, generation);
+                }
+                return;
+            };
+            if is_closing {
+                end_codex_running_commands(&connection, &thread_id, true).await;
+            }
+            match list_codex_running_commands(&connection, &thread_id).await {
                 Ok(process_ids) if !process_ids.is_empty() => return,
                 Ok(_none) => {}
                 Err(error) => {
@@ -348,38 +398,10 @@ impl CodexConversationRelease {
                     return;
                 }
             }
+            release_route(service, &thread_id, &session_id);
+            unsubscribe_codex_thread(&connection, &thread_id).await;
         }
-        let _subscription = self.subscriptions.acquire(thread_id.clone()).await;
-        // Another read, or the session's close, let it go first.
-        let Some(held) = self.take_if_current(&thread_id, generation) else {
-            return;
-        };
-        if let Some(service) = &service {
-            // Forgotten as the marker is queued, so no frame of it reaches the session after.
-            // A session whose task ended has no frames left to admit.
-            let _unheard = service.release_thread_and_queue(
-                &thread_id,
-                &held.session_id,
-                CodexSessionInbound::HeldThread {
-                    thread_id: thread_id.clone(),
-                    is_held: false,
-                },
-            );
-            let_go_codex_thread(service, &thread_id).await;
-        }
-        self.lock().publish_count(held.service_id);
-    }
-
-    // The service of a conversation still held under `generation`: `None` when it is not, and
-    // `Some(None)` when its service is gone.
-    #[expect(
-        clippy::option_option,
-        reason = "not held and held on a gone service are two different answers"
-    )]
-    fn held_service(&self, thread_id: &str, generation: u64) -> Option<Option<Arc<CodexService>>> {
-        let state = self.lock();
-        let held = state.held.get(thread_id)?;
-        (held.generation == generation).then(|| held.service.upgrade())
+        drop(self.take_if_current(&thread_id, generation));
     }
 
     fn take_if_current(&self, thread_id: &str, generation: u64) -> Option<HeldConversation> {
@@ -387,7 +409,9 @@ impl CodexConversationRelease {
         if state.held.get(thread_id)?.generation != generation {
             return None;
         }
-        state.held.remove(thread_id)
+        let held = state.held.remove(thread_id);
+        self.released.notify_waiters();
+        held
     }
 
     // Forgets a held conversation with no request to Codex, which no longer holds it for the
@@ -397,37 +421,22 @@ impl CodexConversationRelease {
             return;
         };
         if let Some(service) = held.service.upgrade() {
-            // Forgotten as the marker is queued; a session whose task ended has no frames left to
-            // admit.
-            let _unheard = service.release_thread_and_queue(
-                thread_id,
-                &held.session_id,
-                CodexSessionInbound::HeldThread {
-                    thread_id: thread_id.to_owned(),
-                    is_held: false,
-                },
-            );
+            release_route(&service, thread_id, &held.session_id);
         }
-        self.lock().publish_count(held.service_id);
     }
 }
 
-impl ReleaseState {
-    fn count_on(&self, service_id: CodexServiceId) -> usize {
-        self.held
-            .values()
-            .filter(|held| held.service_id == service_id)
-            .count()
-    }
-
-    // Publishes how many conversations `service_id` holds now.
-    fn publish_count(&mut self, service_id: CodexServiceId) {
-        let count = self.count_on(service_id);
-        self.held_counts
-            .entry(service_id)
-            .or_insert_with(|| watch::channel(count).0)
-            .send_replace(count);
-    }
+// Remove the route and queue its marker together so no later frame reaches the session.
+fn release_route(service: &CodexService, thread_id: &str, session_id: &SessionId) {
+    // A session whose task ended has no frames left to admit.
+    let _unheard = service.release_thread_and_queue(
+        thread_id,
+        session_id,
+        CodexSessionInbound::HeldThread {
+            thread_id: thread_id.to_owned(),
+            is_held: false,
+        },
+    );
 }
 
 /// Whether a frame may have changed what the conversation runs: a command's end, or the

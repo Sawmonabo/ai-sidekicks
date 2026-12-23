@@ -23,6 +23,7 @@ use sidekicks_queue::agent_switch::{
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch};
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::apply::SwitchSettlement;
@@ -33,7 +34,7 @@ use crate::hand_over::brief::{compose_hand_over_brief, export_hand_over_brief};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingHandOver {
     pub(super) row: AgentRow,
-    pending: StoredPendingSwitch,
+    pub(super) pending: StoredPendingSwitch,
     pub(super) target: RunTarget,
     pub(super) brief: Arc<ComposedBrief>,
 }
@@ -157,7 +158,7 @@ impl ProviderSwitches {
         .await?)
     }
 
-    /// Appends a loss-bearing change only after delivery. A superseding switch keeps its row.
+    /// The sender holds the agent's lock from the last check through this settlement.
     pub(super) async fn finish_hand_over(
         &self,
         hand_over: &PendingHandOver,
@@ -169,7 +170,6 @@ impl ProviderSwitches {
             target,
             brief,
         } = hand_over;
-        let hold = self.locks.acquire(row.agent_id).await;
         if !delivered {
             let settled = self
                 .settle_failed(
@@ -179,7 +179,9 @@ impl ProviderSwitches {
                     None,
                 )
                 .await?;
-            drop(hold);
+            if matches!(settled, SwitchSettlement::Abandoned) {
+                return Ok(settled);
+            }
             self.sessions
                 .close_failed_hand_over(row.session_id, &target.lead.binding.provider_name)
                 .await
@@ -217,51 +219,60 @@ impl ProviderSwitches {
 }
 
 impl AgentSwitchBoundary for ProviderSwitches {
+    fn switch_locks(&self) -> &KeyedLock<AgentId> {
+        &self.locks
+    }
+
     fn settle_before_run(
         self: Arc<Self>,
         agent_id: AgentId,
-        switch_id: SwitchId,
+        mut switch_id: SwitchId,
         mut admitted: RunTarget,
     ) -> BoxFuture<'static, Result<SettledRunBinding, Box<dyn Error + Send + Sync>>> {
         async move {
-            let result = {
-                let _hold = self.interrupts.acquire(agent_id).await;
-                self.settle(agent_id, switch_id).await?
-            };
-            match result {
-                SwitchSettlement::Brief(hand_over) => {
-                    let hand_over = Arc::<PendingHandOver>::from(hand_over);
-                    Ok(SettledRunBinding {
-                        target: hand_over.target.clone(),
-                        hand_over: Some(Arc::new(RunHandOver::new(
-                            Arc::clone(&hand_over.brief),
-                            Box::new(move |delivered| {
-                                let switches = Arc::clone(&self);
-                                let hand_over = Arc::clone(&hand_over);
-                                async move {
-                                    switches.finish_hand_over(&hand_over, delivered).await?;
-                                    Ok(())
-                                }
-                                .boxed()
-                            }),
-                        ))),
-                    })
-                }
-                SwitchSettlement::Settled { target, .. } => Ok(SettledRunBinding {
-                    target: target.map_or(admitted, |target| *target),
-                    hand_over: None,
-                }),
-                SwitchSettlement::Abandoned => {
-                    let row = self.read_row(agent_id).await?;
-                    if row.binding.provider_name != admitted.lead.binding.provider_name {
-                        admitted.account = self.landing(&row, &row.binding).await?.1;
+            let interrupt = self.interrupts.acquire(agent_id).await;
+            loop {
+                return match self.settle(agent_id, switch_id).await? {
+                    SwitchSettlement::Brief(hand_over) => {
+                        drop(interrupt);
+                        let hand_over = Arc::<PendingHandOver>::from(hand_over);
+                        Ok(SettledRunBinding {
+                            target: hand_over.target.clone(),
+                            hand_over: Some(Arc::new(RunHandOver::new(
+                                hand_over.pending.switch.switch_id.clone(),
+                                Arc::clone(&hand_over.brief),
+                                Box::new(move |delivered| {
+                                    let switches = Arc::clone(&self);
+                                    let hand_over = Arc::clone(&hand_over);
+                                    async move {
+                                        switches.finish_hand_over(&hand_over, delivered).await?;
+                                        Ok(())
+                                    }
+                                    .boxed()
+                                }),
+                            ))),
+                        })
                     }
-                    admitted.lead.binding = row.binding;
-                    Ok(SettledRunBinding {
-                        target: admitted,
+                    SwitchSettlement::Settled { target, .. } => Ok(SettledRunBinding {
+                        target: target.map_or(admitted, |target| *target),
                         hand_over: None,
-                    })
-                }
+                    }),
+                    SwitchSettlement::Abandoned => {
+                        let row = self.read_row(agent_id).await?;
+                        if let Some(replacement) = row.pending_switch {
+                            switch_id = replacement.switch.switch_id;
+                            continue;
+                        }
+                        if row.binding.provider_name != admitted.lead.binding.provider_name {
+                            admitted.account = self.landing(&row, &row.binding).await?.1;
+                        }
+                        admitted.lead.binding = row.binding;
+                        Ok(SettledRunBinding {
+                            target: admitted,
+                            hand_over: None,
+                        })
+                    }
+                };
             }
         }
         .boxed()

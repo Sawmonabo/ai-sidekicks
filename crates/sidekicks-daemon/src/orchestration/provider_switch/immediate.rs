@@ -18,6 +18,7 @@ use sidekicks_session::agents::projection::{InterruptDispatch, write_pending_swi
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::run::read::read_interrupt_target;
+use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
@@ -76,6 +77,11 @@ impl ProviderSwitches {
         queue: &Arc<QueueAdmission>,
     ) -> Result<SwitchSettlement, ProviderSwitchError> {
         if let SwitchSettlement::Brief(hand_over) = result {
+            let agent_id = hand_over.row.agent_id;
+            let _hold = self.locks.acquire(agent_id).await;
+            if self.read_row(agent_id).await?.pending_switch.as_ref() != Some(&hand_over.pending) {
+                return Ok(SwitchSettlement::Abandoned);
+            }
             let sent = queue
                 .send_hand_over(
                     hand_over.row.session_id,
@@ -84,6 +90,10 @@ impl ProviderSwitches {
                 )
                 .await;
             if let Err(error) = &sent {
+                if DaemonStopRefusal::is_among_causes(&**error) {
+                    // The pending switch will be rearmed when the daemon starts.
+                    return Ok(SwitchSettlement::Abandoned);
+                }
                 tracing::warn!(
                     error = &**error,
                     "the target could not take the hand-over brief"

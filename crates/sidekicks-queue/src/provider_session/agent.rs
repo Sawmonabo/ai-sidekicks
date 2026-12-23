@@ -35,6 +35,7 @@ use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::stored_leg::read_agent_leg;
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::working_folder::read_working_folder;
 
@@ -251,6 +252,10 @@ impl ProviderSessions {
             goal: configuration.and_then(|saved| saved.goal.clone()),
             resume,
         };
+        if let Err(stopped) = self.refuse_stopping(session_id) {
+            cursors.forget_binding(&binding_id);
+            return Err(stopped.into());
+        }
         let handle = match driver.open_agent_run(params).await {
             Ok(handle) => handle,
             Err(error) => {
@@ -258,7 +263,7 @@ impl ProviderSessions {
                 return Err(error.into());
             }
         };
-        cursors
+        if let Err(unrecorded) = cursors
             .record_opened_binding(CreateRuntimeBindingInput {
                 id: binding_id.clone(),
                 run_id,
@@ -269,7 +274,17 @@ impl ProviderSessions {
                 spawn_config,
                 runtime_metadata: handle.runtime_metadata,
             })
-            .await?;
+            .await
+        {
+            // Without the row, the run's end cannot look up the driver to close it.
+            return Err(match driver.close_agent_run(run_id).await {
+                Ok(()) => unrecorded.into(),
+                Err(close) => {
+                    CleanupFailures::new(unrecorded, vec![close], "recording the agent's binding")
+                        .into()
+                }
+            });
+        }
         driver.settle_agent(agent.agent_id).await?;
         Ok(binding_id)
     }

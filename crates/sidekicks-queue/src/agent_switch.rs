@@ -18,9 +18,13 @@ use sidekicks_provider::hand_over::brief::delivery::{
     BriefTargetGateway, BriefTurn,
 };
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
+use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use crate::error::QueueError;
+use crate::provider_session::ProviderSessions;
 
 /// A lead and the account its next process will run on, resolved before a move commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +48,9 @@ pub struct SettledRunBinding {
 
 /// The daemon resolves a pending move once before the queue admits the run to its driver.
 pub trait AgentSwitchBoundary: Send + Sync {
+    /// Serializes the final check and delivery of a brief with cancellation and replacement.
+    fn switch_locks(&self) -> &KeyedLock<AgentId>;
+
     /// Checks the pending switch and resolves the account. Fails as a read or a write fails.
     fn settle_before_run(
         self: Arc<Self>,
@@ -59,6 +66,7 @@ pub type HandOverSettlement =
 
 /// The first turn on the destination and the write that depends on its delivery.
 pub struct RunHandOver {
+    switch_id: SwitchId,
     /// The brief to send ahead of any words from the person.
     pub brief: Arc<ComposedBrief>,
     delivered: OnceLock<bool>,
@@ -67,12 +75,38 @@ pub struct RunHandOver {
 
 impl RunHandOver {
     /// Pairs a brief with the terminal event its delivery decides.
-    pub fn new(brief: Arc<ComposedBrief>, settled: HandOverSettlement) -> Self {
+    pub fn new(
+        switch_id: SwitchId,
+        brief: Arc<ComposedBrief>,
+        settled: HandOverSettlement,
+    ) -> Self {
         Self {
+            switch_id,
             brief,
             delivered: OnceLock::new(),
             settled,
         }
+    }
+
+    /// A cancellation or replacement while admission waited invalidates the prepared brief.
+    /// Hold the agent through delivery and settlement so a later choice takes effect afterward.
+    pub(crate) async fn hold_if_pending<'lock>(
+        &self,
+        agent_id: AgentId,
+        switches: &'lock dyn AgentSwitchBoundary,
+        pool: &DatabaseReadPool,
+    ) -> Result<Option<KeyHold<'lock, AgentId>>, QueueError> {
+        let hold = switches.switch_locks().acquire(agent_id).await;
+        let pending = pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(
+                    read_agent_row(reader, &agent_id)?.and_then(|row| row.pending_switch),
+                )
+            })
+            .await?;
+        Ok(pending
+            .filter(|pending| pending.switch.switch_id == self.switch_id)
+            .map(|_| hold))
     }
 
     /// Records the first delivery outcome even when the run's subsequent write fails.
@@ -94,6 +128,7 @@ impl RunHandOver {
 // Each gateway owns one run start, including the files and skills on the original message.
 struct OpeningGateway {
     driver: Arc<dyn ProviderDriver>,
+    sessions: Arc<ProviderSessions>,
     params: StartRunParams,
 }
 
@@ -109,6 +144,10 @@ impl BriefTargetGateway for OpeningGateway {
                 Err(error) => return BriefSendOutcome::NotSent(Arc::new(error)),
             };
             params.origin = turn.brief.origin;
+            // A retry can follow an asynchronous lookup of an unanswered first send.
+            if let Err(stopped) = self.sessions.refuse_stopping(params.opening.session_id) {
+                return BriefSendOutcome::NotSent(Arc::new(stopped));
+            }
             match self.driver.start_run(params).await {
                 Ok(()) => BriefSendOutcome::Sent,
                 Err(error @ DriverError::Unanswered(_)) => {
@@ -144,6 +183,7 @@ impl BriefTargetGateway for OpeningGateway {
 pub(crate) async fn deliver_brief(
     brief: &ComposedBrief,
     driver: Arc<dyn ProviderDriver>,
+    sessions: Arc<ProviderSessions>,
     params: StartRunParams,
 ) -> Result<(), QueueError> {
     let text = match &params.opening.item {
@@ -155,7 +195,11 @@ pub(crate) async fn deliver_brief(
     let run_id = params.run_id;
     let message_id = params.opening.message_id;
     let destination = params.opening.binding_id.as_str().to_owned();
-    let coordinator = BriefDeliveryCoordinator::new(Arc::new(OpeningGateway { driver, params }));
+    let coordinator = BriefDeliveryCoordinator::new(Arc::new(OpeningGateway {
+        driver,
+        sessions,
+        params,
+    }));
     let target = coordinator.establish_target(&destination);
     let delivered = coordinator.deliver(&target, run_id, message_id, text).await;
     coordinator.release_target(&destination);

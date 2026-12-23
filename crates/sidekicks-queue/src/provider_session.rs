@@ -1,15 +1,8 @@
-//! A session's provider session, opened by its first admission: the driver's `create_session` and
-//! the runtime binding that records it, or, when the session already has a conversation from before
-//! the daemon started, the driver's `resume_session` of it and the binding the resume minted; a
-//! process that ended and stayed down comes back the same way through the driver's
-//! `restart_session`. Each run after that gets a binding of its own on the session's current leg.
-//! A session's opening and restart, its run bindings, its level and mode moves and the forgetting
-//! of a process gone take the session's transition lock, so a process never opens at a level or in
-//! a mode a move is about to replace, two moves never store one level while the process runs at
-//! the other, and no process opens between a close's end of the provider leg and its
-//! `session.closed` write, nor after it: an opening under the lock refuses a closed session. It is
-//! the one place a session's process opens or resumes, so it tells the idle sleep of each opening
-//! and close, and brings a sleeping session's process up for it.
+//! First admission opens or resumes the session's provider conversation. The driver can restart
+//! a process that stayed down. Each run gets a binding on the session's current leg.
+//! The transition lock serializes opens, restarts, binding writes, level and mode changes, and
+//! process exits. A close holds it through `session.closed` so no opening can revive the session.
+//! This owner reports opens and closes to idle sleep and wakes a sleeping process on request.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -368,8 +361,11 @@ impl ProviderSessions {
         self.bind_run(&hold, run_id, None).await
     }
 
-    // A start can be waiting for the session lock or a binding when shutdown begins.
-    fn refuse_stopping(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
+    /// Refuses a start that waited for a session lock or a binding while shutdown began.
+    pub(crate) fn refuse_stopping(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), ProviderSessionError> {
         if self.deps.stop.is_cancelled() {
             return Err(ProviderSessionError::daemon_stopping(session_id));
         }

@@ -11,7 +11,7 @@ use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
 use crate::session::inbound::{CodexSessionInboundReceiver, codex_session_inbound};
-use crate::session::test_fixture::messages::answer_personal_permissions_reads;
+use crate::session::test_fixture::messages::{answer_personal_permissions_reads, fork_reply};
 use crate::session::test_fixture::{TestCodexSession, test_thread_settings};
 
 const THREAD: &str = "thread-1";
@@ -40,7 +40,9 @@ async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsub
         let terminate =
             next_thread_request(&mut scripted, "thread/backgroundTerminals/terminate").await;
         terminated.push(terminate["params"]["processId"].clone());
-        scripted.script.answer(&terminate, &json!({}));
+        scripted
+            .script
+            .answer(&terminate, &json!({"terminated": true}));
     }
     let clean = next_thread_request(&mut scripted, "thread/backgroundTerminals/clean").await;
     scripted.script.answer(&clean, &json!({}));
@@ -60,14 +62,16 @@ async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsub
 
 // A held conversation resumes with the session's switch, even when its project uses the legacy key.
 #[rstest]
-#[case::set_on(Some(true), false)]
-#[case::set_off(Some(false), false)]
-#[case::never_set(None, false)]
-#[case::released_while_reading(Some(true), true)]
+#[case::set_on(Some(true), false, false)]
+#[case::set_off(Some(false), false, false)]
+#[case::never_set(None, false, false)]
+#[case::released_while_reading(Some(true), true, false)]
+#[case::closed_while_disconnected(Some(true), false, true)]
 #[tokio::test]
 async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
     #[case] auto_memory: Option<bool>,
     #[case] is_released: bool,
+    #[case] is_closing: bool,
 ) {
     let mut session = TestCodexSession::start().await;
     let services = Arc::clone(&session.task.calls.forks.services);
@@ -75,6 +79,13 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
     let (session_id, _held) = hold_with_a_running_command(scripted, auto_memory).await;
 
     let release = Arc::clone(&scripted.dependencies.release);
+    if is_closing {
+        let connection = scripted.publish_reconnecting();
+        release.forget_session(&session_id).await;
+        let mut drained = std::pin::pin!(release.when_none_held_on(scripted.service.id()));
+        assert!(futures::poll!(drained.as_mut()).is_pending());
+        scripted.publish_up(connection);
+    }
     let service = Arc::clone(&scripted.service);
     let resubscribing =
         tokio::spawn(async move { release.resubscribe_service(&service, &services).await });
@@ -108,7 +119,28 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
         return;
     }
     let resume = next_thread_request(scripted, "thread/resume").await;
-    resubscribing.abort();
+    scripted
+        .script
+        .answer(&resume, &fork_reply(THREAD, &resume));
+    if is_closing {
+        let listed = next_thread_request(scripted, "thread/backgroundTerminals/list").await;
+        scripted
+            .script
+            .answer(&listed, &json!({"data": [{"processId": "41"}]}));
+        let terminate = next_thread_request(scripted, "thread/backgroundTerminals/terminate").await;
+        assert_eq!(terminate["params"]["processId"], "41");
+        scripted
+            .script
+            .answer(&terminate, &json!({"terminated": true}));
+        let clean = next_thread_request(scripted, "thread/backgroundTerminals/clean").await;
+        scripted.script.answer(&clean, &json!({}));
+    }
+    let listed = next_thread_request(scripted, "thread/backgroundTerminals/list").await;
+    scripted.script.answer(&listed, &json!({"data": []}));
+    let unsubscribe = next_thread_request(scripted, "thread/unsubscribe").await;
+    scripted.script.answer(&unsubscribe, &json!({}));
+    resubscribing.await.expect("the idle thread is released");
+    assert!(scripted.service.threads_of(&session_id).is_empty());
 
     let config = &resume["params"]["config"];
     let profile = resume["params"]["permissions"].as_str().expect("a profile");

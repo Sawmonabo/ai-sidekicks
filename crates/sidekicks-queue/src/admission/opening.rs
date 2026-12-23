@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::repo::mount::WorkspaceId;
@@ -47,7 +48,7 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
-use sidekicks_session::run::start_request::RunTurnStart;
+use sidekicks_session::run::start_request::{DaemonStopRefusal, RunTurnStart};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -346,7 +347,15 @@ impl QueueAdmission {
                 DriverCapabilityFlag::SessionGoals,
             )
         {
-            if let Some(hand_over) = binding.hand_over {
+            if let Some(hand_over) = binding.hand_over
+                && let Some(_hold) = hand_over
+                    .hold_if_pending(
+                        agent.agent_id,
+                        self.switches.require_port()?.as_ref(),
+                        &self.deps.pool,
+                    )
+                    .await?
+            {
                 hand_over.settle(false).await?;
             }
             return Err(refusal.into());
@@ -483,6 +492,9 @@ impl QueueAdmission {
                     if let Some(hand_over) = binding
                         .as_ref()
                         .and_then(|binding| binding.hand_over.as_ref())
+                        && !started
+                            .as_ref()
+                            .is_err_and(|error| DaemonStopRefusal::is_among_causes(error))
                     {
                         hand_over.settle(started.is_ok()).await?;
                     }
@@ -521,7 +533,7 @@ impl QueueAdmission {
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<sidekicks_contracts::agent::definition::AgentId, QueueError> {
+    ) -> Result<AgentId, QueueError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -609,8 +621,15 @@ impl QueueAdmission {
             step_bound,
         };
         if let Some((_, Some(brief))) = binding {
-            deliver_brief(brief, driver, params).await
+            deliver_brief(
+                brief,
+                driver,
+                Arc::clone(&self.deps.provider_sessions),
+                params,
+            )
+            .await
         } else {
+            self.deps.provider_sessions.refuse_stopping(session_id)?;
             driver.start_run(params).await?;
             Ok(())
         }
@@ -748,6 +767,12 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             let step_bound = read_step_bound(&self.deps.pool, session_id)
                 .await
                 .map_err(not_recorded)?;
+            if process == DaemonTurnProcess::OpenWhenAbsent {
+                self.deps
+                    .provider_sessions
+                    .refuse_stopping(session_id)
+                    .map_err(|error| not_recorded(error.into()))?;
+            }
             Ok(DaemonTurnBinding {
                 binding_id,
                 agent_id,

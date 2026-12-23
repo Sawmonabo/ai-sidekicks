@@ -628,8 +628,11 @@ impl CodexServiceRecovery {
         let release = Arc::clone(&self.dependencies.release);
         let services = Arc::clone(&self.dependencies.services);
         self.dependencies.tasks.spawn(async move {
-            release.when_none_held_on(retiring.id()).await;
-            services.retire(&retiring).await;
+            tokio::select! {
+                () = release.when_none_held_on(retiring.id()) => services.retire(&retiring).await,
+                // A restart can leave the service running without a connection to drain it.
+                () = retiring.when_shut_down() => {}
+            }
         });
     }
 }

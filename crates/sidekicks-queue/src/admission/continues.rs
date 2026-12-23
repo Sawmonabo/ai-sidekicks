@@ -24,7 +24,7 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
-use sidekicks_session::run::start_request::RunContinueRequest;
+use sidekicks_session::run::start_request::{DaemonStopRefusal, RunContinueRequest};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::compactions::CompactionsRun;
@@ -162,6 +162,10 @@ impl QueueAdmission {
         if let Err(continue_error) = continued {
             // A run its provider is continuing is handed the opening with the rest once it runs.
             self.deps.openings.remove(run_id);
+            if DaemonStopRefusal::is_among_causes(&continue_error) {
+                self.release(run_id);
+                return Ok(());
+            }
             let is_interrupted = read_run_through::<QueueError>(&self.deps.pool, run_id)
                 .await?
                 .is_some_and(|run| run.state == RunState::Interrupted);

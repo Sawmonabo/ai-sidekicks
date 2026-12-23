@@ -35,7 +35,9 @@ use sidekicks_session::driver_resolution::resolve_admitted_account;
 use sidekicks_session::queue_store::{BridgeTask, HelperFollowup, QueueItemRecord};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_session_lead};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
-use sidekicks_session::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
+use sidekicks_session::run::start_request::{
+    DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
+};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
@@ -268,13 +270,16 @@ impl QueueAdmission {
 
     /// Closes a dispatch after its last hand, also releasing a queued run with no binding yet.
     pub(crate) async fn close_child(&self, run_id: RunId) -> Result<(), QueueError> {
-        let result = if let Some(driver) = self.bound_driver(run_id).await? {
-            driver.close_agent_run(run_id).await
-        } else {
-            Ok(())
+        let result = match self.bound_driver(run_id).await {
+            Ok(Some(driver)) => driver
+                .close_agent_run(run_id)
+                .await
+                .map_err(QueueError::from),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
         };
         self.release(run_id);
-        Ok(result?)
+        result
     }
 
     async fn bound_driver(
@@ -472,6 +477,10 @@ impl QueueAdmission {
         });
         if let Err(error) = turn.start(is_continue).await {
             self.deps.openings.remove(run_id);
+            if is_continue && DaemonStopRefusal::is_among_causes(error.as_ref()) {
+                self.release(run_id);
+                return Ok(());
+            }
             if read_run_through::<QueueError>(&self.deps.pool, run_id)
                 .await?
                 .is_some_and(|run| run.state == RunState::Failed)
@@ -579,6 +588,8 @@ impl AgentStart {
             .ok_or("the agent's opening is not a message")?
             .item;
         let session = &prepared.create_params;
+        let step_bound = read_step_bound(&deps.pool, self.session_id).await?;
+        deps.provider_sessions.refuse_stopping(self.session_id)?;
         self.driver
             .start_run(StartRunParams {
                 run_id: self.run_id,
@@ -599,7 +610,7 @@ impl AgentStart {
                 output_speed_for_turn: None,
                 execution_posture: Some(posture),
                 output_schema: session.output_schema.clone(),
-                step_bound: read_step_bound(&deps.pool, self.session_id).await?,
+                step_bound,
             })
             .await?;
         Ok(())
