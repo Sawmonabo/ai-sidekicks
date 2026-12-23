@@ -151,13 +151,10 @@ pub(super) async fn stop_server(
 
 pub(super) fn decode(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0) {
-        let pairs: Vec<_> = bytes
-            .strip_prefix(&[0xff, 0xfe])
-            .unwrap_or(bytes)
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        String::from_utf16_lossy(&pairs)
+        let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+        let (pairs, _) = bytes.as_chunks::<2>();
+        let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     }
@@ -251,6 +248,9 @@ pub(super) async fn discover(spawner: &Spawner) -> io::Result<Vec<Distribution>>
 }
 
 async fn read_inventory(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
+    static COLUMNS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r" {2,}").expect("a repeated space is a valid pattern"));
+
     if !tokio::fs::try_exists(wsl_program()).await? {
         return Ok(Vec::new());
     }
@@ -260,8 +260,6 @@ async fn read_inventory(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
     }
     let running = read_list(spawner, RUNNING_LIST).await?;
     let running: HashSet<_> = running.lines().map(str::trim).collect();
-    static COLUMNS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r" {2,}").expect("a repeated space is a valid pattern"));
     let mut distributions = Vec::new();
     let mut rows = verbose
         .lines()

@@ -1,3 +1,5 @@
+//! Formatting operating system errors for display.
+
 use std::io;
 
 /// The system's own error message without the numeric suffix Rust appends for diagnostics.

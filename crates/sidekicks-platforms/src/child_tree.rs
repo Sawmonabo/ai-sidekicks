@@ -264,13 +264,6 @@ impl ChildTree {
 /// may clean up. On Windows, where no process can be asked
 /// ([`CAN_SIGNAL_A_STOP`](crate::CAN_SIGNAL_A_STOP) is false), the job's end at once. A tree
 /// already gone, or a child already reaped, is no failure. Fails with the system's error.
-#[cfg_attr(
-    windows,
-    expect(
-        clippy::unused_async,
-        reason = "only the macOS and Linux ask awaits, its signal on a blocking thread"
-    )
-)]
 pub async fn ask_child_tree_to_stop(child: &mut dyn ChildWrapper) -> io::Result<()> {
     #[cfg(unix)]
     return signal_child_group(child, Signal::SIGTERM).await;
@@ -282,13 +275,6 @@ pub async fn ask_child_tree_to_stop(child: &mut dyn ChildWrapper) -> io::Result<
 /// `child`: on macOS and Linux `SIGKILL` to its group on a blocking thread, an unreaped child
 /// keeping the group's id so the kill reaches no other group; on Windows the job's end. A child
 /// already reaped has nothing killed on macOS and Linux. Fails with the system's error.
-#[cfg_attr(
-    windows,
-    expect(
-        clippy::unused_async,
-        reason = "only the macOS and Linux kill awaits, its signal on a blocking thread"
-    )
-)]
 pub async fn end_child_tree(child: &mut dyn ChildWrapper) -> io::Result<()> {
     #[cfg(unix)]
     return signal_child_group(child, Signal::SIGKILL).await;

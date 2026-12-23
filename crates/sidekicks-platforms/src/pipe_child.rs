@@ -1,7 +1,6 @@
-//! A child started with two pipes beside its standard streams, the browser's DevTools pipe: the
-//! parent's halves and child handle its start answers. What it runs is a
-//! [`crate::LastingCommand`]; on Windows the start appends
-//! `--remote-debugging-io-pipes=<read>,<write>` to its arguments, naming the two inherited handles.
+//! A browser's `DevTools` connection uses two pipes alongside the child's standard streams.
+//! On Windows the launcher passes the inherited handles to the [`crate::LastingCommand`]
+//! through `--remote-debugging-io-pipes=<read>,<write>`.
 
 #[cfg(target_os = "linux")]
 pub use crate::linux::pipe_child::PipeChildProcess;

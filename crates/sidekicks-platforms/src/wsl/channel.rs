@@ -132,16 +132,15 @@ pub(super) async fn handshake(
         };
         drop(disconnect);
         drop(active);
-        let status = match status {
-            Some(status) => status,
-            None => {
-                // A dead transport must not strand a relay job if no new request ever arrives.
-                let Ok(status) = timeout(DRAIN + super::STOP_SERVER_BOUND, wait).await else {
-                    tracing::warn!("the WSL relay did not exit after its channel closed");
-                    return;
-                };
-                status
-            }
+        let status = if let Some(status) = status {
+            status
+        } else {
+            // A dead transport must not strand a relay job if no new request ever arrives.
+            let Ok(status) = timeout(DRAIN + super::STOP_SERVER_BOUND, wait).await else {
+                tracing::warn!("the WSL relay did not exit after its channel closed");
+                return;
+            };
+            status
         };
         match status {
             Ok(status) => {
@@ -254,7 +253,7 @@ impl Channel {
     async fn checked<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         tokio::select! {
             result = timeout(CALL_DEADLINE, work) => match result {
-                Ok(result) => return result,
+                Ok(result) => result,
                 Err(elapsed) => {
                     // One probe covers concurrent timeouts. Keep it alive even if the caller
                     // cancels, since h2 allows only one outstanding ping.

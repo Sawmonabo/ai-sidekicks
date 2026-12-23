@@ -238,12 +238,15 @@ impl ShellLaunchFailure {
                 break;
             }
             if let Some(system) = current.downcast_ref::<io::Error>() {
-                cause = match system.kind() {
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-                        TerminalStartFailure::DiskFull {}
-                    }
-                    io::ErrorKind::OutOfMemory => TerminalStartFailure::SystemLimitReached {},
-                    _ => resource_failure(system).unwrap_or(cause),
+                cause = if matches!(
+                    system.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) {
+                    TerminalStartFailure::DiskFull {}
+                } else if system.kind() == io::ErrorKind::OutOfMemory {
+                    TerminalStartFailure::SystemLimitReached {}
+                } else {
+                    resource_failure(system).unwrap_or(cause)
                 };
                 if let Some(inner) = system.get_ref() {
                     source = Some(inner);
@@ -261,12 +264,15 @@ impl ShellLaunchFailure {
 
     /// Classifies an error reading or entering the session's own working folder.
     pub fn folder(error: &io::Error) -> Self {
-        let cause = match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
-                TerminalStartFailure::WorkingFolderGone {}
-            }
-            io::ErrorKind::PermissionDenied => TerminalStartFailure::WorkingFolderAccessDenied {},
-            _ => return Self::from_error(error),
+        let cause = if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) {
+            TerminalStartFailure::WorkingFolderGone {}
+        } else if error.kind() == io::ErrorKind::PermissionDenied {
+            TerminalStartFailure::WorkingFolderAccessDenied {}
+        } else {
+            return Self::from_error(error);
         };
         Self {
             cause,

@@ -98,7 +98,7 @@ impl TakenInOrphans {
         return system::reap_taken_in_orphans(spawner);
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = spawner;
+            drop(spawner);
             Ok(())
         }
     }

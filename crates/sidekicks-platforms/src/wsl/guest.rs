@@ -45,7 +45,7 @@ impl Drop for GuestRequestHold {
     }
 }
 
-const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+const IDLE_EXIT: Duration = Duration::from_mins(10);
 
 /// Whether a guest home has the private name assigned to an isolated Windows installation.
 pub fn is_isolated_home(home: &Path) -> bool {

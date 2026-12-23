@@ -19,6 +19,7 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct Spawner {
     jobs: mpsc::Sender<Job>,
+    /// WSL connections shared by all callers of this spawner.
     pub(crate) distributions: std::sync::Arc<crate::wsl::Registry>,
 }
 

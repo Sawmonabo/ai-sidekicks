@@ -18,7 +18,7 @@ impl DaemonRunFolder {
             let program = program
                 .into_os_string()
                 .into_string()
-                .map_err(|_| io::Error::other("the Windows CLI path is not text"))?;
+                .map_err(|_path| io::Error::other("the Windows CLI path is not text"))?;
             Ok(Some((self.folder_path.join(PROGRAM_FILE), program)))
         }
         #[cfg(not(windows))]
@@ -95,7 +95,7 @@ pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<(
         return Err(command.exec());
     }
     #[cfg(not(target_os = "linux"))]
-    let _arguments = arguments;
+    let _ = arguments;
     Ok(())
 }
 

@@ -27,7 +27,7 @@ use super::{
 use crate::Spawner;
 
 const LIST_DEADLINE: Duration = Duration::from_secs(5);
-const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const RETRY_AFTER: Duration = Duration::from_hours(1);
 const BACKOFF_MS: [u64; 5] = [100, 300, 1000, 3000, 10_000];
 static WAKES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
 
