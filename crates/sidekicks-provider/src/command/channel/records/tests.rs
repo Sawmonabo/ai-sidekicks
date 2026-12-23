@@ -491,7 +491,7 @@ async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
     let mut follower = RecordFollower {
         session_id: session(),
         apart_run: None,
-        channel: Arc::clone(&channel),
+        channel: Arc::new(Arc::clone(&channel).into()),
         set: Arc::clone(&sets),
         waits: Arc::new(NoTerminals),
         line_capture: unnoted(unregistered_capture()),
