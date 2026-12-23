@@ -507,12 +507,14 @@ function startApplication(): void {
       // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and
       // leaves the service, runs and shells running.
       if (fixtureLaunch === undefined) {
-        followLogRetention(daemonLink, log);
+        const stopRetention = followLogRetention(daemonLink, log);
         supervisor.start();
         installQuitFlush(
           app,
           async () => {
             try {
+              notifications.dispose();
+              stopRetention();
               const pending = await Promise.allSettled([
                 previewPages.carry(),
                 openWindows.flushRenderer(),

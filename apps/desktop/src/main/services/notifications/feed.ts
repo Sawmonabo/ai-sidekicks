@@ -19,6 +19,7 @@ interface NotificationOptions extends PosterOptions {
 export class NotificationFeed {
   readonly #options: NotificationOptions;
   readonly #poster: NotificationPoster;
+  readonly #unsubscribe: () => void;
   #client: MainDaemonClient | undefined;
   #close: (() => void) | undefined;
   #latest: AttentionProjection | undefined;
@@ -34,7 +35,7 @@ export class NotificationFeed {
   public constructor(options: NotificationOptions) {
     this.#options = options;
     this.#poster = new NotificationPoster(options);
-    options.link.subscribe(({ connection }) => {
+    this.#unsubscribe = options.link.subscribe(({ connection }) => {
       const { client } = options.link;
       if (client !== this.#client) {
         this.#stop();
@@ -51,6 +52,13 @@ export class NotificationFeed {
         options.onSettled();
       }
     });
+  }
+
+  /** Cancel deliveries and retries before the app closes its service connection. */
+  public dispose(): void {
+    this.#unsubscribe();
+    this.#client = undefined;
+    this.#stop();
   }
 
   /** The notification server's answer on a desktop with no per-app permission API. */
@@ -161,8 +169,6 @@ export class NotificationFeed {
     const wait =
       SERVICE_START_BACKOFF_MS[Math.min(this.#failures, SERVICE_START_BACKOFF_MS.length - 1)];
     this.#failures++;
-    // A windowless poster must also exit when the service keeps refusing its subscription.
-    if (this.#failures === SERVICE_START_BACKOFF_MS.length) this.#options.onSettled();
     this.#latest = undefined;
     this.#retry = setTimeout(() => {
       this.#stop();
@@ -170,5 +176,7 @@ export class NotificationFeed {
         this.#follow(this.#client);
       }
     }, wait);
+    // A windowless launch can quit synchronously here and must be able to cancel the retry.
+    if (this.#failures === SERVICE_START_BACKOFF_MS.length) this.#options.onSettled();
   }
 }

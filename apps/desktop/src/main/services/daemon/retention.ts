@@ -12,7 +12,7 @@ import type { MainDaemonClient } from "./client/process.js";
 const DAY_MS = DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS / DEFAULT_KEEP_DIAGNOSTIC_LOGS_DAYS;
 
 /** Keep main's log on the same period as the service even when no settings page is open. */
-export function followLogRetention(link: DaemonLink, log: MainDiagnosticLog): void {
+export function followLogRetention(link: DaemonLink, log: MainDiagnosticLog): () => void {
   let current: MainDaemonClient | undefined;
   let close: (() => void) | undefined;
   let hasPeriod = false;
@@ -20,7 +20,7 @@ export function followLogRetention(link: DaemonLink, log: MainDiagnosticLog): vo
     hasPeriod = true;
     log.dropPastKeeping(keepMs);
   }
-  link.subscribe(({ connection }) => {
+  const unsubscribe = link.subscribe(({ connection }) => {
     if (!hasPeriod && (connection.kind === "degraded" || connection.kind === "stopped")) {
       applyPeriod(DEFAULT_KEEP_DIAGNOSTIC_LOGS_MS);
     }
@@ -41,4 +41,8 @@ export function followLogRetention(link: DaemonLink, log: MainDiagnosticLog): vo
       },
     );
   });
+  return () => {
+    unsubscribe();
+    close?.();
+  };
 }
