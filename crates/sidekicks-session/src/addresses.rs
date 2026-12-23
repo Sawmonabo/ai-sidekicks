@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use futures::stream::{self, BoxStream, StreamExt as _};
 use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionAddress, SessionAddresses};
@@ -59,23 +60,29 @@ impl SessionInboxAddresses {
         })
     }
 
+    /// Subscribe before reading to catch binds and releases that race the snapshot.
+    pub fn changes(&self, session_id: SessionId) -> BoxStream<'static, ()> {
+        self.addresser.as_ref().map_or_else(
+            || stream::pending().boxed(),
+            |addresser| addresser.address_changes(session_id),
+        )
+    }
+
     /// Lists the session's own place first and each other place once. A daemon without an
     /// inbox driver has no addresses to publish.
-    pub fn addresses_of(
-        &self,
-        session_id: &SessionId,
-        own_place: Option<&Place>,
-    ) -> SessionAddresses {
+    pub fn addresses_of(&self, session_id: &SessionId) -> SessionAddresses {
         let mut addresses = Vec::new();
         if let Some(addresser) = &self.addresser {
-            let own_place = own_place.or(self.own_system.as_ref());
-            let distributions = addresser.distribution_inboxes(session_id);
+            let bound = addresser.bound_inboxes(session_id);
+            let owner = bound.owner.map(Place::Wsl);
+            let own_place = owner.as_ref().or(self.own_system.as_ref());
+            let distributions = bound.distributions;
             let name_places = self.has_wsl_distribution
                 || matches!(own_place, Some(Place::Wsl(_)))
                 || !distributions.is_empty();
             let native = self.own_system.as_ref();
             if (own_place == native || self.installed_places.contains(&self.own_system))
-                && let Some(address) = addresser.native_inbox(session_id)
+                && let Some(address) = bound.native
             {
                 addresses.push(SessionAddress {
                     address,

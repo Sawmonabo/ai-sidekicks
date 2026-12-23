@@ -179,7 +179,7 @@ pub struct SessionRecord {
     /// administrator's, let it write, as its provider last reported them; empty where none does or
     /// none was reported yet.
     pub added_folders: Vec<SessionAddedFolder>,
-    /// The inboxes other sessions can write to, empty when no registered driver offers one.
+    /// The inboxes answering now. The context stream replaces this list as listeners change.
     #[garde(dive)]
     pub addresses: SessionAddresses,
     /// Its tags as first written, in the order of their case fold.
@@ -188,7 +188,7 @@ pub struct SessionRecord {
     pub tags: TagList,
 }
 
-/// The session's stable inbox addresses, one per place with its own place first.
+/// The session's live inbox addresses, one per place with its own place first when available.
 pub type SessionAddresses = UniqueList<SessionAddress, 0, { usize::MAX }>;
 
 /// One inbox the daemon holds for a session. Its place is omitted without a WSL 2 distribution.

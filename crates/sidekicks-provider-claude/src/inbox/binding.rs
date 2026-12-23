@@ -4,8 +4,10 @@
 use std::io;
 use std::sync::Arc;
 
+use futures::stream::{self, BoxStream, StreamExt as _};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_std::retry::waits::RETRY_WAITS;
 use tokio::sync::watch;
 use tokio_util::either::Either;
@@ -14,11 +16,66 @@ use tokio_util::task::AbortOnDropHandle;
 use super::distribution::Listener;
 use super::listener::{ClaudeSessionInboxes, record_inbox_failure};
 
+/// Wake followers when their listener or a shared receipt socket changes availability.
+#[derive(Clone, Default)]
+pub(crate) struct AddressChanges {
+    followed: KeyedWaits<SessionId, ()>,
+}
+
+impl AddressChanges {
+    /// Arm before the first read and before every later read. Changes while a wake is
+    /// pending coalesce into the snapshot taken after that wake.
+    pub(super) fn follow(&self, session: SessionId) -> BoxStream<'static, ()> {
+        let waits = self.followed.clone();
+        let first = waits.arm(session);
+        stream::unfold((waits, first), move |(waits, pending)| async move {
+            pending.settled().await;
+            let next = waits.arm(session);
+            Some(((), (waits, next)))
+        })
+        .boxed()
+    }
+
+    fn changed(&self, session: Option<SessionId>) {
+        match session {
+            Some(id) => self.followed.settle_all(&id, ()),
+            None => self.followed.settle_where(|_| true, ()),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Status {
     Opening,
     Listening(FilesystemPath),
     Unavailable(Arc<io::Error>),
+}
+
+struct Publication {
+    status: watch::Sender<Status>,
+    changes: AddressChanges,
+    session: Option<SessionId>,
+}
+
+impl Publication {
+    fn set(&self, next: Status) {
+        let visible = matches!(next, Status::Listening(_));
+        let previous = self.status.send_replace(next);
+        if visible || matches!(previous, Status::Listening(_)) {
+            self.changes.changed(self.session);
+        }
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        // A released listener can be aborted in the middle of serving.
+        if matches!(&*self.status.borrow(), Status::Listening(_)) {
+            self.set(Status::Unavailable(Arc::new(
+                io::ErrorKind::NotConnected.into(),
+            )));
+        }
+    }
 }
 
 /// The address and lifetime of a listener owned by the daemon.
@@ -33,15 +90,23 @@ impl Binding {
         self.serving.is_finished()
     }
 
-    /// Only the listener that successfully bound an address can publish it.
-    pub(super) fn address(&self) -> Option<FilesystemPath> {
+    /// Hold the receipt socket's availability through the read of the session's address.
+    pub(super) fn while_listening(
+        &self,
+        read: impl FnOnce(&FilesystemPath) -> Option<FilesystemPath>,
+    ) -> Option<FilesystemPath> {
         if self.is_finished() {
             return None;
         }
         match &*self.status.borrow() {
-            Status::Listening(address) => Some(address.clone()),
+            Status::Listening(address) => read(address),
             Status::Opening | Status::Unavailable(_) => None,
         }
+    }
+
+    /// Only the listener that successfully bound an address can publish it.
+    pub(super) fn address(&self) -> Option<FilesystemPath> {
+        self.while_listening(|address| Some(address.clone()))
     }
 
     /// Wait only for the first attempt. A failed bind or a released listener fails the
@@ -75,16 +140,21 @@ impl Binding {
     where
         Opening: Future<Output = io::Result<(Listener, FilesystemPath)>> + Send + 'static,
     {
+        let (sender, status) = watch::channel(Status::Opening);
+        let report = Publication {
+            status: sender,
+            changes: owner.addresser.changes().clone(),
+            session,
+        };
         let owner = Arc::downgrade(owner);
         let daemon = daemon.map(|binding| binding.status.clone());
-        let (report, status) = watch::channel(Status::Opening);
         let serving = AbortOnDropHandle::new(tokio::spawn(async move {
             if let Some(mut daemon) = daemon {
                 loop {
                     match &*daemon.borrow_and_update() {
                         Status::Listening(_) => break,
                         status => {
-                            report.send_replace(status.clone());
+                            report.set(status.clone());
                         }
                     }
                     if daemon.changed().await.is_err() {
@@ -101,7 +171,7 @@ impl Binding {
                             None => Either::Right(inboxes.serve_daemon(listener)),
                         };
                         drop(inboxes);
-                        report.send_replace(Status::Listening(address));
+                        report.set(Status::Listening(address));
                         let started = tokio::time::Instant::now();
                         serving.await;
                         if started.elapsed() >= RETRY_WAITS[0] {
@@ -115,7 +185,7 @@ impl Binding {
                         error
                     }
                 };
-                report.send_replace(Status::Unavailable(Arc::new(error)));
+                report.set(Status::Unavailable(Arc::new(error)));
                 let Some(wait) = waits.next() else {
                     return;
                 };

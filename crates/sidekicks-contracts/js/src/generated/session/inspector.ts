@@ -1,12 +1,13 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The reads behind a session's inspector sections, and the `Auto memory` switch. Every figure and list is the provider's own report for this session.
+// The session's inspector sections, live inboxes and the `Auto memory` switch.
 
 import type { SubscribeAcknowledgmentResponse } from "../jsonrpc/streaming.js";
 import type { ProviderId } from "../provider/id.js";
 import type { SessionAddressedRequest } from "./controls/methods.js";
 import type { SessionId } from "./id.js";
+import type { SessionAddress } from "./methods.js";
 
 /**
  * How the provider marks a bucket: counted as used, deferred (dimmed and left out of the used
@@ -63,6 +64,16 @@ export type SessionContextBreakdown =
        * Reasoning tokens.
        */
       reasoningTokens: number;
+    };
+/**
+ * One complete replacement on the context stream. Each fact changes independently.
+ */
+export type SessionContextUpdate =
+  | {
+      reading: SessionContextReading;
+    }
+  | {
+      addresses: SessionAddress[];
     };
 /**
  * Whether a memory path is a file or a folder.
@@ -852,7 +863,7 @@ export interface SessionInspectorMethodTypes {
   readonly "session.context.subscribe": {
     readonly params: SessionAddressedRequest;
     readonly result: SubscribeAcknowledgmentResponse;
-    readonly emission: SessionContextReading;
+    readonly emission: SessionContextUpdate;
   };
   readonly "session.memory.read": {
     readonly params: SessionAddressedRequest;

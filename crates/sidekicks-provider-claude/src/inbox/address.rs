@@ -8,16 +8,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
+use futures::stream::BoxStream;
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::create_missing_private_folders;
 use sidekicks_provider::driver::ports::SessionPlace;
-use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+use sidekicks_provider::port::session_inbox_address::{BoundInboxes, SessionInboxAddresser};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_workspace::wsl::native_place;
 
+use super::binding::AddressChanges;
 use super::distribution::DistributionInboxes;
 use super::listener::ClaudeSessionInboxes;
 
@@ -64,6 +66,9 @@ const SOCKET_SUFFIX: &str = ".sock";
 /// Paths for binding a listener or recognizing a reserved destination. Only a bound
 /// listener can supply an address to a sender.
 pub(crate) trait InboxPaths: Send + Sync {
+    /// Listener changes observed by readers of these paths.
+    fn changes(&self) -> &AddressChanges;
+
     /// The socket name to attempt in the local system.
     fn native_path(&self, session: Option<&SessionId>) -> FilesystemPath;
 }
@@ -71,6 +76,7 @@ pub(crate) trait InboxPaths: Send + Sync {
 /// Claude Code's inbox addresses use its socket folder for POSIX places and pipes on Windows.
 pub(crate) struct ClaudeRegisteredPlacesAddresser {
     places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
+    changes: AddressChanges,
     native: OnceLock<Weak<ClaudeSessionInboxes>>,
     /// The running distributions that have bound session inboxes.
     pub(crate) distributions: Option<Arc<DistributionInboxes>>,
@@ -84,6 +90,7 @@ impl ClaudeRegisteredPlacesAddresser {
     ) -> Self {
         Self {
             places,
+            changes: AddressChanges::default(),
             native: OnceLock::new(),
             distributions,
         }
@@ -96,6 +103,10 @@ impl ClaudeRegisteredPlacesAddresser {
 }
 
 impl InboxPaths for ClaudeRegisteredPlacesAddresser {
+    fn changes(&self) -> &AddressChanges {
+        &self.changes
+    }
+
     fn native_path(&self, session: Option<&SessionId>) -> FilesystemPath {
         let native = native_place();
         let place = native.as_ref();
@@ -120,16 +131,23 @@ impl InboxPaths for ClaudeRegisteredPlacesAddresser {
 }
 
 impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
-    fn native_inbox(&self, session_id: &SessionId) -> Option<FilesystemPath> {
-        self.native.get()?.upgrade()?.native_inbox(session_id)
+    fn bound_inboxes(&self, session_id: &SessionId) -> BoundInboxes {
+        let mut bound = BoundInboxes {
+            native: self
+                .native
+                .get()
+                .and_then(Weak::upgrade)
+                .and_then(|host| host.native_inbox(session_id)),
+            ..BoundInboxes::default()
+        };
+        if let Some(distributions) = &self.distributions {
+            distributions.read_inboxes(session_id, &mut bound);
+        }
+        bound
     }
 
-    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
-        self.distributions
-            .as_ref()
-            .map_or_else(Vec::new, |distributions| {
-                distributions.addresses(session_id)
-            })
+    fn address_changes(&self, session_id: SessionId) -> BoxStream<'static, ()> {
+        self.changes.follow(session_id)
     }
 }
 

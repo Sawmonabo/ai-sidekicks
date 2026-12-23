@@ -131,8 +131,8 @@ export interface ComposerOfferStream {
 }
 
 /**
- * A stream of a session's context reading: the reading now, then each new one. It carries no
- * session-event kind, and the fixture scripts no reading, so it delivers nothing there.
+ * A session's context reading and live inbox addresses. The stream carries no session-event
+ * kind, and the fixture scripts no updates.
  */
 export interface SessionContextStream {
   readonly scope: "session-context";

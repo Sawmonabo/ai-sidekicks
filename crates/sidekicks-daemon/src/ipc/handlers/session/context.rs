@@ -1,39 +1,106 @@
-//! `session.context.subscribe`: a session's context reading, the one that feeds the ring and the
-//! inspector's `Context` section alike. A subscriber reads the held reading at once and then only
-//! the newest after each change; its stream finishes once the session closes.
+//! The session's latest context reading and its reachable inboxes change independently.
+//! Only the reading survives a daemon restart.
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use futures::stream::{BoxStream, StreamExt as _};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::session::controls::methods::SessionAddressedRequest;
-use sidekicks_contracts::session::inspector::{SessionContextReading, SessionContextSubscribe};
-use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
-use sidekicks_ipc::stream::feed::Feed;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::{
+    SessionContextReading, SessionContextSubscribe, SessionContextUpdate,
+};
+use sidekicks_contracts::session::methods::SessionAddresses;
+use sidekicks_ipc::registry::{
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+};
+use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_session::addresses::SessionInboxAddresses;
 use sidekicks_session::readings::context::ContextReadings;
 
-/// Registers `session.context.subscribe` over `readings`; a session this daemon holds no row for
-/// is refused `session.notFound`, leaving nothing open. Fails the start when the method is already
-/// registered.
+/// Registers `session.context.subscribe`, refusing missing sessions before following inboxes.
+/// Fails startup if the method is already registered.
 pub(crate) fn register_context_subscribe(
     registry: &mut MethodRegistryBuilder,
     readings: Arc<ContextReadings>,
+    addresses: Arc<SessionInboxAddresses>,
 ) -> Result<(), RegistrationError> {
     registry.register_subscription::<SessionContextSubscribe, _>(
         move |request: SessionAddressedRequest,
               _context: HandlerContext,
               subscription_id: SubscriptionId| {
             let readings = Arc::clone(&readings);
+            let addresses = Arc::clone(&addresses);
             async move {
-                let feed = LatestValueFeed::open(|outlet| async move {
-                    Ok(readings.follow(request.session_id, outlet).await?)
+                let session_id = request.session_id;
+                let context = LatestValueFeed::open(|outlet| async move {
+                    Ok(readings.follow(session_id, outlet).await?)
                 })
                 .await?;
-                let feed: Box<dyn Feed<Emission = SessionContextReading>> = Box::new(feed);
+                let feed = SessionContextFeed {
+                    session_id,
+                    context,
+                    changes: addresses.changes(session_id),
+                    addresses,
+                    previous: None,
+                    is_opening: true,
+                };
+                let feed: Box<dyn Feed<Emission = SessionContextUpdate>> = Box::new(feed);
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
             .boxed()
         },
     )
+}
+
+struct SessionContextFeed<Detach: FnOnce() + Send> {
+    session_id: SessionId,
+    context: LatestValueFeed<SessionContextReading, Detach>,
+    changes: BoxStream<'static, ()>,
+    addresses: Arc<SessionInboxAddresses>,
+    previous: Option<SessionAddresses>,
+    is_opening: bool,
+}
+
+impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
+    type Emission = SessionContextUpdate;
+
+    fn next<'a>(
+        &'a mut self,
+        gate: &'a dyn SendGate,
+    ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
+        async move {
+            loop {
+                if gate.ready().await.is_err() {
+                    return Ok(None);
+                }
+                let reading = self.context.next(gate);
+                let ready = if self.is_opening {
+                    // An already closed session ends without an address snapshot.
+                    self.is_opening = false;
+                    reading.now_or_never()
+                } else if self.previous.is_none() {
+                    // Even a continuously busy provider must yield the initial snapshot.
+                    None
+                } else {
+                    tokio::select! {
+                        value = reading => Some(value),
+                        Some(()) = self.changes.next() => None,
+                    }
+                };
+                if let Some(value) = ready {
+                    return Ok(value?.map(SessionContextUpdate::Reading));
+                }
+                let current = self.addresses.addresses_of(&self.session_id);
+                if self.previous.as_ref() != Some(&current) {
+                    self.previous = Some(current.clone());
+                    return Ok(Some(SessionContextUpdate::Addresses(current)));
+                }
+            }
+        }
+        .boxed()
+    }
 }

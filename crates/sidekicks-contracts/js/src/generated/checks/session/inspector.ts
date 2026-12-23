@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The reads behind a session's inspector sections, and the `Auto memory` switch. Every figure and list is the provider's own report for this session.
+// The session's inspector sections, live inboxes and the `Auto memory` switch.
 
 import { type CompiledSchemaCheck, ucs2length } from "../../../schema-check.js";
 import type {

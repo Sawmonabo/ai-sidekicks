@@ -430,7 +430,8 @@ function compactionBridge(
     compactions: () => answering.calls.filter((call) => call.method === "session.context.compact"),
     deliverReading: async (reading) => {
       await act(async () => {
-        deliver(reading);
+        deliver({ reading });
+        deliver({ addresses: [] });
         await crossMacrotaskBoundary();
       });
     },

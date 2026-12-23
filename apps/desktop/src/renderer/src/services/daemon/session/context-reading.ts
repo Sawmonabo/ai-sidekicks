@@ -1,9 +1,12 @@
-// A session's context reading as the daemon sends it, followed through `session.context.subscribe`,
-// which delivers the reading now and again on each usage report, model change and compaction start
-// or end. A refused stream is handed on as the reading being lost.
+// The ring and Inspector share one stream. A listener can change while the provider is silent,
+// and a usage report leaves the list of reachable inboxes alone.
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { SessionContextReading } from "@ai-sidekicks/contracts/session/inspector";
+import type {
+  SessionContextReading,
+  SessionContextUpdate,
+} from "@ai-sidekicks/contracts/session/inspector";
+import type { SessionAddress } from "@ai-sidekicks/contracts/session/methods";
 
 import { SESSION_CONTEXT_STREAM } from "#shared/daemon/streams.js";
 import { SharedFeed } from "#renderer/store/shared-feed.js";
@@ -13,12 +16,19 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
 
-/** One delivery: the session's context reading, or word that it could not be read. */
+/** The current context reading, its absence, or a refusal to follow the session. */
 export type SessionContextFrame =
   | { readonly kind: "read"; readonly reading: SessionContextReading }
+  | { readonly kind: "empty" }
   | { readonly kind: "lost" };
 
-type ContextFeed = SharedFeed<SessionContextFrame, SessionContextFrame | undefined>;
+interface SessionContextState {
+  readonly frame?: SessionContextFrame;
+  readonly addresses?: readonly SessionAddress[];
+}
+
+type ContextDelivery = SessionContextUpdate | "disconnected" | "refused";
+type ContextFeed = SharedFeed<ContextDelivery, SessionContextState | undefined>;
 const CONTEXT = new HeldValueKey<ContextFeed>();
 
 /** The ring and Inspector hold one context stream until the last reader releases it. */
@@ -30,29 +40,46 @@ export function sessionContextFeed(
   return session.heldValues.valueOf(
     CONTEXT,
     () =>
-      new SharedFeed<SessionContextFrame, SessionContextFrame | undefined>(
+      new SharedFeed<ContextDelivery, SessionContextState | undefined>(
         (onFrame) => followSessionContextReading(bridge, sessionId, onFrame),
-        { initial: undefined, open: () => (_state, frame) => frame },
+        {
+          initial: undefined,
+          open: () => (state, update) => {
+            if (update === "disconnected") return { frame: { kind: "empty" }, addresses: [] };
+            if (update === "refused") return { frame: { kind: "lost" }, addresses: [] };
+            if ("reading" in update) {
+              return { ...state, frame: { kind: "read", reading: update.reading } };
+            }
+            // A session can be reachable before it has any measured usage.
+            const frame = state?.frame;
+            return {
+              frame: frame === undefined || frame.kind === "lost" ? { kind: "empty" } : frame,
+              addresses: update.addresses,
+            };
+          },
+        },
       ),
   );
 }
 
-/** Follow one session's context reading, handing each frame on, until the handle releases it. */
 function followSessionContextReading(
   bridge: PlatformBridge,
   sessionId: SessionId,
-  onFrame: (frame: SessionContextFrame) => void,
+  onFrame: (update: ContextDelivery) => void,
 ): Unsubscribe {
-  return openReopeningSubscription<SessionContextReading>({
+  return openReopeningSubscription<SessionContextUpdate>({
     signal: bridge.transportReconnect,
     subject: SESSION_CONTEXT_STREAM,
     firstOpenFailure: "refuseAndRetry",
     open: (deliver, onEnded) =>
-      bridge.daemon.subscribe(SESSION_CONTEXT_STREAM, { sessionId }, deliver, onEnded),
-    onFrame: (reading) => onFrame({ kind: "read", reading }),
+      bridge.daemon.subscribe(SESSION_CONTEXT_STREAM, { sessionId }, deliver, (end) => {
+        onFrame("disconnected");
+        onEnded(end);
+      }),
+    onFrame,
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) {
-        onFrame({ kind: "lost" });
+        onFrame("refused");
       }
     },
   });

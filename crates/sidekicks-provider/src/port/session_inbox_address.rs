@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
@@ -40,13 +41,23 @@ pub trait SessionInboxHost: Send + Sync {
     fn release(&self, session_id: SessionId);
 }
 
-/// The inbox addresses the daemon holds, per place, in each place's own form, so the provider's
-/// sessions there answer a message sent from them.
-pub trait SessionInboxAddresser: Send + Sync {
-    /// The live native address, absent while a listener has yet to bind or has ended.
-    fn native_inbox(&self, session_id: &SessionId) -> Option<FilesystemPath>;
+/// The session's bound inboxes and the distribution that owns it, if any.
+#[derive(Default)]
+pub struct BoundInboxes {
+    /// The native socket or pipe, absent while a listener has yet to bind or has ended.
+    pub native: Option<FilesystemPath>,
+    /// The session's own distribution, even while that distribution is asleep.
+    pub owner: Option<WslPlace>,
+    /// Each listening distribution and the path it reported.
+    pub distributions: Vec<(WslPlace, FilesystemPath)>,
+}
 
-    /// Live guest addresses read together with their distribution so a disappearing listener
-    /// cannot be replaced by a guessed path.
-    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<(WslPlace, FilesystemPath)>;
+/// The live inboxes a session can receive messages through.
+pub trait SessionInboxAddresser: Send + Sync {
+    /// Read the listener host's current addresses.
+    fn bound_inboxes(&self, session_id: &SessionId) -> BoundInboxes;
+
+    /// Subscribe before reading. Each item requests a fresh snapshot and dropping the stream
+    /// releases its registration immediately.
+    fn address_changes(&self, session_id: SessionId) -> BoxStream<'static, ()>;
 }

@@ -1,9 +1,5 @@
-//! The reads behind a session's inspector sections, and the one switch the inspector carries: what
-//! fills the context (the same reading feeds the composer's ring), the memory paths with the
-//! `Auto memory` switch, and the hooks the provider listed, in the shape of its own listing. Every
-//! figure and list is the provider's own report for this session, read by the daemon and never
-//! computed on the screen; a session whose provider has reported none yet says it lists them at
-//! its next start.
+//! The inspector's live context readings and inbox addresses, memory paths, and provider hooks.
+//! The context reading also feeds the composer's ring.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,6 +10,7 @@ use crate::method::methods;
 use crate::provider::id::ProviderId;
 use crate::session::controls::methods::SessionAddressedRequest;
 use crate::session::id::SessionId;
+use crate::session::methods::SessionAddresses;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
 use crate::wire::integer::SafeInt;
@@ -188,6 +185,16 @@ pub struct SessionContextReading {
     pub usage: Option<SessionContextUsage>,
     /// Whether a compaction of the session's conversation runs now; live only, never stored.
     pub is_compacting: bool,
+}
+
+/// One complete replacement on the context stream. Each fact changes independently.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum SessionContextUpdate {
+    /// The provider's latest context reading.
+    Reading(#[garde(dive)] SessionContextReading),
+    /// The inboxes answering now, including an empty list when the last listener ends.
+    Addresses(#[garde(dive)] SessionAddresses),
 }
 
 /// Whether a memory path is a file or a folder.
@@ -813,12 +820,12 @@ session_hook_list_response! {
 methods! {
     /// The inspector methods' wire contract: name, procedure type and types.
     pub const SESSION_INSPECTOR_METHOD_DESCRIPTORS = [
-        /// Streams the session's context readings.
+        /// Streams the session's context readings and live inbox addresses.
         SessionContextSubscribe = subscription "session.context.subscribe" {
             mutating: false,
             params: SessionAddressedRequest,
             result: SubscribeAcknowledgmentResponse,
-            emission: SessionContextReading,
+            emission: SessionContextUpdate,
             refusals: [SessionNotFound],
         },
         /// Reads the inspector's `Memory` section.
@@ -848,8 +855,7 @@ methods! {
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/inspector",
-    doc: "The reads behind a session's inspector sections, and the `Auto memory` switch. Every \
-          figure and list is the provider's own report for this session.",
+    doc: "The session's inspector sections, live inboxes and the `Auto memory` switch.",
     definitions: &[
         Definition::read::<SessionCompactionBound>(),
         Definition::read::<SessionContextCategoryKind>(),
@@ -858,6 +864,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionContextBreakdown>(),
         Definition::read::<SessionContextUsage>(),
         Definition::read::<SessionContextReading>(),
+        Definition::read::<SessionContextUpdate>(),
         Definition::read::<SessionMemoryEntryKind>(),
         Definition::read::<SessionMemoryEntry>(),
         Definition::read::<SessionAutoMemoryReading>(),

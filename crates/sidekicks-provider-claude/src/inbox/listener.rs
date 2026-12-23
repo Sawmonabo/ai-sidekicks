@@ -69,7 +69,8 @@ const REFUSED_RECHECK_WAIT: Duration = Duration::from_millis(50);
 pub(crate) struct ClaudeSessionInboxes {
     /// The sent messages the hosted streams have yet to acknowledge.
     pub(super) hosted: Arc<crate::delivery::peer_arrival::ClaudeHostedMessages>,
-    addresser: Arc<dyn InboxPaths>,
+    /// Supplies paths and publishes changes to the bound addresses.
+    pub(super) addresser: Arc<dyn InboxPaths>,
     distributions: Option<Arc<DistributionInboxes>>,
     session_wakes: Arc<PortRegistration<Arc<dyn SessionWaker>>>,
     slots: ClaudeSessionSlots,
@@ -233,7 +234,7 @@ impl ClaudeSessionInboxes {
     /// The live receipt address in the process's own socket namespace.
     pub(crate) fn daemon_inbox_in(&self, guest: Option<&WslPlace>) -> Option<FilesystemPath> {
         match guest {
-            Some(place) => self.distributions.as_ref()?.address(place, None),
+            Some(place) => self.distributions.as_ref()?.bound_daemon_address(place),
             None => self
                 .daemon_inbox
                 .get()

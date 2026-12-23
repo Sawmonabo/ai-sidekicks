@@ -367,7 +367,7 @@ pub(crate) fn register_method_tables(
         services.sessions,
         Arc::clone(&services.drafts),
         Arc::clone(&services.staged_attachments) as Arc<dyn StagedAttachments>,
-        services.inbox_addresses,
+        Arc::clone(&services.inbox_addresses),
     )?;
     let mcp_servers = Arc::new(services.mcp_servers);
     let attachments = Arc::new(SessionAttachmentMethods {
@@ -392,7 +392,11 @@ pub(crate) fn register_method_tables(
     register_fork(builder, services.forks)?;
     register_session_snapshots(builder, services.session_snapshots)?;
     register_session_search(builder, services.session_search)?;
-    register_context_subscribe(builder, Arc::clone(&services.context_readings))?;
+    register_context_subscribe(
+        builder,
+        Arc::clone(&services.context_readings),
+        services.inbox_addresses,
+    )?;
     register_session_restart(
         builder,
         Arc::clone(&services.session_controls.provider_sessions),

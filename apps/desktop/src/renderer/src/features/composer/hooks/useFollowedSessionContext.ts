@@ -5,7 +5,10 @@ import { useEffect } from "react";
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
+import {
+  sessionContextFeed,
+  type SessionContextFrame,
+} from "#renderer/services/daemon/session/context-reading.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { FollowedSessionContext } from "../followed-session-context.js";
@@ -32,8 +35,13 @@ export function useFollowedSessionContext(
       return undefined;
     }
     const feed = sessionContextFeed(bridge, session, wireSessionId);
+    let previous: SessionContextFrame | undefined;
     const update = (): void => {
-      if (feed.state !== undefined) sessionContext.take(feed.state);
+      const frame = feed.state?.frame;
+      if (frame !== undefined && frame !== previous) {
+        previous = frame;
+        sessionContext.take(frame);
+      }
     };
     update();
     return feed.watch(update);

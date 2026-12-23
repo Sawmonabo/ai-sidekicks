@@ -227,17 +227,9 @@ interface SessionRecord {
   permissionLevel: PermissionLevel;
   sessionMode: SessionMode;
   waitingChanges: SessionWaitingChange[];
-  // The addresses another session writes to when it messages this one — what the session inspector
-  // offers as `Copy address`, one row each. Each names an inbox the daemon holds for the session in
-  // one place where Claude Code is installed — a socket in Claude Code's default socket folder of
-  // that place, named so Claude Code answers it from any folder (a named pipe on Windows), stable for
-  // the session's whole life — the session's own place first; the daemon forwards each frame to the
-  // live process and, while the session sleeps, takes the first frame, wakes the session through
-  // Claude Code's resume and delivers the frame as the message. Never empty and unique by place: one
-  // entry with no place on macOS, Linux and a Windows computer without a WSL 2 distribution. No read
-  // of its own exists, deliberately — the one surface that shows them already reads this snapshot,
-  // and a second verb would be a second source for one fact (Spec-014 §Sessions Talking To Each
-  // Other).
+  // The inboxes listening now, one per place, with the session's own place first when available.
+  // The place is omitted on a computer without a WSL 2 distribution. The list is empty if no
+  // inbox is listening. Each `{addresses}` frame on `session.context.subscribe` replaces it.
   addresses: SessionAddress[];
   createdAt: string;
   updatedAt: string;
@@ -883,6 +875,6 @@ The console's `session.*` operations beyond the [Plan-005](../../plans/005-local
 
 **Every search read goes over one index.** The palette's search box and a session's own find box are answered by ONE daemon search over session titles, message text, tool calls, session group names and tags, so the find box counts tool rows through it: `session.search`, the cross-session form, returns hits grouped by session, each hit carrying its own message anchor, in the index's own ranked order with no cap; `transcript.search`, the single-session form, pages that session's hits in either direction and counts matching rows inside the requested bounds, so the find box counts the whole session and loads the history a hit sits in only when the person steps to it. The single-session form includes reasoning and persisted system messages. Before counting and paging, the daemon checks interruption text against the live agent tree and writes counts in the reader's number locale. It uses ICU decimal formatting for the same grouping as the desktop and uses the same Unicode mark classes for indexing and highlighting so that marks that spell sounds stay in their words. A streamed reply counts once, at its first readable piece. Both shapes are in the §Plan-001 block above. `transcript.search` sits in the `transcript` namespace with the session's other row reads and is registered in [§Transcript Method-Name Registry](./transcript-payloads.md#transcript-method-name-registry). The renderer walks no rows it does not hold, which is the whole reason the read is daemon-side. The index behind both is the daemon's own full-text index on Tantivy over session titles, message text, tool calls, session group names and tags, fed from the daemon's SQLite database through an outbox ([ADR-041](../../decisions/041-session-search-on-tantivy.md), [Session Search Index Tables §Session Search Index](../schemas/local-sqlite-session-search-tables.md#session-search-index)).
 
-**A session's address mints no read.** The addresses another session writes to when it messages this one ride `SessionRecord` above as `addresses`, one `{place?, address}` per place where Claude Code is installed, the session's own place first, because the one surface that shows it — the inspector's `Copy address` — already reads that record, and a second verb would be a second source for one fact. Each is an inbox the daemon holds for the session, present for the session's whole life. The two operations two sessions actually talk through are tools the daemon serves to the providers and are registered in orchestration-payloads.md §Plan-013's registry note, not here.
+**The inspector follows the session's addresses.** `SessionRecord.addresses` supplies the first list for `Copy address`. On each open, `session.context.subscribe` sends the current list as `{addresses}`, even if the provider has yet to report context usage. A listener that starts, fails or stops changes that list. An empty list or the end of the stream clears the addresses. The daemon serves the messaging tools to providers as described in [orchestration payloads](./orchestration-payloads.md).
 
 **`Copy link` and `sidekicks open <address>` mint no method.** A session's link is `sidekicks://session/<id>`, one form with one function that composes it and one that parses it in `crates/sidekicks-contracts/js`, and three places share it: the session's `Copy link` copies it as one plain line, main's link handler routes it, and `sidekicks open <address>` on the CLI hands it to the running app through the platform's own registered link type, so it adds no second path into the app and carries nothing the address does not. The link handler is in the main process ([Spec-021 §Main Process Responsibilities](../../specs/021-desktop-app-and-renderer.md#main-process-responsibilities)): it parses the link, drops a malformed one, and hands the renderer only the parsed `SessionId` through `window.subscribeToNavigationRequest`. No daemon wire surface is involved.

@@ -7,12 +7,14 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { placedPath } from "#renderer/lib/place.js";
 import { formatCount, formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
 import { NO_INSPECTED_CHECKOUT_SENTENCE } from "#renderer/services/daemon/session/workspace.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { useInspectedWorkspace } from "../hooks/useInspectedWorkspace.js";
@@ -48,6 +50,9 @@ export function InspectedEntity({
   const locale = useClockLocale();
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
   const identity = useSessionStore(session, (state) => state.identity);
+  const feed = sessionContextFeed(usePlatformBridge(), session, sessionId);
+  const liveAddresses = useSharedFeedState(feed, undefined, (state) => state?.addresses);
+  const addresses = liveAddresses ?? identity?.addresses ?? [];
   const { read, state } = repository;
   const checkout = state.kind === "loaded" ? state.value : undefined;
   const mount = checkout?.mount;
@@ -121,8 +126,12 @@ export function InspectedEntity({
           <Fact label="Notifications">
             <span>{(muted ?? identity.muted) ? "Muted" : "Not muted"}</span>
           </Fact>
-          {identity.addresses.map((inbox) => (
-            <Address key={inbox.address} inbox={inbox} showPlace={identity.addresses.length > 1} />
+          {addresses.map((inbox) => (
+            <Address
+              key={placedPath(inbox.address, inbox.place)}
+              inbox={inbox}
+              showPlace={addresses.length > 1}
+            />
           ))}
         </>
       ) : null}

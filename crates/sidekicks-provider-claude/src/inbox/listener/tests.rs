@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use futures::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
@@ -27,6 +27,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::ClaudeSessionInboxes;
 use crate::inbox::address::{InboxPaths, fresh_process_socket};
+use crate::inbox::binding::AddressChanges;
 use crate::inbox::distribution::ProcessSocket;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::scripted::daemon_services::RecordingPorts;
@@ -39,6 +40,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 // Private names for both listeners, independent of any running daemon.
 struct ScratchAddresser {
+    changes: AddressChanges,
     session: FilesystemPath,
     daemon: FilesystemPath,
 }
@@ -64,6 +66,7 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
     let slots = ClaudeSessionSlots::new(Arc::new(|_predecessor| {}));
     let wakes = Arc::new(PortRegistration::new("session wakes"));
     let addresser = Arc::new(ScratchAddresser {
+        changes: AddressChanges::default(),
         session: socket_address(&new_socket()),
         daemon: socket_address(&new_socket()),
     });
@@ -82,7 +85,12 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
         Arc::clone(&readings),
         Arc::default(),
     ));
+    let mut updates = addresser.changes.follow(session_id);
     Arc::clone(&inboxes).listen(session_id, None).await;
+    tokio::time::timeout(PATIENCE, updates.next())
+        .await
+        .expect("a listener becoming available wakes the subscriber")
+        .expect("still following");
     assert_eq!(
         inboxes.native_inbox(&session_id).as_ref(),
         Some(session_inbox)
@@ -188,6 +196,10 @@ async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_in
         ]
     );
     inboxes.release_all();
+    tokio::time::timeout(PATIENCE, updates.next())
+        .await
+        .expect("releasing the listener wakes the subscriber")
+        .expect("still following");
     assert!(inboxes.native_inbox(&session_id).is_none());
 }
 
@@ -225,6 +237,10 @@ async fn the_sweep_removes_only_the_daemons_sockets_no_process_answers() {
 }
 
 impl InboxPaths for ScratchAddresser {
+    fn changes(&self) -> &AddressChanges {
+        &self.changes
+    }
+
     fn native_path(&self, session: Option<&SessionId>) -> FilesystemPath {
         match session {
             Some(_) => self.session.clone(),

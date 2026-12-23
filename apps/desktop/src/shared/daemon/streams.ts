@@ -139,7 +139,7 @@ export const SESSION_PROVIDER_COMMAND_STREAM: Subscription<"session.providerComm
 export const SESSION_MCP_SERVER_STREAM: Subscription<"session.mcpServer.subscribe"> =
   "session.mcpServer.subscribe";
 
-/** The subscription name for a session's context reading: the reading now, then each new one. */
+/** The session's latest context reading and live inbox addresses. */
 export const SESSION_CONTEXT_STREAM: Subscription<"session.context.subscribe"> =
   "session.context.subscribe";
 

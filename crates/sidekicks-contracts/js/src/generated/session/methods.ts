@@ -200,7 +200,7 @@ export interface SessionRecord {
    */
   addedFolders: SessionAddedFolder[];
   /**
-   * The inboxes other sessions can write to, empty when no registered driver offers one.
+   * The inboxes answering now. The context stream replaces this list as listeners change.
    */
   addresses: SessionAddress[];
   /**

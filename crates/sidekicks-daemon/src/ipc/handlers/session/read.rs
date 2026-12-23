@@ -87,7 +87,7 @@ async fn read_session(
         added_folders,
         tags,
     } = session;
-    let addresses = sources.addresses.addresses_of(&session_id, place.as_ref());
+    let addresses = sources.addresses.addresses_of(&session_id);
     Ok(SessionReadResponse {
         session: SessionRecord {
             workflow_definition_id,

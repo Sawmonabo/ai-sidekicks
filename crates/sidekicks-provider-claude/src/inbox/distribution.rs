@@ -18,6 +18,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::installation::read_place_readings;
+use sidekicks_provider::port::session_inbox_address::BoundInboxes;
 use sidekicks_provider::wsl::Request;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::read::read_with_one_retry;
@@ -169,60 +170,66 @@ impl ProcessSocket {
 #[derive(Default)]
 struct Bindings {
     sessions: HashMap<SessionId, Option<WslPlace>>,
-    listeners: HashMap<(WslPlace, Option<SessionId>), Binding>,
+    listeners: HashMap<WslPlace, GuestListeners>,
     changed: Arc<Notify>,
     observer: Option<AbortOnDropHandle<()>>,
 }
 
+struct GuestListeners {
+    daemon: Binding,
+    sessions: HashMap<SessionId, Binding>,
+}
+
 impl Bindings {
-    fn listen(
+    fn listeners_for(
         &mut self,
         spawner: &Spawner,
         owner: &Arc<ClaudeSessionInboxes>,
         place: &WslPlace,
-        session: Option<SessionId>,
-    ) -> &Binding {
-        let key = (place.clone(), session);
-        let needs_binding = self.listeners.get(&key).is_none_or(Binding::is_finished);
-        let daemon = if session.is_some() {
-            Some(self.listen(spawner, owner, place, None))
-        } else {
-            None
-        };
-        if needs_binding {
-            let spawner = spawner.clone();
-            let place = place.clone();
-            let binding = Binding::start(owner, session, daemon, move |_| {
-                let spawner = spawner.clone();
-                let place = place.clone();
-                async move {
-                    let operation = Operation::Listen {
-                        place: place.clone(),
-                        session,
-                    };
-                    let ((key, address), lease) = request(&spawner, &place, operation).await?;
-                    let listener = Listener::Guest {
-                        spawner,
-                        place,
-                        key,
-                        lease,
-                        pending: None,
-                    };
-                    Ok((listener, address))
+    ) -> &mut GuestListeners {
+        let bind_daemon = || listen(spawner, owner, place, None);
+        self.listeners
+            .entry(place.clone())
+            .and_modify(|listeners| {
+                if listeners.daemon.is_finished() {
+                    listeners.daemon = bind_daemon();
                 }
-            });
-            self.listeners.insert(key.clone(), binding);
-        }
-        &self.listeners[&key]
+            })
+            .or_insert_with(|| GuestListeners {
+                daemon: bind_daemon(),
+                sessions: HashMap::new(),
+            })
     }
+}
 
-    fn address(&self, place: &WslPlace, session: Option<SessionId>) -> Option<FilesystemPath> {
-        let daemon = self.listeners.get(&(place.clone(), None))?.address()?;
-        match session {
-            Some(id) => self.listeners.get(&(place.clone(), Some(id)))?.address(),
-            None => Some(daemon),
+fn listen(
+    spawner: &Spawner,
+    owner: &Arc<ClaudeSessionInboxes>,
+    place: &WslPlace,
+    session: Option<(SessionId, &Binding)>,
+) -> Binding {
+    let (session, daemon) = session.unzip();
+    let spawner = spawner.clone();
+    let place = place.clone();
+    Binding::start(owner, session, daemon, move |_| {
+        let spawner = spawner.clone();
+        let place = place.clone();
+        async move {
+            let operation = Operation::Listen {
+                place: place.clone(),
+                session,
+            };
+            let ((key, address), lease) = request(&spawner, &place, operation).await?;
+            let listener = Listener::Guest {
+                spawner,
+                place,
+                key,
+                lease,
+                pending: None,
+            };
+            Ok((listener, address))
         }
-    }
+    })
 }
 
 /// One set of guest listeners per driver. Session and guest ends drop their open streams.
@@ -247,27 +254,28 @@ impl DistributionInboxes {
         })
     }
 
-    /// The guest addresses currently answering this session's inbox, in stable order.
-    pub(super) fn addresses(&self, session: &SessionId) -> Vec<(WslPlace, FilesystemPath)> {
+    /// Read the owner and the bound guest addresses from the same registration.
+    pub(super) fn read_inboxes(&self, session: &SessionId, bound: &mut BoundInboxes) {
         let state = lock(&self.bindings);
-        let mut addresses = state
+        bound.owner = state.sessions.get(session).cloned().flatten();
+        bound.distributions = state
             .listeners
-            .keys()
-            .filter(|(_, id)| id.as_ref() == Some(session))
-            .filter_map(|(place, id)| Some((place.clone(), state.address(place, *id)?)))
-            .collect::<Vec<_>>();
+            .iter()
+            .filter_map(|(place, listeners)| {
+                let inbox = listeners.sessions.get(session)?;
+                let address = listeners.daemon.while_listening(|_| inbox.address())?;
+                Some((place.clone(), address))
+            })
+            .collect();
         drop(state);
-        addresses.sort_by(|(left, _), (right, _)| left.distro.as_str().cmp(right.distro.as_str()));
-        addresses
+        bound
+            .distributions
+            .sort_by(|(left, _), (right, _)| left.distro.as_str().cmp(right.distro.as_str()));
     }
 
-    /// The socket path reported by the distribution that bound it.
-    pub(super) fn address(
-        &self,
-        place: &WslPlace,
-        session: Option<&SessionId>,
-    ) -> Option<FilesystemPath> {
-        lock(&self.bindings).address(place, session.copied())
+    /// The guest receipt socket if it is already listening.
+    pub(super) fn bound_daemon_address(&self, place: &WslPlace) -> Option<FilesystemPath> {
+        lock(&self.bindings).listeners.get(place)?.daemon.address()
     }
 
     /// A live guest process needs a working local receipt address before a forwarded
@@ -278,7 +286,8 @@ impl DistributionInboxes {
         place: &WslPlace,
     ) -> io::Result<FilesystemPath> {
         let ready = lock(&self.bindings)
-            .listen(&self.spawner, owner, place, None)
+            .listeners_for(&self.spawner, owner, place)
+            .daemon
             .ready();
         ready.await
     }
@@ -287,10 +296,12 @@ impl DistributionInboxes {
     pub(super) fn release(&self, session: SessionId) {
         let mut state = lock(&self.bindings);
         state.sessions.remove(&session);
-        state.listeners.retain(|(_, id), _| *id != Some(session));
         if state.sessions.is_empty() {
             *state = Bindings::default();
         } else {
+            for listeners in state.listeners.values_mut() {
+                listeners.sessions.remove(&session);
+            }
             state.changed.notify_one();
         }
     }
@@ -365,15 +376,31 @@ impl DistributionInboxes {
             }
         }
         let mut state = lock(&self.bindings);
+        if state.sessions.is_empty() {
+            return;
+        }
         let running = running.borrow().clone();
         places.extend(state.sessions.values().flatten().cloned());
-        state.listeners.retain(|(place, _), _| {
+        state.listeners.retain(|place, _| {
             running.contains(place) && (!has_readings || places.contains(place))
         });
         let sessions: Vec<_> = state.sessions.keys().copied().collect();
         for place in running.into_iter().filter(|place| places.contains(place)) {
+            let listeners = state.listeners_for(&self.spawner, owner, &place);
             for &session in &sessions {
-                state.listen(&self.spawner, owner, &place, Some(session));
+                if listeners
+                    .sessions
+                    .get(&session)
+                    .is_none_or(Binding::is_finished)
+                {
+                    let binding = listen(
+                        &self.spawner,
+                        owner,
+                        &place,
+                        Some((session, &listeners.daemon)),
+                    );
+                    listeners.sessions.insert(session, binding);
+                }
             }
         }
     }

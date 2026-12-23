@@ -25,7 +25,7 @@ export function ContextSection({
   const clock = useClock();
   const bridge = usePlatformBridge();
   const feed = sessionContextFeed(bridge, session, heldIdAsWireId<SessionId>(session.sessionId));
-  const frame = useSharedFeedState(feed, undefined);
+  const frame = useSharedFeedState(feed, undefined, (state) => state?.frame);
   const reading = frame?.kind === "read" ? frame.reading : undefined;
   const usage = reading?.usage;
   const breakdown = usage?.breakdown;
