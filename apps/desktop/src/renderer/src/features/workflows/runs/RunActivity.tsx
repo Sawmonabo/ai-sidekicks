@@ -42,7 +42,7 @@ import { useRunDocument } from "./page/hooks/useRunDocument.js";
 import { NO_RUN_FILTERS } from "./filters.js";
 import { liveStepWords, rowDuration } from "./row.js";
 import { OlderRuns } from "./components/OlderRuns.js";
-import { latestStepWith } from "./steps.js";
+import { currentStep } from "./steps.js";
 import { runDurationWords } from "./duration.js";
 import { isGoing } from "./controls.js";
 
@@ -187,10 +187,7 @@ function RunProgress({
   return (
     <>
       <strong>{document.read.document.name}</strong>
-      <RunStatusChip
-        status={run.status}
-        waitCause={latestStepWith(run.steps, "waiting")?.waitCause}
-      />
+      <RunStatusChip status={run.status} waitCause={currentStep(run)?.waitCause} />
       {run.liveStep === undefined ? null : <FigureSentence parts={liveStepWords(run.liveStep)} />}
       {time === undefined ? null : <WireFigure value={runDurationWords(run.startedAt, time)} />}
     </>

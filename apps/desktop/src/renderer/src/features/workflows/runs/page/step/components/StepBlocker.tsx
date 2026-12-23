@@ -69,12 +69,7 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
       return (
         <div className="meridian-workflow-step__approval">
           <WaitingEyebrow words="Waiting for you" />
-          <ApprovalAnswer
-            workflowRunId={step.workflowRunId}
-            nodeId={step.nodeId}
-            bridge={props.bridge}
-            onAnswered={holdDaemonAnswer}
-          />
+          <ApprovalAnswer step={step} bridge={props.bridge} onAnswered={holdDaemonAnswer} />
           {reviewPause === undefined ? null : (
             <OpenInReview
               snapshots={reviewPause}
@@ -99,7 +94,12 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
       );
     case "reply":
       return step.question === undefined ? null : (
-        <ReplyAnswer question={step.question} bridge={props.bridge} onAnswered={props.onAnswered} />
+        <ReplyAnswer
+          step={step}
+          question={step.question}
+          bridge={props.bridge}
+          onAnswered={props.onAnswered}
+        />
       );
     case "chain":
       // The chain's question is answered on its first run's page; a held step only says so.

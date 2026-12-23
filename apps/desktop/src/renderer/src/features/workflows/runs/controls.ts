@@ -12,7 +12,7 @@ import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/rec
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { GOING_RUN_STATUSES } from "@ai-sidekicks/contracts/workflow/run/status";
 
-import { isLaterStep } from "./steps.js";
+import { currentStep, isLaterStep } from "./steps.js";
 
 /** Whether a control may act now, or the sentence saying why not. */
 export type RunControlAvailability =
@@ -76,7 +76,7 @@ export function isGoing(status: WorkflowRunStatus): boolean {
 
 /** Spent accounts are the only waits a person can lift by resuming the run. */
 export function hasQuietWait(run: WorkflowRunReadResponse): boolean {
-  return run.status === "waiting" && !run.steps.some((step) => step.waitCause === "account");
+  return run.status === "waiting" && currentStep(run)?.waitCause !== "account";
 }
 
 /** A stopped run is always parked. A failed run can also have ended. */

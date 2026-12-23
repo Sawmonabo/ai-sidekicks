@@ -24,7 +24,7 @@ import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { TRIGGER_KIND_WORDS, startedByWords } from "#renderer/features/workflows/words.js";
 import { isGoing, runHeaderControlAvailability, runHeaderControls } from "../../controls.js";
 import { runHeaderLines, runLiveLine } from "../header-lines.js";
-import { latestStepWith } from "../../steps.js";
+import { currentStep } from "../../steps.js";
 import { RunControl } from "#renderer/features/workflows/components/RunControl.js";
 import { OpenInReview, type ReviewOpener } from "./OpenInReview.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
@@ -109,8 +109,7 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const isQuiet = "step" in lines;
   const liveLine = isQuiet ? undefined : runLiveLine(run);
   const durationWords = runDurationUntil(run, isTicking, nowMs);
-  const waiting = latestStepWith(run.steps, "waiting");
-  const statusChip = <RunStatusChip status={run.status} waitCause={waiting?.waitCause} />;
+  const statusChip = <RunStatusChip status={run.status} waitCause={currentStep(run)?.waitCause} />;
   const { versionNumber } = props;
   const versionChip =
     versionNumber === undefined ? null : (

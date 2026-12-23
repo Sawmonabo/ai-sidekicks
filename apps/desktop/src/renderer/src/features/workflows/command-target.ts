@@ -16,6 +16,8 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 
 /** What an adopter offers of a keyed act: why it cannot be taken now, and taking it. */
 export interface WorkflowCommandOffer {
+  /** The step a deferred press belongs to. Another control cannot take that press. */
+  readonly subject?: string | undefined;
   /** Why the act cannot be taken right now, in the screen's words; `undefined` where it can. */
   readonly unavailable: () => string | undefined;
   /** Take the act; pressed only while `unavailable` answers `undefined`. */
@@ -44,7 +46,7 @@ export class WorkflowCommandTarget {
     fallback: [],
   };
   // The fallback whose press opened a step and now waits for that step's control to be offered.
-  #awaitingControl: AdoptedOffer | undefined;
+  readonly #awaitingControl = new WeakMap<Document, AdoptedOffer>();
 
   /** `notMounted` is why the act cannot be taken while nothing on screen offers it. */
   public constructor(notMounted: string) {
@@ -64,9 +66,10 @@ export class WorkflowCommandTarget {
     const adopter: AdoptedOffer = { offer, ownerDocument };
     const adopted = this.#adopted[role];
     adopted.push(adopter);
-    if (role === "control" && this.#awaitingControl?.ownerDocument === ownerDocument) {
-      this.#awaitingControl = undefined;
-      if (offer.unavailable() === undefined) {
+    const waiting = this.#awaitingControl.get(ownerDocument);
+    if (role === "control" && waiting !== undefined) {
+      this.#awaitingControl.delete(ownerDocument);
+      if (waiting.offer.subject === offer.subject && offer.unavailable() === undefined) {
         offer.take();
       }
     }
@@ -75,8 +78,8 @@ export class WorkflowCommandTarget {
       if (position >= 0) {
         adopted.splice(position, 1);
       }
-      if (this.#awaitingControl === adopter) {
-        this.#awaitingControl = undefined;
+      if (this.#awaitingControl.get(ownerDocument) === adopter) {
+        this.#awaitingControl.delete(ownerDocument);
       }
     };
   }
@@ -100,10 +103,15 @@ export class WorkflowCommandTarget {
     if (adopter === undefined || adopter.offer.unavailable() !== undefined) {
       return;
     }
-    adopter.offer.take();
-    if (this.#adopted.fallback.includes(adopter)) {
-      this.#awaitingControl = adopter;
+    if (this.#adopted.fallback.includes(adopter) && adopter.offer.subject !== undefined) {
+      this.#awaitingControl.set(adopter.ownerDocument, adopter);
     }
+    adopter.offer.take();
+  }
+
+  /** Drop a deferred press when the person leaves the panel before its control is ready. */
+  public cancelPending(ownerDocument: Document): void {
+    this.#awaitingControl.delete(ownerDocument);
   }
 
   #reached(windowDocument: Document | undefined): AdoptedOffer | undefined {

@@ -6,8 +6,7 @@ import type {
   WorkflowCanvasPoint,
   WorkflowDocument,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
-import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import {
   nodeHandleIds,
@@ -17,7 +16,8 @@ import {
   type RunGraphFlowNode,
 } from "../elements.js";
 import { placeRunGraphNodes } from "../layout.js";
-import { flowingEdgeIds, liveNodeId, runGraphNodeViews } from "../node-views.js";
+import { flowingEdgeIds, runGraphNodeViews } from "../node-views.js";
+import { currentStep } from "#renderer/features/workflows/runs/steps.js";
 import { kindOf } from "#renderer/features/workflows/canvas/kinds.js";
 import { widestCompactCount } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -42,13 +42,13 @@ export interface RunGraphElements {
  */
 export function useRunGraphElements(
   document: WorkflowDocument,
-  steps: readonly WorkflowStep[],
-  edgeItemCounts: readonly WorkflowEdgeItemCount[],
+  run: WorkflowRunReadResponse,
   selectedNodeId: string | undefined,
   nowMs: number,
   kinds: readonly WorkflowNodeKindSpec[],
 ): RunGraphElements {
   const clockLocale = useClockLocale();
+  const { steps, edgeItemCounts } = run;
   const catalog = useMemo(() => {
     const byNode = new Map<string, WorkflowNodeKindSpec>();
     for (const node of [document.trigger, ...document.nodes]) {
@@ -77,9 +77,9 @@ export function useRunGraphElements(
     [views, handles, positions, selectedNodeId, countFigure, catalog],
   );
   const liveCenter = useMemo(() => {
-    const liveId = liveNodeId(steps);
+    const liveId = currentStep(run)?.nodeId;
     const liveNode = nodes.find((node) => node.id === liveId);
     return liveNode === undefined ? undefined : runGraphNodeCenter(liveNode);
-  }, [nodes, steps]);
+  }, [nodes, run]);
   return { nodes, edges, liveCenter };
 }

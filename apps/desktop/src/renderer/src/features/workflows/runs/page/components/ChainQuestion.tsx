@@ -36,6 +36,8 @@ const CHAIN_ANSWERS: readonly { readonly label: string; readonly decision: Appro
  */
 export function ChainQuestion(props: {
   readonly isSession?: boolean;
+  /** The run has no step of its own asking for the answer shortcut. */
+  readonly isMainAnswer?: boolean;
   readonly question: WorkflowChainQuestion;
   readonly chainRoot: WorkflowChainRoot;
   readonly bridge: PlatformBridge;
@@ -50,6 +52,7 @@ export function ChainQuestion(props: {
   ) : (
     <OpenChainQuestion
       isSession={props.isSession === true}
+      isMainAnswer={props.isMainAnswer === true}
       chainRoot={props.chainRoot}
       bridge={props.bridge}
       nowMs={props.nowMs}
@@ -71,6 +74,7 @@ function ChainReceipt(props: { readonly answered: AnsweredChainQuestion }): Reac
 
 function OpenChainQuestion(props: {
   readonly isSession: boolean;
+  readonly isMainAnswer: boolean;
   readonly chainRoot: WorkflowChainRoot;
   readonly bridge: PlatformBridge;
   readonly nowMs: number;
@@ -96,14 +100,19 @@ function OpenChainQuestion(props: {
     },
   );
   const commandTargets = useContext(WorkflowCommandTargetsContext);
-  useWorkflowCommandTarget(commandTargets?.answerThisRun, {
-    unavailable: () => undefined,
-    take: () => {
-      if (answer.state.kind === "idle" || answer.state.kind === "refused") {
-        answer.take("approved");
-      }
+  useWorkflowCommandTarget(
+    commandTargets?.answerThisRun,
+    {
+      unavailable: () => undefined,
+      take: () => {
+        if (answer.state.kind === "idle" || answer.state.kind === "refused") {
+          answer.take("approved");
+        }
+      },
     },
-  });
+    "control",
+    props.isMainAnswer && answered === undefined,
+  );
   if (answered !== undefined) {
     // The receipt stands at once; the run reading back answered then draws the same line.
     return <ChainReceipt answered={answered} />;

@@ -8,7 +8,8 @@
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 
-import { WORKFLOW_RUN_IDS } from "#fixtures/data/workflow/run/records.js";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import { WORKFLOW_RUN_IDS, WORKFLOW_RUN_RECORDS } from "#fixtures/data/workflow/run/records.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { advanceScenarioUntil } from "#test/helpers/scenario/manual-clock.js";
 import { CommandRegistry } from "#renderer/registries/commands/registry.js";
@@ -102,9 +103,29 @@ describe("the workflows screen's chords", () => {
     expect(approvals()).toBe(1);
   });
 
-  it("submits a form pressed while it is still being read once it has been read", async () => {
+  it("waits for the live form without answering a parallel approval or the chain question", async () => {
+    const approval = WORKFLOW_RUN_RECORDS.find(
+      (run) => run.read.workflowRunId === WORKFLOW_RUN_IDS.waitingApproval,
+    )?.read.steps.find((step) => step.waitCause === "approval");
+    if (approval === undefined) throw new Error("The fixture has no approval step.");
     const mounted = await mountWorkflowsScreen({
       route: workflowRunsRoute(WORKFLOW_RUN_IDS.waitingForm),
+      answer: async (call, passThrough) => {
+        if (call.method !== "workflow.run.read") return passThrough();
+        const run = (await passThrough()) as WorkflowRunReadResponse;
+        return {
+          ...run,
+          steps: [...run.steps, { ...approval, workflowRunId: run.workflowRunId }],
+          chainRoot: {
+            runId: run.workflowRunId,
+            definitionId: run.definitionId,
+            workflowName: "Release review",
+            startedAt: run.startedAt,
+            runCount: 100,
+          },
+          chainQuestion: { state: "open" },
+        } satisfies WorkflowRunReadResponse;
+      },
     });
     onTestFinished(mounted.unmount);
     installWorkflowChords(mounted.commandTargets);
@@ -112,12 +133,17 @@ describe("the workflows screen's chords", () => {
       expect(mounted.calls.some((call) => call.method === "workflow.humanForm.read")).toBe(true);
     });
     expect(screen.queryByText("Write the release notes for this version.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Keep going" })).toBeDefined();
+    expect(document.querySelector(".meridian-workflow-run__step-line")?.textContent).toBe(
+      "Step 3 of 5 · Release notes",
+    );
 
     await pressChordOf("workflows.answerThisRun", document.body);
     // The form's required fields are empty, so the submit it waited for says so in place.
     await advanceScenarioUntil(mounted.engine, () => {
       expect(screen.getAllByText("Fill in this field").length).toBeGreaterThan(0);
     });
+    expect(mounted.calls.some((call) => call.method === "workflow.gate.resolve")).toBe(false);
   });
 
   it("omits an unavailable act and leaves its chord unclaimed", async () => {

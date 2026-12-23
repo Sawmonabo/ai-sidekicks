@@ -1,7 +1,8 @@
 import type { ApprovalDecision } from "@ai-sidekicks/contracts/approval";
-import type { WorkflowNodeId } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
-import type { WorkflowStepResolution } from "@ai-sidekicks/contracts/workflow/run/step/record";
+import type {
+  WorkflowStepKey,
+  WorkflowStepResolution,
+} from "@ai-sidekicks/contracts/workflow/run/step/record";
 
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -10,6 +11,7 @@ import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/use
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
+import { stepKeyText } from "../step/address.js";
 
 /**
  * A step blocked on an approval, answered where it stands: `Reject` and `Approve`. The answer
@@ -17,13 +19,13 @@ import { ActionButton } from "#renderer/features/workflows/components/ActionButt
  * the run's own Cancel and Resume are what act next. `Approve` is what `Answer this run` presses.
  */
 export function ApprovalAnswer(props: {
-  readonly workflowRunId: WorkflowRunId;
-  readonly nodeId: WorkflowNodeId;
+  readonly step: WorkflowStepKey;
   readonly bridge: PlatformBridge;
   /** Called with the answer once the daemon has recorded it. */
   readonly onAnswered: (answer: WorkflowStepResolution) => void;
 }): React.JSX.Element {
-  const { workflowRunId, nodeId, bridge } = props;
+  const { bridge, step } = props;
+  const { workflowRunId, nodeId } = step;
   const answer = useWorkflowCall(
     (decision: ApprovalDecision) =>
       callDaemon(bridge, "workflow.gate.resolve", { workflowRunId, nodeId, decision }),
@@ -34,6 +36,7 @@ export function ApprovalAnswer(props: {
   const isSending = answer.state.kind === "sending";
   const commandTargets = useWorkflowCommandTargets();
   useWorkflowCommandTarget(commandTargets.answerThisRun, {
+    subject: stepKeyText(step),
     unavailable: () => undefined,
     take: () => {
       if (!isSending) {

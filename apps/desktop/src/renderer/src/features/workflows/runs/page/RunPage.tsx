@@ -168,6 +168,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       />
       {run.chainQuestion === undefined || run.chainRoot === undefined ? null : (
         <ChainQuestion
+          isMainAnswer={!page.hasLocalQuestion}
           question={run.chainQuestion}
           chainRoot={run.chainRoot}
           bridge={props.sources.bridge}
@@ -198,8 +199,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
               <RunGraph
                 document={documentRead.document}
                 kinds={catalog.state.value.kinds}
-                steps={run.steps}
-                edgeItemCounts={run.edgeItemCounts}
+                run={run}
                 selectedNodeId={page.selectedNodeId}
                 nowMs={dayNowMs}
                 onSelectNode={page.selectNode}

@@ -23,6 +23,18 @@ use crate::runs::spent_account::{SpentAccountColumns, spent_account_columns};
 /// and the account waits.
 pub const WORKFLOW_RUN_ATTENTION_STATEMENT_CAPACITY: usize = 2;
 
+/// The live step and the attention row name the same question. An answer on this run comes
+/// first, then a chain question, a resumable account and a timer. The oldest wait wins each tie.
+pub(super) static WAIT_ORDER_SQL: LazyLock<String> = LazyLock::new(|| {
+    let chain = <&'static str>::from(WorkflowWaitCause::Chain);
+    let account = <&'static str>::from(WorkflowWaitCause::Account);
+    let timer = <&'static str>::from(WorkflowWaitCause::Timer);
+    format!(
+        "CASE wait_cause WHEN '{chain}' THEN 1 WHEN '{account}' THEN 2 WHEN '{timer}' THEN 3
+            ELSE 0 END, wait_started_at, execution_index"
+    )
+});
+
 // Group a held start under the first run, where the question can be answered. A trigger can
 // join a chain whose first run has ended and its held start has no step of its own.
 static PERSON_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -33,7 +45,7 @@ static PERSON_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH candidates AS (
     SELECT CASE step.wait_cause WHEN '{chain}' THEN run.chain_root_run_id ELSE run.id END AS run_id,
-      step.wait_cause, step.wait_started_at AS waiting_since, step.execution_index AS position,
+      step.wait_cause, step.wait_started_at, step.execution_index,
       (SELECT json_extract(node.value, '$.name')
          FROM json_each(version.definition_body, '$.nodes') AS node
         WHERE json_extract(node.value, '$.id') = step.node_id) AS step_name
@@ -53,19 +65,20 @@ static PERSON_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
   ), ranked AS (
     SELECT candidate.*, ROW_NUMBER() OVER (
         PARTITION BY candidate.run_id
-        ORDER BY candidate.waiting_since, candidate.position, candidate.step_name
+        ORDER BY {wait_order}, candidate.step_name
       ) AS place_in_run
     FROM candidates AS candidate
     WHERE candidate.wait_cause <> '{chain}' OR {chain_wait}
   )
-  SELECT ranked.run_id, ranked.wait_cause, ranked.waiting_since,
+  SELECT ranked.run_id, ranked.wait_cause, ranked.wait_started_at AS waiting_since,
     json_extract(version.definition_body, '$.name') AS workflow_name, ranked.step_name
   FROM ranked
   JOIN workflow_runs AS owner ON owner.id = ranked.run_id
   JOIN workflow_versions AS version ON version.id = owner.workflow_version_id
   WHERE ranked.place_in_run = 1
-  ORDER BY ranked.waiting_since, ranked.run_id",
+  ORDER BY ranked.wait_started_at, ranked.run_id",
         going = *GOING_RUN_STATUSES_SQL,
+        wait_order = WAIT_ORDER_SQL.as_str(),
         chain_wait = chain_question_waiting_condition("candidate.run_id"),
     )
 });
@@ -95,7 +108,7 @@ static ACCOUNT_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
 /// account by id, with the columns it is labeled from while the account's row is stored.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StoredWorkflowRunAttentionEntry {
-    /// A run waiting on a person, named by the step that waits longest.
+    /// A run waiting on a person, named by its oldest local question or the chain question.
     Run {
         /// The run.
         workflow_run_id: WorkflowRunId,

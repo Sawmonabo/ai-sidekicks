@@ -7,6 +7,7 @@ import type {
   WorkflowWaitCause,
 } from "@ai-sidekicks/contracts/workflow/run/status";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 /** One of a node's step records, and the pass of the node it belongs to. */
 export interface NodePass {
@@ -18,6 +19,13 @@ export interface NodePass {
 /** Whether this wait needs a person. Spent accounts and timers resume by themselves. */
 export function isPersonWaitCause(cause: WorkflowWaitCause | undefined): boolean {
   return cause !== undefined && cause !== "account" && cause !== "timer";
+}
+
+/** The service picks the live execution. Its position is one-based on screen. */
+export function currentStep(run: WorkflowRunReadResponse): WorkflowStep | undefined {
+  const index = run.liveStep?.index;
+  if (index !== undefined) return run.steps.find((step) => step.executionIndex === index - 1);
+  return run.status === "waiting" ? run.steps.find((step) => step.status === "waiting") : undefined;
 }
 
 /** Whether `step` ran after `current` by execution order; anything is later than nothing. */

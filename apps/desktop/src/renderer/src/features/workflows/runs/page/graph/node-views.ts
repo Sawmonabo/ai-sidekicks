@@ -1,7 +1,7 @@
 // What the run graph shows about each node, read from the document and the run's steps: the
 // state its ring carries, whether that ring is amber, whether the node is disabled, the item
 // count of its first output, the failure line with its failing item, the words a screen reader
-// hears, which node is live and which edges a run is flowing through. Pure and free of the graph
+// hears and which edges a run is flowing through. Pure and free of the graph
 // library, so the page's own chunk can read it without pulling the canvas in.
 
 import type {
@@ -60,19 +60,6 @@ export interface RunGraphNodeView {
 /** The words a node's resume instant follows, on the box and in its accessible name. */
 export const RUN_GRAPH_RESUME_WORDS = "Resumes at";
 
-/** Whether a step in each status is live: doing something or held, and not finished. */
-const IS_LIVE_STATUS: Readonly<Record<WorkflowStepStatus, boolean>> = {
-  pending: false,
-  running: true,
-  waiting: true,
-  waitingMemory: true,
-  succeeded: false,
-  failed: false,
-  stopped: false,
-  skipped: false,
-  canceled: false,
-};
-
 /**
  * Whether a step in each status ran through to an output of its own: a success, or a skip,
  * which passes a disabled node's input on or hands on no items.
@@ -110,20 +97,6 @@ export function runGraphNodeViews(
   return nodes.map((node) =>
     nodeView(node, latestByNode.get(node.id), firstOutputCounts.get(node.id), nowMs, locale),
   );
-}
-
-/**
- * The node whose step is live: of the steps running, waiting or held for memory, the latest by
- * execution order. Absent once the run has nothing live, which is when the graph fits whole.
- */
-export function liveNodeId(steps: readonly WorkflowStep[]): string | undefined {
-  let live: WorkflowStep | undefined;
-  for (const step of steps) {
-    if (IS_LIVE_STATUS[step.status] && isLaterStep(step, live)) {
-      live = step;
-    }
-  }
-  return live?.nodeId;
 }
 
 /**

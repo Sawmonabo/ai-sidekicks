@@ -26,11 +26,13 @@ export function useWorkflowCommandTarget(
   const ownerDocument = useOwnerWindow().document;
   const isVisible = useContext(WorkflowCommandsVisibleContext);
   const offerRef = useLatestRef(offer);
+  const { subject } = offer;
   useEffect(
     () =>
       isVisible && isOffered && act !== undefined
         ? act.adopt(
             {
+              subject,
               unavailable: () => offerRef.current.unavailable(),
               take: () => {
                 offerRef.current.take();
@@ -40,6 +42,6 @@ export function useWorkflowCommandTarget(
             role,
           )
         : undefined,
-    [act, ownerDocument, role, isVisible, isOffered, offerRef],
+    [act, ownerDocument, role, isVisible, isOffered, offerRef, subject],
   );
 }

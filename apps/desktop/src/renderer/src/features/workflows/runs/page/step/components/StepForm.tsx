@@ -16,6 +16,7 @@ import { ParamForm } from "#renderer/features/workflows/param-form/ParamForm.js"
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
 import { WorkflowCommandTargetsContext } from "#renderer/features/workflows/command-target.js";
 import { useStepForm } from "../hooks/useStepForm.js";
+import { stepKeyText } from "../address.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 
 /**
@@ -37,7 +38,7 @@ export function StepForm(props: {
   const commandTargets = useContext(WorkflowCommandTargetsContext);
   useWorkflowCommandTarget(
     commandTargets?.answerThisRun,
-    { unavailable: () => undefined, take: form.submit },
+    { subject: stepKeyText(props.stepKey), unavailable: () => undefined, take: form.submit },
     "control",
     read.kind === "read",
   );

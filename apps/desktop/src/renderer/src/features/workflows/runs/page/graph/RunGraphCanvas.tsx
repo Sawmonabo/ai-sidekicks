@@ -16,8 +16,7 @@ import {
 
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
-import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { tokenReference } from "#renderer/styles/tokens.js";
 import { WORKFLOW_CANVAS_MEASURES } from "#renderer/features/workflows/canvas/measures.js";
@@ -33,9 +32,7 @@ import { useInViewMarks } from "../../hooks/useInViewMarks.js";
 export interface RunGraphCanvasProps {
   readonly document: WorkflowDocument;
   readonly kinds: readonly WorkflowNodeKindSpec[];
-  readonly steps: readonly WorkflowStep[];
-  /** How many items went through each edge, which the edge carries. */
-  readonly edgeItemCounts: readonly WorkflowEdgeItemCount[];
+  readonly run: WorkflowRunReadResponse;
   readonly selectedNodeId: string | undefined;
   /** The instant a resume time's day is counted from; it moves at midnight, not every second. */
   readonly nowMs: number;
@@ -75,12 +72,11 @@ export function RunGraphCanvas(props: RunGraphCanvasProps): React.JSX.Element {
 
 /** The canvas inside the library's provider, where the view can be read and moved. */
 function RunGraphFlow(props: RunGraphCanvasProps): React.JSX.Element {
-  const { document, steps, edgeItemCounts, selectedNodeId, nowMs, onSelectNode } = props;
+  const { document, run, selectedNodeId, nowMs, onSelectNode } = props;
   const canvasRef = useRef<HTMLDivElement>(null);
   const { nodes, edges, liveCenter } = useRunGraphElements(
     document,
-    steps,
-    edgeItemCounts,
+    run,
     selectedNodeId,
     nowMs,
     props.kinds,

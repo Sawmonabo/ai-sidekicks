@@ -12,7 +12,8 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { costFigure } from "../cost.js";
 import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
 import { hasQuietWait, isGoing } from "../controls.js";
-import { isPersonWaitCause, latestStepWith } from "../steps.js";
+import { currentStep, isPersonWaitCause, latestStepWith } from "../steps.js";
+import { liveStepWords } from "../row.js";
 import { isPersonWaitKind } from "./step/receipts.js";
 
 /** One stretch of the live line; `isAttention` marks the one blocker that needs a person. */
@@ -104,11 +105,10 @@ export function runLiveLine(run: WorkflowRunReadResponse): readonly RunLiveLineP
       ]),
     );
   }
-  const waiting = latestStepWith(run.steps, "waiting");
-  const holding = latestStepWith(run.steps, "waitingMemory");
-  if (waiting?.waitCause !== undefined) {
-    parts.push(...waitingParts(run, waiting, waiting.waitCause));
-  } else if (holding !== undefined) {
+  const live = currentStep(run);
+  if (live?.waitCause !== undefined) {
+    parts.push(...waitingParts(run, live, live.waitCause));
+  } else if (live?.status === "waitingMemory") {
     parts.push(plain(["waiting for memory"]), plain(["starts itself when memory frees up"]));
   } else if (run.liveStep !== undefined) {
     parts.push(plain([run.liveStep.nodeName]));
@@ -134,25 +134,18 @@ function runWaitingStepLine(
   nodeName: (nodeId: string) => string,
   runName: string,
 ): RunHeaderLines {
-  const step = latestStepWith(run.steps, "waiting");
+  const step = currentStep(run);
   if (step === undefined) {
     throw new Error(`The waiting run ${run.workflowRunId} carries no step that waits.`);
   }
-  const place: readonly FigureSentencePart[] =
+  const line =
     run.liveStep === undefined
-      ? []
-      : [
-          "Step ",
-          { wire: formatCount(run.liveStep.index) },
-          " of ",
-          { wire: formatCount(run.liveStep.total) },
-          " · ",
-        ];
+      ? [nodeName(step.nodeId)]
+      : ["Step ", ...liveStepWords(run.liveStep)];
   const deadlineAt = step.waitCause === "timer" ? step.resumeAt : step.waitDeadlineAt;
-  const name = nodeName(step.nodeId);
   return deadlineAt === undefined
-    ? { name: runName, step: [...place, name] }
-    : { name: runName, step: [...place, name, " · until"], until: deadlineAt };
+    ? { name: runName, step: line }
+    : { name: runName, step: [...line, " · until"], until: deadlineAt };
 }
 
 /**
@@ -160,7 +153,7 @@ function runWaitingStepLine(
  * with no waiting step, so a missing one here is a broken contract and throws.
  */
 function waitingLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHeaderLines {
-  const step = run.steps.findLast((candidate) => candidate.waitCause === "account");
+  const step = currentStep(run);
   if (step?.waitCause !== "account") {
     throw new Error(`The waiting run ${run.workflowRunId} carries no account that waits.`);
   }

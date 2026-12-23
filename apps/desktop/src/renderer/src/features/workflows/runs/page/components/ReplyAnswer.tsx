@@ -4,6 +4,7 @@ import type { WorkflowStepQuestion } from "@ai-sidekicks/contracts/workflow/run/
 
 import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import type { HeldStepAnswer } from "../step/held-answer.js";
+import { stepKeyText, type StepAddress } from "../step/address.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -23,6 +24,7 @@ const REPLY_EMPTY = "This step waits for a reply. Type one, then answer.";
  * is typed.
  */
 export function ReplyAnswer(props: {
+  readonly step: StepAddress;
   readonly question: WorkflowStepQuestion;
   readonly bridge: PlatformBridge;
   /** Called with the answer once the daemon has taken it. */
@@ -50,6 +52,7 @@ export function ReplyAnswer(props: {
   const isSending = answer.state.kind === "sending";
   const commandTargets = useWorkflowCommandTargets();
   useWorkflowCommandTarget(commandTargets.answerThisRun, {
+    subject: stepKeyText(props.step),
     unavailable: () => (text.trim() === "" ? REPLY_EMPTY : undefined),
     take: () => {
       if (answer.state.kind === "idle" || answer.state.kind === "refused") {

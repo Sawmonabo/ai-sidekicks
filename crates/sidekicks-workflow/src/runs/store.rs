@@ -28,6 +28,7 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::not_found::WorkflowNotFound;
+use crate::runs::attention::WAIT_ORDER_SQL;
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
 use crate::runs::record::{
     RUN_COLUMNS, RUN_EPOCH_SQL, STEP_COLUMNS, StoredInstantBound, StoredWorkflowRun,
@@ -79,7 +80,8 @@ static LIVE_STEP: LazyLock<String> = LazyLock::new(|| {
          AND status IN ('{waiting}', '{running}', '{memory}', '{pending}')
        ORDER BY CASE status
          WHEN '{waiting}' THEN 0 WHEN '{running}' THEN 1 WHEN '{memory}' THEN 2 ELSE 3 END,
-         execution_index LIMIT 1)"
+         {wait_order} LIMIT 1)",
+        wait_order = WAIT_ORDER_SQL.as_str(),
     )
 });
 
@@ -309,7 +311,7 @@ pub(crate) struct StoredWorkflowRunRead {
 }
 
 /// One run as the runs list reads it: its row, its workflow's name, how many steps it has, and,
-/// while a step waits, what the first waiting step waits on and when an account wait resumes.
+/// while a step waits, what the live step waits on and when it resumes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoredWorkflowRunListEntry {
     /// The run's row.
@@ -322,7 +324,7 @@ pub(crate) struct StoredWorkflowRunListEntry {
     pub(crate) cost: Option<WorkflowCost>,
     /// How many steps it has.
     pub(crate) step_count: SafeInt<0>,
-    /// What its first waiting step waits on.
+    /// What the live step waits on.
     pub(crate) wait_cause: Option<WorkflowWaitCause>,
     /// When that step's account wait resumes itself, where one is armed.
     pub(crate) resume_at: Option<WireInstant>,
