@@ -7,7 +7,7 @@ use sidekicks_ipc::registry::MethodRegistryBuilder;
 use std::sync::Arc;
 
 /// Opens the shared browser and registers the local client before workflows are prepared.
-pub(super) async fn register(
+pub(super) fn register(
     builder: &mut MethodRegistryBuilder,
     page_host: Arc<PageHostRole>,
     start: &MethodInputsStart<'_>,
@@ -19,11 +19,7 @@ pub(super) async fn register(
             headroom: start.artifacts.memory_gate.headroom_bytes(),
             spawner: start.spawner.clone(),
             environment: start.base_environment.clone(),
-            settings: start
-                .settings
-                .watch()
-                .await
-                .map_err(|error| MethodInputsError::WorkflowEngine(Box::new(error)))?,
+            settings: start.live_settings.clone(),
             stop: start.work_stop.clone(),
         },
         Arc::clone(&start.database.pool),

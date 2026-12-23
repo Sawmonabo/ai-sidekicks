@@ -1,7 +1,7 @@
 //! The environment-name rule, the settings file's read and the environment row's entry bound.
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
     ENVIRONMENT_ENTRY_MAX_UNITS, EnvironmentNameRefusalReason, MachineSettingsUpdateRequest,
@@ -27,7 +27,12 @@ fn settings_files_and_environment_names_are_read_as_in_typescript() {
         let read = parse_machine_settings_file(case.file.clone())
             .ok()
             .map(|settings| serde_json::to_value(settings).expect("settings serialize"));
-        assert_eq!(read, case.settings, "{}", case.file);
+        let expected = case.overrides.map(|overrides| {
+            let mut settings = cases.defaults.clone();
+            settings.extend(overrides);
+            Value::Object(settings)
+        });
+        assert_eq!(read, expected, "{}", case.file);
     }
 }
 
@@ -72,12 +77,13 @@ struct EnvironmentNameCase {
 #[serde(deny_unknown_fields)]
 struct SettingsFileCase {
     file: Value,
-    settings: Option<Value>,
+    overrides: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MachineSettingsCases {
     environment_names: Vec<EnvironmentNameCase>,
+    defaults: Map<String, Value>,
     settings_files: Vec<SettingsFileCase>,
 }

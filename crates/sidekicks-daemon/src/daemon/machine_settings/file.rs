@@ -90,8 +90,8 @@ pub(crate) struct MachineSettingsFile {
 #[derive(Default)]
 struct Listeners {
     outlets: LatestValueOutlets<MachineSettingsReading>,
-    /// Every in-process reader's channel, dropped once its last receiver goes.
-    watchers: Vec<watch::Sender<MachineSettings>>,
+    /// All in-process readers share the latest successful reading.
+    settings: Option<watch::Sender<MachineSettings>>,
 }
 
 /// The provider members of the settings file, the only ones a change through
@@ -258,9 +258,12 @@ impl MachineSettingsFile {
         &self,
     ) -> Result<watch::Receiver<MachineSettings>, MachineSettingsFileError> {
         let mut repair = self.repair.lock().await;
+        if let Some(sender) = &self.lock_listeners().settings {
+            return Ok(sender.subscribe());
+        }
         let reading = self.read_from_disk(&mut repair).await?.reading;
-        let (watcher, settings) = watch::channel(reading.settings);
-        self.lock_listeners().watchers.push(watcher);
+        let (sender, settings) = watch::channel(reading.settings);
+        self.lock_listeners().settings = Some(sender);
         Ok(settings)
     }
 
@@ -493,9 +496,15 @@ impl MachineSettingsFile {
     fn announce(&self, reading: &MachineSettingsReading) {
         let mut listeners = self.lock_listeners();
         listeners.outlets.send(reading);
-        listeners
-            .watchers
-            .retain(|watcher| watcher.send(reading.settings.clone()).is_ok());
+        if let Some(sender) = &listeners.settings {
+            sender.send_if_modified(|current| {
+                if *current == reading.settings {
+                    return false;
+                }
+                current.clone_from(&reading.settings);
+                true
+            });
+        }
     }
 
     fn lock_listeners(&self) -> std::sync::MutexGuard<'_, Listeners> {
@@ -552,6 +561,7 @@ fn apply_change(
         MachineSettingsChange::UpdatesAutomatic(value) => settings.updates_automatic = value,
         MachineSettingsChange::KeepCrashReports(value) => settings.keep_crash_reports = value,
         MachineSettingsChange::EditorId(value) => settings.editor_id = value,
+        MachineSettingsChange::CommandApprovals(value) => settings.command_approvals = value,
         MachineSettingsChange::CommitTextModel(value) => settings.commit_text_model = value,
         MachineSettingsChange::DefaultCheckout(value) => settings.default_checkout = value,
         MachineSettingsChange::NewSessionCarriesLastModel(value) => {

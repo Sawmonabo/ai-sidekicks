@@ -178,6 +178,9 @@ pub struct PermissionCheckDeps {
     pub rules: Arc<ApprovalRules>,
     /// The daemon-wide bound an ask's command line is read under.
     pub shell_lines: Arc<ShellLineReadingBound>,
+    /// The current machine settings. Each new decision takes one snapshot.
+    pub live_settings:
+        tokio::sync::watch::Receiver<sidekicks_contracts::machine::settings::MachineSettings>,
     /// Every provider's background work, which no ask's command line may start.
     pub background_work: Arc<BackgroundWorkForms>,
     /// Each live run's posture.
@@ -245,6 +248,7 @@ impl PermissionCheck {
                 refusal: DISABLED_TOOL_REFUSAL,
             });
         }
+        let git = self.deps.live_settings.borrow().command_approvals.git;
         let read_ask = ask.clone();
         let background_work = Arc::clone(&self.deps.background_work);
         let reading =
@@ -252,7 +256,7 @@ impl PermissionCheck {
                 AskReading {
                     command_refusal: line
                         .and_then(|line| refuse_shell_command(&background_work, &[], reader, line)),
-                    description: describe_provider_ask(reader, line, &read_ask),
+                    description: describe_provider_ask(reader, line, &read_ask, &git),
                 }
             })
             .await?;
@@ -451,11 +455,13 @@ impl PermissionCheck {
         } else {
             None
         };
+        let choices = self.deps.live_settings.borrow().command_approvals;
         let reading = action
             .read(
                 &self.deps.shell_lines,
                 &self.deps.background_work,
                 check.provider.as_ref(),
+                choices.git,
             )
             .await?;
         if let Some(refusal) = reading.background_work_refusal {
@@ -466,7 +472,15 @@ impl PermissionCheck {
                 },
             ));
         }
-        match action.gate_at(check.level) {
+        let gate = if check.level == PermissionLevel::Yolo
+            && choices.yolo_confirm_git
+            && reading.category == ApprovalCategory::DestructiveGit
+        {
+            StepGate::Card
+        } else {
+            action.gate_at(check.level)
+        };
+        match gate {
             StepGate::Free => Ok(ToolCallVerdict::Settled(
                 CallbackToolApprovalOutcome::Allow {
                     basis: CallbackToolApprovalBasis::Policy,

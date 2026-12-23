@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::approval::RememberedRuleSense;
+use sidekicks_contracts::machine::settings::GitApprovalSettings;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 
 use crate::ask_rule::ProviderAskRule;
@@ -33,6 +34,7 @@ const GIT_OPTIONS_CHANGING_WHAT_RUNS: &[&str] = &["-c", "--config-env", "--exec-
 // manual pages list them: in a cluster, the rest of the word past such a letter is its value.
 const GIT_VALUE_LETTERS: &[(&str, &[char])] = &[
     ("push", &['o']),
+    ("commit", &['m', 'F', 'C', 'c', 't', 'u', 'S']),
     ("branch", &['u']),
     ("reset", &['U']),
     ("checkout", &['b', 'B', 'U']),
@@ -57,16 +59,20 @@ pub(crate) struct GitSubcommandReading<W> {
     changes_what_runs: bool,
 }
 
-/// Whether the line runs destructive Git, including commands in shell strings, here-documents
+/// Whether the person requires a new decision on this line, including nested commands
 /// and Git settings. An incomplete line counts only where its visible words name a command.
-pub fn runs_destructive_git(reader: &mut ShellLineReader, reading: &ShellLineReading) -> bool {
+pub fn requires_git_confirmation(
+    reader: &mut ShellLineReader,
+    reading: &ShellLineReading,
+    choices: &GitApprovalSettings,
+) -> bool {
     // The strings still to judge, so a nesting depth costs a list entry and never a stack frame.
     let mut rereads = Vec::new();
-    if holds_destructive_git(reader, reading, &mut rereads) {
+    if holds_destructive_git(reader, reading, &mut rereads, choices) {
         return true;
     }
     while let Some(reread) = rereads.pop() {
-        if holds_destructive_git(reader, &reread, &mut rereads) {
+        if holds_destructive_git(reader, &reread, &mut rereads, choices) {
             return true;
         }
     }
@@ -80,8 +86,8 @@ pub(crate) fn read_git_subcommand<W: WordText>(
     take_git_subcommand(&mut argument_words.into_iter(), |_, _| {})
 }
 
-/// Whether a command allow could also let destructive Git through as a provider prefix.
-/// The daemon keeps such rules and checks the full command each time the provider asks.
+/// Keep a prefix that could cover a configurable Git operation with the daemon. A provider
+/// rule could otherwise skip the next ask even after the person turns confirmation back on.
 pub fn covers_destructive_git(rule: &ProviderAskRule) -> bool {
     if rule.action != ToolCallActionKind::Command || rule.sense != RememberedRuleSense::Allow {
         return false;
@@ -106,9 +112,9 @@ fn prefix_covers_destructive_git(prefix: &str) -> bool {
     }
     let reading = read_git_subcommand(&mut words);
     reading.changes_what_runs
-        || reading
-            .subcommand
-            .is_none_or(|subcommand| operations::can_discard_work(subcommand, words, true))
+        || reading.subcommand.is_none_or(|subcommand| {
+            operations::matches(subcommand, words, operations::Check::Prefix)
+        })
 }
 
 /// The short options of git's `subcommand` that take a value, read from git's `-h` option tables
@@ -180,10 +186,11 @@ fn holds_destructive_git(
     reader: &mut ShellLineReader,
     reading: &ShellLineReading,
     rereads: &mut Vec<Arc<ShellLineReading>>,
+    choices: &GitApprovalSettings,
 ) -> bool {
     if !reading.is_whole() {
         for run in reading.unread_word_runs() {
-            if runs_git_words(&run) {
+            if runs_git_words(&run, choices) {
                 return true;
             }
             rereads.extend(reader.read_run_strings(&run));
@@ -191,9 +198,11 @@ fn holds_destructive_git(
     }
     for command in reading.commands() {
         rereads.extend(reader.read_command_strings(command));
-        let settings = read_git_run_settings(reading, command);
+        let Some(settings) = read_git_run_settings(reading, command) else {
+            continue;
+        };
         rereads.extend(settings.shell_lines().map(|line| reader.read(line)));
-        if is_destructive_git(command, &settings) {
+        if is_destructive_git(command, &settings, choices) {
             return true;
         }
     }
@@ -202,21 +211,36 @@ fn holds_destructive_git(
 
 // Whether a run of a line's words not read whole runs a destructive git command: `git`, by its
 // name or a path ending in it, followed by the words of one.
-fn runs_git_words(run: &[String]) -> bool {
+fn runs_git_words(run: &[String], choices: &GitApprovalSettings) -> bool {
     run.iter().enumerate().any(|(index, word)| {
-        word.rsplit('/').next() == Some("git")
-            && is_destructive_git_arguments(run[index + 1..].iter().map(String::as_str))
+        names_git(program_name_of(word))
+            && is_destructive_git_arguments(run[index + 1..].iter().map(String::as_str), choices)
     })
 }
 
-// Expand aliases defined by the command itself before judging what it runs.
-fn is_destructive_git(command: ShellCommand<'_>, settings: &GitRunSettings) -> bool {
-    if !command.program().is("git") {
+// Match an explicit executable name on the same terms as a rule, including Windows paths.
+fn is_git(command: ShellCommand<'_>) -> bool {
+    let program = command.program();
+    if program.is("git") {
+        return true;
+    }
+    if !matches!(program.chars().next(), Some('g' | 'G'))
+        && !program.chunks().any(|chunk| chunk.contains('\\'))
+    {
         return false;
     }
+    names_git(program_name_of(&program.to_string()))
+}
+
+// Expand aliases defined by the command itself before judging what it runs.
+fn is_destructive_git(
+    command: ShellCommand<'_>,
+    settings: &GitRunSettings,
+    choices: &GitApprovalSettings,
+) -> bool {
     let aliases = &settings.aliases;
     if aliases.is_empty() {
-        return is_destructive_git_arguments(command.argument_words());
+        return is_destructive_git_arguments(command.argument_words(), choices);
     }
     let mut arguments: Vec<GitArgumentWord<'_>> = command
         .argument_words()
@@ -225,7 +249,7 @@ fn is_destructive_git(command: ShellCommand<'_>, settings: &GitRunSettings) -> b
     // Each alias stands in once, as git refuses an alias that names itself again.
     let mut is_expanded = vec![false; aliases.len()];
     loop {
-        if is_destructive_git_arguments(arguments.iter().copied()) {
+        if is_destructive_git_arguments(arguments.iter().copied(), choices) {
             return true;
         }
         let mut taken = 0;
@@ -254,19 +278,22 @@ fn is_destructive_git(command: ShellCommand<'_>, settings: &GitRunSettings) -> b
 
 // Brace alternatives can spell a subcommand, option or value. A parameter alone tells us
 // nothing about the word the shell will supply.
-fn is_destructive_git_arguments<W: WordText>(arguments: impl Iterator<Item = W>) -> bool {
+fn is_destructive_git_arguments<W: WordText>(
+    arguments: impl Iterator<Item = W>,
+    choices: &GitApprovalSettings,
+) -> bool {
     let mut rest = arguments;
     let mut takes_alternatives = false;
     let reading = take_git_subcommand(&mut rest, |word, _| {
         takes_alternatives |= word.spells_alternatives();
     });
     if takes_alternatives {
-        return true;
+        return operations::has_selection(choices);
     }
     let Some(subcommand) = reading.subcommand else {
         return false;
     };
-    operations::can_discard_work(subcommand, rest, false)
+    operations::matches(subcommand, rest, operations::Check::Command(choices))
 }
 
 /// What a git command's settings for its own run make it run: the aliases it defines, through
@@ -326,14 +353,14 @@ const CONFIG_PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
 pub fn read_git_run_settings(
     reading: &ShellLineReading,
     command: ShellCommand<'_>,
-) -> GitRunSettings {
+) -> Option<GitRunSettings> {
+    if !is_git(command) {
+        return None;
+    }
     let mut run_settings = GitRunSettings {
         aliases: Vec::new(),
         shell_lines: Vec::new(),
     };
-    if !command.program().is("git") {
-        return run_settings;
-    }
     let mut settings = Vec::new();
     push_config_options(command.argument_words(), &mut settings);
     let mut keys = Vec::new();
@@ -389,7 +416,7 @@ pub fn read_git_run_settings(
             words,
         });
     }
-    run_settings
+    Some(run_settings)
 }
 
 // The line the setting `key`, in lower case, hands a shell with `value`: the whole value of a

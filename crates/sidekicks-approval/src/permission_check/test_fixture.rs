@@ -87,6 +87,7 @@ pub fn test_permission_check(
         )),
         approvals: Arc::clone(approvals),
         rules: Arc::clone(&rules),
+        live_settings: tokio::sync::watch::channel(Default::default()).1,
         shell_lines: Arc::clone(&shell_lines),
         background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         postures: Arc::clone(&postures),

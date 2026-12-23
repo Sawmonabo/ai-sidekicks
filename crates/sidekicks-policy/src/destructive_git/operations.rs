@@ -1,22 +1,63 @@
 //! Git operations whose options or operands can discard work. The same walk judges a complete
 //! command and a prefix that a provider could extend with more arguments.
 
-use super::{WordText, git_value_letters, is_git_option_among};
+use super::{GitApprovalSettings, WordText, git_value_letters, is_git_option_among};
+
+/// A provider prefix can be reused after settings change. Only a specific command consults
+/// the person's current choices.
+pub(super) enum Check<'a> {
+    /// Could a longer command under this rule require a fresh approval?
+    Prefix,
+    /// Is this command selected for approval now?
+    Command(&'a GitApprovalSettings),
+}
+
+type Operation = (
+    &'static str,
+    fn(&GitApprovalSettings) -> bool,
+    &'static [&'static str],
+);
 
 // Only options that can take the following word as a value matter here. For an optional
 // argument Git requires the value in the option word itself.
-const OPERATIONS: &[(&str, &[&str])] = &[
+const OPERATIONS: &[Operation] = &[
+    ("rebase", |settings| settings.rebase, &[]),
+    (
+        "commit",
+        |settings| settings.amend,
+        &[
+            "--message",
+            "--file",
+            "--reuse-message",
+            "--reedit-message",
+            "--author",
+            "--date",
+            "--fixup",
+            "--squash",
+            "--trailer",
+            "--template",
+            "--cleanup",
+            "--pathspec-from-file",
+        ],
+    ),
     (
         "push",
+        |settings| settings.push,
         &["--push-option", "--repo", "--receive-pack", "--exec"],
     ),
-    ("branch", &["--set-upstream-to", "--sort", "--format"]),
+    (
+        "branch",
+        |settings| settings.branch,
+        &["--set-upstream-to", "--sort", "--format"],
+    ),
     (
         "reset",
+        |settings| settings.reset,
         &["--pathspec-from-file", "--unified", "--inter-hunk-context"],
     ),
     (
         "checkout",
+        |settings| settings.checkout,
         &[
             "--conflict",
             "--orphan",
@@ -27,10 +68,12 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ),
     (
         "switch",
+        |settings| settings.switch,
         &["--create", "--force-create", "--conflict", "--orphan"],
     ),
     (
         "restore",
+        |settings| settings.restore,
         &[
             "--source",
             "--conflict",
@@ -39,25 +82,43 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "--inter-hunk-context",
         ],
     ),
-    ("clean", &["--exclude"]),
-    ("stash", &[]),
-    ("worktree", &[]),
-    ("reflog", &[]),
-    ("gc", &["--expire-to", "--max-cruft-size"]),
-    ("prune", &["--expire"]),
-    ("update-ref", &[]),
+    ("clean", |settings| settings.clean, &["--exclude"]),
+    ("stash", |settings| settings.stash, &[]),
+    ("worktree", |settings| settings.worktree, &[]),
+    ("reflog", |settings| settings.reflog, &[]),
+    (
+        "gc",
+        |settings| settings.gc,
+        &["--expire-to", "--max-cruft-size"],
+    ),
+    ("prune", |settings| settings.prune, &["--expire"]),
+    ("update-ref", |settings| settings.update_ref, &[]),
 ];
 
-/// Whether this command discards work, or could do so with more words after a rule prefix.
-pub(super) fn can_discard_work<W: WordText>(
+/// A compound spelling is relevant only when there is a selected operation to protect.
+pub(super) fn has_selection(settings: &GitApprovalSettings) -> bool {
+    OPERATIONS.iter().any(|(_, selected, _)| selected(settings))
+}
+
+/// Recognize operations independently of what the person chooses to confirm.
+pub(super) fn matches<W: WordText>(
     subcommand: W,
     mut words: impl Iterator<Item = W>,
-    is_prefix: bool,
+    check: Check<'_>,
 ) -> bool {
-    let Some(&(name, value_options)) = OPERATIONS.iter().find(|(name, _)| subcommand.is(name))
+    let Some(&(name, selected, value_options)) =
+        OPERATIONS.iter().find(|(name, _, _)| subcommand.is(name))
     else {
         return false;
     };
+    let is_prefix = match check {
+        Check::Prefix => true,
+        Check::Command(settings) if !selected(settings) => return false,
+        Check::Command(_) => false,
+    };
+    if name == "rebase" {
+        return true;
+    }
     // A later argument of a different operation (e.g. `stash push -m drop`) is just data.
     if matches!(name, "stash" | "worktree" | "reflog") {
         let Some(operation) = words.next() else {
@@ -107,7 +168,7 @@ pub(super) fn can_discard_work<W: WordText>(
         let has = |options: &[&str], letters: &[char]| {
             is_git_option_among(word, options, letters, value_letters)
         };
-        if matches!(name, "push" | "clean" | "reflog" | "prune") {
+        if matches!(name, "push" | "clean" | "reflog" | "prune" | "commit") {
             if has(&["--dry-run"], &['n']) && !(name == "push" && word.is("--d")) {
                 dry_run = true;
             } else if has(&["--no-dry-run"], &[]) {
@@ -133,6 +194,7 @@ pub(super) fn can_discard_work<W: WordText>(
                 delete |= has(&["--delete"], &['d']);
                 force |= has(&["--force"], &['f']);
             }
+            "commit" => destructive |= word.starts_with("--am") && has(&["--amend"], &[]),
             "reset" => destructive |= has(&["--hard"], &[]),
             "switch" | "checkout" => {
                 destructive |= has(&["--force", "--discard-changes"], &['f'])
@@ -158,7 +220,7 @@ pub(super) fn can_discard_work<W: WordText>(
             "update-ref" => destructive |= has(&[], &['d']),
             _ => {}
         }
-        if takes_next_word(word, value_options, value_letters)
+        if takes_next_word(name, word, value_options, value_letters)
             && words.next().is_some_and(WordText::spells_alternatives)
         {
             return true;
@@ -173,11 +235,14 @@ pub(super) fn can_discard_work<W: WordText>(
             || name == "restore" && (worktree || !staged) && (has_path || is_prefix))
 }
 
-fn takes_next_word(word: impl WordText, options: &[&str], letters: &[char]) -> bool {
+fn takes_next_word(name: &str, word: impl WordText, options: &[&str], letters: &[char]) -> bool {
     if word.starts_with("--") {
         return is_git_option_among(word, options, &[], &[])
             && !word.chars().any(|character| character == '=');
     }
     let mut cluster = word.chars().skip(1);
-    cluster.any(|letter| letters.contains(&letter)) && cluster.next().is_none()
+    let Some(letter) = cluster.find(|letter| letters.contains(letter)) else {
+        return false;
+    };
+    cluster.next().is_none() && !(name == "commit" && matches!(letter, 'u' | 'S'))
 }

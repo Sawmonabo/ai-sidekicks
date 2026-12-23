@@ -56,6 +56,9 @@ pub(crate) struct ApprovalStart {
     pub(crate) machine: LocalMachine,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
+    /// The current machine settings. Each new decision takes one snapshot.
+    pub(crate) live_settings:
+        tokio::sync::watch::Receiver<sidekicks_contracts::machine::settings::MachineSettings>,
     /// Every provider's background work, which the permission check refuses.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// Each live run's posture.
@@ -145,6 +148,7 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
         approvals: Arc::clone(&service),
         rules: Arc::clone(&rules),
         shell_lines: Arc::clone(&deps.shell_lines),
+        live_settings: deps.live_settings.clone(),
         background_work: Arc::clone(&deps.background_work),
         postures: Arc::clone(&deps.postures),
         machine: Arc::clone(&machines),

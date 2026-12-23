@@ -21,7 +21,14 @@ import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
 import { KeyboardPage } from "./keyboard/KeyboardPage.js";
 import { PROJECT_CONTROLS } from "./projects/controls.js";
 import { RegisteredBodyPage } from "./RegisteredBodyPage.js";
-import { VOICE_CONTROLS } from "./providers/controls.js";
+import {
+  COMMAND_APPROVALS,
+  GIT_APPROVAL_CONTROLS,
+  RESET_APPROVALS,
+  SHARED_SHELL_CONTROL,
+  VOICE_CONTROLS,
+  YOLO_APPROVAL_CONTROLS,
+} from "./providers/controls.js";
 import { RUNTIME_CONTROLS } from "./runtime/controls.js";
 import { RuntimePage } from "./runtime/RuntimePage.js";
 import type { SettingsControl, SettingsPageContext, SettingsPageRender } from "../types.js";
@@ -199,7 +206,14 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
     },
     {
       pageId: "providers",
-      controls: Object.values(VOICE_CONTROLS),
+      controls: [
+        COMMAND_APPROVALS,
+        SHARED_SHELL_CONTROL,
+        ...YOLO_APPROVAL_CONTROLS,
+        ...GIT_APPROVAL_CONTROLS,
+        RESET_APPROVALS,
+        ...Object.values(VOICE_CONTROLS),
+      ],
       keywords: [
         "provider",
         "credentials",
@@ -210,6 +224,18 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         "rate limit",
         "default account",
         "readiness",
+        "helper limits",
+        "max parallel sidekicks",
+        "max sidekick depth",
+        "compaction",
+        "advisor",
+        "output style",
+        "standing rules",
+        "protected paths",
+        "command approvals",
+        "permissions",
+        "sandbox",
+        "shared shell",
       ],
       note:
         "Sign in to Claude Code and Codex, choose which account new work runs on, and set what " +

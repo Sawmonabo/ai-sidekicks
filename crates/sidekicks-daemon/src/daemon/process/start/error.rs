@@ -108,12 +108,9 @@ pub(crate) enum DaemonStartError {
     /// The thread that holds the machine awake could not start.
     #[error("the keep-awake hold's thread could not start")]
     KeepAwake(#[source] std::io::Error),
-    /// The machine's settings could not be read for keep-awake's two switches, so it did not start.
-    #[error("keep-awake could not read the machine's settings")]
-    KeepAwakeSettings(#[source] MachineSettingsFileError),
-    /// The tool server could not read whether browser tools are enabled.
-    #[error("the browser tools could not read the machine's settings")]
-    BrowserSettings(#[source] MachineSettingsFileError),
+    /// The machine's settings must be available before a command can be approved.
+    #[error("the background service could not read the machine's settings")]
+    MachineSettings(#[source] MachineSettingsFileError),
     /// The wall clock the scheduler's timed jobs run on could not be armed.
     #[error("the scheduler's wall clock could not be armed")]
     WallClock(#[source] std::io::Error),
@@ -159,9 +156,6 @@ pub(crate) enum DaemonStartError {
     /// A port of the daemon's own tool server was registered already.
     #[error("the daemon's tool server could not register its ports")]
     ToolServer(#[source] PortRegistrationError),
-    /// Neither delivery channel can start until its settings are known.
-    #[error("the notification senders could not read the machine's settings")]
-    DeliverySettings(#[source] MachineSettingsFileError),
     /// The attention entries a stop left could not be swept, so their decisions did not start.
     #[error(transparent)]
     Attention(#[from] AttentionServiceError),

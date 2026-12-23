@@ -95,6 +95,7 @@ pub(crate) fn register_machine_settings_methods(
                     MachineSettingsChange::UpdatesAutomatic(_)
                     | MachineSettingsChange::KeepCrashReports(_)
                     | MachineSettingsChange::EditorId(_)
+                    | MachineSettingsChange::CommandApprovals(_)
                     | MachineSettingsChange::CommitTextModel(_)
                     | MachineSettingsChange::DefaultCheckout(_)
                     | MachineSettingsChange::NewSessionCarriesLastModel(_)

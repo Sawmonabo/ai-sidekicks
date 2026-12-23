@@ -18,9 +18,10 @@ const machineSettingsCases = readCaseTable(
           })
           .strict(),
       ),
+      defaults: z.record(z.string(), z.unknown()),
       settingsFiles: z.array(
         z
-          .object({ file: z.unknown(), settings: z.record(z.string(), z.unknown()).nullable() })
+          .object({ file: z.unknown(), overrides: z.record(z.string(), z.unknown()).nullable() })
           .strict(),
       ),
     })
@@ -28,10 +29,10 @@ const machineSettingsCases = readCaseTable(
   "machine-settings.json",
 );
 
-const settingsFiles = machineSettingsCases.settingsFiles.map(({ file, settings }) => ({
+const settingsFiles = machineSettingsCases.settingsFiles.map(({ file, overrides }) => ({
   fileText: JSON.stringify(file),
   file,
-  settings,
+  settings: overrides === null ? null : { ...machineSettingsCases.defaults, ...overrides },
 }));
 
 describe("parseMachineSettingsFile", () => {

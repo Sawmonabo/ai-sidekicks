@@ -31,7 +31,7 @@ mod plugin;
 use sidekicks_session::readings::context::{ContextReadings, ProviderCompactionStops};
 
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{OnceCell, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 
 use super::{DriverMethodSources, declaration_text};
 use crate::daemon::machine_settings::file::MachineSettingsFile;
@@ -119,20 +119,17 @@ pub(crate) fn register_provider_settings(
     let publisher = Arc::clone(publisher);
     let installations = Arc::clone(installations);
     let stops = readings.watch_provider_stops();
-    // One file watcher for all clients, including clients that reconnect.
-    let watcher = Arc::new(OnceCell::new());
     registry.register_subscription::<ProviderSubscribe, _>(
         move |_: EmptyPayload, _context: HandlerContext, subscription_id: SubscriptionId| {
             let sources = Arc::clone(&sources);
             let file = Arc::clone(&file);
-            let watcher = Arc::clone(&watcher);
             let capabilities = sources.providers.watch_capabilities();
             let accounts = publisher.subscribe();
             let installations = Arc::clone(&installations);
             let mut stops = stops.clone();
             stops.mark_unchanged();
             async move {
-                let mut settings = watcher.get_or_try_init(|| file.watch()).await?.clone();
+                let mut settings = file.watch().await?;
                 let inputs = SectionSettings::from(&*settings.borrow_and_update());
                 let feed: Box<dyn Feed<Emission = ProviderSettingsResponse>> =
                     Box::new(SectionFeed {

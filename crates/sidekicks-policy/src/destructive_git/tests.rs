@@ -6,9 +6,22 @@ use super::*;
 // Far past every line here, so the cases read the walk and never the cap.
 const LIMIT: usize = 4096;
 
+#[test]
+fn changing_git_approvals_applies_to_the_same_command() {
+    let mut reader = ShellLineReader::new(LIMIT);
+    let push = reader.read("git push --force");
+    let amend = reader.read("git commit -S --amend");
+    let mut choices = GitApprovalSettings::default();
+    assert!(requires_git_confirmation(&mut reader, &push, &choices));
+    assert!(!requires_git_confirmation(&mut reader, &amend, &choices));
+    choices.push = false;
+    choices.amend = true;
+    assert!(!requires_git_confirmation(&mut reader, &push, &choices));
+    assert!(requires_git_confirmation(&mut reader, &amend, &choices));
+}
+
 #[rstest]
 // A rule can cover the ordinary use of a subcommand without covering a loss of work.
-#[case::force_push("git push --force", true)]
 #[case::plain_push("git push origin main", false)]
 #[case::forcing_refspec("git push origin +main", true)]
 #[case::deleting_refspec("git push origin :main", true)]
@@ -55,7 +68,6 @@ const LIMIT: usize = 4096;
 #[case::merged_branch_delete("git branch -d x", false)]
 #[case::delete_reference("git update-ref -d refs/heads/topic", true)]
 #[case::reference_message("git update-ref -m -d refs/heads/topic HEAD", false)]
-#[case::amend("git commit --amend", false)]
 #[case::filter_branch("git filter-branch --force", false)]
 // The shell's own grammar, including the static words of a line that could not be read whole.
 #[case::chain("git fetch && git push --force", true)]
@@ -237,13 +249,15 @@ const LIMIT: usize = 4096;
 // GNU xargs's `-a <file>` reads its words from the file, so the here-string is the line of the
 // shell it runs. Killed by `-a` left an ordinary option that takes a value.
 #[case::here_string_past_xargs_arg_file("xargs -a f sh <<< 'git push --force'", true)]
-// The detector uses the program's exact spelling even though the rule guard folds it.
-#[case::git_in_capitals("GIT push --force", false)]
+#[case::git_in_capitals("GIT push --force", true)]
 fn a_line_reads_destructive_git(#[case] line: &str, #[case] is_destructive: bool) {
     let mut reader = ShellLineReader::new(LIMIT);
     let reading = reader.read(line);
 
-    assert_eq!(runs_destructive_git(&mut reader, &reading), is_destructive);
+    assert_eq!(
+        requires_git_confirmation(&mut reader, &reading, &GitApprovalSettings::default()),
+        is_destructive
+    );
 }
 
 #[rstest]

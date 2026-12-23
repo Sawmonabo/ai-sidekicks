@@ -9,15 +9,15 @@
 //!   which never asks and so refuses it.
 //! - A command and a program with host access ask at Read-only, Ask and Reviewed, since no
 //!   provider's reviewer sees a step the daemon runs, and run free at Sandboxed, inside the
-//!   provider's own sandbox, and at YOLO. A command's card shows its filled, masked line, and its
-//!   rule is read from the line of value references as a provider's command ask's is; a program's
-//!   launch line names no rule.
+//!   provider's sandbox. At YOLO only selected Git commands can ask. A card shows the masked
+//!   line. Only a plain command can have a rule. A program's launch line names no rule.
 //! - A command whose line starts a provider's background work is refused at every level, before
 //!   any card, in the provider's own words, as a provider's command ask is.
 
 use std::sync::Arc;
 
 use sidekicks_contracts::approval::ApprovalCategory;
+use sidekicks_contracts::machine::settings::GitApprovalSettings;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -88,6 +88,7 @@ pub(crate) trait StepActionAsk {
         shell_lines: &ShellLineReadingBound,
         background_work: &Arc<BackgroundWorkForms>,
         provider: Option<&ProviderId>,
+        git: GitApprovalSettings,
     ) -> Result<StepActionReading, JoinError>;
 }
 
@@ -178,6 +179,7 @@ impl StepActionAsk for StepAction {
         shell_lines: &ShellLineReadingBound,
         background_work: &Arc<BackgroundWorkForms>,
         provider: Option<&ProviderId>,
+        git: GitApprovalSettings,
     ) -> Result<StepActionReading, JoinError> {
         Ok(match self {
             Self::FileWrite { .. } => StepActionReading {
@@ -201,7 +203,7 @@ impl StepActionAsk for StepAction {
                         background_work_refusal: reading.and_then(|reading| {
                             refuse_shell_command(&background_work, &[], reader, reading)
                         }),
-                        category: category_of(reader, reading, &read_action),
+                        category: category_of(reader, reading, &read_action, &git),
                         rule_subject: reading
                             .and_then(|line| line.plain_command_words())
                             .and_then(|_| read_action.command_line().map(str::to_owned)),

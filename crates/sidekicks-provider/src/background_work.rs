@@ -77,19 +77,20 @@ pub fn refuse_shell_command(
     inspect_lines(forms, denied_programs, reader, reading, |_| {})
 }
 
-/// Inspect nested shell commands too. An unresolved program cannot be cleared for
-/// unattended execution in the person's terminal.
+/// Inspect nested shell commands too. Only the person's selected cases add a terminal prompt.
 pub fn check_shared_shell_line(
     forms: &BackgroundWorkForms,
     reader: &mut ShellLineReader,
     reading: &ShellLineReading,
+    choices: &sidekicks_contracts::machine::settings::CommandApprovalSettings,
 ) -> Result<bool, &'static str> {
     let mut needs_confirmation = false;
     let refusal = inspect_lines(forms, &[], reader, reading, |line| {
-        needs_confirmation |= !line.is_whole()
-            || line
-                .commands()
-                .any(|command| command.is_program_undecided() || command.removes_files());
+        needs_confirmation |= choices.yolo_confirm_unknown && !line.is_whole()
+            || line.commands().any(|command| {
+                choices.yolo_confirm_unknown && command.is_program_undecided()
+                    || choices.yolo_confirm_removals && command.removes_files()
+            });
     });
     match refusal {
         Some(reason) => Err(reason),
@@ -166,8 +167,9 @@ fn refusal_in(
     }
     for command in reading.commands() {
         rereads.extend(reader.read_command_strings(command));
-        let settings = read_git_run_settings(reading, command);
-        rereads.extend(settings.shell_lines().map(|line| reader.read(line)));
+        if let Some(settings) = read_git_run_settings(reading, command) {
+            rereads.extend(settings.shell_lines().map(|line| reader.read(line)));
+        }
         let arguments = command.argument_words();
         if let Some(refusal) =
             command_refusal(forms, denied_programs, command.program(), &arguments)

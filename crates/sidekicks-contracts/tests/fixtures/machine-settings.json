@@ -45,66 +45,90 @@
       "refusal": "setByApp"
     }
   ],
+  "defaults": {
+    "updatesAutomatic": true,
+    "keepCrashReports": true,
+    "editorId": null,
+    "providerSettings": {},
+    "providerCommandPaths": {},
+    "providerKnobs": {},
+    "commitTextModel": null,
+    "defaultCheckout": "provisionedWorktree",
+    "newSessionCarriesLastModel": true,
+    "lastLeadModel": null,
+    "keepAwakeWhileAgentWorks": false,
+    "keepAwakeForOtherDevices": false,
+    "notifications": {
+      "appIconCount": true,
+      "notifyOutsideApp": true,
+      "kinds": {
+        "waitingOnYou": true,
+        "finished": true,
+        "failed": true,
+        "notifyStep": true
+      },
+      "emailDigest": {
+        "enabled": false,
+        "sendTo": null,
+        "mailServer": null,
+        "port": null,
+        "userName": null,
+        "after": "day"
+      },
+      "webAddress": {
+        "enabled": false,
+        "kinds": {
+          "waitingOnYou": true,
+          "finished": true,
+          "failed": true,
+          "notifyStep": true
+        }
+      }
+    },
+    "rememberSiteData": true,
+    "browserToolsForAgents": true,
+    "sandboxBackgroundBrowser": false,
+    "screenReaderMode": false,
+    "environmentRows": [],
+    "backup": {
+      "automatic": false,
+      "folder": null
+    },
+    "branchNamePattern": "sidekicks/{session}/{title}",
+    "cloneFolder": null,
+    "voice": {
+      "mode": "hold",
+      "callVoice": null,
+      "dictationLanguage": null
+    },
+    "commandApprovals": {
+      "git": {
+        "push": true,
+        "branch": true,
+        "reset": true,
+        "checkout": true,
+        "switch": true,
+        "restore": true,
+        "clean": true,
+        "stash": true,
+        "worktree": true,
+        "reflog": true,
+        "gc": true,
+        "prune": true,
+        "updateRef": true,
+        "rebase": false,
+        "amend": false
+      },
+      "sharedShell": "byLevel",
+      "yoloConfirmRemovals": true,
+      "yoloConfirmUnknown": true,
+      "yoloConfirmGit": false
+    }
+  },
   "settingsFiles": [
     {
       "file": {},
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
-        }
-      }
+      "overrides": {}
     },
     {
       "file": {
@@ -115,21 +139,16 @@
         },
         "voice": {
           "mode": "tap"
+        },
+        "commandApprovals": {
+          "git": {
+            "push": false,
+            "amend": true
+          },
+          "sharedShell": "ask"
         }
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
+      "overrides": {
         "notifications": {
           "appIconCount": true,
           "notifyOutsideApp": true,
@@ -157,21 +176,33 @@
             }
           }
         },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
-        "cloneFolder": null,
         "voice": {
           "mode": "tap",
           "callVoice": null,
           "dictationLanguage": null
+        },
+        "commandApprovals": {
+          "git": {
+            "push": false,
+            "branch": true,
+            "reset": true,
+            "checkout": true,
+            "switch": true,
+            "restore": true,
+            "clean": true,
+            "stash": true,
+            "worktree": true,
+            "reflog": true,
+            "gc": true,
+            "prune": true,
+            "updateRef": true,
+            "rebase": false,
+            "amend": true
+          },
+          "sharedShell": "ask",
+          "yoloConfirmRemovals": true,
+          "yoloConfirmUnknown": true,
+          "yoloConfirmGit": false
         }
       }
     },
@@ -181,146 +212,38 @@
           "sound": true
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": [],
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
         "branchNamePattern": "sawmon/{title}"
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sawmon/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
-        }
+      "overrides": {
+        "branchNamePattern": "sawmon/{title}"
       }
     },
     {
       "file": {
         "branchNamePattern": "sawmon/{session}"
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
         "branchNamePattern": "{title}/{title}"
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
         "branchNamePattern": "{session}/{session}/{title}"
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "{session}/{session}/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
-        }
+      "overrides": {
+        "branchNamePattern": "{session}/{session}/{title}"
       }
     },
     {
@@ -331,65 +254,11 @@
           "effort": null
         }
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
+      "overrides": {
         "lastLeadModel": {
           "providerName": "codex",
           "modelId": "gpt-5",
           "effort": null
-        },
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
         }
       }
     },
@@ -400,63 +269,9 @@
           "path": "/Users/person/code"
         }
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
+      "overrides": {
         "cloneFolder": {
           "path": "/Users/person/code"
-        },
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
         }
       }
     },
@@ -469,7 +284,7 @@
           }
         ]
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -480,19 +295,7 @@
           }
         }
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
+      "overrides": {
         "notifications": {
           "appIconCount": true,
           "notifyOutsideApp": true,
@@ -519,22 +322,6 @@
               "notifyStep": true
             }
           }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
         }
       }
     },
@@ -546,7 +333,7 @@
           }
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -571,10 +358,7 @@
           }
         }
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
+      "overrides": {
         "providerSettings": {
           "claude": {
             "advisor": "opus",
@@ -594,57 +378,6 @@
               }
             ]
           }
-        },
-        "providerCommandPaths": {},
-        "providerKnobs": {},
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
         }
       }
     },
@@ -656,7 +389,7 @@
           }
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -691,11 +424,7 @@
           "other": {}
         }
       },
-      "settings": {
-        "updatesAutomatic": true,
-        "keepCrashReports": true,
-        "editorId": null,
-        "providerSettings": {},
+      "overrides": {
         "providerCommandPaths": {
           "claude": [
             {
@@ -725,55 +454,6 @@
             "helpersAtOnce": null
           },
           "other": {}
-        },
-        "commitTextModel": null,
-        "defaultCheckout": "provisionedWorktree",
-        "newSessionCarriesLastModel": true,
-        "lastLeadModel": null,
-        "keepAwakeWhileAgentWorks": false,
-        "keepAwakeForOtherDevices": false,
-        "notifications": {
-          "appIconCount": true,
-          "notifyOutsideApp": true,
-          "kinds": {
-            "waitingOnYou": true,
-            "finished": true,
-            "failed": true,
-            "notifyStep": true
-          },
-          "emailDigest": {
-            "enabled": false,
-            "sendTo": null,
-            "mailServer": null,
-            "port": null,
-            "userName": null,
-            "after": "day"
-          },
-          "webAddress": {
-            "enabled": false,
-            "kinds": {
-              "waitingOnYou": true,
-              "finished": true,
-              "failed": true,
-              "notifyStep": true
-            }
-          }
-        },
-        "rememberSiteData": true,
-        "browserToolsForAgents": true,
-        "sandboxBackgroundBrowser": false,
-        "screenReaderMode": false,
-        "environmentRows": [],
-        "backup": {
-          "automatic": false,
-          "folder": null
-        },
-        "branchNamePattern": "sidekicks/{session}/{title}",
-        "cloneFolder": null,
-        "voice": {
-          "mode": "hold",
-          "callVoice": null,
-          "dictationLanguage": null
         }
       }
     },
@@ -783,31 +463,43 @@
           "codex": []
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
         "providerCommandPaths": {
           "codex": [
-            { "place": "windows", "path": "C:\\Tools\\codex.exe" },
-            { "place": "windows", "path": "D:\\codex.exe" }
+            {
+              "place": "windows",
+              "path": "C:\\Tools\\codex.exe"
+            },
+            {
+              "place": "windows",
+              "path": "D:\\codex.exe"
+            }
           ]
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
         "providerSettings": {
           "codex": {
             "reachable": [
-              { "place": "windows", "enabled": true },
-              { "place": "windows", "enabled": false }
+              {
+                "place": "windows",
+                "enabled": true
+              },
+              {
+                "place": "windows",
+                "enabled": false
+              }
             ]
           }
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -819,7 +511,7 @@
           ]
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -829,7 +521,7 @@
           }
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -839,7 +531,7 @@
           }
         }
       },
-      "settings": null
+      "overrides": null
     },
     {
       "file": {
@@ -849,7 +541,7 @@
           }
         }
       },
-      "settings": null
+      "overrides": null
     }
   ]
 }

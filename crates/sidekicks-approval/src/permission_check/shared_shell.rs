@@ -3,8 +3,10 @@
 
 use serde_json::Value;
 use sidekicks_agent::tools::shell::ShellRunArguments;
+use sidekicks_contracts::approval::ApprovalCategory;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::machine::settings::SharedShellMode;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::background_work::check_shared_shell_line;
@@ -33,6 +35,10 @@ impl PermissionCheck {
             return deny(NO_LEVEL_REFUSAL);
         };
         let level = posture.permission_level();
+        let choices = self.deps.live_settings.borrow().command_approvals;
+        if choices.shared_shell == SharedShellMode::Disabled {
+            return deny("Agent commands in shared terminals are off in Settings.");
+        }
         if level == PermissionLevel::Sandboxed {
             return deny(
                 "This shared terminal is outside the sandbox. Use your native sandboxed command tool.",
@@ -52,9 +58,8 @@ impl PermissionCheck {
             .terminal_id
             .as_ref()
             .map_or("new terminal", |id| id.as_str());
-        let card_words = format!("{} · {target}", args.command.as_str());
-        if card_words.chars().count() > FILE_PATH_MAX_LEN || target.chars().any(char::is_control) {
-            return deny("The terminal and command must fit in full on one approval.");
+        if target.chars().any(char::is_control) {
+            return deny("The terminal id contains a control character.");
         }
         let action = ProviderAskAction::Command {
             command: args.command.into_string(),
@@ -65,14 +70,19 @@ impl PermissionCheck {
             read_command_line(&self.deps.shell_lines, &action, move |reader, reading| {
                 let line = reading.expect("a shell command has a command line");
                 (
-                    check_shared_shell_line(&forms, reader, line),
-                    category_of(reader, reading, &command),
+                    check_shared_shell_line(&forms, reader, line, &choices),
+                    category_of(reader, reading, &command, &choices.git),
                 )
             })
             .await?;
         match review {
             Err(reason) => return deny(reason),
-            Ok(false) if level == PermissionLevel::Yolo => {
+            Ok(false)
+                if level == PermissionLevel::Yolo
+                    && choices.shared_shell == SharedShellMode::ByLevel
+                    && !(choices.yolo_confirm_git
+                        && category == ApprovalCategory::DestructiveGit) =>
+            {
                 return Ok(ToolCallVerdict::Settled(
                     CallbackToolApprovalOutcome::Allow {
                         basis: CallbackToolApprovalBasis::Policy,
@@ -80,6 +90,10 @@ impl PermissionCheck {
                 ));
             }
             Ok(_) => {}
+        }
+        let card_words = format!("{} · {target}", action.command_line().expect("a command"));
+        if card_words.chars().count() > FILE_PATH_MAX_LEN {
+            return deny("The terminal and command must fit in full on one approval.");
         }
         self.ask_by_daemon_card(DaemonCardAsk {
             session_id: invocation.session_id,

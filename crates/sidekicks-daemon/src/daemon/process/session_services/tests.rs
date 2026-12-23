@@ -394,6 +394,7 @@ async fn fixture() -> Fixture {
         machine,
         machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
             .expect("the test names a device"),
+        live_settings: tokio::sync::watch::channel(Default::default()).1,
         shell_lines: Arc::new(ShellLineReadingBound::new(1 << 20)),
         background_work: Arc::new(BackgroundWorkForms::of_providers(STAND_IN_PROVIDERS)),
         authorizer: Arc::new(Authorizer::load_built_in().expect("the built-in rules load")),

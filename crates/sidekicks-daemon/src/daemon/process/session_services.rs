@@ -153,6 +153,9 @@ pub(crate) struct SessionServiceStart {
     pub(crate) machine_device_id: DeviceId,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
+    /// The current machine settings. Each new decision takes one snapshot.
+    pub(crate) live_settings:
+        tokio::sync::watch::Receiver<sidekicks_contracts::machine::settings::MachineSettings>,
     /// Every provider's background work, which the permission check refuses.
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// The workflow actions' rules.
@@ -362,6 +365,7 @@ pub(crate) fn build_session_services(
         machine,
         machine_device_id,
         shell_lines,
+        live_settings,
         background_work,
         authorizer,
         data_folder,
@@ -446,6 +450,7 @@ pub(crate) fn build_session_services(
         providers: Arc::clone(&providers),
         machine,
         shell_lines,
+        live_settings,
         background_work,
         postures: Arc::clone(&execution_postures),
         authorizer,

@@ -17,7 +17,6 @@ use regex::Regex;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
 use strum::VariantArray;
 
 use crate::agent::definition::binding::{AgentProviderBinding, ProviderToken};
@@ -38,8 +37,12 @@ use crate::wire::record::Record;
 use crate::wire::text::{BoundedText, FreeFormText, NonEmptyText, NulFreeText, pattern_text};
 use crate::wire::{NullableSchema, nullable};
 
+mod approvals;
+mod file;
 mod provider;
 
+pub use approvals::{CommandApprovalSettings, GitApprovalSettings, SharedShellMode};
+pub use file::{MachineSettingsFileFault, parse_machine_settings_file};
 pub use provider::{
     ProviderCommandPath, ProviderCommandPathValues, ProviderCommandPaths, ProviderKnobValues,
     ProviderKnobs, ProviderRowValue, ProviderRowValues, ProviderSettingValues,
@@ -109,6 +112,8 @@ ts_constants! {
     pub const BRANCH_NAME_TITLE_PLACEHOLDER: &str = "{title}";
     /// Every [`EmailDigestPeriod`], shortest first.
     EMAIL_DIGEST_PERIODS = EmailDigestPeriod::VARIANTS;
+    /// How the app handles commands an agent sends to a shared terminal.
+    SHARED_SHELL_MODES = SharedShellMode::VARIANTS;
     /// Every [`VoiceMode`].
     VOICE_MODES = VoiceMode::VARIANTS;
     /// Every [`SettingsFileRepairCause`].
@@ -520,6 +525,8 @@ pub struct MachineSettings {
     /// Each provider's availability, helper limit and compaction threshold, written by
     /// `provider.update`; a knob unset reads as its default.
     pub provider_knobs: ProviderKnobValues,
+    /// When the app asks for one-time approval of a command, across providers.
+    pub command_approvals: CommandApprovalSettings,
     /// `Commit and pull request text`; `null` is `Automatic`, the session's provider and its
     /// lowest-priced model.
     #[serde(deserialize_with = "nullable")]
@@ -578,6 +585,7 @@ impl Default for MachineSettings {
             provider_settings: Record::default(),
             provider_command_paths: Record::default(),
             provider_knobs: Record::default(),
+            command_approvals: CommandApprovalSettings::default(),
             commit_text_model: None,
             default_checkout: ExecutionMode::ProvisionedWorktree,
             new_session_carries_last_model: true,
@@ -621,52 +629,6 @@ impl Default for MachineSettings {
     }
 }
 
-/// Why the machine's settings file was refused whole.
-#[derive(Debug, thiserror::Error)]
-pub enum MachineSettingsFileFault {
-    /// Its JSON does not match the file's shape: an unknown key or a value out of shape.
-    #[error("the machine settings file does not match its shape")]
-    Shape(#[from] serde_json::Error),
-    /// A value breaks a rule its shape cannot hold, such as two entries for one place.
-    #[error("the machine settings file breaks a rule its shape cannot hold")]
-    Rules(#[from] garde::Report),
-}
-
-/// Reads the file's parsed JSON as settings: a missing key takes its default, and an unknown key,
-/// a value out of shape or a broken rule refuses the whole file with [`MachineSettingsFileFault`],
-/// which the service then repairs from the file's last good copy, or with the defaults.
-pub fn parse_machine_settings_file(
-    file: Value,
-) -> Result<MachineSettings, MachineSettingsFileFault> {
-    let settings: MachineSettings = if let Value::Object(stored) = file {
-        let mut merged = serde_json::to_value(MachineSettings::default())?;
-        if let Value::Object(defaults) = &mut merged {
-            over_defaults(defaults, stored);
-        }
-        serde_json::from_value(merged)?
-    } else {
-        serde_json::from_value(file)?
-    };
-    garde::Validate::validate(&settings)?;
-    Ok(settings)
-}
-
-/// Lays what the file holds over the defaults, member by member and group by group, so a key the
-/// file lacks reads as its default. A key the defaults do not know is carried over, so the strict
-/// read refuses it.
-fn over_defaults(defaults: &mut Map<String, Value>, stored: Map<String, Value>) {
-    for (key, stored_value) in stored {
-        match (defaults.get_mut(&key), stored_value) {
-            (Some(Value::Object(default_group)), Value::Object(stored_group)) => {
-                over_defaults(default_group, stored_group);
-            }
-            (_, stored_value) => {
-                defaults.insert(key, stored_value);
-            }
-        }
-    }
-}
-
 /// One change to the file: exactly one top-level member, with its whole value. A group such as
 /// `notifications` is written whole, so a change to one of its switches carries the group as the
 /// page last read it with that switch moved. A pattern's `{title}` rule is the service's coded
@@ -685,6 +647,8 @@ pub enum MachineSettingsChange {
         #[schemars(with = "NullableSchema<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>")]
         Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,
     ),
+    /// Command approvals for all providers on this machine.
+    CommandApprovals(CommandApprovalSettings),
     /// `Commit and pull request text`.
     CommitTextModel(
         #[serde(deserialize_with = "nullable")]
@@ -882,6 +846,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderRowValue>(),
         Definition::read::<ProviderCommandPath>(),
         Definition::read::<ProviderKnobs>(),
+        Definition::read::<SharedShellMode>(),
+        Definition::read::<GitApprovalSettings>(),
+        Definition::read::<CommandApprovalSettings>(),
         Definition::read::<MachineSettings>().checked(),
         Definition::read::<MachineSettingsChange>().checked(),
         Definition::read::<SettingsFileRepairCause>(),

@@ -5,10 +5,11 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::approval::{ApprovalCategory, ApprovalScope, RememberedScopeKind};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::machine::settings::GitApprovalSettings;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::wire::text::{NonEmptyText, is_ecmascript_whitespace};
-use sidekicks_policy::destructive_git::runs_destructive_git;
+use sidekicks_policy::destructive_git::requires_git_confirmation;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading};
 use sidekicks_provider::port::permission_ask::{
@@ -62,9 +63,10 @@ pub(crate) fn describe_provider_ask(
     reader: &mut ShellLineReader,
     reading: Option<&ShellLineReading>,
     ask: &ProviderPermissionAsk,
+    git: &GitApprovalSettings,
 ) -> ProviderAskDescription {
     let action = &ask.action;
-    let category = category_of(reader, reading, action);
+    let category = category_of(reader, reading, action, git);
     let derived_subject = match (&ask.action, &ask.command_rule) {
         (ProviderAskAction::Command { command }, Some(CommandRuleOffer::Exact { .. })) => {
             Some(command.clone())
@@ -175,17 +177,17 @@ pub(crate) fn may_allow_stand_over(category: ApprovalCategory, subject: Option<&
     category != ApprovalCategory::DestructiveGit && subject.is_some()
 }
 
-/// What a card over `action` is about: a command whose line runs destructive git anywhere is
-/// `destructiveGit`. `reading` is as [`describe_provider_ask`] takes it.
+/// A selected Git operation needs a fresh decision, even inside a longer command.
 pub(crate) fn category_of(
     reader: &mut ShellLineReader,
     reading: Option<&ShellLineReading>,
     action: &ProviderAskAction,
+    git: &GitApprovalSettings,
 ) -> ApprovalCategory {
     match action {
         // What a line not read whole still shows of a destructive git command counts.
         ProviderAskAction::Command { .. } => {
-            if reading.is_some_and(|reading| runs_destructive_git(reader, reading)) {
+            if reading.is_some_and(|reading| requires_git_confirmation(reader, reading, git)) {
                 ApprovalCategory::DestructiveGit
             } else {
                 ApprovalCategory::ToolExecution

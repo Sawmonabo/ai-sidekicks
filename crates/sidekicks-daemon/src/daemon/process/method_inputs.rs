@@ -106,7 +106,7 @@ pub(crate) async fn register_method_inputs(
     page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
 ) -> Result<MethodInputs, MethodInputsError> {
-    let browser = preview::register(builder, page_host, &start).await?;
+    let browser = preview::register(builder, page_host, &start)?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
 
     let cloud = cloud::CloudStart::new(&start)?;
@@ -132,6 +132,7 @@ pub(crate) async fn register_method_inputs(
         git,
         base_environment,
         shell_lines,
+        live_settings,
         authorizer,
         secret_items,
         machine_identity,
@@ -266,6 +267,7 @@ pub(crate) async fn register_method_inputs(
         machine: machine.clone(),
         machine_device_id: machine_device_id.clone(),
         shell_lines,
+        live_settings,
         background_work: Arc::clone(&providers.background_work),
         authorizer,
         data_folder: data_folder.to_path_buf(),

@@ -212,13 +212,14 @@ impl DaemonProcess {
         ))));
         // The power source is heard for as long as the hold moves.
         let power_source = PowerSourceWatch::start();
+        let live_settings = settings
+            .watch()
+            .await
+            .map_err(DaemonStartError::MachineSettings)?;
         let keep_awake = KeepAwakeDeps {
             hold: KeepAwakeHold::new().map_err(DaemonStartError::KeepAwake)?,
             live_runs: live_runs.clone(),
-            settings: settings
-                .watch()
-                .await
-                .map_err(DaemonStartError::KeepAwakeSettings)?,
+            settings: live_settings.clone(),
             is_on_power: power_source.receiver(),
             stop: self.work_stop.clone(),
         };
@@ -461,6 +462,7 @@ impl DaemonProcess {
                 authorizer,
                 secret_items,
                 machine_identity,
+                live_settings: live_settings.clone(),
                 settings: Arc::clone(&settings),
                 configuration: Arc::clone(&configuration),
                 backups: Arc::clone(&backups),
@@ -577,10 +579,7 @@ impl DaemonProcess {
             sign_ins: inputs.mcp_sign_ins,
             spawner: self.spawner.clone(),
             browser: inputs.browser,
-            settings: settings
-                .watch()
-                .await
-                .map_err(DaemonStartError::BrowserSettings)?,
+            settings: live_settings.clone(),
             bridge: Arc::new(AgentBridge {
                 queue: Arc::downgrade(&session.queue),
                 interventions: Arc::downgrade(&session.interventions),
@@ -765,17 +764,13 @@ impl DaemonProcess {
         self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
         // After the sweep, so a delivery the stop left pending is decided before it is sent.
         if !is_isolated {
-            let send_settings = settings
-                .watch()
-                .await
-                .map_err(DaemonStartError::DeliverySettings)?;
             self.email_digest = Some(
                 inputs
                     .email_digest
-                    .start(send_settings.clone(), self.work_stop.clone()),
+                    .start(live_settings.clone(), self.work_stop.clone()),
             );
             self.web_address_sender =
-                Some(web_address_sender.start(send_settings, self.work_stop.clone()));
+                Some(web_address_sender.start(live_settings, self.work_stop.clone()));
         }
         self.workspace_work
             .as_mut()

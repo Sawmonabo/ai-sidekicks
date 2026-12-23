@@ -93,6 +93,9 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
+    /// The current machine settings. Each new decision takes one snapshot.
+    pub(crate) live_settings:
+        tokio::sync::watch::Receiver<sidekicks_contracts::machine::settings::MachineSettings>,
     /// The approval rules, parsed and checked.
     pub(crate) authorizer: Arc<Authorizer>,
     /// The daemon's secrets.

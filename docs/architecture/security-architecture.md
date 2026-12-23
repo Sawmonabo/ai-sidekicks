@@ -238,11 +238,11 @@ A session has exactly one owner and no other people, so the matrix is not a grid
 | **Read access** |  |
 | Read the transcript, artifacts, and device presence | Owner |
 
-**Actions that ask at the asking levels:** at the session's permission levels that ask, these ask before they run unless an approval rule answers them; at Sandboxed and at YOLO none of them asks, as the person chose, save at YOLO a removal the provider's own check flags ([Spec-010 §Default Behavior](../specs/010-approvals-permissions-and-trust-boundaries.md#default-behavior)):
+**Actions that ask at the asking levels:** at the session's permission levels that ask, these ask before they run unless an approval rule answers them; at Sandboxed and at YOLO none of them asks, as the person chose, except at YOLO for enabled shared terminal and workflow confirmations or a removal the provider’s own check flags ([Spec-010 §Default Behavior](../specs/010-approvals-permissions-and-trust-boundaries.md#default-behavior)):
 
 - `fileWrite` outside the bound workspace
 - `networkAccess` unless the active policy explicitly allows it
-- [`destructiveGit` operations](../specs/010-approvals-permissions-and-trust-boundaries.md#required-behavior) always reach the person at Read-only and Ask, even with a standing allow.
+- Selected [`destructiveGit` operations](../specs/010-approvals-permissions-and-trust-boundaries.md#required-behavior) always reach the person at Read-only and Ask, even with a standing allow.
 
 **Unconditional actions (no approval needed):**
 
