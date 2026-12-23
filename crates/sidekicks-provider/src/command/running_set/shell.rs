@@ -93,16 +93,25 @@ impl RunningCommandSets {
 
     /// Publishes a reserved command at the shell's start mark, preserving an in-flight stop.
     pub fn shell_started(&self, session: SessionId, command: &CommandId) {
-        self.update_row(session, command, |row| {
-            let Some(job) = &mut row.shell else { return };
-            job.phase = Phase::Started;
-            row.start.started_at = WireInstant::now();
-            row.started = Instant::now();
-            row.facts.waiting = Some(WaitingState {
-                is_waiting: false,
-                is_echo_off: true,
-            });
+        let mut sessions = self.lock();
+        let Some(commands) = sessions.get_mut(&session) else {
+            return;
+        };
+        let Some(index) = commands.index(command) else {
+            return;
+        };
+        let row = &mut commands.rows[index];
+        let Some(job) = &mut row.shell else { return };
+        job.phase = Phase::Started;
+        row.start.started_at = WireInstant::now();
+        row.started = Instant::now();
+        row.facts.waiting = Some(WaitingState {
+            is_waiting: false,
+            is_echo_off: true,
         });
+        // Commands that started during capture precede this one in the live list.
+        commands.rows[index..].rotate_left(1);
+        commands.publish_commands();
     }
 
     /// Updates the shell command's foreground state as calls start and stop waiting.

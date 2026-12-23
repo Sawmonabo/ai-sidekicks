@@ -227,6 +227,9 @@ impl ShellPastes {
                     self.cut_paste = Some(open.paste_id);
                     open.paste
                 });
+                // Another pane's paste may be waiting in full behind this one. Drop
+                // earlier held parts too, leaving writes after the key in their places.
+                next -= self.drop_held_pastes(checked);
                 // The earlier paste may already be complete here and still queued at the PTY.
                 paste
                     .unwrap_or_else(|| ShellPaste::new(false))
@@ -284,7 +287,7 @@ impl ShellPastes {
         if self.checking_key.is_some() && !self.is_shell_ended {
             return Vec::new();
         }
-        self.answer_held_parts_of_ended();
+        self.drop_held_pastes(0);
         let mut released = Vec::new();
         while let Some(index) = self.held.iter().position(|held| self.goes_now(&held.input)) {
             let held = self
@@ -373,18 +376,22 @@ impl ShellPastes {
         self.cut_paste.as_ref() == Some(paste_id)
     }
 
-    // Answers each held part of a paste that ended or was cut as cut, so none of it goes in or
-    // opens a paste of its own.
-    fn answer_held_parts_of_ended(&mut self) {
-        for write in mem::take(&mut self.held) {
-            let is_of_ended = matches!(
+    // Returns how many parts were removed ahead of the checked key so the next
+    // check still starts just after it.
+    fn drop_held_pastes(&mut self, before: usize) -> usize {
+        let mut dropped = 0;
+        for (index, write) in mem::take(&mut self.held).into_iter().enumerate() {
+            let discard = matches!(
                 &write.input,
                 ShellWriteInput::Paste(part)
-                    if self.has_ended(&part.paste_id) || self.is_cut(&part.paste_id)
+                    if index < before || self.has_ended(&part.paste_id) || self.is_cut(&part.paste_id)
             );
-            if !is_of_ended {
+            if !discard {
                 self.held.push_back(write);
                 continue;
+            }
+            if index < before {
+                dropped += 1;
             }
             if write
                 .taken
@@ -394,6 +401,7 @@ impl ShellPastes {
                 tracing::debug!("a held part's caller stopped waiting for its take");
             }
         }
+        dropped
     }
 
     // Ends the open paste before its last part, so its later parts are refused as ended.
