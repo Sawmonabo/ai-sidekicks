@@ -45,8 +45,10 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(crate) mod accounts;
 pub(crate) mod apps;
 mod catalog;
+mod installation;
 
 pub(crate) use catalog::PluginCatalog;
+use installation::{Installation, MANIFEST};
 
 /// The marketplace metadata Codex writes after a successful upgrade.
 const MARKETPLACES: &str = ".tmp/marketplaces";
@@ -215,11 +217,21 @@ impl Selection {
         )
     }
 
-    fn installed_folder(&self, home: &Path) -> Option<PathBuf> {
-        let version = self.plugin.local_version.as_deref()?;
-        let marketplace = child(&home.join("plugins/cache"), &self.marketplace.name)?;
-        let plugin = child(&marketplace, &self.plugin.name)?;
-        child(&plugin, version)
+    fn installation(&self) -> Option<Installation> {
+        Installation::new(
+            &self.marketplace.name,
+            &self.plugin.name,
+            self.plugin.local_version.as_deref()?,
+        )
+    }
+
+    fn installed_folder(&self, home: &Path) -> Result<Option<PathBuf>, DriverError> {
+        let Some(package) = self.installation() else {
+            return Ok(None);
+        };
+        package
+            .folder(home)
+            .map_err(|error| DriverError::Internal(Box::new(error)))
     }
 }
 
@@ -311,8 +323,8 @@ pub(crate) struct InstalledServers {
     pub(crate) id: String,
     /// The plugin namespace used by a server binding.
     pub(crate) name: String,
-    /// Relative to the Codex service's own home.
-    pub(crate) cache: Option<PathBuf>,
+    /// The package this service selected for the plugin.
+    pub(crate) installation: Option<Installation>,
     /// Names from the provider's status read and plugin detail.
     pub(crate) servers: BTreeSet<String>,
 }
@@ -352,7 +364,6 @@ pub(crate) async fn installed_servers(
     .await?;
     let mut result = Vec::new();
     for selection in entries {
-        let version = selection.plugin.local_version.as_deref();
         let mut servers = by_id.remove(&selection.plugin.id).unwrap_or_default();
         match selection.address().detail(connection).await {
             Ok(detail) => servers.extend(detail.mcp_servers),
@@ -361,16 +372,10 @@ pub(crate) async fn installed_servers(
             }
         }
         if !servers.is_empty() {
-            let cache = version.map(|version| {
-                Path::new("plugins/cache")
-                    .join(&selection.marketplace.name)
-                    .join(&selection.plugin.name)
-                    .join(version)
-            });
             result.push(InstalledServers {
+                installation: selection.installation(),
                 id: selection.plugin.id,
                 name: selection.plugin.name,
-                cache,
                 servers,
             });
         }
@@ -494,12 +499,9 @@ impl ProviderPlugins for CodexDriver {
                 for entry in listing.selections().filter(|entry| entry.plugin.installed) {
                     let mut summary = entry.summary()?;
                     if entry.plugin.enabled {
-                        if let Some(folder) = entry
-                            .installed_folder(&home)
-                            .filter(|folder| folder.is_dir())
-                        {
+                        if let Some(folder) = entry.installed_folder(&home)? {
                             if read_roots {
-                                let manifest = metadata(&folder, ".codex-plugin/plugin.json");
+                                let manifest = metadata(&folder, MANIFEST);
                                 result.roots.push(read_files(
                                     &summary,
                                     &folder,
@@ -533,8 +535,8 @@ impl ProviderPlugins for CodexDriver {
                     marketplace: address.marketplace,
                     plugin: detail.summary,
                 };
-                if let Some(folder) = selection.installed_folder(&home) {
-                    let manifest = metadata(&folder, ".codex-plugin/plugin.json");
+                if let Some(folder) = selection.installed_folder(&home)? {
+                    let manifest = metadata(&folder, MANIFEST);
                     let mut files = empty_items();
                     read_files(&selection.summary()?, &folder, &manifest, &mut files);
                     items.agents = files.agents;

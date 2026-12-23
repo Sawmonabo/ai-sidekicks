@@ -149,12 +149,21 @@ pub(crate) async fn server_entries(
             continue;
         };
         let plugin_key = plugin.id.clone();
-        let Some(path) = plugin.cache.as_deref().and_then(Path::to_str) else {
+        let Some(package) = plugin.installation.clone() else {
             continue;
         };
-        let Some(plugin_root) = sidekicks_provider::driver::plugin::inventory::child(home, path)
-        else {
-            continue;
+        let folder = home.to_owned();
+        let lookup = tokio::task::spawn_blocking(move || package.folder(&folder)).await;
+        let plugin_root = match lookup
+            .map_err(io::Error::other)
+            .and_then(std::convert::identity)
+        {
+            Ok(Some(root)) => root,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(plugin = %plugin_key, %error, "could not read the installed plugin folder");
+                continue;
+            }
         };
         let entries = match read_plugin_server_map(home, &plugin_root, &plugin_key).await {
             Ok(entries) => entries,

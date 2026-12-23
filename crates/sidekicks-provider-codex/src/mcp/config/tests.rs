@@ -54,11 +54,14 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
         "layers": [user_layer(&servers)],
     });
     let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-    let plugin = plugin_home.path().join("plugins/cache/market/tools/1.0.0");
+    // Codex reports this package's manifest version but stores it under a revision.
+    let plugin = plugin_home
+        .path()
+        .join("plugins/cache/market/tools/1ae4cb83");
     std::fs::create_dir_all(plugin.join(".codex-plugin")).expect("the plugin folder is made");
     std::fs::write(
         plugin.join(".codex-plugin/plugin.json"),
-        json!({"name": "tools", "mcpServers": "./servers.json"}).to_string(),
+        json!({"name": "tools", "version": "1.0.0", "mcpServers": "./servers.json"}).to_string(),
     )
     .expect("the manifest is written");
     std::fs::write(
