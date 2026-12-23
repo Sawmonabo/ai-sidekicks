@@ -28,7 +28,7 @@ use super::completed_response::{CODEX_EXPORT, CONVERSATION_KEY};
 use super::exports::CODEX_EXPORT_HAND_OFF_DEPTH;
 use crate::DESCRIPTOR;
 use crate::service::registry::CodexServiceRegistry;
-use stored::Charge;
+use stored::{Charge, Coverage};
 
 mod stored;
 mod thread;
@@ -36,6 +36,8 @@ mod thread;
 const COST_EVENT: &str = "codex.turn_cost";
 // Codex's turn-cost worker checks completed turns in batches at this interval.
 const SETTLE: Duration = Duration::from_secs(150);
+// An initial read, one confirmation and one retry for a delayed provider update.
+const CHECK_ROUNDS: usize = 3;
 
 /// A bounded intake for the original token readings and the provider's delayed dollar reports.
 pub(crate) struct TurnCosts(mpsc::Sender<Message>);
@@ -51,7 +53,13 @@ struct Worker {
     usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
     early: HashMap<UsageBillingTurn, (Instant, UsdMicros)>,
-    candidates: HashMap<UsageBillingTurn, (Instant, UsdMicros)>,
+    candidates: HashMap<UsageBillingTurn, Candidate>,
+}
+
+struct Candidate {
+    observed: Instant,
+    cost: UsdMicros,
+    coverage: Coverage,
 }
 
 impl TurnCosts {
@@ -145,44 +153,52 @@ impl TurnCosts {
 
 impl Worker {
     async fn run(mut self, mut items: mpsc::Receiver<Message>) {
-        // One recovery pass after startup. The next check is armed only by unsettled work.
-        let mut checks = 3;
+        let mut remaining = CHECK_ROUNDS;
         let mut next = Instant::now() + SETTLE;
         let mut after = None;
         loop {
             tokio::select! {
-                message=items.recv()=>{
-                    let Some(message)=message else{return};
-                    if checks==0{next=Instant::now()+SETTLE;}
-                    checks=3;
-                    if let Err(error)=self.report(message).await{
-                        tracing::warn!(%error,"the provider's turn price could not be committed");
+                message = items.recv() => {
+                    let Some(message) = message else { return };
+                    if remaining == 0 {
+                        next = Instant::now() + SETTLE;
+                    }
+                    remaining = CHECK_ROUNDS;
+                    if let Err(error) = self.report(message).await {
+                        tracing::warn!(%error, "the provider's turn price could not be committed");
                     }
                 }
-                ()=sleep_until(next),if checks>0=>{
-                    self.early.retain(|_,(at,_)| at.elapsed()<2*SETTLE);
-                    self.candidates.retain(|_,(at,_)| at.elapsed()<4*SETTLE);
-                    match self.pending(after.take()).await{
-                        Ok(turns)=>{
-                            if turns.len()==stored::PAGE {
-                                after=turns.last().cloned();
-                            }else if turns.is_empty() && self.candidates.is_empty(){
-                                checks=0;
-                            }else{
-                                checks-=1;
+                () = sleep_until(next), if remaining > 0 => {
+                    self.early.retain(|_, (at, _)| at.elapsed() < 2 * SETTLE);
+                    self.candidates.retain(|_, entry| entry.observed.elapsed() < 4 * SETTLE);
+                    match self.pending(after.clone()).await {
+                        Ok(turns) => {
+                            // A full last page needs an empty read to finish this round. It
+                            // still needs another round to confirm any cumulative charges.
+                            if turns.len() == stored::PAGE {
+                                after = turns.last().cloned();
+                            } else if turns.is_empty() && after.is_none() {
+                                remaining = 0;
+                            } else {
+                                after = None;
+                                remaining -= 1;
                             }
-                            for turn in turns{
-                                if let Err(error)=self.check(&turn).await{
-                                    tracing::warn!(%error,"the provider's delayed turn charge remains pending");
+                            for turn in turns {
+                                if let Err(error) = self.check(&turn).await {
+                                    tracing::warn!(%error, "the provider's delayed turn charge remains pending");
                                 }
                             }
                         }
-                        Err(error)=>{
-                            checks-=1;
-                            tracing::warn!(%error,"could not read pending turn charges");
+                        Err(error) => {
+                            remaining -= 1;
+                            tracing::warn!(%error, "could not read pending turn charges");
                         }
                     }
-                    next=Instant::now()+SETTLE;
+                    next = Instant::now() + SETTLE;
+                    if remaining == 0 {
+                        after = None;
+                        self.candidates.clear();
+                    }
                 }
             }
         }
@@ -190,19 +206,54 @@ impl Worker {
 
     async fn report(&mut self, message: Message) -> Result<(), BoxedError> {
         let Message { turn, estimate } = message;
-        let Some(estimate) = estimate.or_else(|| self.early.remove(&turn).map(|(_, cost)| cost))
-        else {
+        if estimate.is_none() && !self.early.contains_key(&turn) {
             return Ok(());
-        };
-        match self.charge(&turn).await? {
-            Some(charge) if charge.settled || charge.native => {}
-            Some(charge) => self.commit(charge, estimate).await?,
-            None if self.early.len() < CODEX_EXPORT_HAND_OFF_DEPTH => {
-                self.early.insert(turn, (Instant::now(), estimate));
-            }
-            None => tracing::warn!("an early turn charge has no matching usage row"),
         }
+        self.outstanding(&turn, estimate).await?;
         Ok(())
+    }
+
+    // Exports and recovery use the same settlement path. Keep an early price across a failed
+    // store operation, and never subtract a cumulative total when an exact report is available.
+    async fn outstanding(
+        &mut self,
+        key: &UsageBillingTurn,
+        report: Option<UsdMicros>,
+    ) -> Result<Option<Charge>, BoxedError> {
+        let estimate = report.or_else(|| {
+            self.early
+                .get(key)
+                .filter(|(at, _)| at.elapsed() < 2 * SETTLE)
+                .map(|(_, cost)| *cost)
+        });
+        if let Some(cost) = report {
+            if self.early.len() >= CODEX_EXPORT_HAND_OFF_DEPTH {
+                self.early.retain(|_, (at, _)| at.elapsed() < 2 * SETTLE);
+            }
+            if self.early.len() < CODEX_EXPORT_HAND_OFF_DEPTH || self.early.contains_key(key) {
+                self.early.insert(key.clone(), (Instant::now(), cost));
+            }
+        }
+        let Some(charge) = self.charge(key).await? else {
+            if report.is_some() && !self.early.contains_key(key) {
+                tracing::warn!("the turn charge arrived before its row and the buffer is full");
+            }
+            self.candidates.remove(key);
+            return Ok(None);
+        };
+        if !charge.settled {
+            if let Some(cost) = estimate
+                && !charge.native
+            {
+                self.commit(charge, cost).await?;
+            } else {
+                self.early.remove(key);
+                return Ok(Some(charge));
+            }
+        }
+        self.early.remove(key);
+        self.candidates.remove(key);
+        Ok(None)
     }
 
     async fn commit(&self, charge: Charge, cost: UsdMicros) -> Result<(), BoxedError> {

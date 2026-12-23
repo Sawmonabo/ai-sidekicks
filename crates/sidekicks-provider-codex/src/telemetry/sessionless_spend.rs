@@ -30,7 +30,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
-use crate::pricing::{drop_plan_searches, unknown_host_region};
+use crate::pricing::{BatchPlans, unknown_host_region};
 use crate::service::supervisor::CodexAccountTimeline;
 use crate::telemetry::completed_response::CodexCompletedResponse;
 use crate::telemetry::exported_response::CodexExportedResponse;
@@ -236,15 +236,19 @@ impl CodexSessionlessSpend {
     // write, the oldest refused past the bound. A written charge is logged as read for price, and
     // one whose account is being removed or is no longer registered as dropped with it.
     async fn write(&self, charges: Vec<CodexSessionlessCharge>) {
-        let charges = drop_plan_searches(&self.live, charges, |(request, _response)| {
-            request
-                .web_search_requests
-                .is_some()
-                .then(|| request.provider_account_id.clone())
-        })
-        .await;
-        let charges: Vec<CodexSessionlessCharge> =
-            lock(&self.waiting).drain(..).chain(charges).collect();
+        let pending: Vec<_> = lock(&self.waiting).drain(..).chain(charges).collect();
+        let mut plans = BatchPlans::default();
+        let mut charges = Vec::with_capacity(pending.len());
+        for (request, response) in pending {
+            if request.web_search_requests.is_some()
+                && plans.includes(&self.live, &request.provider_account_id, &|error| {
+                    tracing::warn!(%error, "could not read the sign-in kind for a hosted search");
+                }).await
+            {
+                continue;
+            }
+            charges.push((request, response));
+        }
         if charges.is_empty() {
             return;
         }

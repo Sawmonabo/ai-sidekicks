@@ -37,7 +37,15 @@ impl CodexExports {
     // the account its service ran on at its time, and those of a launch whose tag is gone are each
     // refused, naming their thread.
     fn read_resource_logs(&self, holder: TelemetryHolderId, resource_logs: &ResourceLogs) {
-        let (read, tracker) = match self.export_read(holder, read_resource_tag(resource_logs)) {
+        let launch = self.export_read(holder, read_resource_tag(resource_logs));
+        if matches!(
+            &launch,
+            CodexLaunchLookup::Read(..) | CodexLaunchLookup::Ended(_)
+        ) && let Some(costs) = self.turn_costs.get()
+        {
+            costs.receive(resource_logs);
+        }
+        let (read, tracker) = match launch {
             CodexLaunchLookup::Read(read, tracker) => (read, tracker),
             CodexLaunchLookup::OtherTag(service) => {
                 let provider_account_id = service
@@ -75,9 +83,6 @@ impl CodexExports {
                 return;
             }
             CodexLaunchLookup::Ended(charge) => {
-                if let Some(costs) = self.turn_costs.get() {
-                    costs.receive(resource_logs);
-                }
                 charge_ended(resource_logs, &charge);
                 return;
             }
@@ -86,9 +91,6 @@ impl CodexExports {
                 return;
             }
         };
-        if let Some(costs) = self.turn_costs.get() {
-            costs.receive(resource_logs);
-        }
         let Some(service) = read.service.upgrade() else {
             tracker.export_arrived(|_stops| {});
             charge_ended(resource_logs, &read.charge);

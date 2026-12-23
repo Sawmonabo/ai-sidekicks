@@ -19,6 +19,7 @@
 //! driver's one live pricing, which a reroute also marks its model in use on. A row naming no model
 //! is recorded unpriced.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Weak};
 
@@ -125,22 +126,38 @@ impl CodexRecorderPricing {
         folder: &Path,
         report: &impl Fn(BoxedError),
     ) {
-        let batch = drop_plan_searches(&self.live, batch, |metered| {
-            metered
-                .delta
-                .request
-                .web_search_requests
-                .is_some()
-                .then(|| {
-                    metered
-                        .provider_account_id
-                        .as_ref()
-                        .unwrap_or(binding_account)
-                        .clone()
-                })
-        })
-        .await;
-        if batch.is_empty() {
+        let turns = service
+            .dependencies()
+            .exports
+            .turn_costs
+            .get()
+            .filter(|_| service.dependencies().telemetry_target.port().is_some());
+        let mut plans = BatchPlans::default();
+        let mut kept = Vec::with_capacity(batch.len());
+        for mut metered in batch {
+            let account = metered
+                .provider_account_id
+                .as_ref()
+                .unwrap_or(binding_account);
+            let delta = &mut metered.delta;
+            if delta.request.web_search_requests.is_some() {
+                if plans.includes(&self.live, account, report).await {
+                    continue;
+                }
+            } else if turns.is_some()
+                && delta.request.model_id.is_some()
+                && let Some(turn) = &delta.attributed_turn_id
+                && let (Some(thread_id), Some(turn_id)) = (
+                    BoundedText::new(delta.thread_id.clone()),
+                    BoundedText::new(turn.clone()),
+                )
+                && plans.includes(&self.live, account, report).await
+            {
+                delta.billing_turn = Some(UsageBillingTurn { thread_id, turn_id });
+            }
+            kept.push(metered);
+        }
+        if kept.is_empty() {
             return;
         }
         let region = self.read_region(service, folder, report).await;
@@ -149,49 +166,8 @@ impl CodexRecorderPricing {
             FreeFormText<EVENT_FIELD_MAX_LEN>,
             Vec<LiveUsageRow>,
         )> = Vec::new();
-        let mut priced = Vec::with_capacity(batch.len());
-        let mut stamped = Vec::with_capacity(batch.len());
-        let turns = service
-            .dependencies()
-            .exports
-            .turn_costs
-            .get()
-            .filter(|_| service.dependencies().telemetry_target.port().is_some());
-        let mut accounts = std::collections::HashMap::new();
-        for mut metered in batch {
-            let account = metered
-                .provider_account_id
-                .as_ref()
-                .unwrap_or(binding_account);
-            if turns.is_some()
-                && let Some(turn) = metered.delta.attributed_turn_id.as_ref()
-                && metered.delta.request.model_id.is_some()
-                && metered.delta.request.web_search_requests.is_none()
-                && let (Some(thread_id), Some(turn_id)) = (
-                    BoundedText::new(metered.delta.thread_id.clone()),
-                    BoundedText::new(turn.clone()),
-                )
-            {
-                let plan = match accounts.get(account) {
-                    Some(plan) => *plan,
-                    None => {
-                        let observed =
-                            self.live
-                                .read_sign_in_kind(account)
-                                .await
-                                .unwrap_or_else(|error| {
-                                    report(error);
-                                    None
-                                });
-                        let plan = is_plan_sign_in(observed) == Some(true);
-                        accounts.insert(account.clone(), plan);
-                        plan
-                    }
-                };
-                if plan {
-                    metered.delta.billing_turn = Some(UsageBillingTurn { thread_id, turn_id });
-                }
-            }
+        let mut priced = Vec::with_capacity(kept.len());
+        for metered in &mut kept {
             metered.delta.request.processing_region.clone_from(&region);
             priced.push((
                 metered.session_id,
@@ -202,9 +178,8 @@ impl CodexRecorderPricing {
                     .clone()
                     .map(|model_id| (model_id, metered.delta.clone())),
             ));
-            stamped.push(metered);
         }
-        let recorded = sink.record_metered_together(stamped).await;
+        let recorded = sink.record_metered_together(kept).await;
         for ((session_id, priced), recorded) in priced.into_iter().zip(recorded) {
             match recorded {
                 Ok(Some(recorded)) => {
@@ -279,49 +254,32 @@ impl CodexRecorderPricing {
     }
 }
 
-/// `items` less each hosted search charged to an account a plan signs in, each account's kind
-/// read through `live` once per call, so a plan's search writes no row, event or sighting;
-/// `search_account` names the account of an item that is a search, `None` for any other. A search
-/// whose kind reads as none yet, or whose read fails, which is logged, is kept: its pricing reads
-/// the kind again and holds it.
-pub(crate) async fn drop_plan_searches<Item>(
-    live: &LivePricing,
-    items: Vec<Item>,
-    search_account: impl Fn(&Item) -> Option<ProviderAccountId>,
-) -> Vec<Item> {
-    let mut read: Vec<(ProviderAccountId, bool)> = Vec::new();
-    let mut kept = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(account) = search_account(&item) else {
-            kept.push(item);
-            continue;
-        };
-        let is_read = read
-            .iter()
-            .find(|(read_account, _)| *read_account == account)
-            .map(|(_, is_plan)| *is_plan);
-        let is_plan = if let Some(is_plan) = is_read {
-            is_plan
-        } else {
-            let is_plan = match live.read_sign_in_kind(&account).await {
-                Ok(sign_in_kind) => is_plan_sign_in(sign_in_kind) == Some(true),
-                Err(error) => {
-                    tracing::warn!(
-                        error = &*error as &(dyn std::error::Error + 'static),
-                        "a codex account's sign-in kind could not be read; its hosted search is \
-                         kept, its pricing held for the kind"
-                    );
-                    false
-                }
-            };
-            read.push((account, is_plan));
-            is_plan
-        };
-        if !is_plan {
-            kept.push(item);
+/// A search and the token readings it accompanies must use one sign-in decision per batch.
+#[derive(Default)]
+pub(crate) struct BatchPlans(HashMap<ProviderAccountId, bool>);
+
+impl BatchPlans {
+    /// Only a confirmed plan suppresses a search or awaits a provider turn price. An unknown
+    /// sign-in stays with ordinary request pricing, which holds the request until it is known.
+    pub(crate) async fn includes(
+        &mut self,
+        live: &LivePricing,
+        account: &ProviderAccountId,
+        report: &impl Fn(BoxedError),
+    ) -> bool {
+        if let Some(plan) = self.0.get(account) {
+            return *plan;
         }
+        let plan = match live.read_sign_in_kind(account).await {
+            Ok(mode) => is_plan_sign_in(mode) == Some(true),
+            Err(error) => {
+                report(error);
+                false
+            }
+        };
+        self.0.insert(account.clone(), plan);
+        plan
     }
-    kept
 }
 
 /// The word a row carries for the region of `service`'s model provider, read from its settings

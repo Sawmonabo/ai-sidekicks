@@ -117,13 +117,14 @@ impl Worker {
                 "WITH turns AS (
                     SELECT billing_turn_id AS turn, SUM(total_tokens) AS tokens,
                            COUNT(*)-COUNT(total_tokens) AS missing, SUM(cost_usd_micros) AS cost,
+                           MAX(is_held OR COALESCE(cost_source <> 'providerReported', 0)) AS estimated,
                            MIN(account_id) AS first_account, MAX(account_id) AS last_account,
                            MIN(session_id) AS first_session, MAX(session_id) AS last_session
                     FROM provider_account_usage_turns
                     WHERE provider=?1 AND billing_thread_id=?2 AND billing_turn_id IS NOT NULL
                     GROUP BY billing_turn_id)
                  SELECT SUM(tokens), COALESCE(SUM(cost),0) FROM turns
-                 HAVING SUM(missing)=0 AND COUNT(*)-COUNT(cost)=1
+                 HAVING SUM(missing)=0 AND MAX(estimated)=0 AND COUNT(*)-COUNT(cost)=1
                    AND MAX(CASE WHEN cost IS NULL THEN turn END)=?3
                    AND MIN(first_account)=MAX(last_account) AND MIN(first_session)=MAX(last_session)"
             )?;

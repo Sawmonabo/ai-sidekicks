@@ -8,7 +8,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::pricing::BoxedError;
 use tokio::time::Instant;
 
-use super::{CODEX_EXPORT_HAND_OFF_DEPTH, SETTLE, Worker};
+use super::{CODEX_EXPORT_HAND_OFF_DEPTH, Candidate, SETTLE, Worker};
 use crate::app_server_protocol::{ACCOUNT_USAGE_READ_METHOD, GetAccountTokenUsageParams};
 use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::session::errors::CodexError;
@@ -37,9 +37,10 @@ struct Group {
 
 impl Worker {
     pub(super) async fn check(&mut self, key: &UsageBillingTurn) -> Result<(), BoxedError> {
-        let Some(charge) = self.charge(key).await?.filter(|charge| !charge.settled) else {
+        let Some(charge) = self.outstanding(key, None).await? else {
             return Ok(());
         };
+        let previous = self.candidates.remove(key);
         let Some(coverage) = self
             .coverage(key)
             .await?
@@ -97,22 +98,28 @@ impl Worker {
             .and_then(SafeInt::new)
             .map(UsdMicros)
         else {
-            self.candidates.remove(key);
             return Ok(());
         };
-        match self.candidates.get(key) {
-            Some((observed, amount)) if *amount == cost => {
-                if observed.elapsed() >= SETTLE
-                    && self.coverage(key).await?.as_ref() == Some(&coverage)
-                {
-                    self.commit(charge, cost).await?;
-                    self.candidates.remove(key);
-                }
+        if let Some(prior) = previous
+            && prior.cost == cost
+            && prior.coverage == coverage
+        {
+            if prior.observed.elapsed() < SETTLE {
+                self.candidates.insert(key.clone(), prior);
+            } else if self.coverage(key).await?.as_ref() == Some(&coverage) {
+                self.commit(charge, cost).await?;
             }
-            _ if self.candidates.len() < CODEX_EXPORT_HAND_OFF_DEPTH => {
-                self.candidates.insert(key.clone(), (Instant::now(), cost));
-            }
-            _ => tracing::warn!("the thread charge will need another reading"),
+        } else if self.candidates.len() < CODEX_EXPORT_HAND_OFF_DEPTH {
+            self.candidates.insert(
+                key.clone(),
+                Candidate {
+                    observed: Instant::now(),
+                    cost,
+                    coverage,
+                },
+            );
+        } else {
+            tracing::warn!("the thread charge will need another reading");
         }
         Ok(())
     }
