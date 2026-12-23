@@ -133,7 +133,7 @@ impl McpSignInCommands {
                             )
                         };
                         let account = account.ok_or_else(unsupported)?;
-                        let native = driver
+                        let native = Arc::clone(&driver)
                             .native_mcp_sign_in(&binding)
                             .ok_or_else(unsupported)?;
                         self.sign_ins.end_native_flow(&binding, &account);

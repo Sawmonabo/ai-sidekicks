@@ -509,8 +509,15 @@ pub trait ProviderDriver:
         None
     }
 
-    /// A sign-in that stays with the provider account owning this binding.
-    fn native_mcp_sign_in(&self, _binding: &McpServerBindingRef) -> Option<&dyn McpNativeSignIn> {
+    /// The account's own sign-in for this binding, if the provider keeps its credentials.
+    #[expect(
+        unused_variables,
+        reason = "only drivers with native sign-in read the binding"
+    )]
+    fn native_mcp_sign_in(
+        self: Arc<Self>,
+        binding: &McpServerBindingRef,
+    ) -> Option<Arc<dyn McpNativeSignIn>> {
         None
     }
 
@@ -845,8 +852,7 @@ pub trait ProviderDriver:
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Signs in with the provider in a temporary folder. Fails for missing entries, an
-    /// incomplete sign-in, or unreadable credentials.
+    /// Uses a temporary folder. Fails on missing entries, unfinished login or unreadable tokens.
     fn sign_in_with_own_client(
         &self,
         request: ProviderSignInTakeoverRequest,
@@ -874,15 +880,13 @@ pub trait ProviderDriver:
         requests: Vec<McpServerAddressRead>,
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>>;
 
-    /// Reads the owner secret, kept only in memory. Returns none for a secretless client
-    /// and fails when a configured secret or its source cannot be read.
+    /// Reads the owner secret into memory if configured. Fails if the secret cannot be read.
     fn read_mcp_owner_client_secret(
         &self,
         request: McpServerAddressRead,
     ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>>;
 
-    /// Reads the address, redirect and requested owner secret together. Fails if any
-    /// requested field cannot be read or the entry is missing.
+    /// Reads the address, redirect and requested secret. Fails for missing or unreadable entries.
     fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,

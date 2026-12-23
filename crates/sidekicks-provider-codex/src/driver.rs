@@ -108,7 +108,6 @@ use crate::mcp::sign_in::{
 };
 use crate::messages::compose_codex_end_your_turn_text;
 use crate::permission_level::list_codex_modes;
-
 use crate::pricing;
 
 /// The session options the Codex driver declares: none.
@@ -517,7 +516,10 @@ impl ProviderDriver for CodexDriver {
             .boxed()
     }
 
-    fn native_mcp_sign_in(&self, binding: &McpServerBindingRef) -> Option<&dyn McpNativeSignIn> {
+    fn native_mcp_sign_in(
+        self: Arc<Self>,
+        binding: &McpServerBindingRef,
+    ) -> Option<Arc<dyn McpNativeSignIn>> {
         (!matches!(binding, McpServerBindingRef::Connector { .. })).then_some(self)
     }
 
