@@ -96,8 +96,13 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     let home = TempDir::new().expect("a scratch folder");
     let backups_folder = data_folder(home.path()).join("backups");
     // Monday the 5th of October 2020 to Tuesday the 13th.
+    let mut expired = Vec::new();
     for day in 5..=13 {
-        write_older_backup(&backups_folder, &format!("2020-10-{day:02}T12:00:00.000Z"));
+        let backup =
+            write_older_backup(&backups_folder, &format!("2020-10-{day:02}T12:00:00.000Z"));
+        if matches!(day, 6 | 7) {
+            expired.push(backup);
+        }
     }
     let kept_file = home.path().join("agent-memory.md");
     fs::write(&kept_file, b"learned").expect("written");
@@ -123,9 +128,11 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     // A run a crash cut short left a folder named as a run names one, with no manifest; a folder
     // of the person's own beside the backups is no backup.
     let unfinished = backups_folder.join("0192a4b0-7c3e-7d4f-8a5b-6c7d8e9f0a1b");
-    fs::create_dir_all(&unfinished).expect("the unfinished folder is made");
-    let own_folder = backups_folder.join("photos");
+    super::create_backup_folder(&unfinished).expect("the unfinished folder is made");
+    let own_folder = backups_folder.join("0192a4b0-7c3e-7d4f-8a5b-6c7d8e9f0a1c");
     fs::create_dir_all(&own_folder).expect("the person's folder is made");
+    let photo = own_folder.join("photo.jpg");
+    fs::write(&photo, b"original").expect("the person's photo is saved");
     let older = backup_folders(&backups_folder);
     let stop = CancellationToken::new();
 
@@ -157,11 +164,7 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     let remaining = backup_folders(&backups_folder);
     let mut expected: Vec<PathBuf> = older
         .iter()
-        .filter(|folder| {
-            !folder.ends_with("2020-10-06T12:00:00.000Z")
-                && !folder.ends_with("2020-10-07T12:00:00.000Z")
-                && **folder != unfinished
-        })
+        .filter(|folder| !expired.contains(folder) && **folder != unfinished)
         .cloned()
         .collect();
     let written = remaining
@@ -172,6 +175,7 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     expected.push(written.clone());
     expected.sort();
     assert_eq!(remaining, expected);
+    assert_eq!(fs::read(photo).expect("the photo remains"), b"original");
     let copy = rusqlite::Connection::open(written.join("daemon.db")).expect("the copy opens");
     let check: String = copy
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -290,12 +294,14 @@ async fn a_back_up_now_that_joins_a_daily_run_makes_it_copy() {
 }
 
 // Writes an older backup taken at `taken_at` into `folder`.
-fn write_older_backup(folder: &Path, taken_at: &str) {
-    let backup = folder.join(taken_at);
-    fs::create_dir_all(&backup).expect("the backup's folder is made");
+fn write_older_backup(folder: &Path, taken_at: &str) -> PathBuf {
+    let id = mint_uuid_v7().to_string();
+    let backup = folder.join(&id);
+    fs::create_dir_all(folder).expect("the backups folder is made");
+    super::create_backup_folder(&backup).expect("the backup's folder is made");
     fs::write(backup.join("daemon.db"), b"an older copy").expect("written");
     let manifest = json!({
-        "backupId": taken_at,
+        "backupId": id,
         "takenAt": taken_at,
         "appVersion": "0.1.0",
         "serviceVersion": "0.1.0",
@@ -307,6 +313,7 @@ fn write_older_backup(folder: &Path, taken_at: &str) {
         serde_json::to_vec(&manifest).expect("a manifest writes"),
     )
     .expect("written");
+    backup
 }
 
 fn backup_folders(folder: &Path) -> Vec<PathBuf> {

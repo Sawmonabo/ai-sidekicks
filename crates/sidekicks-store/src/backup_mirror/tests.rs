@@ -99,6 +99,31 @@ fn a_run_copies_what_changed_and_deletes_what_is_gone() {
     );
 }
 
+#[test]
+fn a_run_leaves_unrelated_folders_and_link_targets_untouched() {
+    let scratch = tempfile::tempdir().expect("a scratch folder");
+    let home = scratch.path();
+    let stop = CancellationToken::new();
+    let run = |folder: &Path| mirror_roots(folder, home, &[], &UnwrittenGitFolders, &stop);
+    let mirror = home.join("mirror");
+    fs::create_dir(&mirror).expect("the person's folder is made");
+    let note = mirror.join("note.md");
+    fs::write(&note, b"original").expect("written");
+    assert!(run(&mirror).is_err());
+    assert_eq!(fs::read(&note).expect("the note remains"), b"original");
+
+    let owned = home.join("owned");
+    run(&owned).expect("a new mirror can be used");
+    let link = home.join("linked");
+    sidekicks_platforms::make_folder_link(&owned, &link).expect("the folder is linked");
+    assert!(run(&link).is_err());
+
+    sidekicks_platforms::make_folder_link(&mirror, &owned.join("project"))
+        .expect("the project is linked in the mirror");
+    assert!(run(&owned).is_err());
+    assert_eq!(fs::read(note).expect("the note remains"), b"original");
+}
+
 // A backup's root list cannot direct the restore outside the home or the mirror.
 #[test]
 fn a_listed_root_outside_the_home_or_mirror_is_refused() {
@@ -109,6 +134,8 @@ fn a_listed_root_outside_the_home_or_mirror_is_refused() {
         json!({ "name": "notes", "source": "" }),
         json!({ "name": "../notes", "source": "notes" }),
         json!({ "name": "..", "source": "notes" }),
+        json!({ "name": super::MIRROR_OWNER, "source": "notes" }),
+        json!({ "name": super::MIRROR_ROOTS_FILE_NAME, "source": "notes" }),
     ] {
         assert!(
             serde_json::from_value::<MirrorRoot>(listed.clone()).is_err(),

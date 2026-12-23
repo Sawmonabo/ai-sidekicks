@@ -259,6 +259,8 @@ Pruning runs as part of the daily backup workflow after the new backup succeeds;
 
 **Each backup's folder.** Each backup is one folder inside the backups folder, holding its database copy as `daemon.db`, its manifest as `manifest.json` and the original home path as `home.json`. The newest backup is the one whose manifest's `takenAt` is latest.
 
+**Ownership.** Before writing a generation, the service creates its `.sidekicks-backup` marker. Only marked generation folders participate in pruning, including cleanup after a crash before the manifest was written. The service creates `.sidekicks-mirror` in an empty mirror. It refuses a linked mirror, a nested mount or a nonempty mirror without this marker. Reading an imported backup requires neither marker.
+
 **Permissions.** The backups folder MUST be created with mode `0700` on POSIX (owner-only read/write/execute).
 
 ### Restore

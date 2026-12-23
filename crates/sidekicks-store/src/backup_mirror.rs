@@ -27,8 +27,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    create_missing_private_folders, entry_identity, flush_file, flush_folder, remove_tree,
-    rename_replacing,
+    check_no_nested_mounts, create_missing_private_folders, entry_identity, flush_file,
+    flush_folder, real_path, remove_tree, rename_replacing,
 };
 use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
 use sidekicks_std::file::time_precision::probe_time_precision;
@@ -46,6 +46,9 @@ pub const MIRROR_FOLDER_NAME: &str = "mirror";
 
 /// The file inside the mirror naming where each root's files came from, which a restore reads.
 pub const MIRROR_ROOTS_FILE_NAME: &str = "roots.json";
+
+// An empty file that travels with a mirror even when the backup moves to another volume.
+const MIRROR_OWNER: &str = ".sidekicks-mirror";
 
 // The suffix of a copy on its way to its place, written after a leading `.` and the copy's name,
 // so git, which reads no ref whose name starts with `.`, never reads one a cut-short run left. Its
@@ -267,6 +270,32 @@ struct Leveling<'run> {
     report: &'run mut MirrorReport,
 }
 
+/// Claims an empty mirror or checks an existing one before any writes. Refuses a linked folder,
+/// a mount, or a nonempty folder without the writer's marker.
+pub fn prepare_mirror_folder(folder: &Path) -> io::Result<()> {
+    create_missing_private_folders(folder)?;
+    if !entry_identity(folder)?.is_folder {
+        return Err(io::Error::other("the mirror folder is a link"));
+    }
+    let owner = folder.join(MIRROR_OWNER);
+    let is_empty = fs::read_dir(folder)?.next().transpose()?.is_none();
+    if !is_empty
+        && !fs::symlink_metadata(&owner)
+            .none_if_missing()?
+            .is_some_and(|entry| entry.is_file() && entry.len() == 0)
+    {
+        return Err(io::Error::other(
+            "the folder holds files outside the backup mirror",
+        ));
+    }
+    check_no_nested_mounts(&real_path(folder)?)?;
+    if is_empty {
+        fs::File::create_new(owner)?.sync_all()?;
+        flush_folder(folder)?;
+    }
+    Ok(())
+}
+
 /// Brings the mirror at `mirror_folder` level with `roots`, each a place under `home`: the folder
 /// made owner-only where it is missing and the precision of its times probed, then each changed
 /// file copied, each copy whose source is gone deleted, and every folder of a root no longer
@@ -296,7 +325,8 @@ pub fn mirror_roots(
         let path = path.to_path_buf();
         move |source| MirrorError::Io { path, source }
     };
-    create_missing_private_folders(mirror_folder).map_err(at(mirror_folder))?;
+    prepare_mirror_folder(mirror_folder).map_err(at(mirror_folder))?;
+    check_mirror_tree(mirror_folder, false, stop)?;
     let precision = probe_time_precision(mirror_folder).map_err(at(mirror_folder))?;
     let mut report = MirrorReport::default();
     for root in roots {
@@ -322,7 +352,10 @@ pub fn mirror_roots(
     for entry in fs::read_dir(mirror_folder).map_err(at(mirror_folder))? {
         let entry = entry.map_err(at(mirror_folder))?;
         let name = entry.file_name();
-        if name == MIRROR_ROOTS_FILE_NAME || roots.iter().any(|root| *root.name == *name) {
+        if name == MIRROR_OWNER
+            || name == MIRROR_ROOTS_FILE_NAME
+            || roots.iter().any(|root| *root.name == *name)
+        {
             continue;
         }
         remove_tree(&entry.path()).map_err(at(&entry.path()))?;
@@ -345,7 +378,7 @@ pub fn bring_level(
     stop: &CancellationToken,
 ) -> Result<MirrorReport, MirrorError> {
     let mut report = MirrorReport::default();
-    check_restore_tree(source, false, stop)?;
+    check_mirror_tree(source, false, stop)?;
     level_with_git_folders(
         source,
         copy,
@@ -355,11 +388,11 @@ pub fn bring_level(
         stop,
         &mut report,
     )?;
-    check_restore_tree(copy, true, stop)?;
+    check_mirror_tree(copy, true, stop)?;
     Ok(report)
 }
 
-fn check_restore_tree(
+fn check_mirror_tree(
     root: &Path,
     flush: bool,
     stop: &CancellationToken,
@@ -403,7 +436,10 @@ impl TryFrom<ListedMirrorRoot> for MirrorRoot {
     type Error = MirrorRootError;
 
     fn try_from(listed: ListedMirrorRoot) -> Result<Self, Self::Error> {
-        if !is_plain_component(&listed.name) {
+        if !is_plain_component(&listed.name)
+            || listed.name.eq_ignore_ascii_case(MIRROR_OWNER)
+            || listed.name.eq_ignore_ascii_case(MIRROR_ROOTS_FILE_NAME)
+        {
             return Err(MirrorRootError::Name);
         }
         if listed.source.is_empty()
@@ -613,7 +649,7 @@ impl Leveling<'_> {
         {
             return Ok(());
         }
-        let mut walk = WalkDir::new(copy_root).into_iter();
+        let mut walk = WalkDir::new(copy_root).follow_root_links(false).into_iter();
         while let Some(entry) = walk.next() {
             self.check_stop()?;
             let entry = entry.map_err(|failure| self.walk_failed(copy_root, failure))?;

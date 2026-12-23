@@ -15,7 +15,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::wsl::{self, WslStream};
-use sidekicks_platforms::{Spawner, create_missing_private_folders};
+use sidekicks_platforms::{Spawner, check_no_nested_mounts, file_facts, real_path};
 use sidekicks_provider::account::homes::query_account_homes;
 use sidekicks_recovery::database_file::restore::{
     RestoreChange, RestoreFiles, RestoreLocations, check_restore_path,
@@ -25,7 +25,7 @@ use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, every_volume_
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderState;
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::scheduler::budget::run_blocking;
-use sidekicks_store::backup_mirror::MirrorRoot;
+use sidekicks_store::backup_mirror::{MirrorRoot, prepare_mirror_folder};
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::stored_column::place_column;
@@ -160,6 +160,17 @@ fn list_parts(store: &Connection, trigger: BackupTrigger) -> MirrorResult<HashMa
     Ok(parts)
 }
 
+// SQLite can open journals next to the database and writes through hard links in place.
+fn check_archive_files(folder: &Path) -> MirrorResult<()> {
+    for file in std::fs::read_dir(folder)? {
+        let file = file?;
+        if !file.file_type()?.is_file() || file_facts(&file.path())?.link_count > 1 {
+            return Err("the distribution mirror contains a directory or a linked file".into());
+        }
+    }
+    Ok(())
+}
+
 /// Writes the generation's original home and updates the changed distributions in the mirror.
 pub(in crate::daemon::backup) async fn backup(
     spawner: &Spawner,
@@ -189,7 +200,8 @@ pub(in crate::daemon::backup) async fn backup(
         if parts.is_empty() && !folder.join(DATABASE).try_exists()? {
             return Ok(None);
         }
-        create_missing_private_folders(&folder)?;
+        prepare_mirror_folder(&folder)?;
+        check_archive_files(&folder)?;
         let mut mirror = Connection::open(folder.join(DATABASE))?;
         mirror.execute_batch(SCHEMA)?;
         let transaction = mirror.transaction()?;
@@ -509,8 +521,11 @@ impl RestoreFiles for Restore {
                     let directory = backup
                         .parent()
                         .ok_or("the backup has no enclosing folder")?;
-                    let path = directory.join(DIRECTORY).join(DATABASE);
+                    let folder = directory.join(DIRECTORY);
+                    let path = folder.join(DATABASE);
                     check_restore_path(directory, &path)?;
+                    check_no_nested_mounts(&real_path(&folder)?)?;
+                    check_archive_files(&folder)?;
                     let mirror =
                         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                     mirror.execute_batch("PRAGMA trusted_schema = OFF; BEGIN;")?;

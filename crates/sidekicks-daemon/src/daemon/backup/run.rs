@@ -41,13 +41,13 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
 use sidekicks_platforms::{
-    create_missing_private_folders, create_new_private_folder, flush_file, flush_folder,
-    remove_tree, rename_replacing,
+    check_no_nested_mounts, create_missing_private_folders, create_new_private_folder,
+    entry_identity, flush_file, flush_folder, real_path, remove_tree, rename_replacing,
 };
 use sidekicks_recovery::database_file::check::SOUND_ROW;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush};
-use sidekicks_std::file::remove_tree_awaited;
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
@@ -79,6 +79,9 @@ mod daily;
 
 /// The lock file in the backups folder a run holds while it writes there.
 pub(crate) const BACKUP_LOCK_FILE_NAME: &str = "backup.lock";
+
+// An empty file made before the copy, so even a crash leaves evidence for the next cleanup.
+const BACKUP_OWNER: &str = ".sidekicks-backup";
 
 /// The statements a run's reads prepare, counted into the read pool's capacity: the read of the
 /// last run, and the read of the sessions' folders on other volumes.
@@ -429,7 +432,7 @@ impl Backups {
         let backup_folder = folder.join(&id);
         let staged = backup_folder.join(format!("{BACKUP_DATABASE_FILE_NAME}.tmp"));
         let made_folder = backup_folder.clone();
-        run_blocking(move || create_new_private_folder(&made_folder).map_err(at(&made_folder)))
+        run_blocking(move || create_backup_folder(&made_folder).map_err(at(&made_folder)))
             .await
             .map_err(BackupRunError::Interrupted)??;
         let trigger = joined
@@ -446,9 +449,9 @@ impl Backups {
                 );
             }
         } else {
-            let removal = remove_tree_awaited(&backup_folder)
+            let removal = run_blocking(move || remove_backup_folder(&backup_folder))
                 .await
-                .map_err(at(&backup_folder));
+                .map_err(BackupRunError::Interrupted)?;
             if let Err(failure) = removal {
                 tracing::warn!(
                     error = &failure as &(dyn Error + 'static),
@@ -644,19 +647,36 @@ pub(crate) fn default_backup_folder(home_folder: &Path) -> PathBuf {
 /// manifest's file does not read.
 pub(crate) fn read_backups(folder: &Path) -> io::Result<Vec<(PathBuf, BackupManifest)>> {
     let mut backups = Vec::new();
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(backups),
-        Err(failure) => return Err(failure),
+    visit_backups(folder, |path, manifest| {
+        if let Some(manifest) = manifest {
+            backups.push((path, manifest));
+        }
+        Ok(())
+    })?;
+    Ok(backups)
+}
+
+fn visit_backups(
+    folder: &Path,
+    mut visit: impl FnMut(PathBuf, Option<BackupManifest>) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(entries) = fs::read_dir(folder).none_if_missing()? else {
+        return Ok(());
     };
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() || !entry_identity(&path)?.is_folder {
             continue;
         }
-        match read_backup_manifest(&entry.path()) {
-            Ok(Some(manifest)) => backups.push((entry.path(), manifest)),
-            Ok(None) => {}
+        if fs::symlink_metadata(path.join(BACKUP_MANIFEST_FILE_NAME))
+            .none_if_missing()?
+            .is_some_and(|entry| !entry.is_file())
+        {
+            continue;
+        }
+        match read_backup_manifest(&path) {
+            Ok(manifest) => visit(path, manifest)?,
             Err(BackupManifestError::Read(failure)) => return Err(failure),
             Err(error @ (BackupManifestError::Parse(_) | BackupManifestError::Check(_))) => {
                 tracing::warn!(
@@ -667,7 +687,7 @@ pub(crate) fn read_backups(folder: &Path) -> io::Result<Vec<(PathBuf, BackupMani
             }
         }
     }
-    Ok(backups)
+    Ok(())
 }
 
 impl JoinedRequests<'_> {
@@ -705,47 +725,62 @@ impl Drop for JoinedRequests<'_> {
     }
 }
 
-// Removes the backups in `folder` that no day or week keeps, and each folder a run a crash cut
-// short left without its manifest: only one named as a run names its backup, so no folder of the
-// person's own goes.
+fn create_backup_folder(folder: &Path) -> io::Result<()> {
+    create_new_private_folder(folder)?;
+    File::create_new(folder.join(BACKUP_OWNER))?.sync_all()?;
+    flush_folder(folder)
+}
+
+fn is_backup_folder(folder: &Path) -> io::Result<bool> {
+    Ok(folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| uuid::Uuid::try_parse(name).is_ok())
+        && entry_identity(folder)?.is_folder
+        && fs::symlink_metadata(folder.join(BACKUP_OWNER))
+            .none_if_missing()?
+            .is_some_and(|marker| marker.is_file() && marker.len() == 0))
+}
+
+fn remove_backup_folder(folder: &Path) -> io::Result<()> {
+    if !is_backup_folder(folder)? {
+        return Err(io::Error::other("the backup folder changed before cleanup"));
+    }
+    check_no_nested_mounts(&real_path(folder)?)?;
+    remove_tree(folder)
+}
+
+// Imported backups remain readable. Only folders marked by the writer count toward retention
+// or can be removed, including when a crash left one without its manifest.
 async fn prune(folder: &Path) -> io::Result<()> {
     let listed = folder.to_path_buf();
     run_blocking(move || {
-        let generations: Vec<BackupGeneration> = read_backups(&listed)?
-            .into_iter()
-            .filter_map(|(folder, manifest)| {
-                let taken_at = manifest.taken_at.as_str().parse::<jiff::Timestamp>().ok()?;
-                Some(BackupGeneration { folder, taken_at })
-            })
-            .collect();
-        let mut pruned = backups_to_prune(&generations, &jiff::tz::TimeZone::system());
-        pruned.extend(read_unfinished_backups(&listed)?);
+        let mut generations = Vec::new();
+        let mut pruned = Vec::new();
+        visit_backups(&listed, |folder, manifest| {
+            if !is_backup_folder(&folder)? {
+                return Ok(());
+            }
+            if let Some(manifest) = manifest {
+                if let Ok(taken_at) = manifest.taken_at.as_str().parse::<jiff::Timestamp>() {
+                    generations.push(BackupGeneration { folder, taken_at });
+                }
+            } else {
+                pruned.push(folder);
+            }
+            Ok(())
+        })?;
+        pruned.extend(backups_to_prune(
+            &generations,
+            &jiff::tz::TimeZone::system(),
+        ));
         for folder in &pruned {
-            remove_tree(folder)?;
+            remove_backup_folder(folder)?;
         }
         Ok(())
     })
     .await
     .map_err(io::Error::other)?
-}
-
-// The folders in `folder` named as a run names a backup that hold no manifest.
-fn read_unfinished_backups(folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut unfinished = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let is_backup_name = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| uuid::Uuid::try_parse(name).is_ok());
-        if is_backup_name
-            && entry.file_type()?.is_dir()
-            && !fs::exists(entry.path().join(BACKUP_MANIFEST_FILE_NAME))?
-        {
-            unfinished.push(entry.path());
-        }
-    }
-    Ok(unfinished)
 }
 
 // Takes the backups folder's lock, making each missing folder on its way owner-only first and
@@ -757,6 +792,15 @@ fn take_folder_lock(data: &Path, folder: &Path) -> Result<File, BackupRunError> 
     create_missing_private_folders(folder).map_err(at(folder))?;
     check()?;
     let lock_path = folder.join(BACKUP_LOCK_FILE_NAME);
+    if fs::symlink_metadata(&lock_path)
+        .none_if_missing()
+        .map_err(at(&lock_path))?
+        .is_some_and(|entry| !entry.is_file())
+    {
+        return Err(at(&lock_path)(io::Error::other(
+            "the backup lock must be a regular file",
+        )));
+    }
     let file = File::options()
         .read(true)
         .write(true)
