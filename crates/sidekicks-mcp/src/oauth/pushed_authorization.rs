@@ -52,7 +52,9 @@ pub struct DpopSigning<'a> {
     /// The sign-in attempt's key.
     pub key: &'a DpopKey,
     /// The authorization server's last nonce.
-    pub nonce: &'a Mutex<Option<String>>,
+    pub nonce: Option<&'a Mutex<Option<String>>>,
+    /// The proof time on the authorization server's clock.
+    pub issued_at: SystemTime,
 }
 
 /// Why an authorization server refused a pushed request (RFC 9126 §2.3).
@@ -179,13 +181,11 @@ pub async fn browser_authorization_url(
     )
     .await;
     match pushed {
-        Ok(request_uri) => {
-            let mut url = endpoints.authorization.clone();
-            url.query_pairs_mut()
-                .append_pair("client_id", &client_id)
-                .append_pair("request_uri", &request_uri);
-            Ok(url)
-        }
+        Ok(request_uri) => Ok(pushed_authorization_url(
+            endpoints.authorization.clone(),
+            &client_id,
+            &request_uri,
+        )),
         Err(
             error @ PushedAuthorizationError::Refused(
                 PushedAuthorizationRefusal::InvalidClient
@@ -224,36 +224,66 @@ async fn push(
 ) -> Result<String, PushedAuthorizationError> {
     let mut body = authorization_url.query().unwrap_or_default().to_owned();
     let mut headers = HeaderMap::new();
+    if let Some(authentication) = authentication {
+        authentication.authenticate(&mut body, &mut headers);
+    }
+    let response = post_form(
+        http,
+        endpoint,
+        body,
+        headers,
+        dpop,
+        PUSHED_AUTHORIZATION_TIMEOUT,
+    )
+    .await?;
+    read_answer(&response)
+}
+
+/// Gives the browser only the client id and the handle returned by the pushed request.
+pub fn pushed_authorization_url(mut endpoint: Url, client_id: &str, request_uri: &str) -> Url {
+    endpoint
+        .query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("request_uri", request_uri);
+    endpoint
+}
+
+/// Posts one OAuth form and reads the bounded reply, preserving headers and status for the
+/// caller's clock and refusal handling. Fails on a proof, transport or size error.
+pub async fn post_form(
+    http: &reqwest::Client,
+    endpoint: &Url,
+    body: String,
+    mut headers: HeaderMap,
+    dpop: Option<&DpopSigning<'_>>,
+    timeout: Duration,
+) -> Result<AuthorizationServerResponse, DpopSendError> {
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-www-form-urlencoded"),
     );
-    if let Some(authentication) = authentication {
-        authentication.authenticate(&mut body, &mut headers);
-    }
     let finish = |request: reqwest::RequestBuilder| {
         request
             .headers(headers.clone())
-            .timeout(PUSHED_AUTHORIZATION_TIMEOUT)
+            .timeout(timeout)
             .body(body.clone())
     };
-    let response = if let Some(dpop) = dpop {
+    if let Some(dpop) = dpop {
         send_signed(
             http,
             dpop.key,
             dpop.nonce,
             Method::POST,
             endpoint,
-            SystemTime::now(),
+            dpop.issued_at,
             finish,
         )
-        .await?
+        .await
     } else {
         let request = http.request(Method::POST, endpoint.clone());
         let sent = finish(request).send().await.map_err(DpopSendError::from)?;
-        read_response(sent).await?
-    };
-    read_answer(&response)
+        read_response(sent).await
+    }
 }
 
 // The `request_uri` of a success (RFC 9126 §2.2), or the refusal its error code names (§2.3).

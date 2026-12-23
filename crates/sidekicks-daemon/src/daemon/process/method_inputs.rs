@@ -303,6 +303,19 @@ pub(crate) async fn register_method_inputs(
         mcp_first_observations: mcp.first_observations,
         stop: work_stop.clone(),
     })?;
+    let hosted_account = crate::hosted_account::HostedSignIn::start(
+        crate::hosted_account::HostedSignInStart {
+            writer: Arc::clone(&writer),
+            machines: Arc::clone(&session.approvals.machines),
+            identity: Arc::clone(&machine_identity),
+            keychain: Arc::new(secret_items.keychain(KeychainService::HostedAccount)),
+            clock: Arc::clone(&clock),
+            version: version.clone(),
+            scheduler: Arc::clone(&scheduler),
+            stop: work_stop.child_token(),
+        },
+        sidekicks_store::machine::hosted_account::read_hosted_account(&reads).await?,
+    )?;
     let session_messages = crate::orchestration::session_messages::SessionMessageService::new(
         Arc::clone(&session_directory),
         artifacts,
@@ -654,6 +667,7 @@ pub(crate) async fn register_method_inputs(
         .map_err(MethodInputsError::Voice)?;
     crate::ipc::handlers::voice::register(builder, voice)?;
     let data = build_data_methods(DataMethodsStart {
+        hosted_account: Arc::clone(&hosted_account),
         spawner: resource_copy_spawner.clone(),
         reads: &reads,
         read_damaged_from_sequence: &read_damaged_from_sequence,
@@ -683,7 +697,9 @@ pub(crate) async fn register_method_inputs(
     register_method_tables(
         builder,
         MethodTableServices {
+            hosted_account: Arc::clone(&hosted_account),
             status: StatusMethodsDeps {
+                hosted_account: hosted_account.subscribe(),
                 session_tools: Arc::clone(&port.offered_session_tools),
                 spawner: resource_copy_spawner.clone(),
                 process_identity,
@@ -846,6 +862,7 @@ pub(crate) async fn register_method_inputs(
         },
     )?;
     Ok(MethodInputs {
+        hosted_account,
         folders: roots.session_working_folders,
         session_messages,
         groups,

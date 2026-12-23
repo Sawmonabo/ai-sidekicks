@@ -843,3 +843,15 @@ pub use windows::xdg_data_folders::XDG_DEFAULT_DATA_FOLDERS;
 #[cfg(target_os = "windows")]
 pub use windows::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 pub use wsl::{DistributionPath, distribution_of, drive_path_of};
+
+/// The operating system running this program, in the spelling used on the wire.
+pub const fn native_platform() -> sidekicks_contracts::platform::Platform {
+    use sidekicks_contracts::platform::Platform;
+    if cfg!(windows) {
+        Platform::Win32
+    } else if cfg!(target_os = "macos") {
+        Platform::Darwin
+    } else {
+        Platform::Linux
+    }
+}

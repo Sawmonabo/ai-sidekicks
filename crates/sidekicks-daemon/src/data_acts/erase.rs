@@ -76,6 +76,8 @@ pub(crate) struct DataEraseDeps {
     /// Signs every account home the erase deletes out before it answers, removed and unfinished
     /// ones included, while the services serve, once every sign-in under way has ended.
     pub(crate) sign_out_accounts: AccountsSignOut,
+    /// Sends the hosted sign-in's outstanding and live revokes before the store is erased.
+    pub(crate) revoke_hosted_account: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
     /// Ends every sign-in under way, its new account's home signed out and removed, before the
     /// homes are read, answering whether every one settled.
     pub(crate) end_sign_ins: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
@@ -239,6 +241,7 @@ impl DataErase {
             tracing::warn!("a sign-in under way did not settle before the erase");
         }
         let mut response = self.sign_out_accounts().await;
+        (self.deps.revoke_hosted_account)().await;
         match remove_every_volume_folder(&self.deps.spawner, &self.deps.data_folder).await {
             Ok(left) => {
                 response.volume_folders_left = left

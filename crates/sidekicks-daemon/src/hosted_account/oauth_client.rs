@@ -1,266 +1,276 @@
-//! The service's OAuth client to a relay's `/oauth/*` routes: the code grant, the refresh grant
-//! and the revoke, each one request under a `DPoP` proof with no nonce, each answer typed. Every
-//! proof's `iat` follows the relay's clock, learned from each reply's `Date`; nothing retries a
-//! call but once on a `clockSkewed` refusal, with the offset that refusal taught.
+//! Bounded OAuth calls to one issuer. Only an explicit clock refusal permits a second proof.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use garde::Validate;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimeParser;
-use reqwest::header::{CONTENT_TYPE, DATE, HeaderMap};
-use reqwest::{Method, StatusCode, Url};
+use reqwest::header::{DATE, HeaderMap};
+use reqwest::{StatusCode, Url};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sidekicks_contracts::account::oauth::{
-    OAuthAuthorizationCodeRequest, OAuthAuthorizationCodeResponse, OAuthErrorCode,
-    OAuthErrorDescription, OAuthRefreshTokenRequest, OAuthRefreshTokenResponse, OAuthRevokeRequest,
+    OAUTH_CLIENT_ID, OAuthAuthorizationCodeRequest, OAuthAuthorizationCodeResponse, OAuthClientId,
+    OAuthErrorCode, OAuthErrorDescription, OAuthErrorResponse, OAuthPushedAuthorizationRequest,
+    OAuthPushedAuthorizationResponse, OAuthRefreshTokenRequest, OAuthRefreshTokenResponse,
+    OAuthRevokeRequest, OAuthRevokedToken, OAuthTokenTypeHint,
 };
+use sidekicks_contracts::account::sign_in::{
+    ACCOUNT_RELAY_UNREACHABLE, AccountSignInFailureReason,
+};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::relay::{RelayConnectionFailedDetails, RelayConnectionFailureReason};
-use sidekicks_mcp::oauth::dpop_proof::{
-    AuthorizationServerResponse, DpopKey, DpopSendError, send_signed,
+use sidekicks_contracts::webauthn::ceremony::RefreshToken;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_mcp::oauth::dpop_proof::{AuthorizationServerResponse, DpopKey, DpopSendError};
+use sidekicks_mcp::oauth::pushed_authorization::{
+    DpopSigning, post_form, pushed_authorization_url,
 };
 use sidekicks_platforms::WallClock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::KeptOutboundClient;
+use url::form_urlencoded;
 
-/// The relay's route for both grants.
+/// The longest one call waits for its whole reply, including clock correction.
+pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TOKEN_PATH: &str = "/oauth/token";
 
-/// The relay's route for the revoke.
-const REVOKE_PATH: &str = "/oauth/revoke";
-
-/// The longest one call waits for its whole reply.
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The idle connections kept to the relay between calls, each closed by reqwest's idle timeout.
-const IDLE_CONNECTIONS_PER_RELAY: usize = 1;
-
-/// The content type of every form the routes read.
-const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
-
-/// The calls the hosted sign-in makes to one relay, over a client kept between calls that follows
-/// no redirect.
-pub(crate) struct RelayOAuthClient {
-    /// The relay's origin; each route's path replaces its path.
-    relay: Url,
-    /// The outbound client, built on the first call.
+/// A connection pool and clock offset specific to one issuer.
+pub(super) struct RelayOAuthClient {
+    pub(super) relay: Url,
     http: KeptOutboundClient,
-    /// The daemon's one wall clock.
     clock: Arc<dyn WallClock>,
-    /// Seconds from the local clock to the relay's, as the last reply's `Date` read.
     clock_offset_seconds: Mutex<i64>,
 }
 
-/// Why a call to the relay brought no typed reply.
+/// A refusal or a failed transport. No error carries the response body.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RelayOAuthError {
-    /// No connection was made, or a connection brought no reply in time.
+pub(super) enum RelayOAuthError {
     #[error("the relay could not be reached")]
     ConnectionFailed(RelayConnectionFailedDetails),
-    /// The relay answered 429.
     #[error("the relay is limiting this machine's calls")]
     RateLimited,
-    /// The relay answered an RFC 6749 §5.2 error; an unknown description reads as none, since an
-    /// error's origin is not trusted.
     #[error("the relay refused the call")]
     Refused {
-        /// The error code.
         error: OAuthErrorCode,
-        /// Why, when the relay named a reason the contracts list.
         description: Option<OAuthErrorDescription>,
     },
-    /// The relay answered a status the route does not answer, with no error body.
-    #[error("the relay answered {status}, which the route does not answer")]
-    UnexpectedStatus {
-        /// The status answered.
-        status: StatusCode,
-    },
-    /// A success reply's body is not the route's reply.
+    #[error("the relay answered an unexpected status {0}")]
+    UnexpectedStatus(StatusCode),
     #[error("the relay's reply is not the route's reply")]
-    MalformedReply(#[source] serde_json::Error),
-    /// The request could not be made: its proof, its client, or a body past the bound.
+    MalformedReply,
     #[error("the request to the relay could not be made")]
     Request(#[source] DpopSendError),
-    /// The outbound client could not be built.
+    #[error("a signed call could not be authorized")]
+    Credential(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("the outbound client could not be built")]
     Client(#[source] reqwest::Error),
 }
 
-// An error reply read with its description as text, so an unknown one still reads.
-#[derive(Deserialize)]
-struct ErrorReply {
-    error: OAuthErrorCode,
-    #[serde(default)]
-    error_description: Option<String>,
-}
-
 impl RelayOAuthClient {
-    /// A client for the relay at `relay`, reading the time from `clock`, which makes no connection
-    /// until its first call.
-    pub(crate) fn new(relay: Url, clock: Arc<dyn WallClock>) -> Self {
+    /// Prepares a client without opening a connection.
+    pub(super) fn new(relay: Url, clock: Arc<dyn WallClock>) -> Self {
         Self {
             relay,
-            http: KeptOutboundClient::new(IDLE_CONNECTIONS_PER_RELAY),
+            http: KeptOutboundClient::new(1).single_attempt(CONNECT_TIMEOUT),
             clock,
             clock_offset_seconds: Mutex::new(0),
         }
     }
 
-    /// Trades the code the sign-in brought back for the account's tokens, under a proof signed by
-    /// `key`, the key that signed the pushed request. Fails as [`RelayOAuthError`] says.
-    pub(crate) async fn trade_code(
+    /// Pushes all parameters directly. Only the returned handle and client id go to the browser.
+    pub(super) async fn push(
+        &self,
+        key: &DpopKey,
+        form: &OAuthPushedAuthorizationRequest,
+    ) -> Result<(Url, u32), RelayOAuthError> {
+        let response = self.post(Some(key), "/oauth/par", form).await?;
+        let reply: OAuthPushedAuthorizationResponse = read_reply(&response, StatusCode::CREATED)?;
+        let url = pushed_authorization_url(
+            self.endpoint("/oauth/authorize"),
+            OAUTH_CLIENT_ID,
+            reply.request_uri.as_str(),
+        );
+        Ok((url, reply.expires_in))
+    }
+
+    /// Redeems a single-use code. A missed reply must never trigger another code grant.
+    pub(super) async fn trade_code(
         &self,
         key: &DpopKey,
         form: &OAuthAuthorizationCodeRequest,
     ) -> Result<OAuthAuthorizationCodeResponse, RelayOAuthError> {
-        let response = self.post(key, TOKEN_PATH, form).await?;
-        read_reply(&response)
+        let response = self.post(Some(key), TOKEN_PATH, form).await?;
+        read_reply(&response, StatusCode::OK)
     }
 
-    /// Trades a refresh token for a new pair of its family, under a proof signed by `key`, the key
-    /// the token is bound to. Fails as [`RelayOAuthError`] says.
-    pub(crate) async fn refresh(
+    /// Trades a refresh token for the next pair in its family.
+    pub(super) async fn refresh(
         &self,
         key: &DpopKey,
         form: &OAuthRefreshTokenRequest,
     ) -> Result<OAuthRefreshTokenResponse, RelayOAuthError> {
-        let response = self.post(key, TOKEN_PATH, form).await?;
-        read_reply(&response)
+        let response = self.post(Some(key), TOKEN_PATH, form).await?;
+        read_reply(&response, StatusCode::OK)
     }
 
-    /// Revokes a token: a refresh token's whole family, or an access token itself. Fails as
-    /// [`RelayOAuthError`] says.
-    pub(crate) async fn revoke(
-        &self,
-        key: &DpopKey,
-        form: &OAuthRevokeRequest,
-    ) -> Result<(), RelayOAuthError> {
-        let response = self.post(key, REVOKE_PATH, form).await?;
+    /// Revocation requires only the token. The signing key is already gone at sign-out.
+    pub(super) async fn revoke(&self, token: &RefreshToken) -> Result<(), RelayOAuthError> {
+        let form = OAuthRevokeRequest {
+            token: OAuthRevokedToken::new(token.as_str().to_owned())
+                .ok_or(RelayOAuthError::MalformedReply)?,
+            token_type_hint: Some(OAuthTokenTypeHint::RefreshToken),
+            client_id: OAuthClientId::Value,
+        };
+        let response = self.post(None, "/oauth/revoke", &form).await?;
         if response.status == StatusCode::OK {
             return Ok(());
         }
         Err(read_refusal(&response))
     }
 
-    // One signed form post to the relay's `path`, within the call's time, sent once more when the
-    // relay refuses the proof's time, with the offset that refusal's `Date` taught.
+    /// The issuer's client, with redirects and automatic retries disabled.
+    pub(super) fn http(&self) -> Result<reqwest::Client, RelayOAuthError> {
+        self.http.client().map_err(RelayOAuthError::Client)
+    }
+
+    /// An absolute request target under this issuer.
+    pub(super) fn endpoint(&self, path: &str) -> Url {
+        let mut url = self.relay.clone();
+        url.set_path(path);
+        url
+    }
+
     async fn post(
         &self,
-        key: &DpopKey,
+        key: Option<&DpopKey>,
         path: &str,
         form: &impl Serialize,
     ) -> Result<AuthorizationServerResponse, RelayOAuthError> {
-        let http = self.http.client().map_err(RelayOAuthError::Client)?;
-        let mut endpoint = self.relay.clone();
-        endpoint.set_path(path);
+        let http = self.http()?;
+        let endpoint = self.endpoint(path);
         let body = form_body(form);
-        let mut is_retried = false;
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+        let mut retried = false;
         loop {
-            // The relay binds no proof to a nonce, so the slot stays empty.
-            let nonce = Mutex::new(None);
-            let response = send_signed(
-                &http,
+            let signing = key.map(|key| DpopSigning {
                 key,
-                &nonce,
-                Method::POST,
+                nonce: None,
+                issued_at: self.issued_at(),
+            });
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(connection_failed(RelayConnectionFailureReason::TimedOut));
+            }
+            let response = post_form(
+                &http,
                 &endpoint,
-                self.issued_at(),
-                |request| {
-                    request
-                        .header(CONTENT_TYPE, FORM_CONTENT_TYPE)
-                        .timeout(CALL_TIMEOUT)
-                        .body(body.clone())
-                },
+                body.clone(),
+                HeaderMap::new(),
+                signing.as_ref(),
+                remaining,
             )
-            .await
-            .map_err(read_send_error)?;
-            self.learn_relay_clock(&response.headers);
-            if is_retried || !is_clock_skewed(&response) {
+            .await?;
+            let learned = self.learn_relay_clock(&response.headers);
+            if key.is_none() || retried || !learned || !is_clock_skewed(&response) {
                 return Ok(response);
             }
-            is_retried = true;
+            retried = true;
         }
     }
 
-    // The local clock moved by the offset to the relay's.
-    fn issued_at(&self) -> SystemTime {
+    /// The proof's time on this issuer's clock.
+    pub(super) fn issued_at(&self) -> SystemTime {
         let now = self.clock.now();
         let offset = *lock(&self.clock_offset_seconds);
         let shift = Duration::from_secs(offset.unsigned_abs());
-        if offset < 0 { now - shift } else { now + shift }
+        if offset < 0 {
+            now.checked_sub(shift)
+        } else {
+            now.checked_add(shift)
+        }
+        .unwrap_or(now)
     }
 
-    // The offset to the relay's clock from `headers`' `Date` (RFC 9110 §6.6.1); a reply with no
-    // readable `Date` leaves the offset as it was.
-    fn learn_relay_clock(&self, headers: &HeaderMap) {
+    /// A missing or invalid Date header leaves the offset alone.
+    pub(super) fn learn_relay_clock(&self, headers: &HeaderMap) -> bool {
         let Some(relay_now) = headers
             .get(DATE)
             .and_then(|date| date.to_str().ok())
             .and_then(|date| DateTimeParser::new().parse_timestamp(date).ok())
         else {
-            return;
+            return false;
         };
         let Ok(local_now) = Timestamp::try_from(self.clock.now()) else {
-            return;
+            return false;
         };
         *lock(&self.clock_offset_seconds) = relay_now.as_second() - local_now.as_second();
+        true
     }
 }
 
-// Whether `response` refuses the proof because its time is outside the relay's window.
-fn is_clock_skewed(response: &AuthorizationServerResponse) -> bool {
-    response.status != StatusCode::OK
-        && matches!(
-            read_refusal(response),
-            RelayOAuthError::Refused {
-                description: Some(OAuthErrorDescription::ClockSkewed),
-                ..
+impl RelayOAuthError {
+    /// The two transport failures a local account request can report directly.
+    pub(super) fn refusal(&self) -> Option<DomainError> {
+        match self {
+            Self::ConnectionFailed(details) => Some(
+                DomainError::new(
+                    ACCOUNT_RELAY_UNREACHABLE,
+                    RefusalCode::RelayConnectionFailed,
+                )
+                .with_detail(details),
+            ),
+            Self::RateLimited => Some(DomainError::new(
+                "The relay is limiting calls.",
+                RefusalCode::RelayRateLimited,
+            )),
+            Self::Client(_)
+            | Self::Refused { .. }
+            | Self::UnexpectedStatus(_)
+            | Self::Credential(_)
+            | Self::MalformedReply
+            | Self::Request(_) => None,
+        }
+    }
+
+    /// The public reason never contains any text from an untrusted response.
+    pub(super) fn reason(&self) -> AccountSignInFailureReason {
+        match self {
+            Self::ConnectionFailed(_) | Self::Client(_) => {
+                AccountSignInFailureReason::RelayUnreachable
             }
-        )
-}
-
-// The route's reply on a 200, or the refusal any other answer is.
-fn read_reply<T: DeserializeOwned>(
-    response: &AuthorizationServerResponse,
-) -> Result<T, RelayOAuthError> {
-    if response.status != StatusCode::OK {
-        return Err(read_refusal(response));
-    }
-    serde_json::from_slice(&response.body).map_err(RelayOAuthError::MalformedReply)
-}
-
-// A 429 as the rate limit, an RFC 6749 §5.2 body as its error, anything else as its status.
-fn read_refusal(response: &AuthorizationServerResponse) -> RelayOAuthError {
-    if response.status == StatusCode::TOO_MANY_REQUESTS {
-        return RelayOAuthError::RateLimited;
-    }
-    match serde_json::from_slice::<ErrorReply>(&response.body) {
-        Ok(reply) => RelayOAuthError::Refused {
-            error: reply.error,
-            description: reply
-                .error_description
-                .and_then(|description| serde_json::from_value(Value::String(description)).ok()),
-        },
-        Err(_) => RelayOAuthError::UnexpectedStatus {
-            status: response.status,
-        },
-    }
-}
-
-// A failure with no connection as unreachable, a connection with no reply in time as timed out.
-fn read_send_error(error: DpopSendError) -> RelayOAuthError {
-    match error {
-        DpopSendError::Http(http_error) if http_error.is_connect() => {
-            connection_failed(RelayConnectionFailureReason::Unreachable)
+            Self::Refused {
+                error: OAuthErrorCode::InvalidGrant,
+                description: Some(OAuthErrorDescription::MachineKeyChanged),
+            } => AccountSignInFailureReason::MachineKeyChanged,
+            Self::RateLimited
+            | Self::Refused { .. }
+            | Self::UnexpectedStatus(_)
+            | Self::Credential(_)
+            | Self::MalformedReply
+            | Self::Request(_) => AccountSignInFailureReason::Refused,
         }
-        DpopSendError::Http(http_error) if http_error.is_timeout() => {
-            connection_failed(RelayConnectionFailureReason::TimedOut)
+    }
+}
+
+impl From<DpopSendError> for RelayOAuthError {
+    fn from(error: DpopSendError) -> Self {
+        match error {
+            DpopSendError::Http(error) if error.is_connect() => {
+                connection_failed(RelayConnectionFailureReason::Unreachable)
+            }
+            DpopSendError::Http(error) if error.is_timeout() => {
+                connection_failed(RelayConnectionFailureReason::TimedOut)
+            }
+            DpopSendError::Http(error) if !error.is_builder() => {
+                connection_failed(RelayConnectionFailureReason::Unreachable)
+            }
+            other @ (DpopSendError::Http(_)
+            | DpopSendError::Proof(_)
+            | DpopSendError::BodyTooLarge { .. }) => Self::Request(other),
         }
-        error @ (DpopSendError::Http(_)
-        | DpopSendError::Proof(_)
-        | DpopSendError::BodyTooLarge { .. }) => RelayOAuthError::Request(error),
     }
 }
 
@@ -268,18 +278,54 @@ fn connection_failed(reason: RelayConnectionFailureReason) -> RelayOAuthError {
     RelayOAuthError::ConnectionFailed(RelayConnectionFailedDetails { reason })
 }
 
-// `form`'s members as an `application/x-www-form-urlencoded` body; an absent member is left out.
+fn is_clock_skewed(response: &AuthorizationServerResponse) -> bool {
+    response.status == StatusCode::BAD_REQUEST
+        && matches!(
+            read_refusal(response),
+            RelayOAuthError::Refused {
+                error: OAuthErrorCode::InvalidDpopProof,
+                description: Some(OAuthErrorDescription::ClockSkewed),
+            }
+        )
+}
+
+/// Decodes a success inside the size bound. Serde's errors can quote credentials.
+pub(super) fn read_reply<T: DeserializeOwned + Validate<Context = ()>>(
+    response: &AuthorizationServerResponse,
+    expected: StatusCode,
+) -> Result<T, RelayOAuthError> {
+    if response.status != expected {
+        return Err(read_refusal(response));
+    }
+    let Ok(reply) = serde_json::from_slice::<T>(&response.body) else {
+        return Err(RelayOAuthError::MalformedReply);
+    };
+    if reply.validate().is_err() {
+        return Err(RelayOAuthError::MalformedReply);
+    }
+    Ok(reply)
+}
+
+fn read_refusal(response: &AuthorizationServerResponse) -> RelayOAuthError {
+    if response.status == StatusCode::TOO_MANY_REQUESTS {
+        return RelayOAuthError::RateLimited;
+    }
+    if response.status == StatusCode::BAD_REQUEST
+        && let Ok(reply) = serde_json::from_slice::<OAuthErrorResponse>(&response.body)
+    {
+        return RelayOAuthError::Refused {
+            error: reply.error,
+            description: reply.error_description,
+        };
+    }
+    RelayOAuthError::UnexpectedStatus(response.status)
+}
+
 fn form_body(form: &impl Serialize) -> String {
     let fields = serde_json::to_value(form).expect("a contract form serializes to JSON");
-    let mut address = Url::parse("http://form.invalid/").expect("a fixed address parses");
-    if let Value::Object(fields) = fields {
-        let mut pairs = address.query_pairs_mut();
-        for (name, value) in &fields {
-            let text = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned);
-            pairs.append_pair(name, &text);
-        }
+    let mut body = form_urlencoded::Serializer::new(String::new());
+    for (key, value) in fields.as_object().expect("an OAuth form is a record") {
+        body.append_pair(key, value.as_str().expect("all OAuth form fields are text"));
     }
-    address.query().unwrap_or_default().to_owned()
+    body.finish()
 }

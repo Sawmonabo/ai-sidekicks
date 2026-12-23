@@ -1,0 +1,54 @@
+//! One wall-clock job expires a waiting attempt or renews the current sign-in.
+
+use std::error::Error;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use futures::future::BoxFuture;
+use sidekicks_contracts::account::sign_in::AccountSignInLastAttempt;
+use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
+
+use super::HostedSignIn;
+
+impl InstantJob for HostedSignIn {
+    fn armed_instant(&self) -> &ArmedInstant {
+        &self.timer
+    }
+
+    fn fire(
+        self: Arc<Self>,
+        instant: SystemTime,
+    ) -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move {
+            let mut session = self.session.lock().await;
+            if self.services.stop.is_cancelled() || session.due != Some(instant) {
+                return Ok(());
+            }
+            if session.attempt.is_some() {
+                self.end_attempt(&mut session, Some(AccountSignInLastAttempt::Expired {}));
+            } else if session.has_unsaved_sign_out {
+                if let Err(error) = self.flush_sign_out(&mut session).await {
+                    tracing::error!(
+                        error = error.as_ref() as &dyn std::error::Error,
+                        "the sign-out is still unsaved"
+                    );
+                }
+            } else if session.signed_in()
+                && let Err(error) = self.trade(&mut session).await
+            {
+                tracing::warn!(
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "the hosted sign-in could not be renewed"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn rearm(self: Arc<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let session = self.session.lock().await;
+            ArmedInstant::arm(&self, session.due);
+        })
+    }
+}

@@ -15,26 +15,29 @@ CREATE TABLE local_machine (
   owner_user_id        TEXT NOT NULL,  -- a hosted account signed in to later attaches to it
   name                 TEXT NOT NULL,
   minted_at            TEXT NOT NULL,
-  identity_public_key  BLOB,           -- NULL until the first mint, replaced at the relink
-  channel_public_key   BLOB            -- NULL until the first mint, replaced at the relink
+  identity_public_key  BLOB,           -- NULL until the first mint, replaced at relink or sign-in
+  channel_public_key   BLOB            -- NULL until the first mint, replaced at relink or sign-in
 ) STRICT;
 
--- Owner: Plan-025
--- This machine's hosted sign-in, beside the secrets the credential store keeps under the
--- `ai-sidekicks-hosted-account` service (`dpop-key`, `refresh-token`, each `owed-revoke-<uuid>`).
--- The relay's origin is the one address `account.signIn` sends and the passkey check's relying
--- party: its host is the `rpId` and the origin the one origin, so it is set once when the machine
--- first has a relay and never changed. One row.
+-- Owner: Plan-015
+-- The credential store keeps dpop-key, refresh-token and each owed-revoke-<uuid>.
+-- The first verified sign-in sets this origin permanently. Its host is the passkey rpId.
+-- Sign-out clears both user fields and preserves any refusal cause until sign-in.
 CREATE TABLE hosted_account (
   singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
-  relay_origin      TEXT NOT NULL,  -- the relay's web origin; set once, never changed
-  user_id           TEXT,           -- the account signed in as; NULL while signed out
-  signed_out_cause  TEXT CHECK (    -- why the relay signed it out; cleared at the next sign-in
-    signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn')
-  )
+  relay_origin      TEXT NOT NULL,              -- set at the first successful sign-in
+  user_id           TEXT,
+  display_name      TEXT,
+  signed_out_cause  TEXT CHECK (
+    signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn', 'machineKeyChanged')
+  ),
+  CHECK ((user_id IS NULL) = (display_name IS NULL)),
+  CHECK (user_id IS NULL OR signed_out_cause IS NULL)
 ) STRICT;
 
 -- Owner: Plan-025
+-- The sign-in transaction records this machine under its local owner. The row survives
+-- sign-out and identifies the owner for workflow starts. It never gates a key replacement.
 CREATE TABLE machine_trust_state (
   machine_id        TEXT NOT NULL,
   owner_user_id     TEXT NOT NULL,

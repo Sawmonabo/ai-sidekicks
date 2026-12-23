@@ -324,6 +324,8 @@ llrt_buffer.git = "https://github.com/awslabs/llrt"
 llrt_buffer.rev = "71dab66c9074d64ff3243de936b67ebdc1c67196"
 llrt_crypto.git = "https://github.com/awslabs/llrt"
 llrt_crypto.rev = "71dab66c9074d64ff3243de936b67ebdc1c67196"
+llrt_util.git = "https://github.com/awslabs/llrt"
+llrt_util.rev = "71dab66c9074d64ff3243de936b67ebdc1c67196"
 rquickjs = { version = "=0.14.0", features = ["futures", "rust-alloc"] }
 
 # Crash reports.

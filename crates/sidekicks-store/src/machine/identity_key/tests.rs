@@ -18,9 +18,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use tempfile::TempDir;
 use x25519_dalek::StaticSecret;
 
-use super::{
-    IdentityKeyError, MachineIdentity, MachinePublicKeys, MintAgainUnregisteredError, PinnedKey,
-};
+use super::{IdentityKeyError, MachineIdentity, MachinePublicKeys, PinnedKey};
 use crate::credential_store::SecretKeychain;
 use crate::credential_store::seed_item::SEED_LENGTH;
 use crate::credential_store::service::KeychainService;
@@ -80,13 +78,6 @@ enum Expected {
 enum ChannelItem {
     Absent,
     OtherKey,
-}
-
-/// Where a registration names a machine.
-#[derive(Clone, Copy, Debug)]
-enum Registration {
-    ThisMachine,
-    AnotherMachine,
 }
 
 /// One read over each row of the pin-and-item table, read again once the first read ended: each
@@ -407,52 +398,6 @@ async fn a_relink_stopped_before_its_pins_is_finished_by_the_next_read() {
     assert_ne!(second.identity_key, first.identity_key);
     assert_ne!(second.channel_key, first.channel_key);
     assert_eq!(fixture.pins(), pins_of(&second));
-}
-
-/// A sign-in mints both keys again only while this machine has no registration. Killed by the
-/// registration read dropped, and by one that ignores the machine id.
-#[rstest]
-#[case::registered(Registration::ThisMachine, false)]
-#[case::another_machine_registered(Registration::AnotherMachine, true)]
-#[tokio::test]
-async fn a_sign_in_mints_again_only_while_unregistered(
-    #[case] registration: Registration,
-    #[case] is_minted: bool,
-) {
-    let fixture = Fixture::new((None, None)).await;
-    let identity = fixture.identity();
-    identity.stop().await;
-    let first = identity.key().await.expect("the keys are minted");
-    let registered = match registration {
-        Registration::ThisMachine => fixture.machine.machine_id.clone(),
-        Registration::AnotherMachine => machine_id(),
-    };
-    fixture
-        .database
-        .reader()
-        .execute(
-            "INSERT INTO machine_trust_state
-               (machine_id, owner_user_id, established_at, updated_at)
-             VALUES (?1, ?2, '2026-10-27T00:00:00.000Z', '2026-10-27T00:00:00.000Z')",
-            params![registered.as_str(), mint_uuid_v7().to_string()],
-        )
-        .expect("the test registers a machine");
-
-    let minted = identity.mint_again_unregistered().await;
-
-    let now = identity.key().await.expect("the keys are read");
-    if is_minted {
-        assert_eq!(minted.expect("the keys are minted again"), now);
-        assert_ne!(now.identity_key, first.identity_key);
-        assert_ne!(now.channel_key, first.channel_key);
-    } else {
-        assert!(matches!(
-            minted,
-            Err(MintAgainUnregisteredError::Registered)
-        ));
-        assert_eq!(now, first);
-        assert_eq!(identity.machine_key().await, None);
-    }
 }
 
 impl Fixture {

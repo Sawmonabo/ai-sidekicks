@@ -1,0 +1,614 @@
+//! One attempt owns its loopback receiver and the secrets for exactly one code grant.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use oauth2::{CsrfToken, PkceCodeChallenge};
+use serde::de::DeserializeOwned;
+use sidekicks_contracts::account::oauth::{
+    OAuth32ByteValue, OAuthAuthorizationCodeGrant, OAuthAuthorizationCodeRequest,
+    OAuthAuthorizationCodeResponse, OAuthClientId, OAuthCodeChallengeMethodS256, OAuthCodeVerifier,
+    OAuthPushedAuthorizationRequest, OAuthResponseTypeCode,
+};
+use sidekicks_contracts::account::sign_in::{
+    AccountSignInAddress, AccountSignInAttemptId, AccountSignInCodeSubmitRequest,
+    AccountSignInFailureReason as Failure, AccountSignInLastAttempt, AccountSignInRequest,
+    AccountSignInResponse, AccountSignInState, AccountSignInStep, AccountSignInWay,
+};
+use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
+use sidekicks_contracts::trust_statement::{
+    ChannelPublicKey, MachineIdentityKey, PlatformDescription, TrustName,
+};
+use sidekicks_contracts::web_address::WebAddress;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_mcp::oauth::dpop_proof::DpopKey;
+use sidekicks_mcp::oauth::redirect_receiver::{
+    ATTEMPT_LIFETIME, CallbackPath, REDEMPTION_BOUND, RedirectListener, RedirectReceiver,
+};
+use sidekicks_mcp::sign_in::registration::{RELAY_ADDRESS, RelayAddress};
+use sidekicks_store::machine::hosted_account::{HostedUser, record_hosted_sign_in};
+use sidekicks_store::machine::identity_key::IdentityKeyError;
+use subtle::ConstantTimeEq as _;
+use tokio::sync::{OwnedMutexGuard, oneshot, watch};
+use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use url::Url;
+
+use super::callback_owner::CallbackOwner;
+use super::credential_provider::SignedCalls;
+use super::oauth_client::RelayOAuthClient;
+use super::statements::verify_sign_in;
+use super::token_trade::{AccountError, Credentials, KEY_ITEM, TOKEN_ITEM};
+use super::{HostedSignIn, Session, client_for};
+
+pub(super) struct Attempt {
+    id: AccountSignInAttemptId,
+    secret: Option<Grant>,
+    receiver: Option<RedirectReceiver>,
+    _cancel: DropGuard,
+}
+
+// While replacing an attempt the old listener must close before the new one binds. If the RPC
+// drops mid-setup, retire the old public state too, without publishing a transient sign-out.
+struct ReplacedAttempt<'a> {
+    state: &'a watch::Sender<AccountSignInState>,
+    id: AccountSignInAttemptId,
+    fallback: AccountSignInState,
+}
+
+impl Drop for ReplacedAttempt<'_> {
+    fn drop(&mut self) {
+        self.state.send_if_modified(|state| {
+            if matches!(state, AccountSignInState::SigningIn {attempt_id, ..} if *attempt_id == self.id) {
+                *state = self.fallback.clone();
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+struct Grant {
+    origin: SiteOrigin,
+    client: Arc<RelayOAuthClient>,
+    key: Arc<DpopKey>,
+    request: OAuthPushedAuthorizationRequest,
+    verifier: OAuthCodeVerifier,
+    cancel: CancellationToken,
+}
+
+impl HostedSignIn {
+    /// Replaces a waiting attempt. A proposed issuer stays in memory until verification succeeds.
+    pub(crate) async fn sign_in(
+        self: &Arc<Self>,
+        request: AccountSignInRequest,
+    ) -> Result<AccountSignInResponse, HandlerError> {
+        let mut session = self.session.lock().await;
+        if self.services.stop.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        if session.signed_in() {
+            return Err(DomainError::new(
+                "This computer is already signed in.",
+                RefusalCode::AccountAlreadySignedIn,
+            )
+            .into());
+        }
+        self.flush_sign_out(&mut session)
+            .await
+            .map_err(HandlerError::Internal)?;
+        let origin = choose_origin(&session, &request)?;
+        let _replaced = session.attempt.take().map(|previous| {
+            self.schedule(&mut session, None);
+            ReplacedAttempt {
+                state: &self.state,
+                id: previous.id,
+                fallback: session.state(None),
+            }
+        });
+        let client = session
+            .client
+            .clone()
+            .unwrap_or_else(|| client_for(&origin, &self.services.clock));
+        let listener = match request.way {
+            AccountSignInWay::Browser => {
+                match RedirectListener::bind(None, CallbackPath::Shared).await {
+                    Ok(listener) => Some(listener),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "the sign-in cannot listen on loopback, using the code page"
+                        );
+                        None
+                    }
+                }
+            }
+            AccountSignInWay::PastedCode => None,
+        };
+        let redirect = listener.as_ref().map_or_else(
+            || client.endpoint("/signed-in/code"),
+            |listener| listener.redirect_address().url().clone(),
+        );
+        let grant = match self.prepare_grant(request, origin, client, &redirect).await {
+            Ok(grant) => grant,
+            Err(reason) => return Ok(self.fail_start(&mut session, reason)),
+        };
+        if !self.revocations.send_pending().await {
+            return Ok(self.fail_start(&mut session, Failure::CredentialStoreUnavailable));
+        }
+        let started = self.services.clock.now();
+        let (url, lifetime) = match grant.client.push(&grant.key, &grant.request).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(refusal) = error.refusal() {
+                    self.end_attempt(&mut session, None);
+                    return Err(refusal.into());
+                }
+                return Ok(self.fail_start(&mut session, error.reason()));
+            }
+        };
+        if self.services.stop.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        let deadline = started + ATTEMPT_LIFETIME.min(Duration::from_secs(u64::from(lifetime)));
+        let Some(authorization_url) = AccountSignInAddress::new(url.as_str()) else {
+            return Ok(self.fail_start(&mut session, Failure::Refused));
+        };
+        let Some(expires_at) = jiff::Timestamp::try_from(deadline)
+            .ok()
+            .and_then(WireInstant::from_timestamp)
+        else {
+            return Ok(self.fail_start(&mut session, Failure::Refused));
+        };
+        let attempt_id = AccountSignInAttemptId::try_from(mint_uuid_v7())
+            .expect("a minted UUID is an attempt id");
+        let way = if listener.is_some() {
+            AccountSignInWay::Browser
+        } else {
+            AccountSignInWay::PastedCode
+        };
+        let receiver = listener.map(|listener| {
+            listener.receive(
+                grant.request.state.as_str().to_owned(),
+                Arc::new(CallbackOwner {
+                    service: Arc::downgrade(self),
+                    attempt_id,
+                    client: Arc::clone(&grant.client),
+                    origin: grant.origin.clone(),
+                    settled: std::sync::OnceLock::new(),
+                }),
+            )
+        });
+        let relay_origin = Some(grant.origin.clone());
+        session.attempt = Some(Attempt {
+            id: attempt_id,
+            receiver,
+            _cancel: grant.cancel.clone().drop_guard(),
+            secret: Some(grant),
+        });
+        self.schedule(&mut session, Some(deadline));
+        self.state.send_replace(AccountSignInState::SigningIn {
+            relay_origin,
+            attempt_id,
+            way,
+            authorization_url: authorization_url.clone(),
+            expires_at: expires_at.clone(),
+            step: AccountSignInStep::InBrowser,
+        });
+        Ok(AccountSignInResponse::Started {
+            attempt_id,
+            authorization_url,
+            expires_at,
+        })
+    }
+
+    async fn prepare_grant(
+        &self,
+        request: AccountSignInRequest,
+        origin: SiteOrigin,
+        client: Arc<RelayOAuthClient>,
+        redirect: &Url,
+    ) -> Result<Grant, Failure> {
+        let keys = match self.services.identity.key().await {
+            Err(IdentityKeyError::Lost | IdentityKeyError::Changed) => {
+                self.services.identity.mint_again().await
+            }
+            result => result,
+        }
+        .map_err(|_error| Failure::CredentialStoreUnavailable)?;
+        let MachineIdentityKey::Ed25519 {
+            public_key: identity_key,
+        } = keys.identity_key;
+        let ChannelPublicKey::X25519 {
+            public_key: channel_key,
+        } = keys.channel_key;
+        let machine = self.services.machines.local_machine();
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let key = Arc::new(DpopKey::generate());
+        let pushed = OAuthPushedAuthorizationRequest {
+            client_id: OAuthClientId::Value,
+            response_type: OAuthResponseTypeCode::Value,
+            redirect_uri: WebAddress::new(redirect.as_str()).ok_or(Failure::Refused)?,
+            code_challenge: generated_text(challenge.as_str()),
+            code_challenge_method: OAuthCodeChallengeMethodS256::Value,
+            state: generated_text(CsrfToken::new_random_len(32).secret()),
+            dpop_jkt: Some(generated_text(key.thumbprint())),
+            machine_id: machine.machine_id.clone(),
+            identity_key,
+            channel_key,
+            machine_name: TrustName::new(machine.name.clone())
+                .map_err(|_error| Failure::Refused)?,
+            platform: PlatformDescription::new(
+                sidekicks_platforms::native_platform().as_ref().to_owned(),
+            )
+            .expect("a platform name fits the description"),
+            service_version: self.services.version.clone(),
+            started_from: request.started_from,
+        };
+        Ok(Grant {
+            origin,
+            client,
+            key,
+            request: pushed,
+            verifier: generated_text(verifier.secret()),
+            cancel: self.services.stop.child_token(),
+        })
+    }
+
+    fn fail_start(
+        self: &Arc<Self>,
+        session: &mut Session,
+        reason: Failure,
+    ) -> AccountSignInResponse {
+        self.end_attempt(session, Some(AccountSignInLastAttempt::Failed { reason }));
+        AccountSignInResponse::Failed { reason }
+    }
+
+    pub(super) fn end_attempt(
+        self: &Arc<Self>,
+        session: &mut Session,
+        outcome: Option<AccountSignInLastAttempt>,
+    ) {
+        session.attempt = None;
+        self.schedule(session, None);
+        self.state.send_replace(session.state(outcome));
+    }
+
+    /// Canceling during redemption prevents the arriving grant from being kept.
+    pub(crate) async fn cancel(
+        self: &Arc<Self>,
+        id: AccountSignInAttemptId,
+    ) -> SignInAttemptCancelStatus {
+        let mut session = self.session.lock().await;
+        if !session.is_current(id) {
+            return SignInAttemptCancelStatus::NotFound;
+        }
+        self.end_attempt(&mut session, None);
+        SignInAttemptCancelStatus::Canceled
+    }
+
+    /// Only a paste for the waiting attempt can spend the verifier, even in browser mode.
+    pub(crate) async fn submit(
+        self: &Arc<Self>,
+        request: AccountSignInCodeSubmitRequest,
+    ) -> SignInCodeSubmitStatus {
+        let mut session = self.session.lock().await;
+        if self.services.stop.is_cancelled() {
+            return SignInCodeSubmitStatus::NotFound;
+        }
+        let Some(secret) = session.waiting(request.attempt_id) else {
+            return SignInCodeSubmitStatus::NotFound;
+        };
+        let Some((state, code)) = request.code.as_str().trim().split_once('.') else {
+            return SignInCodeSubmitStatus::Mismatched;
+        };
+        if !bool::from(
+            secret
+                .request
+                .state
+                .as_str()
+                .as_bytes()
+                .ct_eq(state.as_bytes()),
+        ) {
+            return SignInCodeSubmitStatus::Mismatched;
+        }
+        self.redeem(&mut session, request.attempt_id, code.to_owned(), None);
+        SignInCodeSubmitStatus::Submitted
+    }
+
+    pub(super) async fn returned(
+        self: &Arc<Self>,
+        id: AccountSignInAttemptId,
+        result: Result<String, Failure>,
+    ) -> Option<(RedirectReceiver, Result<(), Failure>)> {
+        let mut session = self.session.lock().await;
+        if self.services.stop.is_cancelled() {
+            return None;
+        }
+        session.waiting(id)?;
+        // Keep the receiving socket alive until its owner has handed the redirect to the browser.
+        let receiver = session.attempt.as_mut()?.receiver.take()?;
+        let outcome = match result {
+            Err(reason) => {
+                self.end_attempt(
+                    &mut session,
+                    Some(AccountSignInLastAttempt::Failed { reason }),
+                );
+                Err(reason)
+            }
+            Ok(code) => {
+                let (browser, answer) = oneshot::channel();
+                self.redeem(&mut session, id, code, Some(browser));
+                drop(session);
+                answer.await.ok()?
+            }
+        };
+        Some((receiver, outcome))
+    }
+
+    fn redeem(
+        self: &Arc<Self>,
+        session: &mut Session,
+        id: AccountSignInAttemptId,
+        code: String,
+        browser: Option<oneshot::Sender<Result<(), Failure>>>,
+    ) {
+        let grant = session
+            .attempt
+            .as_mut()
+            .and_then(|attempt| attempt.secret.take())
+            .expect("only the waiting attempt can claim its grant");
+        self.state.send_modify(|state| {
+            if let AccountSignInState::SigningIn { step, .. } = state {
+                *step = AccountSignInStep::Finishing;
+            }
+        });
+        // The issuer may have issued a family even if the browser disconnects or the user cancels.
+        let service = Arc::clone(self);
+        self.finishing.spawn(async move {
+            let outcome = service.finish(id, &grant, code).await;
+            if let Err(reason) = outcome
+                && !grant.cancel.is_cancelled()
+            {
+                let mut session = service.session.lock().await;
+                if session.is_current(id) {
+                    service.end_attempt(
+                        &mut session,
+                        Some(AccountSignInLastAttempt::Failed { reason }),
+                    );
+                }
+            }
+            if let Some(browser) = browser {
+                drop(browser.send(outcome));
+            }
+        });
+    }
+
+    async fn finish(
+        self: &Arc<Self>,
+        id: AccountSignInAttemptId,
+        grant: &Grant,
+        code: String,
+    ) -> Result<(), Failure> {
+        let code: OAuth32ByteValue = serde_json::from_value(serde_json::Value::String(code))
+            .map_err(|_error| Failure::Refused)?;
+        let form = OAuthAuthorizationCodeRequest {
+            grant_type: OAuthAuthorizationCodeGrant::Value,
+            code,
+            redirect_uri: grant.request.redirect_uri.clone(),
+            client_id: OAuthClientId::Value,
+            code_verifier: grant.verifier.clone(),
+        };
+        let started = self.services.clock.now();
+        let deadline = Instant::now() + REDEMPTION_BOUND;
+        let reply = grant
+            .client
+            .trade_code(&grant.key, &form)
+            .await
+            .map_err(|error| error.reason())?;
+        let calls = SignedCalls::new(&grant.client, &grant.key, reply.access_token.clone());
+        let verified = tokio::select! {
+            biased;
+            () = grant.cancel.cancelled() => Err(Failure::Refused),
+            result = timeout_at(deadline, verify_sign_in(&calls, &self.services.identity, &grant.request, &form, &reply)) =>
+                result.unwrap_or(Err(Failure::RelayUnreachable)),
+        };
+        let outcome = match verified {
+            Ok(()) => self.keep(id, grant, &reply, calls, started, deadline).await,
+            Err(reason) => Err(reason),
+        };
+        if outcome.is_err() {
+            // A slow revoke must not hold the browser past its deadline.
+            let revocations = Arc::clone(&self.revocations);
+            let client = Arc::clone(&grant.client);
+            let origin = grant.origin.clone();
+            self.finishing.spawn(async move {
+                revocations
+                    .revoke_failed_grant(&origin, &client, &reply.refresh_token)
+                    .await;
+            });
+        }
+        outcome
+    }
+
+    async fn keep(
+        self: &Arc<Self>,
+        id: AccountSignInAttemptId,
+        grant: &Grant,
+        reply: &OAuthAuthorizationCodeResponse,
+        calls: SignedCalls,
+        started: SystemTime,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let saving = tokio::select! {
+            biased;
+            () = grant.cancel.cancelled() => return Err(Failure::Refused),
+            result = timeout_at(deadline, Arc::clone(&self.saving).lock_owned()) =>
+                result.map_err(|_elapsed| Failure::CredentialStoreUnavailable)?,
+        };
+        let credentials = Credentials {
+            key: Arc::clone(&grant.key),
+            refresh_token: reply.refresh_token.clone(),
+            needs_write: false,
+            calls,
+            expires_at: started + Duration::from_secs(u64::from(reply.expires_in)),
+        };
+        let user = HostedUser {
+            user_id: reply.sidekicks_user_id,
+            display_name: reply.sidekicks_display_name.clone(),
+        };
+        let save = async {
+            credentials.store(self.services.keychain.as_ref()).await?;
+            Ok::<_, AccountError>(self.session.lock().await)
+        };
+        let saved = tokio::select! {
+            biased;
+            () = grant.cancel.cancelled() => Err("the sign-in was canceled".into()),
+            result = timeout_at(deadline, save) => result.unwrap_or_else(|elapsed| Err(Box::new(elapsed))),
+        };
+        let mut session = match saved {
+            Ok(session)
+                if session.is_current(id)
+                    && !grant.cancel.is_cancelled()
+                    && Instant::now() < deadline =>
+            {
+                session
+            }
+            Ok(_) => {
+                self.remove_incomplete(saving);
+                return Err(Failure::Refused);
+            }
+            Err(error) => {
+                self.remove_incomplete(saving);
+                if grant.cancel.is_cancelled() {
+                    return Err(Failure::Refused);
+                }
+                tracing::error!(
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "the sign-in could not be saved"
+                );
+                return Err(Failure::CredentialStoreUnavailable);
+            }
+        };
+        // Enqueuing the transaction commits the decision. Once queued it can finish even if
+        // its waiter drops, so follow the receipt to completion before releasing the lock.
+        let record = match record_hosted_sign_in(&self.services.machines, &grant.origin, user).await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                self.remove_incomplete(saving);
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "the sign-in record could not be saved"
+                );
+                return Err(Failure::CredentialStoreUnavailable);
+            }
+        };
+        if session.record.is_none()
+            && let Err(error) =
+                RELAY_ADDRESS.register(RelayAddress::new(grant.client.relay.clone()))
+        {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "the saved relay address could not be registered"
+            );
+        }
+        session.attempt = None;
+        session.record = Some(record);
+        session.client = Some(Arc::clone(&grant.client));
+        session.credentials = Some(credentials);
+        self.renewed(&mut session);
+        self.state.send_replace(session.state(None));
+        Ok(())
+    }
+
+    fn remove_incomplete(&self, saving: OwnedMutexGuard<()>) {
+        let keychain = Arc::clone(&self.services.keychain);
+        self.finishing.spawn(async move {
+            for item in [KEY_ITEM, TOKEN_ITEM] {
+                if let Err(error) = keychain.remove(item).await {
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "an incomplete sign-in could not be removed"
+                    );
+                }
+            }
+            drop(saving);
+        });
+    }
+}
+
+impl Session {
+    fn is_current(&self, id: AccountSignInAttemptId) -> bool {
+        self.attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.id == id)
+    }
+
+    fn waiting(&self, id: AccountSignInAttemptId) -> Option<&Grant> {
+        self.attempt
+            .as_ref()
+            .filter(|attempt| attempt.id == id)?
+            .secret
+            .as_ref()
+    }
+}
+
+fn generated_text<T: DeserializeOwned>(text: &str) -> T {
+    serde_json::from_value(serde_json::Value::String(text.to_owned()))
+        .expect("a generated base64url value has its contract length")
+}
+
+fn choose_origin(
+    session: &Session,
+    request: &AccountSignInRequest,
+) -> Result<SiteOrigin, DomainError> {
+    let Some(address) = &request.relay_address else {
+        return session.origin().ok_or_else(|| {
+            DomainError::new(
+                "No relay address is configured.",
+                RefusalCode::AccountRelayNotConfigured,
+            )
+        });
+    };
+    let invalid = || {
+        DomainError::new(
+            "The relay address is invalid.",
+            RefusalCode::AccountRelayAddressInvalid,
+        )
+    };
+    let address = address.as_str().trim();
+    let address = if address.contains("://") {
+        Cow::Borrowed(address)
+    } else {
+        Cow::Owned(format!("https://{address}"))
+    };
+    let url = Url::parse(&address).map_err(|_error| invalid())?;
+    if url.scheme() != "https"
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
+        || address.contains('\\')
+    {
+        return Err(invalid());
+    }
+    let origin = SiteOrigin::new(url.origin().ascii_serialization()).ok_or_else(invalid)?;
+    if session
+        .record
+        .as_ref()
+        .is_some_and(|record| record.relay_origin != origin)
+    {
+        return Err(invalid());
+    }
+    Ok(origin)
+}

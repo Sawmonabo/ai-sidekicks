@@ -3,7 +3,7 @@
 //! in the credential store, minted at the first start once the store takes it and pinned by its
 //! public half in this machine's row. Each key is read, refused and held on its own: a key gone
 //! from the store or not matching its pin is refused, never minted again, and stops only what uses
-//! it; a relink, or a sign-in while no registration pins the keys, mints both anew.
+//! it; a relink or a sign-in after key loss or change mints both anew.
 //!
 //! Only the public halves leave this module: a caller signs and runs a handshake through
 //! [`MachineIdentity`], which hands out no private key, so a relink ends every use of the old one.
@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey};
+use rusqlite::named_params;
 use rusqlite::types::Value;
-use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_contracts::daemon::status::{
     DaemonMachineKey, DaemonMachineKeyCause, DaemonMachineKeyState,
 };
@@ -54,9 +54,6 @@ const UPDATE_IDENTITY_PIN_SQL: &str =
 const UPDATE_CHANNEL_PIN_SQL: &str =
     "UPDATE local_machine SET channel_public_key = @publicKey WHERE machine_id = @machineId";
 
-const SELECT_REGISTRATION_SQL: &str =
-    "SELECT 1 FROM machine_trust_state WHERE machine_id = @machineId LIMIT 1";
-
 /// The public halves of this machine's two keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachinePublicKeys {
@@ -85,7 +82,7 @@ pub enum IdentityKeyError {
     /// The read pool is closed, a connection did not open, or the read's task did not finish.
     #[error("this machine's key pins could not be read")]
     Read(#[from] DatabaseReadError),
-    /// SQLite refused the read of the pins or the registration.
+    /// SQLite refused the read of the pins.
     #[error("SQLite refused the read of this machine's key pins")]
     Query(#[from] rusqlite::Error),
     /// The pins were not stored.
@@ -128,17 +125,6 @@ impl IdentityKeyError {
         };
         DaemonMachineKey { state, cause }
     }
-}
-
-/// Why a sign-in did not mint this machine's keys again.
-#[derive(Debug, thiserror::Error)]
-pub enum MintAgainUnregisteredError {
-    /// This machine is registered, so only linking it again mints its keys again.
-    #[error("this machine is registered, so only linking it again mints its keys again")]
-    Registered,
-    /// The registration could not be read, or the keys could not be minted.
-    #[error(transparent)]
-    Keys(#[from] IdentityKeyError),
 }
 
 // How long a status read waits for a running read of the keys before it answers what is
@@ -210,26 +196,11 @@ impl MachineIdentity {
         Ok(public_keys(&identity, &channel))
     }
 
-    /// Mints both keys anew for a relink, replacing the items and the pins. Fails as
-    /// [`MachineIdentity::key`] does; a relink stopped partway is finished by the next read, which
-    /// adopts what the store holds.
+    /// Replaces both items and pins for a relink or a sign-in after key loss or change.
+    /// Fails as [`MachineIdentity::key`] does. The next read completes an interrupted mint.
     pub async fn mint_again(&self) -> Result<MachinePublicKeys, IdentityKeyError> {
         let mut cached = self.store.keys.lock().await;
         self.store.mint_again(&mut cached).await
-    }
-
-    /// Mints both keys anew for a sign-in, only while this machine has no registration, since
-    /// nothing pins an unregistered key. Fails with [`MintAgainUnregisteredError::Registered`]
-    /// when it has one, and otherwise as [`MachineIdentity::mint_again`] does.
-    pub async fn mint_again_unregistered(
-        &self,
-    ) -> Result<MachinePublicKeys, MintAgainUnregisteredError> {
-        let mut cached = self.store.keys.lock().await;
-        // A refused registration read leaves the keys as they were, so nothing is recorded.
-        if self.store.is_registered().await? {
-            return Err(MintAgainUnregisteredError::Registered);
-        }
-        Ok(self.store.mint_again(&mut cached).await?)
     }
 
     /// Signs `message` with the identity key and answers the signature with the key's public
@@ -296,7 +267,7 @@ impl MachineIdentity {
 
 /// The keys, the lock every read, mint and pin change runs under, and what they are kept in.
 struct MachineKeyStore {
-    /// This machine's id, which the pins' row and the registration carry.
+    /// This machine's id, which the pins' row carries.
     machine_id: MachineId,
     /// The identity key's account in the credential store.
     identity_account: String,
@@ -304,7 +275,7 @@ struct MachineKeyStore {
     channel_account: String,
     /// The credential store's items of the machine's keys.
     keychain: Arc<dyn SecretKeychain>,
-    /// Where the pins and the registration are read.
+    /// Where the pins are read.
     reads: Arc<DatabaseReadPool>,
     /// Where the pins are written.
     writer: Arc<DatabaseWriter>,
@@ -477,22 +448,6 @@ impl MachineKeyStore {
             .collect();
         self.writer.write(statements).await?;
         Ok(())
-    }
-
-    // Whether this machine has a registration, which pins its keys on the control plane.
-    async fn is_registered(&self) -> Result<bool, IdentityKeyError> {
-        let machine_id = self.machine_id.as_str().to_owned();
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, IdentityKeyError>(
-                    connection
-                        .prepare(SELECT_REGISTRATION_SQL)?
-                        .query_row(named_params! { "@machineId": machine_id }, |_row| Ok(()))
-                        .optional()?
-                        .is_some(),
-                )
-            })
-            .await
     }
 
     // Records `outcome` for `keys` and logs a refusal in the status member's words.

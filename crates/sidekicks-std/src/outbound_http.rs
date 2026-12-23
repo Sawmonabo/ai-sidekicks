@@ -6,6 +6,7 @@
 //! against its digest before anything reads it.
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::redirect::Policy;
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
@@ -22,6 +23,8 @@ pub const BEARER_AUTHORIZATION_SCHEME: &str = "Bearer";
 pub struct KeptOutboundClient {
     /// The idle connections the client keeps to one host.
     idle_connections_per_host: usize,
+    /// Connect deadline for calls whose owner controls all retries.
+    single_attempt: Option<Duration>,
     /// The client, while one is kept, as a call that clones it: behind `dyn`, a type holding this
     /// one proves `Send` and `Sync` here rather than through reqwest's connection pool, whose
     /// depth would otherwise pass the compiler's limit for a large holder.
@@ -59,7 +62,15 @@ impl KeptOutboundClient {
         Self {
             idle_connections_per_host,
             client: Mutex::new(None),
+            single_attempt: None,
         }
+    }
+
+    /// Gives each connect its own bound and disables transparent retries of single-use grants.
+    #[must_use]
+    pub const fn single_attempt(mut self, connect_timeout: Duration) -> Self {
+        self.single_attempt = Some(connect_timeout);
+        self
     }
 
     /// The kept client, built when none is. Fails as reqwest's build fails, the error carrying no
@@ -69,10 +80,14 @@ impl KeptOutboundClient {
         if let Some(clone_kept) = kept.as_ref() {
             return Ok(clone_kept());
         }
-        let client = outbound_client_builder(self.idle_connections_per_host)
-            .redirect(Policy::none())
-            .build()
-            .map_err(reqwest::Error::without_url)?;
+        let mut builder =
+            outbound_client_builder(self.idle_connections_per_host).redirect(Policy::none());
+        if let Some(connect_timeout) = self.single_attempt {
+            builder = builder
+                .connect_timeout(connect_timeout)
+                .retry(reqwest::retry::never());
+        }
+        let client = builder.build().map_err(reqwest::Error::without_url)?;
         let kept_client = client.clone();
         *kept = Some(Box::new(move || kept_client.clone()));
         Ok(client)

@@ -250,6 +250,11 @@ pub(crate) async fn stop_work(
         // Before the drivers, whose legs its sign-outs run through.
         failures.extend(provider_accounts.end_minted_home_sweep(remaining()).await);
     }
+    if let Some(account) = process.hosted_account.take()
+        && let Err(failure) = wait_within(remaining(), "hosted sign-in", account.stop()).await
+    {
+        failures.push(failure);
+    }
     if let Some(in_flight) = process.in_flight.take() {
         let running = in_flight.wait_for_pending_within(None, remaining()).await;
         if running > 0 {

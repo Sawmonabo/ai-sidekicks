@@ -192,7 +192,7 @@ struct ReceiverState {
     expected_state: Mutex<String>,
     owner: Arc<dyn RedirectCallbackOwner>,
     /// Set once the owner gave its final answer (or the hold ran out).
-    answered: watch::Sender<bool>,
+    answered: watch::Sender<Option<Duration>>,
 }
 
 impl ResultPage {
@@ -293,7 +293,7 @@ impl RedirectListener {
         expected_state: String,
         owner: Arc<dyn RedirectCallbackOwner>,
     ) -> RedirectReceiver {
-        let (answered, answered_watch) = watch::channel(false);
+        let (answered, answered_watch) = watch::channel(None);
         let redirect_url = self.redirect_address.url();
         let state = Arc::new(ReceiverState {
             authority: authority(redirect_url),
@@ -323,7 +323,6 @@ impl RedirectListener {
 async fn bind_free_loopback_port() -> io::Result<TcpListener> {
     match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
         Ok(listener) => Ok(listener),
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Err(error),
         Err(error) => {
             tracing::debug!(
                 error = &error as &(dyn std::error::Error + 'static),
@@ -400,7 +399,7 @@ async fn serve(
     listener: TcpListener,
     router: Router,
     stop: CancellationToken,
-    mut answered: watch::Receiver<bool>,
+    mut answered: watch::Receiver<Option<Duration>>,
 ) {
     let mut builder = http1::Builder::new();
     builder
@@ -413,11 +412,11 @@ async fn serve(
     // Once a final answer is in, the drop of the receiver no longer cuts the linger short.
     let ended = async {
         tokio::select! {
-            is_answered = async { answered.wait_for(|is_answered| *is_answered).await.is_ok() } => {
-                if is_answered {
-                    tokio::time::sleep(LINGER).await;
+            linger = async { answered.wait_for(Option::is_some).await.ok().and_then(|wait| *wait) } => {
+                if let Some(wait) = linger && !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
                 }
-                is_answered
+                linger.is_some()
             }
             () = stop.cancelled() => false,
         }
@@ -512,7 +511,7 @@ async fn receive_callback(
     Query(parameters): Query<Vec<(String, String)>>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if *state.answered.borrow() {
+    if state.answered.borrow().is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let mut return_url = state.redirect_url.clone();
@@ -531,6 +530,12 @@ async fn receive_callback(
             CallbackAnswer::Page(ResultPage::NotFinished)
         }
     };
+    // A redirect to another origin needs no local result page after the response.
+    let linger = if matches!(&answer, CallbackAnswer::Page(_)) {
+        LINGER
+    } else {
+        Duration::ZERO
+    };
     let location = match answer {
         CallbackAnswer::Reject => return StatusCode::BAD_REQUEST.into_response(),
         CallbackAnswer::Redirect(address) => HeaderValue::from_str(address.as_str())
@@ -546,7 +551,7 @@ async fn receive_callback(
             return (StatusCode::SEE_OTHER, [(LOCATION, location)]).into_response();
         }
     };
-    state.answered.send_replace(true);
+    state.answered.send_replace(Some(linger));
     (StatusCode::SEE_OTHER, [(LOCATION, location)]).into_response()
 }
 

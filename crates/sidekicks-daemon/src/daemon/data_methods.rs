@@ -275,6 +275,7 @@ mod tests {
                 stopped.store(true, Ordering::SeqCst);
                 async { Err(std::io::Error::other("the test service holds no lock")) }.boxed()
             }),
+            revoke_hosted_account: Arc::new(|| Box::pin(async {})),
             sign_out_accounts: Arc::new(move || {
                 signed_out.store(true, Ordering::SeqCst);
                 async {

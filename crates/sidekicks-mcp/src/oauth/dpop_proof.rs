@@ -84,8 +84,8 @@ pub struct DpopKeyError(#[source] p256::ecdsa::Error);
 /// Why a proof could not be made.
 #[derive(Debug, thiserror::Error)]
 pub enum DpopProofError {
-    /// The system clock reads before 1970, so the proof's `iat` cannot be written.
-    #[error("the system clock reads before 1970, so a DPoP proof's time cannot be written")]
+    /// The proof's issued-at time is before 1970, so the proof's `iat` cannot be written.
+    #[error("the DPoP proof's issued-at time is before 1970")]
     Clock(#[from] SystemTimeError),
     /// The system gave no random bytes for the proof's `jti`.
     #[error("the system gave no random bytes for a DPoP proof's id")]
@@ -180,7 +180,8 @@ pub fn make_proof(
 }
 
 /// Sends a request of `method` to `target` over `http` with a proof signed by `key` and bound to
-/// the nonce in `nonce`, `finish` adding the request's own headers and body; it adds no
+/// the optional nonce slot (no slot disables nonce retries). The caller's `finish` adds the
+/// request's headers and body. The send adds no
 /// `Authorization`, as an authorization server's calls carry no access token. Every `DPoP-Nonce` a
 /// response carries replaces the slot's nonce; a 400 `use_dpop_nonce` that carries one is sent
 /// once more, bound to it, and a second such answer comes back as it is. Every proof's `iat` is
@@ -188,7 +189,7 @@ pub fn make_proof(
 pub async fn send_signed(
     http: &reqwest::Client,
     key: &DpopKey,
-    nonce: &Mutex<Option<String>>,
+    nonce: Option<&Mutex<Option<String>>>,
     method: Method,
     target: &Url,
     issued_at: SystemTime,
@@ -196,12 +197,15 @@ pub async fn send_signed(
 ) -> Result<AuthorizationServerResponse, DpopSendError> {
     let mut is_resent = false;
     loop {
-        let sent_nonce = lock(nonce).clone();
+        let sent_nonce = nonce.and_then(|slot| lock(slot).clone());
         let proof = make_proof(key, &method, target, None, sent_nonce.as_deref(), issued_at)?;
         let request = http
             .request(method.clone(), target.clone())
             .header(DPOP_PROOF_HEADER_NAME, proof);
         let response = read_response(finish(request).send().await?).await?;
+        let Some(nonce) = nonce else {
+            return Ok(response);
+        };
         let received_nonce = response
             .headers
             .get(DPOP_NONCE_HEADER_NAME)
@@ -220,7 +224,7 @@ pub async fn send_signed(
 
 /// The whole of `response`, its body read to the end within 1 MiB. Fails when the body cannot be
 /// read or is past the bound.
-pub(crate) async fn read_response(
+pub async fn read_response(
     response: reqwest::Response,
 ) -> Result<AuthorizationServerResponse, DpopSendError> {
     let status = response.status();
@@ -331,7 +335,7 @@ pub(crate) mod tests {
         let response = send_signed(
             &reqwest::Client::new(),
             &key,
-            &nonce,
+            Some(&nonce),
             Method::POST,
             &target,
             std::time::SystemTime::now(),

@@ -28,6 +28,9 @@ pub(crate) enum MethodInputsError {
     /// The workflow engine could not start or register its wait handlers.
     #[error("the workflow engine could not start")]
     WorkflowEngine(#[source] sidekicks_workflow::engine::ports::PortError),
+    /// The local record of this machine's hosted sign-in could not be read.
+    #[error(transparent)]
+    HostedAccount(#[from] sidekicks_store::machine::hosted_account::HostedAccountError),
     /// A driver port was registered already.
     #[error(transparent)]
     PortRegistration(#[from] PortRegistrationError),

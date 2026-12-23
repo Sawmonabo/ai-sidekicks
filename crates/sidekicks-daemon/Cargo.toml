@@ -25,10 +25,6 @@ ignored = [
   # Its build script hands the daemon's build the bundled `sqlite3.h` the SQLite shell compiles
   # against.
   "libsqlite3-sys",
-  # The passkey statement checks.
-  "llrt_buffer",
-  "llrt_crypto",
-  "rquickjs",
   # The passkey relying party's and the relay channel's tokens.
   "pasetors",
   # Selects the default provider and hybrid key exchange for the outbound TLS clients.
@@ -65,17 +61,22 @@ jiff.workspace = true
 jwt-simple.workspace = true
 # Its version is the one `rusqlite` bundles, whose SQLite the vendored shell is checked against.
 libsqlite3-sys.workspace = true
+llrt_buffer.workspace = true
+llrt_crypto.workspace = true
+llrt_util.workspace = true
 lru.workspace = true
 memchr.workspace = true
 minidump.workspace = true
 minidump-processor.workspace = true
 minidump-unwind.workspace = true
 minidumper.workspace = true
+oauth2.workspace = true
 p256.workspace = true
 quick_cache.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
+rquickjs.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
@@ -108,6 +109,7 @@ sidekicks-terminal.workspace = true
 sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
 strum.workspace = true
+subtle.workspace = true
 sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -171,10 +173,7 @@ sha3.workspace = true
 # Resolve the planned certificate, passkey and relay dependencies until used.
 [target."cfg(false)".dependencies]
 instant-acme.workspace = true
-llrt_buffer.workspace = true
-llrt_crypto.workspace = true
 pasetors.workspace = true
-rquickjs.workspace = true
 snow.workspace = true
 web-push-native.workspace = true
 

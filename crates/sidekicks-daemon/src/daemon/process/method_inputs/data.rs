@@ -23,6 +23,8 @@ use crate::ipc::handlers::provider_account::ProviderAccountMethodSources;
 /// What the stored data's methods are built from: the start's handles, lent, and the erase's steps
 /// and secrets, owned.
 pub(super) struct DataMethodsStart<'start> {
+    /// Revokes the hosted sign-in before its credentials go away.
+    pub(super) hosted_account: Arc<crate::hosted_account::HostedSignIn>,
     /// The running daemon's distribution channels.
     pub(super) spawner: sidekicks_platforms::Spawner,
     /// The database's read pool.
@@ -53,6 +55,7 @@ pub(super) struct DataMethodsStart<'start> {
 /// Builds the export and the erase from `start`.
 pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps {
     let DataMethodsStart {
+        hosted_account,
         spawner,
         reads,
         read_damaged_from_sequence,
@@ -86,6 +89,7 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
             secret_items,
             providers: Arc::clone(providers),
             stop_work,
+            revoke_hosted_account: Arc::new(move || Arc::clone(&hosted_account).erase().boxed()),
             sign_out_accounts: Arc::new(move || {
                 let (pool, legs) = (Arc::clone(&erase_reads), erase_legs.clone());
                 let folder = erase_data_folder.clone();

@@ -1,7 +1,7 @@
 //! This machine's hosted sign-in as the daemon keeps it outside the credential store: the relay it
 //! signs in to, the account it is signed in as, and why the relay signed it out. The relay's
-//! origin is also the passkey check's relying party, so it is set once when the machine first has
-//! a relay and never changed.
+//! origin is also the passkey check's relying party, so it is set once at the first successful
+//! sign-in and never changed.
 
 use std::borrow::Cow;
 
@@ -10,7 +10,9 @@ use sidekicks_contracts::account::sign_in::AccountSignOutCause;
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::wire::id::IdError;
+use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 
+use super::registry::MachineRegistry;
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
 use crate::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -19,16 +21,28 @@ use crate::database::stored_column::closed_word;
 use crate::database::writer::{DatabaseWriter, WriteError};
 
 const SELECT_HOSTED_ACCOUNT_SQL: &str =
-    "SELECT relay_origin, user_id, signed_out_cause FROM hosted_account WHERE singleton = 1";
+    "SELECT relay_origin, user_id, display_name, signed_out_cause
+     FROM hosted_account WHERE singleton = 1";
 
-const INSERT_HOSTED_RELAY_ORIGIN_SQL: &str =
-    "INSERT INTO hosted_account (singleton, relay_origin) VALUES (1, @relayOrigin)";
-
-const UPDATE_HOSTED_SIGN_IN_SQL: &str =
-    "UPDATE hosted_account SET user_id = @userId, signed_out_cause = NULL WHERE singleton = 1";
+const RECORD_HOSTED_SIGN_IN_SQL: &str =
+    "INSERT INTO hosted_account (singleton, relay_origin, user_id, display_name)
+     VALUES (1, @relayOrigin, @userId, @displayName)
+     ON CONFLICT(singleton) DO UPDATE SET
+       user_id = excluded.user_id, display_name = excluded.display_name, signed_out_cause = NULL
+     WHERE relay_origin = excluded.relay_origin";
 
 const UPDATE_HOSTED_SIGN_OUT_SQL: &str =
-    "UPDATE hosted_account SET user_id = NULL, signed_out_cause = @cause WHERE singleton = 1";
+    "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause
+     WHERE singleton = 1";
+
+/// The hosted identity the token grant supplied. The local machine owner stays separate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedUser {
+    /// The identity on the issuing relay.
+    pub user_id: UserId,
+    /// The account's name as of the last sign-in.
+    pub display_name: FreeFormText<{ usize::MAX }>,
+}
 
 /// This machine's hosted sign-in record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,7 +50,7 @@ pub struct HostedAccount {
     /// The relay's web origin, whose host is the passkey check's relying party.
     pub relay_origin: SiteOrigin,
     /// The account this machine is signed in as; `None` while signed out.
-    pub user_id: Option<UserId>,
+    pub user: Option<HostedUser>,
     /// Why the relay signed this machine out, kept until the next sign-in.
     pub signed_out_cause: Option<AccountSignOutCause>,
 }
@@ -56,6 +70,12 @@ pub enum HostedAccountError {
     /// The stored account id is no user id.
     #[error("the stored account id is not a user id")]
     StoredUserId(#[source] IdError),
+    /// The stored name is invalid.
+    #[error("the signed-in account's display name is invalid")]
+    StoredName(#[from] TextError),
+    /// A signed-in account needs both the id and name with no sign-out cause.
+    #[error("the hosted sign-in record is inconsistent")]
+    Inconsistent,
     /// The stored sign-out cause names no cause.
     #[error("the stored sign-out cause is not a sign-out cause")]
     StoredSignOutCause(#[source] serde_json::Error),
@@ -76,21 +96,28 @@ pub async fn read_hosted_account(
                             row.get::<_, String>(0)?,
                             row.get::<_, Option<String>>(1)?,
                             row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
                         ))
                     })
                     .optional()?,
             )
         })
         .await?;
-    let Some((relay_origin, user_id, signed_out_cause)) = stored else {
+    let Some((relay_origin, user_id, display_name, signed_out_cause)) = stored else {
         return Ok(None);
     };
     Ok(Some(HostedAccount {
-        relay_origin: SiteOrigin::new(relay_origin).ok_or(HostedAccountError::StoredRelayOrigin)?,
-        user_id: user_id
-            .map(|user_id| UserId::new(&user_id))
-            .transpose()
-            .map_err(HostedAccountError::StoredUserId)?,
+        relay_origin: SiteOrigin::new(relay_origin)
+            .filter(|origin| origin.as_str().starts_with("https://"))
+            .ok_or(HostedAccountError::StoredRelayOrigin)?,
+        user: match (user_id, display_name) {
+            (Some(id), Some(name)) if signed_out_cause.is_none() => Some(HostedUser {
+                user_id: UserId::new(&id).map_err(HostedAccountError::StoredUserId)?,
+                display_name: FreeFormText::new(name)?,
+            }),
+            (None, None) => None,
+            _ => return Err(HostedAccountError::Inconsistent),
+        },
         signed_out_cause: signed_out_cause
             .map(closed_word::<AccountSignOutCause>)
             .transpose()
@@ -98,34 +125,29 @@ pub async fn read_hosted_account(
     }))
 }
 
-/// Records `relay_origin` as the relay this machine signs in to, set once when the machine first
-/// has a relay and never changed. Fails as the write does, and when a relay is already recorded.
-pub async fn record_hosted_relay_origin(
-    writer: &DatabaseWriter,
-    relay_origin: &SiteOrigin,
-) -> Result<(), WriteError> {
-    write_one(
-        writer,
-        INSERT_HOSTED_RELAY_ORIGIN_SQL,
-        vec![text_binding("@relayOrigin", relay_origin.as_str())],
-        Some(1),
-    )
-    .await
-}
-
-/// Records this machine as signed in as `user_id`, clearing any sign-out cause. Fails as the
-/// write does, and when no relay was recorded first.
+/// Records the verified sign-in and registers the local owner in the same transaction.
+/// A different issuer would change the relying party, so that write fails.
 pub async fn record_hosted_sign_in(
-    writer: &DatabaseWriter,
-    user_id: &UserId,
-) -> Result<(), WriteError> {
-    write_one(
-        writer,
-        UPDATE_HOSTED_SIGN_IN_SQL,
-        vec![text_binding("@userId", user_id.text().as_str())],
-        Some(1),
-    )
-    .await
+    machines: &MachineRegistry,
+    relay_origin: &SiteOrigin,
+    user: HostedUser,
+) -> Result<HostedAccount, WriteError> {
+    machines
+        .register_local_owner(WriteStatement {
+            sql: Cow::Borrowed(RECORD_HOSTED_SIGN_IN_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@relayOrigin", relay_origin.as_str()),
+                text_binding("@userId", user.user_id.text().as_str()),
+                text_binding("@displayName", user.display_name.as_str()),
+            ]),
+            expected_row_count: Some(1),
+        })
+        .await?;
+    Ok(HostedAccount {
+        relay_origin: relay_origin.clone(),
+        user: Some(user),
+        signed_out_cause: None,
+    })
 }
 
 /// Records this machine as signed out, with the relay's `cause` kept until the next sign-in, or
@@ -140,27 +162,11 @@ pub async fn record_hosted_sign_out(
     let cause = cause
         .as_ref()
         .map(|cause| cause.as_str().expect("a sign-out cause writes as one word"));
-    write_one(
-        writer,
-        UPDATE_HOSTED_SIGN_OUT_SQL,
-        vec![nullable_text_binding("@cause", cause)],
-        Some(1),
-    )
-    .await
-}
-
-// Runs `sql` with its named `bindings` as one write through the writer.
-async fn write_one(
-    writer: &DatabaseWriter,
-    sql: &'static str,
-    bindings: Vec<(Cow<'static, str>, rusqlite::types::Value)>,
-    expected_row_count: Option<usize>,
-) -> Result<(), WriteError> {
     writer
         .write(vec![WriteStatement {
-            sql: Cow::Borrowed(sql),
-            bindings: StatementBindings::Named(bindings),
-            expected_row_count,
+            sql: Cow::Borrowed(UPDATE_HOSTED_SIGN_OUT_SQL),
+            bindings: StatementBindings::Named(vec![nullable_text_binding("@cause", cause)]),
+            expected_row_count: Some(1),
         }])
         .await?;
     Ok(())

@@ -125,6 +125,9 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     let (stop_data, sign_in_data, sign_out_data) = (data.clone(), data.clone(), data.clone());
     let end_signal = Arc::clone(&ended);
     let (sign_out_credentials, sign_out_service) = (credentials.clone(), secret_service.clone());
+    let revoke_calls = Arc::clone(&calls);
+    let revoke_credentials = credentials.clone();
+    let revoke_service = secret_service.clone();
     let sign_out_signal = Arc::new(Notify::new());
     let sign_out_started = Arc::clone(&sign_out_signal);
     // The sign-outs end only once the gate opens, so a second erase arrives while the first runs.
@@ -148,6 +151,17 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
                 format!("sign-ins end (folder whole: {whole})"),
             );
             async { true }.boxed()
+        }),
+        revoke_hosted_account: Arc::new(move || {
+            let held = revoke_credentials
+                .read(&revoke_service, "deploy")
+                .expect("the store reads")
+                .is_some();
+            record(
+                &revoke_calls,
+                format!("hosted sign-in revoked (item held: {held})"),
+            );
+            Box::pin(async {})
         }),
         sign_out_accounts: Arc::new(move || {
             let whole = sign_out_data.join("accounts").exists();
@@ -242,6 +256,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
         [
             "sign-ins end (folder whole: true)".to_owned(),
             "accounts sign out (folder whole: true, item held: true)".to_owned(),
+            "hosted sign-in revoked (item held: true)".to_owned(),
             "work stops (folder whole: true)".to_owned(),
             format!("provider services end ({:?})", DaemonStopIntent::Stop),
             "folder closes (item held: false)".to_owned(),
@@ -333,6 +348,7 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
         providers: Arc::new(registry_of_first_provider(Arc::new(
             MockProviderDriver::new(),
         ))),
+        revoke_hosted_account: Arc::new(|| Box::pin(async {})),
         sign_out_accounts: Arc::new(move || -> BoxFuture<'static, SignOutAnswer> {
             *lock(&sign_out_count) += 1;
             panic!("a provider's sign-out panics")
@@ -423,6 +439,7 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
         data_folder: data.clone(),
         secret_items: empty_secret_items(&data),
         providers: Arc::new(registry_of_first_provider(Arc::new(driver))),
+        revoke_hosted_account: Arc::new(|| Box::pin(async {})),
         sign_out_accounts: Arc::new(|| {
             async {
                 Ok(HomesSignOut {

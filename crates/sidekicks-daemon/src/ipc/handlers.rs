@@ -1,7 +1,6 @@
-//! The method handlers that sit on the socket: the agent, approval, artifact, attention, driver,
-//! highlight, machine, MCP, presence, project, provider account, question, repository, run,
-//! session, terminal, transcript, workflow, workspace and worktree methods served here.
+//! The daemon's method handlers for the local socket.
 
+pub(crate) mod account;
 pub(crate) mod agent;
 pub(crate) mod approval;
 pub(crate) mod artifact;

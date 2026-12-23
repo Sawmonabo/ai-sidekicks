@@ -12,7 +12,7 @@
 //! - `DPoP: <proof>`, a proof made for one request, binding its method (`htm`), its target URI
 //!   (`htu`) and a hash of the token.
 //!
-//! The token's claims, the proof's contents, the key's custody and the server's nonce exchange
+//! The token's claims, the proof's contents, the key's custody and the time of issue
 //! are the provider's; what is fixed here is the operation, over the contracts' header name and
 //! scheme.
 
@@ -22,37 +22,15 @@ use futures::future::BoxFuture;
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use sidekicks_contracts::dpop::{self, DPOP_AUTHORIZATION_SCHEME};
-use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::session::id::SessionId;
 use url::Url;
 
 /// The header carrying the per-request `DPoP` proof; header names are case-insensitive, so it is
 /// held in the lowercase form `HeaderMap` keys by.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-                  the machine's registration and its certificate challenge) \
-                  check the proof header through it"
-    )
-)]
 pub(crate) const DPOP_PROOF_HEADER_NAME: HeaderName =
     HeaderName::from_static(dpop::DPOP_PROOF_HEADER_NAME);
 
-/// The request a credential is minted for: the session and machine scope the authority claimed, and
-/// the method and URI are the ones the proof binds.
-#[expect(
-    dead_code,
-    reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-              the machine's registration and its certificate challenge) \
-              mint their credentials with it"
-)]
+/// The method and URI a proof binds to its access token.
 pub(crate) struct DaemonCredentialAttempt {
-    /// The session this call is about.
-    pub(crate) session_id: SessionId,
-    /// The calling daemon's machine, the identity the control plane attributes the write to.
-    pub(crate) machine_id: MachineId,
     /// The method of the request these headers will travel on.
     pub(crate) htm: Method,
     /// The absolute URI of that same request, with no query and no fragment; a mismatch produces
@@ -63,27 +41,12 @@ pub(crate) struct DaemonCredentialAttempt {
 /// The headers a provider hands back to merge into the outbound request, a map so a provider can
 /// add more (a nonce echo) without a signature change. Every value is marked sensitive, so no
 /// debug print or log shows it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-                  the machine's registration and its certificate challenge) \
-                  receive their headers in it"
-    )
-)]
 pub(crate) struct DaemonCredentialMaterial {
     headers: HeaderMap,
 }
 
 /// Mints the outbound credential headers for one control-plane call. It is called once per
 /// attempt, inside the retry loop: a proof is bound to one request, so a retry needs a new one.
-#[expect(
-    dead_code,
-    reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-              the machine's registration and its certificate challenge) \
-              mint their credentials through it"
-)]
 pub(crate) trait DaemonCredentialProvider: Send + Sync {
     /// The headers for `attempt`; fails when the provider cannot mint them.
     fn mint_for_attempt(
@@ -94,15 +57,6 @@ pub(crate) trait DaemonCredentialProvider: Send + Sync {
 
 /// Why credential material would not carry a DPoP-bound token. No message holds any part of a
 /// header's value, not even its scheme, since a caller may log or store the error.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-                  the machine's registration and its certificate challenge) \
-                  refuse their headers with it"
-    )
-)]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DpopCredentialRefusal {
     /// No `Authorization` header, or an empty one.
@@ -147,15 +101,6 @@ pub(crate) enum DpopCredentialRefusal {
     MissingProof,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-                  the machine's registration and its certificate challenge) \
-                  build and read it"
-    )
-)]
 impl DaemonCredentialMaterial {
     /// The material of `headers`, each value marked sensitive here, so no provider can forget to.
     pub(crate) fn new(mut headers: HeaderMap) -> Self {
@@ -173,15 +118,6 @@ impl DaemonCredentialMaterial {
 /// Refuses material that would not carry a DPoP-bound token: a missing, bare or non-`DPoP`
 /// `Authorization` header, or a missing proof. It cannot check the token's form, nor that the
 /// proof binds the request's method, URI and token.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's signed control-plane calls (a push notice, the account services, \
-                  the machine's registration and its certificate challenge) \
-                  check each minted credential with it"
-    )
-)]
 pub(crate) fn check_dpop_credential_material(
     material: &DaemonCredentialMaterial,
 ) -> Result<(), DpopCredentialRefusal> {

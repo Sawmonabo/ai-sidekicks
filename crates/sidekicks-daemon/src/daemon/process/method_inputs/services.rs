@@ -150,6 +150,8 @@ pub(crate) struct MethodInputsStart<'start> {
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
 pub(crate) struct MethodInputs {
+    /// Held until shutdown to drain grants and any credential cleanup they start.
+    pub(crate) hosted_account: Arc<crate::hosted_account::HostedSignIn>,
     /// Binds new sessions to a requested working tree.
     pub(crate) folders: Arc<sidekicks_session::working_folder::SessionWorkingFolders>,
     /// Shared with run controls and recovery.

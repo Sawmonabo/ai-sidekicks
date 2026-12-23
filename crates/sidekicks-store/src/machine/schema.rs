@@ -1,5 +1,5 @@
 //! This machine's part of the daemon's schema: its own record, minted at the daemon's first start,
-//! with the public halves of its two keys, set at their first mint and replaced at a relink, and
+//! with the public halves of its two keys, set at first mint and replaced together, and
 //! its registration, and its hosted sign-in.
 
 /// This machine's tables.
@@ -18,8 +18,8 @@ CREATE TABLE local_machine (
   minted_at            TEXT NOT NULL,           -- RFC 3339 UTC, ms precision
   -- The 32-byte public halves of the Ed25519 identity key and the X25519
   -- channel key the credential store holds: NULL until the first mint sets
-  -- both, replaced together at a relink. A key gone or not matching its pin is
-  -- refused; only a relink, or a sign-in while unregistered, mints again.
+  -- both. Only a relink or a sign-in after key loss or change mints both again.
+  -- The account trusts a replacement once the person's passkey signs it.
   identity_public_key  BLOB,
   channel_public_key   BLOB
 ) STRICT;
@@ -30,11 +30,14 @@ CREATE TABLE local_machine (
 -- signed it out, cleared at the next sign-in. One row.
 CREATE TABLE hosted_account (
   singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
-  relay_origin      TEXT NOT NULL,              -- set once at the first relay; never changed
+  relay_origin      TEXT NOT NULL,              -- set at the first successful sign-in
   user_id           TEXT,
+  display_name      TEXT,
   signed_out_cause  TEXT CHECK (
-    signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn')
-  )
+    signed_out_cause IN ('reusedSignIn', 'machineRemoved', 'unusedSignIn', 'machineKeyChanged')
+  ),
+  CHECK ((user_id IS NULL) = (display_name IS NULL)),
+  CHECK (user_id IS NULL OR signed_out_cause IS NULL)
 ) STRICT;
 
 -- This machine's registration: one row per machine and owning user.

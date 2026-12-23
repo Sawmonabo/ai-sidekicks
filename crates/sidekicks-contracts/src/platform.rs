@@ -3,7 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use strum::VariantArray;
+use strum::{AsRefStr, VariantArray};
 
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 
@@ -21,7 +21,9 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
     Deserialize,
     JsonSchema,
     VariantArray,
+    AsRefStr,
 )]
+#[strum(serialize_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 #[schemars(rename = "SupportedPlatform")]
 pub enum Platform {

@@ -135,6 +135,8 @@ use sidekicks_session::create::fork::SessionForks;
 
 /// Every service the method tables take, each table's own inputs where its owner bundles them.
 pub(crate) struct MethodTableServices {
+    /// The hosted account and its one pending sign-in.
+    pub(crate) hosted_account: Arc<crate::hosted_account::HostedSignIn>,
     /// Copies provider conversations into new sessions.
     pub(crate) imports: Arc<SessionImports>,
     /// The status read's inputs.
@@ -305,6 +307,7 @@ pub(crate) fn register_method_tables(
     services: MethodTableServices,
 ) -> Result<(), RegistrationError> {
     register_status_methods(builder, services.status)?;
+    crate::ipc::handlers::account::register(builder, services.hosted_account)?;
     register_lifecycle_methods(builder, &services.lifecycle)?;
     register_app_diagnostic_methods(builder)?;
     register_crash_methods(builder, services.data_folder)?;

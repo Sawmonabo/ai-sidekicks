@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use jiff::Timestamp;
+use sidekicks_contracts::account::sign_in::AccountSignInState;
 use sidekicks_contracts::daemon::status::{
     DAEMON_STATUS_TEXT_MAX_LEN, DaemonHostedAccount, DaemonMemoryReading, DaemonProcessState,
     DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse, DaemonWslDistribution,
@@ -68,6 +69,8 @@ pub(crate) struct StatusMethodsDeps {
     pub(crate) secret_items: Arc<SecretItems>,
     /// This machine's two keys, whose last read the status reports while they are not held.
     pub(crate) machine_identity: Arc<MachineIdentity>,
+    /// The same public state the current sign-in subscription reports.
+    pub(crate) hosted_account: tokio::sync::watch::Receiver<AccountSignInState>,
     /// The provider accounts, whose wake switches decide whether the wake helper is reported.
     pub(crate) accounts: Arc<ProviderAccountRegistry>,
     /// The machine's wake helper; `None` on a system with none.
@@ -136,6 +139,15 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         .secrets_file()
         .await
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    let hosted_account = match &*deps.hosted_account.borrow() {
+        AccountSignInState::SignedIn { user_id, .. } => {
+            DaemonHostedAccount::SignedIn { user_id: *user_id }
+        }
+        AccountSignInState::SignedOut { cause, .. } => {
+            DaemonHostedAccount::SignedOut { cause: *cause }
+        }
+        AccountSignInState::SigningIn { .. } => DaemonHostedAccount::SignedOut { cause: None },
+    };
     Ok(DaemonStatusReadResponse {
         process_state: (deps.read_process_state)(),
         process_identity: deps.process_identity.clone(),
@@ -165,7 +177,7 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
                     .expect("the app tools startup messages fit the status line")
             }),
         wake_helper: read_wake_helper(deps).await?,
-        hosted_account: DaemonHostedAccount::SignedOut { cause: None },
+        hosted_account,
     })
 }
 

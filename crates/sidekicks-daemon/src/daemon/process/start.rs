@@ -304,13 +304,10 @@ impl DaemonProcess {
             call_timeout: KEYCHAIN_CALL_TIMEOUT,
         })
         .map_err(DaemonStartError::SecretItems)?;
-        // On its own task, so nothing before the tool server's registration waits on the keychain,
-        // and spawned before the machine identity's first read, so its calls take the keychain's
-        // first turns.
+        // Start the tool key first so registration gets the first turns on the keychain.
         self.tool_server_key_read = Some(tokio::spawn(read_tool_server_key(Arc::clone(
             &secret_items,
         ))));
-        // Its first read runs on its own task, which the start never waits on.
         let machine_identity = Arc::clone(self.machine_identity.insert(MachineIdentity::new(
             &machine,
             &secret_items,
@@ -488,6 +485,7 @@ impl DaemonProcess {
             },
         )
         .await?;
+        self.hosted_account = Some(inputs.hosted_account);
         self.workflows = Some(inputs.workflows);
         // Before the recovery pass and any session start, so every held request reaches it.
         let pricing = build_pricing(PricingStart {

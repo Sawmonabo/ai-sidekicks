@@ -300,7 +300,8 @@ impl ServerOAuthHttpClient {
             .map_err(OAuthCallError::from)?;
         let dpop = key.as_ref().map(|key| DpopSigning {
             key,
-            nonce: &self.nonce,
+            nonce: Some(&self.nonce),
+            issued_at: SystemTime::now(),
         });
         Ok(browser_authorization_url(
             &self.http,
@@ -391,7 +392,7 @@ impl ServerOAuthHttpClient {
         Ok(send_signed(
             &self.http,
             &key,
-            &self.nonce,
+            Some(&self.nonce),
             call.method.clone(),
             &call.url,
             SystemTime::now(),

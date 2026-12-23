@@ -62,29 +62,44 @@ impl MachineRegistry {
         }
     }
 
-    /// Registers this machine under `owner_user_id` once committed; a re-registration keeps the
-    /// first registration's time and refreshes only the last. Fails as the write does.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the registration with the control plane records this machine under its owner"
-        )
-    )]
-    pub(crate) async fn register(&self, owner_user_id: &UserId) -> Result<(), WriteError> {
-        let now = WireInstant::now();
+    /// The machine whose keys identify this installation.
+    pub fn local_machine(&self) -> &LocalMachine {
+        &self.machine
+    }
+
+    /// A hosted account never takes the place of the local owner in policy checks.
+    pub(super) async fn register_local_owner(
+        &self,
+        sign_in: WriteStatement,
+    ) -> Result<(), WriteError> {
         self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(UPSERT_REGISTRATION_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@machine_id", self.machine.machine_id.as_str()),
-                    text_binding("@owner_user_id", owner_user_id.text().as_str()),
-                    text_binding("@now", now.as_str()),
-                ]),
-                expected_row_count: Some(1),
-            }])
+            .write(vec![
+                self.registration(&self.machine.owner_user_id),
+                sign_in,
+            ])
             .await?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn register(&self, owner_user_id: &UserId) -> Result<(), WriteError> {
+        self.writer
+            .write(vec![self.registration(owner_user_id)])
+            .await?;
+        Ok(())
+    }
+
+    fn registration(&self, owner_user_id: &UserId) -> WriteStatement {
+        let now = WireInstant::now();
+        WriteStatement {
+            sql: Cow::Borrowed(UPSERT_REGISTRATION_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@machine_id", self.machine.machine_id.as_str()),
+                text_binding("@owner_user_id", owner_user_id.text().as_str()),
+                text_binding("@now", now.as_str()),
+            ]),
+            expected_row_count: Some(1),
+        }
     }
 
     /// The user every policy check on this machine decides as: its local owner, unregistered or

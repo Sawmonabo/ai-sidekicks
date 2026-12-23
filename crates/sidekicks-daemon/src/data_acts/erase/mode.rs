@@ -126,7 +126,7 @@ async fn erase_data_folder(folders: ModeFolders, is_isolated: bool) -> DaemonMod
 async fn erase_held_data_folder(
     data_folder: &Path,
     lock: DataFolderLock,
-    secret_items: &SecretItems,
+    secret_items: &Arc<SecretItems>,
     spawner: &Spawner,
     runtimes: &OfflineRuntimes,
     account_services: impl Future<Output = Result<HelperModeServices, ModeAccountsError>>,
@@ -178,11 +178,64 @@ async fn erase_held_data_folder(
     finish_erase(data_folder, lock, secret_items, spawner, runtimes, failures).await
 }
 
+// The offline erase holds the lock exclusively. It needs one read, never a database writer.
+async fn revoke_offline(data_folder: &Path, secret_items: &Arc<SecretItems>) {
+    use sidekicks_platforms::{WallClock, WallClockTimer};
+    use sidekicks_store::credential_store::service::KeychainService;
+    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+    use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+    use sidekicks_store::machine::hosted_account::read_hosted_account;
+
+    let database = data_folder.join(DAEMON_DATABASE_FILE_NAME);
+    let origin = if tokio::fs::try_exists(&database)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                error = &error as &dyn Error,
+                "the database path could not be read"
+            );
+            false
+        }) {
+        let reads = DatabaseReadPool::new(database, 1);
+        let record = read_hosted_account(&reads).await;
+        if let Err(error) = reads.close().await {
+            tracing::warn!(
+                error = &error as &dyn Error,
+                "the erase database read could not close"
+            );
+        }
+        match record {
+            Ok(record) => record.map(|record| record.relay_origin),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the hosted sign-in could not be read at erase"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let clock: Arc<dyn WallClock> = match WallClockTimer::new() {
+        Ok(clock) => Arc::new(clock),
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "the account revoke clock could not start at erase"
+            );
+            return;
+        }
+    };
+    let keychain = secret_items.keychain(KeychainService::HostedAccount);
+    crate::hosted_account::revoke_before_erase(&keychain, &clock, origin, None).await;
+}
+
 // Keeps the data lock through the final removal and reports anything the erase left.
 async fn finish_erase(
     data_folder: &Path,
     lock: DataFolderLock,
-    secret_items: &SecretItems,
+    secret_items: &Arc<SecretItems>,
     spawner: &Spawner,
     runtimes: &OfflineRuntimes,
     mut failures: Vec<String>,
@@ -191,6 +244,7 @@ async fn finish_erase(
         failures.push(format!("could not stop the distribution servers: {error}"));
         return DaemonModeOutcome::failed(failures.join("; "));
     }
+    revoke_offline(data_folder, secret_items).await;
     match erase_data(
         secret_items,
         data_folder,

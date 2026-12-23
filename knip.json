@@ -170,9 +170,7 @@
         // A workflow's expressions checked against the reference evaluator, and the
         // regular-expression engine it runs on.
         "jsonata",
-        "re2js",
-        // The machine's own check of a passkey's signature on a trust statement.
-        "@simplewebauthn/server"
+        "re2js"
       ]
     }
   }
