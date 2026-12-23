@@ -82,6 +82,10 @@
     color-mix(in oklab, var(--meridian-text) 8%, transparent);
 }
 
+.meridian-session-screen__composer:empty {
+  display: none;
+}
+
 .meridian-session-screen__composer:focus-within {
   border-color: var(--meridian-edge-strong);
 }

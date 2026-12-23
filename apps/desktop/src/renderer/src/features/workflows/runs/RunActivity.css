@@ -1,6 +1,7 @@
 .meridian-workflow-history {
   overflow: auto;
-  padding: var(--meridian-space-3);
+  padding-inline: calc((100% - var(--meridian-conversation-width, 100%)) / 2);
+  padding-block: var(--meridian-space-3);
 }
 
 .meridian-workflow-activity {

@@ -176,7 +176,7 @@ function WaitReceipt({
   const locale = useClockLocale();
   const when = { answered: "Answered", timedOut: "Timed out", ended: "Run ended" };
   return (
-    <p className="meridian-input-ask__heading">
+    <p className="meridian-input-ask__heading meridian-input-ask__receipt">
       {when[receipt.outcome]} at{" "}
       <DayClockFigure at={receipt.at} nowMs={clock.now()} locale={locale} />
     </p>

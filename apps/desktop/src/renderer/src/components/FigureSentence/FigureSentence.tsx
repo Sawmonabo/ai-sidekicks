@@ -8,9 +8,11 @@ import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 /** A sentence drawn inline, with each figure in its own figure class. */
 export function FigureSentence(props: {
   readonly parts: readonly FigureSentencePart[];
-}): React.JSX.Element {
+}): React.JSX.Element | null {
+  if (props.parts.length === 0) return null;
+  // Keep the words and figures in a single text flow inside flex and grid layouts.
   return (
-    <>
+    <span>
       {props.parts.map((part, index) =>
         typeof part === "string" ? (
           part
@@ -20,6 +22,6 @@ export function FigureSentence(props: {
           <DerivedFigure key={index} text={part.derived} hoverLabel={part.hoverLabel} />
         ),
       )}
-    </>
+    </span>
   );
 }
