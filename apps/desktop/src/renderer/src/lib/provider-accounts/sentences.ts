@@ -25,7 +25,7 @@ export const PROVIDER_READINESS_STATE_WORDS: Readonly<
   homeMissing: () => "No credential in this account's folder",
   indeterminate: () => "Cannot tell right now",
   // This state reads as one whole sentence, the one its remedy carries.
-  noAccount: (providerName) => noAccountsSentence(providerName),
+  noAccount: noAccountsSentence,
 };
 
 /**
@@ -50,16 +50,22 @@ export const BILLING_MODE_WORDS: Readonly<Record<BillingMode, string>> = {
  */
 type AccountPlaneRemedySentenceKind = ProviderRemedy["kind"] | "signInToEmptyFolder";
 
+type AccountPlaneRemedySentences = {
+  readonly [Kind in AccountPlaneRemedySentenceKind]: Kind extends "register"
+    ? typeof noAccountsSentence
+    : () => string | undefined;
+};
+
 /** The one sentence for each remedy, given the name of the provider it is about. */
-export const ACCOUNT_PLANE_REMEDY_SENTENCES = {
-  register: (providerName) => noAccountsSentence(providerName),
+export const ACCOUNT_PLANE_REMEDY_SENTENCES: AccountPlaneRemedySentences = {
+  register: noAccountsSentence,
   signIn: () =>
     "Sign in again through the provider's own sign-in, against this account's own folder.",
   signInToEmptyFolder: () =>
     "Sign in against this account's own folder to put a credential back in it.",
   pasteToken: () => undefined,
   lookAgain: () => undefined,
-} satisfies Record<AccountPlaneRemedySentenceKind, (providerName: string) => string | undefined>;
+};
 
 /** The remedy sentence for a remedy on a readiness state, worded apart for an empty folder. */
 export function accountPlaneRemedySentence(

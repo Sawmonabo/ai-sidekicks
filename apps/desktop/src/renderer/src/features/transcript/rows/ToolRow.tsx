@@ -51,9 +51,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
     : 0;
   const output =
     props.liveText ?? (row.content?.status === "available" ? row.content.body : undefined);
-  const copy = useClipboardCopy(() => ({
-    text: output === undefined ? "" : joinIntoPieces(output.chunks()),
-  }));
+  const copy = useClipboardCopy(() => ({ text: joinIntoPieces(output?.chunks() ?? []) }));
   const isFoldable = isFoldableCall(props.row, props.liveText !== undefined);
   const isOpen = isFoldable && props.density === "expanded";
   const onDensityToggle = props.onDensityToggle;

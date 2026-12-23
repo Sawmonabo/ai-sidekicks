@@ -34,7 +34,7 @@ import {
   type SentMessageEntry,
 } from "#renderer/store/session/sent-messages.js";
 import { appendedStretchOf } from "../window/row-positions.js";
-import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
+import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import { drawsWaitingRow, isHandOffSeed, waitingRowWordsOf } from "./item-words.js";
 
 /** A row waiting to be taken: the queue item it is, once known, as the queue reading read it. */

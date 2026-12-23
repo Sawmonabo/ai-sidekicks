@@ -130,7 +130,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
     sessionDirectoryFeedFor(bridge),
     text.includes("@") || (isOpen && target !== undefined),
   );
-  const matches = useMentionEntries(bridge, directory, target?.sessionId, mention?.query);
+  const mentions = useMentionEntries(bridge, directory, target?.sessionId, mention?.query);
   const insert = useCallback(
     (value: string) => {
       if (draftStore.read(draftKey)?.text !== text) return;
@@ -165,14 +165,14 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
       </CommandListPopover>
     );
   }
-  if (mention !== undefined && matches !== undefined) {
+  if (mention !== undefined && mentions !== undefined) {
     return (
       <CommandListPopover
         region={region}
         lineChoice={lineChoice}
         text={text}
         label="Sessions and files"
-        entries={matches.entries}
+        entries={mentions.entries}
         onPick={(entry) => {
           if (entry.source !== "argument") return;
           const before = text.slice(0, mention.start) + entry.text + " ";
@@ -184,7 +184,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
           });
         }}
       >
-        {matches.refusal === undefined ? null : <InlineRefusal {...matches.refusal} />}
+        {mentions.refusal === undefined ? null : <InlineRefusal {...mentions.refusal} />}
       </CommandListPopover>
     );
   }

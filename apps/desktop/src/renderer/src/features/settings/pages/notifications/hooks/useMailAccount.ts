@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 import type { AttentionMailSignInReason } from "@ai-sidekicks/contracts/attention";
 import { DAEMON_SCOPE_SENTINEL_SESSION_ID } from "@ai-sidekicks/contracts/event/envelope";
-import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionStreamFrame } from "@ai-sidekicks/contracts/session/methods";
 
@@ -11,15 +10,14 @@ import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
-
-const COMPLETION = "attention.mailAccount.signIn.completed" satisfies SessionEventType;
+import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
 
 /** The browser handoff and its completion belong to the address the person signed in for. */
 export function useMailAccount(
   sendTo: string,
   refresh: () => void,
   onSignOut: (() => void) | undefined,
-) {
+): MailAccount {
   const bridge = usePlatformBridge();
   const refreshRef = useLatestRef(refresh);
   const { value, publish } = useSubjectScopedState<Attempt>(bridge, sendTo, () => ({}));
@@ -51,13 +49,12 @@ export function useMailAccount(
           refreshRef.current();
           return;
         }
-        const completion = frame.changes.find(({ event }) => event.type === COMPLETION);
-        if (completion !== undefined) {
-          const reason = completion.event.payload["reason"] as
-            | AttentionMailSignInReason
-            | undefined;
-          updatePending(() => ({ failure: failureWords(reason, sendTo) }));
+        for (const { event } of frame.changes) {
+          const completion = payloadOf(event, "attention.mailAccount.signIn.completed");
+          if (!completion) continue;
+          updatePending(() => ({ failure: failureWords(completion.reason, sendTo) }));
           refreshRef.current();
+          break;
         }
       },
       onReopened: () => refreshRef.current(),
@@ -105,6 +102,11 @@ export function useMailAccount(
   }
 
   return { ...value, start, signOut };
+}
+
+interface MailAccount extends Attempt {
+  readonly start: () => Promise<void>;
+  readonly signOut: () => Promise<void>;
 }
 
 interface Attempt {

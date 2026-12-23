@@ -1,38 +1,33 @@
 import { useState, type ReactNode } from "react";
-import { PROVIDER_ACCOUNT_IN_USE_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
+import {
+  PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE,
+  PROVIDER_ACCOUNT_IN_USE_CODE,
+} from "@ai-sidekicks/contracts/provider/account/methods";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 
-/** Remove the selected account from the registry only after confirming what it forgets. */
+/** Remove this account from the registry only after confirming what it forgets. */
 export function RemoveAccount({
   account,
-  onRemoved,
+  pending,
+  refusal,
+  onCancel,
+  onConfirm,
 }: {
   readonly account: ListedProviderAccount;
-  readonly onRemoved: () => void;
+  readonly pending: boolean;
+  readonly refusal: ExtendedRefusal | undefined;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
 }): ReactNode {
-  const bridge = usePlatformBridge();
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<ExtendedRefusal>();
-  async function remove(): Promise<void> {
-    setBusy(true);
-    setFailure(undefined);
-    const reply = await callDaemon(bridge, "provider.account.delete", {
-      accountId: account.accountId,
-    });
-    setBusy(false);
-    if (reply.status === "refused") setFailure(reply.refusal);
-    else onRemoved();
-  }
   if (!confirming)
     return (
       <button className="meridian-clickable-word" type="button" onClick={() => setConfirming(true)}>
@@ -50,10 +45,10 @@ export function RemoveAccount({
         <button
           type="button"
           className="meridian-settings-page__action meridian-action-button"
-          disabled={busy}
+          disabled={pending}
           onClick={() => {
             setConfirming(false);
-            setFailure(undefined);
+            onCancel();
           }}
         >
           Cancel
@@ -61,16 +56,45 @@ export function RemoveAccount({
         <button
           type="button"
           className="meridian-settings-page__action meridian-settings-page__action--destructive meridian-action-button"
-          disabled={busy}
-          onClick={() => {
-            void remove();
-          }}
+          disabled={pending}
+          onClick={onConfirm}
         >
           Remove
         </button>
       </div>
-      {failure !== undefined && <RemovalFailure refusal={failure} />}
+      {refusal !== undefined && <RemovalFailure refusal={refusal} />}
     </div>
+  );
+}
+
+/** The account has left the registry, but the service still has cleanup to do. */
+export function RemovedAccountFailure({
+  label,
+  refusal,
+  onDismiss,
+}: {
+  readonly label: string;
+  readonly refusal: ExtendedRefusal;
+  readonly onDismiss: () => void;
+}): ReactNode {
+  const reason =
+    refusal.code !== PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE
+      ? "The background service couldn't finish cleanup."
+      : refusal.cause === "locked"
+        ? "Unlock the keychain so the background service can clear the saved credential."
+        : "The saved credential couldn't be cleared. See Settings › Runtime.";
+  return (
+    <InlineRefusal
+      isQuiet
+      code={refusal.code}
+      detail={`${label} was removed. ${reason}`}
+      attempt={refusal}
+      action={
+        <button type="button" className="meridian-clickable-word" onClick={onDismiss}>
+          Dismiss
+        </button>
+      }
+    />
   );
 }
 

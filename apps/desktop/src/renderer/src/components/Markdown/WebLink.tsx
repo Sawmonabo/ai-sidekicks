@@ -11,9 +11,11 @@ import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 import { renderWorkspaceFiles } from "./WorkspaceFile.js";
 import "./WebLink.css";
 
+type WebLinkOpener = (address: URL, inPreview?: boolean) => Promise<Refusal | undefined>;
+
 /** The transcript supplies a session-bound opener. Other markdown stays inert. */
-export const OpenWebLink = createContext<
-  ((address: URL, inPreview?: boolean) => Promise<Refusal | undefined>) | undefined
+export const OpenWebLink: React.Context<WebLinkOpener | undefined> = createContext<
+  WebLinkOpener | undefined
 >(undefined);
 
 /** Only checked app links navigate locally. The session opens web links. */

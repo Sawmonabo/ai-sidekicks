@@ -107,6 +107,10 @@ type CredentialFreeKeys =
   | "tokens"
   | "tokensPerRun"
   | "tokensReceived"
+  | "todayTokens"
+  | "thisWeekTokens"
+  | "tokenLimitsLine"
+  | "hasSecretArgs"
   | "tokenCount"
   | "tokenLimit"
   | "inputTokens"
@@ -134,11 +138,13 @@ type CredentialFreeKeys =
 /** Every key matching a forbidden substring in `T`, the credential-free names aside. */
 type Offenders<T> = Exclude<ContainsForbidden<AllKeys<T>>, CredentialFreeKeys>;
 
-/**
- * The method that answers the credential shown to the person once, to copy into the caller it
- * authenticates: a workflow webhook's token, allowed only on this method's result.
- */
-type ShownOnceMethod = "workflow.webhookToken.rotate";
+/** Only the person setting up a webhook sees its new token or signing secret. */
+interface ShownOnceKeys {
+  "workflow.webhookToken.rotate": "token";
+  "attention.webAddress.update": "signingSecret";
+  "attention.webAddress.secret.rotate": "signingSecret";
+}
+type ShownOnceMethod = keyof ShownOnceKeys;
 
 /**
  * The bridge with the daemon wire's generic `call` and `subscribe` left out: what they hand the
@@ -168,7 +174,11 @@ type _NoForbiddenKeysOnBridge = AssertNever<
 >;
 
 /** The shown-once result carries its credential and nothing else that matches. */
-type _OnlyTheShownCredential = AssertNever<Exclude<Offenders<ResultsOf<ShownOnceMethod>>, "token">>;
+type _OnlyTheShownCredential = AssertNever<
+  {
+    [Method in ShownOnceMethod]: Exclude<Offenders<ResultsOf<Method>>, ShownOnceKeys[Method]>;
+  }[ShownOnceMethod]
+>;
 
 // Negative controls: each line fails the typecheck if the walk stops finding what it must.
 /** A key planted deep in what a method answers, inside a list. */

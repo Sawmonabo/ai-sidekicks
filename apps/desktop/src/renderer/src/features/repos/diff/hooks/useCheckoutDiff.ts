@@ -91,7 +91,7 @@ export function useCheckoutDiff(
     });
   }
   // Switching commits and reloading keep the old patch and its own anchors until success.
-  const { value }: { value: Reading } = useSubjectRead<DaemonReply<GitDiffReadResponse>, Reading>(
+  const { value } = useSubjectRead<DaemonReply<GitDiffReadResponse>, Reading>(
     session,
     selection && JSON.stringify(selectAllCommits(selection.comparison)),
     (_key, signal) => {
@@ -101,7 +101,7 @@ export function useCheckoutDiff(
     },
     {
       unsettled: () => ({ state: { kind: "not-loaded" } }),
-      settled: (reply) => {
+      settled: (reply): Reading => {
         if (reply.status === "refused") {
           return value.state.kind === "loaded"
             ? { ...value, refreshFailed: true }

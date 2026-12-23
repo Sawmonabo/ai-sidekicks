@@ -1,9 +1,13 @@
 import "./DispatchGroup.css";
+import { useContext } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import type { ChildDispatchProps } from "#renderer/registries/transcript/child.js";
+import {
+  ChildNavigationContext,
+  type ChildDispatchProps,
+} from "#renderer/registries/transcript/child.js";
 import { openAgentsPane } from "../navigation.js";
 import { useChildRows } from "../hooks/useChildRows.js";
 import { useDispatchBranches } from "../hooks/useDispatchBranches.js";
@@ -47,6 +51,7 @@ function DispatchRows(props: {
   readonly branches: ReturnType<typeof useDispatchBranches>;
 }): React.JSX.Element {
   const { bridge, frameStore, sessionStore } = props.dispatch;
+  const canOpen = useContext(ChildNavigationContext);
   const { tree, folded, toggle } = props.branches;
   const { rows, markOf } = useChildRows(bridge, sessionStore.sessionId, tree);
   return (
@@ -56,7 +61,15 @@ function DispatchRows(props: {
       markOf={markOf}
       folded={folded}
       onToggle={toggle}
-      onOpen={(link) => openAgentsPane(frameStore, sessionStore.sessionId, link)}
+      onOpen={
+        canOpen
+          ? (link) =>
+              openAgentsPane(frameStore, sessionStore.sessionId, {
+                kind: "run",
+                id: link.childRunId,
+              })
+          : undefined
+      }
     />
   );
 }

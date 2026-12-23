@@ -17,6 +17,7 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { ProviderLimits } from "../components/ProviderLimits.js";
 import { VoiceChoice } from "../components/VoiceChoice.js";
 import { ProviderRules } from "../components/ProviderRules.js";
@@ -122,6 +123,7 @@ export function ProviderCommands({
         return (
           <div
             key={label}
+            {...(reading === first ? settingsControlAnchor({ id: provider, label: name }) : {})}
             ref={
               target?.provider === provider && placeName(target.place) === label ? focus : undefined
             }

@@ -27,17 +27,20 @@ export function ConversationFiles({
   frameStore,
   children,
 }: {
-  readonly session: SessionStore;
+  readonly session: SessionStore | undefined;
   readonly frameStore: WindowStore;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const openArtifact = useOpenArtifact(frameStore);
   const links = useMemo(
-    () => conversationFiles(bridge, session, frameStore, openArtifact),
+    () =>
+      session === undefined
+        ? undefined
+        : conversationFiles(bridge, session, frameStore, openArtifact),
     [bridge, session, frameStore, openArtifact],
   );
-  useEffect(() => links.cancel, [links]);
+  useEffect(() => links?.cancel, [links]);
   return <WorkspaceFiles value={links}>{children}</WorkspaceFiles>;
 }
 

@@ -27,7 +27,7 @@ export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveToBackground";
 export const INTERRUPT_EVERYTHING_COMMAND_ID = "composer.interruptEverything";
 
 /** The current session publishes one handler shared by the chord, palette and working line. */
-export const interruptEverything = new PublishedValue<() => Promise<void>>();
+export const interruptEverything: PublishedValue<() => Promise<void>> = new PublishedValue();
 
 const INTERRUPT_EVERYTHING_COMMAND: CommandDefinition = {
   id: INTERRUPT_EVERYTHING_COMMAND_ID,

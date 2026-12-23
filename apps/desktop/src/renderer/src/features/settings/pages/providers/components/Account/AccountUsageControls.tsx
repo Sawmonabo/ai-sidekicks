@@ -13,6 +13,7 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
+import { hasPastedCredential } from "../../account-readout.js";
 
 const BILLING_MODES = Object.keys(BILLING_MODE_WORDS) as BillingMode[];
 
@@ -89,8 +90,7 @@ export function AccountUsageControls({
                 ? "Its limits are checked every five minutes with one short message on the smallest model, whether or not this page is open. Each check counts toward this account’s spend."
                 : `Read every five minutes, whether or not this page is open. The read asks ${provider} for this account’s own limits, spends nothing, signs nothing in and touches no credential.`}
             {account.probeEnabled &&
-              account.observedAuthMode !== "oauthToken" &&
-              account.observedAuthMode !== "apiKey" &&
+              !hasPastedCredential(account) &&
               ` Answering that read lets ${provider} renew its own login.`}
           </div>
           <div className="meridian-accounts__controls">

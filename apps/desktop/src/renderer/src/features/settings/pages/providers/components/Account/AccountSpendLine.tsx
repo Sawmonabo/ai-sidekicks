@@ -5,6 +5,7 @@ import type {
 import type { BillingMode } from "@ai-sidekicks/contracts/provider/account/record";
 import { useState, type ReactNode } from "react";
 import { structuralKey } from "#renderer/lib/structural-key.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatCompactCount, formatCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import { useAccountUsage } from "../../hooks/useAccountUsage.js";
@@ -19,6 +20,20 @@ export const SPEND_MODE_WORDS: Readonly<Record<BillingMode, string>> = {
 /** A compact token count with the full count on hover. */
 export function TokenCount({ tokens }: { readonly tokens: number }): ReactNode {
   return <WireFigure value={formatCompactCount(tokens)} hoverLabel={formatCount(tokens)} />;
+}
+
+/** A failed read gives the same retry on provider totals and the open account breakdown. */
+export function UsageFailure({ state, read }: ReturnType<typeof useAccountUsage>): ReactNode {
+  if (state.kind !== "failed") return null;
+  return (
+    <InlineRefusal
+      code={state.refusal.code}
+      detail="Couldn't load usage"
+      attempt={state.refusal}
+      onTryAgain={state.retryStanding === "spent" ? () => read.refresh("user-request") : undefined}
+      isQuiet
+    />
+  );
 }
 
 /** Only an open breakdown asks the service for individual days or models. */
@@ -72,7 +87,8 @@ function UsageBreakdown({
   readonly groupBy: ProviderAccountUsageGrouping;
   readonly onChoose: (groupBy: ProviderAccountUsageGrouping) => void;
 }): ReactNode {
-  const usage = useAccountUsage({ scope: { accountId: summary.accountId }, groupBy }, revision);
+  const breakdown = useAccountUsage({ scope: { accountId: summary.accountId }, groupBy }, revision);
+  const usage = breakdown.state.kind === "loaded" ? breakdown.state.value : undefined;
   return (
     <>
       <div className="meridian-settings-page__actions">
@@ -93,6 +109,7 @@ function UsageBreakdown({
           By model
         </button>
       </div>
+      <UsageFailure {...breakdown} />
       {usage && (
         <table className="meridian-accounts__quota">
           <thead>

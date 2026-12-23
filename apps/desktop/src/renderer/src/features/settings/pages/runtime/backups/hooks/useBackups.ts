@@ -7,11 +7,15 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
+import { PushDrivenRead, type PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { BACKUP_NOTICE_STREAM } from "#shared/daemon/streams.js";
 
 /** Read the current folder again after each recorded run, including after a gap in delivery. */
-export function useBackups(bridge: PlatformBridge, isConnected: boolean, folder: string | null) {
+export function useBackups(
+  bridge: PlatformBridge,
+  isConnected: boolean,
+  folder: string | null,
+): BackupReading {
   const clock = useClock();
   const [attempt, setAttempt] = useState(0);
   const [feedFailure, setFeedFailure] = useState<Refusal>();
@@ -48,4 +52,11 @@ export function useBackups(bridge: PlatformBridge, isConnected: boolean, folder:
     readAgain: () => read?.refresh("user-request"),
     reopen: () => setAttempt((ordinal) => ordinal + 1),
   };
+}
+
+interface BackupReading {
+  readonly state: PushDrivenReadState<DaemonBackupReadResponse>;
+  readonly feedFailure: Refusal | undefined;
+  readonly readAgain: () => void;
+  readonly reopen: () => void;
 }

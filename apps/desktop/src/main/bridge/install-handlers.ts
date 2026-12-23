@@ -294,8 +294,10 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     },
     [BRIDGE_CHANNELS.getDroppedFileRef]: (event, droppedPath) =>
       refForDroppedFile(filePathRefs, event.sender, droppedPath),
-    [BRIDGE_CHANNELS.savePastedImage]: (event, bytes, previous) =>
-      pastedImages.save(event.sender, bytes, previous),
+    [BRIDGE_CHANNELS.savePastedImage]: (event, request) => {
+      if (!isPlainObject(request)) throw new TypeError("A pasted picture arrives as its bytes.");
+      return pastedImages.save(event.sender, request["bytes"], request["previous"]);
+    },
     [BRIDGE_CHANNELS.openExternal]: (_event, url) => {
       if (
         isPlainObject(url) &&

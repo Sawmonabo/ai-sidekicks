@@ -1,7 +1,7 @@
 import type { GitSettledPayload } from "@ai-sidekicks/contracts/git/local";
 
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
-import type { SystemMessageContent } from "./kinds.js";
+import type { SystemMessageContent } from "./content.js";
 
 /** Describe the recorded outcome even when the session has since moved to another branch. */
 export function gitSystemMessage(row: ProjectedTranscriptRow): SystemMessageContent {

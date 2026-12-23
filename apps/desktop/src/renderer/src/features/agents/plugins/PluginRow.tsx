@@ -5,7 +5,7 @@ import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import { carriedCounts, type ListedPlugin, type PluginChangeReply } from "./catalog.js";
+import { carriedCounts, type ListedPlugin, type PluginSubmission } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
 import { PluginPanel } from "./PluginPanel.js";
 import type { PluginChange } from "./PluginQuestion.js";
@@ -13,16 +13,16 @@ import type { PluginChange } from "./PluginQuestion.js";
 /** One plugin with its own details and in-place questions. Broken installations remain removable. */
 export function PluginRow({
   plugin,
+  revision,
   failure,
-  checking,
+  submission,
   onDismiss,
-  onSettled,
 }: {
   readonly plugin: ListedPlugin;
+  readonly revision: number;
   readonly failure: ExtendedRefusal | undefined;
-  readonly checking: boolean;
+  readonly submission: PluginSubmission;
   readonly onDismiss: () => void;
-  readonly onSettled: (reply: PluginChangeReply) => void;
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [change, setChange] = useState<PluginChange>();
@@ -33,6 +33,8 @@ export function PluginRow({
     setChange(undefined);
   }
   if (receipt && !plugin.installed) setReceipt(undefined);
+  const { checking, pending } = submission;
+  const disabled = checking || pending || change !== undefined;
   const counts = carriedCounts(plugin);
   const ask = (action: PluginChange): void => {
     if (failure) onDismiss();
@@ -72,7 +74,7 @@ export function PluginRow({
                 <button
                   type="button"
                   className="meridian-disclosure-trigger"
-                  disabled={checking || change !== undefined}
+                  disabled={disabled}
                   aria-label={`Options for ${plugin.displayName}`}
                   onClick={() => ask("options")}
                 >
@@ -82,7 +84,7 @@ export function PluginRow({
               <button
                 type="button"
                 className="meridian-disclosure-trigger"
-                disabled={checking || change !== undefined}
+                disabled={disabled}
                 aria-label={`Remove ${plugin.displayName}`}
                 onClick={() => ask("remove")}
               >
@@ -93,7 +95,7 @@ export function PluginRow({
             <button
               className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
               type="button"
-              disabled={checking || change !== undefined}
+              disabled={disabled}
               aria-label={`Install ${plugin.displayName}`}
               onClick={() => ask("install")}
             >
@@ -103,9 +105,8 @@ export function PluginRow({
         </div>
       </div>
       {plugin.loadError && <LoadError reason={plugin.loadError} />}
-      {failure && (
-        <PluginRefusal refusal={failure} onDismiss={checking || change ? undefined : onDismiss} />
-      )}
+      {failure && <PluginRefusal refusal={failure} onDismiss={disabled ? undefined : onDismiss} />}
+      {pending && !change && <span className="meridian-plugins__note">Applying changes…</span>}
       {checking && (
         <span className="meridian-plugins__note">
           Changes are paused until the installed plugins load.
@@ -121,22 +122,21 @@ export function PluginRow({
       )}
       {(expanded || change !== undefined) && (
         <PluginPanel
+          key={Number(plugin.installed)}
           plugin={plugin}
+          revision={revision}
           expanded={expanded}
           change={change}
-          checking={checking}
+          submission={submission}
           onCancel={() => {
             if (failure && !checking) onDismiss();
             setChange(undefined);
             disclosure.current?.focus();
           }}
-          onSettled={(reply) => {
-            if (reply.status === "served") {
-              setChange(undefined);
-              if (change === "options") setReceipt("Options saved");
-              disclosure.current?.focus();
-            }
-            onSettled(reply);
+          onSaved={() => {
+            setChange(undefined);
+            if (change === "options") setReceipt("Options saved");
+            disclosure.current?.focus();
           }}
         />
       )}

@@ -170,6 +170,7 @@ function Notices({
   readonly section: ProviderSection;
   readonly reply: DaemonReply<Rules | Paths> | undefined;
 }): ReactNode {
+  const bridge = usePlatformBridge();
   if (reply === undefined) return <span role="status">Reading {section.name} settings…</span>;
   if (reply.status === "refused") return <Failure refusal={reply.refusal} action="read settings" />;
   return reply.value.ignored.map((row) => {
@@ -180,7 +181,7 @@ function Notices({
         {placedPath(row.file ?? `its ${section.settingsFileWord}`, row.place)}
         {" · "}
         {providerSentences(row.message)}
-        {ref !== undefined && <OpenSettingsFile file={{ ref, line: undefined }} />}
+        {ref !== undefined && <OpenSettingsFile onOpen={() => bridge.native.openInEditor(ref)} />}
       </div>
     );
   });

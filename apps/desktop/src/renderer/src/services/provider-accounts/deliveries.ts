@@ -59,9 +59,8 @@ export class ProviderAccountDeliveries {
   readonly #sink: ProviderAccountDeliverySink;
   readonly #hold = new ProviderAccountNotificationHold();
   #hasReportedHighWaterDrop = false;
-  public readonly signIns = new Emitter<ProviderSignInCodeRequest | ProviderSignInCompletion>(
-    "provider sign-in",
-  );
+  public readonly signIns: Emitter<ProviderSignInCodeRequest | ProviderSignInCompletion> =
+    new Emitter("provider sign-in");
 
   public constructor(
     fold: ProviderAccountFold,

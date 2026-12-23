@@ -29,7 +29,7 @@ import { renderFeed } from "../feed/components/TranscriptFeed.test-support.js";
 import { prepareTranscriptRow } from "../rows/preparation.js";
 import { TranscriptRow, drawsTranscriptRowBody } from "../rows/TranscriptRow.js";
 import { openSessionStoreWithSystemMessage } from "../runs/groups.logs.test-support.js";
-import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
+import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import { withLaidOutViewport } from "../viewport/controller.test-support.js";
 import { reorderedQueueItemIds } from "./order.js";
 import { SentMessagePlacement, type PlacedLog, type PlacedQueue } from "./placement.js";

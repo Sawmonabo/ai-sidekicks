@@ -44,7 +44,7 @@ export class WindowStores {
   readonly #requests = new PaneOpenRequests();
   readonly #windows: OpenWindows;
   readonly #detach = new Map<WindowStore, () => void>();
-  #drag: { source: WindowStore; view: SessionView; floating?: string } | undefined;
+  #drag: DraggedView | undefined;
   readonly #closing = new Set<string>();
 
   public constructor(windows: OpenWindows) {
@@ -123,7 +123,7 @@ export class WindowStores {
   }
 
   /** One drag spans all the windows, but its session belongs to the source until release. */
-  public get drag() {
+  public get drag(): Readonly<DraggedView> | undefined {
     return this.#drag;
   }
 
@@ -287,9 +287,9 @@ export class WindowStores {
     const next = layout.focused + step;
     if (!isViewRoute(route) || !layout.views[next]) return;
     current.store.focusView(next);
-    current.openWindow.window.document
-      .querySelectorAll<HTMLElement>("[data-session-view]")
-      [next]?.focus({ preventScroll: true });
+    const views =
+      current.openWindow.window.document.querySelectorAll<HTMLElement>("[data-session-view]");
+    views[next]?.focus({ preventScroll: true });
   }
 
   /**
@@ -478,6 +478,12 @@ export class WindowStores {
       listener();
     }
   }
+}
+
+interface DraggedView {
+  readonly source: WindowStore;
+  readonly view: SessionView;
+  floating?: string;
 }
 
 /** One window's store and what stops hearing its route. */

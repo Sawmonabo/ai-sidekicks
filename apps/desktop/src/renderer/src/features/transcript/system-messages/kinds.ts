@@ -40,7 +40,6 @@ import {
   WORKTREE_REBUILT_LABEL,
   WSL_NOT_ANSWERING_LABEL,
 } from "@ai-sidekicks/contracts/transcript/search";
-import type { WorktreeId } from "@ai-sidekicks/contracts/worktree/lifecycle";
 import type { SessionSweptToCheckoutPayload } from "@ai-sidekicks/contracts/worktree/events";
 import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import {
@@ -53,10 +52,7 @@ import type {
   AgentTurnReroutedPayload,
   SessionContextCompactedPayload,
 } from "@ai-sidekicks/contracts/event/usage";
-import type {
-  ProviderPlaceRequest,
-  ProviderSection,
-} from "@ai-sidekicks/contracts/provider/settings";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type {
   AgentRunRecoveryStepsAddedPayload,
   ProcessExit,
@@ -79,9 +75,7 @@ import type {
   SessionGoalUpdatedPayload,
 } from "@ai-sidekicks/contracts/session/goal";
 import type { SessionCreatedPayload } from "@ai-sidekicks/contracts/session/events";
-import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/session/restore";
-import type { FilePathRef } from "#shared/preload-api.js";
 import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
 import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
@@ -99,12 +93,10 @@ import { providerNameOf, providerSectionOf } from "#renderer/store/providers/nam
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { blockedByHookLine } from "../queue/waiting-rows.js";
+import { SEND_FAILED_ROW_TYPE, type SystemMessageContent } from "./content.js";
 import { gitSystemMessage } from "./git.js";
 import { readRestoreResult } from "../restore-result-reading.js";
 import { settingsIgnoredWords, homeRelativePath, type SettingsFilePlaces } from "./settings.js";
-
-/** The row type the window assigns to a failed send, which has no event in the service log. */
-export const SEND_FAILED_ROW_TYPE = "send-failed";
 
 /** What the transcript knows about the agent whose conversation it shows. */
 export interface SystemMessageContext {
@@ -112,28 +104,6 @@ export interface SystemMessageContext {
   readonly interruptedTurns?: ReadonlyMap<string, number>;
   readonly providers: readonly ProviderSection[];
   readonly places: SettingsFilePlaces | undefined;
-}
-
-/** The words and actions of a single system message. */
-export interface SystemMessageContent {
-  readonly sweptFrom?: WorktreeId;
-  readonly label: string;
-  readonly command?: ProviderPlaceRequest;
-  readonly parent?: string;
-  readonly freshSessionId?: string;
-  readonly limit?:
-    | { readonly kind: "steps"; readonly event: AgentRunStepLimitReachedPayload }
-    | { readonly kind: "spend" | "tokens"; readonly sessionId: string };
-  readonly aside?: SessionSideQuestionAnsweredPayload & { readonly anchorCursor: EventCursor };
-  readonly commit?: {
-    readonly shortId: string;
-    readonly commitId: string;
-    readonly subject: string;
-  };
-  readonly detail?: string;
-  readonly lastLines?: string;
-  readonly summary?: string | undefined;
-  readonly file?: { readonly ref: FilePathRef; readonly line: number | undefined };
 }
 
 /** The types of system messages a transcript can show. */

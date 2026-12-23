@@ -7,10 +7,11 @@ import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { renderChordForPlatform } from "#renderer/lib/chord/format.js";
 
+type BoundChordReader = (commandId: string) => string | undefined;
+
 /** The current window's effective shortcuts, including deliberate unbindings. */
-export const BoundChordContext = createContext<((commandId: string) => string | undefined) | null>(
-  null,
-);
+export const BoundChordContext: React.Context<BoundChordReader | null> =
+  createContext<BoundChordReader | null>(null);
 
 /** Props for `ChordHint`. */
 export interface ChordHintProps {

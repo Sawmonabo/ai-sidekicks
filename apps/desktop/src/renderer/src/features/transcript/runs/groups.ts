@@ -29,7 +29,8 @@ import {
 import { toolRowHeadingOf } from "../rows/tool-heading.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { SystemMessageClassifier } from "../system-messages/classifier.js";
-import { SEND_FAILED_ROW_TYPE, type SystemMessageContext } from "../system-messages/kinds.js";
+import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
+import type { SystemMessageContext } from "../system-messages/kinds.js";
 import { PublishedKeyedList } from "../window/published-keyed-list.js";
 
 /** The session store's run entities by run id, whose facts each run group reads. */

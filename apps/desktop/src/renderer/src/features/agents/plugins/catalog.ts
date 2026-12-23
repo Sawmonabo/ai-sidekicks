@@ -10,6 +10,14 @@ import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 /** A successful removal has no row. A refused change still warrants a fresh installed list. */
 export type PluginChangeReply = DaemonReply<PluginSummary | undefined>;
 
+/** The catalog keeps a plugin busy even when a search hides its question. */
+export interface PluginSubmission {
+  readonly pending: boolean;
+  readonly checking: boolean;
+  /** True only when this press was admitted and the provider confirmed the change. */
+  readonly submit: (send: () => Promise<PluginChangeReply>) => Promise<boolean>;
+}
+
 /** A catalog entry or a plugin the terminal still has after it left the catalog. */
 export interface ListedPlugin extends PluginSummary {
   readonly section: PluginSection;

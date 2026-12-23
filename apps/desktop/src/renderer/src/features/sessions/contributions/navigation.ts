@@ -2,29 +2,42 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import type { CommandContribution } from "#renderer/registries/commands/contributions.js";
+import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { SESSIONS_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
+import type { Keybinding } from "#renderer/registries/commands/keybinding.js";
 
 type Navigation =
   | { readonly kind: "search" }
   | { readonly kind: "step"; readonly step: 1 | -1 }
   | { readonly kind: "open"; readonly index: number };
 
+interface NavigationCommand
+  extends
+    Required<Pick<CommandDefinition, "id" | "title" | "description">>,
+    Pick<Keybinding, "chord"> {
+  readonly request: Navigation;
+}
+
 /** One window takes each request, even while the sessions list is closed. */
-export const sessionNavigation = new Emitter<{ document: Document; request: Navigation }>(
-  "navigate sessions",
-);
+export const sessionNavigation: Emitter<{
+  readonly document: Document;
+  readonly request: Navigation;
+}> = new Emitter("navigate sessions");
 
 /** Numbered keys follow the order drawn by the list. */
-export const SESSION_POSITIONS = Array.from({ length: 9 }, (_, index) => ({
-  id: `session.open${String(index + 1)}`,
-  chord: `$mod+Digit${String(index + 1)}`,
-  title: `Open session ${String(index + 1)}`,
-  description: `Opens session ${String(index + 1)} in the sessions list.`,
-  request: { kind: "open", index } as const,
-}));
+export const SESSION_POSITIONS: readonly NavigationCommand[] = Array.from(
+  { length: 9 },
+  (_, index): NavigationCommand => ({
+    id: `session.open${String(index + 1)}`,
+    chord: `$mod+Digit${String(index + 1)}`,
+    title: `Open session ${String(index + 1)}`,
+    description: `Opens session ${String(index + 1)} in the sessions list.`,
+    request: { kind: "open", index },
+  }),
+);
 
 const mac = HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta";
-const navigation = [
+const navigation: readonly NavigationCommand[] = [
   {
     id: "session.searchList",
     title: "Search sessions",
@@ -47,7 +60,7 @@ const navigation = [
     request: { kind: "step", step: -1 },
   },
   ...SESSION_POSITIONS,
-] as const;
+];
 
 /** The shortcuts and their palette rows use the same request in the window that took the press. */
 export const SESSION_NAVIGATION_COMMANDS: CommandContribution = {

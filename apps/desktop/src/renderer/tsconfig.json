@@ -16,8 +16,8 @@
   // `tsc -b` composite-references walk.
   "extends": "../../../../tsconfig.base.json",
   "compilerOptions": {
-    "target": "es2023",
-    "lib": ["es2023", "dom", "dom.iterable"],
+    "target": "es2024",
+    "lib": ["es2024", "dom", "dom.iterable"],
     "types": [],
     "module": "esnext",
     "moduleResolution": "bundler",

@@ -62,7 +62,11 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   const open = useCallback(
     (link?: ChildRunLink) => {
       if (frameStore !== undefined) {
-        openAgentsPane(frameStore, sessionId, link);
+        openAgentsPane(
+          frameStore,
+          sessionId,
+          link === undefined ? undefined : { kind: "run", id: link.childRunId },
+        );
       } else {
         setSelectedId(link?.childRunId);
       }

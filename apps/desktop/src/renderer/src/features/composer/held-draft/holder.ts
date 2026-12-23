@@ -342,7 +342,7 @@ export class ComposerHeldDraft {
     if (handBack.append) {
       const existing = this.#draftStore.read(this.#draftKey)?.text ?? "";
       this.#draftStore.write(this.#draftKey, wordsAheadOf(existing, handBack.words));
-      return this.#saveAndWait();
+      return this.flush();
     }
     if (handBack.attachmentEdit) {
       const { previous, next } = handBack.attachmentEdit;

@@ -16,6 +16,7 @@ import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/sessi
 import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
+import type { EventEnvelope } from "@ai-sidekicks/contracts/event/envelope";
 import type { SessionEvent } from "@ai-sidekicks/contracts/event/session";
 import type {
   TranscriptReadRow,
@@ -219,14 +220,17 @@ export function emptyPartitions(): Record<EntityKind, Readonly<Record<string, St
  * current contract for its type.
  */
 export function payloadOf<Type extends SessionEvent["type"]>(
-  event: ProjectedSessionEvent,
+  event: EventWithPayload,
   type: Type,
 ): SessionEventPayload<Type> | undefined;
 // The store holds every payload as an open record, its type known only from `kind`, so the body
 // reads it untyped and the signature above names the contract's type.
-export function payloadOf(event: ProjectedSessionEvent, type: string): unknown {
-  return event.kind === type ? event.payload : undefined;
+export function payloadOf(event: EventWithPayload, type: string): unknown {
+  return ("kind" in event ? event.kind : event.type) === type ? event.payload : undefined;
 }
+type EventWithPayload =
+  | Pick<ProjectedSessionEvent, "kind" | "payload">
+  | Pick<EventEnvelope, "type" | "payload">;
 
 /** The wire's `available` arm, which carries a body's text as a string. */
 type AvailableRowContent = Extract<TranscriptRowContent, { readonly status: "available" }>;

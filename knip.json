@@ -43,9 +43,10 @@
       "entry": ["tools/*.mjs", "tools/__tests__/*.test.mjs"],
       "project": ["tools/**/*.mjs"],
       "includeEntryExports": true,
-      // lint-staged runs `rustfmt` on staged Rust files; the Rust toolchain `rust-toolchain.toml`
-      // pins supplies it through rustup, never a package dependency.
-      "ignoreBinaries": ["rustfmt"]
+      // Rustup supplies rustfmt for staged files and rustc for host detection. Workbench
+      // provides mbx to schedule builds. The Windows setup installs NASM for native libraries.
+      // Linux supplies GCC and binutils for locating and inspecting the musl runtime libraries.
+      "ignoreBinaries": ["rustfmt", "rustc", "mbx", "nasm.exe", "gcc", "readelf"]
     },
 
     "apps/desktop": {
@@ -146,10 +147,7 @@
       "ignoreIssues": { "src/generated/**": ["exports", "types"] },
       // A same-file consumer counts as a consumer: a schema, closed set or type that only its own
       // module's exported shapes reference is still part of the contract those shapes describe.
-      "ignoreExportsUsedInFile": true,
-      // The build links the workflow checks' module with `wasm-bindgen`, which Cargo's binary
-      // installer puts on the path at the release `Cargo.lock` names; no npm package ships it.
-      "ignoreBinaries": ["wasm-bindgen"]
+      "ignoreExportsUsedInFile": true
     },
     "crates/sidekicks-search/js": {},
     "crates/sidekicks-client-addon/js": {
@@ -159,8 +157,8 @@
       "entry": ["!index.js"]
     },
     "crates/sidekicks-control-plane/js": {
-      // Rust imports the verifier through wasm-bindgen and serves the browser script directly.
-      "entry": ["passkey.mjs", "sign-in/passkey.js"]
+      // The worker serves the browser script directly. Its verifier is a package export.
+      "entry": ["sign-in/passkey.js"]
     },
     "crates/sidekicks-daemon/js": {
       // Each top-level engine is discovered by bundle.mjs and embedded in the daemon.

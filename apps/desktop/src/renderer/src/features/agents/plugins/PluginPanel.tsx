@@ -6,26 +6,28 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import type { PluginChangeReply } from "./catalog.js";
+import type { PluginSubmission } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
 import { PluginDetails } from "./PluginDetails.js";
 import { PluginQuestion, type PluginChange } from "./PluginQuestion.js";
 
-/** Read details once for an opening and use its declared fields for the install question. */
+/** Refresh open questions with the catalog so the provider's current fields stay in use. */
 export function PluginPanel({
   plugin,
+  revision,
   expanded,
   change,
-  checking,
+  submission,
   onCancel,
-  onSettled,
+  onSaved,
 }: {
   readonly plugin: PluginSummary;
+  readonly revision: number;
   readonly expanded: boolean;
   readonly change: PluginChange | undefined;
-  readonly checking: boolean;
+  readonly submission: PluginSubmission;
   readonly onCancel: () => void;
-  readonly onSettled: (reply: PluginChangeReply) => void;
+  readonly onSaved: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
@@ -40,8 +42,8 @@ export function PluginPanel({
     [bridge, provider, id],
   );
   const needsDetails = expanded || change === "install";
-  const details = useDaemonRead(needsDetails ? read : undefined, Number(plugin.installed));
-  const settings = useDaemonRead(change === "options" ? readOptions : undefined);
+  const details = useDaemonRead(needsDetails ? read : undefined, revision);
+  const settings = useDaemonRead(change === "options" ? readOptions : undefined, revision);
   const fields = change === "install" ? details : change === "options" ? settings : undefined;
   const contents = details.reply?.status === "served" ? details.reply.value : undefined;
   return (
@@ -51,7 +53,7 @@ export function PluginPanel({
           key={change}
           plugin={plugin}
           change={change}
-          checking={checking}
+          submission={submission}
           options={
             fields
               ? fields.reply?.status === "served"
@@ -60,7 +62,7 @@ export function PluginPanel({
               : []
           }
           onCancel={onCancel}
-          onSettled={onSettled}
+          onSaved={onSaved}
         >
           {fields &&
             (fields.reply === undefined ? (

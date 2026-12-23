@@ -87,11 +87,18 @@ export async function settleScriptedReply(
   }
   // Only a write is recorded: a later read reflects writes, and recording every read would grow
   // the record for the life of the window.
-  if (daemonMethodBindingFor(call)?.mutating === true) {
+  const notices = reply.noticesFor?.(request, value) ?? [];
+  const completion = notices.find((notice) => notice.commitsWrite !== undefined);
+  const isWrite = daemonMethodBindingFor(call)?.mutating === true;
+  if (isWrite && completion === undefined) {
     engine.recordAnsweredRequest(call, request);
   }
-  for (const notice of reply.noticesFor?.(request, value) ?? []) {
-    pushScriptedNotice(engine, call, notice);
+  for (const notice of notices) {
+    const commit =
+      isWrite && notice === completion && notice.commitsWrite
+        ? () => engine.recordAnsweredRequest(call, request)
+        : undefined;
+    pushScriptedNotice(engine, call, notice, commit);
   }
   return { status: "resolved", value };
 }
@@ -149,7 +156,12 @@ export function requestStampReaderFor(call: string): RequestStampReader {
 }
 
 /** Schedule one notice a resolved answer pushes, its payload composed when it comes due. */
-function pushScriptedNotice(engine: ScenarioEngine, call: string, notice: ScenarioNotice): void {
+function pushScriptedNotice(
+  engine: ScenarioEngine,
+  call: string,
+  notice: ScenarioNotice,
+  commit: (() => void) | undefined,
+): void {
   const composeAtDelivery = (): DeliveredNotice | undefined => {
     const payload = notice.payloadAtDelivery(
       (...answeredCalls) => engine.answeredRequests(...answeredCalls),
@@ -158,6 +170,7 @@ function pushScriptedNotice(engine: ScenarioEngine, call: string, notice: Scenar
     if (payload === undefined) {
       return undefined;
     }
+    commit?.();
     return { stream: notice.stream, payload };
   };
   if (!engine.scheduleNotice(notice.afterMs, composeAtDelivery)) {

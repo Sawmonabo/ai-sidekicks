@@ -3,7 +3,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { HANDED_BACK_LABEL } from "../queue/placement.js";
-import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
+import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import type { ViewportRow } from "../viewport/snapshot.js";
 import { FilteredMap } from "../window/map-views.js";
 import type { TranscriptWindowModel } from "../window/transcript-window.js";

@@ -10,6 +10,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/kind";
 import { ActionButton } from "../../components/ActionButton.js";
 import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
+import { useRepositoryChoices } from "#renderer/services/daemon/hooks/useRepositoryChoices.js";
 import { EXPRESSION_FORMAT, type Inspection } from "./context.js";
 import { AgentField } from "./AgentField.js";
 import { CallbackToolField } from "./CallbackToolField.js";
@@ -200,14 +201,7 @@ function Parameter({
       );
     if (field.type === "project")
       return (
-        <RepositoryField
-          label={field.label}
-          bridge={inspection.location.sources.bridge}
-          value={text}
-          onChange={(next) => {
-            set(next === "" ? undefined : next);
-          }}
-        />
+        <RepositoryParameter label={field.label} inspection={inspection} value={text} set={set} />
       );
     if (field.type === "boolean")
       return (
@@ -356,5 +350,24 @@ function Parameter({
       {field.help !== undefined && <small>{field.help}</small>}
       {invalid !== undefined && <small role="alert">Enter valid JSON.</small>}
     </div>
+  );
+}
+
+function RepositoryParameter(props: {
+  readonly inspection: Inspection;
+  readonly label: string;
+  readonly value: string;
+  readonly set: (value: unknown) => void;
+}): React.JSX.Element {
+  const choices = useRepositoryChoices(props.inspection.location.sources.bridge);
+  return (
+    <RepositoryField
+      label={props.label}
+      choices={choices}
+      value={props.value}
+      onChange={(next) => {
+        props.set(next === "" ? undefined : next);
+      }}
+    />
   );
 }

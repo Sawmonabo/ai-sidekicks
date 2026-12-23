@@ -1,7 +1,4 @@
-import type {
-  ProviderAccount,
-  ProviderAccountId,
-} from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ReactNode } from "react";
 
 import { readCarriedLoginRemedy } from "#renderer/services/provider-accounts/refusal-details.js";
@@ -16,7 +13,7 @@ import type { AccountDefaultMove } from "../../hooks/useAccountDefaultMove.js";
 export function AccountDefaultControl(props: {
   readonly account: ProviderAccount;
   readonly move: AccountDefaultMove;
-  readonly onSetAsDefault: (accountId: ProviderAccountId) => void;
+  readonly onSetAsDefault: () => void;
 }): ReactNode {
   const { account, move, onSetAsDefault } = props;
   if (account.isDefault) {
@@ -29,13 +26,14 @@ export function AccountDefaultControl(props: {
         type="button"
         className="meridian-settings-page__action meridian-action-button"
         disabled={isThisAccount && move.kind === "moving"}
-        onClick={() => {
-          onSetAsDefault(account.accountId);
-        }}
+        onClick={onSetAsDefault}
       >
         Set as default
       </button>
-      <p className="meridian-settings-page__aside">Running sessions switch at their next turn</p>
+      <p className="meridian-settings-page__aside">
+        New sessions use this account. Running ones switch at the next model request after pending
+        tool calls finish.
+      </p>
       {isThisAccount && move.kind === "refused" ? (
         // No live role: the refusal announces itself through the app's announcer.
         <div className="meridian-settings-page__state meridian-settings-page__state--failed">

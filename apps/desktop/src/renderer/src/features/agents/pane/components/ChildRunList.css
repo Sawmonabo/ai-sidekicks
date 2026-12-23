@@ -53,7 +53,7 @@
   text-align: start;
 }
 
-.meridian-child-runs__row:hover {
+.meridian-child-runs__row[data-open-child]:hover {
   cursor: pointer;
   color: var(--meridian-text);
 }

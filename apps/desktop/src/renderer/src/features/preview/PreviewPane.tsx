@@ -12,7 +12,7 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
-import { usePreview } from "#renderer/hooks/usePreview.js";
+import { usePreview } from "#renderer/services/daemon/session/hooks/usePreview.js";
 import {
   callDaemon,
   type DaemonReply,

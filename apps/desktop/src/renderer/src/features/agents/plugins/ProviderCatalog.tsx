@@ -10,6 +10,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
@@ -79,8 +80,9 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       undefined,
       () => new Map(),
     );
-    const [failures, setFailures] = useState<
-      ReadonlyMap<string, { name: string; refusal: ExtendedRefusal }>
+    const submissions = useGenerationLatch();
+    const [attempts, setAttempts] = useState<
+      ReadonlyMap<string, { name: string; refusal?: ExtendedRefusal }>
     >(() => new Map());
     const rows = useMemo(
       () =>
@@ -100,17 +102,31 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     );
     const refreshInstalled = (): void => read.refresh("user-request");
     function dismiss(id: string): void {
-      setFailures((previous) => {
+      setAttempts((previous) => {
         if (!previous.has(id)) return previous;
         const next = new Map(previous);
         next.delete(id);
         return next;
       });
     }
+    async function submit(
+      plugin: ListedPlugin,
+      send: () => Promise<PluginChangeReply>,
+    ): Promise<boolean> {
+      const claim = submissions.claim(bridge, plugin.id);
+      if (!claim) return false;
+      setAttempts((previous) => new Map(previous).set(plugin.id, { name: plugin.displayName }));
+      try {
+        const result = await send();
+        return claim.settle(() => settle(plugin, result)) && result.status === "served";
+      } finally {
+        claim.release();
+      }
+    }
     function settle(plugin: ListedPlugin, result: PluginChangeReply): void {
       // The provider may already have changed the terminal before an account refresh failed.
       if (result.status === "refused") {
-        setFailures((previous) =>
+        setAttempts((previous) =>
           new Map(previous).set(plugin.id, { name: plugin.displayName, refusal: result.refusal }),
         );
       } else {
@@ -161,8 +177,8 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
             }}
           />
         )}
-        {Array.from(failures, ([id, failure]) =>
-          matches.some((plugin) => plugin.id === id) ? null : (
+        {Array.from(attempts, ([id, failure]) =>
+          !failure.refusal || matches.some((plugin) => plugin.id === id) ? null : (
             <div className="meridian-plugins__actions" key={id}>
               <strong>{failure.name}</strong>
               <PluginRefusal
@@ -188,16 +204,23 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
               <div key={section}>
                 {label && <h3>{label}</h3>}
                 <ul className="meridian-plugins__rows">
-                  {plugins.map((plugin) => (
-                    <PluginRow
-                      key={structuralKey([plugin.id, String(plugin.accountScoped)])}
-                      plugin={plugin}
-                      failure={failures.get(plugin.id)?.refusal}
-                      checking={failures.has(plugin.id) && state.kind !== "loaded"}
-                      onDismiss={() => dismiss(plugin.id)}
-                      onSettled={(result) => settle(plugin, result)}
-                    />
-                  ))}
+                  {plugins.map((plugin) => {
+                    const attempt = attempts.get(plugin.id);
+                    return (
+                      <PluginRow
+                        key={structuralKey([plugin.id, String(plugin.accountScoped)])}
+                        plugin={plugin}
+                        revision={revision}
+                        failure={attempt?.refusal}
+                        submission={{
+                          pending: attempt !== undefined && !attempt.refusal,
+                          checking: attempt?.refusal !== undefined && state.kind !== "loaded",
+                          submit: (send) => submit(plugin, send),
+                        }}
+                        onDismiss={() => dismiss(plugin.id)}
+                      />
+                    );
+                  })}
                 </ul>
               </div>
             );

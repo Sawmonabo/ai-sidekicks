@@ -30,21 +30,22 @@ export function enablePictureZoom(box: HTMLDivElement | null): () => void {
     scale = next;
   };
 
+  const isCovering = (): boolean => box.dataset["covering"] === "true";
   const wheel = (event: WheelEvent): void => {
     if (!event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
     event.stopPropagation();
-    if (box.dataset.covering === "true") return;
+    if (isCovering()) return;
     const center = relativeToBox(event);
     move(center, center, Math.exp(-event.deltaY / 200));
   };
   const start = (event: PointerEvent): void => {
-    if (box.dataset.covering === "true" || event.button !== 0 || pointers.size >= 2) return;
+    if (isCovering() || event.button !== 0 || pointers.size >= 2) return;
     box.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, relativeToBox(event));
   };
   const drag = (event: PointerEvent): void => {
-    if (box.dataset.covering === "true" || !pointers.has(event.pointerId)) return;
+    if (isCovering() || !pointers.has(event.pointerId)) return;
     const previous = gesture(pointers);
     pointers.set(event.pointerId, relativeToBox(event));
     const current = gesture(pointers);
@@ -59,7 +60,7 @@ export function enablePictureZoom(box: HTMLDivElement | null): () => void {
     pointers.delete(event.pointerId);
   };
   const reset = (): void => {
-    if (box.dataset.covering === "true") return;
+    if (isCovering()) return;
     scale = 1;
     offset = { x: 0, y: 0 };
     image.style.removeProperty("transform");

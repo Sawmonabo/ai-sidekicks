@@ -1,0 +1,34 @@
+import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
+import type {
+  AgentRunStepLimitReachedPayload,
+  SessionSideQuestionAnsweredPayload,
+} from "@ai-sidekicks/contracts/session/controls/events";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
+import type { WorktreeId } from "@ai-sidekicks/contracts/worktree/lifecycle";
+
+import type { FilePathRef } from "#shared/preload-api.js";
+
+/** The row type the window assigns to a failed send, which has no event in the service log. */
+export const SEND_FAILED_ROW_TYPE = "send-failed";
+
+/** The words and actions of a single system message. */
+export interface SystemMessageContent {
+  readonly sweptFrom?: WorktreeId;
+  readonly label: string;
+  readonly command?: ProviderPlaceRequest;
+  readonly parent?: string;
+  readonly freshSessionId?: string;
+  readonly limit?:
+    | { readonly kind: "steps"; readonly event: AgentRunStepLimitReachedPayload }
+    | { readonly kind: "spend" | "tokens"; readonly sessionId: string };
+  readonly aside?: SessionSideQuestionAnsweredPayload & { readonly anchorCursor: EventCursor };
+  readonly commit?: {
+    readonly shortId: string;
+    readonly commitId: string;
+    readonly subject: string;
+  };
+  readonly detail?: string;
+  readonly lastLines?: string;
+  readonly summary?: string | undefined;
+  readonly file?: { readonly ref: FilePathRef; readonly line: number | undefined };
+}

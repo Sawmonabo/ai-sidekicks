@@ -60,6 +60,12 @@ import type {
   MainProcessState,
 } from "./daemon/status-topic.js";
 import type { WindowDiagnosticReport } from "./app-diagnostic/report.js";
+import type {
+  BrowserPlacementBridge,
+  PreviewChord,
+  PreviewConditions,
+  PreviewPlacement,
+} from "./preview.js";
 import type { WindowDefaultSizes, WindowSize } from "./window/size.js";
 
 /** Handle returned by every subscription. Idempotent: a second call does nothing. */
@@ -567,6 +573,11 @@ export interface DaemonPreload extends ServiceControls {
   subscribeStatus(handler: (state: MainProcessState) => void): Unsubscribe;
 }
 
+interface BrowserBridge extends BrowserPlacementBridge {
+  onConditions(listener: (reading: PreviewPlacement & PreviewConditions) => void): Unsubscribe;
+  onChord(listener: (chord: PreviewChord) => void): Unsubscribe;
+}
+
 /**
  * The one object the preload exposes on `window.desktopBridge`: the daemon's members, the OS calls
  * main makes for the renderer, the updater, the machine settings, the keyboard map, and build
@@ -574,7 +585,7 @@ export interface DaemonPreload extends ServiceControls {
  * renderer says what failed in its own words.
  */
 export interface PreloadApi {
-  readonly browser: import("./preview.js").BrowserBridge;
+  readonly browser: BrowserBridge;
   readonly daemon: DaemonPreload;
 
   readonly native: {

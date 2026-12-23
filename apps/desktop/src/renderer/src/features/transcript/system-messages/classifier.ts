@@ -1,8 +1,7 @@
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
+import { SEND_FAILED_ROW_TYPE, type SystemMessageContent } from "./content.js";
 import {
-  SEND_FAILED_ROW_TYPE,
   SYSTEM_MESSAGE_BINDINGS,
-  type SystemMessageContent,
   type SystemMessageContext,
   type SystemMessageKind,
 } from "./kinds.js";

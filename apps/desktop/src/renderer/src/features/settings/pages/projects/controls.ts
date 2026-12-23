@@ -1,7 +1,9 @@
 import type { SettingsControl } from "../../types.js";
 
 /** The findable rows above the projects attached to this computer. */
-export const PROJECT_CONTROLS = {
+export const PROJECT_CONTROLS: Readonly<
+  Record<"clone" | "environment" | "branch" | "projects", SettingsControl>
+> = {
   clone: {
     id: "clone-folder",
     label: "Clone new repositories into",
@@ -22,4 +24,4 @@ export const PROJECT_CONTROLS = {
       "{session} is the session's short id and is optional.",
   },
   projects: { id: "projects", label: "Projects on this computer" },
-} as const satisfies Record<string, SettingsControl>;
+};

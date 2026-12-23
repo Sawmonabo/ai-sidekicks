@@ -70,9 +70,3 @@ export interface PreviewConditions {
   readonly size?: { readonly width: number; readonly height: number };
   readonly offline: boolean;
 }
-
-/** The window side also hears application keys that reached the native page. */
-export interface BrowserBridge extends BrowserPlacementBridge {
-  onConditions(listener: (reading: PreviewPlacement & PreviewConditions) => void): () => void;
-  onChord(listener: (chord: PreviewChord) => void): () => void;
-}

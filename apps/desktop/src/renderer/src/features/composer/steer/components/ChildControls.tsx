@@ -165,6 +165,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           sessionStore={sessionStore}
           clock={clock}
           childHandle={child.childHandle}
+          onSteerQueued={props.onSteerQueued}
           agent={child.kind === "run" ? { id: child.agentId, bridge } : undefined}
           agentName={child.head.agentName}
           dispatcher={dispatcher}

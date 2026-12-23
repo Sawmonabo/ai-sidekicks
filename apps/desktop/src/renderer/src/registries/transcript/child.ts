@@ -1,3 +1,4 @@
+import { createContext } from "react";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";
@@ -20,6 +21,9 @@ export interface ChildDispatchProps {
 
 type DispatchRenderer = (props: ChildDispatchProps) => React.ReactNode;
 
+/** Read-only conversations keep their dispatches when the session has no pane layout. */
+export const ChildNavigationContext: React.Context<boolean> = createContext(true);
+
 /** The same child rows as the pane, grouped under their dispatch in the transcript. */
 export const childDispatches: SingleEntryRegistry<DispatchRenderer> = new SingleEntryRegistry(
   "child dispatches",
@@ -32,6 +36,8 @@ export interface ChildConversationProps {
   readonly child: ChildRunLink;
   readonly isFocused: boolean;
   readonly sessionStore: SessionStore;
+  /** A steer was accepted onto this child's queue. */
+  readonly onSteerQueued?: (() => void) | undefined;
   readonly messageAnchorCursor?: string | undefined;
   readonly readChildPage?: (afterCursor: EventCursor) => void;
 }

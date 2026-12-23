@@ -64,7 +64,11 @@ class DispatchBranches {
 const BRANCHES = new HeldValueKey<DispatchBranches>();
 
 /** Keep nested folds on the session when a dispatch scrolls out of the drawn window. */
-export function useDispatchBranches({ foldStore, links, childRunIds }: ChildDispatchProps) {
+export function useDispatchBranches({ foldStore, links, childRunIds }: ChildDispatchProps): {
+  readonly tree: readonly ChildRunTreeRow[];
+  readonly folded: ReadonlySet<string>;
+  readonly toggle: DispatchBranches["toggle"];
+} {
   const branches = foldStore.heldValues.valueOf(BRANCHES, () => new DispatchBranches());
   const folded = useSyncExternalStore(branches.subscribe, branches.snapshot);
   const tree = useMemo(() => branches.rowsOf(links, childRunIds), [branches, links, childRunIds]);

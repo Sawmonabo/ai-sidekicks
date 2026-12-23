@@ -8,6 +8,13 @@ import type { Nodes, Parents, RootContent, Text } from "mdast";
 
 import type { Point } from "./position.js";
 
+declare module "mdast" {
+  interface ListItemData {
+    /** The source marker when an ordered list skips or repeats a number. */
+    readonly markerNumber?: number;
+  }
+}
+
 /**
  * `tree` with every strikethrough a single tilde opened, and every literal autolink GFM does not
  * allow, made the text it was parsed from, and each `dollarStandIn` a dollar. `parsedText` is the
@@ -88,7 +95,7 @@ function restoreChildren(parent: Parents, parsedText: string): void {
       const marker = /^([0-9]+)[.)]/u.exec(parsedText.slice(start, start + 10));
       if (marker === null) continue;
       const value = Number(marker[1]);
-      if (value !== next) item.data = { ...item.data, hProperties: { value } };
+      if (value !== next) item.data = { ...item.data, markerNumber: value };
       next = value + 1;
     }
   }

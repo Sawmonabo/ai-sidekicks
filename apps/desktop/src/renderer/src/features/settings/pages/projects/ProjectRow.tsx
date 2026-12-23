@@ -1,5 +1,5 @@
 import { Collapsible } from "@base-ui/react/collapsible";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 
 import type { MachineSettings } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
@@ -15,8 +15,9 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { ProjectRemoval } from "../../components/ProjectRemoval.js";
+import { Rename } from "../../components/Rename.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
-import { useProjectEdit } from "../../hooks/useProjectEdit.js";
+import { useRowEdit } from "../../hooks/useRowEdit.js";
 import { branchRefusalDetail, PatternField } from "./BranchNames.js";
 import { EnvironmentRows } from "./EnvironmentRows.js";
 import { WorktreeSetup } from "./WorktreeSetup.js";
@@ -25,7 +26,7 @@ import { WorktreeSetup } from "./WorktreeSetup.js";
 export function ProjectRow(props: ProjectRowProps): ReactNode {
   const { project, bridge, settings, sessionDirectory, editor } = props;
   const { name, place, projectId, repoMountId, sessionCount } = project;
-  const archive = useProjectEdit();
+  const archive = useRowEdit();
   const isArchived = project.state === "archived";
   const folder = placedPath(project.folderPath, place);
   const sessions = `${formatCount(sessionCount)} ${sessionCount === 1 ? "session" : "sessions"}`;
@@ -97,7 +98,12 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
           <WorktreeSetup bridge={bridge} project={project} />
           {settings === undefined ? null : <Overrides {...props} settings={settings} />}
           <div className="meridian-settings-projects__line">
-            <Rename bridge={bridge} project={project} />
+            <Rename
+              name={name}
+              label="Project name"
+              canSubmit={(draft) => draft.trim() !== ""}
+              rename={(name) => callDaemon(bridge, "project.rename", { projectId, name })}
+            />
             {repoMountId === null || settings === undefined || editor === undefined ? null : (
               <OpenInEditor
                 bridge={bridge}
@@ -132,8 +138,8 @@ interface ProjectRowProps {
 function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings }): ReactNode {
   const { project, bridge, settings, projects } = props;
   const { projectId, branchPattern } = project;
-  const environment = useProjectEdit();
-  const branch = useProjectEdit();
+  const environment = useRowEdit();
+  const branch = useRowEdit();
   const id = useId();
   return (
     <>
@@ -189,69 +195,6 @@ function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings
   );
 }
 
-function Rename({ bridge, project }: Pick<ProjectRowProps, "bridge" | "project">): ReactNode {
-  const [name, setName] = useState<string>();
-  const { submit, pending, refusal, clear } = useProjectEdit();
-  const field = useRef<HTMLInputElement>(null);
-  const editing = name !== undefined;
-  useEffect(() => {
-    if (editing) field.current?.select();
-  }, [editing]);
-  const cancel = (): void => {
-    if (pending) return;
-    clear();
-    setName(undefined);
-  };
-  if (name === undefined) {
-    return (
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        onClick={() => setName(project.name)}
-      >
-        Rename
-      </button>
-    );
-  }
-  return (
-    <form
-      className="meridian-settings-projects__line"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          event.preventDefault();
-          cancel();
-        }
-      }}
-      onSubmit={(event) => {
-        event.preventDefault();
-        submit(
-          () => callDaemon(bridge, "project.rename", { projectId: project.projectId, name }),
-          () => setName(undefined),
-        );
-      }}
-    >
-      <input
-        ref={field}
-        className="meridian-form__input"
-        aria-label="Project name"
-        value={name}
-        disabled={pending}
-        onChange={(event) => setName(event.currentTarget.value)}
-      />
-      <button type="button" className="meridian-clickable-word" disabled={pending} onClick={cancel}>
-        Cancel
-      </button>
-      <button type="submit" className="meridian-clickable-word" disabled={pending || !name.trim()}>
-        Rename
-      </button>
-      {refusal === undefined ? null : (
-        <InlineRefusal code={refusal.code} detail={refusal.detail} attempt={refusal} />
-      )}
-    </form>
-  );
-}
-
 function OpenInEditor(props: {
   readonly bridge: PlatformBridge;
   readonly repoMountId: RepoMountId;
@@ -259,7 +202,7 @@ function OpenInEditor(props: {
   readonly editor: string;
 }): ReactNode {
   const { bridge, repoMountId, folder, editor } = props;
-  const { submit, pending, refusal } = useProjectEdit();
+  const { submit, pending, refusal } = useRowEdit();
   const [receipt, setReceipt] = useState<string>();
   const open = async (): Promise<DaemonReply<void>> => {
     const reply = await callDaemon(bridge, "repoMount.read", { repoMountId });

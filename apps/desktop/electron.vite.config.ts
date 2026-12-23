@@ -145,6 +145,7 @@ const WORKER_BUNDLE_NAMES: Readonly<Record<string, string>> = {
   [MARKDOWN_WORKER_ENTRY]: MARKDOWN_WORKER_BUNDLE_NAME,
   [DIAGRAM_WORKER_ENTRY]: DIAGRAM_WORKER_BUNDLE_NAME,
   "components/Markdown/diagram/png/entry.ts": "png-worker",
+  "features/repos/diff/components/StoredFile/comparison.ts": "file-comparison-worker",
   "features/repos/diff/intraline/worker/script.ts": "alignment-worker",
   [PARSER_THREAD_WORKER_ENTRY]: "markdown-parser-thread-worker",
 };

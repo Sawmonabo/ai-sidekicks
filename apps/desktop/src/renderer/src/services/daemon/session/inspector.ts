@@ -17,7 +17,7 @@ export type InspectorSection = "memory" | "hooks" | "rules";
 export type InspectorDestination = InspectorSection | "usage" | "context" | "status";
 
 class InspectorRequests {
-  readonly opened = new Emitter<InspectorDestination>("inspector section");
+  readonly opened: Emitter<InspectorDestination> = new Emitter("inspector section");
   readonly changed: Emitter<void> = new Emitter<void>("auto memory");
   pending: InspectorDestination | undefined;
 

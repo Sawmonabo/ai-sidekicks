@@ -14,7 +14,7 @@ import type { AccountMark } from "../AccountCycle.js";
 export function useAccountCycle(
   context: Pick<ScreenContext, "bridge" | "frameStore" | "sessionStoreRegistry" | "route">,
   owner: Window,
-) {
+): AccountCycleControls {
   const { frameStore, bridge, sessionStoreRegistry, route } = context;
   const providers = useContext(ProviderSectionsContext)?.state;
   const gesture = useRef<Gesture | undefined>(undefined);
@@ -108,6 +108,11 @@ export function useAccountCycle(
   }
 
   return { mark, press };
+}
+
+interface AccountCycleControls {
+  readonly mark: AccountMark | undefined;
+  readonly press: (event: KeyboardEvent) => boolean;
 }
 
 interface Gesture {

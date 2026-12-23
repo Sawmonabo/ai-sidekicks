@@ -1,4 +1,7 @@
-import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import type {
+  AgentDefinitionListEntry,
+  AgentListedProviderBinding,
+} from "@ai-sidekicks/contracts/agent/definition";
 import type {
   WorkflowDraftDocument,
   WorkflowNodeId,
@@ -16,13 +19,21 @@ export function agentChoice(
   agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined,
   field: WorkflowLeafParamSpec,
   params: Params,
-) {
+): {
+  selected: AgentDefinitionListEntry | undefined;
+  binding: Params;
+  general: boolean;
+  providerName: string | undefined;
+  saved: AgentListedProviderBinding | undefined;
+  issue: string | undefined;
+} {
   const value = params[field.id];
   const selected = typeof value === "string" ? agents?.get(value) : undefined;
   const binding = (params["binding"] ?? {}) as Params;
   const general = field.required !== true && value === undefined && params["binding"] !== undefined;
   const defaults = selected?.bindings.default;
-  const providerName = binding["providerName"] ?? defaults?.providerName;
+  const provider = binding["providerName"] ?? defaults?.providerName;
+  const providerName = typeof provider === "string" ? provider : undefined;
   const saved =
     providerName === undefined
       ? undefined

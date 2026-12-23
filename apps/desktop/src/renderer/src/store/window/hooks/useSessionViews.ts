@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { type Context, createContext, useContext } from "react";
 import type { ViewRoute } from "../layout/views.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
@@ -26,7 +26,7 @@ export interface SessionViewActions {
 }
 
 /** A single screen without window management, such as an isolated pane. */
-export const SessionViewsContext = createContext<SessionViewActions>({
+export const SessionViewsContext: Context<SessionViewActions> = createContext<SessionViewActions>({
   isFocused: true,
   isCommandTarget: true,
   canCloseView: false,

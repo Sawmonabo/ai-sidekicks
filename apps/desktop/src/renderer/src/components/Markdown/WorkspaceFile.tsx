@@ -10,7 +10,9 @@ export interface WorkspaceFileLinks {
 }
 
 /** Only conversation panes supply a workspace. */
-export const WorkspaceFiles = createContext<WorkspaceFileLinks | undefined>(undefined);
+export const WorkspaceFiles: React.Context<WorkspaceFileLinks | undefined> = createContext<
+  WorkspaceFileLinks | undefined
+>(undefined);
 
 /** Keep the label verbatim while the workspace answers or if the candidate is not a file. */
 export function WorkspaceFile(props: {

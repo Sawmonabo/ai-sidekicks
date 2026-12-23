@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef } from "react";
 import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
@@ -179,6 +179,15 @@ export function SkillLibrary(props: {
   );
 }
 
+interface AvailabilityEdit {
+  readonly availability: SkillListEntry["availability"];
+  readonly isPending: boolean;
+  readonly failure?: {
+    readonly detail: string;
+    readonly choice: SkillProviderAvailability;
+  };
+}
+
 function SkillRow({
   skill,
   origin,
@@ -189,16 +198,13 @@ function SkillRow({
   readonly onOpen: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
-  const { value: availability, publish } = useSubjectScopedState(
-    skill,
-    undefined,
-    () => skill.availability,
-  );
-  const [isPending, setPending] = useState(false);
-  const [failure, setFailure] = useState<{
-    readonly detail: string;
-    readonly choice: SkillProviderAvailability;
-  }>();
+  const {
+    value: { availability, isPending, failure },
+    publish,
+  } = useSubjectScopedState<AvailabilityEdit>(skill, undefined, () => ({
+    availability: skill.availability,
+    isPending: false,
+  }));
   const canRetry =
     failure !== undefined &&
     skill.origin !== "plugin" &&
@@ -209,15 +215,16 @@ function SkillRow({
     );
   async function toggle(choice: SkillProviderAvailability): Promise<void> {
     if (isPending || skill.origin === "plugin") return;
-    setPending(true);
-    setFailure(undefined);
+    publish({ availability, isPending: true });
     const reply = await callDaemon(bridge, "skill.availability.update", {
       skillId: skill.skillId,
       ...choice,
     });
-    setPending(false);
-    if (reply.status === "refused") setFailure({ detail: reply.refusal.detail, choice });
-    else publish(reply.value.availability);
+    publish(
+      reply.status === "refused"
+        ? { availability, isPending: false, failure: { detail: reply.refusal.detail, choice } }
+        : { availability: reply.value.availability, isPending: false },
+    );
   }
   return (
     <li className="meridian-skills-row">

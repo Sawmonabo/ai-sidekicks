@@ -126,6 +126,11 @@ export type ScenarioNotice = {
     readonly stream: Stream;
     /** Scenario time after the reply settles; zero pushes it at once. */
     readonly afterMs: number;
+    /**
+     * For a write that starts an attempt, only the completion notice decides whether to apply
+     * the request. Without such a notice a write takes effect when its reply settles.
+     */
+    readonly commitsWrite?: boolean;
     /** The frame to push, or `undefined` when a write since the reply means there is none. */
     readonly payloadAtDelivery: (
       answeredRequestsFor: AnsweredRequests,

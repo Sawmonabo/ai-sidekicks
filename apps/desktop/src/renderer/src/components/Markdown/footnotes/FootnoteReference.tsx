@@ -1,12 +1,13 @@
 import { createContext, useContext } from "react";
 
+interface FootnoteLinks {
+  readonly numbers: ReadonlyMap<string, number>;
+  readonly reveal: (number: number) => void;
+}
+
 /** The ordered notes of one message and the reader's way to reach one. */
-export const FootnoteNavigation = createContext<
-  | {
-      readonly numbers: ReadonlyMap<string, number>;
-      readonly reveal: (number: number) => void;
-    }
-  | undefined
+export const FootnoteNavigation: React.Context<FootnoteLinks | undefined> = createContext<
+  FootnoteLinks | undefined
 >(undefined);
 
 /** What one footnote marker shows and whether its definition has arrived. */

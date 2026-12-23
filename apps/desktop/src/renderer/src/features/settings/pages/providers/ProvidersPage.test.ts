@@ -27,7 +27,7 @@ import {
   accountPlaneCalls,
   PROVIDER_SIGN_IN_ATTEMPT,
 } from "./account-plane-bridge.test-support.js";
-import type { ReadAccountList } from "./ProvidersPage.js";
+import type { ReadAccountList } from "./account-readout.js";
 
 afterEach(() => {
   cleanup();

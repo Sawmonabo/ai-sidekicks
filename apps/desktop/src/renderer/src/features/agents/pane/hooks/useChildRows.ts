@@ -8,7 +8,10 @@ export function useChildRows(
   bridge: PlatformBridge,
   sessionId: string,
   tree: readonly ChildRunTreeRow[],
-) {
+): {
+  readonly rows: readonly ChildRunTreeRow[];
+  readonly markOf: ReturnType<typeof useChildMarks>;
+} {
   const children = useMemo(() => tree.map((row) => row.link), [tree]);
   const markOf = useChildMarks(bridge, sessionId, children);
   const rows = useMemo(

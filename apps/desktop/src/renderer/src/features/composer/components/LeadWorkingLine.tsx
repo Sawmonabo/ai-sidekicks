@@ -135,7 +135,9 @@ export function LeadWorkingLine(
         <div className="meridian-working-line__update">
           {providerNameOf(sections, update.provider)} updated ·{" "}
           <WireFigure value={update.fromVersion} /> → <WireFigure value={update.toVersion} /> ·{" "}
-          <ReleaseNotesButton address={update.releaseNotesAddress} />
+          <ReleaseNotesButton
+            onOpen={() => bridge.native.openExternal(update.releaseNotesAddress)}
+          />
         </div>
       )}
       <WorkingLine

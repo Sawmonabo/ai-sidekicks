@@ -1,5 +1,5 @@
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import type { SystemMessageContent } from "../kinds.js";
+import type { SystemMessageContent } from "../content.js";
 
 /** Display Git's abbreviation and copy the full object name. */
 export function GitCommitReference({

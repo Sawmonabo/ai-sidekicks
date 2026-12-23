@@ -15,7 +15,9 @@ interface ComposerLead {
 }
 
 /** One live reading for the composer and its pending actions. */
-export const ComposerLeadContext = createContext<ComposerLead | undefined>(undefined);
+export const ComposerLeadContext: React.Context<ComposerLead | undefined> = createContext<
+  ComposerLead | undefined
+>(undefined);
 
 /** Read the active session's controls and the provider binding they describe. */
 export function useComposerLead(): ComposerLead {

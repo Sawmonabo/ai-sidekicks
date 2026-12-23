@@ -6,6 +6,12 @@ import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import type { SettingsControl } from "../../types.js";
 import { voiceControlId } from "#renderer/routing/readers.js";
 
+type YoloApproval = Exclude<keyof CommandApprovalSettings, "git" | "sharedShell">;
+
+interface ApprovalSwitch<Member extends string> extends SettingsControl {
+  readonly member: Member;
+}
+
 /** The provider settings that can be reached from an active conversation. */
 export const VOICE_CONTROLS: Readonly<Record<VoiceKind, SettingsControl>> = {
   dictation: { id: voiceControlId("dictation"), label: "Dictation language" },
@@ -13,48 +19,46 @@ export const VOICE_CONTROLS: Readonly<Record<VoiceKind, SettingsControl>> = {
 };
 
 /** The controls apply to every provider on this machine. */
-export const COMMAND_APPROVALS = {
+export const COMMAND_APPROVALS: SettingsControl = {
   id: "command-approvals",
   label: "Command approvals",
   hint: "Choose which Git and shared terminal commands need approval.",
-} satisfies SettingsControl;
+};
 
 /** How sidekicks can use terminals shared with the person. */
-export const SHARED_SHELL_CONTROL = {
+export const SHARED_SHELL_CONTROL: SettingsControl = {
   id: "shared-terminals",
   heading: COMMAND_APPROVALS.label,
   label: "Shared terminals for sidekicks",
   hint: "Sandboxed runs stay inside the sandbox without prompts.",
-} satisfies SettingsControl;
+};
 
 /** The section heading shared by the switches and their search results. */
 export const YOLO_APPROVAL_HEADING = "YOLO approvals";
 
 /** Extra confirmations for commands the app runs at YOLO. */
-export const YOLO_APPROVAL_CONTROLS = approvalSwitches<
-  Exclude<keyof CommandApprovalSettings, "git" | "sharedShell">
->(YOLO_APPROVAL_HEADING, {
-  yoloConfirmRemovals: {
-    label: "Ask before deleting files",
-    hint: "Covers direct removal commands such as rm and find -delete in shared terminals.",
-  },
-  yoloConfirmUnknown: {
-    label: "Ask about unknown commands",
-    hint: "Covers shared terminal commands the app can't fully read or identify.",
-  },
-  yoloConfirmGit: {
-    label: "Ask about selected Git commands",
-    hint: "Covers shared terminals and workflow commands at YOLO.",
-  },
-});
+export const YOLO_APPROVAL_CONTROLS: readonly ApprovalSwitch<YoloApproval>[] =
+  approvalSwitches<YoloApproval>(YOLO_APPROVAL_HEADING, {
+    yoloConfirmRemovals: {
+      label: "Ask before deleting files",
+      hint: "Covers direct removal commands such as rm and find -delete in shared terminals.",
+    },
+    yoloConfirmUnknown: {
+      label: "Ask about unknown commands",
+      hint: "Covers shared terminal commands the app can't fully read or identify.",
+    },
+    yoloConfirmGit: {
+      label: "Ask about selected Git commands",
+      hint: "Covers shared terminals and workflow commands at YOLO.",
+    },
+  });
 
 /** The heading for the Git operations that can require one-time approval. */
 export const GIT_APPROVAL_HEADING = "One-time Git approvals";
 
 /** A switch per operation, in the same order on the page and in search. */
-export const GIT_APPROVAL_CONTROLS = approvalSwitches<keyof GitApprovalSettings>(
-  GIT_APPROVAL_HEADING,
-  {
+export const GIT_APPROVAL_CONTROLS: readonly ApprovalSwitch<keyof GitApprovalSettings>[] =
+  approvalSwitches<keyof GitApprovalSettings>(GIT_APPROVAL_HEADING, {
     push: {
       label: "Ask before force pushes or remote deletions",
       hint: "git push --force, --force-with-lease or --delete",
@@ -115,20 +119,19 @@ export const GIT_APPROVAL_CONTROLS = approvalSwitches<keyof GitApprovalSettings>
       label: "Ask before amending the last commit",
       hint: "git commit --amend",
     },
-  },
-);
+  });
 
 /** Restores only the command approval preferences. */
-export const RESET_APPROVALS = {
+export const RESET_APPROVALS: SettingsControl = {
   id: "reset-command-approvals",
   heading: COMMAND_APPROVALS.label,
   label: "Reset command approvals to defaults",
-} satisfies SettingsControl;
+};
 
 function approvalSwitches<Member extends string>(
   heading: string,
   words: Readonly<Record<Member, { label: string; hint: string }>>,
-) {
+): readonly ApprovalSwitch<Member>[] {
   return (Object.keys(words) as Member[]).map((member) => ({
     id: `approval-${member}`,
     heading,

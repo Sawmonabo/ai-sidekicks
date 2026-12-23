@@ -1,7 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
 /** Measure the visible line so a short message has no disclosure unless a resize clips it. */
-export function useClippedSubject(subject: string, measureSubject: boolean) {
+export function useClippedSubject(
+  subject: string,
+  measureSubject: boolean,
+): {
+  readonly subjectLine: React.RefObject<HTMLSpanElement | null>;
+  readonly clipped: boolean;
+} {
   const subjectLine = useRef<HTMLSpanElement>(null);
   const [clipped, setClipped] = useState(false);
   useLayoutEffect(() => {

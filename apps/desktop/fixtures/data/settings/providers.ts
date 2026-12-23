@@ -23,12 +23,15 @@ import type {
   ProviderAccount,
   ProviderAccountId,
   ProviderAccountListResponse,
+  ProviderAccountMemoryImportOutcome,
   ProviderReadiness,
   ProviderCredentialRemedy,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import {
+  PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE,
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   type ProviderAccountCurrentUpdateResponse,
+  type ProviderAccountDeleteResponse,
   type ProviderAccountProbeResponse,
   type ProviderAccountUpdateRequest,
   type ProviderAccountUpdateResponse,
@@ -37,6 +40,7 @@ import {
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import {
   PROVIDER_ACCOUNT_TOKEN_NOT_ACCEPTED_CODE,
+  type ProviderAccountCredentialHomeResetResponse,
   type ProviderAccountRegisterResponse,
   type ProviderAccountSignInAttemptCancelResponse,
   type ProviderAccountSignInResponse,
@@ -118,7 +122,7 @@ const TOKEN_ACCOUNT: ProviderAccount = {
   healthState: "reauthRequired",
   healthObservedAt: OBSERVED_AT,
   observedAuthMode: "oauthToken",
-  signedInAt: "2025-12-20T09:00:00.000Z",
+  signedInAt: null,
   signInNeededAtEstimate: null,
   probeEnabled: true,
   lastRefreshObservedAt: null,
@@ -195,6 +199,9 @@ export const PROVIDERS_PAGE_REPLIES: readonly ScenarioReply[] = [
   { call: "provider.account.list", resultFor: answerAccountList },
   { call: "provider.account.usage.list", resultFor: answerUsageList },
   { call: "provider.account.update", resultFor: answerAccountUpdate },
+  { call: "provider.account.credentialHome.reset", resultFor: answerSignOut },
+  { call: "provider.account.memory.import", afterMs: 200, resultFor: answerMemoryImport },
+  { call: "provider.account.delete", resultFor: answerAccountDelete },
   { call: "daemon.status.read", result: DAEMON_STATUS },
   // Computed, so each attempt carries its own id and its completion names that one.
   {
@@ -205,7 +212,21 @@ export const PROVIDERS_PAGE_REPLIES: readonly ScenarioReply[] = [
   },
   { call: "provider.account.signInAttempt.cancel", result: SIGN_IN_CANCELED },
   // Computed, so the account answered is the one the form described.
-  { call: "provider.account.register", afterMs: 200, resultFor: answerAccountRegistration },
+  {
+    call: "provider.account.register",
+    afterMs: 200,
+    resultFor: answerAccountRegistration,
+    noticesFor: (_request, answer) => [
+      {
+        stream: "provider.account.subscribe",
+        afterMs: 0,
+        payloadAtDelivery: () => ({
+          kind: "accountChanged",
+          account: (answer as ProviderAccountRegisterResponse).account,
+        }),
+      },
+    ],
+  },
   // Computed, so the reading answered is the checked account's own.
   { call: "provider.account.probe", afterMs: 200, resultFor: answerAccountProbe },
   // Computed, so an account whose sign-in is gone is refused with its own remedy.
@@ -242,9 +263,7 @@ function signInAttemptId(computedReplyOrdinal: number): string {
  * when it comes due, so an attempt canceled in the meantime reports nothing.
  */
 function finishSignIn(request: unknown, answer: unknown): readonly ScenarioNotice[] {
-  const account =
-    scriptedAccountNamedBy(request) ??
-    SCRIPTED_ACCOUNTS.find((candidate) => candidate.provider === readMember(request, "provider"));
+  const account = accountForSignIn(request);
   const attemptId = readMember(answer, "attemptId");
   if (account === undefined || typeof attemptId !== "string") {
     return [];
@@ -263,6 +282,7 @@ function finishSignIn(request: unknown, answer: unknown): readonly ScenarioNotic
     {
       stream: "provider.account.subscribe",
       afterMs: SIGN_IN_FINISHES_AFTER_MS,
+      commitsWrite: payload.outcome === "succeeded",
       payloadAtDelivery: (answeredRequestsFor) =>
         answeredRequestsFor("provider.account.signInAttempt.cancel").some(
           (cancel) => readMember(cancel, "attemptId") === attemptId,
@@ -316,6 +336,7 @@ function updateAccount(account: ProviderAccount, request: unknown): ProviderAcco
   return update.accountId === account.accountId
     ? {
         ...account,
+        ...(update.displayLabel === undefined ? {} : { displayLabel: update.displayLabel }),
         billingMode: update.billingMode ?? account.billingMode,
         probeEnabled: update.probeEnabled ?? account.probeEnabled,
         windowStartEnabled: update.windowStartEnabled ?? account.windowStartEnabled,
@@ -323,6 +344,65 @@ function updateAccount(account: ProviderAccount, request: unknown): ProviderAcco
           update.wakeForWindowStartEnabled ?? account.wakeForWindowStartEnabled,
       }
     : account;
+}
+
+function answerSignOut(
+  request: unknown,
+  settledAtMilliseconds: number,
+  _computedReplyOrdinal: number,
+  answeredRequestsFor: AnsweredRequests,
+): ProviderAccountCredentialHomeResetResponse | undefined {
+  const account = accountNamedBy(
+    request,
+    currentAccounts(answeredRequestsFor, settledAtMilliseconds),
+  );
+  return account === undefined
+    ? undefined
+    : {
+        accountId: account.accountId,
+        credentialGeneration: account.credentialGeneration + 1,
+        healthState: "reauthRequired",
+      };
+}
+
+function importOutcome(accountId: ProviderAccountId): ProviderAccountMemoryImportOutcome {
+  return accountId === WORK_ACCOUNT_ID
+    ? { outcome: "imported", count: 2, importedAt: OBSERVED_AT }
+    : { outcome: "nothingToImport" };
+}
+
+function answerMemoryImport(
+  request: unknown,
+  settledAtMilliseconds: number,
+  _computedReplyOrdinal: number,
+  answeredRequestsFor: AnsweredRequests,
+): ProviderAccountMemoryImportOutcome | undefined {
+  const account = accountNamedBy(
+    request,
+    currentAccounts(answeredRequestsFor, settledAtMilliseconds),
+  );
+  if (account === undefined) return undefined;
+  if (account.memoryImport !== null) {
+    const refusal: ScenarioRefusalEnvelope = {
+      code: PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE,
+      message: "This account has already imported its memories.",
+    };
+    throw refusal;
+  }
+  return importOutcome(account.accountId);
+}
+
+function answerAccountDelete(
+  request: unknown,
+  settledAtMilliseconds: number,
+  _computedReplyOrdinal: number,
+  answeredRequestsFor: AnsweredRequests,
+): ProviderAccountDeleteResponse | undefined {
+  const account = accountNamedBy(
+    request,
+    currentAccounts(answeredRequestsFor, settledAtMilliseconds),
+  );
+  return account === undefined ? undefined : { accountId: account.accountId, removed: true };
 }
 
 // Only the work account has a recorded turn. Other accounts have a settled zero.
@@ -333,7 +413,8 @@ function answerUsageList(
   answeredRequestsFor: AnsweredRequests,
 ): ProviderAccountUsageListResponse {
   const scope = readMember(request, "scope");
-  const accounts = currentAccounts(answeredRequestsFor, settledAtMilliseconds)
+  const registry = currentAccounts(answeredRequestsFor, settledAtMilliseconds);
+  const accounts = registry
     .filter(
       (account) =>
         account.accountId === readMember(scope, "accountId") ||
@@ -355,6 +436,9 @@ function answerUsageList(
       };
     });
   const work = accounts.find((account) => account.accountId === WORK_ACCOUNT_ID);
+  const generation = registry.find(
+    (account) => account.accountId === work?.accountId,
+  )?.credentialGeneration;
   const costUsdMicros = work?.costUsdMicros ?? 0;
   const tokens = work?.todayTokens ?? 0;
   const groupBy = readMember(request, "groupBy");
@@ -369,7 +453,8 @@ function answerUsageList(
     ),
     todayTokens: tokens,
     todayCostUsdMicros: costUsdMicros,
-    tightest: work === undefined ? null : (USAGE_WINDOWS[0] ?? null),
+    tightest:
+      USAGE_WINDOWS.find((window) => window.observedCredentialGeneration === generation) ?? null,
     rows:
       work === undefined && groupBy !== undefined
         ? []
@@ -394,7 +479,9 @@ function answerAccountList(
   const accounts = currentAccounts(answeredRequestsFor, settledAtMilliseconds);
   return {
     accounts: [...accounts],
-    usageWindows: [...USAGE_WINDOWS],
+    usageWindows: USAGE_WINDOWS.filter((window) =>
+      accounts.some((account) => account.accountId === window.accountId),
+    ),
     readiness: READINESS_PROVIDERS.map((provider) => readinessOf(provider, accounts)),
   };
 }
@@ -440,48 +527,90 @@ function answerSetCurrent(
   return { account: { ...account, isDefault: true }, movingSessions: [] };
 }
 
-/**
- * The scripted accounts with every answered write applied: each re-supplied token signs its
- * account back in under the next credential generation, observed no later than `observedAtMs`,
- * then each answered current-account move takes the mark from the provider's other accounts.
- */
+const REGISTRY_WRITES = [
+  "provider.account.register",
+  "provider.account.credentialHome.reset",
+  "provider.account.signIn",
+  "provider.account.update",
+  "provider.account.memory.import",
+  "provider.account.current.update",
+  "provider.account.delete",
+] as const;
+
+/** Apply only settled writes, including completed sign-ins, in their original order. */
 function currentAccounts(
   answeredRequestsFor: AnsweredRequests,
   observedAtMilliseconds: number,
 ): readonly ProviderAccount[] {
-  const resupplies = answeredRequestsFor("provider.account.register").filter(
-    (request) => readMember(request, "accountId") !== undefined,
-  );
-  const updated = answeredRequestsFor("provider.account.update").reduce<readonly ProviderAccount[]>(
-    (accounts, request) => accounts.map((account) => updateAccount(account, request)),
-    SCRIPTED_ACCOUNTS,
-  );
-  const resupplied = updated.map((account): ProviderAccount => {
-    const count = resupplies.filter(
-      (request) => readMember(request, "accountId") === account.accountId,
-    ).length;
-    return count === 0
-      ? account
-      : {
-          ...account,
-          credentialGeneration: account.credentialGeneration + count,
-          healthState: "authenticated",
-          healthObservedAt: new Date(observedAtMilliseconds).toISOString(),
+  const accounts = new Map(SCRIPTED_ACCOUNTS.map((account) => [account.accountId, account]));
+  // Several writes carry only an account id. The playback keeps the same request in both views.
+  const methods = new Map<unknown, (typeof REGISTRY_WRITES)[number]>();
+  for (const method of REGISTRY_WRITES) {
+    for (const request of answeredRequestsFor(method)) methods.set(request, method);
+  }
+  let registrationOrdinal = 0;
+  for (const request of answeredRequestsFor(...REGISTRY_WRITES)) {
+    const method = methods.get(request);
+    let account = accountNamedBy(request, accounts.values());
+    if (method === "provider.account.register") {
+      registrationOrdinal += 1;
+      if (readMember(request, "accountId") === undefined) {
+        const added = registeredAccount(request, registrationOrdinal, [...accounts.values()]);
+        if (added !== undefined) accounts.set(added.accountId, added);
+        continue;
+      }
+    }
+    if (method === "provider.account.signIn" && account === undefined) {
+      const scripted = accountForSignIn(request);
+      if (scripted !== undefined) {
+        account = accounts.get(scripted.accountId) ?? {
+          ...scripted,
+          isDefault: ![...accounts.values()].some((row) => row.provider === scripted.provider),
         };
-  });
-  return answeredRequestsFor("provider.account.current.update").reduce<readonly ProviderAccount[]>(
-    (accounts, request) => {
-      const moved = accountNamedBy(request, accounts);
-      return moved === undefined
-        ? accounts
-        : accounts.map((account) =>
-            account.provider === moved.provider
-              ? { ...account, isDefault: account.accountId === moved.accountId }
-              : account,
-          );
-    },
-    resupplied,
-  );
+      }
+    }
+    if (account === undefined) continue;
+    const { accountId, provider } = account;
+    switch (method) {
+      case "provider.account.register":
+      case "provider.account.signIn":
+      case "provider.account.credentialHome.reset":
+        accounts.set(accountId, {
+          ...account,
+          credentialGeneration: account.credentialGeneration + 1,
+          healthState:
+            method === "provider.account.credentialHome.reset" ? "reauthRequired" : "authenticated",
+          healthObservedAt: new Date(observedAtMilliseconds).toISOString(),
+          signedInAt:
+            method === "provider.account.signIn"
+              ? new Date(observedAtMilliseconds).toISOString()
+              : null,
+          signInNeededAtEstimate: null,
+          lastRefreshObservedAt: null,
+        });
+        break;
+      case "provider.account.update":
+        accounts.set(accountId, updateAccount(account, request));
+        break;
+      case "provider.account.memory.import":
+        accounts.set(accountId, { ...account, memoryImport: importOutcome(accountId) });
+        break;
+      case "provider.account.current.update":
+        for (const [id, row] of accounts) {
+          if (row.provider === provider) accounts.set(id, { ...row, isDefault: id === accountId });
+        }
+        break;
+      case "provider.account.delete": {
+        accounts.delete(accountId);
+        const next = [...accounts.values()].find((row) => row.provider === provider);
+        if (account.isDefault && next) {
+          accounts.set(next.accountId, { ...next, isDefault: true });
+        }
+        break;
+      }
+    }
+  }
+  return [...accounts.values()];
 }
 
 /**
@@ -514,7 +643,7 @@ function readinessOf(
       return {
         ...entry,
         state: "homeMissing",
-        remedy: { kind: "signIn", accountId: resolved.accountId },
+        remedy: signInRemedyFor(resolved),
       } as ProviderReadiness;
     case "indeterminate":
       return {
@@ -541,14 +670,20 @@ function signInRemedyFor(account: ProviderAccount): ProviderCredentialRemedy {
 /** The account among `accounts` a request's `accountId` names, or `undefined`. */
 function accountNamedBy(
   request: unknown,
-  accounts: readonly ProviderAccount[],
+  accounts: Iterable<ProviderAccount>,
 ): ProviderAccount | undefined {
-  return accounts.find((registered) => registered.accountId === readMember(request, "accountId"));
+  const id = readMember(request, "accountId");
+  for (const account of accounts) {
+    if (account.accountId === id) return account;
+  }
+  return undefined;
 }
 
-/** The scripted account a request's `accountId` names, or `undefined`. */
-function scriptedAccountNamedBy(request: unknown): ProviderAccount | undefined {
-  return accountNamedBy(request, SCRIPTED_ACCOUNTS);
+function accountForSignIn(request: unknown): ProviderAccount | undefined {
+  return (
+    accountNamedBy(request, SCRIPTED_ACCOUNTS) ??
+    SCRIPTED_ACCOUNTS.find((candidate) => candidate.provider === readMember(request, "provider"))
+  );
 }
 
 /**
@@ -593,8 +728,23 @@ function answerAccountRegistration(
           },
         };
   }
-  const { displayLabel, billingMode } = sent;
-  const provider = READINESS_PROVIDERS.find((known) => known === sent["provider"]);
+  const ordinal = answeredRequestsFor("provider.account.register").length + 1;
+  const account = registeredAccount(
+    request,
+    ordinal,
+    currentAccounts(answeredRequestsFor, settledAtMilliseconds),
+  );
+  return account === undefined ? undefined : { account };
+}
+
+function registeredAccount(
+  request: unknown,
+  ordinal: number,
+  accounts: readonly ProviderAccount[],
+): ProviderAccount | undefined {
+  const displayLabel = readMember(request, "displayLabel");
+  const billingMode = readMember(request, "billingMode");
+  const provider = READINESS_PROVIDERS.find((known) => known === readMember(request, "provider"));
   if (
     provider === undefined ||
     typeof displayLabel !== "string" ||
@@ -603,18 +753,16 @@ function answerAccountRegistration(
     return undefined;
   }
   return {
-    account: {
-      ...TOKEN_ACCOUNT,
-      accountId: `pa-registered-${String(computedReplyOrdinal)}` as ProviderAccountId,
-      provider,
-      displayLabel,
-      billingMode,
-      // The pasted credential's kind, which the registration's own status check observed.
-      observedAuthMode: provider === CODEX ? "apiKey" : "oauthToken",
-      isDefault: false,
-      // Nothing has observed an account registered a moment ago.
-      healthState: "indeterminate",
-      healthObservedAt: null,
-    },
+    ...TOKEN_ACCOUNT,
+    accountId: `pa-registered-${String(ordinal)}` as ProviderAccountId,
+    provider,
+    displayLabel,
+    billingMode,
+    // The pasted credential's kind, which the registration's own status check observed.
+    observedAuthMode: provider === CODEX ? "apiKey" : "oauthToken",
+    isDefault: !accounts.some((account) => account.provider === provider),
+    // Nothing has observed an account registered a moment ago.
+    healthState: "indeterminate",
+    healthObservedAt: null,
   };
 }

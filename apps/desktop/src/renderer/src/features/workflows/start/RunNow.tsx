@@ -22,6 +22,7 @@ import { readPickedFolder } from "../param-form/answers.js";
 import { useWorkflowQuery } from "../hooks/useWorkflowQuery.js";
 import type { WorkflowStart, PartialExecution } from "../hooks/useWorkflowStart.js";
 import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
+import { useRepositoryChoices } from "#renderer/services/daemon/hooks/useRepositoryChoices.js";
 
 /** Ask for inputs before starting a saved version. Library rows read the document only on demand. */
 export function RunNow(props: StartProps): React.JSX.Element {
@@ -158,6 +159,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
   const trigger = definition.document.trigger;
   const fields = trigger.inputs ?? [];
   const asksRepository = execution === undefined || repositoryParam === undefined;
+  const repositories = useRepositoryChoices(bridge, asksRepository);
   const canReuse = execution !== undefined && props.hasPreviousInput && fields.length > 0;
   const [reuse, setReuse] = useState(false);
   const refusedInputs =
@@ -215,7 +217,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
       <fieldset disabled={busy} className="meridian-workflow-fields">
         {asksRepository && (
           <RepositoryField
-            bridge={bridge}
+            choices={repositories}
             value={repository}
             onChange={(next) => {
               start.reset();

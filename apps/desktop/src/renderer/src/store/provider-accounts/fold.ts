@@ -13,8 +13,7 @@
 // observation time decide, with a complete read winning a tie against a push. A moved `resetsAt` is a
 // window reset, not a regression, so a lower reading under a new `resetsAt` is stored normally.
 //
-// A reading behind its own account's current `credentialGeneration` is stale as a fact, since a
-// credential-home rebuild does not clear stored readings.
+// Signing out retains usage history. Readings from earlier credentials are stale.
 
 import type {
   ProviderAccount,

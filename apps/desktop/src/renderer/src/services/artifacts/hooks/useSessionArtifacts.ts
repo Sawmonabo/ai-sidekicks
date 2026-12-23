@@ -1,4 +1,4 @@
-import { createContext, useCallback, useMemo } from "react";
+import { type Context, createContext, useCallback, useMemo } from "react";
 import type { ArtifactListEntry } from "@ai-sidekicks/contracts/artifacts/operations";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -17,7 +17,9 @@ export interface SessionArtifacts {
 }
 
 /** A chat's file list is shared by its transcript and inspector. */
-export const ChatArtifacts = createContext<SessionArtifacts | undefined>(undefined);
+export const ChatArtifacts: Context<SessionArtifacts | undefined> = createContext<
+  SessionArtifacts | undefined
+>(undefined);
 
 /** Bind presses to the same session that supplied the list. */
 export function useSessionArtifacts(

@@ -1,4 +1,4 @@
-import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import type { PaneAddressOf } from "#renderer/routing/panes/address.js";
 import { openSessionPane } from "#renderer/store/window/open-session-pane.js";
 import type { PaneOpenRequest } from "#renderer/store/window/pane-open-requests.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -7,14 +7,11 @@ import type { WindowStore } from "#renderer/store/window/store.js";
 export function openAgentsPane(
   frameStore: WindowStore,
   sessionId: string,
-  link?: ChildRunLink,
+  entity?: PaneAddressOf<"agents">["entity"],
 ): void {
   const request: PaneOpenRequest = {
     sessionId,
-    address: {
-      kind: "agents",
-      entity: link === undefined ? undefined : { kind: "run", id: link.childRunId },
-    },
+    address: { kind: "agents", entity },
   };
   if (frameStore.getState().route.kind === "sidekicks") {
     openSessionPane(frameStore, request, "scratch-sidekick");

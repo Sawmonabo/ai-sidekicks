@@ -18,7 +18,15 @@ export function useSentMessageRecall(
     readonly draftKey: string;
   },
   line: React.RefObject<HTMLTextAreaElement | null>,
-) {
+): {
+  readonly search: Search | undefined;
+  readonly searchInput: React.RefObject<HTMLInputElement | null>;
+  readonly failure: string | undefined;
+  readonly onDraftKey: React.KeyboardEventHandler<HTMLTextAreaElement>;
+  readonly onSearchKey: React.KeyboardEventHandler<HTMLInputElement>;
+  readonly find: (query: string) => void;
+  readonly cancel: () => void;
+} {
   const { draftStore, draftKey, sessionStore, bridge } = props;
   const matchesSearch = useLocalKeybinding("composer.searchSent");
   const [search, setSearch] = useState<Search>();

@@ -2,7 +2,17 @@ import type { NotificationKindSwitches } from "@ai-sidekicks/contracts/machine/s
 import type { SettingsControl } from "../../types.js";
 
 /** Search targets for notification settings. */
-export const NOTIFICATION_CONTROLS = {
+export const NOTIFICATION_CONTROLS: Readonly<
+  Record<
+    | keyof NotificationKindSwitches
+    | "appIconCount"
+    | "notifyOutsideApp"
+    | "webAddress"
+    | "emailDigest"
+    | "after",
+    SettingsControl
+  >
+> = {
   appIconCount: { id: "app-icon-count", label: "Show a count on the app icon" },
   notifyOutsideApp: {
     id: "notify-outside-app",
@@ -44,12 +54,12 @@ export const NOTIFICATION_CONTROLS = {
       "that you have not opened. It names each session and its state, never what was said.",
   },
   after: { id: "email-after", label: "After" },
-} as const satisfies Readonly<Record<string, SettingsControl>>;
+};
 
 /** The banner and web address each have their own switches, in the same order. */
-export const MOMENT_KINDS = [
+export const MOMENT_KINDS: readonly (keyof NotificationKindSwitches)[] = [
   "waitingOnYou",
   "finished",
   "failed",
   "notifyStep",
-] as const satisfies readonly (keyof NotificationKindSwitches)[];
+];

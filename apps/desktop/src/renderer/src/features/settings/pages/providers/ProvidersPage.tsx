@@ -1,17 +1,9 @@
-// The Providers page: the states the account registry can be in (an account
-// nothing has observed, a months-old reading, a readiness entry carrying a sign-in remedy,
-// three quota limits sharing one window), drawn from the reading and the calls it is handed. It
-// authors no rule: no eligibility, no health verdict, no remedy.
-//
 import "./ProvidersPage.css";
 
-import type {
-  ProviderReadiness,
-  ProviderAccountId,
-} from "@ai-sidekicks/contracts/provider/account/record";
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { signInRequests, commandRequests } from "#renderer/registries/screens/provider-settings.js";
@@ -21,18 +13,21 @@ import { TokenResupplyForm } from "./components/Token/TokenResupplyForm.js";
 import { ProviderSignInButton } from "./components/ProviderSignInButton.js";
 import { readCarriedLoginRemedy } from "#renderer/services/provider-accounts/refusal-details.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
-import { type ProviderAccountReadout } from "./account-readout.js";
+import { useSettingsControlLanding } from "../../hooks/useSettingsControlLanding.js";
+import { useRowEdit } from "../../hooks/useRowEdit.js";
+import { hasPastedCredential, type AccountListReading } from "./account-readout.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { ACCOUNT_LIST_READ_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { AccountDetail } from "./components/Account/AccountDetail.js";
+import { AccountActions } from "./components/Account/AccountActions.js";
+import { RemoveAccount, RemovedAccountFailure } from "./components/Account/RemoveAccount.js";
 import { ProviderUsage } from "./components/ProviderUsage.js";
 import { readinessForProvider } from "./quota-rows.js";
-import type { ProviderWakeHelperState } from "@ai-sidekicks/contracts/provider/account/methods";
 import { ReadinessRow } from "./components/ReadinessRow.js";
-import type { SecretsPlace } from "./secrets-place.js";
 import {
   signInTargetKey,
   startProviderSignIn,
@@ -43,7 +38,6 @@ import {
   type ProviderAccountSetCurrentCall,
   type ProviderAccountRegisterCall,
 } from "./sign-in/flow.js";
-import { RemoveAccount } from "./components/Account/RemoveAccount.js";
 import { AccountDefaultControl } from "./components/Account/AccountDefaultControl.js";
 import { useAccountDefaultMove } from "./hooks/useAccountDefaultMove.js";
 import { ProviderImport } from "./import/ProviderImport.js";
@@ -62,24 +56,11 @@ export interface AccountOperations {
 }
 
 /**
- * The account list once its first read has landed: the registry's accounts, readiness projection
- * and quota rows, and where the service keeps a pasted token.
- */
-export interface ReadAccountList extends ProviderAccountReadout {
-  readonly phase: "read";
-  /** `undefined` while the service's status names no place, read or refused. */
-  readonly secretsPlace: SecretsPlace | undefined;
-  readonly wakeHelper?: ProviderWakeHelperState | undefined;
-}
-
-/** What the page renders the account list from: nothing read yet, or the list. */
-export type AccountListReading = { readonly phase: "reading" } | ReadAccountList;
-
-/**
  * The Providers page: the registry, the sign-in flow and the token registration
  * form, drawn from the reading and the verbs it is handed.
  */
 export function ProvidersPage(props: {
+  readonly selection?: string | undefined;
   readonly registry: AccountListReading;
   /** Asks for a fresh registry read once a sign-in flow has ended. Held stable by the caller. */
   readonly requestRegistryRead: () => void;
@@ -90,7 +71,13 @@ export function ProvidersPage(props: {
   // The scenario's frozen clock under the fixture, so an observation's age is measured on the
   // clock the scenario drives.
   const clock = useClock();
-  const [selectedAccountId, setSelectedAccountId] = useState<string | undefined>(undefined);
+  const bridge = usePlatformBridge();
+  // A removal notice can take the row off the page before its cleanup refusal arrives.
+  const removal = useRowEdit();
+  const [removing, setRemoving] = useState<ListedProviderAccount>();
+  const { value: selection, publish: setSelection } = useSubjectScopedState<
+    ListedProviderAccount | undefined
+  >(operations, props.selection, () => undefined);
   const { value: providerSignInFlowTracker } = useSubjectScopedResource<ProviderSignInFlowTracker>(
     operations,
     "sign-in",
@@ -118,7 +105,7 @@ export function ProvidersPage(props: {
   );
   const owner = useOwnerWindow();
   const [target, setTarget] = useState<ProviderPlaceRequest>();
-  const [requested, setRequested] = useState<ProviderAccountId>();
+  const [requested, setRequested] = useState<ListedProviderAccount>();
   useEffect(() => {
     if (registry.phase !== "read") return;
     const command = commandRequests.take(owner);
@@ -127,12 +114,12 @@ export function ProvidersPage(props: {
     if (account === undefined) return;
     const requestedAccount = registry.accounts.find((item) => item.accountId === account);
     if (requestedAccount === undefined) return;
-    setRequested(requestedAccount.accountId);
-    setSelectedAccountId(requestedAccount.accountId);
+    setRequested(requestedAccount);
+    setSelection(requestedAccount);
     if (!hasPastedCredential(requestedAccount)) {
       providerSignInFlowTracker.start({ accountId: requestedAccount.accountId });
     }
-  }, [owner, providerSignInFlowTracker, registry]);
+  }, [owner, providerSignInFlowTracker, registry, setSelection]);
   const signIn = useSyncExternalStore(
     (onStoreChange: () => void) => providerSignInFlowTracker.subscribe(onStoreChange),
     () => providerSignInFlowTracker.snapshot(),
@@ -144,60 +131,131 @@ export function ProvidersPage(props: {
   );
 
   const providerSections = useProviderSections();
+  const [body, setBody] = useState<HTMLDivElement | null>(null);
+  useSettingsControlLanding({
+    pageBody: body,
+    pageId: "providers",
+    controlId:
+      providerSections.find(({ provider }) => provider === props.selection)?.provider ??
+      (registry.phase === "read"
+        ? registry.accounts.find(({ accountId }) => accountId === props.selection)?.accountId
+        : undefined),
+    hitOrdinal: 0,
+  });
   if (registry.phase === "reading") {
     return (
       <LoadingNotice clock={clock} placement="block" title={ACCOUNT_LIST_READ_WORDS.reading} />
     );
   }
+  const selectedId = selection?.accountId ?? props.selection;
   const selected =
-    registry.accounts.find((account) => account.accountId === selectedAccountId) ??
-    registry.accounts[0];
+    registry.accounts.find((account) => account.accountId === selectedId) ?? registry.accounts[0];
+  const chooseAccount = (account: ListedProviderAccount): void => {
+    setSelection(account);
+    // The current mark can still describe the account a pending switch is leaving.
+    const shouldMove =
+      defaultMove.kind === "moving"
+        ? defaultMove.accountId !== account.accountId
+        : !account.isDefault;
+    if (shouldMove) setAsDefault(account.accountId);
+  };
   const renderSignIn = (target: ProviderAccountSignInRequest): ReactNode => {
     const key = signInTargetKey(target);
     return (
-      <ProviderSignInButton
-        isSigningIn={runningSignInKey(signIn) === key}
-        isReplaced={signIn.replaced.has(key)}
-        refusal={signIn.refusalByTarget.get(key)}
-        onPress={() => providerSignInFlowTracker.start(target)}
-      />
+      <>
+        <ProviderSignInButton
+          isSigningIn={runningSignInKey(signIn) === key}
+          isReplaced={signIn.replaced.has(key)}
+          refusal={signIn.refusalByTarget.get(key)}
+          onPress={() => providerSignInFlowTracker.start(target)}
+        />
+        {"target" in signIn.flow && signInTargetKey(signIn.flow.target) === key && (
+          <ProviderSignInCard
+            flow={signIn.flow}
+            prompt={signIn.prompt}
+            submit={operations.submitSignInCode}
+            onCancel={() => providerSignInFlowTracker.cancel()}
+            onSignInAgain={() => providerSignInFlowTracker.signInAgain()}
+          />
+        )}
+      </>
     );
   };
-  const selectedRemedy =
-    defaultMove.kind === "refused" && defaultMove.accountId === selected?.accountId
-      ? readCarriedLoginRemedy(defaultMove.refusal)
-      : undefined;
-  const hasReadinessRemedy =
-    selected !== undefined &&
-    registry.readiness.some(
-      (entry) =>
-        entry.resolvedAccountId === selected.accountId &&
-        entry.state !== "authenticated" &&
-        (entry.remedy.kind === "signIn" || entry.remedy.kind === "pasteToken"),
+  const renderAccountControls = (account: ListedProviderAccount): ReactNode => {
+    const { accountId, healthState } = account;
+    const readiness = readinessForProvider(registry.readiness, account.provider);
+    const readinessRemedy =
+      readiness?.resolvedAccountId === accountId && readiness.state !== "authenticated"
+        ? readiness.remedy.kind
+        : undefined;
+    const isRequested =
+      accountId === requested?.accountId &&
+      account.credentialGeneration === requested.credentialGeneration;
+    // A refreshed credential supersedes a refused switch on the old one.
+    const move =
+      selection?.accountId === accountId &&
+      selection.credentialGeneration === account.credentialGeneration
+        ? defaultMove
+        : ({ kind: "idle" } as const);
+    const refusedRemedy =
+      move.kind === "refused" && move.accountId === accountId
+        ? readCarriedLoginRemedy(move.refusal)
+        : undefined;
+    let remedy = refusedRemedy?.kind;
+    if (readinessRemedy === "signIn" || readinessRemedy === "pasteToken") {
+      remedy = readinessRemedy;
+    } else if (isRequested || healthState === "reauthRequired" || healthState === "homeMissing") {
+      remedy ??= hasPastedCredential(account) ? "pasteToken" : "signIn";
+    }
+    return (
+      <>
+        {selected?.accountId === accountId && <AccountDetail account={account} />}
+        <AccountDefaultControl
+          account={account}
+          move={move}
+          onSetAsDefault={() => chooseAccount(account)}
+        />
+        <TokenResupplyForm
+          account={account}
+          offered={remedy === "pasteToken"}
+          register={operations.register}
+          secretsPlace={registry.secretsPlace}
+          onSettled={requestRegistryRead}
+        />
+        {(remedy === "signIn" || runningSignInKey(signIn) === signInTargetKey({ accountId })) &&
+          renderSignIn({ accountId })}
+        <AccountActions
+          account={account}
+          accounts={registry.accounts}
+          onChanged={requestRegistryRead}
+        />
+        <RemoveAccount
+          account={account}
+          pending={removal.pending}
+          refusal={removing?.accountId === accountId ? removal.refusal : undefined}
+          onCancel={() => {
+            if (removing?.accountId === accountId) removal.clear();
+          }}
+          onConfirm={() => {
+            setRemoving(account);
+            removal.submit(async () => {
+              const reply = await callDaemon(bridge, "provider.account.delete", { accountId });
+              requestRegistryRead();
+              return reply;
+            });
+          }}
+        />
+        {readiness === undefined && (
+          <p className="meridian-settings-page__aside">
+            The registry answered with no readiness entry for this account’s provider.
+          </p>
+        )}
+      </>
     );
-  const requestedRemedy =
-    selected !== undefined && selected.accountId === requested
-      ? hasPastedCredential(selected)
-        ? "pasteToken"
-        : "signIn"
-      : undefined;
-  const remedyKind = hasReadinessRemedy ? undefined : (selectedRemedy?.kind ?? requestedRemedy);
-  const registeringAt =
-    "target" in signIn.flow && "provider" in signIn.flow.target
-      ? signIn.flow.target.provider
-      : undefined;
-  const signInCard = (
-    <ProviderSignInCard
-      flow={signIn.flow}
-      prompt={signIn.prompt}
-      submit={operations.submitSignInCode}
-      onCancel={() => providerSignInFlowTracker.cancel()}
-      onSignInAgain={() => providerSignInFlowTracker.signInAgain()}
-    />
-  );
+  };
 
   return (
-    <>
+    <div className="meridian-settings-page" ref={setBody}>
       {providerSections.map((section) => (
         <ProviderCommands
           key={section.provider}
@@ -216,20 +274,14 @@ export function ProvidersPage(props: {
             <ReadinessRow
               key={readiness.provider}
               readiness={readiness}
-              signIn={
-                readiness.state !== "authenticated" && readiness.remedy.kind === "signIn"
-                  ? renderSignIn({ accountId: readiness.remedy.accountId })
-                  : null
-              }
-              remedyAccount={findRemedyAccount(registry.accounts, readiness)}
-              register={operations.register}
+              hasAccounts={registry.accounts.some(
+                (account) => account.provider === readiness.provider,
+              )}
               requestRegistryRead={requestRegistryRead}
               probe={operations.probe}
-              secretsPlace={registry.secretsPlace}
             />
           ))}
         </ul>
-        {registeringAt === undefined && signInCard}
       </section>
 
       <section className="meridian-settings-page__block">
@@ -240,65 +292,36 @@ export function ProvidersPage(props: {
 
       <section className="meridian-settings-page__block">
         <h3 className="meridian-settings-page__section-head">Accounts</h3>
-        {registry.accounts.length === 0 ? (
-          <Nothing kind="empty" placement="block" title="No provider accounts yet" />
-        ) : (
-          providerSections.map((section) => (
-            <ProviderUsage
-              key={section.provider}
-              section={section}
-              registry={registry}
-              selected={selected}
-              probe={operations.probe}
-              onChecked={requestRegistryRead}
-              onUpdated={(helper) => {
-                requestRegistryRead();
-                if (helper !== undefined) props.refreshWakeHelper?.();
-              }}
-              onSelect={(chosen: ListedProviderAccount) => {
-                setSelectedAccountId(chosen.accountId);
-                if (!chosen.isDefault) setAsDefault(chosen.accountId);
-              }}
-            />
-          ))
-        )}
-      </section>
-
-      {selected === undefined ? null : (
-        <section
-          className="meridian-settings-page__block"
-          data-provider={selected.provider}
-          aria-label={selected.label}
-        >
-          <p className="meridian-accounts__identity">{selected.label}</p>
-          <AccountDetail account={selected} />
-          <AccountDefaultControl
-            account={selected}
-            move={defaultMove}
-            onSetAsDefault={setAsDefault}
-          />
-          {remedyKind === "pasteToken" && (
-            <TokenResupplyForm
-              key={selected.accountId}
-              account={selected}
-              register={operations.register}
-              secretsPlace={registry.secretsPlace}
-              onTokenStored={requestRegistryRead}
+        {removing &&
+          removal.refusal &&
+          !registry.accounts.some((account) => account.accountId === removing.accountId) && (
+            <RemovedAccountFailure
+              label={removing.label}
+              refusal={removal.refusal}
+              onDismiss={removal.clear}
             />
           )}
-          {remedyKind === "signIn" && renderSignIn({ accountId: selected.accountId })}
-          <RemoveAccount
-            key={`remove-${selected.accountId}`}
-            account={selected}
-            onRemoved={requestRegistryRead}
+        <p className="meridian-settings-page__aside">
+          New sessions run on the account marked Default. A sidekick or a workflow step can be set
+          to a specific account instead.
+        </p>
+        {providerSections.map((section) => (
+          <ProviderUsage
+            key={section.provider}
+            section={section}
+            registry={registry}
+            selected={selected}
+            renderAccountControls={renderAccountControls}
+            probe={operations.probe}
+            onChecked={requestRegistryRead}
+            onUpdated={(helper) => {
+              requestRegistryRead();
+              if (helper !== undefined) props.refreshWakeHelper?.();
+            }}
+            onSelect={chooseAccount}
           />
-          {readinessForProvider(registry.readiness, selected.provider) === undefined ? (
-            <p className="meridian-settings-page__aside">
-              The registry answered with no readiness entry for this account’s provider.
-            </p>
-          ) : null}
-        </section>
-      )}
+        ))}
+      </section>
 
       <section className="meridian-settings-page__block">
         <h3 className="meridian-settings-page__section-head">Register an account</h3>
@@ -310,7 +333,6 @@ export function ProvidersPage(props: {
           >
             <h4 className="meridian-settings-page__section-head">{section.name}</h4>
             {renderSignIn({ provider: section.provider })}
-            {registeringAt === section.provider && signInCard}
             <TokenRegistrationForm
               register={operations.register}
               provider={section.provider}
@@ -320,26 +342,6 @@ export function ProvidersPage(props: {
           </div>
         ))}
       </section>
-    </>
+    </div>
   );
-}
-
-/** The account a readiness entry's remedy names, where it names one the registry carries. */
-function findRemedyAccount(
-  accounts: readonly ListedProviderAccount[],
-  readiness: ProviderReadiness,
-): ListedProviderAccount | undefined {
-  if (readiness.state === "authenticated") {
-    return undefined;
-  }
-  const { remedy } = readiness;
-  if (!("accountId" in remedy)) {
-    return undefined;
-  }
-  return accounts.find((account) => account.accountId === remedy.accountId);
-}
-
-// A direct request from the voice controls carries only an account id.
-function hasPastedCredential(account: ListedProviderAccount): boolean {
-  return account.observedAuthMode === "oauthToken" || account.observedAuthMode === "apiKey";
 }

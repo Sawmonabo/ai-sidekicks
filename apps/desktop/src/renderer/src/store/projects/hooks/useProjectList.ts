@@ -5,9 +5,9 @@ import { useSharedFeedsState } from "../../hooks/useSharedFeedsState.js";
 import { projectLists, type ProjectListFeed, type ProjectListState } from "../list.js";
 
 /**
- * Read the service's projects from `feed` for as long as the caller is mounted: `reading` until
- * the list arrives, then the list as each delivery restates it. A replaced feed reads afresh.
+ * Follow the window's project list while the caller needs it. A hidden control can release
+ * the subscription by passing false for `canRead`.
  */
-export function useProjectList(feed: ProjectListFeed): ProjectListState {
-  return useSharedFeedsState(projectLists, feed);
+export function useProjectList(feed: ProjectListFeed, canRead = true): ProjectListState {
+  return useSharedFeedsState(projectLists, feed, canRead);
 }

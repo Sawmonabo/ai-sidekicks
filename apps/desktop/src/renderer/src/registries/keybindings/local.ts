@@ -3,8 +3,10 @@ import { PANE_LAYOUT_COMMAND_GROUP, SESSIONS_COMMAND_GROUP } from "../commands/g
 import { WHEN_FIND_FOCUSED } from "../commands/when-clause/vocabulary.js";
 import { COMMAND_PALETTE_OPEN_CHORD } from "#renderer/lib/chord/command-palette.js";
 
+type LocalKeybinding = Keybinding & Required<Pick<Keybinding, "local">>;
+
 /** Keys handled by the focused control or window itself, outside the palette's command list. */
-export const LOCAL_KEYBINDINGS = [
+export const LOCAL_KEYBINDINGS: readonly LocalKeybinding[] = [
   {
     commandId: "app.palette",
     chord: COMMAND_PALETTE_OPEN_CHORD,
@@ -79,4 +81,4 @@ export const LOCAL_KEYBINDINGS = [
       description: "Moves to the previous file in Review.",
     },
   },
-] as const satisfies readonly Keybinding[];
+];

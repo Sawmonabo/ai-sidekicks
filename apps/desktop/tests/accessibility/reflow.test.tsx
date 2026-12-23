@@ -54,6 +54,7 @@ describe("reflow — the console at 320 CSS px", () => {
             name: UNBREAKABLE_SESSION_NAME,
           })}
           onOpen={() => undefined}
+          cancelOpen={() => undefined}
           isCurrent={false}
           age="1m"
           activity="idle"

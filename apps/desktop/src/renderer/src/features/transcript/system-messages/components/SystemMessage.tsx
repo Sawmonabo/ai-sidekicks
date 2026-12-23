@@ -5,6 +5,7 @@ import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSe
 import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
@@ -101,7 +102,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         {systemMessage.command === undefined ? null : (
           <OpenProviderCommand request={systemMessage.command} />
         )}
-        {systemMessage.file === undefined ? null : <OpenSettingsFile file={systemMessage.file} />}
+        {systemMessage.file === undefined ? null : <SettingsFileAction file={systemMessage.file} />}
         {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
           <FolderRecovery
             rowKey={failure.key}
@@ -123,6 +124,15 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       )}
     </TranscriptRowLayout>
   );
+}
+
+function SettingsFileAction({
+  file,
+}: {
+  readonly file: NonNullable<SystemMessageReading["file"]>;
+}): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  return <OpenSettingsFile onOpen={() => bridge.native.openInEditor(file.ref, file.line)} />;
 }
 
 function OpenFreshSession({ sessionId }: { readonly sessionId: string }): React.JSX.Element {

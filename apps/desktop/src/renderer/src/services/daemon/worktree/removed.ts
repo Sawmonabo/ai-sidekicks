@@ -9,7 +9,7 @@ import { callDaemon, unwrapDaemonReply } from "../reply.js";
 type KeptCopies = PushDrivenReadState<readonly RemovedWorktree[]>;
 
 /** Swept transcript rows and Runtime share one list, released with its last visible reader. */
-export const removedWorktreesFor = new BridgeFeeds(openList).feedFor;
+export const removedWorktreesFor: typeof openList = new BridgeFeeds(openList).feedFor;
 
 function openList(bridge: PlatformBridge): {
   readonly feed: SharedFeed<KeptCopies, KeptCopies>;

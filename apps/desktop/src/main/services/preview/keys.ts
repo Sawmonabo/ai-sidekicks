@@ -12,6 +12,7 @@ function parse(chords: readonly string[]): KeybindingPress[] {
 }
 
 function matches(bindings: readonly KeybindingPress[], press: Press): boolean {
+  if (bindings.length === 0) return false;
   const modifiers: Record<string, boolean> = {
     Control: press.ctrlKey,
     Shift: press.shiftKey,
@@ -19,10 +20,9 @@ function matches(bindings: readonly KeybindingPress[], press: Press): boolean {
     Meta: press.metaKey,
   };
   // tinykeys reads only the key, code and modifier state. Main has no DOM KeyboardEvent.
-  const keyboard = {
-    ...press,
+  const keyboard = Object.assign(new Event("keydown"), press, {
     getModifierState: (key: string) => modifiers[key] === true,
-  } as Parameters<typeof matchKeybindingPress>[0];
+  });
   return bindings.some((binding) => matchKeybindingPress(keyboard, binding));
 }
 

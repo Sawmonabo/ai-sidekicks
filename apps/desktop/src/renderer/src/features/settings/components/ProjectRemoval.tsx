@@ -10,7 +10,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
-import { useProjectEdit } from "../hooks/useProjectEdit.js";
+import { useRowEdit } from "../hooks/useRowEdit.js";
 
 /** Projects and Runtime both detach a folder, leaving the checkout and session history intact. */
 export function ProjectRemoval(props: {
@@ -23,7 +23,7 @@ export function ProjectRemoval(props: {
   const { bridge, project, sessionDirectory, label } = props;
   const { repoMountId, runningSessionId } = project;
   const [confirming, setConfirming] = useState(false);
-  const { pending, submit, refusal, clear } = useProjectEdit();
+  const { pending, submit, refusal, clear } = useRowEdit();
   if (repoMountId === null) return null;
   const isBusy = runningSessionId !== null;
   const busy = (id: string | undefined): string =>

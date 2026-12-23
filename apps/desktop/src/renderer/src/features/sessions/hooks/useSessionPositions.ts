@@ -7,7 +7,8 @@ import { SESSION_POSITIONS } from "../contributions/navigation.js";
 import { visibleSessionRows } from "./useSessionNavigation.js";
 
 /** The numbered shortcuts shown while the application modifier is down. */
-export const SessionPositions = createContext<ReadonlyMap<string, string> | undefined>(undefined);
+export const SessionPositions: React.Context<ReadonlyMap<string, string> | undefined> =
+  createContext<ReadonlyMap<string, string> | undefined>(undefined);
 
 /** Stamp only visible rows, using the live binding so a cleared shortcut leaves its age intact. */
 export function useSessionPositions(open: boolean): ReadonlyMap<string, string> | undefined {

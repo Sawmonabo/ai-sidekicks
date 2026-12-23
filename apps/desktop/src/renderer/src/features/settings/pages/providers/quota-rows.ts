@@ -20,9 +20,7 @@ import { compareWindowLengths } from "#renderer/store/provider-accounts/fold.js"
 /**
  * The current reading for one `(accountId, limitId, window)` key, plus whether it is behind.
  *
- * `behindAccountGeneration` is carried because a percentage cannot say it: a credential-home
- * rebuild does not clear stored readings, so a figure from an older generation is true about
- * the provider and stale about this account.
+ * Signing out keeps stored readings. A figure from an older credential generation is stale.
  */
 export interface AccountQuotaRow {
   readonly window: ProviderAccountUsageWindow;
@@ -53,11 +51,9 @@ export function accountQuotaRowsFrom(
 
 /**
  * How many whole days a re-login estimate sits after the sign-in it is anchored to, or
- * `undefined` where either stamp is unreadable (zero means "the same day", an unparsable stamp
- * is no answer).
+ * `undefined` where either stamp is unreadable or the estimate predates the sign-in.
  *
- * Measured from the anchor, not from now: the registry publishes an estimate from `signedInAt`,
- * and a countdown from the clock would read as a deadline and tick.
+ * The detail shows the whole login duration. The row warns only in the last week.
  */
 export function estimatedReloginDaysAfterSignIn(
   signedInAtIso: string,
@@ -65,7 +61,11 @@ export function estimatedReloginDaysAfterSignIn(
 ): number | undefined {
   const signedIn = parseInstant(signedInAtIso);
   const expected = parseInstant(signInNeededAtIso);
-  if (signedIn.kind === "malformed" || expected.kind === "malformed") {
+  if (
+    signedIn.kind === "malformed" ||
+    expected.kind === "malformed" ||
+    expected.epochMilliseconds < signedIn.epochMilliseconds
+  ) {
     return undefined;
   }
   return Math.round(

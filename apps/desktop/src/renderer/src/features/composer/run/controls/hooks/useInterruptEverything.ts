@@ -1,5 +1,6 @@
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
+import type { SessionInterruptOutcome } from "@ai-sidekicks/contracts/run/children";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
@@ -20,7 +21,12 @@ export function useInterruptEverything(
   bridge: PlatformBridge,
   session: SessionStore,
   active: boolean,
-) {
+): {
+  readonly stop: () => Promise<void>;
+  readonly busy: boolean;
+  readonly title: string;
+  readonly failures: readonly SessionInterruptOutcome[];
+} {
   const stops = stopsFor(session);
   const { busy, response } = useSyncExternalStore(stops.subscribe, stops.snapshot);
   const { bindings } = useKeybindingSnapshot(keybindingOverrides);

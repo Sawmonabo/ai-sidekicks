@@ -15,17 +15,14 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 
 /** Read bounds from the live feed. Count eligible sessions only when deletion is requested. */
-export function useRetention() {
+export function useRetention(): RetentionControls {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const [bounds, setBounds] = useState<DaemonRetentionBounds>();
   const [feedFailure, setFeedFailure] = useState<Refusal>();
   const [revision, setRevision] = useState(0);
-  const [pending, setPending] = useState<"save" | "preview" | "purge">();
-  const [saveFailure, setSaveFailure] = useState<{
-    readonly change: DaemonRetentionUpdateRequest;
-    readonly refusal: Refusal;
-  }>();
+  const [pending, setPending] = useState<RetentionControls["pending"]>();
+  const [saveFailure, setSaveFailure] = useState<RetentionSaveFailure>();
   const [failure, setFailure] = useState<Refusal>();
   const [preview, setPreview] = useState<DaemonRetentionReadResponse>();
   const [receipt, setReceipt] = useState<string>();
@@ -112,4 +109,24 @@ export function useRetention() {
     purge,
     cancel: () => setPreview(undefined),
   };
+}
+
+interface RetentionSaveFailure {
+  readonly change: DaemonRetentionUpdateRequest;
+  readonly refusal: Refusal;
+}
+
+interface RetentionControls {
+  readonly bounds: DaemonRetentionBounds | undefined;
+  readonly feedFailure: Refusal | undefined;
+  readonly retry: () => void;
+  readonly pending: "save" | "preview" | "purge" | undefined;
+  readonly saveFailure: RetentionSaveFailure | undefined;
+  readonly failure: Refusal | undefined;
+  readonly receipt: string | undefined;
+  readonly preview: DaemonRetentionReadResponse["purge"] | undefined;
+  readonly save: (change: DaemonRetentionUpdateRequest) => Promise<void>;
+  readonly ask: () => Promise<void>;
+  readonly purge: () => Promise<void>;
+  readonly cancel: () => void;
 }

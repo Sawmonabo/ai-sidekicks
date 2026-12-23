@@ -28,12 +28,16 @@ export function inspectorInput(
   value: string | number,
   change: (text: string) => void,
   accepts?: (text: string) => boolean,
-) {
+): {
+  value: string | number;
+  "aria-invalid": boolean;
+  onChange: React.ChangeEventHandler<HTMLInputElement | HTMLTextAreaElement>;
+} {
   const incomplete = editing.unfinished.get(path);
   return {
     value: incomplete ?? value,
     "aria-invalid": incomplete !== undefined,
-    onChange(event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
+    onChange(event) {
       const text = event.target.value;
       const valid =
         text.trim() !== "" &&

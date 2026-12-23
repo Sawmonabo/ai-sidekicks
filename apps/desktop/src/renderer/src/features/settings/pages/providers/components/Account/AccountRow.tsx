@@ -2,7 +2,16 @@ import type { ReactNode } from "react";
 
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
+import { MILLISECONDS_PER_DAY, parseInstant } from "#renderer/lib/instant.js";
+import {
+  formatDate,
+  formatRelativeTime,
+  formatWholeDuration,
+  formatZonedDateTime,
+} from "#renderer/lib/wire/figures.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import {
   BILLING_MODE_WORDS,
@@ -11,6 +20,7 @@ import {
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { observationAgeInDays } from "../../quota-rows.js";
+import { hasPastedCredential } from "../../account-readout.js";
 
 /**
  * How old an observation has to be before the row says so.
@@ -19,6 +29,9 @@ import { observationAgeInDays } from "../../quota-rows.js";
  * changes the chip's tone so a fortnight-old reading does not read as current.
  */
 const STALE_OBSERVATION_DAYS = 14;
+
+const LOGIN_NOTICE_DAYS = 7;
+const LOGIN_WARNING_DAYS = 3;
 
 /**
  * One registry row: what the account is named by, the provider, how it is charged, whether it
@@ -48,6 +61,7 @@ export function AccountRow(props: {
     <button
       type="button"
       className="meridian-accounts__row"
+      {...settingsControlAnchor({ id: account.accountId, label: account.label })}
       aria-current={selected ? "true" : undefined}
       onClick={() => {
         onSelect(account);
@@ -78,7 +92,7 @@ export function AccountRow(props: {
             />
           </>
         )}
-        {account.observedAuthMode !== "oauthToken" && account.observedAuthMode !== "apiKey" && (
+        {!hasPastedCredential(account) && (
           <>
             <span className="meridian-settings-page__aside">· last refreshed</span>
             {account.lastRefreshObservedAt === null ? (
@@ -89,9 +103,51 @@ export function AccountRow(props: {
                 hoverLabel={formatZonedDateTime(account.lastRefreshObservedAt, clockLocale)}
               />
             )}
+            {account.healthState === "authenticated" && account.signInNeededAtEstimate !== null && (
+              <LoginEstimate
+                key={account.signInNeededAtEstimate}
+                expectedAt={account.signInNeededAtEstimate}
+              />
+            )}
           </>
         )}
       </span>
     </button>
+  );
+}
+
+// Only the provider can report an expired login. Crossing the estimate ends the countdown.
+function LoginEstimate({ expectedAt }: { readonly expectedAt: string }): ReactNode {
+  const clock = useClock();
+  const clockLocale = useClockLocale();
+  const expected = parseInstant(expectedAt);
+  const deadlines =
+    expected.kind === "malformed"
+      ? []
+      : Array.from(
+          { length: LOGIN_NOTICE_DAYS + 1 },
+          (_, days) => expected.epochMilliseconds - days * MILLISECONDS_PER_DAY,
+        );
+  const now = useDeadlineWake(clock, deadlines);
+  if (expected.kind === "malformed") return null;
+  const days = Math.ceil((expected.epochMilliseconds - now) / MILLISECONDS_PER_DAY);
+  return (
+    <>
+      <span className="meridian-settings-page__aside">
+        {days > 0
+          ? "· sign-in expected to last until about"
+          : "· sign-in was expected to last until about"}
+      </span>
+      <WireFigure
+        value={formatDate(expectedAt, clockLocale, "monthDay")}
+        hoverLabel={formatZonedDateTime(expectedAt, clockLocale)}
+      />
+      {days > 0 && days <= LOGIN_NOTICE_DAYS && (
+        <Chip
+          label={`Login expires in about ${formatWholeDuration(days, "day")}`}
+          tone={days <= LOGIN_WARNING_DAYS ? "attention" : "neutral"}
+        />
+      )}
+    </>
   );
 }

@@ -26,6 +26,14 @@ interface ExportSnapshot {
   readonly cancelFailure?: Refusal;
 }
 
+interface DataExportControls extends ExportSnapshot {
+  readonly isRunning: boolean;
+  readonly start: () => void;
+  readonly resume: () => void;
+  readonly cancel: () => void;
+  readonly reveal: () => void;
+}
+
 const IDLE: ExportSnapshot = {};
 
 /** A single job and its latest report survive a visit to a different settings page. */
@@ -170,7 +178,7 @@ class DataExport {
 const exportsByBridge = new KeyBoundHolder((bridge: PlatformBridge) => new DataExport(bridge));
 
 /** Follow the app's export through completion, cancellation or failure, including after reconnect. */
-export function useDataExport() {
+export function useDataExport(): DataExportControls {
   const bridge = usePlatformBridge();
   const clock = useBridgeClock();
   const resume = useCallback((data: DataExport) => data.resume(clock), [clock]);

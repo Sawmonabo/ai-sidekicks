@@ -6,15 +6,25 @@ import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
 import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
-import { formatCount, formatDuration, formatUsdMicros } from "#renderer/lib/wire/figures.js";
+import {
+  dayClockChangesAt,
+  formatCount,
+  formatDuration,
+  formatUsdMicros,
+} from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAccountUsage } from "../hooks/useAccountUsage.js";
-import type { ReadAccountList } from "../ProvidersPage.js";
+import type { ReadAccountList } from "../account-readout.js";
 import { accountQuotaRowsFrom } from "../quota-rows.js";
 import type { ProviderAccountProbeCall } from "../sign-in/flow.js";
 import { AccountCheckNow } from "./Account/AccountCheckNow.js";
 import { AccountRow } from "./Account/AccountRow.js";
-import { AccountSpendLine, SPEND_MODE_WORDS, TokenCount } from "./Account/AccountSpendLine.js";
+import {
+  AccountSpendLine,
+  SPEND_MODE_WORDS,
+  TokenCount,
+  UsageFailure,
+} from "./Account/AccountSpendLine.js";
 import { AccountUsageControls } from "./Account/AccountUsageControls.js";
 import { QuotaTable } from "./QuotaTable.js";
 
@@ -24,16 +34,28 @@ export function ProviderUsage(props: {
   readonly registry: ReadAccountList;
   readonly selected: ListedProviderAccount | undefined;
   readonly onSelect: (account: ListedProviderAccount) => void;
+  readonly renderAccountControls: (account: ListedProviderAccount) => ReactNode;
   readonly onUpdated: (helper: ProviderWakeHelperState | undefined) => void;
   readonly probe: ProviderAccountProbeCall;
   readonly onChecked: () => void;
 }): ReactNode {
   const { section, registry } = props;
   const accounts = registry.accounts.filter((account) => account.provider === section.provider);
-  if (accounts.length === 0) return null;
+  if (accounts.length === 0) {
+    return (
+      <p className="meridian-settings-page__aside">
+        No accounts for {section.name}. Sign in to run work on this provider.
+      </p>
+    );
+  }
   return (
     <>
       <h4 className="meridian-settings-page__section-head">{section.name}</h4>
+      {!accounts.some((account) => account.isDefault) && (
+        <p className="meridian-settings-page__state meridian-settings-page__state--failed">
+          No account is marked the default, so new work on {section.name} will not start. Mark one.
+        </p>
+      )}
       <AccountList {...props} accounts={accounts} />
     </>
   );
@@ -44,6 +66,7 @@ function AccountList({
   section,
   registry,
   selected,
+  renderAccountControls,
   onSelect,
   onUpdated,
   probe,
@@ -67,21 +90,28 @@ function AccountList({
       return reset.kind === "malformed" ? [] : [reset.epochMilliseconds];
     }),
   );
-  const now = useDeadlineWake(clock, deadlines);
+  const now = useDeadlineWake(clock, [...deadlines, dayClockChangesAt(clock.now())]);
   const revision = structuralKey([
     ...rows.map(({ account, quotas }) =>
       structuralKey([
         account.accountId,
         account.billingMode,
+        account.healthObservedAt ?? "",
         String(account.credentialGeneration),
         ...quotas.map(({ window }) =>
-          structuralKey([window.limitId, String(window.usedPercent), window.resetsAt ?? ""]),
+          structuralKey([
+            window.limitId,
+            window.observedAt,
+            String(window.usedPercent),
+            window.resetsAt ?? "",
+          ]),
         ),
       ]),
     ),
     String(now),
   ]);
-  const usage = useAccountUsage({ scope: { provider: section.provider } }, revision);
+  const totals = useAccountUsage({ scope: { provider: section.provider } }, revision);
+  const usage = totals.state.kind === "loaded" ? totals.state.value : undefined;
   const tightest = usage?.tightest;
   const payer = accounts.find((account) => account.accountId === tightest?.accountId);
   return (
@@ -114,9 +144,11 @@ function AccountList({
               onUpdated={onUpdated}
             />
             <AccountCheckNow accountId={account.accountId} probe={probe} onChecked={onChecked} />
+            {renderAccountControls(account)}
           </li>
         ))}
       </ul>
+      <UsageFailure {...totals} />
       {usage && (
         <>
           <div className="meridian-accounts__figures">

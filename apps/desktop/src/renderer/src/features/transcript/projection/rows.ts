@@ -22,7 +22,7 @@ import {
   type ProjectedSessionEvent,
   type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
-import { SEND_FAILED_ROW_TYPE } from "../system-messages/kinds.js";
+import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import { ChildRunSummaries } from "./child-run-summaries.js";
 
 /** What projecting one stretch appended to a log produced. */

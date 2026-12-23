@@ -11,6 +11,7 @@ import { TokenField } from "./TokenField.js";
 import type { SecretsPlace } from "../../secrets-place.js";
 import { RegistrationOutcomeLine } from "../RegistrationOutcomeLine.js";
 import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 
 /**
  * The field a token or API-key account whose login expired takes its freshly minted token in.
@@ -21,19 +22,34 @@ import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
  */
 export function TokenResupplyForm(props: {
   readonly account: ProviderAccount;
+  readonly offered: boolean;
   readonly register: ProviderAccountRegisterCall;
-  /** Asks for a fresh registry read once the token is stored, so the row reads its new state. */
-  readonly onTokenStored: (account: ProviderAccount) => void;
+  /** A service handoff can fail after storing the token. Read the account after either outcome. */
+  readonly onSettled: () => void;
   /** Where the service keeps the token, which the lines under the field name. */
   readonly secretsPlace: SecretsPlace | undefined;
 }): ReactNode {
-  const { account, register, onTokenStored, secretsPlace } = props;
+  const { account, register, onSettled, secretsPlace } = props;
   const tokenInput = useRef<HTMLInputElement>(null);
   const [outcome, setOutcome] = useState<TokenRegistrationOutcome>(IDLE_TOKEN_REGISTRATION);
+  const [submittedAt, setSubmittedAt] = useState(account.credentialGeneration);
+  const replaced =
+    account.healthState === "authenticated" && account.credentialGeneration === submittedAt + 1;
+  const failed =
+    outcome.kind === "refused" && (replaced || account.credentialGeneration === submittedAt);
+  const saved =
+    outcome.kind === "registered" &&
+    outcome.account.credentialGeneration === account.credentialGeneration;
+
+  // Keep the in-flight attempt and any refused handoff on the row after readiness changes.
+  if (!props.offered && outcome.kind !== "submitting" && !failed) {
+    return saved ? <RegistrationOutcomeLine outcome={outcome} secretsPlace={secretsPlace} /> : null;
+  }
 
   const onSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     const nonInteractiveToken = takeWriteOnlyValue(tokenInput.current);
+    setSubmittedAt(account.credentialGeneration);
     setOutcome({ kind: "submitting" });
     // The account's own provider and billing mode, which the request carries beside the
     // selector; `accountId` makes it a replacement and never a second account, so the account
@@ -45,9 +61,7 @@ export function TokenResupplyForm(props: {
       nonInteractiveToken,
     }).then((settled) => {
       setOutcome(settled);
-      if (settled.kind === "registered") {
-        onTokenStored(settled.account);
-      }
+      onSettled();
     });
   };
 
@@ -68,6 +82,7 @@ export function TokenResupplyForm(props: {
         <button
           type="button"
           className="meridian-settings-page__action meridian-action-button"
+          disabled={outcome.kind === "submitting"}
           onClick={() => {
             // Leaves the field empty and the slot under it clear; the remedy stays where it is.
             takeWriteOnlyValue(tokenInput.current);
@@ -77,7 +92,16 @@ export function TokenResupplyForm(props: {
           Cancel
         </button>
       </span>
-      <RegistrationOutcomeLine outcome={outcome} secretsPlace={secretsPlace} />
+      {failed && replaced ? (
+        <InlineRefusal
+          isQuiet
+          code={outcome.refusal.code}
+          detail="Credential saved, but the account update didn’t finish. Paste it again to retry."
+          attempt={outcome.refusal}
+        />
+      ) : failed || saved ? (
+        <RegistrationOutcomeLine outcome={outcome} secretsPlace={secretsPlace} />
+      ) : null}
     </form>
   );
 }

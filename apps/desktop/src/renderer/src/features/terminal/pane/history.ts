@@ -5,8 +5,8 @@ import { HeldValueKey } from "#renderer/store/session/held-values.js";
 export class ShellHistory {
   public active: TerminalId | undefined;
   public split: readonly [TerminalId, TerminalId] | undefined;
-  public readonly scroll = new Map<TerminalId, number>();
-  public readonly queries = new Map<TerminalId, string>();
+  public readonly scroll: Map<TerminalId, number> = new Map();
+  public readonly queries: Map<TerminalId, string> = new Map();
 
   /** Forget a shell's view when its tab closes. */
   public keepListed(terminals: readonly TerminalListEntry[]): void {
@@ -17,4 +17,4 @@ export class ShellHistory {
 }
 
 /** A session's own last terminal view, shared only for the lifetime of the session store. */
-export const SHELL_HISTORY = new HeldValueKey<ShellHistory>();
+export const SHELL_HISTORY: HeldValueKey<ShellHistory> = new HeldValueKey();

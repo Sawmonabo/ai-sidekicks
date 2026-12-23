@@ -47,4 +47,4 @@ class VisibleBadges {
 }
 
 /** The badge in each window's focused session controls its shortcut and palette row. */
-export const visibleBadges = new VisibleBadges();
+export const visibleBadges: VisibleBadges = new VisibleBadges();

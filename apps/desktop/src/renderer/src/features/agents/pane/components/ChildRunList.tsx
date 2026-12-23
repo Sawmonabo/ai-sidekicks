@@ -31,7 +31,7 @@ export function ChildRunList(props: {
   readonly sessionStore: SessionStore;
   readonly rows: readonly ChildRunTreeRow[];
   readonly markOf: ReturnType<typeof useChildMarks>;
-  readonly onOpen: (link: ChildRunLink) => void;
+  readonly onOpen: ((link: ChildRunLink) => void) | undefined;
   readonly stopFailures?: ReadonlyMap<string, string>;
   readonly folded?: ReadonlySet<string>;
   readonly onToggle?: (key: string) => void;
@@ -124,14 +124,14 @@ function visibleRows(
 
 /**
  * One child: its mark, name and task with its model and effort; what it is doing and its result
- * under them; a failed child's reason; and its figures. A press opens the child's view.
+ * under them; a failed child's reason; and its figures. A press opens its view where available.
  */
 function ChildRunRow(props: {
   readonly backgroundFailure: string | undefined;
   readonly onToggle: (() => void) | undefined;
   readonly preview: string | undefined;
   readonly row: ChildRunTreeRow;
-  readonly onOpen: (link: ChildRunLink) => void;
+  readonly onOpen: ((link: ChildRunLink) => void) | undefined;
   /** The agent's step on the hue wheel as a token; absent where the window gives it none. */
   readonly hueTokenName: string | undefined;
   readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
@@ -143,6 +143,16 @@ function ChildRunRow(props: {
 }): React.JSX.Element {
   const clockLocale = useClockLocale();
   const { link, depth } = props.row;
+  const { onOpen } = props;
+  const Row = onOpen === undefined ? "div" : "button";
+  const action =
+    onOpen === undefined
+      ? undefined
+      : {
+          type: "button" as const,
+          "data-open-child": link.childRunId,
+          onClick: () => onOpen(link),
+        };
   const { head, state } = link;
   const isSettled = isRunSettled(state);
   const className = [
@@ -187,14 +197,7 @@ function ChildRunRow(props: {
           />
         </button>
       )}
-      <button
-        type="button"
-        className={className}
-        data-open-child={link.childRunId}
-        data-state={state}
-        data-depth={depth}
-        onClick={() => props.onOpen(link)}
-      >
+      <Row className={className} data-state={state} data-depth={depth} {...action}>
         <span className="meridian-child-runs__line">
           <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
           {head.agentName === null ? null : (
@@ -251,7 +254,7 @@ function ChildRunRow(props: {
             formatDuration(durationOf(link, props.nowEpochMilliseconds), clockLocale),
           ].join(" · ")}
         </span>
-      </button>
+      </Row>
       {props.preview === undefined ? null : (
         <button
           type="button"

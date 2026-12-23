@@ -35,7 +35,8 @@ import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { secretsPlaceOf } from "./secrets-place.js";
-import { ProvidersPage, type AccountListReading, type AccountOperations } from "./ProvidersPage.js";
+import type { AccountListReading } from "./account-readout.js";
+import { ProvidersPage, type AccountOperations } from "./ProvidersPage.js";
 
 /** Names the registry read in a refusal, so a failure says which read failed. */
 const ACCOUNT_REGISTRY_READ_ORIGIN = "provider-accounts";
@@ -44,7 +45,11 @@ const ACCOUNT_REGISTRY_READ_ORIGIN = "provider-accounts";
 const UNREAD_REGISTRY: AccountListReading = { phase: "reading" };
 
 /** The Providers page, its reads and verbs answered by the daemon this window reaches. */
-export function ProvidersMount(): ReactNode {
+export function ProvidersMount({
+  selection,
+}: {
+  readonly selection?: string | undefined;
+}): ReactNode {
   const bridge = usePlatformBridge();
   // The scenario's frozen clock under the fixture, the real one otherwise.
   const clock = useClock();
@@ -128,11 +133,19 @@ export function ProvidersMount(): ReactNode {
         />
       )}
       <ProvidersPage
+        selection={selection}
         registry={registry}
         requestRegistryRead={requestRegistryRead}
         operations={operations}
         refreshWakeHelper={status.retry}
       />
+      {status.reply?.status === "refused" && (
+        <InlineRefusal
+          code={status.reply.refusal.code}
+          detail="Couldn't check credential storage and wake settings"
+          onTryAgain={status.retry}
+        />
+      )}
     </>
   );
 }

@@ -10,7 +10,7 @@ import {
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useReviewMenu } from "./header/hooks/useReviewMenu.js";
-import { usePreview } from "#renderer/hooks/usePreview.js";
+import { usePreview } from "#renderer/services/daemon/session/hooks/usePreview.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
@@ -38,6 +38,7 @@ import {
 } from "#renderer/registries/composer/registry.js";
 import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
+import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
 import { canEditSession } from "./rows/lifecycle.js";
 import { SessionFrame } from "./SessionFrame.js";
@@ -230,12 +231,14 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
             activity={{ kind: "history", sessionId: wireSessionId }}
           />
         ) : (
-          <PaneBody
-            descriptor={transcriptDescriptor}
-            context={transcriptContext}
-            isSessionOpen={props.sessionStore !== undefined}
-            sessionId={sessionId}
-          />
+          <ChildNavigationContext value={!isReadOnly}>
+            <PaneBody
+              descriptor={transcriptDescriptor}
+              context={transcriptContext}
+              isSessionOpen={props.sessionStore !== undefined}
+              sessionId={sessionId}
+            />
+          </ChildNavigationContext>
         )
       }
       workingLine={

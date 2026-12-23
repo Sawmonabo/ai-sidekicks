@@ -1,7 +1,33 @@
 import type { SettingsControl } from "../../types.js";
 
 /** Searchable Runtime controls in page order. */
-export const RUNTIME_CONTROLS = {
+export const RUNTIME_CONTROLS: Readonly<
+  Record<
+    | "state"
+    | "foldersThisMachineCanReach"
+    | "keepDiagnosticLogsFor"
+    | "keepSessionsFor"
+    | "packageCache"
+    | "cacheLimit"
+    | "deleteOldData"
+    | "backups"
+    | "backupFolder"
+    | "backupNow"
+    | "restore"
+    | "exportAllData"
+    | "eraseAllData"
+    | "workflowPort"
+    | "chainLimit"
+    | "runTime"
+    | "steps"
+    | "spend"
+    | "tokens"
+    | "memory"
+    | "traces"
+    | "providerMessages",
+    SettingsControl
+  >
+> = {
   state: { id: "state", label: "State" },
   foldersThisMachineCanReach: {
     id: "folders-this-machine-can-reach",
@@ -27,4 +53,4 @@ export const RUNTIME_CONTROLS = {
   memory: { id: "memory-cap", label: "Memory cap for tool processes" },
   traces: { id: "traces", label: "Record traces" },
   providerMessages: { id: "provider-messages", label: "Record raw provider messages" },
-} as const satisfies Readonly<Record<string, SettingsControl>>;
+};

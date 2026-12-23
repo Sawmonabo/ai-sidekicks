@@ -169,11 +169,7 @@ function renderNode(
         <li
           className="meridian-markdown__list-item"
           data-spread={node.spread === true || undefined}
-          value={
-            typeof node.data?.hProperties?.["value"] === "number"
-              ? node.data.hProperties["value"]
-              : undefined
-          }
+          value={node.data?.markerNumber}
         >
           {node.checked === null || node.checked === undefined ? null : (
             <span className="meridian-markdown__task">{node.checked ? "[x]" : "[ ]"}</span>

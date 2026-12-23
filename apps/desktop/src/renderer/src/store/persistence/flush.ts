@@ -43,4 +43,4 @@ class PendingSaves {
 }
 
 /** Shared by every window in this console document. No draft content enters UI storage. */
-export const pendingSaves = new PendingSaves();
+export const pendingSaves: PendingSaves = new PendingSaves();

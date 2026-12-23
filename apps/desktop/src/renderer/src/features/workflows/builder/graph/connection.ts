@@ -9,7 +9,11 @@ import type {
   WorkflowEdge,
   WorkflowNodeId,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
-import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import type {
+  WorkflowInputHandleSpec,
+  WorkflowNodeKindSpec,
+  WorkflowOutputHandleSpec,
+} from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowGraphCheckInput } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import { findingIssue, placeKind, sameConnection } from "../document.js";
 
@@ -114,7 +118,7 @@ export function insertKind(
 export function connectionPorts(
   graph: WorkflowGraphCheckInput,
   connection: NonNullable<Placement["connection"]>,
-) {
+): { input: WorkflowInputHandleSpec | undefined; output: WorkflowOutputHandleSpec | undefined } {
   const output =
     "source" in connection
       ? graph.nodeHandles[connection.source]?.outputs.find(

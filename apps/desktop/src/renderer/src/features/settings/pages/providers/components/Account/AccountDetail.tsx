@@ -16,7 +16,7 @@ import { estimatedReloginDaysAfterSignIn } from "../../quota-rows.js";
 /**
  * The selected account's details: its credential generation, when it was signed in, and
  * roughly how long a credential of its kind lasts. Its
- * daemon-minted id is never shown; the heading above names it.
+ * daemon-minted id is never shown. The row names it.
  *
  * The re-login horizon is omitted where the registry carries none: an estimate with no anchor
  * is a fabrication, and an "unknown" row would invite treating the present ones as known. Where

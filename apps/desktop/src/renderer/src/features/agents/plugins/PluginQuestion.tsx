@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import type { PluginOption, PluginSummary } from "@ai-sidekicks/contracts/plugin";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -7,7 +7,7 @@ import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
-import type { PluginChangeReply } from "./catalog.js";
+import type { PluginChangeReply, PluginSubmission } from "./catalog.js";
 
 const verbs = {
   install: { confirm: "Install", busy: "Installing…" },
@@ -22,33 +22,31 @@ export type PluginChange = keyof typeof verbs;
 export function PluginQuestion({
   plugin,
   change,
-  checking,
+  submission,
   options,
   onCancel,
-  onSettled,
+  onSaved,
   children,
 }: {
   readonly plugin: PluginSummary;
   readonly change: PluginChange;
-  readonly checking: boolean;
+  readonly submission: PluginSubmission;
   readonly options: readonly PluginOption[] | undefined;
   readonly onCancel: () => void;
-  readonly onSettled: (reply: PluginChangeReply) => void;
+  readonly onSaved: () => void;
   readonly children: ReactNode;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const { provider, id, displayName } = plugin;
   const name = useProviderName(provider);
   const fields = useRef(new Map<string, HTMLInputElement>());
-  const [pending, setPending] = useState(false);
+  const { pending, checking } = submission;
   const confirmation = useInlineConfirm(() => {
     if (!pending) onCancel();
   });
 
-  async function submit(form: HTMLFormElement): Promise<void> {
-    if (pending || checking || options === undefined) return;
-    const values = enteredOptions(fields.current, options);
-    setPending(true);
+  async function send(answers: readonly PluginOption[]): Promise<PluginChangeReply> {
+    const values = enteredOptions(fields.current, answers);
     const result =
       change === "remove"
         ? await callDaemon(bridge, "plugin.uninstall", { provider, id })
@@ -57,19 +55,22 @@ export function PluginQuestion({
           : await callDaemon(bridge, "plugin.install", {
               provider,
               id,
-              ...(options.length ? { options: values } : {}),
+              ...(answers.length ? { options: values } : {}),
             });
-    setPending(false);
-    if (result.status === "refused") {
-      onSettled(result);
-      return;
-    }
-    form.reset();
-    onSettled({
+    if (result.status === "refused") return result;
+    return {
       status: "served",
       value:
         "plugin" in result.value ? result.value.plugin : change === "remove" ? undefined : plugin,
-    });
+    };
+  }
+
+  async function submit(form: HTMLFormElement): Promise<void> {
+    if (pending || checking || options === undefined) return;
+    if (await submission.submit(() => send(options))) {
+      form.reset();
+      onSaved();
+    }
   }
 
   const question =

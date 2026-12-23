@@ -38,7 +38,7 @@ export function isAvailableInPlace(
 export function isDisabledInProject(
   entry: AgentDefinitionListEntry | SkillListEntry,
   projectId: string | undefined,
-  provider = entry.originProvider,
+  provider: SkillListEntry["originProvider"] = entry.originProvider,
 ): boolean {
   const exception = entry.projectVisibility?.find(
     (choice) => choice.projectId === projectId && choice.provider === provider,

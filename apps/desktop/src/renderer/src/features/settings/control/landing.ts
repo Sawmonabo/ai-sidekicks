@@ -16,7 +16,7 @@
 import { getWindow } from "@floating-ui/utils/dom";
 
 import { type Clock } from "#renderer/lib/clock.js";
-import { NEXT_ACT_EVENTS } from "#renderer/lib/next-act-events.js";
+import { onNextAct } from "#renderer/lib/next-act-events.js";
 import { scrollingAncestorOf } from "#renderer/lib/clipping-ancestors.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { SETTINGS_CONTROL_ATTRIBUTE } from "./anchor.js";
@@ -26,12 +26,8 @@ export class SettingsControlLanding {
   readonly #pageBody: HTMLElement;
   readonly #controlId: string;
   readonly #clock: Clock;
-  /** The person took over before the control was drawn, so it is no longer landed on. */
-  readonly #onPersonInput = (): void => {
-    this.stop();
-  };
+  #releaseInput: (() => void) | undefined;
   #mutationObserver: MutationObserver | undefined;
-  #isStopped = false;
 
   public constructor(pageBody: HTMLElement, controlId: string, clock: Clock) {
     this.#pageBody = pageBody;
@@ -56,27 +52,14 @@ export class SettingsControlLanding {
       attributes: true,
       attributeFilter: ["hidden"],
     });
-    for (const eventType of NEXT_ACT_EVENTS) {
-      ownerWindow.document.addEventListener(eventType, this.#onPersonInput, {
-        capture: true,
-        passive: true,
-      });
-    }
+    this.#releaseInput = onNextAct(ownerWindow.document, () => this.stop());
   }
 
   public stop(): void {
-    if (this.#isStopped) {
-      return;
-    }
-    this.#isStopped = true;
-    if (this.#mutationObserver === undefined) {
-      return;
-    }
-    this.#mutationObserver.disconnect();
-    const ownerDocument = this.#pageBody.ownerDocument;
-    for (const eventType of NEXT_ACT_EVENTS) {
-      ownerDocument.removeEventListener(eventType, this.#onPersonInput, { capture: true });
-    }
+    this.#mutationObserver?.disconnect();
+    this.#mutationObserver = undefined;
+    this.#releaseInput?.();
+    this.#releaseInput = undefined;
   }
 
   /** Land when the page draws the control outside any closed fold; answers whether it did. */

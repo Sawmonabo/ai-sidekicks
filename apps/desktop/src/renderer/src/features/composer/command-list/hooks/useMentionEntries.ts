@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { SessionFileSearchResponse } from "@ai-sidekicks/contracts/session/methods";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -13,7 +14,7 @@ export function useMentionEntries(
   directory: SessionDirectoryState,
   sender: string | undefined,
   query: string | undefined,
-) {
+): MentionEntries | undefined {
   const [files, setFiles] = useState<{
     readonly session: string;
     readonly prefix: string;
@@ -61,4 +62,9 @@ export function useMentionEntries(
     }
   }
   return { entries, refusal: reply?.status === "refused" ? reply.refusal : undefined };
+}
+
+interface MentionEntries {
+  readonly entries: readonly CommandListEntry[];
+  readonly refusal: ExtendedRefusal | undefined;
 }

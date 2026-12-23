@@ -4,6 +4,7 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatAge, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { attentionEntryPlace } from "./entry-place.js";
 import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
 
@@ -20,6 +21,7 @@ export function NotificationEntry(props: {
   readonly onOpen: ((place: AppRoute) => void) | undefined;
 }): React.JSX.Element {
   const { item, onOpen } = props;
+  const bridge = usePlatformBridge();
   const clockLocale = useClockLocale();
   const body = (
     <>
@@ -54,7 +56,10 @@ export function NotificationEntry(props: {
   return (
     <div className="meridian-attention__line">
       {row}
-      <ReleaseNotesButton address={releaseNotesAddress} className="meridian-attention__link" />
+      <ReleaseNotesButton
+        onOpen={() => bridge.native.openExternal(releaseNotesAddress)}
+        className="meridian-attention__link"
+      />
     </div>
   );
 }

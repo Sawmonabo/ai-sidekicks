@@ -41,15 +41,13 @@
   background: var(--meridian-surface-raised);
 }
 
-/* The selected row is marked by its edge and not by color alone; the detail section below
-   names the same account in its heading. */
+/* The selected row opens its credential details inline. */
 .meridian-accounts__row[aria-current="true"] {
   border-color: var(--meridian-accent);
   background: var(--meridian-surface-raised);
 }
 
-/* An account's identity as the provider reports it, never re-cased: on its row and atop its
-   detail alike. */
+/* Keep the provider's casing. */
 .meridian-accounts__identity {
   margin: 0;
   font-size: var(--meridian-text-md);

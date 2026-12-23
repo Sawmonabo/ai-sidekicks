@@ -27,6 +27,7 @@ import {
   type ChildRunTreeRow,
 } from "../child-run-tree.js";
 import { useChildTranscript } from "../hooks/useChildTranscript.js";
+import { openAgentsPane } from "../navigation.js";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 
 /** One child in the Sidekicks pane, with its own conversation, controls and ancestry. */
@@ -94,6 +95,21 @@ export function ChildRunView(props: {
   }, [childRunId, page, readPage, isFollowing]);
   const conversation =
     context === undefined ? undefined : { context, child, sessionStore, isFocused };
+  // A steer targets the agent's queue, even from an older run. A late reply must never
+  // reopen a view the person has already left.
+  const followSteer =
+    context?.entity?.kind === "run" &&
+    child.kind === "run" &&
+    (isRunSettled(child.state) || !props.isLatestRun)
+      ? () => {
+          if (root.current !== null) {
+            openAgentsPane(context.frameStore, sessionStore.sessionId, {
+              kind: "agent",
+              id: child.agentId,
+            });
+          }
+        }
+      : undefined;
   const refusal = page.refusal;
   const hasDocument = refusal === undefined || page.entries.length !== 0 || liveStart !== undefined;
   return (
@@ -197,7 +213,9 @@ export function ChildRunView(props: {
           },
         })
       )}
-      {conversation === undefined ? null : childControls.renderer()?.(conversation)}
+      {conversation === undefined
+        ? null
+        : childControls.renderer()?.({ ...conversation, onSteerQueued: followSteer })}
     </div>
   );
 }

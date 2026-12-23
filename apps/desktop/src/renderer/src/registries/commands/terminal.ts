@@ -45,7 +45,7 @@ class TerminalTargets {
 }
 
 /** Commands are registered at startup and reach the mounted emulator only at press time. */
-export const terminalTargets = new TerminalTargets();
+export const terminalTargets: TerminalTargets = new TerminalTargets();
 
 const paletteSource = new PublishedValue<Element | null>();
 

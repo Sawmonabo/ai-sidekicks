@@ -4,7 +4,7 @@ import type { RemovedWorktree } from "@ai-sidekicks/contracts/worktree/removed";
 import { FolderRemovalConfirm } from "#renderer/components/FolderRemovalConfirm/FolderRemovalConfirm.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { useProjectEdit } from "#renderer/features/settings/hooks/useProjectEdit.js";
+import { useRowEdit } from "#renderer/features/settings/hooks/useRowEdit.js";
 import { formatByteQuantity, formatDate, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { usePutBackWorktree } from "#renderer/services/daemon/hooks/usePutBackWorktree.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -23,7 +23,7 @@ export function KeptWorktreeRow(props: {
   const locale = useClockLocale();
   const size = sizeBytes === null ? undefined : formatByteQuantity(sizeBytes, locale);
   const [confirming, setConfirming] = useState(false);
-  const deletion = useProjectEdit();
+  const deletion = useRowEdit();
   const putBack = usePutBackWorktree(bridge);
   const pending = deletion.pending || putBack.pending;
   return (

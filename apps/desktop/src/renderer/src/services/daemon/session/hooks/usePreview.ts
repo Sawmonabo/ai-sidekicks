@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import { followPreview, type PreviewReading } from "#renderer/services/daemon/session/preview.js";
+import { followPreview, type PreviewReading } from "../preview.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";

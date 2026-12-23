@@ -12,7 +12,7 @@ import type { MachineSettingsBinding } from "#renderer/services/machine-settings
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { PreferenceRow } from "../../components/PreferenceRow.js";
-import { useProjectEdit } from "../../hooks/useProjectEdit.js";
+import { useRowEdit } from "../../hooks/useRowEdit.js";
 import { PROJECT_CONTROLS } from "./controls.js";
 
 /** The session picker asks this same question until a folder is chosen for one clone. */
@@ -23,7 +23,7 @@ export function CloneFolder(props: {
 }): ReactNode {
   const { bridge, preferences } = props;
   const clock = useClock();
-  const { submit, pending, refusal } = useProjectEdit();
+  const { submit, pending, refusal } = useRowEdit();
   const saved = preferences.settings.cloneFolder;
   const { reply, retry } = useDaemonRead(
     useCallback(

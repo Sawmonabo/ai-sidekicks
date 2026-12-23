@@ -15,12 +15,8 @@ import { unscriptedScenario } from "#test/helpers/fixture/bridge.js";
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { NEVER_SETTLES } from "#test/helpers/abandoned-pass.js";
-import {
-  ProvidersPage,
-  type AccountListReading,
-  type AccountOperations,
-  type ReadAccountList,
-} from "./ProvidersPage.js";
+import type { AccountListReading, ReadAccountList } from "./account-readout.js";
+import { ProvidersPage, type AccountOperations } from "./ProvidersPage.js";
 import { listedFixtureAccounts } from "#test/helpers/provider-accounts.js";
 
 /** Provider-published limit identifiers, which the page must never draw. */

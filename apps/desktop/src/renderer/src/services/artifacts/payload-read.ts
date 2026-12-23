@@ -102,7 +102,7 @@ async function completePayload(
 }
 
 /** Overlap the next window by up to three bytes to preserve a split UTF-8 character. */
-export const PAGE_BYTES = ARTIFACT_CHUNK_MAX_BYTES - 3;
+export const PAGE_BYTES: number = ARTIFACT_CHUNK_MAX_BYTES - 3;
 
 /** Read only the displayed page. Subsequent pages pin the first reply's version. */
 export async function readArtifactPage(

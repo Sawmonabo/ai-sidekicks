@@ -38,6 +38,7 @@ export interface SteerBoxProps {
   readonly clock: Clock;
   /** The daemon's handle for the child the box steers. */
   readonly childHandle: string;
+  readonly onSteerQueued?: (() => void) | undefined;
   /** A provider's own helper shares its parent's process and has no agent of its own. */
   readonly agent?: { readonly id: string; readonly bridge: PlatformBridge } | undefined;
   /** The agent the box steers, as the transcript names it: `Steer <name>`. */
@@ -51,6 +52,7 @@ export interface SteerBoxProps {
 /** The box that sends a steer to one child. */
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const { sessionStore, childHandle, agentName, agent, dispatcher, draftStore, clock } = props;
+  const { onSteerQueued } = props;
   const { sessionId, heldValues, sentMessages, composerRequests } = sessionStore;
   const matchesSend = useLocalKeybinding("composer.send");
   const label = agentName === null ? "Steer" : `Steer ${agentName}`;
@@ -105,7 +107,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
                 reply.refusal,
               );
             }
-            return;
+            return false;
           }
           const outcome = await dispatcher.steer({
             sessionId,
@@ -114,9 +116,9 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             clientIdempotencyKey,
             ...(edit === undefined ? {} : { replacesQueueItemId: edit.queueItemId }),
           });
-          if (outcome.kind === "queued") {
-            sentMessages.settle(key, outcome.response.queueItemId, clientIdempotencyKey);
-          }
+          if (outcome.kind !== "queued") return false;
+          sentMessages.settle(key, outcome.response.queueItemId, clientIdempotencyKey);
+          return outcome.response.state === "queued" || outcome.response.state === "admitted";
         })
         .catch((rejection: unknown) => {
           if (undoEdit === undefined) {
@@ -126,6 +128,10 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           }
           const refusal = steerSendFailedRefusal(rejection);
           forms.returnRefused(childHandle, { store: draftStore, key: draftKey }, content, refusal);
+          return false;
+        })
+        .then((accepted) => {
+          if (accepted) onSteerQueued?.();
         });
     },
     [
@@ -140,6 +146,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       sessionId,
       childHandle,
       dispatcher,
+      onSteerQueued,
     ],
   );
 

@@ -11,7 +11,7 @@ import {
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useSessionEntity } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import type { SystemMessageContent } from "../kinds.js";
+import type { SystemMessageContent } from "../content.js";
 
 /** Send Continue against the particular limit crossing, or open its matching inspector field. */
 export function LimitAction({

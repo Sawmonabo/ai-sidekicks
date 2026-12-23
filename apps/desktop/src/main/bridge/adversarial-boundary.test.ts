@@ -310,7 +310,7 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
       refused: [new ArrayBuffer(0), new Uint8Array([137, 80]), [137, 80], "iVBORw0KGgo=", null],
       refusal: "A pasted picture arrives as its bytes",
       accepted: new Uint8Array([137, 80, 78, 71]).buffer,
-      send: (payload) => invoke(BRIDGE_CHANNELS.savePastedImage, payload),
+      send: (bytes) => invoke(BRIDGE_CHANNELS.savePastedImage, { bytes }),
       acted: async () => await pastedPictures(userData),
     },
     {
