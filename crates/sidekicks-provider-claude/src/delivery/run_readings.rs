@@ -261,12 +261,16 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) streamed_blocks: ClaudeStreamedBlocks,
     /// The steers written `now` that no `result` has yet named taken.
     pub(crate) now_steers: HashSet<String>,
-    /// The run the reader kept holding the turn as it read the turn's end, a steer of it waiting.
+    /// The run the reader kept holding the turn until the stream settles its end.
     pub(crate) reader_carried_run: Option<RunId>,
     /// The runs whose end the daemon writes itself.
     pub(crate) daemon_ended: HashMap<RunId, ClaudeDaemonEndedRun>,
-    /// The end of each run that completed with a message waiting and went on into the next turn.
+    /// The last successful end held for another message or an independent agent's background work.
     pub(crate) carried_ends: HashMap<RunId, ClaudeTurnEndDelivery>,
+    /// The independent run Claude Code last reported idle, cleared on a running report.
+    pub(crate) idle_agent_run: Option<RunId>,
+    /// The independent run whose background command has a notification awaiting a result.
+    pub(crate) pending_command_notification: Option<RunId>,
     /// The newest run whose turn did not fit the window even after compaction, with its failure
     /// until the cut of that turn has it delivered.
     pub(crate) too_long_run: Option<ClaudeTooLongRun>,
@@ -294,16 +298,15 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) helper_calls: HashMap<String, ClaudeHelperCall>,
 }
 
-/// A turn's end as the stream delivers it on its run's binding: held while the daemon's own end
-/// of the run is not certain, or kept for a run carried into Claude Code's next turn, delivered
-/// after all should every steer that carried it be taken back before that turn opens.
+/// A turn's end on its run's binding, held for a daemon decision, a pending message or
+/// background work that can start another turn.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeTurnEndDelivery {
     /// The run's binding.
     pub(crate) binding_id: RuntimeBindingId,
     /// The turn's end as it composed.
     pub(crate) end: ClaudeTurnEnd,
-    /// The turn's number; `None` when the run had ended as the turn opened.
+    /// The turn's number, absent for an unnumbered turn or one whose end is already recorded.
     pub(crate) turn_number: Option<SafeInt<1>>,
 }
 
@@ -371,6 +374,8 @@ impl ClaudeStreamSession {
             reader_carried_run: None,
             daemon_ended: HashMap::new(),
             carried_ends: HashMap::new(),
+            idle_agent_run: None,
+            pending_command_notification: None,
             too_long_run: None,
             gate: TerminalEmissionGate::new(),
             command_tasks: ClaudeCommandTasks::default(),
@@ -441,6 +446,13 @@ impl ClaudeStreamSession {
     // longer complete.
     fn forget_ended_run(&mut self, routes: &ClaudeRunRoutes, run_id: RunId) {
         routes.forget_run(run_id);
+        self.carried_ends.remove(&run_id);
+        if self.idle_agent_run == Some(run_id) {
+            self.idle_agent_run = None;
+        }
+        if self.pending_command_notification == Some(run_id) {
+            self.pending_command_notification = None;
+        }
         self.initialized_runs.remove(&run_id);
         self.open_tool_calls.clear();
     }

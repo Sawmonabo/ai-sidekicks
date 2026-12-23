@@ -21,11 +21,14 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::sync::Notify;
 
 use super::{ProviderTokenCustody, TokenAccountRegistration, TokenCustodyError, read_sealed_token};
+use crate::account::credential_home::reset_credential_home;
+use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::tests::create_workflow_steps_table;
 use crate::account::registry::{
     AccountAdmission, MintedAccount, ProviderAccountRegistry, open_test_registry,
 };
 use crate::driver::ProviderAccountFolders;
+use crate::driver::contract::MockProviderDriver;
 use crate::driver::contract::account::ProviderTokenStatusLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
@@ -65,7 +68,7 @@ struct ScriptedStatusLegs {
 }
 
 struct Fixture {
-    _database: TestDatabase,
+    database: TestDatabase,
     data_folder: tempfile::TempDir,
     registry: Arc<ProviderAccountRegistry>,
     keychain: Arc<CountingKeychain>,
@@ -106,7 +109,7 @@ impl Fixture {
             )]),
         ));
         Self {
-            _database: database,
+            database,
             data_folder,
             registry,
             keychain,
@@ -432,13 +435,11 @@ async fn a_resupply_of_an_account_that_signs_in_another_way_is_refused() {
         .await
         .expect("the signed-in account is admitted");
 
+    let home_lock = AccountHomeLock::default();
+    let hold = home_lock.hold(signed_in.account_id.clone()).await;
     let refused = fixture
         .custody
-        .replace(
-            signed_in.account_id.clone(),
-            &folders(&minted),
-            &secret("pasted"),
-        )
+        .replace(&hold, &secret("pasted"))
         .await
         .expect_err("a pasted token never replaces a sign-in");
 
@@ -468,48 +469,97 @@ async fn a_resupply_of_an_account_that_signs_in_another_way_is_refused() {
     );
 }
 
-/// A token or key account whose sealed token was lost takes the re-supplied one, its only repair,
-/// and its generation rises. Fails when the re-supply is decided by whether a token is sealed
-/// rather than by the account's kind of sign-in.
+// A signed-out account has no sealed credential, but can be signed back in under the same id.
 #[rstest]
 #[case::token(ProviderAuthMode::OauthToken)]
 #[case::key(ProviderAuthMode::ApiKey)]
 #[tokio::test]
-async fn a_token_account_with_no_sealed_token_takes_a_resupply(#[case] mode: ProviderAuthMode) {
+async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
+    #[case] mode: ProviderAuthMode,
+) {
     let fixture = Fixture::new().await;
     fixture.answer(StatusAnswer::Accepts(mode));
-    let minted = fixture.mint();
+    let account_id = fixture.register("Pasted", "first").await;
+    let home_lock = AccountHomeLock::default();
+    let mut driver = MockProviderDriver::new();
+    let forgotten = account_id.clone();
+    driver
+        .expect_forget_account()
+        .withf(move |id| *id == forgotten)
+        .times(1)
+        .returning(|_| Box::pin(async { Ok(()) }));
+
+    reset_credential_home(
+        &fixture.registry,
+        &home_lock,
+        &driver,
+        account_id.clone(),
+        &fixture.custody,
+    )
+    .await
+    .expect("the pasted credential is destroyed");
+    assert!(
+        sealed_value(fixture.keychain.inner(), &account_id)
+            .await
+            .is_none()
+    );
     let account = fixture
         .registry
-        .admit(
-            &minted,
-            &AccountAdmission {
-                display_label: Some(registration("Pasted").display_label),
-                billing_mode: BillingMode::Subscription,
-                health: None,
-                observed_auth_mode: Some(mode),
-            },
-        )
+        .read(account_id.clone())
         .await
-        .expect("the token account is admitted");
+        .expect("the account stays registered");
+    assert_eq!(account.credential_generation.get(), 2);
+    assert_eq!(account.observed_auth_mode, Some(mode));
+    assert_eq!(
+        account
+            .display_label
+            .expect("the account keeps its name")
+            .as_str(),
+        "Pasted"
+    );
+    assert!(account.is_default);
+    assert_eq!(
+        account.health.map(|health| health.state),
+        Some(ProviderAccountHealthState::ReauthRequired)
+    );
 
+    let hold = home_lock.hold(account_id.clone()).await;
+    fixture
+        .database
+        .reader()
+        .execute_batch(
+            "CREATE TRIGGER refuse_replacement BEFORE UPDATE OF health_state ON provider_accounts
+             BEGIN SELECT RAISE(ABORT, 'forced'); END",
+        )
+        .expect("the registry write is made to fail");
+    let refused = fixture
+        .custody
+        .replace(&hold, &secret("refused"))
+        .await
+        .expect_err("a replacement has to commit its generation");
+    assert!(matches!(refused, TokenCustodyError::Registry(_)));
+    assert!(
+        sealed_value(fixture.keychain.inner(), &account_id)
+            .await
+            .is_none()
+    );
+    fixture
+        .database
+        .reader()
+        .execute_batch("DROP TRIGGER refuse_replacement")
+        .expect("registry writes can resume");
     let replaced = fixture
         .custody
-        .replace(
-            account.account_id.clone(),
-            &folders(&minted),
-            &secret("again"),
-        )
+        .replace(&hold, &secret("again"))
         .await
-        .expect("the lost token is replaced");
-
+        .expect("the signed-out account takes another token");
     assert_eq!(
-        sealed_value(fixture.keychain.inner(), &account.account_id)
+        sealed_value(fixture.keychain.inner(), &account_id)
             .await
             .as_deref(),
         Some("again")
     );
-    assert_eq!(replaced.credential_generation.get(), 2);
+    assert_eq!(replaced.credential_generation.get(), 3);
     assert_eq!(replaced.observed_auth_mode, Some(mode));
 }
 
@@ -540,11 +590,13 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
         Some(ProviderAccountHealthState::Authenticated)
     );
     let account_id = account.account_id;
+    let home_lock = AccountHomeLock::default();
+    let hold = home_lock.hold(account_id.clone()).await;
 
     fixture.answer(StatusAnswer::Refuses);
     let refused = fixture
         .custody
-        .replace(account_id.clone(), &folders(&minted), &secret("refused"))
+        .replace(&hold, &secret("refused"))
         .await
         .expect_err("a token the provider refuses replaces nothing");
     assert!(matches!(refused, TokenCustodyError::NotAccepted));
@@ -559,7 +611,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     fixture.answer(StatusAnswer::Accepts(ProviderAuthMode::OauthToken));
     fixture
         .custody
-        .replace(account_id.clone(), &folders(&minted), &secret("second"))
+        .replace(&hold, &secret("second"))
         .await
         .expect("the token is replaced and handed");
     assert_eq!(
@@ -575,7 +627,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     *lock(&fixture.status_legs.is_hand_failing) = true;
     let failed = fixture
         .custody
-        .replace(account_id.clone(), &folders(&minted), &secret("third"))
+        .replace(&hold, &secret("third"))
         .await
         .expect_err("a hand that fails answers its failure");
 

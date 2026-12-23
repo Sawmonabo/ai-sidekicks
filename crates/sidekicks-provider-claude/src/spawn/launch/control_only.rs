@@ -12,14 +12,16 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{
+    PROVIDER_ACCOUNT_EMAIL_MAX_LEN, ProviderAccountId,
+};
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
-use sidekicks_provider::lenient_json::read_is_non_empty_text;
+use sidekicks_provider::lenient_json::{read_is_non_empty_text, read_lenient};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::sync::{Mutex, mpsc};
 
@@ -104,8 +106,7 @@ struct InitializeAccount {
     account: Option<AccountSources>,
 }
 
-// The account's email and subscription are read only as whether each is a non-empty string, never
-// kept. A claude.ai subscriber's reply names its subscription in place of a token source.
+// A claude.ai subscriber's reply names its subscription in place of a token source.
 #[derive(Deserialize)]
 struct AccountSources {
     #[serde(rename = "tokenSource", default)]
@@ -118,20 +119,20 @@ struct AccountSources {
         deserialize_with = "read_is_non_empty_text"
     )]
     subscription: bool,
-    #[serde(default, deserialize_with = "read_is_non_empty_text")]
-    email: bool,
+    #[serde(default, deserialize_with = "read_lenient")]
+    email: Option<String>,
 }
 
 /// How an `initialize` reply's account says a process is signed in: the source Claude Code names
 /// for its token and for its API key, each `None` where it names none, whether it names a claude.ai
-/// subscription, which it names in place of a token source, and whether it names the account's
-/// email, which is never kept.
+/// subscription, which it names in place of a token source, and who signed in.
 #[derive(Default)]
 pub(crate) struct ClaudeSignInSources {
     token_source: Option<String>,
     api_key_source: Option<String>,
     has_subscription: bool,
-    has_email: bool,
+    /// A fresh configuration may first learn the account's name from this reply.
+    pub(crate) email: Option<FreeFormText<PROVIDER_ACCOUNT_EMAIL_MAX_LEN>>,
 }
 
 impl ForwardedArrivals {
@@ -474,11 +475,6 @@ impl ClaudeSignInSources {
     pub(crate) fn has_subscription(&self) -> bool {
         self.has_subscription
     }
-
-    /// Whether the reply named the account's email.
-    pub(crate) fn has_email(&self) -> bool {
-        self.has_email
-    }
 }
 
 /// Brings a process up on the executable's home with nothing kept, under `provider_account_id`'s
@@ -506,7 +502,7 @@ pub(crate) async fn probe_claude_sign_in(
     read_sign_in_sources(reply?)
 }
 
-/// Takes the account fields the provider reports, without keeping its email or credentials.
+/// Takes the provider's account fields without reading a credential.
 pub(crate) fn read_sign_in_sources(
     reply: Option<Box<RawValue>>,
 ) -> Result<ClaudeSignInSources, ClaudeLaunchError> {
@@ -527,7 +523,9 @@ pub(crate) fn read_sign_in_sources(
         token_source: named(sources.token_source),
         api_key_source: named(sources.api_key_source),
         has_subscription: sources.subscription,
-        has_email: sources.email,
+        email: sources
+            .email
+            .and_then(|email| FreeFormText::new(email).ok()),
     }))
 }
 

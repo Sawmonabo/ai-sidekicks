@@ -101,6 +101,18 @@ impl ClaudeDeliveryStream {
                     (Vec::new(), None, None)
                 }
                 ClaudeWireFrameKind::SystemTaskNotification => {
+                    // A background shell can outlive idle. Its notification starts a turn after
+                    // the task disappears from the list, so that empty list cannot finish it.
+                    if session.is_independent_agent
+                        && readings.turn.is_none()
+                        && let Some(command) = task
+                            .task_id()
+                            .and_then(|id| readings.command_tasks.held_command(id))
+                        && command.start.is_backgrounded
+                        && readings.carried_ends.contains_key(&command.start.run_id)
+                    {
+                        readings.pending_command_notification = Some(command.start.run_id);
+                    }
                     // The notification is the held call's result as Claude Code sent it.
                     let end = held.release(&task).map(|mut end| {
                         if is_tracing {

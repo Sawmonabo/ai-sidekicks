@@ -25,44 +25,14 @@ pub const SESSION_RUN_IDS_SQL: &str = "
   UNION
   SELECT run_id FROM run_execution_contexts WHERE session_id = @sessionId";
 
-// The projection may stop at a damaged event. Fall back to the birth where it has no row.
-static LEAD_RUN_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT ids.runId FROM ({SESSION_RUN_IDS_SQL}) AS ids
-         LEFT JOIN runs ON runs.run_id = ids.runId
-         WHERE runs.parent_run_id IS NULL AND (runs.run_id IS NOT NULL OR NOT EXISTS (
-             SELECT 1 FROM session_events AS queued WHERE queued.run_id = ids.runId
-               AND queued.session_id = @sessionId AND queued.type = '{}'
-               AND CASE WHEN json_valid(queued.payload) THEN
-                 json_extract(queued.payload, '$.parentRunId') IS NOT NULL ELSE 1 END))",
-        SessionEventType::AgentRunQueued.as_str()
-    )
-});
-
-/// The runs that can own the session's own conversation, including a lead the rebuild missed.
-pub(crate) fn read_lead_run_ids(
-    reader: &Connection,
-    session_id: &SessionId,
-) -> rusqlite::Result<Vec<RunId>> {
-    read_run_ids(reader, session_id, &LEAD_RUN_IDS_SQL)
-}
-
 /// The ids of `session_id`'s runs, as [`SESSION_RUN_IDS_SQL`] finds them, read on `reader`, inside
 /// the caller's snapshot where it holds one. Fails as SQLite fails or a stored id does not read.
 pub(crate) fn read_session_run_ids(
     reader: &Connection,
     session_id: &SessionId,
 ) -> rusqlite::Result<Vec<RunId>> {
-    read_run_ids(reader, session_id, SESSION_RUN_IDS_SQL)
-}
-
-fn read_run_ids(
-    reader: &Connection,
-    session_id: &SessionId,
-    sql: &str,
-) -> rusqlite::Result<Vec<RunId>> {
     reader
-        .prepare_cached(sql)?
+        .prepare_cached(SESSION_RUN_IDS_SQL)?
         .query_map(
             named_params! { "@sessionId": session_id.text().as_str() },
             |row| text_column(row, 0, |text| RunId::new(&text)),

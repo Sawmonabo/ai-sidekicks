@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub(crate) use self::person::ClaudePersonConfigFiles;
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};

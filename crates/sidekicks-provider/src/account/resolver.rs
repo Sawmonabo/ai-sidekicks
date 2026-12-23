@@ -305,6 +305,7 @@ mod tests {
     use crate::account::registry::{
         HealthObservation, HealthObserver, ProviderAccountRegistry, open_test_registry,
     };
+    use crate::driver::contract::account::ProviderSignInObservation;
     use crate::driver::schema::schema_parts;
     use crate::driver::stand_in_providers::stand_in_descriptor_of;
     use crate::driver::test_registry::{first_provider, second_provider};
@@ -544,11 +545,7 @@ mod tests {
             observed_at: WireInstant::now(),
         };
         registry
-            .record_token_replacement(
-                account_id.clone(),
-                &observation,
-                ProviderAuthMode::OauthToken,
-            )
+            .record_token_replacement(&account_id, &observation, ProviderAuthMode::OauthToken)
             .await
             .expect("the replaced token is stored");
         assert_eq!(
@@ -562,8 +559,11 @@ mod tests {
         registry
             .record_sign_in(
                 account_id,
-                &observation,
-                Some(ProviderAuthMode::OauthSubscription),
+                &WireInstant::now(),
+                &ProviderSignInObservation::read_now(
+                    Some(ProviderAuthMode::OauthSubscription),
+                    true,
+                ),
             )
             .await
             .expect("the sign-in is stored");

@@ -475,6 +475,10 @@ impl QueueRunLifecycle {
             drop(reconciled.send(self.reconcile_now(session_id).await));
         }
         if work.is_closed {
+            self.deps
+                .admission
+                .release_session_bridges(session_id)
+                .await;
             self.forget_session(session_id);
         }
     }

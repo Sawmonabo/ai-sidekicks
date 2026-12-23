@@ -52,7 +52,7 @@ pub mod reported_tool_servers;
 mod spawn_config;
 
 /// The statements the binding reads prepare on a read connection: one binding, many runs', the
-/// newest resumable one of many runs and of many runs on one provider, every resumable one, and
+/// newest one on a provider, every resumable one, the latest tool server report, and
 /// one provider's conversations.
 pub const RUNTIME_BINDING_STORE_STATEMENT_CAPACITY: usize = 6;
 
@@ -81,13 +81,6 @@ const SELECT_BINDING_SQL: &str = select_bindings!("WHERE id = ?");
 // placeholders is built per count or reaches SQLite's bound on them.
 const SELECT_BINDINGS_OF_RUNS_SQL: &str = select_bindings!(
     "WHERE run_id IN (SELECT value FROM json_each(@run_ids)) ORDER BY run_id, created_at, id"
-);
-
-// The run index serves each run; only the newest row is read.
-const SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL: &str = select_bindings!(
-    "WHERE run_id IN (SELECT value FROM json_each(@run_ids)) AND resume_handle IS NOT NULL
-     ORDER BY created_at DESC, id DESC
-     LIMIT 1"
 );
 
 const SELECT_NEWEST_BINDING_ON_PROVIDER_SQL: &str = select_bindings!(
@@ -630,23 +623,6 @@ pub fn read_bindings_of_runs(
     let listed = [json_list_binding("@run_ids", &run_ids)];
     let rows = statement.query_map(named_bindings(&listed).as_slice(), binding_from_row)?;
     rows.collect()
-}
-
-/// The newest binding of `run_ids` with a resume handle, by when each was recorded and then by id,
-/// in a one-row read; `None` when none has one. Fails on a database error or a stored row that
-/// does not read.
-pub fn read_newest_resumable_binding_of_runs(
-    reader: &Connection,
-    run_ids: &[RunId],
-) -> rusqlite::Result<Option<RuntimeBinding>> {
-    if run_ids.is_empty() {
-        return Ok(None);
-    }
-    let listed = [json_list_binding("@run_ids", &run_ids)];
-    reader
-        .prepare_cached(SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL)?
-        .query_row(named_bindings(&listed).as_slice(), binding_from_row)
-        .optional()
 }
 
 /// Reads the latest binding on a provider, optionally requiring a resume handle. Fails on a bad row.

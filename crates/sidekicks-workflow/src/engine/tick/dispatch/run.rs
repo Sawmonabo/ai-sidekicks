@@ -14,7 +14,9 @@ use crate::engine::tick::step_failure::{passed_on_outputs, step_retry};
 use crate::engine::tick::{StepReportKind, StepSettlement};
 use crate::kinds::records::StepRecords;
 use crate::kinds::step_context::StepContext;
-use crate::kinds::{NodeKind, StepFailure, StepOutcome, uncoded_step_error};
+use crate::kinds::{
+    NodeKind, StepAdmissionNeed, StepAdmissionShape, StepFailure, StepOutcome, uncoded_step_error,
+};
 
 impl StepDispatch {
     /// Runs the executor of `kind`, the kind of `node`, over `inputs` with `context`, sending
@@ -146,7 +148,7 @@ pub(super) async fn execute(
         let call_inputs = vec![vec![item]];
         // Kept only where a failing call may go on, since only then are its items passed on.
         let kept_inputs = (can_go_on && is_last_try).then(|| call_inputs.clone());
-        let failure = match kind.executor.execute(context, call_inputs).await {
+        let mut failure = match kind.executor.execute(context, call_inputs).await {
             Ok(StepOutcome::Outputs(outputs)) => {
                 append_item_outputs(&mut joined, outputs, call_index);
                 continue;
@@ -169,6 +171,13 @@ pub(super) async fn execute(
                 StepFailure::Failed(_) | StepFailure::Process { .. }
             )
         {
+            // The input is already reserved. Only the error message is new on a passed-on item.
+            if let StepAdmissionNeed::Gate(StepAdmissionShape::QuickCode { output_bytes, .. }) =
+                kind.executor.admission_need(node)
+                && let Some(error) = failure.error_mut()
+            {
+                context.retain_quick_output(error_members(error).0.as_str().len(), output_bytes);
+            }
             let outputs = passed_on_call_outputs(node, kind, failure, &call_inputs, call_index);
             append_item_outputs(&mut joined, outputs, call_index);
         } else {

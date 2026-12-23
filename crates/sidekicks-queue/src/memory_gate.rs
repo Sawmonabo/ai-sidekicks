@@ -2,12 +2,12 @@
 //!
 //! Ready entries wait in one line in the order they became ready; the gate weighs only the head,
 //! against the machine's available memory read afresh, less a headroom, less the reservation of
-//! everything admitted and not yet finished. When nothing is admitted the head starts whatever its
-//! size, so work never stalls on a full machine. A start whose size is an estimate waits 1.5 s
-//! after the last such start, so the reading shows the first one's growth before the next is
-//! weighed. The gate weighs when an entry joins the line or gives up its reservation, when the
-//! spacing ends, when the caller's tick asks, and once a second while the head waits for memory,
-//! so memory another program frees is seen; with nothing waiting no timer runs.
+//! everything admitted and not yet finished. When every admitted run needs a tool to proceed
+//! or none is admitted, the head starts even on a full machine.
+//! A start whose size is an estimate waits 1.5 s after the last such start, so the reading
+//! shows the first one's growth before the next is weighed. The gate weighs when an entry
+//! joins the line or gives up its reservation, when the spacing ends, when the caller's tick
+//! asks, and once a second while the head waits for memory. No timer runs on an empty line.
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -151,6 +151,8 @@ struct AdmissionEntry {
     work: AdmissionWork,
     state: MemoryAdmissionState,
     held_bytes: u64,
+    // Parallel tools may all be waiting for admission on behalf of one agent.
+    tool_waits: usize,
     observed_peak_bytes: Option<u64>,
     outcome: watch::Sender<Option<AdmissionOutcome>>,
 }
@@ -161,8 +163,10 @@ struct GateState {
     next_entry_id: EntryId,
     learned_peak_by_node: LruCache<String, u64>,
     learned_peak_by_kind: HashMap<EstimatedKind, u64>,
-    held_bytes: u64,
-    admitted_count: usize,
+    // Reservations can grow after admission. Their sum must still release each one exactly.
+    held_bytes: u128,
+    // Admitted jobs that can progress without another admission.
+    active_count: usize,
     // The last estimated start still admitted, and when it started: an ended one spaces nothing.
     last_estimated_start: Option<(EntryId, Instant)>,
 }
@@ -197,6 +201,8 @@ pub(crate) struct MemoryAdmission {
     id: EntryId,
 }
 
+struct ToolWait(Weak<MemoryAdmission>);
+
 impl MemoryGate {
     /// The gate over the machine `figures` describe, reading its available memory through
     /// `read_available` and a process's peak through `read_peak`. Must be called inside a tokio
@@ -219,7 +225,7 @@ impl MemoryGate {
                 learned_peak_by_node: LruCache::new(LEARNED_NODE_CAPACITY),
                 learned_peak_by_kind: HashMap::new(),
                 held_bytes: 0,
-                admitted_count: 0,
+                active_count: 0,
                 last_estimated_start: None,
             }),
             changed: Arc::clone(&changed),
@@ -272,6 +278,7 @@ impl MemoryGate {
                 work,
                 state: MemoryAdmissionState::Waiting,
                 held_bytes: 0,
+                tool_waits: 0,
                 observed_peak_bytes: None,
                 outcome,
             },
@@ -292,6 +299,21 @@ impl MemoryGate {
 }
 
 impl MemoryAdmission {
+    /// Keeps the caller's reservation while a tool runs, allowing the FIFO head to start if
+    /// every admitted agent needs another admission to make progress.
+    pub(crate) fn wait_for_tool(self: &Arc<Self>) -> impl Drop + Send + use<> {
+        let mut state = self.shared.lock();
+        let entry = state.entry_mut(self.id);
+        entry.tool_waits += 1;
+        if entry.state == MemoryAdmissionState::Admitted && entry.tool_waits == 1 {
+            state.active_count -= 1;
+            if state.active_count == 0 {
+                self.shared.changed.notify_one();
+            }
+        }
+        ToolWait(Arc::downgrade(self))
+    }
+
     /// Where the admission stands.
     pub(crate) fn state(&self) -> MemoryAdmissionState {
         self.shared.lock().entry(self.id).state
@@ -403,6 +425,25 @@ impl StepAdmissionTicket for MemoryAdmission {
         keep_peak(entry, peak_bytes);
         Ok(())
     }
+
+    fn reserve_quick_output(&self, bytes: u64) {
+        let mut state = self.shared.lock();
+        let entry = state.entry_mut(self.id);
+        let AdmissionWork::Step(StepAdmissionWork::QuickCode { output_bytes, .. }) =
+            &mut entry.work
+        else {
+            unreachable!("only a Quick interpreter reports its retained output")
+        };
+        // A parked ticket takes the larger reservation when it rejoins the line.
+        let growth = bytes.saturating_sub(*output_bytes);
+        *output_bytes = (*output_bytes).max(bytes);
+        if entry.state == MemoryAdmissionState::Admitted {
+            let held = entry.held_bytes;
+            entry.held_bytes = held.saturating_add(growth);
+            let added = entry.held_bytes - held;
+            state.held_bytes += u128::from(added);
+        }
+    }
 }
 
 impl ProviderStartEstimate {
@@ -458,6 +499,20 @@ impl Drop for GateShared {
     fn drop(&mut self) {
         // The weighing task holds only a weak reference; waking it lets it see the gate is gone.
         self.changed.notify_one();
+    }
+}
+
+impl Drop for ToolWait {
+    fn drop(&mut self) {
+        let Some(place) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = place.shared.lock();
+        let entry = state.entry_mut(place.id);
+        entry.tool_waits -= 1;
+        if entry.state == MemoryAdmissionState::Admitted && entry.tool_waits == 0 {
+            state.active_count += 1;
+        }
     }
 }
 
@@ -532,11 +587,11 @@ impl GateShared {
                 return Weighed::WaitUntil(last + ESTIMATED_START_SPACING);
             }
             let bytes = state.reservation_bytes(head, &self.figures);
-            if state.admitted_count > 0 {
+            if state.active_count > 0 {
                 let Some(room_bytes) = room_bytes else {
                     return Weighed::NeedsReading;
                 };
-                if bytes > room_bytes.saturating_sub(state.held_bytes) {
+                if u128::from(bytes) > u128::from(room_bytes).saturating_sub(state.held_bytes) {
                     return Weighed::WaitUntil(Instant::now() + WAITING_REWEIGH);
                 }
             }
@@ -544,12 +599,14 @@ impl GateShared {
             if is_estimate {
                 state.last_estimated_start = Some((head, Instant::now()));
             }
-            state.held_bytes += bytes;
-            state.admitted_count += 1;
+            state.held_bytes += u128::from(bytes);
             let entry = state.entry_mut(head);
             entry.state = MemoryAdmissionState::Admitted;
             entry.held_bytes = bytes;
             entry.outcome.send_replace(Some(AdmissionOutcome::Admitted));
+            if entry.tool_waits == 0 {
+                state.active_count += 1;
+            }
         }
         Weighed::Idle
     }
@@ -602,14 +659,14 @@ impl GateState {
             AdmissionWork::Step(StepAdmissionWork::QuickCode {
                 budget_bytes,
                 input_bytes,
-                output_max_bytes,
+                output_bytes,
                 ..
-            }) => {
-                node_peak.unwrap_or(*budget_bytes)
-                    + figures.quick_thread_bytes
-                    + input_bytes
-                    + output_max_bytes
-            }
+            }) => node_peak
+                .unwrap_or(*budget_bytes)
+                .min(*budget_bytes)
+                .saturating_add(figures.quick_thread_bytes)
+                .saturating_add(*input_bytes)
+                .saturating_add(*output_bytes),
             AdmissionWork::Ingest {
                 file_bytes,
                 picture_pixels,
@@ -634,8 +691,10 @@ impl GateState {
     fn free_reservation(&mut self, id: EntryId) {
         let entry = self.entry_mut(id);
         let held_bytes = std::mem::take(&mut entry.held_bytes);
-        self.held_bytes -= held_bytes;
-        self.admitted_count -= 1;
+        if entry.tool_waits == 0 {
+            self.active_count -= 1;
+        }
+        self.held_bytes -= u128::from(held_bytes);
         if self
             .last_estimated_start
             .is_some_and(|(last, _)| last == id)

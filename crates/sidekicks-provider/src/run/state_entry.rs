@@ -2,6 +2,10 @@
 //! carries, and the expected state, failure category and recovery condition the driver decided it
 //! from. The run engine builds the whole write from it.
 
+use std::fmt;
+use std::sync::Arc;
+
+use serde_json::Value;
 use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -14,6 +18,40 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::text::FreeFormText;
+
+/// A provider's JSON answer, shared across delivery retries and kept out of diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StructuredRunOutput(Arc<str>);
+
+impl StructuredRunOutput {
+    /// The complete JSON document, including a literal `null` when the provider returned it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&Value> for StructuredRunOutput {
+    fn from(value: &Value) -> Self {
+        Self(value.to_string().into())
+    }
+}
+
+impl TryFrom<&str> for StructuredRunOutput {
+    type Error = serde_json::Error;
+
+    fn try_from(text: &str) -> Result<Self, Self::Error> {
+        let document = serde_json::from_str::<&serde_json::value::RawValue>(text)?;
+        Ok(Self(document.get().into()))
+    }
+}
+
+impl fmt::Debug for StructuredRunOutput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StructuredRunOutput")
+            .finish_non_exhaustive()
+    }
+}
 
 /// The state a change enters, with what that state's event carries beyond the transition itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +75,8 @@ pub enum RunStateEntry {
     Completed {
         /// Set only on a terminal the daemon itself closed.
         intended_close: Option<True>,
+        /// The run's schema-constrained answer, stored locally beside the completion.
+        structured_output: Option<StructuredRunOutput>,
     },
     /// Into `interrupted`.
     Interrupted {

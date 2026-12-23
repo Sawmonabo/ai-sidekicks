@@ -12,6 +12,7 @@ use serde_json::Value;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -122,7 +123,7 @@ pub struct RecordingRunEngine {
     refuses_overlapping_daemon_turns: AtomicBool,
     daemon_turns_starting: AtomicUsize,
     leaves_turns_unnumbered: AtomicBool,
-    session_legs: Mutex<HashMap<SessionId, RuntimeBinding>>,
+    session_legs: Mutex<HashMap<(SessionId, ProviderId), RuntimeBinding>>,
     token_limit_runs: Mutex<HashSet<RunId>>,
     changed: Notify,
 }
@@ -241,9 +242,9 @@ impl RecordingRunEngine {
         self.daemon_turns_held.store(count, Ordering::SeqCst);
     }
 
-    /// Makes `leg` the stored leg `session_id`'s reads answer; a session with none never ran.
+    /// Makes `leg` the session's stored conversation on its provider.
     pub fn set_session_leg(&self, session_id: SessionId, leg: RuntimeBinding) {
-        lock(&self.session_legs).insert(session_id, leg);
+        lock(&self.session_legs).insert((session_id, leg.provider_name.clone()), leg);
     }
 
     /// Waits until `found` finds what it looks for in the calls so far, checked again at each new
@@ -457,8 +458,11 @@ impl RunHost for RecordingRunEngine {
     fn read_session_leg(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
-        let leg = lock(&self.session_legs).get(&session_id).cloned();
+        let leg = lock(&self.session_legs)
+            .get(&(session_id, provider))
+            .cloned();
         async move { Ok(leg) }.boxed()
     }
 

@@ -91,12 +91,12 @@ fn prepare_program_admission(
         StepAdmissionShape::Script { runtime } => StepAdmissionWork::Script { runtime, node_key },
         StepAdmissionShape::QuickCode {
             budget_bytes,
-            output_max_bytes,
+            output_bytes,
         } => StepAdmissionWork::QuickCode {
             budget_bytes,
             input_bytes: u64::try_from(json_utf8_byte_length(&inputs)?)
                 .expect("a length held in memory fits in 64 bits"),
-            output_max_bytes,
+            output_bytes,
             node_key,
         },
     })

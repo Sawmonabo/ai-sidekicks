@@ -17,6 +17,7 @@ use sidekicks_contracts::provider::driver::declared_loss::DeclaredLossKind;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::RequestedEffort;
+use sidekicks_provider::driver::test_registry::second_provider;
 use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -42,9 +43,16 @@ fn brief() -> Arc<ComposedBrief> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preparation {
+    Ready,
+    Unreadable,
+    MissingDriver,
+}
+
 struct Move {
     locks: KeyedLock<AgentId>,
-    fails_before_open: bool,
+    preparation: Preparation,
     brief: Arc<ComposedBrief>,
     driver: Arc<DriverCalls>,
     settlements: Mutex<Vec<(bool, usize)>>,
@@ -62,7 +70,7 @@ impl AgentSwitchBoundary for Move {
         mut target: RunTarget,
     ) -> BoxFuture<'static, Result<SettledRunBinding, Box<dyn Error + Send + Sync>>> {
         async move {
-            if self.fails_before_open {
+            if self.preparation == Preparation::Unreadable {
                 return Err(Box::<dyn Error + Send + Sync>::from(
                     "the switch could not be read",
                 ));
@@ -74,6 +82,9 @@ impl AgentSwitchBoundary for Move {
                 "options":[{"id":"targetOption","value":true}]
             }))
             .expect("a target binding");
+            if self.preparation == Preparation::MissingDriver {
+                target.lead.binding.provider_name = second_provider();
+            }
             let hand_over = RunHandOver::new(
                 switch_id,
                 Arc::clone(&self.brief),
@@ -93,13 +104,14 @@ impl AgentSwitchBoundary for Move {
 }
 
 #[rstest]
-#[case::delivered(false, false, false)]
-#[case::refused(false, true, false)]
-#[case::unreadable_switch(true, false, false)]
-#[case::canceled_while_waiting(false, false, true)]
+#[case::delivered(Preparation::Ready, false, false)]
+#[case::refused(Preparation::Ready, true, false)]
+#[case::unreadable_switch(Preparation::Unreadable, false, false)]
+#[case::missing_driver(Preparation::MissingDriver, false, false)]
+#[case::canceled_while_waiting(Preparation::Ready, false, true)]
 #[tokio::test]
 async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
-    #[case] fails_before_open: bool,
+    #[case] preparation: Preparation,
     #[case] is_refused: bool,
     #[case] is_canceled: bool,
 ) {
@@ -110,7 +122,7 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
     let fixture = fixture(recording_driver(&driver)).await;
     let boundary = Arc::new(Move {
         locks: KeyedLock::new(),
-        fails_before_open,
+        preparation,
         brief: brief(),
         driver: Arc::clone(&driver),
         settlements: Mutex::new(Vec::new()),
@@ -170,9 +182,15 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
     timeout(WAIT, fixture.queue.admission.settled(run_id))
         .await
         .expect("the opening settles");
-    if fails_before_open {
+    if preparation != Preparation::Ready {
         assert_eq!(driver.starts(), []);
-        assert!(lock(&boundary.settlements).is_empty());
+        if preparation == Preparation::MissingDriver {
+            assert_eq!(*lock(&boundary.settlements), [(false, 0)]);
+            assert_eq!(fixture.stored_state(item), RecordedQueueItemState::Canceled);
+            assert_eq!(fixture.draft_text().as_deref(), Some("Look again"));
+        } else {
+            assert!(lock(&boundary.settlements).is_empty());
+        }
         assert_eq!(fixture.run_state(run_id), "failed");
         return;
     }

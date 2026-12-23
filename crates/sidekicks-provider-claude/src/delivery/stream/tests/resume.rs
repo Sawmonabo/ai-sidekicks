@@ -142,7 +142,8 @@ async fn a_resume_answered_by_another_session_fails_its_run_before_its_turn_open
     assert_eq!(
         same.engine.moves_of_run(run_id),
         [RunStateEntry::Completed {
-            intended_close: None
+            intended_close: None,
+            structured_output: None,
         }]
     );
     assert!(!same_channel.writes().contains(&ScriptedWrite::Terminate));

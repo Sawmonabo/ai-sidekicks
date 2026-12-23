@@ -32,6 +32,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::client::dispatch::McpToolDispatch;
 use sidekicks_mcp::client::dispatch::restart_sweep::McpRestartSweep;
@@ -40,26 +41,29 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
-    registry_of_first_providers, test_driver_services,
+    new_agent_id, registry_of_first_providers, test_driver_services,
 };
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
-use sidekicks_provider::runtime_binding::test_store::bind_resumable;
+use sidekicks_provider::runtime_binding::test_store::{bind_resumable, test_provider_account_id};
 use sidekicks_queue::delivery::test_fixture::test_delivery;
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::resumed_runs::ResumedRunsIngress;
 use sidekicks_queue::provider_session::test_opening::{
     OrphanedAnswersStandIn, test_provider_sessions,
 };
+use sidekicks_session::agents::projection::test_fixture::{binding, project, session_created};
 use sidekicks_session::directory::projection::SessionDirectoryProjection;
 use sidekicks_session::interventions::service::test_fixture::test_intervention_service;
 use sidekicks_session::questions::service::QuestionsService;
 use sidekicks_session::queue_store::QueueItemBody;
 use sidekicks_session::queue_store::test_items::{insert_item, words};
 use sidekicks_session::readings::OpenSessions;
+use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::test_fixture::{insert_run, test_engine_with};
 use sidekicks_session::run::live_count::count_live_runs_after_commits;
 use sidekicks_session::run::projection::RunsProjection;
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::service::SessionService;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -67,7 +71,7 @@ use sidekicks_store::database::damage::DatabaseDamageWatch;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::statement::{DATABASE_NOW_SQL, WriteStatement};
 use sidekicks_store::database::writer::test_file::{
-    TestDatabase, session_event_row, test_run_id, test_session_id,
+    TestDatabase, insert_test_event, session_event_row, test_run_id, test_session_id,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::log_service::test_fixture::TestLog;
@@ -78,6 +82,7 @@ use sidekicks_store::events::projection::{
     ProjectionContradiction, SessionProjection, SessionProjectionFold,
 };
 use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_store::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
 use sidekicks_workspace::run_setup_gates::RunSetupGate;
 use tempfile::TempDir;
@@ -268,6 +273,7 @@ impl PassFixture {
             sidekicks_approval::schema::schema_parts()
                 .with_parts(sidekicks_artifact::plans::schema::schema_parts())
                 .with_parts(sidekicks_workflow::schema::schema_parts())
+                .with_parts(sidekicks_session::agents::schema::schema_parts())
                 .with_parts(sidekicks_session::agent_tree::schema::schema_parts()),
         );
         let status = Arc::new(RecoveryStatusTracker::new());
@@ -686,19 +692,57 @@ impl PassFixture {
         id
     }
 
-    /// Records `run_id`'s binding on the stand-in provider at `provider_index`, holding the
-    /// conversation a resume brings back, and answers its id.
+    /// Records the lead and its queued run so recovery can find the conversation on this provider.
     pub(crate) async fn bind_resumable(
         &self,
         run_id: RunId,
         provider_index: usize,
     ) -> RuntimeBindingId {
-        bind_resumable(
-            &self.bindings,
-            run_id,
-            STAND_IN_PROVIDERS[provider_index].provider_id(),
-        )
-        .await
+        let provider = STAND_IN_PROVIDERS[provider_index].provider_id();
+        {
+            let connection = self.store.database.reader();
+            let session_id = RunStateReader::new(&connection)
+                .read_run(&run_id)
+                .expect("the run reads")
+                .expect("the test inserted the run")
+                .session_id;
+            let now = WireInstant::now();
+            let bound = session_read_bound(|_| None, &session_id, None);
+            let agent_id = match read_session_lead(&connection, &session_id, bound)
+                .expect("the session's lead reads")
+            {
+                Some(lead) => lead.agent_id,
+                None => {
+                    let agent_id = new_agent_id();
+                    let created = session_created(
+                        session_id,
+                        agent_id.text().as_str(),
+                        &binding(provider.as_str(), "test-model"),
+                    );
+                    insert_test_event(&connection, session_id, json!(created), None, now.as_str());
+                    project(&connection, session_id, &created);
+                    agent_id
+                }
+            };
+            insert_test_event(
+                &connection,
+                session_id,
+                json!({
+                    "type": "agent.run.queued",
+                    "payload": {
+                        "sessionId": session_id,
+                        "runId": run_id,
+                        "runVersion": 0,
+                        "newState": "queued",
+                        "agentId": agent_id,
+                        "admittedProviderAccountId": test_provider_account_id(),
+                    },
+                }),
+                None,
+                now.as_str(),
+            );
+        }
+        bind_resumable(&self.bindings, run_id, provider).await
     }
 
     /// Appends `event`, a session event's `type` and `payload` as JSON, through the engine.

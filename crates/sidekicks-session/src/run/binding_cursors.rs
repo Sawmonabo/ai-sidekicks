@@ -50,7 +50,6 @@ use crate::agent_tree::sweep::{
 };
 use crate::run::epochs::{ConfirmedCut, EpochBinding, EpochCursorError, ExecutionEpochs};
 use crate::run::read::{RunParentage, RunStateReader};
-use crate::run::stored_leg::read_session_leg;
 use crate::run::stored_state_change::read_stored_run_state_change;
 use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 
@@ -60,12 +59,10 @@ use crate::run::binding_cursors::unrecorded_relaunches::{
     UnrecordedRelaunch, UnrecordedRelaunches,
 };
 
-/// The statements the cursors prepare on a pooled connection: a run's row, a session's run ids and
-/// their bindings for its leg, the run's rollbacks and its turn starts and steers its standing is
-/// read from, and a moved binding's row with the session's agents, the runs above them and the
-/// bindings they ride.
+/// The statements for a run's standing, a moved binding, the runs of the session's agents
+/// and their ancestors, and the bindings they ride.
 pub const RUN_BINDING_CURSORS_STATEMENT_CAPACITY: usize =
-    3 + 2 + 2 + 1 + AGENT_TREE_SWEEP_STATEMENT_CAPACITY;
+    1 + 2 + 2 + 1 + AGENT_TREE_SWEEP_STATEMENT_CAPACITY;
 
 /// Why a binding was not recorded or its cursor not opened; a binding whose cursor did not open
 /// is not recorded, and one whose row was not written keeps no cursor.
@@ -370,25 +367,19 @@ impl RunBindingCursors {
             .await
     }
 
-    /// Opens the cursor of `binding_id`, which a driver minted for its own resume of
-    /// `session_id`'s conversation, where the cursor of the session's leg, its newest binding with
-    /// a conversation, stands, else where the leg's run stands at its log's end, and keeps the
-    /// binding with that leg, and the relaunch's hold of it, for the relaunch's result, until
-    /// [`RunBindingCursors::take_driver_relaunch`] takes it or the session closes; an earlier one
-    /// whose result never came is forgotten. A session with no leg has no cursor to carry on, and
-    /// nothing opens. Fails as [`RunBindingCursors::open_relaunch`] fails.
+    /// Continues the leg that supplied the reconnecting driver's services and holds it
+    /// until the driver answers, the session closes or a new opening replaces it.
+    /// Fails as [`RunBindingCursors::open_relaunch`] fails.
     pub async fn open_driver_relaunch(
         &self,
         session_id: SessionId,
+        leg: &RuntimeBinding,
         binding_id: RuntimeBindingId,
     ) -> Result<(), RunBindingCursorError> {
         let _in_flight = self.begin(session_id);
-        let Some(leg) = read_session_leg(&self.pool, session_id).await? else {
-            return Ok(());
-        };
         let kept = (binding_id.clone(), leg.clone());
         let replaced = self
-            .continue_binding(session_id, &leg, binding_id, |session, unrecorded| {
+            .continue_binding(session_id, leg, binding_id, |session, unrecorded| {
                 session
                     .driver_relaunch
                     .replace((kept.0, kept.1, unrecorded))
@@ -401,18 +392,17 @@ impl RunBindingCursors {
         Ok(())
     }
 
-    /// Takes the binding a driver's own relaunch of `session_id` opened, the leg it continued and
-    /// the relaunch's hold of the binding, which the caller keeps until the result is recorded;
-    /// `None` when none is open.
+    /// Takes only this provider's relaunch. Keep the hold until the result is recorded.
     pub fn take_driver_relaunch(
         &self,
         session_id: SessionId,
+        provider: &ProviderId,
     ) -> Option<(RuntimeBindingId, RuntimeBinding, UnrecordedRelaunch)> {
         self.lock_sessions()
             .by_session
             .get_mut(&session_id)?
             .driver_relaunch
-            .take()
+            .take_if(|(_, leg, _)| &leg.provider_name == provider)
     }
 
     // Opens `binding_id`'s cursor on `leg`'s run, a run of `session_id`, where `leg`'s stands, else

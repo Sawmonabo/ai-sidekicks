@@ -87,6 +87,21 @@ impl QueueAdmission {
             tools,
         )
         .await?;
+        self.deps
+            .provider_sessions
+            .apply_agent_settings(session, agent, &working_folder);
+        // The workflow's additional tools belong only to this launch.
+        if let Some(list) = session
+            .agent_settings
+            .as_mut()
+            .and_then(|settings| settings.tool_allowlist.as_mut())
+        {
+            for tool in session.callback_tools.iter().flatten() {
+                if !list.iter().any(|listed| listed.as_str() == tool.name) {
+                    list.push(ToolName::new(tool.name.clone())?);
+                }
+            }
+        }
         Ok(prepared)
     }
 }
@@ -171,26 +186,12 @@ impl WorkflowTurn {
             })
             .await?;
         let workflow_run_id = self.opening.step.workflow_run_id;
-        // Enrich only the launch copy. Tools added by the workflow never change the saved
-        // definition or become valid as allowlist entries on unrelated steps.
-        let mut agent = self.agent.clone();
-        if let Some(list) = agent
-            .resolved_configuration
-            .as_mut()
-            .and_then(|saved| saved.tool_allowlist.as_mut())
-        {
-            for tool in prepared.create_params.callback_tools.iter().flatten() {
-                if !list.iter().any(|listed| listed.as_str() == tool.name) {
-                    list.push(ToolName::new(tool.name.clone())?);
-                }
-            }
-        }
         let turn = Arc::new(AgentStart {
             admission: Arc::clone(&self.admission),
             driver: Arc::clone(&self.driver),
             session_id: self.session_id,
             run_id: self.run_id,
-            agent,
+            agent: self.agent.clone(),
             message: if is_continue
                 && self
                     .admission

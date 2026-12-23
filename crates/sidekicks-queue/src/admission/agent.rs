@@ -22,17 +22,20 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, RunOpening, StartRunParams,
 };
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
-use sidekicks_session::agent_tree::latest_child_run;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
+use sidekicks_session::agent_tree::{latest_child_run, live_bridge_runs};
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
-use sidekicks_session::queue_store::{BridgeTask, HelperFollowup, QueueItemRecord};
+use sidekicks_session::queue_store::{
+    BridgeTask, HelperFollowup, QueueItemReader, QueueItemRecord,
+};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_session_lead};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
 use sidekicks_session::run::start_request::{
@@ -43,6 +46,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::run_setup_gates::ParentRun;
 use sidekicks_workspace::working_folder::read_working_folder;
+use tokio::sync::oneshot;
 
 use super::opening::{DriverOpening, read_step_bound};
 use super::{Placed, QueueAdmission, TIMED_OUT_DETAIL, opening_words};
@@ -93,9 +97,17 @@ pub(crate) struct Dispatch {
     pub(crate) agent: AgentSubscribeEntry,
     /// The account that will run it.
     pub(crate) account: ProviderAccountId,
+    /// A bridge opens only once its handle has been registered and can close the conversation.
+    pub(crate) registered: Option<oneshot::Receiver<()>>,
     workflow_run_id: Option<WorkflowRunId>,
     working_folder: PathBuf,
     prepared: Arc<SessionProviderOpening>,
+}
+
+/// A bridge keeps the conversation through its most recent recorded binding.
+pub(super) struct BridgeBinding {
+    run_id: RunId,
+    driver: Arc<dyn ProviderDriver>,
 }
 
 /// The opening the provider receives after its memory admission.
@@ -172,6 +184,7 @@ impl QueueAdmission {
             return Ok(Dispatch {
                 agent,
                 account,
+                registered: None,
                 workflow_run_id: Some(opening.step.workflow_run_id),
                 working_folder,
                 prepared: Arc::new(prepared),
@@ -201,9 +214,13 @@ impl QueueAdmission {
         )
         .await
         .map_err(AgentResolutionError::into_refusal)?;
+        self.deps
+            .provider_sessions
+            .apply_agent_settings(session, &agent, &working_folder);
         Ok(Dispatch {
             agent,
             account,
+            registered: None,
             workflow_run_id: None,
             working_folder,
             prepared: Arc::new(prepared),
@@ -268,18 +285,68 @@ impl QueueAdmission {
             .is_some_and(|driver| driver.has_held_helper(run_id)))
     }
 
-    /// Closes a dispatch after its last hand, also releasing a queued run with no binding yet.
-    pub(crate) async fn close_child(&self, run_id: RunId) -> Result<(), QueueError> {
-        let result = match self.bound_driver(run_id).await {
-            Ok(Some(driver)) => driver
-                .close_agent_run(run_id)
+    /// Keeps the peer's conversation available between calls until the bridge closes.
+    pub fn keep_bridge(&self, session_id: SessionId, agent_id: AgentId) {
+        self.lock()
+            .bridges
+            .entry((session_id, agent_id))
+            .or_default();
+    }
+
+    /// Releases the bridge's last binding. Fails if the driver cannot close its conversation.
+    pub async fn release_bridge(
+        &self,
+        session_id: SessionId,
+        agent_id: AgentId,
+    ) -> Result<(), QueueError> {
+        let binding = self
+            .lock()
+            .bridges
+            .remove(&(session_id, agent_id))
+            .flatten();
+        if let Some(binding) = binding {
+            // Stopping the calling turn must not cancel the driver's close midway.
+            self.tasks
+                .spawn(async move { binding.driver.close_agent_run(binding.run_id).await })
                 .await
-                .map_err(QueueError::from),
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
-        };
+                .map_err(|error| DriverError::Internal(Box::new(error)))??;
+        }
+        Ok(())
+    }
+
+    /// Releases conversations of finished agents whose close timers have already disarmed.
+    pub(crate) async fn release_session_bridges(&self, session_id: SessionId) {
+        let agents: Vec<_> = self
+            .lock()
+            .bridges
+            .keys()
+            .filter_map(|&(session, agent)| (session == session_id).then_some(agent))
+            .collect();
+        for agent in agents {
+            if let Err(error) = self.release_bridge(session_id, agent).await {
+                tracing::error!(
+                    %session_id,
+                    agent_id = %agent,
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "closing the session's bridged conversation failed"
+                );
+            }
+        }
+    }
+
+    /// Releases the reservation even when a bridge keeps the provider's conversation open.
+    pub(crate) async fn close_child(&self, run_id: RunId) -> Result<(), QueueError> {
+        let held = self
+            .lock()
+            .bridges
+            .values()
+            .flatten()
+            .any(|binding| binding.run_id == run_id);
         self.release(run_id);
-        result
+        if !held && let Some(driver) = self.bound_driver(run_id).await? {
+            driver.close_agent_run(run_id).await?;
+        }
+        Ok(())
     }
 
     async fn bound_driver(
@@ -350,19 +417,25 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
         parent: RunId,
-        dispatch: Option<Dispatch>,
+        mut dispatch: Option<Dispatch>,
     ) -> Result<(), QueueError> {
+        if let Some(registered) = dispatch.as_mut().and_then(|start| start.registered.take()) {
+            let mut stopping = self.stopping.subscribe();
+            tokio::select! {
+                _ = stopping.wait_for(|stopping| *stopping) => return Ok(()),
+                result = registered => {
+                    result.map_err(|error| QueueError::AgentStart(error.into()))?;
+                }
+            }
+        }
         let task = self
-            .read_waiting(run_id)
-            .await?
-            .into_iter()
-            .find_map(|item| {
-                let sidekicks_session::queue_store::QueueItemBody::Message(body) = item.body else {
-                    return None;
-                };
-                body.bridge_task
-            });
-        if let Some(previous) = task.as_ref().and_then(|task| task.after_run_id) {
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(QueueItemReader::new(reader).bridge_task(&session_id, &run_id)?)
+            })
+            .await?;
+        if let Some(mut previous) = task.as_ref().and_then(|task| task.after_run_id) {
             let mut changes = self.run_changes.follow(session_id);
             let mut stopping = self.stopping.subscribe();
             loop {
@@ -370,7 +443,28 @@ impl QueueAdmission {
                     .await?
                     .is_some_and(|run| !run.state.is_terminal());
                 if !pending {
-                    break;
+                    // A canceled task can finish ahead of the run it was waiting on.
+                    let bound = session_read_bound(
+                        &*self.deps.read_damaged_from_sequence,
+                        &session_id,
+                        None,
+                    );
+                    let predecessor = self
+                        .deps
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            let agent =
+                                RunAgentReader::new(reader).read_agent(&session_id, &run_id)?;
+                            let runs = live_bridge_runs(reader, session_id, agent, bound)?;
+                            let older = runs.windows(2).find(|pair| pair[0] == run_id);
+                            Ok::<_, QueueError>(older.map(|pair| pair[1]))
+                        })
+                        .await?;
+                    let Some(earlier) = predecessor else {
+                        break;
+                    };
+                    previous = earlier;
+                    continue;
                 }
                 if read_run_through::<QueueError>(&self.deps.pool, run_id)
                     .await?
@@ -391,6 +485,7 @@ impl QueueAdmission {
         let Dispatch {
             agent,
             account,
+            registered: _,
             workflow_run_id,
             working_folder,
             prepared,
@@ -410,7 +505,7 @@ impl QueueAdmission {
                     ))
                 })
                 .await?;
-            self.prepare_dispatch(session_id, agent, Some(account), task.as_deref())
+            self.prepare_dispatch(session_id, agent, Some(account), task.as_ref())
                 .await?
         };
         let is_continue = read_run_through::<QueueError>(&self.deps.pool, run_id)
@@ -418,7 +513,9 @@ impl QueueAdmission {
             .is_some_and(|run| run.state == RunState::Interrupted);
         let provider = &agent.binding.provider_name;
         let driver = self.deps.providers.lookup(provider)?;
-        let starts_process = driver.starts_agent_process(agent.agent_id, account).await;
+        let starts_process = driver
+            .starts_agent_process(agent.agent_id, account, Some(&prepared.create_params))
+            .await;
         match self
             .wait_for_place(provider, starts_process, session_id, run_id)
             .await?
@@ -441,6 +538,7 @@ impl QueueAdmission {
                         &hold,
                         run_id,
                         waiting,
+                        None,
                         QueueItemNotDeliveredReason::TimedOut {},
                         TIMED_OUT_DETAIL.clone(),
                     )
@@ -475,6 +573,11 @@ impl QueueAdmission {
             working_folder,
             prepared,
         });
+        if starts_process {
+            self.lock()
+                .child_processes
+                .insert(run_id, (turn.agent.agent_id, Arc::clone(&turn.driver)));
+        }
         if let Err(error) = turn.start(is_continue).await {
             self.deps.openings.remove(run_id);
             if is_continue && DaemonStopRefusal::is_among_causes(error.as_ref()) {
@@ -584,6 +687,21 @@ impl AgentStart {
                 posture.clone(),
             )
             .await?;
+        // Bind the new run before releasing the old one so the provider always has an owner.
+        let previous = self
+            .admission
+            .lock()
+            .bridges
+            .get_mut(&(self.session_id, self.agent.agent_id))
+            .and_then(|held| {
+                held.replace(BridgeBinding {
+                    run_id: self.run_id,
+                    driver: Arc::clone(&self.driver),
+                })
+            });
+        if let Some(previous) = previous.filter(|binding| binding.run_id != self.run_id) {
+            previous.driver.close_agent_run(previous.run_id).await?;
+        }
         let item = DriverOpening::of(&self.message)
             .ok_or("the agent's opening is not a message")?
             .item;

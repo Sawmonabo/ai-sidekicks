@@ -21,8 +21,7 @@ use sidekicks_queue::agent_switch::{
     AgentSwitchBoundary, RunHandOver, RunTarget, SettledRunBinding,
 };
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch};
-use sidekicks_session::run::agent::RunAgentReader;
-use sidekicks_session::run::agent::SessionLead;
+use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -119,10 +118,10 @@ impl ProviderSwitches {
                 session_id,
                 &previous,
                 mint_runtime_binding_id(),
-                Some(SessionLead {
+                SessionLead {
                     agent_id: row.agent_id,
                     binding: row.binding.clone(),
-                }),
+                },
             )
             .await?;
         let after = if target.is_fresh {
@@ -189,6 +188,8 @@ impl ProviderSwitches {
             return Ok(settled);
         }
         let switch_id = pending.switch.switch_id.clone();
+        // A move during sign-in can put the destination conversation on another account.
+        let (_, landed_provider_account_id) = self.landing(row, &target.lead.binding).await?;
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
                 switch_id: switch_id.clone(),
@@ -199,7 +200,7 @@ impl ProviderSwitches {
                 actor: pending.actor.clone(),
                 from: row.binding.clone(),
                 to: target.lead.binding.clone(),
-                landed_provider_account_id: target.account.clone(),
+                landed_provider_account_id,
             });
         if !self
             .commit_settlement(row.session_id, row.agent_id, &switch_id, &changed, None)
@@ -263,7 +264,10 @@ impl AgentSwitchBoundary for ProviderSwitches {
                             switch_id = replacement.switch.switch_id;
                             continue;
                         }
-                        if row.binding.provider_name != admitted.lead.binding.provider_name {
+                        let before = &admitted.lead.binding;
+                        if row.binding.provider_name != before.provider_name
+                            || row.binding.provider_account_id != before.provider_account_id
+                        {
                             admitted.account = self.landing(&row, &row.binding).await?.1;
                         }
                         admitted.lead.binding = row.binding;

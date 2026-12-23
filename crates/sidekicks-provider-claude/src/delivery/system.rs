@@ -241,6 +241,7 @@ pub(crate) fn read_claude_helper_end(
             Some(HelperStopReason::SetupRefused { .. } | HelperStopReason::StopAll) | None => {
                 RunStateEntry::Completed {
                     intended_close: None,
+                    structured_output: None,
                 }
             }
         },

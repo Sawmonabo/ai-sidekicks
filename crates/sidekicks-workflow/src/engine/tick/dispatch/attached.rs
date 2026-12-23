@@ -22,7 +22,7 @@ use crate::engine::ports::{AdmissionOutcome, AgentStepRun, PortError, StepAdmiss
 use crate::engine::tick::live_runs::{LiveRun, LiveStep};
 use crate::engine::tick::{ReadyStep, RunScope, RunSnapshot, StepSettlement};
 use crate::expressions::lineage::StepOutputs;
-use crate::kinds::developer::callback_tool;
+use crate::kinds::developer::{callback_tool, mcp_tool};
 use crate::kinds::flow::loop_items::LoopPass;
 use crate::kinds::{StepAdmissionNeed, StepFailure, StepOutcome};
 
@@ -120,6 +120,17 @@ impl AgentStepTools for AttachedNodes {
                 })
             })
             .collect()
+    }
+
+    fn needs_admission(&self, target: &WorkflowNodeId) -> bool {
+        if !self.scope.tools[&self.step.node_id].contains(target) {
+            return false;
+        }
+        let node = &self.scope.nodes[target];
+        self.dispatch
+            .kinds
+            .kind_of(node)
+            .is_some_and(|kind| kind.executor.admission_need(node) != StepAdmissionNeed::Unweighed)
     }
 
     fn call(
@@ -252,6 +263,16 @@ impl AttachedNodes {
         {
             Some(StepSettlement::Completed { outputs, .. }) => {
                 let mut items: Vec<_> = outputs.into_iter().flatten().collect();
+                // A main path can continue with a failed item's input. That input is never a
+                // tool's answer, even if the caller supplied something resembling an MCP reply.
+                if let Some(error) = items.iter_mut().find_map(|item| item.error.take()) {
+                    return Err(failed_call(StepFailure::Failed(Box::new(error))));
+                }
+                if node.kind.0.as_str() == mcp_tool::KIND {
+                    let item = items.pop().ok_or("The tool returned no answer.")?;
+                    let reply = mcp_tool::attached_reply(&context, item).await?;
+                    return Ok(AttachedToolResult::Mcp(reply));
+                }
                 let output = if items.len() == 1 {
                     items.remove(0).json.0
                 } else {

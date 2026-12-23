@@ -333,7 +333,7 @@ impl ProviderAccountObserver {
     pub async fn start(&self) -> Result<(), ProviderAccountObserverError> {
         let mut by_provider: HashMap<ProviderId, Vec<ProviderAccountId>> = HashMap::new();
         for account in self.shared.registry.list(None).await? {
-            if account.probe_enabled && self.shared.legs.contains_key(&account.provider) {
+            if self.can_schedule(&account) {
                 by_provider
                     .entry(account.provider)
                     .or_default()
@@ -359,7 +359,7 @@ impl ProviderAccountObserver {
     /// sign-in just read it, and looks at its windows now; an account of a provider with no limits
     /// read is not scheduled. Refused once the scheduler has stopped.
     pub fn watch(&self, account: &RegisteredAccount) -> Result<(), ProviderAccountObserverError> {
-        if account.probe_enabled && self.shared.legs.contains_key(&account.provider) {
+        if self.can_schedule(account) {
             self.shared
                 .schedule
                 .watch(account.account_id.clone(), schedule::OBSERVATION_INTERVAL)?;
@@ -370,8 +370,13 @@ impl ProviderAccountObserver {
         Ok(())
     }
 
-    /// Stops observing `provider_account_id`, removed, forgets its last read and cancels the wake
-    /// booked for its reset in a task of its own.
+    fn can_schedule(&self, account: &RegisteredAccount) -> bool {
+        account.probe_enabled
+            && self.shared.legs.contains_key(&account.provider)
+            && signed_out_token(account).is_none()
+    }
+
+    /// Stops observing a removed or signed-out account, forgets its last read and cancels its wake.
     pub fn forget(&self, provider_account_id: &ProviderAccountId) {
         self.shared.schedule.forget(provider_account_id);
         self.shared.window_timers.forget(provider_account_id);
@@ -456,6 +461,14 @@ impl SignedInAccountWatcher for ProviderAccountObserver {
             );
         }
     }
+}
+
+// A signed-out token account can only be restored by pasting a new credential.
+fn signed_out_token(account: &RegisteredAccount) -> Option<&HealthObservation> {
+    account.health.as_ref().filter(|health| {
+        health.state == ProviderAccountHealthState::ReauthRequired
+            && account.has_pasted_credential()
+    })
 }
 
 impl ReadAsker {
@@ -643,6 +656,12 @@ impl ObserverShared {
                 .is_empty()
         {
             return Ok(None);
+        }
+        if let Some(health) = signed_out_token(&account) {
+            return Ok(Some(AccountReading {
+                observation: Some(ProviderObservation::OutOfScope),
+                read_at: health.observed_at.clone(),
+            }));
         }
         let folders = match self
             .account_reader

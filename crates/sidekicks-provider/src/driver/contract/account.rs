@@ -43,14 +43,19 @@ use crate::wsl::GuestHome;
 /// A provider's own acts on one account's home, each run in the home the caller names and no
 /// other.
 pub trait ProviderAccountLegs: Send + Sync {
-    /// Signs `provider_account_id`'s account out through the provider's own sign-out, run in
-    /// `folders` and no other home; the folders stay, and emptying them is the caller's. Has no
-    /// bound of its own, the caller bounds it. Fails with the driver's error when the sign-out
-    /// could not run or the provider refused it.
+    /// Runs the provider's own sign-out in this account's folders. The caller bounds the wait
+    /// and stops its services separately so a failed stop cannot hide a successful logout.
     fn sign_out_home(
         &self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Stops services using the account's login and discards cached sign-in state.
+    /// Fails if a stop task ends prematurely.
+    fn forget_account(
+        &self,
+        provider_account_id: &ProviderAccountId,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Removes what a move of the provider's sign-ins between the keychain and files, stopped
@@ -249,6 +254,10 @@ pub struct ProviderSignInObservation {
     pub is_account_named: bool,
     /// The kind of sign-in the provider's status read reports; `None` where it reports none.
     pub observed_auth_mode: Option<ProviderAuthMode>,
+    /// The identity reported at sign-in, so the account can be listed before a limits read.
+    pub identity: ObservedAccountIdentity,
+    /// When the provider expects this login to end, independent of access-token refreshes.
+    pub sign_in_needed_at_estimate: Option<WireInstant>,
 }
 
 /// A provider's legs for a pasted token or API key: the status read that observes whether the
@@ -536,6 +545,8 @@ impl ProviderSignInObservation {
             },
             is_account_named: is_account_named && signed_in_mode.is_some(),
             observed_auth_mode: Some(observed_auth_mode),
+            identity: ObservedAccountIdentity::default(),
+            sign_in_needed_at_estimate: None,
         }
     }
 }

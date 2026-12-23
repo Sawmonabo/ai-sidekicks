@@ -62,7 +62,7 @@ async fn a_turns_frames_stay_its_runs_after_the_reader_released_its_hold() {
 
     session.frame(&init());
     session.frame(&tool_call("message-1", "call-1", "Bash", None));
-    session.frame(&result(&json!({})));
+    session.frame(&result(&json!({"structured_output": {"answer": 42}})));
     settle().await;
 
     assert_eq!(session.engine.first_daemon_turn_run(), None);
@@ -75,7 +75,8 @@ async fn a_turns_frames_stay_its_runs_after_the_reader_released_its_hold() {
     assert_eq!(
         session.engine.moves_of_run(run_id),
         [RunStateEntry::Completed {
-            intended_close: None
+            intended_close: None,
+            structured_output: Some((&json!({"answer": 42})).into()),
         }]
     );
 }

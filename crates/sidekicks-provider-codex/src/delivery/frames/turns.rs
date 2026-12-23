@@ -512,7 +512,7 @@ impl CodexFrameDelivery {
                 turn_run.run_id,
                 ProviderTurnId::new(turn_id.to_owned()).ok(),
                 turn_run.binding.step_bound,
-                opening.as_ref().map(|opening| opening.opening),
+                opening.as_ref().and_then(|opening| opening.opening),
             )
             .await
         {
@@ -624,6 +624,7 @@ impl CodexFrameDelivery {
         };
         let input = CodexTurnTerminalInput {
             params: frame.params,
+            structured_output: record.delivery.take_structured_output(turn_id),
             run_id: turn_run.run_id,
             turn_epoch: record
                 .delivery
@@ -661,7 +662,7 @@ impl CodexFrameDelivery {
                     .delivery
                     .turn_opening_by_turn_id
                     .get(turn_id)
-                    .map(|turn| turn.opening),
+                    .and_then(|turn| turn.opening),
                 terminal,
             }));
             return;

@@ -100,7 +100,7 @@ pub(super) async fn read_reports(
     for account in ids {
         let result = async {
             let guest = registry
-                .account_guest(place.as_ref(), &account)
+                .account_guest(place.as_ref(), Some(&account))
                 .await
                 .map_err(CodexError::Driver)?;
             let account_service = registry

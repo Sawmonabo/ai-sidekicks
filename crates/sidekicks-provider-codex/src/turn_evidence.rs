@@ -17,7 +17,7 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
 use sidekicks_provider::inbound_json::decode_inbound_json;
-use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport, StructuredRunOutput};
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_provider::terminal_emission_gate::{
     TerminalEmissionDecision, TerminalEmissionGate, TerminalRunFrame,
@@ -60,6 +60,8 @@ struct CompletedTurn {
 pub(crate) struct CodexTurnTerminalInput<'frame> {
     /// The `turn/completed` params' JSON text.
     pub(crate) params: &'frame str,
+    /// The final message when the turn requested JSON.
+    pub(crate) structured_output: Option<StructuredRunOutput>,
     /// The run the turn belongs to.
     pub(crate) run_id: RunId,
     /// The turn's epoch, the gate's run version.
@@ -86,6 +88,7 @@ pub(crate) struct CodexTurnTerminal {
 // How a run's end was reached beyond the turn's own status.
 struct RunEnd {
     is_intended_close: bool,
+    structured_output: Option<StructuredRunOutput>,
     failure_cause: Option<RunFailureCause>,
     fallback_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
@@ -123,6 +126,7 @@ pub(crate) fn compose_codex_turn_terminal(
 ) -> Option<CodexTurnTerminal> {
     let CodexTurnTerminalInput {
         params,
+        structured_output,
         run_id,
         turn_epoch,
         turn_number,
@@ -150,6 +154,7 @@ pub(crate) fn compose_codex_turn_terminal(
         turn.error_message().as_deref(),
         RunEnd {
             is_intended_close,
+            structured_output,
             failure_cause,
             fallback_detail,
         },
@@ -182,6 +187,7 @@ pub(crate) fn compose_codex_child_terminal(
             .as_deref(),
         RunEnd {
             is_intended_close: false,
+            structured_output: None,
             failure_cause: None,
             fallback_detail: None,
         },
@@ -208,6 +214,7 @@ pub(crate) fn recorded_codex_turn_end(
             .as_deref(),
         RunEnd {
             is_intended_close: false,
+            structured_output: None,
             failure_cause: None,
             fallback_detail: None,
         },
@@ -258,7 +265,13 @@ fn compose_run_end(
     let intended_close = end.is_intended_close.then(True::default);
     match status {
         Some(CodexTurnStatus::Completed) => (
-            RunStateReport::new(run_id, RunStateEntry::Completed { intended_close }),
+            RunStateReport::new(
+                run_id,
+                RunStateEntry::Completed {
+                    intended_close,
+                    structured_output: end.structured_output,
+                },
+            ),
             TurnOutcome::Completed,
         ),
         Some(CodexTurnStatus::Interrupted) => (

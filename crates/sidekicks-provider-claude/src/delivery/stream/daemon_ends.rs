@@ -364,6 +364,9 @@ impl ClaudeSessionStream {
     /// The interrupt was not sent: the run's turn end is delivered as Claude Code reports it.
     pub(crate) fn unmark_interrupted(&self, run_id: RunId) {
         self.lock().interrupted_runs.remove(&run_id);
+        if self.is_independent_agent {
+            self.release_carried_turn(run_id);
+        }
     }
 
     /// Whether an interrupt is stopping `run_id`'s turn whose end has not yet arrived, so the
@@ -463,12 +466,28 @@ impl ClaudeDeliveryStream {
                     settled.send(()).unwrap_or(());
                     return Some(run_id);
                 }
-                let delivered =
-                    session
-                        .lock()
-                        .settle_daemon_end(&self.dependencies.routes, run_id, settlement);
+                let routes = &self.dependencies.routes;
+                let delivered = {
+                    let mut readings = session.lock();
+                    // An interrupt between agent turns has no new result to wait for. Settle the
+                    // held end as interrupted or confirmed, dropping its provisional answer.
+                    if session.is_independent_agent
+                        && settlement != ClaudeDaemonEndSettlement::Released
+                        && readings.turn.is_none()
+                        && readings.daemon_ended.contains_key(&run_id)
+                        && let Some(held) = readings.carried_ends.remove(&run_id)
+                    {
+                        routes.unbind_run(run_id);
+                        readings.hold_daemon_turn_end(run_id, held, false);
+                    }
+                    readings.settle_daemon_end(routes, run_id, settlement)
+                };
                 if let Some(delivery) = delivered {
                     self.deliver_turn_end(session, run_id, delivery).await;
+                } else if session.is_independent_agent
+                    && settlement == ClaudeDaemonEndSettlement::Released
+                {
+                    self.release_carried_turn(session, run_id).await;
                 } else if settlement == ClaudeDaemonEndSettlement::Confirmed {
                     // The daemon's own end is written, and a turn end held for it is dropped
                     // undelivered, so the end is noted here.

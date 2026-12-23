@@ -438,7 +438,7 @@ impl ClaudeDeliveryStream {
             return None;
         };
         if let Some(turn_lead) = turn_lead {
-            self.open_turn(session, turn_lead).await;
+            self.open_turn(session, turn_lead, false).await;
         }
         Some(carrier)
     }

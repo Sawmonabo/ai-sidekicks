@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowNodeId};
-use sidekicks_workflow::engine::ports::{StepAdmission, StepAdmissionWork, WorkflowNodeKey};
+use sidekicks_workflow::engine::ports::{
+    StepAdmission, StepAdmissionTicket as _, StepAdmissionWork, WorkflowNodeKey,
+};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -51,17 +53,32 @@ async fn the_head_alone_is_weighed_against_memory_and_no_room_still_admits_one()
         is_admitted_within(small.admitted(), Duration::from_millis(1)).await,
         "a park frees its reservation at once"
     );
+    small.reserve_quick_output(u64::MAX);
+    let next = gate.enqueue(ingest(1));
+    assert!(
+        !is_admitted_within(next.admitted(), Duration::from_secs(1)).await,
+        "a growing output holds back new starts even when adding its bytes would overflow"
+    );
+    drop(small);
+    assert!(is_admitted_within(next.admitted(), Duration::from_millis(1)).await);
 }
 
 #[tokio::test(start_paused = true)]
 async fn estimated_starts_are_spaced_and_a_node_reserves_the_peak_it_reached() {
     let (gate, available) = open_gate(5 * GIBIBYTE);
-    available.store(64 * GIBIBYTE, Ordering::SeqCst);
-    let first = gate.enqueue(provider("workflow-node-1"));
+    let first = Arc::new(gate.enqueue(provider("workflow-node-1")));
     assert!(is_admitted_within(first.admitted(), Duration::from_millis(1)).await);
+    let parallel = first.wait_for_tool();
+    let waiting = first.wait_for_tool();
+    drop(parallel);
     let second = gate.enqueue(provider("workflow-node-2"));
     assert!(!is_admitted_within(second.admitted(), Duration::from_millis(1_400)).await);
-    assert!(is_admitted_within(second.admitted(), Duration::from_millis(200)).await);
+    assert!(
+        is_admitted_within(second.admitted(), Duration::from_millis(200)).await,
+        "a tool needed by the only running agent starts after spacing even on a full machine"
+    );
+    drop(waiting);
+    available.store(64 * GIBIBYTE, Ordering::SeqCst);
     let quick_step = StepAdmission::enqueue(&gate, quick(50 * MEBIBYTE));
     assert!(
         is_admitted_within(quick_step.admitted(), Duration::from_millis(1)).await,
@@ -114,7 +131,7 @@ fn quick(budget_bytes: u64) -> StepAdmissionWork {
     StepAdmissionWork::QuickCode {
         budget_bytes,
         input_bytes: 0,
-        output_max_bytes: 0,
+        output_bytes: 0,
         node_key: WorkflowNodeKey::new(
             WorkflowDefinitionId::try_from(mint_uuid_v7()).expect("a valid definition id"),
             &WorkflowNodeId::new("quick".to_owned()).expect("a valid node id"),

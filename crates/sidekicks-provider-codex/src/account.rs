@@ -118,26 +118,6 @@ impl CodexAccountLegs {
         })
     }
 
-    /// Drops this account's sign-in and renewal state and retires its services in every place.
-    /// Fails if the tracked stop task ended without finishing.
-    pub(crate) fn forget_account(
-        &self,
-        provider_account_id: &ProviderAccountId,
-    ) -> BoxFuture<'static, Result<(), DriverError>> {
-        lock(&self.dead_renewals).remove(provider_account_id);
-        lock(&self.finished_sign_ins).remove(provider_account_id);
-        let stopping = self.registry.stop_account_services(provider_account_id);
-        async move {
-            if let Some(stopping) = stopping {
-                stopping
-                    .await
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            }
-            Ok(())
-        }
-        .boxed()
-    }
-
     // The account registry. Fails while it is not registered.
     fn accounts(&self) -> Result<&Arc<ProviderAccountRegistry>, DriverError> {
         self.accounts
@@ -152,15 +132,27 @@ impl ProviderAccountLegs for CodexAccountLegs {
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
+        sign_out::sign_out_codex_home(self, provider_account_id, folders).boxed()
+    }
+
+    fn forget_account(
+        &self,
+        provider_account_id: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        lock(&self.dead_renewals).remove(provider_account_id);
+        lock(&self.finished_sign_ins).remove(provider_account_id);
+        let stopping = self.registry.stop_account_services(provider_account_id);
         async move {
-            sign_out::sign_out_codex_home(self, provider_account_id.clone(), folders).await?;
-            // No process may still be using a home when the reset empties it.
-            self.forget_account(&provider_account_id).await
+            if let Some(stopping) = stopping {
+                stopping
+                    .await
+                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            }
+            Ok(())
         }
         .boxed()
     }
 
-    // Codex keeps each sign-in in its home's own file and never moves it, so nothing is left.
     fn remove_sign_in_move_leftovers<'call>(
         &'call self,
         _registry: &'call ProviderAccountRegistry,

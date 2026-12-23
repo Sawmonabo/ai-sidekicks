@@ -117,6 +117,9 @@ static RECORD_TOKEN_REPLACEMENT_SQL: LazyLock<String> = LazyLock::new(|| {
          health_observed_at = @health_observed_at,
          known_health_state = COALESCE({KNOWN_HEALTH_STATE_SQL}, known_health_state),
          observed_auth_mode = @observed_auth_mode,
+         logged_in_at = NULL,
+         sign_in_needed_at_estimate = NULL,
+         last_refresh_observed_at = NULL,
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0"
     )
@@ -258,6 +261,8 @@ pub struct RegisteredAccount {
     pub observed_identity: ObservedAccountIdentity,
     /// When the home's credential was issued, `None` where nothing produced the time.
     pub signed_in_at: Option<WireInstant>,
+    /// When the provider expects this login to end, where it reports an estimate.
+    pub sign_in_needed_at_estimate: Option<WireInstant>,
     /// When the credential was last seen renewed, `None` for none seen.
     pub last_refresh_observed_at: Option<WireInstant>,
     /// The account's one memory import, `None` until it has run.
@@ -357,41 +362,52 @@ impl ProviderAccountRegistry {
         minted: &MintedAccount,
         admission: &AccountAdmission,
     ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
+        self.write_admission(minted, admission, None).await
+    }
+
+    async fn write_admission(
+        &self,
+        minted: &MintedAccount,
+        admission: &AccountAdmission,
+        login_details: Option<WriteStatement>,
+    ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
         let home_path = minted.home.path().to_string_lossy();
         let display_label = admission.display_label.as_ref().map(DisplayLabel::as_str);
         let display_label_folded = display_label.map(fold_name);
+        let mut statements = vec![WriteStatement {
+            sql: Cow::Borrowed(INSERT_ACCOUNT_SQL.as_str()),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@account_id", minted.account_id.as_str()),
+                text_binding("@provider", minted.provider.as_str()),
+                nullable_text_binding("@display_label", display_label),
+                nullable_text_binding("@display_label_folded", display_label_folded.as_deref()),
+                text_binding("@credential_home_path", &home_path),
+                text_binding("@billing_mode", admission.billing_mode.into()),
+                nullable_text_binding(
+                    "@health_state",
+                    admission.health.as_ref().map(|health| health.state.into()),
+                ),
+                nullable_text_binding(
+                    "@health_observed_at",
+                    admission
+                        .health
+                        .as_ref()
+                        .map(|health| health.observed_at.as_str()),
+                ),
+                nullable_text_binding(
+                    "@observed_auth_mode",
+                    admission.observed_auth_mode.map(<&'static str>::from),
+                ),
+                text_binding(
+                    "@indeterminate",
+                    ProviderAccountHealthState::Indeterminate.into(),
+                ),
+            ]),
+            expected_row_count: Some(1),
+        }];
+        statements.extend(login_details);
         self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(INSERT_ACCOUNT_SQL.as_str()),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@account_id", minted.account_id.as_str()),
-                    text_binding("@provider", minted.provider.as_str()),
-                    nullable_text_binding("@display_label", display_label),
-                    nullable_text_binding("@display_label_folded", display_label_folded.as_deref()),
-                    text_binding("@credential_home_path", &home_path),
-                    text_binding("@billing_mode", admission.billing_mode.into()),
-                    nullable_text_binding(
-                        "@health_state",
-                        admission.health.as_ref().map(|health| health.state.into()),
-                    ),
-                    nullable_text_binding(
-                        "@health_observed_at",
-                        admission
-                            .health
-                            .as_ref()
-                            .map(|health| health.observed_at.as_str()),
-                    ),
-                    nullable_text_binding(
-                        "@observed_auth_mode",
-                        admission.observed_auth_mode.map(<&'static str>::from),
-                    ),
-                    text_binding(
-                        "@indeterminate",
-                        ProviderAccountHealthState::Indeterminate.into(),
-                    ),
-                ]),
-                expected_row_count: Some(1),
-            }])
+            .write(statements)
             .await
             .map_err(label_refusal_or_failure)?;
         // The row names the home now, so a start's sweep keeps it with its mark or without.
@@ -442,8 +458,8 @@ impl ProviderAccountRegistry {
         Ok(())
     }
 
-    /// Prepares the installed copies' account homes before copying memory, so account reset
-    /// also clears a distribution where no session has run yet. Fails if any home is unreachable.
+    /// Prepares and records each installed copy's home before copying memory, even where no
+    /// session has run yet. Fails if any home is unreachable.
     pub(super) async fn memory_import_homes(
         &self,
         spawner: &Spawner,
@@ -576,12 +592,12 @@ impl ProviderAccountRegistry {
     /// `health` and `observed_auth_mode` from the status read that admitted the token, in one
     /// write. Fails with [`ProviderAccountRegistryError::NotFound`] for an account not registered
     /// or being removed, keeping nothing.
-    pub async fn record_token_replacement(
+    pub(super) async fn record_token_replacement(
         &self,
-        account_id: ProviderAccountId,
+        account_id: &ProviderAccountId,
         health: &HealthObservation,
         observed_auth_mode: ProviderAuthMode,
-    ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
+    ) -> Result<(), ProviderAccountRegistryError> {
         let statements = vec![WriteStatement {
             sql: Cow::Borrowed(RECORD_TOKEN_REPLACEMENT_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
@@ -596,11 +612,12 @@ impl ProviderAccountRegistry {
             ]),
             expected_row_count: Some(1),
         }];
+        // The caller rolls back the keychain on write failure. Keep a read after commit separate.
         self.observed_auth_modes
-            .write_and_forget(&self.writer, &account_id, statements)
+            .write_and_forget(&self.writer, account_id, statements)
             .await
-            .map_err(refusal_or_failure)?;
-        self.read(account_id).await
+            .map(drop)
+            .map_err(refusal_or_failure)
     }
 
     /// Stores `available`, the limit resets `account_id` can redeem as its last limits read

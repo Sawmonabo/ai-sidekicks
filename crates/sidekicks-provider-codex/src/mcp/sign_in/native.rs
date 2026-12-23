@@ -42,7 +42,7 @@ impl McpNativeSignIn for CodexDriver {
                 .map(Place::Wsl);
             let guest = self
                 .registry
-                .account_guest(place.as_ref(), &account)
+                .account_guest(place.as_ref(), Some(&account))
                 .await?;
             self.registry
                 .read_on_account_home(&account, guest.as_ref(), |service| async move {
@@ -72,7 +72,7 @@ impl McpNativeSignIn for CodexDriver {
             let place = binding_distribution(&binding).cloned().map(Place::Wsl);
             let guest = self
                 .registry
-                .account_guest(place.as_ref(), &provider_account_id)
+                .account_guest(place.as_ref(), Some(&provider_account_id))
                 .await?;
             let service = self
                 .registry

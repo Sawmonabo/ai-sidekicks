@@ -7,6 +7,7 @@ use std::error::Error;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
@@ -166,11 +167,12 @@ pub trait RunHost: Send + Sync {
     /// meanwhile is left as it is. Fails as the run's read or its end's write fails.
     fn end_run_on_turn_gone(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>>;
 
-    /// `session_id`'s stored leg, its newest binding with a conversation to resume, at rest as
-    /// live; `None` for a session that never ran. Fails as its read fails.
+    /// The lead's newest resumable conversation on the calling driver's provider, if any.
+    /// Fails on a storage error.
     fn read_session_leg(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>>;
 
     /// Whether `run_id` reached its token limit, from the stop that reaches it until the run

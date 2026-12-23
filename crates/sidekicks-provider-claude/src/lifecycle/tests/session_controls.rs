@@ -239,7 +239,8 @@ async fn the_frames_read_before_the_close_ended_the_process_end_their_run_as_int
     assert_eq!(
         run_ends(&fixture, run_id),
         [RunStateEntry::Completed {
-            intended_close: Some(BoolLiteral)
+            intended_close: Some(BoolLiteral),
+            structured_output: None,
         }]
     );
     let replies = fixture

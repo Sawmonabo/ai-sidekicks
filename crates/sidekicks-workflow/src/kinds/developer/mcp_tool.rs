@@ -1,18 +1,21 @@
 //! Each item claims its own MCP receipt. Recovery follows that claim before considering a call.
 
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write as _};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use base64::write::EncoderStringWriter;
 use futures::stream;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::workflow::definition::document::WorkflowToolBinding;
+use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::kind::WorkflowNodeSideEffects;
+use tokio::io::AsyncReadExt as _;
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +31,8 @@ use crate::kinds::step_context::process_failure;
 
 /// An agent may use this binding through the tool output instead of running a main step.
 pub(crate) const KIND: &str = "developer.mcpTool";
+const BINARY_FIELD: &str = "binaryField";
+const MEDIA_CHUNK_BYTES: usize = 64 * 1024;
 
 /// An external per-item call with a resumable tool receipt.
 pub(super) fn kind() -> NodeKind {
@@ -176,11 +181,15 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
             return Err(failed("The tool call was canceled."));
         }
     };
-    let mut content = match result.remove("content") {
-        Some(Value::Array(content)) => content,
-        _ => return Err(failed("The tool returned no content list.")),
+    let is_error = result.get("isError") == Some(&Value::Bool(true));
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        // The native result reader also accepts structured answers with no content list.
+        if context.is_tool_call {
+            return Ok(vec![data_item(Value::Object(result))]);
+        }
+        return Err(failed("The tool returned no content list."));
     };
-    if result.get("isError") == Some(&Value::Bool(true)) {
+    if !context.is_tool_call && is_error {
         let reason = content
             .iter()
             .filter_map(|block| block.get("text")?.as_str())
@@ -192,21 +201,18 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
         return Err(failed(reason));
     }
     let mut item = data_item(Value::Null);
-    let mut index = 0;
-    for block in &mut content {
-        if !matches!(
-            block.get("type").and_then(Value::as_str),
-            Some("image" | "audio")
-        ) {
-            continue;
-        }
-        let Value::String(data) = block["data"].take() else {
+    let attachments = content
+        .iter_mut()
+        .filter_map(|block| attachment(block, context.is_tool_call));
+    for (index, (fields, key)) in attachments.enumerate() {
+        let Some(Value::String(data)) = fields.remove(key) else {
             return Err(failed("The tool omitted attachment data."));
         };
-        let media_type = block
-            .get("mimeType")
-            .and_then(Value::as_str)
-            .ok_or_else(|| failed("The tool omitted an attachment’s media type."))?;
+        let media_type = match fields.get("mimeType").and_then(Value::as_str) {
+            Some(media_type) => media_type,
+            None if key == "blob" => "application/octet-stream",
+            None => return Err(failed("The tool omitted an attachment’s media type.")),
+        };
         let field = format!("data_{index}");
         let file = publish(
             context,
@@ -218,21 +224,80 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
             },
         )
         .await?;
-        block["binaryField"] = json!(field);
-        block
-            .as_object_mut()
-            .expect("a media block is an object")
-            .remove("data");
+        fields.insert(BINARY_FIELD.to_owned(), json!(field));
         attach(&mut item, field, file);
-        index += 1;
     }
-    let mut body = Map::new();
-    body.insert("content".to_owned(), Value::Array(content));
-    if let Some(value) = result.remove("structuredContent") {
-        body.insert("structuredContent".to_owned(), value);
+    // A caller needs the native metadata and error blocks. Main steps pass only the data on.
+    if !context.is_tool_call {
+        result.retain(|key, _| matches!(key.as_str(), "content" | "structuredContent"));
     }
-    item.json.0 = Value::Object(body);
+    item.json.0 = Value::Object(result);
     Ok(vec![item])
+}
+
+fn attachment(
+    block: &mut Value,
+    include_resources: bool,
+) -> Option<(&mut Map<String, Value>, &'static str)> {
+    match block.get("type")?.as_str()? {
+        "image" | "audio" => Some((block.as_object_mut()?, "data")),
+        "resource" if include_resources => {
+            let resource = block.get_mut("resource")?.as_object_mut()?;
+            if resource.get("text").is_some_and(Value::is_string) {
+                return None;
+            }
+            Some((resource, "blob"))
+        }
+        _ => None,
+    }
+}
+
+/// Restore the caller's native MCP blocks from this item's scrubbed files. A missing file,
+/// canceled read or failed integrity check fails the call before any partial reply is sent.
+pub(crate) async fn attached_reply(
+    context: &StepContext,
+    mut item: WorkflowItem,
+) -> Result<Value, PortError> {
+    let Some(files) = item.binary else {
+        return Ok(item.json.0);
+    };
+    let content = item.json.0["content"]
+        .as_array_mut()
+        .ok_or("The tool returned no content list.")?;
+    let mut buffer = vec![0; MEDIA_CHUNK_BYTES];
+    for (fields, key) in content
+        .iter_mut()
+        .filter_map(|block| attachment(block, true))
+    {
+        let field = fields.remove(BINARY_FIELD);
+        let file = field
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|field| files.as_map().get(field))
+            .ok_or("The tool’s attachment is unavailable.")?;
+        let mut stream = context
+            .payloads
+            .open(context.session_id, file.artifact_id)
+            .await?;
+        let length = base64::encoded_len(usize::try_from(stream.size)?, true)
+            .ok_or("The tool’s attachment is too large.")?;
+        let mut data = String::new();
+        data.try_reserve_exact(length)?;
+        let mut encoded = EncoderStringWriter::from_consumer(data, &STANDARD);
+        loop {
+            let count = tokio::select! {
+                biased;
+                () = context.cancel.cancelled() => return Err("The tool call was canceled.".into()),
+                read = stream.reader.read(&mut buffer) => read?,
+            };
+            if count == 0 {
+                break;
+            }
+            encoded.write_all(&buffer[..count])?;
+        }
+        fields.insert(key.to_owned(), Value::String(encoded.into_inner()));
+    }
+    Ok(item.json.0)
 }
 
 // Decode whole quartets in bounded chunks, without a second full-size copy of the response.
@@ -241,7 +306,7 @@ fn decode(data: String) -> impl tokio::io::AsyncRead + Unpin + Send {
         if data.len() == offset {
             return Ok::<_, io::Error>(None);
         }
-        let end = (offset + 64 * 1024).min(data.len());
+        let end = (offset + MEDIA_CHUNK_BYTES).min(data.len());
         let chunk = &data.as_bytes()[offset..end];
         if end < data.len() && chunk.contains(&b'=') {
             return Err(io::Error::new(

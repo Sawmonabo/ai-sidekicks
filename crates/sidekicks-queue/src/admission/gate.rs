@@ -3,17 +3,19 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-
 use sidekicks_workflow::engine::ports::AdmissionOutcome;
 use tokio::sync::watch;
 
 use super::QueueAdmission;
+use crate::agent_switch::RunTarget;
 use crate::changes::QueueKey;
 use crate::error::QueueError;
 use crate::memory_gate::{AdmissionWork, MemoryAdmissionState, ProviderStartEstimate};
@@ -28,7 +30,64 @@ pub(super) enum Placed {
     TimedOut,
 }
 
+/// A queued lead's admission, including the provider settings needed for the opening.
+pub(super) enum LeadAdmission {
+    /// The run has a place and can try to open its provider.
+    Ready(Arc<dyn ProviderDriver>, ExecutionPosture),
+    /// The run or the daemon stopped waiting.
+    Released,
+    /// The memory gate could not admit the run within the delivery timeout.
+    TimedOut,
+}
+
 impl QueueAdmission {
+    /// Resolves a lead's driver and posture around its wait for memory. A refusal here
+    /// reaches the same pending switch as a failure to open the process.
+    pub(super) async fn admit_lead(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        target: &RunTarget,
+        has_goal: bool,
+        spend: &mut watch::Receiver<()>,
+    ) -> Result<LeadAdmission, QueueError> {
+        let provider = &target.lead.binding.provider_name;
+        if has_goal {
+            self.deps
+                .providers
+                .check_capability(provider, DriverCapabilityFlag::SessionGoals)?;
+        }
+        let driver = self.deps.providers.lookup(provider)?;
+        match self
+            .take_place(
+                provider,
+                target.account.clone(),
+                driver.as_ref(),
+                session_id,
+                run_id,
+            )
+            .await?
+        {
+            Placed::Released => return Ok(LeadAdmission::Released),
+            Placed::TimedOut => return Ok(LeadAdmission::TimedOut),
+            Placed::Admitted => {}
+        }
+        self.deps
+            .refused_turn_cuts
+            .cut_refused_turn(session_id, None)
+            .await;
+        if !self.wait_for_spend(session_id, run_id, spend).await? {
+            self.release(run_id);
+            return Ok(LeadAdmission::Released);
+        }
+        let posture = self
+            .deps
+            .provider_sessions
+            .read_execution_posture(session_id, target.account.clone(), Some(target))
+            .await?;
+        Ok(LeadAdmission::Ready(driver, posture))
+    }
+
     // Puts `run_id` in the gate's line and waits for its turn within the delivery timeout, or with
     // no limit while a held compaction is first among its lead items. The gate weighs a process
     // start on `provider_account_id`, the account the run is admitted against.

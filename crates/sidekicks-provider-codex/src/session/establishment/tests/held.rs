@@ -89,7 +89,8 @@ async fn an_unechoed_answer_steer_ends_the_lead_and_gives_its_answers_back() {
     assert_eq!(
         session.engine.moves_of_run(run_id),
         vec![RunStateEntry::Completed {
-            intended_close: None
+            intended_close: None,
+            structured_output: None,
         }]
     );
     assert_eq!(

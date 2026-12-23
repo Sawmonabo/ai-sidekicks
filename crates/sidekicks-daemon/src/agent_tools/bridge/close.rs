@@ -7,23 +7,31 @@ use sidekicks_agent::tools::bridge::AGENT_CLOSE_IDLE;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::intervention::{
-    AgentRunInterveneRequest, AgentRunInterveneResponse, InterventionInterruptRequest,
-};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::event_cursor::EventCursor;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
-use sidekicks_session::interventions::interrupt_queue::InterruptQueue as _;
-use sidekicks_session::interventions::mint_client_key;
-use sidekicks_session::run::read::{RunRead, read_run_through, safe_run_version};
+use sidekicks_session::agent_tree::live_bridge_runs;
+use sidekicks_session::agent_tree::sweep::stops::{StopAnswer, stop_child_run};
+use sidekicks_session::run::read::{RunRead, read_run_through};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::waits::retry_wait;
+use sidekicks_std::settle_all::DescribeEach;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::EventReadAfterCursorRequest;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::handles::{BridgeHandleCloseReason, close_bridge_handle};
-use super::{AgentBridge, BridgeResult, Peer};
+use super::{AgentBridge, BridgeResult, Caller, Peer};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}", DescribeEach(.reasons))]
+struct StopFailures {
+    reasons: Vec<String>,
+    can_retry: bool,
+}
 
 /// The provider's explanation when a caller left its working agent unattended.
 pub(super) fn timed_out(label: &str) -> String {
@@ -34,69 +42,71 @@ pub(super) fn timed_out(label: &str) -> String {
 }
 
 impl AgentBridge {
+    /// The state and version of a watched run. Fails if the run cannot be read.
     pub(super) async fn run_read(&self, run_id: RunId) -> BridgeResult<RunRead> {
         read_run_through::<CallbackToolPortError>(&self.reads, run_id)
             .await?
             .ok_or_else(|| "the peer's run is no longer present".into())
     }
 
-    /// Stops what is working, preserving its provider conversation.
+    async fn live_runs(&self, peer: &Peer) -> BridgeResult<Vec<RunId>> {
+        let session = peer.session_id;
+        let agent = peer.handle.bridged_agent_id;
+        let bound = self.bound(session);
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, CallbackToolPortError>(live_bridge_runs(reader, session, agent, bound)?)
+            })
+            .await
+    }
+
+    /// Cancels each follow-up before stopping the run that would release it for admission.
+    /// Reports every failed stop after trying all runs.
     pub(super) async fn interrupt(&self, peer: &Peer) -> BridgeResult<bool> {
-        let run_id = peer.run_id;
-        let mut run = self.run_read(run_id).await?;
-        if run.state == RunState::Queued {
-            if self.queue()?.stop_queued_child(run_id).await? {
-                return Ok(true);
-            }
-            run = self.run_read(run_id).await?;
-        }
-        if run.state.is_terminal() {
-            return Ok(false);
-        }
-        let request =
-            AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
-                target_run_id: run_id,
-                expected_run_version: safe_run_version(run.version),
-                client_idempotency_key: mint_client_key(),
-                reason: None,
-                deliver_first: None,
-            });
         let service = self
             .interventions
             .upgrade()
             .ok_or("the daemon has stopped")?;
-        let response = service
-            .apply_intervention(
-                request,
-                InterventionActor::Daemon(DaemonInterventionActor::Value),
-            )
-            .await?;
-        match response {
-            AgentRunInterveneResponse::Applied { .. }
-            | AgentRunInterveneResponse::Degraded { .. } => Ok(true),
-            AgentRunInterveneResponse::Rejected {
-                rejection_reason, ..
-            } => Err(rejection_reason.as_str().to_owned().into()),
-            AgentRunInterveneResponse::Failed { failure_reason, .. } => {
-                Err(failure_reason.as_str().to_owned().into())
-            }
-            AgentRunInterveneResponse::Requested { .. }
-            | AgentRunInterveneResponse::Accepted { .. }
-            | AgentRunInterveneResponse::Expired { .. } => {
-                Err("the provider did not confirm the stop".into())
+        let actor = InterventionActor::Daemon(DaemonInterventionActor::Value);
+        let mut stopped = false;
+        let mut failures = StopFailures {
+            reasons: Vec::new(),
+            can_retry: true,
+        };
+        for run in self.live_runs(peer).await? {
+            match stop_child_run(&self.reads, &service, run, &actor).await {
+                StopAnswer::Stopped(_) => stopped = true,
+                StopAnswer::AlreadyEnded => {}
+                StopAnswer::Retryable(error) => failures.reasons.push(error),
+                StopAnswer::Failed(error) => {
+                    failures.can_retry = false;
+                    failures.reasons.push(error);
+                }
             }
         }
+        if !failures.reasons.is_empty() {
+            return Err(failures.into());
+        }
+        Ok(stopped)
     }
 
-    /// The run lifecycle releases the conversation when its turn ends.
+    /// Closes the handle only after its work has stopped. A failed stop leaves it open.
     pub(super) async fn close(
         &self,
         peer: &Peer,
         reason: BridgeHandleCloseReason,
     ) -> BridgeResult<()> {
         if reason != BridgeHandleCloseReason::SessionEnded {
-            self.interrupt(peer).await?;
+            let stopped = self.interrupt(peer).await?;
+            if !stopped && reason == BridgeHandleCloseReason::CloseClockRanOut {
+                // The agent finished before the timer could interrupt it.
+                return Ok(());
+            }
         }
+        self.queue()?
+            .admission()
+            .release_bridge(peer.session_id, peer.handle.bridged_agent_id)
+            .await?;
         close_bridge_handle(
             &self.writer,
             peer.session_id,
@@ -105,26 +115,38 @@ impl AgentBridge {
             &WireInstant::now(),
         )
         .await?;
-        lock(&self.callers.0).remove(&peer.key());
+        lock(&self.callers.active).remove(&peer.key());
         Ok(())
     }
 
-    /// A new task replaces the old watcher. Dropping its sender cancels the old timer.
+    /// A follow-up replaces the old timer and keeps waits already in flight on the handle.
     pub(super) fn watch(self: &Arc<Self>, peer: Peer, before: EventCursor) {
         let key = peer.key();
-        let (sender, waits) = watch::channel(0);
-        lock(&self.callers.0).insert(key, sender);
+        let sender = self
+            .callers
+            .waits(key)
+            .unwrap_or_else(|| watch::channel(0).0);
+        let waits = sender.subscribe();
+        let replaced = CancellationToken::new();
+        lock(&self.callers.active).insert(
+            key,
+            Caller {
+                waits: sender,
+                _watcher: replaced.clone().drop_guard(),
+            },
+        );
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
-            let result = bridge.follow(&peer, before, waits.clone()).await;
+            let result = bridge.follow(&peer, before, waits, &replaced).await;
             if let Err(error) = result {
-                tracing::error!(run_id = %peer.run_id, error = error.as_ref() as &(dyn std::error::Error + 'static), "watching a bridged agent failed");
+                tracing::error!(
+                    run_id = %peer.run_id,
+                    error = error.as_ref() as &(dyn std::error::Error + 'static),
+                    "watching a bridged agent failed, leaving the handle open"
+                );
             }
-            let mut callers = lock(&bridge.callers.0);
-            if callers
-                .get(&key)
-                .is_some_and(|sender| sender.subscribe().same_channel(&waits))
-            {
+            let mut callers = lock(&bridge.callers.active);
+            if !replaced.is_cancelled() {
                 callers.remove(&key);
             }
         });
@@ -135,14 +157,15 @@ impl AgentBridge {
         peer: &Peer,
         mut cursor: EventCursor,
         mut waits: watch::Receiver<usize>,
+        replaced: &CancellationToken,
     ) -> BridgeResult<()> {
         let session_id = peer.session_id;
         let mut changes = self.log.change_count(&session_id);
         let mut waking = self.scheduler.on_wake();
         let mut caller = self.run_read(peer.parent).await?.state;
         let mut deadline = None;
-        loop {
-            if self.stop.is_cancelled() || waits.has_changed().is_err() {
+        let reason = 'watch: loop {
+            if self.stop.is_cancelled() || replaced.is_cancelled() {
                 return Ok(());
             }
             changes.borrow_and_update();
@@ -159,9 +182,7 @@ impl AgentBridge {
                 for event in page.events {
                     let kind = SessionEventType::from_wire_name(event.event_type.as_str());
                     if kind == Some(SessionEventType::SessionClosed) {
-                        return self
-                            .close(peer, BridgeHandleCloseReason::SessionEnded)
-                            .await;
+                        break 'watch Some(BridgeHandleCloseReason::SessionEnded);
                     }
                     if event.payload.get("runId").and_then(|id| id.as_str())
                         != Some(peer.parent.text().as_str())
@@ -171,9 +192,7 @@ impl AgentBridge {
                     if kind == Some(SessionEventType::AgentRunFailed)
                         && event.payload.get("processExit").is_some()
                     {
-                        return self
-                            .close(peer, BridgeHandleCloseReason::CallerExited)
-                            .await;
+                        break 'watch Some(BridgeHandleCloseReason::CallerExited);
                     }
                     if let Some(state) = event
                         .payload
@@ -189,13 +208,16 @@ impl AgentBridge {
                 }
             }
             if matches!(caller, RunState::Stopped | RunState::Interrupted) {
-                self.interrupt(peer).await?;
+                break None;
+            }
+            if self.run_read(peer.run_id).await?.state.is_terminal()
+                && self.live_runs(peer).await?.is_empty()
+            {
                 return Ok(());
             }
-            if self.run_read(peer.run_id).await?.state.is_terminal() {
-                return Ok(());
-            }
-            if !caller.is_terminal() || *waits.borrow_and_update() != 0 {
+            // Only changed() consumes wait notifications. Even a wait that began and ended
+            // during the log read must restart the idle period.
+            if !caller.is_terminal() || *waits.borrow() != 0 {
                 deadline = None;
             } else {
                 deadline.get_or_insert_with(|| Instant::now() + AGENT_CLOSE_IDLE);
@@ -203,18 +225,84 @@ impl AgentBridge {
             tokio::select! {
                 biased;
                 () = self.stop.cancelled() => return Ok(()),
-                changed = waits.changed() => if changed.is_err() { return Ok(()); },
+                () = replaced.cancelled() => return Ok(()),
+                changed = waits.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    deadline = None;
+                },
                 wake = waking.recv() => {
-                    if matches!(wake, Err(tokio::sync::broadcast::error::RecvError::Closed)) {return Ok(());}
+                    if matches!(wake, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        return Ok(());
+                    }
+                    deadline = None;
+                },
+                () = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if deadline.is_some() => {
+                    let idle = Some(BridgeHandleCloseReason::CloseClockRanOut);
+                    if self.stop_unattended(peer, idle, &mut waits, replaced).await? {
+                        return Ok(());
+                    }
                     deadline = None;
                 },
                 changed = changes.changed() => if changed.is_err() { return Ok(()); },
-                () = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
-                    if !self.run_read(peer.run_id).await?.state.is_terminal() {
-                        self.close(peer, BridgeHandleCloseReason::CloseClockRanOut).await?;
-                    }
-                    return Ok(());
+            }
+        };
+        self.stop_unattended(peer, reason, &mut waits, replaced)
+            .await?;
+        Ok(())
+    }
+
+    // A new wait disarms an idle close, even during a retry. A caller's stop or exit still
+    // takes effect immediately. Never send a second interrupt while the first is outstanding.
+    async fn stop_unattended(
+        &self,
+        peer: &Peer,
+        reason: Option<BridgeHandleCloseReason>,
+        waits: &mut watch::Receiver<usize>,
+        replaced: &CancellationToken,
+    ) -> BridgeResult<bool> {
+        let idle = reason == Some(BridgeHandleCloseReason::CloseClockRanOut);
+        let mut failed_tries = 0;
+        loop {
+            let result = {
+                let _hold = self.callers.operations.acquire(peer.key()).await;
+                if replaced.is_cancelled() || self.stop.is_cancelled() {
+                    return Ok(true);
                 }
+                if idle && (waits.has_changed()? || *waits.borrow() != 0) {
+                    return Ok(false);
+                }
+                match reason {
+                    Some(reason) => self.close(peer, reason).await,
+                    None => self.interrupt(peer).await.map(|_| ()),
+                }
+            };
+            let Err(error) = result else {
+                return Ok(true);
+            };
+            let can_retry = error
+                .downcast_ref::<StopFailures>()
+                .is_some_and(|failures| failures.can_retry);
+            if !can_retry {
+                return Err(error);
+            }
+            let delay = retry_wait(failed_tries);
+            failed_tries = failed_tries.saturating_add(1);
+            tracing::warn!(
+                run_id = %peer.run_id,
+                error = %error,
+                "retrying the stop of an unattended agent"
+            );
+            tokio::select! {
+                () = self.stop.cancelled() => return Ok(true),
+                () = replaced.cancelled() => return Ok(true),
+                changed = waits.changed(), if idle => return Ok(changed.is_err()),
+                () = tokio::time::sleep(delay) => {}
             }
         }
     }

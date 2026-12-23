@@ -158,6 +158,10 @@ impl CodexRunStart {
         if let Some(level) = &output_speed_for_turn {
             run_routes.keep_output_speed_for_turn(run_id, level.clone());
         }
+        let output_schema = params.output_schema.map(serde_json::Value::Object);
+        if let Some(schema) = &output_schema {
+            run_routes.keep_output_schema(run_id, schema.clone());
+        }
         let turn = CodexTurnRequest {
             messages: vec![message],
             client_message_ids: vec![opening.message_id.to_string()],
@@ -166,7 +170,7 @@ impl CodexRunStart {
             effort: params.effort,
             output_speed: params.output_speed.map(|level| level.as_str().to_owned()),
             output_speed_for_turn,
-            output_schema: params.output_schema.map(serde_json::Value::Object),
+            output_schema,
             level: params
                 .execution_posture
                 .as_ref()

@@ -95,7 +95,8 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
     assert_eq!(
         session.engine.moves_of_run(finished_run),
         vec![RunStateEntry::Completed {
-            intended_close: None
+            intended_close: None,
+            structured_output: None,
         }]
     );
     assert_eq!(session.engine.moves_of_run(running_run), Vec::new());

@@ -10,7 +10,7 @@ use rstest::rstest;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
@@ -117,11 +117,16 @@ async fn the_start_after_a_crash_loop_restarts_its_provider_or_is_refused_naming
     .await;
     let session_id = opening.session_id;
     let pool = DatabaseReadPool::new(opening.database.path(), READ_STATEMENT_CAPACITY);
-    let provider = read_session_leg(&pool, session_id)
-        .await
-        .expect("the leg reads")
-        .expect("the session has a leg")
-        .provider_name;
+    let provider = read_lead_leg(
+        &pool,
+        opening.sessions.deps.read_damaged_from_sequence.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .expect("the leg reads")
+    .expect("the session has a leg")
+    .provider_name;
     let driver = opening
         .sessions
         .deps

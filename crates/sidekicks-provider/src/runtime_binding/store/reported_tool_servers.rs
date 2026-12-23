@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
@@ -21,12 +22,12 @@ const KEEP_REPORTED_TOOL_SERVERS_SQL: &str = "
          updated_at            = @updated_at
    WHERE id = @id";
 
-// The newest binding's kept report, as `read_newest_resumable_binding_of_runs` orders bindings: a
-// process that kept nothing yet reads the one before it.
+// Until this process reports, use its predecessor on the same provider.
 const SELECT_NEWEST_REPORTED_TOOL_SERVERS_OF_RUNS_SQL: &str = "
   SELECT reported_tool_servers
     FROM runtime_bindings
-   WHERE run_id IN (SELECT value FROM json_each(@run_ids)) AND reported_tool_servers IS NOT NULL
+   WHERE run_id IN (SELECT value FROM json_each(@run_ids))
+     AND provider_name = @provider_name AND reported_tool_servers IS NOT NULL
    ORDER BY created_at DESC, id DESC
    LIMIT 1";
 
@@ -61,11 +62,15 @@ impl RuntimeBindingStore {
 pub fn read_newest_reported_tool_servers_of_runs(
     reader: &Connection,
     run_ids: &[RunId],
+    provider: &ProviderId,
 ) -> rusqlite::Result<Option<Vec<ReportedToolServer>>> {
     if run_ids.is_empty() {
         return Ok(None);
     }
-    let listed = [json_list_binding("@run_ids", &run_ids)];
+    let listed = [
+        json_list_binding("@run_ids", &run_ids),
+        text_binding("@provider_name", provider.as_str()),
+    ];
     let kept: Option<String> = reader
         .prepare_cached(SELECT_NEWEST_REPORTED_TOOL_SERVERS_OF_RUNS_SQL)?
         .query_row(named_bindings(&listed).as_slice(), |row| row.get(0))

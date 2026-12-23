@@ -84,6 +84,9 @@ pub(crate) enum ClaudeWireFrameKind {
     /// The name at startup and after changes, including echoes of the daemon's own renames.
     #[strum(serialize = "system/session_title_changed")]
     SystemSessionTitleChanged,
+    /// The session's activity, including autonomous work between model turns.
+    #[strum(serialize = "system/session_state_changed")]
+    SystemSessionStateChanged,
     /// `system/api_retry`.
     #[strum(serialize = "system/api_retry")]
     SystemApiRetry,
@@ -307,6 +310,7 @@ impl ClaudeWireFrameKind {
             | Self::SystemInit
             | Self::SystemCommandsChanged
             | Self::SystemSessionTitleChanged
+            | Self::SystemSessionStateChanged
             | Self::SystemWorkerShuttingDown
             | Self::ControlRequestCanUseTool
             | Self::ControlRequestElicitation

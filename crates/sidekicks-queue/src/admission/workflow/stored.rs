@@ -15,7 +15,9 @@ use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowCost, WorkflowStepKey};
-use sidekicks_session::agent_tree::read::head::read_run_final_message;
+use sidekicks_session::agent_tree::read::head::{
+    read_run_final_message, read_run_structured_output,
+};
 use sidekicks_session::budget::spend::read_session_spend;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::read::RunStateReader;
@@ -217,11 +219,25 @@ impl WorkflowTurn {
                 };
                 let failure = match state {
                     RunState::Completed => {
-                        let text = read_run_final_message(reader, &session_id, run_id, read_bound)?
-                            .ok_or("the completed agent run has no answer")?;
                         let json = if structured {
+                            let Some(text) = read_run_structured_output(
+                                reader,
+                                &session_id,
+                                run_id,
+                                read_bound,
+                            )?
+                            else {
+                                return Ok(AgentStepOutcome::Failed {
+                                    error: uncoded_step_error(
+                                        "The sidekick returned no structured answer.".to_owned(),
+                                    ),
+                                });
+                            };
                             serde_json::from_str(&text)?
                         } else {
+                            let text =
+                                read_run_final_message(reader, &session_id, run_id, read_bound)?
+                                    .ok_or("the completed agent run has no answer")?;
                             Value::String(text)
                         };
                         let spend = read_session_spend(reader, &session_id)?;

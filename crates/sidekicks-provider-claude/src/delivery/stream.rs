@@ -198,8 +198,15 @@ impl ClaudeDeliveryStream {
         }
         // A command or tool-server task, the lead's or a helper's, may end after its turn did.
         if kind.is_task() {
+            let run_id = turn_at_read.lead.as_ref().map(|lead| lead.run_id);
             self.take_task_frame(session, &kind, frame_kind, &frame.text, turn_at_read.lead)
                 .await;
+            if session.is_independent_agent
+                && kind == ClaudeWireFrameKind::SystemBackgroundTasksChanged
+                && let Some(run_id) = run_id
+            {
+                self.release_carried_turn(session, run_id).await;
+            }
             return after;
         }
         // Each frame is parsed once: a message into the members its rows read, a streamed piece
@@ -233,6 +240,18 @@ impl ClaudeDeliveryStream {
             ClaudeFrameBody::Message(message) => (Map::new(), Some(message)),
             ClaudeFrameBody::StreamEvent => (Map::new(), None),
         };
+        if kind == ClaudeWireFrameKind::SystemSessionStateChanged {
+            if session.is_independent_agent
+                && let Some(lead) = turn_at_read.lead
+            {
+                let is_idle = read_non_empty_string(&members, "state") == Some("idle");
+                session.lock().idle_agent_run = is_idle.then_some(lead.run_id);
+                if is_idle {
+                    self.release_carried_turn(session, lead.run_id).await;
+                }
+            }
+            return after;
+        }
         let released = session.lock().buffer.flush_expired(Instant::now());
         self.send_rows(session, released, None).await;
         if matches!(
@@ -266,6 +285,20 @@ impl ClaudeDeliveryStream {
                 || self.is_daemon_turn_open(session)
                 || session.is_compaction_command_turn_open())
         {
+            // Claude Code consumed the notification without needing a model turn.
+            if session.is_independent_agent
+                && let Some(lead) = &turn_at_read.lead
+            {
+                let pending = session
+                    .lock()
+                    .pending_command_notification
+                    .take_if(|run_id| *run_id == lead.run_id);
+                if pending.is_some() {
+                    self.release_carried_turn(session, lead.run_id).await;
+                    after.is_turn_end_set_aside = is_turn_ending;
+                    return after;
+                }
+            }
             record_unmapped(
                 session,
                 &session.unheld_reports,
@@ -358,7 +391,12 @@ impl ClaudeDeliveryStream {
                  a failure with Claude Code's own words",
             );
         }
-        self.open_turn(session, &lead).await;
+        let is_model_frame = is_result
+            || matches!(
+                kind,
+                ClaudeWireFrameKind::StreamEvent | ClaudeWireFrameKind::Assistant
+            );
+        self.open_turn(session, &lead, is_model_frame).await;
         if self.dependencies.dialogs.observe_turn_frame(lead.run_id) {
             // An answer no write or check settled reached Claude Code, which runs the turn again.
             let running = RunStateReport {
@@ -538,6 +576,7 @@ impl ClaudeDeliveryStream {
             // Read above: the session's name, the tasks, a sent message's fate, the quota and the
             // turn's end.
             ClaudeWireFrameKind::SystemSessionTitleChanged
+            | ClaudeWireFrameKind::SystemSessionStateChanged
             | ClaudeWireFrameKind::SystemCommandsChanged
             | ClaudeWireFrameKind::SystemTaskStarted
             | ClaudeWireFrameKind::SystemTaskUpdated

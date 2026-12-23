@@ -28,7 +28,7 @@ const CODEX_SIGN_OUT_SUBCOMMAND: &str = "logout";
 /// sends it on the home's lasting service where that serves, and otherwise answers done with no
 /// process started, since only that service holds its key. Any other account, or a home no row
 /// names, sends it on the service serving in the home, else on the transient service there,
-/// which is stopped before this answers, so the home can be emptied once it has. A removed
+/// which is stopped before this answers. A removed
 /// API-key account's row reads as none, so its erase starts a `file`-store transient service with
 /// nothing to sign out; and on a home where a sign-in holds that service, this answers only once
 /// the sign-in ends, which its callers never meet, the reset refused while a sign-in is in flight

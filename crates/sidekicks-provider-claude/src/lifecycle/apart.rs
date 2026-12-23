@@ -1,31 +1,31 @@
 //! Claude Code processes for agents working alongside a session's lead.
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
-use futures::future::ready;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::driver::agent_run::AgentRunDriver;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, ready};
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
-    AgentConversationStart, OpenAgentRunParams, resumed_agent_handle,
+    AgentConversationStart, AgentRunDriver, OpenAgentRunParams, resumed_agent_handle,
 };
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
-    CloseSessionParams, ProviderSessionHandle, SessionCloseCause,
+    CloseSessionParams, CreateSessionParams, ProviderSessionHandle, SessionCloseCause,
 };
 
 use super::{ClaudeDriver, ClaudeSessionParts, internal};
-use crate::session::establishment::resume::ClaudeResumedConversation;
+use crate::run::start::claude_session_unavailable;
+use crate::session::errors::ClaudeSessionUnavailableReason;
+use crate::session::establishment::resume::{ClaudeResumedConversation, runs_as_asked};
 use crate::session::state::ClaudeToolCallThread;
-
 use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
+use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 
 impl AgentRunDriver for ClaudeDriver {
     fn open_agent_run(
@@ -46,10 +46,19 @@ impl AgentRunDriver for ClaudeDriver {
 
     fn starts_agent_process(
         &self,
-        agent_id: AgentId,
+        _agent_id: AgentId,
         _provider_account_id: ProviderAccountId,
+        opening: Option<&CreateSessionParams>,
     ) -> BoxFuture<'_, bool> {
-        ready(self.agent_process_id(agent_id).is_none()).boxed()
+        let reuses = opening
+            .and_then(|session| self.agents.live_resume(session))
+            .is_some_and(|(parts, resume)| {
+                parts
+                    .slots()
+                    .live_session(resume.session_id)
+                    .is_some_and(|live| runs_as_asked(&live, &resume))
+            });
+        ready(!reuses).boxed()
     }
 
     fn agent_process_id(&self, agent_id: AgentId) -> Option<u32> {
@@ -63,14 +72,36 @@ impl ClaudeDriver {
         &self,
         params: OpenAgentRunParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
+        let session_id = params.session.session_id;
+        let run_id = params.run_id;
         self.agents
-            .open(params, |agent, start| async move {
-                let ports = &self.sources.ports;
-                let parts = Arc::new(self.compose(
-                    ports.run_engine.require_port().map_err(internal)?,
-                    ports.inbound_dispatch.require_port().map_err(internal)?,
-                    Some(agent),
-                )?);
+            .open(params, |agent, start, existing| async move {
+                let parts = if let Some(parts) = existing {
+                    // An interrupt can settle the run before its turn releases the process.
+                    let routes = &parts.run_start.routes;
+                    let mark = routes.turn_mark(session_id);
+                    if routes.is_turn_held(session_id)
+                        && (!routes
+                            .when_turn_changed_after(session_id, mark, CLAUDE_REQUEST_DEADLINE)
+                            .await
+                            || routes.is_turn_held(session_id))
+                    {
+                        return Err(claude_session_unavailable(
+                            ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                            session_id,
+                            Some(run_id),
+                        )
+                        .into());
+                    }
+                    parts
+                } else {
+                    let ports = &self.sources.ports;
+                    Arc::new(self.compose(
+                        ports.run_engine.require_port().map_err(internal)?,
+                        ports.inbound_dispatch.require_port().map_err(internal)?,
+                        Some(agent),
+                    )?)
+                };
                 let handle = match start {
                     AgentConversationStart::Create(params) => {
                         parts.establishment.create(*params).await?

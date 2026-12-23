@@ -48,7 +48,7 @@ use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::session_posture::SessionPostureSource;
-use sidekicks_session::run::stored_leg::{read_agent_leg, read_session_leg};
+use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
@@ -62,6 +62,7 @@ use crate::agent_switch::RunTarget;
 use crate::provider_session::account_starts::{SessionAccountStarts, StartAccountHold};
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerSource};
+use crate::provider_session::resume::Relaunch;
 use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
 pub mod account_starts;
@@ -185,8 +186,7 @@ struct OpenedSession {
     git_folder: Option<FilesystemPath>,
 }
 
-// A resting session's stored conversation, as its leg recorded it, and the driver of the leg's
-// provider, which takes the work done on that conversation with no process of this daemon's.
+// A conversation and its driver for cleanup without a running session.
 struct StoredConversation {
     driver: Arc<dyn ProviderDriver>,
     provider_account_id: ProviderAccountId,
@@ -274,11 +274,7 @@ impl ProviderSessions {
     ) -> Result<(), ProviderSessionError> {
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
-            let hold = self.deps.transition_lock.acquire(session_id).await;
-            // A close that ran first has written `session.closed` even if its listener has yet to
-            // drop the opened entry.
-            self.refuse_ended(session_id).await?;
-            self.refuse_stopping(session_id)?;
+            let hold = self.hold_start(session_id).await?;
             self.close_held_fork(session_id).await?;
             let lead = if let Some(target) = target {
                 target.lead.clone()
@@ -290,10 +286,7 @@ impl ProviderSessions {
                 }
             };
             let provider = &lead.binding.provider_name;
-            let opened_provider = self
-                .lock_opened()
-                .get(&session_id)
-                .map(|opened| opened.provider.clone());
+            let opened_provider = self.opened_provider(session_id);
             let is_fresh = target.is_some_and(|target| target.is_fresh);
             if !is_fresh && opened_provider.as_ref() == Some(provider) {
                 return Ok(());
@@ -338,7 +331,8 @@ impl ProviderSessions {
             if let Some(leg) = leg {
                 // A failed binding fails this run alone. The resumed process stays open, so the
                 // next admission binds to it without resuming it again.
-                self.resume_leg(session_id, leg, Some(lead)).await?;
+                self.relaunch(session_id, leg, Relaunch::Resume, lead)
+                    .await?;
                 self.bind_run(&hold, run_id, target).await?;
             } else {
                 let opened = self.create(session_id, run_id, lead, account).await?;
@@ -348,9 +342,8 @@ impl ProviderSessions {
         }
     }
 
-    /// The binding `run_id` runs on: the session's current leg, its newest binding with a
-    /// conversation, recorded again for the run, unless the run is the one that leg is on. Fails
-    /// when the session was not opened in this process or has no conversation.
+    /// Binds the run to the open provider's conversation, reusing its binding on that run.
+    /// Fails if this daemon has no open process or the process has no conversation.
     pub(crate) async fn open_run_binding(
         &self,
         run_id: RunId,
@@ -458,6 +451,12 @@ impl ProviderSessions {
         self.lock_opened().contains_key(&session_id)
     }
 
+    fn opened_provider(&self, session_id: SessionId) -> Option<ProviderId> {
+        self.lock_opened()
+            .get(&session_id)
+            .map(|opened| opened.provider.clone())
+    }
+
     // Records `session_id`'s process as opened in this daemon, and the idle sleep follows it awake.
     fn record_opened(&self, session_id: SessionId, opened: OpenedSession) {
         self.lock_opened().insert(session_id, opened);
@@ -496,12 +495,12 @@ impl ProviderSessions {
         target: Option<&RunTarget>,
     ) -> Result<RuntimeBindingId, ProviderSessionError> {
         let session_id = *hold.key();
-        if !self.is_opened(session_id) {
-            return Err(ProviderSessionError::NotOpen { session_id });
-        }
-        // Read afresh: a fork moves the leg onto another conversation and a relaunch records a new
-        // leg, so the newest one is the session's.
-        let mut current = read_session_leg(&self.deps.pool, session_id)
+        let provider = self
+            .opened_provider(session_id)
+            .ok_or(ProviderSessionError::NotOpen { session_id })?;
+        // A fork or a relaunch may have moved the open provider onto a new conversation.
+        let (_, mut current) = self
+            .read_resume_source(session_id, Some(provider))
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
         if current.run_id == run_id {
@@ -736,14 +735,14 @@ impl ProviderSessions {
         lock(&self.opened)
     }
 
-    // The conversation `session_id`'s stored leg holds, on the leg's account and with its recovery
-    // data, and the driver of its provider; `None` for a session with no leg or no conversation.
-    // Fails as the leg's read fails, and with `Provider` when no driver answers its provider.
     async fn read_stored_conversation(
         &self,
         session_id: SessionId,
     ) -> Result<Option<StoredConversation>, ProviderSessionError> {
-        let Some(leg) = read_session_leg(&self.deps.pool, session_id).await? else {
+        let Some((_, leg)) = self
+            .read_resume_source(session_id, self.opened_provider(session_id))
+            .await?
+        else {
             return Ok(None);
         };
         let Some(conversation) = leg.resume_handle else {

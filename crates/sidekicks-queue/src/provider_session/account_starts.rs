@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 
 use super::ProviderSessions;
@@ -48,6 +49,26 @@ impl StartAccountHold<'_> {
 }
 
 impl ProviderSessions {
+    /// Waits for the session to finish moving or closing, unless shutdown cancels the start.
+    pub(super) async fn hold_start(
+        &self,
+        session_id: SessionId,
+    ) -> Result<KeyHold<'_, SessionId>, ProviderSessionError> {
+        let hold = tokio::select! {
+            held = async {
+                let hold = self.deps.transition_lock.acquire(session_id).await;
+                // The close can already be stored while its listener still sees an open process.
+                self.refuse_ended(session_id).await?;
+                Ok::<_, ProviderSessionError>(hold)
+            } => held?,
+            () = self.deps.stop.cancelled() => {
+                return Err(ProviderSessionError::daemon_stopping(session_id));
+            }
+        };
+        self.refuse_stopping(session_id)?;
+        Ok(hold)
+    }
+
     /// Keeps sign-ins and resets off the target account until the start finishes. The caller
     /// waits outside the transition lock so a close can proceed even during a long sign-in.
     pub(super) async fn hold_start_account_free(

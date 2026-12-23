@@ -13,7 +13,6 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
-use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::OpenAgentRunParams;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -31,7 +30,6 @@ use sidekicks_provider::runtime_binding::store::{
 };
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
-use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::stored_leg::read_agent_leg;
@@ -45,7 +43,6 @@ use super::{ProviderSessions, spawn_config_of};
 // A definition's settings are fixed at the lead's birth. Its folder and memory switch
 // follow the session across a move or a restart.
 pub(super) struct LeadOpening {
-    mode: SessionMode,
     saved: Option<(AgentSubscribeEntry, PathBuf)>,
 }
 
@@ -55,7 +52,6 @@ impl LeadOpening {
         session_id: SessionId,
         agent_id: AgentId,
     ) -> Result<Self, ProviderSessionError> {
-        let mode = read_session_mode(reader, &session_id)?;
         let agent = read_agent_row(reader, &agent_id)?
             .filter(|row| row.session_id == session_id)
             .ok_or(RunAgentReadError::NoAgentBinding {
@@ -80,7 +76,7 @@ impl LeadOpening {
         } else {
             None
         };
-        Ok(Self { mode, saved })
+        Ok(Self { saved })
     }
 
     pub(super) async fn apply(
@@ -89,7 +85,6 @@ impl LeadOpening {
         opening: &mut SessionProviderOpening,
     ) -> Result<(), ProviderSessionError> {
         let session = &mut opening.create_params;
-        session.mode = self.mode;
         if let Some((mut agent, folder)) = self.saved {
             // A switch opens on its destination before it changes the saved binding.
             agent.binding.provider_name = opening.provider.clone();
@@ -159,7 +154,8 @@ impl ProviderSessions {
         }
     }
 
-    fn apply_agent_settings(
+    /// Applies the saved definition before admission weighs the requested process settings.
+    pub(crate) fn apply_agent_settings(
         &self,
         session: &mut CreateSessionParams,
         agent: &AgentSubscribeEntry,
@@ -192,9 +188,7 @@ impl ProviderSessions {
         let _account = self
             .hold_start_account_free(session_id, provider.clone(), account.clone())
             .await?;
-        let _transition = self.deps.transition_lock.acquire(session_id).await;
-        self.refuse_ended(session_id).await?;
-        self.refuse_stopping(session_id)?;
+        let _transition = self.hold_start(session_id).await?;
         let contract_version = self
             .deps
             .providers
@@ -223,7 +217,6 @@ impl ProviderSessions {
             })
         });
         let configuration = agent.resolved_configuration.as_ref();
-        self.apply_agent_settings(&mut session, agent, &working_folder);
         let binding_id = mint_runtime_binding_id();
         let cursors = &self.deps.binding_cursors;
         cursors

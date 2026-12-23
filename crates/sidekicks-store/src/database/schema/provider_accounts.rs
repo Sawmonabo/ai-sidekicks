@@ -73,6 +73,8 @@ CREATE TABLE provider_accounts (
   -- When the credential was issued: the observed sign-in, or a token's issuance time. Never the
   -- registration time. NULL renders the re-login estimate as unknown.
   logged_in_at              TEXT,
+  -- An expected end supplied by the provider. A refresh never extends this login.
+  sign_in_needed_at_estimate TEXT,
   -- Provider-reported identity, so two accounts of one provider can be told apart. Replaced by a
   -- later observation; never logged, evented or put on an error.
   observed_account_email    TEXT,

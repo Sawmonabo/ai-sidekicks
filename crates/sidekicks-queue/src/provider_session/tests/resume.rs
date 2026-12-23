@@ -25,13 +25,11 @@ use sidekicks_provider::driver::test_registry::{first_provider, new_run_id};
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
 use sidekicks_session::run::engine::test_fixture::insert_run;
-use sidekicks_session::run::stored_leg::read_session_leg;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use tokio::time::timeout;
 
-use super::{Opening, READ_STATEMENT_CAPACITY, WAIT, queue_on_test_account};
+use super::{Opening, WAIT, queue_on_test_account};
 
 mod answer;
 mod reattach;
@@ -264,8 +262,9 @@ async fn a_wake_resumes_a_sleeping_session_once_with_its_kept_schedules() {
 #[tokio::test]
 async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
     let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |_, _| {}).await;
-    let pool = DatabaseReadPool::new(opening.database.path(), READ_STATEMENT_CAPACITY);
-    let mut leg = read_session_leg(&pool, opening.session_id)
+    let (lead, mut leg) = opening
+        .sessions
+        .read_resume_source(opening.session_id, None)
         .await
         .expect("the leg reads")
         .expect("the session ran");
@@ -281,7 +280,7 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
 
     let stored = opening
         .sessions
-        .compose_resume(opening.session_id, &leg, mint_runtime_binding_id(), None)
+        .compose_resume(opening.session_id, &leg, mint_runtime_binding_id(), lead)
         .await
         .expect("the stored resume composes");
     assert_eq!(

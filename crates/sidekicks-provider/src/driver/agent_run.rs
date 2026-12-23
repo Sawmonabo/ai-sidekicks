@@ -44,6 +44,7 @@ pub trait AgentRunDriver {
         &self,
         agent_id: AgentId,
         provider_account_id: ProviderAccountId,
+        opening: Option<&CreateSessionParams>,
     ) -> BoxFuture<'_, bool>;
 
     /// The live process to measure for this agent, when the driver can observe one.
@@ -71,6 +72,7 @@ impl AgentRunDriver for super::contract::MockProviderDriver {
         &self,
         _agent_id: AgentId,
         _account: ProviderAccountId,
+        _opening: Option<&CreateSessionParams>,
     ) -> BoxFuture<'_, bool> {
         Box::pin(std::future::ready(false))
     }
@@ -265,6 +267,40 @@ pub fn require_agent_goal(result: DriverGoalResult) -> Result<(), DriverError> {
     }
 }
 
+fn agent_resume(
+    session: CreateSessionParams,
+    binding_id: RuntimeBindingId,
+    handle: &ProviderSessionHandle,
+) -> ResumeSessionParams {
+    ResumeSessionParams {
+        session_id: session.session_id,
+        binding_id,
+        agent_id: session.agent_id,
+        resume_handle: handle.resume_handle.clone(),
+        runtime_metadata: handle.runtime_metadata.clone(),
+        model: session.model,
+        larger_window: session.larger_window,
+        mode: session.mode,
+        execution_posture: session.execution_posture,
+        output_speed: session.output_speed,
+        effort: session.effort,
+        options: session.options,
+        row_values: session.row_values,
+        callback_tools: session.callback_tools,
+        agent_settings: session.agent_settings,
+        agent_pack: session.agent_pack,
+        subagent_policy: session.subagent_policy,
+        auto_compact_percent: session.auto_compact_percent,
+        tool_servers: session.tool_servers,
+        output_schema: session.output_schema,
+        provider_account_id: session.provider_account_id,
+        on_mcp_server_status: session.on_mcp_server_status,
+        kept_schedules: Vec::new(),
+        live_runs: Vec::new(),
+        held_run_continue: None,
+    }
+}
+
 struct Conversation<Parts> {
     session_id: SessionId,
     account: ProviderAccountId,
@@ -302,7 +338,11 @@ impl<Parts> AgentRuns<Parts> {
     pub async fn open<Opening>(
         &self,
         params: OpenAgentRunParams,
-        launch: impl FnOnce(Arc<AgentRunSettings>, AgentConversationStart) -> Opening,
+        launch: impl FnOnce(
+            Arc<AgentRunSettings>,
+            AgentConversationStart,
+            Option<Arc<Parts>>,
+        ) -> Opening,
     ) -> Result<ProviderSessionHandle, DriverError>
     where
         Opening: Future<Output = Result<(Arc<Parts>, ProviderSessionHandle), DriverError>>,
@@ -321,17 +361,17 @@ impl<Parts> AgentRuns<Parts> {
         let session_id = session.session_id;
         let _hold = self.transitions.acquire(agent_id).await;
         let account = session.provider_account_id.clone();
-        {
-            let mut routes = lock(&self.routes);
+        let (existing, resume) = {
+            let routes = lock(&self.routes);
             if let Some(live) = routes.agents.get(&agent_id) {
                 if live.session_id != session_id || live.account != account {
                     return Err(session_process_unavailable(session_id).into());
                 }
-                let handle = live.handle.clone();
-                routes.runs.insert(run_id, (agent_id, binding_id));
-                return Ok(handle);
+                (Some(Arc::clone(&live.parts)), Some(live.handle.clone()))
+            } else {
+                (None, resume)
             }
-        }
+        };
         let settings = Arc::new(AgentRunSettings {
             agent_id,
             working_folder,
@@ -343,37 +383,11 @@ impl<Parts> AgentRuns<Parts> {
         let start = match resume {
             None => AgentConversationStart::Create(Box::new(session)),
             Some(handle) => AgentConversationStart::Resume(Box::new((
-                ResumeSessionParams {
-                    session_id,
-                    binding_id: binding_id.clone(),
-                    agent_id,
-                    resume_handle: handle.resume_handle.clone(),
-                    runtime_metadata: handle.runtime_metadata.clone(),
-                    model: session.model,
-                    larger_window: session.larger_window,
-                    mode: session.mode,
-                    execution_posture: session.execution_posture,
-                    output_speed: session.output_speed,
-                    effort: session.effort,
-                    options: session.options,
-                    row_values: session.row_values,
-                    callback_tools: session.callback_tools,
-                    agent_settings: session.agent_settings,
-                    agent_pack: session.agent_pack,
-                    subagent_policy: session.subagent_policy,
-                    auto_compact_percent: session.auto_compact_percent,
-                    tool_servers: session.tool_servers,
-                    output_schema: session.output_schema,
-                    provider_account_id: session.provider_account_id,
-                    on_mcp_server_status: session.on_mcp_server_status,
-                    kept_schedules: Vec::new(),
-                    live_runs: Vec::new(),
-                    held_run_continue: None,
-                },
+                agent_resume(session, binding_id.clone(), &handle),
                 handle,
             ))),
         };
-        let (parts, handle) = launch(settings, start).await?;
+        let (parts, handle) = launch(settings, start, existing).await?;
         let mut routes = lock(&self.routes);
         routes.agents.insert(
             agent_id,
@@ -387,6 +401,27 @@ impl<Parts> AgentRuns<Parts> {
         );
         routes.runs.insert(run_id, (agent_id, binding_id));
         Ok(handle)
+    }
+
+    /// The live conversation and the resume a new run would ask it for, for memory admission.
+    pub fn live_resume(
+        &self,
+        opening: &CreateSessionParams,
+    ) -> Option<(Arc<Parts>, ResumeSessionParams)> {
+        let (parts, binding, handle) = {
+            let routes = lock(&self.routes);
+            let live = routes.agents.get(&opening.agent_id)?;
+            let (_, binding) = routes
+                .runs
+                .values()
+                .find(|(id, _)| *id == opening.agent_id)?;
+            (
+                Arc::clone(&live.parts),
+                binding.clone(),
+                live.handle.clone(),
+            )
+        };
+        Some((parts, agent_resume(opening.clone(), binding, &handle)))
     }
 
     /// Releases the run if still bound. Only the final release waits for the conversation to close.

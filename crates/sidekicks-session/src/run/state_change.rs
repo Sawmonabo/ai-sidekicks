@@ -183,8 +183,11 @@ impl RunStateChange {
         Ok(())
     }
 
-    /// The change's stored event, from the swap it makes.
-    pub(crate) fn into_event(self, swap: &RunStateSwap) -> SessionEvent {
+    /// Drafts the change and any local result from its swap, failing on an invalid event.
+    pub(crate) fn into_draft(
+        self,
+        swap: &RunStateSwap,
+    ) -> Result<SessionEventDraft, SessionEventDraftError> {
         let Self {
             failure_category,
             recovery_condition,
@@ -200,7 +203,8 @@ impl RunStateChange {
             failure_category,
             recovery_condition,
         };
-        match entry {
+        let mut body = None;
+        let event = match entry {
             RunStateEntry::Starting => SessionEvent::AgentRunStarting(state_change_payload!(
                 transition,
                 AgentRunStartingPayload,
@@ -237,11 +241,21 @@ impl RunStateChange {
                 AgentRunPausedPayload,
                 AgentRunPausedNewState {}
             )),
-            RunStateEntry::Completed { intended_close } => {
+            RunStateEntry::Completed {
+                intended_close,
+                structured_output,
+            } => {
+                body = structured_output;
+                let content_length = None;
+                let content_encoding = None;
                 SessionEvent::AgentRunCompleted(state_change_payload!(
                     transition,
                     AgentRunCompletedPayload,
-                    AgentRunCompletedNewState { intended_close }
+                    AgentRunCompletedNewState {
+                        intended_close,
+                        content_length,
+                        content_encoding
+                    }
                 ))
             }
             RunStateEntry::Interrupted {
@@ -292,7 +306,12 @@ impl RunStateChange {
                     }
                 ))
             }
-        }
+        };
+        let draft = SessionEventDraft::of_session(swap.session_id, &event)?;
+        Ok(match body {
+            Some(output) => draft.with_content_body(output.as_str().to_owned()),
+            None => draft,
+        })
     }
 }
 
@@ -572,7 +591,7 @@ impl RunWriter {
                     session_id: run.session_id,
                     state: new_state.into(),
                 };
-                let event = change.into_event(&swap);
+                let event = change.into_draft(&swap)?;
                 // The swap is the last statement before the companions'.
                 let guard = RowGuard::Swap {
                     new_state,
@@ -600,7 +619,10 @@ impl RunWriter {
                     let rollback = rolled_back_event(cut.run_id, &rolled_back, cut.target_position);
                     prelude.push(no_open_turn_statement(&cut.run_id));
                     prelude.push(rolled_back_run_version_statement(&rollback));
-                    events.push(SessionEvent::AgentRunRolledBack(rollback));
+                    events.push(SessionEventDraft::of_session(
+                        rolled_back.session_id,
+                        &SessionEvent::AgentRunRolledBack(rollback),
+                    )?);
                     read_versions.push((cut.run_id, read.version));
                     written.push(rolled_back);
                 }
@@ -626,13 +648,10 @@ impl RunWriter {
             transactional_prelude.len()..transactional_prelude.len() + statements.len();
         transactional_prelude.extend(statements);
         // The write's own events follow the companions', the last of them the appended one.
-        let event = events
+        let draft = events
             .pop()
             .expect("every write records at least one event of its own");
-        for leading in &events {
-            preceding_events.push(SessionEventDraft::of_session(run.session_id, leading)?);
-        }
-        let draft = SessionEventDraft::of_session(run.session_id, &event)?;
+        preceding_events.extend(events);
         let linkage = SessionEventLinkage {
             transactional_prelude,
             preceding_events,

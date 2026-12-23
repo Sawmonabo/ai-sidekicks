@@ -56,6 +56,7 @@ fn row(
         display_label: None,
         observed_identity: ObservedAccountIdentity::default(),
         signed_in_at: None,
+        sign_in_needed_at_estimate: None,
         last_refresh_observed_at: None,
         memory_import: None,
     }

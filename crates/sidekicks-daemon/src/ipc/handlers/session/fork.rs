@@ -27,7 +27,7 @@ impl ForkResume for ParentResume {
     ) -> BoxFuture<'a, Result<ResumeSessionParams, DomainError>> {
         async move {
             self.0
-                .compose_resume(session_id, binding, mint_runtime_binding_id(), Some(lead))
+                .compose_resume(session_id, binding, mint_runtime_binding_id(), lead)
                 .await
                 .map(|resume| resume.params)
                 .map_err(|error| {

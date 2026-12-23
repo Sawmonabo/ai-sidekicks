@@ -91,13 +91,6 @@ pub enum Request {
         /// The account whose home must be under the distribution's own account root.
         account: ProviderAccountId,
     },
-    /// Clear the distribution's local files after the shared account was signed out.
-    ResetHome {
-        /// The driver that names the link to shared memory.
-        provider: ProviderId,
-        /// The account whose local folder is rebuilt.
-        account: ProviderAccountId,
-    },
     /// Resolve the actual executable after the driver applied its launch policy.
     Resolve {
         /// The provider whose installer paths are searched.
@@ -209,20 +202,6 @@ pub async fn serve(
                     crate::account::credential_home::check_guest_home(data, provider, &account)?;
                 }
                 Ok::<(), io::Error>(())
-            })
-            .await??;
-            stream.reply(&()).await
-        }
-        Request::ResetHome { provider, account } => {
-            let provider = descriptor(&provider)?;
-            let folders = wsl::guest_folders(spawner)?.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::account::credential_home::reset_guest_home(
-                    &folders.data,
-                    &folders.mounted_data,
-                    provider,
-                    &account,
-                )
             })
             .await??;
             stream.reply(&()).await

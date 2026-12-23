@@ -29,8 +29,10 @@ pub enum AttachedTool {
 
 /// One call's result or the request for a first-class peer run.
 pub enum AttachedToolResult {
-    /// A Code or MCP tool's result.
+    /// A Code tool's JSON result.
     Output(Value),
+    /// A native MCP reply with its media and structured content.
+    Mcp(Value),
     /// The peer to run under the caller, with its own tool edges.
     Peer {
         /// The prompt includes the task the caller supplied.
@@ -44,6 +46,9 @@ pub enum AttachedToolResult {
 pub trait AgentStepTools: Send + Sync {
     /// Lists this caller's enabled tools. A pinned callback without a name blocks the launch.
     fn list(&self) -> Result<Vec<AttachedTool>, PortError>;
+
+    /// Whether a call to this attached node needs another place at the memory gate.
+    fn needs_admission(&self, target: &WorkflowNodeId) -> bool;
 
     /// Runs one listed node on this step's snapshot. A call never settles a main-flow step.
     fn call(

@@ -10,6 +10,8 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::{has_file_mode, real_path};
+use sidekicks_store::credential_store::service::KeychainService;
+use sidekicks_store::credential_store::test_keychain::test_keychain;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -18,8 +20,8 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use super::marks::mark_removed;
 use super::test_legs::RecordedSignOuts;
 use super::{
-    CredentialHomeCondition, classify_credential_home, create_credential_home,
-    reset_credential_home, sign_out_every_home,
+    CredentialHomeCondition, CredentialHomeResetError, classify_credential_home,
+    create_credential_home, reset_credential_home, sign_out_every_home,
 };
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::tests::create_workflow_steps_table;
@@ -28,6 +30,9 @@ use crate::account::registry::{
     ProviderAccountRegistry, RegisteredAccount, open_test_registry,
 };
 use crate::account::resolver::credential_home_folders;
+use crate::account::token_custody::ProviderTokenCustody;
+use crate::account::token_custody::tests::snapshot;
+use crate::driver::contract::MockProviderDriver;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::schema::schema_parts;
 use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_descriptor_of};
@@ -57,12 +62,9 @@ async fn admit_signed_in(registry: &ProviderAccountRegistry) -> RegisteredAccoun
         .expect("the account is admitted")
 }
 
-// A reset signs the account out in its registered folders, then empties the home in place:
-// the folder stays, its files go, the shared memory behind its link is untouched, and the account
-// reads signed out at a raised generation. Killed by the home's folder deleted rather than
-// emptied, which reads as absent.
+// Signing out preserves the files a one-time memory import cannot restore.
 #[tokio::test]
-async fn a_reset_leaves_a_husked_home_that_reads_signed_out_and_keeps_its_folder() {
+async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
     let database = TestDatabase::new(schema_parts());
     let data_folder = tempfile::tempdir().expect("a data folder");
     let (registry, _writer) = open_test_registry(
@@ -75,32 +77,66 @@ async fn a_reset_leaves_a_husked_home_that_reads_signed_out_and_keeps_its_folder
     let home = account.credential_home.path();
     fs::create_dir_all(home.join("projects/a-project")).expect("a project folder is made");
     fs::write(home.join("projects/a-project/one.jsonl"), b"{}").expect("a transcript is kept");
+    fs::write(home.join("projects/a-project/memory.md"), b"imported").expect("imported memory");
     fs::write(home.join("settings.json"), b"{}").expect("the settings are kept");
     fs::write(home.join("agent-memory/notes.md"), b"learned").expect("a memory is kept");
     let folders = ProviderAccountFolders {
         configuration_folder: home.to_owned(),
         credential_store_folder: home.join("store"),
     };
-    let legs = RecordedSignOuts::default();
+    let before = snapshot(home);
+    let registry = Arc::new(registry);
+    let (_keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
+    let custody = ProviderTokenCustody::new(Arc::clone(&registry), keychain, HashMap::new());
+    let home_lock = AccountHomeLock::default();
+    let mut hanging = MockProviderDriver::new();
+    hanging
+        .expect_account_legs()
+        .returning(|| Arc::new(RecordedSignOuts::hanging()));
+    tokio::time::pause();
+    let failure = reset_credential_home(
+        &registry,
+        &home_lock,
+        &hanging,
+        account.account_id.clone(),
+        &custody,
+    )
+    .await
+    .expect_err("a logout that never answers times out");
+    tokio::time::resume();
+    assert!(matches!(failure, CredentialHomeResetError::SignOut(_)));
+    assert_eq!(
+        registry
+            .read(account.account_id.clone())
+            .await
+            .expect("the account reads"),
+        account
+    );
+
+    let legs = Arc::new(RecordedSignOuts::default());
+    let mut driver = MockProviderDriver::new();
+    let recorded = Arc::clone(&legs);
+    driver
+        .expect_account_legs()
+        .times(1)
+        .return_once(move || recorded as Arc<dyn ProviderAccountLegs>);
+    driver
+        .expect_forget_account()
+        .times(1)
+        .returning(|_| Box::pin(async { Ok(()) }));
 
     let generation = reset_credential_home(
         &registry,
-        &AccountHomeLock::default(),
-        &legs,
+        &home_lock,
+        &driver,
         account.account_id.clone(),
-        &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
-            .expect("the spawner starts"),
+        &custody,
     )
     .await
-    .expect("the home is reset");
+    .expect("the account signs out");
 
     assert_eq!(legs.signed_out(), [(account.account_id.clone(), folders)]);
-    let mut names: Vec<_> = fs::read_dir(home)
-        .expect("the home's folder is still there")
-        .map(|entry| entry.expect("an entry reads").file_name())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["agent-memory", "store"]);
+    assert_eq!(snapshot(home), before);
     assert_eq!(
         fs::read(agent_memory_folder(data_folder.path()).join("notes.md"))
             .expect("the shared memory is kept"),

@@ -453,6 +453,14 @@ impl ClaudeSessionAdvisor {
 /// one opened, asking no one for a credential unless the legs may, and every variable the app sets.
 pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> ClaudeSpawnSettings {
     let mut env = compose_app_variables();
+    if legs.agent.is_some() {
+        for name in [
+            "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS",
+            "CLAUDE_CODE_BG_TASKS_REPORT_RUNNING",
+        ] {
+            env.insert(Cow::Borrowed(name), "1".to_owned());
+        }
+    }
     if let Some(SubagentPolicy::Enabled {
         helpers_at_once,
         helper_depth,

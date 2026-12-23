@@ -52,7 +52,9 @@ impl TerminalSessionQueries for ClaudeDriver {
             let (home, _) = find_terminal_file(self, &session_id).await?;
             let sources = &self.sources;
             let (environment, account_home) = registry_environment(sources, &home)?;
-            let settings = sources.read_settings_sources(&environment, &folder).await?;
+            let settings = sources
+                .read_settings_sources(home.config_folder().to_owned(), &folder, None)
+                .await?;
             let denies = read_claude_deny_list(&settings.sources())
                 .await
                 .map_err(internal)?;

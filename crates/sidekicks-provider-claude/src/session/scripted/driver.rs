@@ -286,6 +286,7 @@ impl SessionRelaunchListener for RecordedRelaunches {
     fn open_relaunch_binding(
         &self,
         session_id: SessionId,
+        _provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn std::error::Error + Send + Sync>>> {
         lock(&self.opened).push((session_id, binding_id));
@@ -305,6 +306,7 @@ impl SessionRelaunchListener for RecordedRelaunches {
     fn open_relaunch_legs(
         &self,
         session_id: SessionId,
+        _provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn std::error::Error + Send + Sync>>> {
         lock(&self.legs_opened).push((session_id, binding_id));
@@ -317,6 +319,7 @@ impl SessionRelaunchListener for RecordedRelaunches {
     fn session_relaunched(
         &self,
         session_id: SessionId,
+        _provider: ProviderId,
         result: DriverResumeResult,
     ) -> BoxFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         let binding_id = match result {

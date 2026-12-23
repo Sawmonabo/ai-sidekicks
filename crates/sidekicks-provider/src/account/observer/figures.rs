@@ -12,7 +12,6 @@ use std::sync::LazyLock;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -21,6 +20,7 @@ use sidekicks_store::database::statement::{
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::window_store::query_usage_windows;
 use crate::account::observer::{ObserverShared, ProviderAccountObserverError};
+use crate::account::registry::record::RECORD_IDENTITY_SQL;
 use crate::account::registry::{RegisteredAccount, refusal_or_failure};
 use crate::driver::contract::account::ProviderAccountFigures;
 
@@ -28,10 +28,7 @@ static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET limits_read_at = @read_at,
-         observed_account_email = COALESCE(@email, observed_account_email),
-         observed_account_plan = COALESCE(@plan, observed_account_plan),
-         observed_account_org_id = COALESCE(@org_id, observed_account_org_id),
-         observed_account_org_name = COALESCE(@org_name, observed_account_org_name),
+         {RECORD_IDENTITY_SQL},
          last_refresh_observed_at = COALESCE(@refreshed_at, last_refresh_observed_at),
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0"
@@ -67,35 +64,20 @@ impl ObserverShared {
                 .await
         };
         recorded.map_err(ProviderAccountObserverError::WindowsNotRecorded)?;
-        let identity = &figures.identity;
+        let mut bindings = figures.identity.bindings();
+        bindings.extend([
+            text_binding("@account_id", account.account_id.as_str()),
+            // A sparse read says nothing about windows the provider omitted.
+            nullable_text_binding("@read_at", is_whole.then_some(read_at.as_str())),
+            nullable_text_binding(
+                "@refreshed_at",
+                figures.refreshed_at.as_ref().map(WireInstant::as_str),
+            ),
+        ]);
         self.database_writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(RECORD_READ_SQL.as_str()),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@account_id", account.account_id.as_str()),
-                    // A sparse read says nothing about windows the provider omitted.
-                    nullable_text_binding("@read_at", is_whole.then_some(read_at.as_str())),
-                    nullable_text_binding(
-                        "@email",
-                        identity.email.as_ref().map(FreeFormText::as_str),
-                    ),
-                    nullable_text_binding(
-                        "@plan",
-                        identity.plan.as_ref().map(FreeFormText::as_str),
-                    ),
-                    nullable_text_binding(
-                        "@org_id",
-                        identity.org_id.as_ref().map(FreeFormText::as_str),
-                    ),
-                    nullable_text_binding(
-                        "@org_name",
-                        identity.org_name.as_ref().map(FreeFormText::as_str),
-                    ),
-                    nullable_text_binding(
-                        "@refreshed_at",
-                        figures.refreshed_at.as_ref().map(WireInstant::as_str),
-                    ),
-                ]),
+                bindings: StatementBindings::Named(bindings),
                 expected_row_count: Some(1),
             }])
             .await

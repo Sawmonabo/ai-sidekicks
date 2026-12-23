@@ -304,14 +304,19 @@ pub(crate) async fn begin_codex_turn_start(
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
     }
-    // Frames of the turn that arrive before Codex answers belong to this run, and the turn is
-    // opened by the first message the start carries, the rest taken into it as it starts.
-    let opening = run_turn.as_ref().and_then(|(_, accepted)| {
-        let (first, later) = accepted.input.client_message_ids.split_first()?;
-        Some(CodexTurnOpening {
-            opening: QueueItemId::new(first).ok()?,
-            later: later
-                .iter()
+    // A turn can answer before Codex acknowledges the start. Even a resume with no queued
+    // messages carries its run's request for structured output.
+    let opening = run_turn.as_ref().and_then(|(params, accepted)| {
+        let mut messages = accepted.input.client_message_ids.iter();
+        let opening = messages
+            .next()
+            .and_then(|first| QueueItemId::new(first).ok());
+        let expects_structured_output = params.output_schema.is_some();
+        (opening.is_some() || expects_structured_output).then(|| CodexTurnOpening {
+            opening,
+            expects_structured_output,
+            structured_output: None,
+            later: messages
                 .filter_map(|message_id| QueueItemId::new(message_id).ok())
                 .collect(),
         })

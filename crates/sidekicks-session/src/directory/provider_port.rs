@@ -66,7 +66,7 @@ use crate::permission_level::read_session_permission_level;
 use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::binding_cursors::{RunBindingCursorError, RunBindingCursors};
 use crate::run::read::RunStateReader;
-use crate::run::stored_leg::read_session_leg;
+use crate::run::stored_leg::read_lead_leg;
 
 pub mod function_legs;
 mod spawn;
@@ -567,9 +567,13 @@ impl SessionDirectoryProviderPort {
     async fn record_relaunch(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         result: DriverResumeResult,
     ) -> Result<(), SessionDirectoryProviderPortError> {
-        let opened = self.deps.binding_cursors.take_driver_relaunch(session_id);
+        let opened = self
+            .deps
+            .binding_cursors
+            .take_driver_relaunch(session_id, &provider);
         let (binding_id, resume_handle, spawned_version, runs) = match result {
             DriverResumeResult::Failed {
                 recovery_condition,
@@ -611,9 +615,14 @@ impl SessionDirectoryProviderPort {
             }
             None => (
                 None,
-                read_session_leg(&self.deps.pool, session_id)
-                    .await?
-                    .ok_or(SessionDirectoryProviderPortError::NoLeg { session_id })?,
+                read_lead_leg(
+                    &self.deps.pool,
+                    self.deps.read_damaged_from_sequence.as_ref(),
+                    session_id,
+                    Some(provider),
+                )
+                .await?
+                .ok_or(SessionDirectoryProviderPortError::NoLeg { session_id })?,
             ),
         };
         // A wake can reopen the conversation without naming runs for the process to resume.

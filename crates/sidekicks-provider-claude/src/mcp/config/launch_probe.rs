@@ -71,15 +71,18 @@ impl ClaudeLaunchProbe<'_> {
         let Some(root) = root else {
             return Ok(HashMap::new());
         };
-        let candidates = off.iter().filter_map(|binding| {
-            let McpServerBindingRef::User { server_name, .. } = binding else {
-                return None;
-            };
-            let name = server_name.as_str();
-            (!session_off.iter().any(|held| held == name)).then_some(name)
-        });
-        let mut candidates = candidates.peekable();
-        if candidates.peek().is_none() {
+        // Keep just the names across the file reads so the launch future stays Send.
+        let candidates: Vec<_> = off
+            .iter()
+            .filter_map(|binding| {
+                let McpServerBindingRef::User { server_name, .. } = binding else {
+                    return None;
+                };
+                let name = server_name.as_str();
+                (!session_off.iter().any(|held| held == name)).then_some(name)
+            })
+            .collect();
+        if candidates.is_empty() {
             return Ok(HashMap::new());
         }
 
@@ -102,7 +105,7 @@ impl ClaudeLaunchProbe<'_> {
                 names.extend(servers.keys().cloned());
             }
         }
-        if !candidates.any(|name| names.contains(name)) {
+        if !candidates.into_iter().any(|name| names.contains(name)) {
             return Ok(HashMap::new());
         }
 

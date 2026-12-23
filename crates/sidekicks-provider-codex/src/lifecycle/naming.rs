@@ -376,7 +376,7 @@ impl CodexDriver {
         Ok(())
     }
 
-    // The session's stored leg, as the run engine reads it; `None` for a session that never ran.
+    // The lead's stored Codex conversation, if it has run here.
     pub(super) async fn read_session_leg(
         &self,
         session_id: SessionId,
@@ -385,7 +385,7 @@ impl CodexDriver {
             .run_engine
             .require_port()
             .map_err(internal)?
-            .read_session_leg(session_id)
+            .read_session_leg(session_id, crate::DESCRIPTOR.provider_id())
             .await
             .map_err(DriverError::Internal)
     }

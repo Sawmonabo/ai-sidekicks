@@ -27,7 +27,6 @@ use sidekicks_session::run::stored_leg::read_lead_binding;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::writer::DatabaseWriter;
-use sidekicks_store::events::session::read::session_read_bound;
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
@@ -171,20 +170,15 @@ impl SessionInspector {
         let selected = opened
             .as_ref()
             .map(|process| process.opened.provider.clone());
-        let bound = session_read_bound(deps.read_damaged_from_sequence.as_ref(), &session_id, None);
-        let (lead, latest) = deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, ProviderSessionError>(read_lead_binding(
-                    reader,
-                    session_id,
-                    bound,
-                    selected.as_ref(),
-                    false,
-                )?)
-            })
-            .await?
-            .ok_or_else(|| session_not_found(&session_id))?;
+        let (lead, latest) = read_lead_binding(
+            &deps.pool,
+            deps.read_damaged_from_sequence.as_ref(),
+            session_id,
+            selected,
+            false,
+        )
+        .await?
+        .ok_or_else(|| session_not_found(&session_id))?;
         let (provider, driver) = match opened {
             Some(process) => (process.opened.provider, process.driver),
             None => resolve_session_driver(

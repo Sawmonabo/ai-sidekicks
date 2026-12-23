@@ -96,6 +96,34 @@ enum TurnEndRetry {
 }
 
 impl CodexServiceRegistry {
+    // A thread id carries no place. With several terminal services, only one may claim it.
+    async fn terminal_service_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Arc<CodexService>>, CodexError> {
+        let mut candidates = self.terminal_services();
+        if candidates.len() <= 1 {
+            return Ok(candidates.pop());
+        }
+        let mut matched = None;
+        for service in candidates {
+            let holds_thread = if service.away_for().is_some() {
+                service.terminal_conversations().remembers(thread_id)
+            } else {
+                service.is_serving()
+                    && service
+                        .terminal_sessions()
+                        .await?
+                        .iter()
+                        .any(|loaded| loaded == thread_id)
+            };
+            if holds_thread && matched.replace(service).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(matched)
+    }
+
     /// Delivers `delivery`, another session's message, into `thread_id`, a conversation a person
     /// typed in a terminal, publishing to `readings` what became of it: delivered and, for a turn
     /// it opened, that turn's answer or its failure once it ends, which `tasks` awaits. While the
@@ -111,37 +139,7 @@ impl CodexServiceRegistry {
         tasks: &TaskTracker,
     ) -> Result<SessionMessageSent, DriverError> {
         let message = delivery;
-        let mut candidates = self.terminal_services();
-        if candidates.len() > 1 {
-            let mut matched = Vec::new();
-            for service in candidates {
-                let holds_thread = if let Some(away) = service.away_for() {
-                    service
-                        .terminal_conversations()
-                        .recall(away)
-                        .is_some_and(|sessions| {
-                            sessions
-                                .iter()
-                                .any(|session| session.thread_id.as_str() == thread_id)
-                        })
-                } else {
-                    service.is_serving()
-                        && service
-                            .terminal_sessions()
-                            .await?
-                            .iter()
-                            .any(|loaded| loaded == thread_id)
-                };
-                if holds_thread {
-                    matched.push(service);
-                }
-            }
-            if matched.len() != 1 {
-                return Ok(given_up(thread_id));
-            }
-            candidates = matched;
-        }
-        let Some(service) = candidates.pop() else {
+        let Some(service) = self.terminal_service_for_thread(thread_id).await? else {
             return Ok(given_up(thread_id));
         };
         let away = service.away_for();

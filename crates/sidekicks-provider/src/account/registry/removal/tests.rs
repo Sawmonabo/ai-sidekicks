@@ -24,8 +24,8 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{MarkedRemoval, ProviderAccountRemovalError};
 use crate::account::credential_home::marks::{mark_minted, read_minted_homes, read_removed_homes};
-use crate::account::credential_home::reset_credential_home;
 use crate::account::credential_home::test_legs::RecordedSignOuts;
+use crate::account::credential_home::{CredentialHomeResetError, reset_credential_home};
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::observer::AccountLiveTurns;
 use crate::account::registry::tests::{create_workflow_steps_table, register};
@@ -262,28 +262,31 @@ async fn a_held_account_refuses_its_removal_and_keeps_everything(#[case] holder:
     assert_eq!(fixture.readings(), (vec![1], 1));
 }
 
-/// A home reset leaves the account's quota readings stamped with the generation before it while
-/// its sign-in reads gone at the next one; its removal then destroys the sealed token, read from
-/// the keychain itself, writes a removed mark naming its provider beside the homes, deletes its
-/// row, readings and usage turns, tells each driver to forget it, and leaves its home byte for
-/// byte, clearing the minted mark its admission failed to clear. Fails when the token is left
-/// behind, when the readings outlive the row, when the removal writes into the home, when no
-/// removed mark is written, when the mark is a minted one, and when the stale minted mark is kept:
-/// either would have the next start's sweep sign the removed home out and delete it.
+// Sign-out still advances the generation if stopping services fails. Removal then destroys
+// stale keychain entries and readings, keeps the home and clears any minted mark left behind.
 #[tokio::test]
 async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
     let fixture = Fixture::new().await;
     let home = fixture.account.credential_home.path().to_owned();
-    reset_credential_home(
+    let mut stopping = MockProviderDriver::new();
+    stopping
+        .expect_account_legs()
+        .returning(|| Arc::new(RecordedSignOuts::default()));
+    stopping
+        .expect_forget_account()
+        .returning(|_| Box::pin(std::future::pending()));
+    tokio::time::pause();
+    let failure = reset_credential_home(
         &fixture.registry,
-        &AccountHomeLock::default(),
-        &RecordedSignOuts::default(),
+        &fixture.home_lock,
+        &stopping,
         fixture.account_id().clone(),
-        &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
-            .expect("the spawner starts"),
+        &fixture.custody,
     )
     .await
-    .expect("the home is reset");
+    .expect_err("a service stop timeout is reported");
+    tokio::time::resume();
+    assert!(matches!(failure, CredentialHomeResetError::Cleanup(_)));
     let reset = fixture
         .registry
         .read(fixture.account_id().clone())

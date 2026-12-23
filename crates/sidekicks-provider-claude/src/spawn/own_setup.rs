@@ -121,7 +121,7 @@ impl ClaudeOwnSetup {
         }
     }
 
-    /// Stops updating this account before a reset empties it or removal leaves it behind.
+    /// Stops updating this account on sign-out or removal.
     /// An ongoing settings copy finishes under the same lock first.
     pub(crate) async fn forget_account(&self, account: &ProviderAccountId) {
         let mut folders = self.handed_over.lock().await;

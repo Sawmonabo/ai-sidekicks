@@ -20,6 +20,7 @@ use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::run::agent::queued_run_agent_sql;
+use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
 pub mod controls;
 pub mod lookup;
@@ -41,22 +42,59 @@ pub fn child_queue_agent(handle: &ChildHandle) -> Option<AgentId> {
     AgentId::new(handle.as_str().strip_prefix("agent:")?).ok()
 }
 
-static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
+fn child_runs_sql(condition: &str) -> String {
     format!(
         "SELECT r.run_id, r.state, r.reached_by FROM session_events AS queued
         JOIN runs AS r ON r.run_id = queued.run_id AND r.session_id = queued.session_id
         WHERE queued.session_id = @session_id AND queued.type = '{}' AND {}
-            AND {} = @agent_id AND r.parent_run_id IS NOT NULL AND r.reached_by IN ('{}','{}')
-        ORDER BY queued.sequence DESC LIMIT 1",
+            AND {} = @agent_id AND r.parent_run_id IS NOT NULL AND {condition}",
         SessionEventType::AgentRunQueued.as_str(),
         readable_event_sql("queued"),
         queued_run_agent_sql("queued"),
+    )
+}
+
+static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
+    child_runs_sql(&format!(
+        "r.reached_by IN ('{}','{}')
+        ORDER BY r.state IN ({}), queued.sequence DESC LIMIT 1",
         <&'static str>::from(ChildRunProvenance::BridgeRun),
         <&'static str>::from(ChildRunProvenance::WorkflowStep),
-    )
+        *RUN_TERMINAL_STATES_SQL,
+    ))
 });
 
-/// The latest standalone run for the named agent, excluding helpers it started on its provider.
+static LIVE_BRIDGE_RUNS: LazyLock<String> = LazyLock::new(|| {
+    child_runs_sql(&format!(
+        "r.reached_by = '{}' AND r.state NOT IN ({}) ORDER BY queued.sequence DESC",
+        <&'static str>::from(ChildRunProvenance::BridgeRun),
+        *RUN_TERMINAL_STATES_SQL,
+    ))
+});
+
+/// A handle's unfinished runs, newest first so a stop cancels each task before its predecessor.
+/// Fails if SQLite refuses the read or a stored run id cannot be decoded.
+pub fn live_bridge_runs(
+    reader: &Connection,
+    session_id: SessionId,
+    agent_id: AgentId,
+    read_bound: i64,
+) -> rusqlite::Result<Vec<RunId>> {
+    reader
+        .prepare_cached(&LIVE_BRIDGE_RUNS)?
+        .query_map(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@agent_id": agent_id.text().as_str(),
+                "@read_bound": read_bound,
+            },
+            |row| text_column(row, 0, |text| RunId::new(&text)),
+        )?
+        .collect()
+}
+
+/// The newest live standalone run, falling back to the last result only once all work has ended.
+/// A canceled follow-up cannot hide its predecessor from a steer or the next admission.
 pub fn latest_child_run(
     reader: &Connection,
     session_id: SessionId,

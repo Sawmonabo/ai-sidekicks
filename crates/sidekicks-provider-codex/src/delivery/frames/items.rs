@@ -19,6 +19,7 @@ use sidekicks_provider::driver::streamed_text::StreamedTextCompletion;
 use sidekicks_provider::port::tool_traces::{is_recording_tool_traces, record_tool_traces};
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
 use sidekicks_provider::run::delivery::InboundDelivery;
+use sidekicks_provider::run::state_entry::StructuredRunOutput;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
@@ -184,12 +185,31 @@ impl CodexFrameDelivery {
         if thread_id == record.thread_id
             && item_type(&item) == Some(AGENT_MESSAGE_ITEM_TYPE)
             && read_non_empty_string(&item, "phase") != Some("commentary")
-            && let Some(run_id) = turn_id.as_deref().and_then(|id| record.active_turn_run(id))
-            && let Some(text) = read_non_empty_string(&item, "text")
+            && let Some(turn_id) = turn_id.as_deref()
+            && let Some(run_id) = record.active_turn_run(turn_id)
         {
-            self.dependencies
-                .peer_messages
-                .note_reply(record.session_id, run_id, text);
+            let text = read_non_empty_string(&item, "text");
+            if let Some(text) = text {
+                self.dependencies
+                    .peer_messages
+                    .note_reply(record.session_id, run_id, text);
+            }
+            if let Some(opening) = record.delivery.turn_opening_by_turn_id.get_mut(turn_id)
+                && opening.expects_structured_output
+            {
+                opening.structured_output = text.and_then(|text| {
+                    StructuredRunOutput::try_from(text)
+                        .inspect_err(|error| {
+                            tracing::warn!(
+                                %run_id,
+                                line = error.line(),
+                                column = error.column(),
+                                "the requested Codex answer was not JSON"
+                            );
+                        })
+                        .ok()
+                });
+            }
         }
         // A person's message echoes the id it was sent under as its `clientId`.
         if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE)

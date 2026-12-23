@@ -1,8 +1,5 @@
-//! The end of a run that never left `queued`: stopped once the person removed every message it
-//! waited for, stopped once a newer lead run, a turn its provider started, took the session's turn,
-//! or failed with every message not delivered, the messages' outcomes in the run's own write; and
-//! a single message's move to not delivered, or, where the provider refused its turn's start as too
-//! long, back to the person.
+//! Ends a queued run with the outcomes of its messages in the same write.
+//! An unsent hand-over opening returns to the draft with its files and skill picks.
 
 use std::error::Error;
 use std::sync::LazyLock;
@@ -11,16 +8,19 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
 use sidekicks_contracts::run::failure_cause::{DaemonFailureOrigin, RunFailureCause};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::DaemonStopRefusal;
 use sidekicks_session::run::state_change::RunStateChange;
@@ -28,7 +28,10 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::WriteStatement;
 
-use super::{QueueAdmission, is_invalid_transition, log_failure};
+use super::opening::PendingReservation;
+use super::{QueueAdmission, TIMED_OUT_DETAIL, is_invalid_transition, log_failure};
+use crate::agent_switch::RunHandOver;
+use crate::delivery::is_lead_message;
 use crate::delivery::run_end::{
     failed_delivery_outcome, failed_delivery_reason, outcome_companions,
 };
@@ -42,6 +45,57 @@ static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_
     });
 
 impl QueueAdmission {
+    /// Settles a rejected destination under the caller's switch lock. The run's end
+    /// returns an unsent opening to the draft and leaves held compactions queued.
+    pub(super) async fn fail_admission(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        pending: PendingReservation<'_>,
+        hand_over: Option<&RunHandOver>,
+        error: Option<QueueError>,
+    ) -> Result<(), QueueError> {
+        if let Some(hand_over) = hand_over {
+            self.deps.provider_sessions.refuse_stopping(session_id)?;
+            if read_run_through::<QueueError>(&self.deps.pool, run_id)
+                .await?
+                .is_none_or(|run| run.state != RunState::Queued)
+            {
+                return Ok(());
+            }
+            if !read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+                hand_over.settle(false).await?;
+            }
+        } else if let Some(error) = error {
+            return Err(error);
+        }
+        let hold = self.deps.session_lock.hold_session(session_id).await;
+        if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+            return self.yield_queued_run(&hold, run_id).await;
+        }
+        let (_, messages) = self.partition_held_compactions(run_id).await?;
+        let returned = if hand_over.is_some() {
+            self.deps
+                .openings
+                .take_unsent(pending, &messages)
+                .filter(|item| is_lead_message(item) && !self.deps.delivery.is_handed(&item.id))
+                .map(|item| item.id)
+        } else {
+            drop(pending);
+            None
+        };
+        let (reason, detail) = match &error {
+            Some(error) => start_failure(error),
+            None => (
+                QueueItemNotDeliveredReason::TimedOut {},
+                TIMED_OUT_DETAIL.clone(),
+            ),
+        };
+        self.end_waiting_undelivered(&hold, run_id, messages, returned, reason, detail)
+            .await?;
+        error.map_or(Ok(()), Err)
+    }
+
     /// A failed start ends the queued run with all its waiting messages, unless an interrupt or
     /// the daemon's stop already owns its outcome.
     pub(super) async fn settle_failed_start(
@@ -92,19 +146,18 @@ impl QueueAdmission {
         }
     }
 
-    async fn fail_queued_start(
+    /// Release the start reservation and return undelivered messages under the session lock.
+    pub(super) async fn fail_queued_start(
         &self,
         session_id: SessionId,
         run_id: RunId,
         error: &(dyn Error + Send + Sync + 'static),
     ) -> Result<(), QueueError> {
         self.release(run_id);
-        let detail = bound_failure_detail(&describe_error(error), START_FAILED_FALLBACK.clone());
         let hold = self.deps.session_lock.hold_session(session_id).await;
         let waiting = self.read_waiting(run_id).await?;
-        let reason =
-            failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error));
-        self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
+        let (reason, detail) = start_failure(error);
+        self.end_waiting_undelivered(&hold, run_id, waiting, None, reason, detail)
             .await
     }
 
@@ -185,22 +238,34 @@ impl QueueAdmission {
         ended
     }
 
-    /// Ends the queued run `run_id` failed in setup, `detail` saying why, with each of `waiting`,
-    /// items waiting for it, not delivered for `reason` in the same write. Called under `hold`;
-    /// fails as the write fails.
+    /// Ends the queued run and its waiting items in one write, returning an unsent hand-over
+    /// message to the draft. Fails without changing the draft if the run or a message moved.
     pub(super) async fn end_waiting_undelivered(
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
         waiting: Vec<QueueItemRecord>,
+        returned: Option<QueueItemId>,
         reason: QueueItemNotDeliveredReason,
         detail: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
     ) -> Result<(), QueueError> {
+        let mut statements = Vec::new();
         let outcomes = waiting
             .into_iter()
             .map(|item| {
-                let outcome = QueueItemOutcome::NotDelivered {
-                    reason: reason.clone(),
+                let outcome = if Some(item.id) == returned
+                    && let Some(message) = item.body.as_message()
+                {
+                    statements.extend(returned_messages_statement(
+                        hold.key(),
+                        &[message],
+                        &WireInstant::now(),
+                    ));
+                    QueueItemOutcome::Canceled
+                } else {
+                    QueueItemOutcome::NotDelivered {
+                        reason: reason.clone(),
+                    }
                 };
                 (item, outcome)
             })
@@ -219,7 +284,11 @@ impl QueueAdmission {
             failure_category: Some(RunFailureCategory::SetupFailure),
             ..RunStateChange::new(run_id, failed)
         };
-        self.end_queued_run(hold, end, outcomes, Vec::new()).await
+        self.end_queued_run(hold, end, outcomes, statements).await?;
+        if let Some(returned) = returned {
+            self.deps.delivery.forget(&[returned]);
+        }
+        Ok(())
     }
 
     /// Moves `item` to not delivered for `reason`, in a write of its own. Fails as the write
@@ -283,4 +352,16 @@ impl QueueAdmission {
         self.deps.recorder.raise_committed(&items, false);
         Ok(())
     }
+}
+
+fn start_failure(
+    error: &(dyn Error + Send + Sync + 'static),
+) -> (
+    QueueItemNotDeliveredReason,
+    FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+) {
+    (
+        failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error)),
+        bound_failure_detail(&describe_error(error), START_FAILED_FALLBACK.clone()),
+    )
 }

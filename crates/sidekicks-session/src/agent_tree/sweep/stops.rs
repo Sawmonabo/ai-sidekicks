@@ -69,13 +69,15 @@ pub struct AgentTreeSweep {
     appender: Arc<SessionEventAppender>,
 }
 
-// How one descendant's stop came out, before it is told with its member.
-enum StopAnswer {
-    // Stopped, leaving it in this state.
+/// The outcome of stopping one child, before a sweep pairs it with its tree member.
+pub enum StopAnswer {
+    /// Stopped, leaving it in this state.
     Stopped(ChildStoppedState),
-    // It had already ended, or was found interrupted.
+    /// It had already ended, or was found interrupted.
     AlreadyEnded,
-    // The stop failed, with why.
+    /// No stop is outstanding and the caller can retry with a fresh read of the run.
+    Retryable(String),
+    /// The stop was refused, or the provider got it without confirming the result.
     Failed(String),
 }
 
@@ -170,7 +172,9 @@ impl AgentTreeSweep {
                     answer
                 }
             }
-            DescendantStop::Run { run_id } => self.stop_run(run_id, actor).await,
+            DescendantStop::Run { run_id } => {
+                stop_child_run(&self.pool, &self.interventions, run_id, actor).await
+            }
         };
         outcome_of(descendant.member, answer)
     }
@@ -226,78 +230,82 @@ impl AgentTreeSweep {
             Err(error) => StopAnswer::Failed(driver_failure_text(&error)),
         }
     }
+}
 
-    // A bridged or workflow run's stop by the run engine's interrupt at its current version, its
-    // waiting messages returned to the draft. A run read ended, interrupted among them, is sent
-    // nothing; a stop its provider has not confirmed is never told as stopped.
-    async fn stop_run(&self, run_id: RunId, actor: &InterventionActor) -> StopAnswer {
-        let mut run = match read_run_through::<RunEngineError>(&self.pool, run_id).await {
-            Ok(Some(run)) => run,
-            Ok(None) => {
-                return StopAnswer::Failed(RefusalCode::AgentRunNotFound.as_str().to_owned());
-            }
-            Err(error) => return StopAnswer::Failed(describe_error(&error)),
-        };
-        if run.state.is_terminal() {
-            return StopAnswer::AlreadyEnded;
+/// Cancels a queued bridge or workflow run, or interrupts it if already started.
+/// A stop the provider has not confirmed is never reported as successful.
+pub async fn stop_child_run(
+    pool: &DatabaseReadPool,
+    interventions: &InterventionService,
+    run_id: RunId,
+    actor: &InterventionActor,
+) -> StopAnswer {
+    let mut run = match read_run_through::<RunEngineError>(pool, run_id).await {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            return StopAnswer::Failed(RefusalCode::AgentRunNotFound.as_str().to_owned());
         }
-        if run.state == RunState::Queued {
-            match self.interventions.queue.stop_queued_child(run_id).await {
-                Ok(true) => return StopAnswer::Stopped(ChildStoppedState::Stopped),
-                Ok(false) => {
-                    run = match read_run_through::<RunEngineError>(&self.pool, run_id).await {
-                        Ok(Some(run)) if !run.state.is_terminal() => run,
-                        Ok(_) => return StopAnswer::AlreadyEnded,
-                        Err(error) => return StopAnswer::Failed(describe_error(&error)),
-                    };
-                }
-                Err(error) => return StopAnswer::Failed(describe_error(error.as_ref())),
+        Err(error) => return StopAnswer::Retryable(describe_error(&error)),
+    };
+    if run.state.is_terminal() {
+        return StopAnswer::AlreadyEnded;
+    }
+    if run.state == RunState::Queued {
+        match interventions.queue.stop_queued_child(run_id).await {
+            Ok(true) => return StopAnswer::Stopped(ChildStoppedState::Stopped),
+            Ok(false) => {
+                run = match read_run_through::<RunEngineError>(pool, run_id).await {
+                    Ok(Some(run)) if !run.state.is_terminal() => run,
+                    Ok(_) => return StopAnswer::AlreadyEnded,
+                    Err(error) => return StopAnswer::Retryable(describe_error(&error)),
+                };
             }
-        }
-        let interrupt =
-            AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
-                target_run_id: run_id,
-                expected_run_version: safe_run_version(run.version),
-                client_idempotency_key: mint_client_key(),
-                reason: None,
-                deliver_first: None,
-            });
-        let answer = self
-            .interventions
-            .apply_intervention(interrupt, actor.clone())
-            .await;
-        match answer {
-            Ok(
-                AgentRunInterveneResponse::Applied { .. }
-                | AgentRunInterveneResponse::Degraded { .. },
-            ) => StopAnswer::Stopped(ChildStoppedState::Interrupted),
-            // The dispatch went out with no answer back, so its row stays open until the run ends.
-            Ok(
-                AgentRunInterveneResponse::Accepted { .. }
-                | AgentRunInterveneResponse::Requested { .. },
-            ) => StopAnswer::Failed(RefusalCode::ProviderTimeout.as_str().to_owned()),
-            Ok(AgentRunInterveneResponse::Expired { .. }) => {
-                self.unapplied(run_id, <&'static str>::from(InterventionState::Expired))
-                    .await
-            }
-            Ok(AgentRunInterveneResponse::Rejected {
-                rejection_reason, ..
-            }) => self.unapplied(run_id, rejection_reason.as_str()).await,
-            Ok(AgentRunInterveneResponse::Failed { failure_reason, .. }) => {
-                StopAnswer::Failed(failure_reason.as_str().to_owned())
-            }
-            Err(error) => StopAnswer::Failed(describe_error(&error)),
+            Err(error) => return StopAnswer::Retryable(describe_error(error.as_ref())),
         }
     }
-
-    // An interrupt that applied nothing: the run read once more counts as already ended once it
-    // has ended, and otherwise the stop failed for `reason`; nothing is sent again.
-    async fn unapplied(&self, run_id: RunId, reason: &str) -> StopAnswer {
-        match read_run_through::<RunEngineError>(&self.pool, run_id).await {
-            Ok(Some(run)) if run.state.is_terminal() => StopAnswer::AlreadyEnded,
-            Ok(_) => StopAnswer::Failed(reason.to_owned()),
-            Err(error) => StopAnswer::Failed(describe_error(&error)),
+    let interrupt =
+        AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {
+            target_run_id: run_id,
+            expected_run_version: safe_run_version(run.version),
+            client_idempotency_key: mint_client_key(),
+            reason: None,
+            deliver_first: None,
+        });
+    let answer = interventions
+        .apply_intervention(interrupt, actor.clone())
+        .await;
+    match answer {
+        Ok(
+            AgentRunInterveneResponse::Applied { .. } | AgentRunInterveneResponse::Degraded { .. },
+        ) => StopAnswer::Stopped(ChildStoppedState::Interrupted),
+        // The dispatch went out with no answer back, so its row stays open until the run ends.
+        Ok(
+            AgentRunInterveneResponse::Accepted { .. }
+            | AgentRunInterveneResponse::Requested { .. },
+        ) => StopAnswer::Failed(RefusalCode::ProviderTimeout.as_str().to_owned()),
+        Ok(AgentRunInterveneResponse::Expired { .. }) => {
+            let expired = <&'static str>::from(InterventionState::Expired);
+            unapplied(pool, run_id, StopAnswer::Retryable(expired.to_owned())).await
         }
+        Ok(AgentRunInterveneResponse::Rejected {
+            rejection_reason, ..
+        }) => {
+            let refused = StopAnswer::Failed(rejection_reason.as_str().to_owned());
+            unapplied(pool, run_id, refused).await
+        }
+        Ok(AgentRunInterveneResponse::Failed { failure_reason, .. }) => {
+            StopAnswer::Retryable(failure_reason.as_str().to_owned())
+        }
+        Err(error) => StopAnswer::Failed(describe_error(&error)),
+    }
+}
+
+// An interrupt that applied nothing counts as already ended if the run ended meanwhile.
+async fn unapplied(pool: &DatabaseReadPool, run_id: RunId, answer: StopAnswer) -> StopAnswer {
+    match read_run_through::<RunEngineError>(pool, run_id).await {
+        Ok(Some(run)) if run.state.is_terminal() => StopAnswer::AlreadyEnded,
+        Ok(_) => answer,
+        Err(error) => StopAnswer::Retryable(describe_error(&error)),
     }
 }
 
@@ -314,7 +322,7 @@ fn outcome_of(child: AgentTreeMember, answer: StopAnswer) -> ChildStopOutcome {
             state: None,
             reason: None,
         },
-        StopAnswer::Failed(text) => ChildStopOutcome::Failed {
+        StopAnswer::Failed(text) | StopAnswer::Retryable(text) => ChildStopOutcome::Failed {
             child,
             state: None,
             reason: bound_provider_words::<PROVIDER_WIRE_REASON_MAX_LEN>(&text).unwrap_or_else(

@@ -17,13 +17,15 @@ use sidekicks_session::agent_tree::latest_child_run;
 use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::RunStateReader;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use self::handles::BridgeHandle;
 
@@ -36,9 +38,25 @@ mod wait;
 type BridgeResult<T> = Result<T, CallbackToolPortError>;
 type HandleKey = (SessionId, SafeInt<1>);
 
-/// The caller's active waits and the signal to end its watcher on close.
+/// Changes to one handle run in order, independently of other handles and bounded waits.
 #[derive(Default)]
-pub(crate) struct Callers(Mutex<HashMap<HandleKey, watch::Sender<usize>>>);
+pub(crate) struct Callers {
+    operations: KeyedLock<HandleKey>,
+    active: Mutex<HashMap<HandleKey, Caller>>,
+}
+
+struct Caller {
+    waits: watch::Sender<usize>,
+    _watcher: DropGuard,
+}
+
+impl Callers {
+    fn waits(&self, key: HandleKey) -> Option<watch::Sender<usize>> {
+        lock(&self.active)
+            .get(&key)
+            .map(|caller| caller.waits.clone())
+    }
+}
 
 /// One bridge per daemon. The drivers retain the tool host, so its path back to them is weak.
 pub(crate) struct AgentBridge {

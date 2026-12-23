@@ -5,6 +5,7 @@
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
@@ -37,6 +38,7 @@ impl SessionRelaunchListener for TakenRelaunches {
     fn open_relaunch_binding(
         &self,
         _session_id: SessionId,
+        _provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn std::error::Error + Send + Sync>>> {
         (self.heard)(format!("opened {binding_id:?}"));
@@ -54,6 +56,7 @@ impl SessionRelaunchListener for TakenRelaunches {
     fn open_relaunch_legs(
         &self,
         _session_id: SessionId,
+        _provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn std::error::Error + Send + Sync>>> {
         (self.heard)(format!("legs {binding_id:?}"));
@@ -64,6 +67,7 @@ impl SessionRelaunchListener for TakenRelaunches {
     fn session_relaunched(
         &self,
         _session_id: SessionId,
+        _provider: ProviderId,
         result: DriverResumeResult,
     ) -> BoxFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         let binding_id = match result {

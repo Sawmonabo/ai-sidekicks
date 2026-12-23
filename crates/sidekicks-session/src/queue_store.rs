@@ -46,6 +46,7 @@ use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 use self::hand_back::{hand_back_bindings, read_hand_back_reason};
 use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
+mod bridge_task;
 pub mod hand_back;
 mod lead_run;
 mod not_delivered;
@@ -57,6 +58,7 @@ pub mod summary;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_items;
 
+pub use self::bridge_task::BridgeTask;
 pub use self::lead_run::{current_interrupted_lead_run_statement, no_live_lead_run_statement};
 pub(crate) use self::lead_run::{
     no_continue_waiting_statement, no_turn_holding_lead_run_statement,
@@ -300,20 +302,6 @@ pub struct HelperFollowup {
     pub through_lead: bool,
     /// The instruction only the provider reads.
     pub instruction: MessageText,
-}
-
-/// The calling agent's choices for one task. The opening keeps them across a daemon restart.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BridgeTask {
-    /// Model for this task alone.
-    pub model: Option<ProviderToken>,
-    /// Reasoning effort for this task alone.
-    pub effort: Option<ProviderToken>,
-    /// The provider's schema for the final answer.
-    pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
-    /// A previous task on the same conversation which must finish first.
-    pub after_run_id: Option<RunId>,
 }
 
 /// What a queued message carries: the words and what rides with them.

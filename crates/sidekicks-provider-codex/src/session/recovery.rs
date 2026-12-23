@@ -602,14 +602,8 @@ impl CodexServiceRecovery {
         result
     }
 
-    // The resume itself, the session's slot already claimed, under a binding whose cursor the
-    // session directory opened first, so what the resumed conversation delivers at once is taken;
-    // a binding that cannot be opened, the directory unregistered among the causes, fails the
-    // relaunch with no resume, as the live service's refusal. The resume carries
-    // `held_lead_continue` to the session's held lead, and answers once the lead is back, each
-    // helper `released` names reopened after its unload on the service a move left. A session that
-    // closed or was established anew meanwhile answers `None`, its opened binding forgotten
-    // through a failed relaunch.
+    // Open this provider's cursor first so even immediate deliveries reach the right run.
+    // A session closed or replaced while resuming answers `None` and forgets the cursor.
     async fn resume_claimed(
         &self,
         service: &Arc<CodexService>,
@@ -624,7 +618,7 @@ impl CodexServiceRecovery {
         let function_legs = match session_relaunched.require_port() {
             Ok(listener) => {
                 listener
-                    .open_relaunch_binding(session_id, binding_id.clone())
+                    .open_relaunch_binding(session_id, DESCRIPTOR.provider_id(), binding_id.clone())
                     .await
             }
             Err(unregistered) => Err(unregistered.into()),
@@ -670,11 +664,8 @@ impl CodexServiceRecovery {
         resumed
     }
 
-    // Hands the relaunch to the session directory, which records its binding; a failed resume is
-    // logged, as the person sees it on the session's next request. A resumed conversation whose
-    // binding was not recorded is let go, so none delivers under a binding with no row. Run under
-    // the `claim` the resume ran under, so no other relaunch of the session opens before this one
-    // is recorded.
+    // Hold the session's claim through the write. Release a conversation whose binding
+    // could not be recorded so no delivery runs under a missing row.
     async fn report_relaunch(
         &self,
         service: &CodexService,
@@ -712,7 +703,10 @@ impl CodexServiceRecovery {
         let recorded = match self.dependencies.session_relaunched.require_port() {
             Ok(listener) => {
                 super::slots::RECONCILING_SESSION
-                    .scope(session_id, listener.session_relaunched(session_id, result))
+                    .scope(
+                        session_id,
+                        listener.session_relaunched(session_id, DESCRIPTOR.provider_id(), result),
+                    )
                     .await
             }
             Err(unregistered) => Err(unregistered.into()),

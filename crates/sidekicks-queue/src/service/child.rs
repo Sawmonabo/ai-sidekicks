@@ -49,6 +49,7 @@ use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
+use tokio::sync::oneshot;
 
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
@@ -62,8 +63,9 @@ use crate::send::{QueueSendItem, QueueSendMessage};
 pub enum AgentRunSender {
     /// The person at this device.
     Device(DeviceId),
-    /// An agent invoking a peer in the session.
-    Bridge(BridgeTask),
+    /// An agent invoking a peer. Dropping the registration before the handle is ready
+    /// prevents the run from starting without an owner.
+    Bridge(BridgeTask, oneshot::Receiver<()>),
 }
 
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
@@ -379,9 +381,9 @@ impl RunQueue {
             return Ok(saved);
         }
         self.refuse_unchangeable(session_id).await?;
-        let (device_id, mut task) = match sender {
-            AgentRunSender::Device(id) => (Some(id), None),
-            AgentRunSender::Bridge(task) => (None, Some(task)),
+        let (device_id, mut task, registered) = match sender {
+            AgentRunSender::Device(id) => (Some(id), None, None),
+            AgentRunSender::Bridge(task, registered) => (None, Some(task), Some(registered)),
         };
         let prepared = self
             .resolve_dispatch(
@@ -397,7 +399,7 @@ impl RunQueue {
         if let Some(saved) = self.saved_dispatch(session_id, &key).await? {
             return Ok(saved);
         }
-        let (parent, dispatch) = match prepared {
+        let (parent, mut dispatch) = match prepared {
             Ok(resolved) => resolved,
             Err(error) => {
                 let reason = if let QueueError::Refused(refusal) = &error {
@@ -490,6 +492,7 @@ impl RunQueue {
             .sends
             .send_child(&hold, item, replaces, SendRoute::NewRun { queued })
             .await?;
+        dispatch.registered = registered;
         self.admission
             .start_child(session_id, run_id, parent, Some(dispatch));
         Ok((

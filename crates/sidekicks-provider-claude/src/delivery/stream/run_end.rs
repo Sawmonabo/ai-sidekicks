@@ -51,15 +51,27 @@ impl ClaudeDeliveryStream {
     // them, and they land after its start as one batch. Every other run's are dropped. The run's
     // messages written before the turn opened and not yet reported taken are awaited as members
     // of the same command, which land when reported naming where its group begins.
-    pub(super) async fn open_turn(&self, session: &ClaudeSessionStream, lead: &ClaudeBoundRun) {
+    pub(super) async fn open_turn(
+        &self,
+        session: &ClaudeSessionStream,
+        lead: &ClaudeBoundRun,
+        is_model_frame: bool,
+    ) {
         let routes = &self.dependencies.routes;
-        if session
-            .lock()
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.run_id == lead.run_id)
         {
-            return;
+            let readings = session.lock();
+            // A helper's lifecycle and the session's status can arrive between agent turns.
+            // Only model work or its result opens another turn while we hold the last answer.
+            if readings
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.run_id == lead.run_id)
+                || (session.is_independent_agent
+                    && !is_model_frame
+                    && readings.carried_ends.contains_key(&lead.run_id))
+            {
+                return;
+            }
         }
         let (opening_uuid, is_daemons_opening, awaited_members) = {
             let mut prompts = session.lock_prompts();
@@ -82,7 +94,9 @@ impl ClaudeDeliveryStream {
             .and_then(|uuid| ProviderTurnId::new(uuid).ok());
         let (interrupted, continues, taken, arrivals) = {
             let mut readings = session.lock();
-            readings.carried_ends.remove(&lead.run_id);
+            if !session.is_independent_agent {
+                readings.carried_ends.remove(&lead.run_id);
+            }
             // Claude Code started its next turn with the steers it kept, so the interrupt took; a
             // turn too long for the window held for it waits for the interrupt's answer, which
             // has it cut.
@@ -356,7 +370,14 @@ impl ClaudeDeliveryStream {
                 .get(&lead.run_id)
                 .and_then(|marked| marked.held.as_ref())
                 .is_some_and(|held| held.end.too_long_message().is_some());
+            if readings.pending_command_notification == Some(lead.run_id) {
+                readings.pending_command_notification = None;
+            }
             let marks = ClaudeTurnEndMarks {
+                previous_output: readings
+                    .carried_ends
+                    .remove(&lead.run_id)
+                    .and_then(|previous| previous.end.into_structured_output()),
                 is_interrupted,
                 is_held_for_interrupt: marked.is_some_and(|(is_for_interrupt, _)| is_for_interrupt),
                 is_intended_close: intended_close,
@@ -448,13 +469,12 @@ impl ClaudeDeliveryStream {
                 .await;
             return None;
         };
-        // Claude Code starts its next turn at once with a message of the run this turn did not
-        // take, a steer or a resume's message, so a run that completed cleanly with one waiting
-        // goes on into that turn, whose end ends the run.
+        // A steer, a resume's message or an independent agent's background task can start
+        // another turn on the same run. Record this turn once and hold its successful end.
         if matches!(change.entry, RunStateEntry::Completed { .. })
             && !intended_close
             && marked.is_none()
-            && has_untaken_message
+            && (has_untaken_message || session.is_agent_busy(lead.run_id))
         {
             self.release_reader_carry(lead.run_id, reader_carried, true);
             self.record_turn_end_alone(session, lead.run_id, &delivery)
@@ -559,9 +579,8 @@ impl ClaudeDeliveryStream {
         session.lock().note_too_long_run_ended(run_id);
     }
 
-    // The reader kept the run holding the turn when a steer of it waited; the turn's end decides
-    // otherwise where the run does not go on, or takes the turn back where a steer was written
-    // after the reader read the end.
+    // A steer or an independent agent keeps the reader's hold until the stream decides whether
+    // the run goes on. A steer written after the reader read the end takes the hold back.
     fn release_reader_carry(&self, run_id: RunId, reader_carried: bool, is_carried: bool) {
         let routes = &self.dependencies.routes;
         match (reader_carried, is_carried) {
@@ -688,14 +707,24 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    /// A message a run carried its turn over for was taken back or never written: with none left
-    /// for Claude Code to start that turn with, the run ends as its last turn did.
+    /// Releases the last turn's successful end when no pending work can start another turn.
     pub(crate) async fn release_carried_turn(&self, session: &ClaudeSessionStream, run_id: RunId) {
-        if session.lock_prompts().has_untaken_message(run_id) {
+        if session.is_agent_busy(run_id) || session.lock_prompts().has_untaken_message(run_id) {
             return;
         }
-        let Some(carried) = session.lock().carried_ends.remove(&run_id) else {
-            return;
+        let carried = {
+            let mut readings = session.lock();
+            if session.is_independent_agent
+                && (readings.turn.is_some()
+                    || readings.daemon_ended.contains_key(&run_id)
+                    || readings.interrupted_runs.contains(&run_id))
+            {
+                return;
+            }
+            let Some(carried) = readings.carried_ends.remove(&run_id) else {
+                return;
+            };
+            carried
         };
         // A run that ended meanwhile holds no turn and has nothing left to end.
         if self.dependencies.routes.route_of(run_id).is_none() {

@@ -151,7 +151,7 @@ impl NodeExecutor for Code {
             let budget_bytes = code_budget_bytes(node_param(node, "memoryMiB")).unwrap_or_default();
             StepAdmissionShape::QuickCode {
                 budget_bytes,
-                output_max_bytes: budget_bytes,
+                output_bytes: budget_bytes,
             }
         };
         StepAdmissionNeed::Gate(shape)

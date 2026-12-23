@@ -132,10 +132,11 @@ impl ClaudeSessionRestarts {
             .session_relaunched
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let provider = crate::DESCRIPTOR.provider_id();
         let legs = if is_recorded {
-            listener.open_relaunch_binding(session_id, binding_id)
+            listener.open_relaunch_binding(session_id, provider, binding_id)
         } else {
-            listener.open_relaunch_legs(session_id, binding_id)
+            listener.open_relaunch_legs(session_id, provider, binding_id)
         };
         legs.await.map_err(DriverError::Internal)
     }
@@ -199,7 +200,7 @@ impl ClaudeSessionRestarts {
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         listener
-            .session_relaunched(session_id, result)
+            .session_relaunched(session_id, crate::DESCRIPTOR.provider_id(), result)
             .await
             .map_err(DriverError::Internal)
     }

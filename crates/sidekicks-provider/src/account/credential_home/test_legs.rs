@@ -74,6 +74,13 @@ impl ProviderAccountLegs for RecordedSignOuts {
         })
     }
 
+    fn forget_account(
+        &self,
+        _provider_account_id: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn remove_sign_in_move_leftovers<'call>(
         &'call self,
         _registry: &'call ProviderAccountRegistry,

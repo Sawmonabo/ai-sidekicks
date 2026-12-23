@@ -27,7 +27,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -116,7 +115,34 @@ pub(super) struct PendingReservation<'admission> {
     run_id: RunId,
 }
 
+impl OpeningsTable {
+    fn take_candidate<'item, Item: Borrow<QueueItemRecord>>(
+        &mut self,
+        run_id: RunId,
+        candidates: &'item [Item],
+    ) -> Option<&'item Item> {
+        self.reserved_by_run
+            .remove(&run_id)
+            .and_then(|reserved| {
+                candidates
+                    .iter()
+                    .find(|candidate| Borrow::<QueueItemRecord>::borrow(*candidate).id == reserved)
+            })
+            .or_else(|| candidates.first())
+    }
+}
+
 impl RunOpenings {
+    /// Takes the reserved item or first waiting item for return to the draft.
+    pub(super) fn take_unsent<'item>(
+        &self,
+        pending: PendingReservation<'_>,
+        candidates: &'item [QueueItemRecord],
+    ) -> Option<&'item QueueItemRecord> {
+        self.lock()
+            .take_candidate(pending.into_run_id(), candidates)
+    }
+
     /// The opening of `run_id`, if one is recorded; a reservation is never one.
     pub(super) fn get(&self, run_id: RunId) -> Option<QueueItemRecord> {
         self.lock().by_run.get(&run_id).cloned()
@@ -208,17 +234,10 @@ impl QueueAdmission {
     ) -> Option<Candidate> {
         let run_id = pending.into_run_id();
         let mut table = self.deps.openings.lock();
-        let reserved = table.reserved_by_run.remove(&run_id);
-        let record = |candidate: &Candidate| -> QueueItemRecord { candidate.borrow().clone() };
-        let opening = reserved
-            .and_then(|reserved| {
-                let mut ids = candidates.iter();
-                ids.find(|candidate| Borrow::<QueueItemRecord>::borrow(*candidate).id == reserved)
-            })
-            .or_else(|| candidates.first())
-            .cloned()?;
-        table.by_run.insert(run_id, record(&opening));
-        Some(opening)
+        let opening = table.take_candidate(run_id, candidates)?;
+        let item = Borrow::<QueueItemRecord>::borrow(opening).clone();
+        table.by_run.insert(run_id, item);
+        Some(opening.clone())
     }
 
     /// Waits while `item_id`, the opening of the queued run `run_id`, stays handed to the provider,
@@ -341,25 +360,6 @@ impl QueueAdmission {
                 hand_over: None,
             }
         };
-        if goal.is_some()
-            && let Err(refusal) = self.deps.providers.check_capability(
-                &binding.target.lead.binding.provider_name,
-                DriverCapabilityFlag::SessionGoals,
-            )
-        {
-            if let Some(hand_over) = binding.hand_over
-                && let Some(_hold) = hand_over
-                    .hold_if_pending(
-                        agent.agent_id,
-                        self.switches.require_port()?.as_ref(),
-                        &self.deps.pool,
-                    )
-                    .await?
-            {
-                hand_over.settle(false).await?;
-            }
-            return Err(refusal.into());
-        }
         Ok((binding, goal))
     }
 

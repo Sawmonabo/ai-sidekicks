@@ -1,22 +1,22 @@
 //! Agent conversations on Codex. A thread has its own tools, settings and frame handling even
 //! on the same service as its lead.
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
-use sidekicks_provider::driver::agent_run::AgentRunDriver;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::agent_run::{
-    AgentConversationStart, OpenAgentRunParams, require_agent_goal, resumed_agent_handle,
+    AgentConversationStart, AgentRunDriver, OpenAgentRunParams, require_agent_goal,
+    resumed_agent_handle,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    ProviderSessionHandle, SessionGoalTarget, SetSessionGoalParams,
+    CreateSessionParams, ProviderSessionHandle, SessionGoalTarget, SetSessionGoalParams,
 };
 
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
@@ -43,6 +43,7 @@ impl AgentRunDriver for CodexDriver {
         &self,
         agent_id: AgentId,
         provider_account_id: ProviderAccountId,
+        _opening: Option<&CreateSessionParams>,
     ) -> BoxFuture<'_, bool> {
         self.starts_agent_process(agent_id, provider_account_id)
             .boxed()
@@ -62,7 +63,11 @@ impl CodexDriver {
         // The service reports connection and process changes through the shared driver link.
         self.parts()?;
         self.agents
-            .open(params, |agent, start| async move {
+            .open(params, |agent, start, existing| async move {
+                // The thread accepts the new schema on turn/start.
+                if let (Some(parts), AgentConversationStart::Resume(resume)) = (existing, &start) {
+                    return Ok((parts, resume.1.clone()));
+                }
                 let ports = self.ports.for_agent();
                 if agent
                     .agent_settings

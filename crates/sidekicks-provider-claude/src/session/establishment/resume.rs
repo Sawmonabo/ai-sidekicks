@@ -342,15 +342,9 @@ impl ClaudeSessionEstablishment {
     }
 }
 
-// Whether `live` runs with everything `params` would start a process with: the lead, account, tool
-// servers, callback tools, helper policy, output schema, model, effort, compaction, level, mode,
-// speed, Ultracode and Settings rows. The callback tools and rows are compared as `live`'s process
-// was asked for them, before the host trimmed the tools and the session's own advisor and style
-// overrode the rows, since a fresh process would be trimmed and overridden the same way. The output
-// speed is compared as the level it resolves to, which is the one a process takes; none and an
-// empty list of tools or callback tools are alike. The status sink is the caller's per binding and
-// changes nothing a process starts with.
-fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool {
+/// Whether a resume can reuse this process. Compare tools and rows before launch overrides,
+/// and speed as the level the process actually takes.
+pub(crate) fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool {
     let legs = &live.spawn_bound_legs;
     let requested = &live.requested_spawn;
     let settings = lock(&live.settings);

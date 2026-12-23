@@ -175,7 +175,7 @@ type RunOutputSpeedSettledListener = (
 // `provider.notFound` (no driver answers the session's provider), then
 // `provider.capability.unsupported` (the provider's `contextCompaction` flag is false), then
 // `refused` with `noConversation` for a session that never ran, read from the session's stored leg
-// (`read_session_leg`) with no provider process started, closed or not. Only then does the daemon
+// (`read_lead_leg`) with no provider process started, closed or not. Only then does the daemon
 // hold the session's process up through the idle sleep for the whole call, waking a sleeping
 // session first, and call the driver; a wake that fails answers as opening the process answers
 // (Spec-004 §User-triggered context compaction lists the codes). A running turn, a waiting lead

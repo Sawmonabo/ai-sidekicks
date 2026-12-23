@@ -6,6 +6,7 @@
 
 use std::sync::LazyLock;
 
+use crate::run::stored_leg::read_agent_runtime_binding;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
@@ -17,7 +18,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use sidekicks_provider::runtime_binding::store::read_newest_binding_on_provider;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -28,7 +28,6 @@ use sidekicks_store::events::session::read::{
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::agents::projection::{AgentRow, read_agent_row};
-use crate::run::ids::read_agent_run_ids;
 
 /// The agent of the run whose `agent.run.queued` row is aliased `queued`, as SQL: the agent the row
 /// names, the one minted from a saved definition with it, else the session's lead.
@@ -276,9 +275,11 @@ fn read_following_lead(
     if lead.binding.provider_name != *provider || lead.binding.provider_account_id.is_some() {
         return Ok(None);
     }
-    let conversation = read_newest_binding_on_provider(
+    let conversation = read_agent_runtime_binding(
         reader,
-        &read_agent_run_ids(reader, &session_id, &lead.agent_id, read_bound)?,
+        &session_id,
+        &lead.agent_id,
+        read_bound,
         provider,
         true,
     )?;

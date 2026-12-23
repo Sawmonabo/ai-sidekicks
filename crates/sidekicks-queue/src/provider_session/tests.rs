@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use rusqlite::params;
-use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -26,8 +24,6 @@ use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::recovery::SessionRebuildingDetails;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
@@ -57,7 +53,9 @@ use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::interventions::service::test_fixture::test_intervention_service;
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
-use sidekicks_session::run::engine::test_fixture::{insert_run, test_engine};
+use sidekicks_session::run::engine::test_fixture::{
+    insert_run, queue_on_test_account, test_engine,
+};
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -486,42 +484,6 @@ fn unresolvable_provider() -> DriverError {
         is_build_found: false,
         cause: io::Error::from(io::ErrorKind::NotFound),
     })
-}
-
-// Writes `run_id`'s `agent.run.queued` at `sequence`, for `agent_id` and admitted against the
-// test's account, as its admission would, so an opening reads the agent it runs for and a create
-// the account it runs on.
-fn queue_on_test_account(
-    database: &TestDatabase,
-    session_id: SessionId,
-    agent_id: &AgentId,
-    run_id: RunId,
-    sequence: i64,
-) {
-    let queued = SessionEventType::AgentRunQueued;
-    database
-        .reader()
-        .execute(
-            "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
-               category, type, payload, run_id, run_version)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, 1)",
-            params![
-                mint_uuid_v7().to_string(),
-                session_id.text().as_str(),
-                sequence,
-                WireInstant::now().as_str(),
-                queued.category().as_str(),
-                queued.as_str(),
-                json!({
-                    "runId": run_id.text().as_str(),
-                    "agentId": agent_id.text().as_str(),
-                    "admittedProviderAccountId": test_provider_account_id().as_str(),
-                })
-                .to_string(),
-                run_id.text().as_str(),
-            ],
-        )
-        .expect("the test queues the run");
 }
 
 // The test composer's opening, its callbacks recording each binding they are bound to and each

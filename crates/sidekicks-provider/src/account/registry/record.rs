@@ -2,8 +2,10 @@
 //! the registry owns, the identity its provider last reported, and its one memory import. Only an
 //! undecided account goes without the time its health was observed.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row};
 use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::provider::account::record::{
@@ -16,12 +18,20 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_store::database::statement::nullable_text_binding;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
 use super::{HealthObservation, RegisteredAccount, StoredValueRefused};
 use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::driver::contract::account::ObservedAccountIdentity;
+
+/// Sign-in and limits reads report different subsets of the account's identity.
+pub(in crate::account) const RECORD_IDENTITY_SQL: &str = "
+         observed_account_email = COALESCE(@email, observed_account_email),
+         observed_account_plan = COALESCE(@plan, observed_account_plan),
+         observed_account_org_id = COALESCE(@org_id, observed_account_org_id),
+         observed_account_org_name = COALESCE(@org_name, observed_account_org_name)";
 
 // An account whose removal has begun is no longer read as registered.
 const ACCOUNT_COLUMNS_SQL: &str = "
@@ -30,7 +40,8 @@ const ACCOUNT_COLUMNS_SQL: &str = "
          wake_for_window_start_enabled, observed_auth_mode, display_label,
          observed_account_email, observed_account_plan, observed_account_org_id,
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
-         memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes
+         memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes,
+         sign_in_needed_at_estimate
     FROM provider_accounts
    WHERE removal_intent = 0";
 
@@ -46,6 +57,21 @@ static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> =
 
 static SELECT_ACCOUNT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND account_id = ?"));
+
+impl ObservedAccountIdentity {
+    /// The fields a provider supplied, for a write using `RECORD_IDENTITY_SQL`.
+    pub(in crate::account) fn bindings(&self) -> Vec<(Cow<'static, str>, Value)> {
+        vec![
+            nullable_text_binding("@email", self.email.as_ref().map(FreeFormText::as_str)),
+            nullable_text_binding("@plan", self.plan.as_ref().map(FreeFormText::as_str)),
+            nullable_text_binding("@org_id", self.org_id.as_ref().map(FreeFormText::as_str)),
+            nullable_text_binding(
+                "@org_name",
+                self.org_name.as_ref().map(FreeFormText::as_str),
+            ),
+        ]
+    }
+}
 
 /// Every registered account, or `provider`'s alone, oldest first.
 pub(super) fn query_accounts(
@@ -78,8 +104,7 @@ pub fn query_registered_account(
 
 impl RegisteredAccount {
     /// The account as `provider.account.*` sends it: an observed health state with its time, or
-    /// `indeterminate` with the time where one was observed. No rule of the provider's sign-in
-    /// lifetime is held here, so the re-login estimate is unknown.
+    /// `indeterminate` with the time where one was observed. Login estimates never decide health.
     pub fn to_provider_account(&self) -> ProviderAccount {
         macro_rules! account_arm {
             ($arm:ident { $($health:tt)* }) => {
@@ -103,7 +128,7 @@ impl RegisteredAccount {
                     observed_auth_mode: self.observed_auth_mode,
                     signed_in_at: self.signed_in_at.clone(),
                     last_refresh_observed_at: self.last_refresh_observed_at.clone(),
-                    sign_in_needed_at_estimate: None,
+                    sign_in_needed_at_estimate: self.sign_in_needed_at_estimate.clone(),
                     probe_enabled: self.probe_enabled,
                     window_start_enabled: self.window_start_enabled,
                     wake_for_window_start_enabled: self.wake_for_window_start_enabled,
@@ -170,6 +195,7 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
             org_name: optional_text_column(row, 16, FreeFormText::new)?,
         },
         signed_in_at: optional_text_column(row, 17, WireInstant::try_from)?,
+        sign_in_needed_at_estimate: optional_text_column(row, 23, WireInstant::try_from)?,
         last_refresh_observed_at: optional_text_column(row, 18, WireInstant::try_from)?,
         memory_import: read_memory_import(row, 19)?,
     })

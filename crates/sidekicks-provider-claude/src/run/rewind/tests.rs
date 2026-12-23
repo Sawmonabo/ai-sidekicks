@@ -355,7 +355,8 @@ async fn an_undo_cut_settles_the_lead_runs_end_as_its_answer_says(#[case] settli
         assert_eq!(
             session.engine.moves_of_run(lead),
             [RunStateEntry::Completed {
-                intended_close: None
+                intended_close: None,
+                structured_output: None,
             }]
         );
         assert_eq!(session.engine.daemon_interrupt_ends_of_run(lead), [false]);

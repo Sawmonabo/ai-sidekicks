@@ -199,13 +199,17 @@ async fn ask_side_question(
         session_id,
         question,
     } = request;
-    let (_, driver) = methods.sources.resolve_driver(session_id).await?;
-    // A session that never ran has no conversation to ask about, and no binding to record on.
-    let Some(StoredResume { binding_id, resume }) = methods
+    let Some(StoredResume {
+        driver,
+        binding_id,
+        resume,
+    }) = methods
         .provider_sessions
         .read_stored_resume(session_id)
         .await?
     else {
+        // Distinguish a missing session or provider from one that has yet to run.
+        methods.sources.resolve_driver(session_id).await?;
         return Err(DomainError::new(
             "The session has no conversation to ask about yet",
             RefusalCode::SessionSideQuestionRefused,

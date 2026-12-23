@@ -109,6 +109,7 @@ struct Routes {
     sessions: HashMap<RunId, SessionId>,
     bindings: HashMap<RunId, CodexRunBinding>,
     output_speeds_for_turn: HashMap<RunId, String>,
+    output_schemas: HashMap<RunId, Value>,
     helpers: HashMap<RunId, CodexHelperRoute>,
     // By Codex's turn id, each live lead turn's session and run, which a hook call names its turn
     // by.
@@ -169,12 +170,23 @@ impl CodexRunRoutes {
         self.lock().output_speeds_for_turn.get(&run_id).cloned()
     }
 
+    /// Keeps the run's schema through pauses and retries. Codex needs it on every turn start.
+    pub(crate) fn keep_output_schema(&self, run_id: RunId, schema: Value) {
+        self.lock().output_schemas.insert(run_id, schema);
+    }
+
+    /// The schema requested for this run alone, if any.
+    pub(crate) fn output_schema_of(&self, run_id: RunId) -> Option<Value> {
+        self.lock().output_schemas.get(&run_id).cloned()
+    }
+
     /// Forgets a run that ended, so nothing more is delivered for it.
     pub(crate) fn forget_run(&self, run_id: RunId) {
         self.background_tasks.end_run(run_id);
         let mut routes = self.lock();
         routes.bindings.remove(&run_id);
         routes.output_speeds_for_turn.remove(&run_id);
+        routes.output_schemas.remove(&run_id);
     }
 
     /// Forgets every route of a run that ended with no turn of it live.
@@ -428,6 +440,7 @@ impl CodexRunRoutes {
             sessions,
             bindings,
             output_speeds_for_turn,
+            output_schemas,
             helpers,
             turn_runs,
             proxies,
@@ -452,6 +465,7 @@ impl CodexRunRoutes {
             if !is_kept {
                 self.background_tasks.end_run(*run_id);
                 output_speeds_for_turn.remove(run_id);
+                output_schemas.remove(run_id);
             }
             is_kept
         });

@@ -39,7 +39,7 @@ use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_f
 use tokio::sync::watch;
 
 use super::{SessionDirectoryProviderPort, SessionDirectoryProviderPortError};
-use crate::run::stored_leg::read_session_leg;
+use crate::run::stored_leg::read_lead_leg;
 use crate::tool_server_switch_offs::read_session_switch_offs;
 
 /// Hands each binding a session's process runs under the function legs bound to it.
@@ -127,61 +127,46 @@ impl SessionDirectoryProviderPort {
         }))
     }
 
-    /// Opens the cursor of `binding_id`, a relaunch's binding, and answers its function legs,
-    /// composed for the provider of the session's leg; a session with no leg yet opens nothing and
-    /// answers no producer. Fails as the reads or the cursor's open fail, and then opens no leg.
-    pub(super) async fn open_relaunch(
+    // Read once so a move between opening the services and the cursor cannot split them
+    // across conversations. The driver can already be on the destination of a pending switch.
+    async fn open_relaunch(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         binding_id: RuntimeBindingId,
+        is_recorded: bool,
     ) -> Result<ResumeFunctionLegs, SessionDirectoryProviderPortError> {
-        let function_legs_for = self.compose_session_function_legs(session_id).await?;
-        self.deps
-            .binding_cursors
-            .open_driver_relaunch(session_id, binding_id.clone())
-            .await?;
-        Ok(function_legs_for.map_or_default(|function_legs_for| function_legs_for(&binding_id)))
-    }
-
-    /// Answers the function legs of `binding_id`, the process a relaunch that keeps the session's
-    /// binding starts, composed for the provider of the session's leg, with no cursor opened: a
-    /// fresh status producer, never the ended process's. A session with no leg yet answers no
-    /// producer. Fails as the reads fail.
-    pub(super) async fn compose_relaunch_legs(
-        &self,
-        session_id: SessionId,
-        binding_id: RuntimeBindingId,
-    ) -> Result<ResumeFunctionLegs, SessionDirectoryProviderPortError> {
-        Ok(self
-            .compose_session_function_legs(session_id)
-            .await?
-            .map_or_default(|function_legs_for| function_legs_for(&binding_id)))
-    }
-
-    // The function legs of `session_id`'s bindings, composed for the provider of its leg at its
-    // project root and the tool servers the leg stored; `None` for a session with no leg yet.
-    async fn compose_session_function_legs(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<SessionFunctionLegsFor>, SessionDirectoryProviderPortError> {
-        let Some(leg) = read_session_leg(&self.deps.pool, session_id).await? else {
-            return Ok(None);
+        let Some(leg) = read_lead_leg(
+            &self.deps.pool,
+            self.deps.read_damaged_from_sequence.as_ref(),
+            session_id,
+            Some(provider),
+        )
+        .await?
+        else {
+            return Ok(ResumeFunctionLegs::default());
         };
         let root = self
             .deps
             .project_records
             .read_project_root_of_session(session_id)
             .await?;
-        Ok(Some(
-            self.compose_function_legs(
+        let function_legs_for = self
+            .compose_function_legs(
                 session_id,
-                leg.provider_name,
+                leg.provider_name.clone(),
                 root.as_ref(),
                 None,
                 leg.spawn_config.tool_servers.as_deref().unwrap_or_default(),
             )
-            .await?,
-        ))
+            .await?;
+        if is_recorded {
+            self.deps
+                .binding_cursors
+                .open_driver_relaunch(session_id, &leg, binding_id.clone())
+                .await?;
+        }
+        Ok(function_legs_for(&binding_id))
     }
 }
 
@@ -336,10 +321,11 @@ impl SessionRelaunchListener for SessionDirectoryProviderPort {
     fn open_relaunch_binding(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>> {
         async move {
-            self.open_relaunch(session_id, binding_id)
+            self.open_relaunch(session_id, provider, binding_id, true)
                 .await
                 .map_err(Into::into)
         }
@@ -351,27 +337,27 @@ impl SessionRelaunchListener for SessionDirectoryProviderPort {
     fn open_relaunch_legs(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>> {
         async move {
-            self.compose_relaunch_legs(session_id, binding_id)
+            self.open_relaunch(session_id, provider, binding_id, false)
                 .await
                 .map_err(Into::into)
         }
         .boxed()
     }
 
-    /// A failed relaunch is logged and its opened cursor forgotten; a resumed one's binding is
-    /// recorded on the leg its opening continued, else on the session's leg as it stands, the
-    /// conversation that leg ran on recorded as left when the provider continued it in a new one.
-    /// Fails for a session with no leg, and as the cursor's open or the row's write fails.
+    /// Records the relaunch against the predecessor on the driver's provider, forgetting its
+    /// cursor on failure. Fails on a missing predecessor or a cursor or storage error.
     fn session_relaunched(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         result: DriverResumeResult,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            self.record_relaunch(session_id, result)
+            self.record_relaunch(session_id, provider, result)
                 .await
                 .map_err(Into::into)
         }

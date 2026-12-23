@@ -285,9 +285,8 @@ impl ImportedLead<'_> {
                 new_state: report.entry.state(),
                 run_version,
             };
-            let event = RunStateChange::from(report).into_event(&swap);
             Ok((
-                SessionEventDraft::of_session(session_id, &event)?,
+                RunStateChange::from(report).into_draft(&swap)?,
                 SessionEventLinkage {
                     transactional_prelude: vec![swap_run_state_statement(&swap)],
                     ..link()

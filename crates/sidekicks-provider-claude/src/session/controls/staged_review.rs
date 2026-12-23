@@ -154,6 +154,7 @@ impl ClaudeSessionControls {
                     run.run_id,
                     RunStateEntry::Completed {
                         intended_close: None,
+                        structured_output: None,
                     },
                 ))
             }

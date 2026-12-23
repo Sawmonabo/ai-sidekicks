@@ -9,13 +9,14 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use sidekicks_contracts::provider::account::record::{
-    BillingMode, CredentialGeneration, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId,
+    CredentialGeneration, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId,
     ProviderAccountNotification, ProviderSignInOutcome,
 };
 use sidekicks_contracts::provider::account::sign_in::{
     ProviderAccountSignInResponse, ProviderSignInArm,
 };
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -26,7 +27,7 @@ use super::{
 };
 use crate::account::credential_home::{CredentialHome, make_missing_credential_home};
 use crate::account::home_lock::SigningInMark;
-use crate::account::registry::{AccountAdmission, MintedAccount, ProviderAccountRegistry};
+use crate::account::registry::{MintedAccount, ProviderAccountRegistry};
 use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput,
     ProviderSignInLegs,
@@ -315,6 +316,8 @@ impl Attempt {
         &mut self,
         legs: &dyn ProviderSignInLegs,
     ) -> (ProviderSignInOutcome, Option<&'static str>) {
+        // Record the broker's completion before waiting for the home and the status read.
+        let completed_at = WireInstant::now();
         let reservation = &mut self.reservation;
         let home_lock = Arc::clone(&reservation.services.home_lock);
         let hold = home_lock.hold(reservation.account_id.clone()).await;
@@ -360,25 +363,13 @@ impl Attempt {
             Some(_) if !observation.is_account_named => None,
             Some(minted) => Some(
                 registry
-                    .admit(
-                        minted,
-                        &AccountAdmission {
-                            display_label: None,
-                            billing_mode: BillingMode::Unknown,
-                            health: Some(observation.health),
-                            observed_auth_mode: observation.observed_auth_mode,
-                        },
-                    )
+                    .admit_sign_in(minted, &completed_at, &observation)
                     .await
                     .map(|_| ()),
             ),
             None => Some(
                 registry
-                    .record_sign_in(
-                        &reservation.account_id,
-                        &observation.health,
-                        observation.observed_auth_mode,
-                    )
+                    .record_sign_in(&reservation.account_id, &completed_at, &observation)
                     .await
                     .map(|_| ()),
             ),

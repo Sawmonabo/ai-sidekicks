@@ -156,8 +156,8 @@ pub enum StepAdmissionWork {
         budget_bytes: u64,
         /// Its input text, in bytes, moved into its thread.
         input_bytes: u64,
-        /// The most output text it may return, in bytes.
-        output_max_bytes: u64,
+        /// How many bytes to reserve for output before the step measures it.
+        output_bytes: u64,
         /// The node it runs.
         node_key: WorkflowNodeKey,
     },
@@ -203,6 +203,9 @@ pub trait StepAdmissionTicket: Send + Sync {
     /// Keeps a measured step peak, in bytes, for the release to learn. Fails unless
     /// admitted or parked.
     fn observe_peak_bytes(&self, bytes: u64) -> Result<(), PortError>;
+
+    /// Grows the Quick step's reservation to cover its retained output, without waiting.
+    fn reserve_quick_output(&self, bytes: u64);
 }
 
 /// What an agent step asks the agent run it starts to do.
@@ -870,6 +873,10 @@ impl StepAdmissionTicket for ScriptedTicket {
 
     fn observe_peak_bytes(&self, _bytes: u64) -> Result<(), PortError> {
         Err(REFUSED_PORT_CALL.into())
+    }
+
+    fn reserve_quick_output(&self, _bytes: u64) {
+        panic!("{REFUSED_PORT_CALL}")
     }
 }
 

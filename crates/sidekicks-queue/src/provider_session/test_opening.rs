@@ -17,7 +17,7 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 #[cfg(test)]
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -34,6 +34,7 @@ use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::posture::{ExecutionPostureService, compose_execution_posture};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
+use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::read_session_lead;
@@ -108,20 +109,19 @@ pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpen
     Arc::new(move |session_id, lead, provider_account_id, tool_servers| {
         let pool = Arc::clone(&pool);
         async move {
-            let lead = match lead {
-                Some(lead) => lead,
-                None => pool
-                    .read(ReadLength::Short, move |reader| {
+            let (lead, mode) = pool
+                .read(ReadLength::Short, move |reader| {
+                    let lead = if let Some(lead) = lead {
+                        lead
+                    } else {
                         let bound = session_read_bound(|_| None, &session_id, None);
-                        Ok::<_, Box<dyn Error + Send + Sync>>(read_session_lead(
-                            reader,
-                            &session_id,
-                            bound,
-                        )?)
-                    })
-                    .await?
-                    .ok_or("the test session has no lead")?,
-            };
+                        read_session_lead(reader, &session_id, bound)?
+                            .ok_or("the test session has no lead")?
+                    };
+                    let mode = read_session_mode(reader, &session_id)?;
+                    Ok::<_, Box<dyn Error + Send + Sync>>((lead, mode))
+                })
+                .await?;
             let binding = lead.binding;
             Ok(SessionProviderOpening {
                 provider: binding.provider_name,
@@ -138,7 +138,7 @@ pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpen
                         PermissionLevel::Readonly,
                         None,
                     )),
-                    mode: SessionMode::Build,
+                    mode,
                     output_speed: binding.output_speed,
                     options: binding
                         .options
@@ -155,11 +155,9 @@ pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpen
                     agent_settings: None,
                     output_schema: None,
                     provider_account_id,
-                    account_pin: if binding.provider_account_id.is_some() {
-                        SessionAccountPin::Pinned
-                    } else {
-                        SessionAccountPin::FollowsCurrent
-                    },
+                    account_pin: SessionAccountPin::for_binding(
+                        binding.provider_account_id.as_ref(),
+                    ),
                     on_mcp_server_status: None,
                 },
                 function_legs_for: Arc::new(|_| ResumeFunctionLegs::default()),

@@ -1,6 +1,7 @@
 use rstest::rstest;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -17,19 +18,23 @@ use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
+use sidekicks_provider::driver::test_registry::{first_provider, second_provider};
 use sidekicks_provider::left_conversations::read_left_conversations;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingSpawnConfig,
     RuntimeBindingStore, mint_runtime_binding_id,
 };
 use sidekicks_provider::runtime_binding::test_store::{
-    binding_input, spawn_config_on, spawned_build, test_provider_account_id,
+    binding_input, resumable_binding_input, spawn_config_on, spawned_build,
+    test_provider_account_id,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
-use sidekicks_store::database::writer::test_file::{TestDatabase, test_run_id, test_session_id};
+use sidekicks_store::database::writer::test_file::{
+    TestDatabase, insert_lead, test_run_id, test_session_id,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_workspace::git::process::{GitLimits, GitRunner, test_git_runner};
 use sidekicks_workspace::machine_settings::{FixedMachineSettings, MachineSettingsReader};
@@ -45,16 +50,14 @@ use super::{
     GitFolderUnavailable, SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY,
     SessionDirectoryProviderPort, SessionDirectoryProviderPortDeps, SessionGitFolder,
 };
+use crate::agent_tree::schema::schema_parts;
 use crate::run::binding_cursors::{RUN_BINDING_CURSORS_STATEMENT_CAPACITY, RunBindingCursors};
-use crate::run::engine::test_fixture::insert_run;
+use crate::run::engine::test_fixture::{insert_run, queue_on_test_account};
 use crate::run::epochs::ExecutionEpochs;
-use crate::run::schema::schema_parts;
-use crate::run::stored_leg::read_session_leg;
+use crate::run::stored_leg::read_lead_leg;
 
-// The relaunch's cursor is open once the opening answers, before the resume's result, and its
-// binding is recorded as the session's leg. Killed by the opening that opens no cursor, by the
-// handle comparison inverted, which records the conversation the leg still runs on as left, or
-// none for one it left; and by a relaunch whose binding is not recorded.
+// A destination can reconnect before its first turn commits the switch. The source must
+// still be available for fallback even if the destination changed conversations.
 #[rstest]
 #[case::moved_to_a_new_conversation("conversation-2", Some("conversation-1"))]
 #[case::kept_its_conversation("conversation-1", None)]
@@ -66,7 +69,11 @@ async fn a_relaunch_records_its_binding_and_the_conversation_it_left(
     let database = TestDatabase::new(schema_parts());
     let session_id = test_session_id();
     let PortOverLeg {
-        port, pool, epochs, ..
+        port,
+        pool,
+        epochs,
+        lead,
+        leg_id,
     } = port_over_a_leg(
         &database,
         session_id,
@@ -75,24 +82,43 @@ async fn a_relaunch_records_its_binding_and_the_conversation_it_left(
         Arc::new(FixedMachineSettings(MachineSettings::default())),
     )
     .await;
+    let destination = test_run_id();
+    insert_run(&database, session_id, destination, "starting");
+    queue_on_test_account(&database, session_id, &lead, destination, 2);
+    port.deps
+        .binding_cursors
+        .create(
+            session_id,
+            resumable_binding_input(destination, second_provider()),
+        )
+        .await
+        .expect("the destination opens before the switch commits");
     let binding_id = mint_runtime_binding_id();
 
-    port.open_relaunch_binding(session_id, binding_id.clone())
+    port.open_relaunch_binding(session_id, second_provider(), binding_id.clone())
         .await
         .expect("the relaunch's cursor opens");
     assert!(lock(&epochs).binding(&binding_id).is_ok());
-    port.session_relaunched(session_id, resumed_on(binding_id.clone(), resumed_handle))
-        .await
-        .expect("the relaunch is recorded");
+    port.session_relaunched(
+        session_id,
+        second_provider(),
+        resumed_on(binding_id.clone(), resumed_handle),
+    )
+    .await
+    .expect("the relaunch is recorded");
 
-    let leg = read_session_leg(&pool, session_id)
+    let bound = port.deps.read_damaged_from_sequence.as_ref();
+    let source = read_lead_leg(&pool, bound, session_id, None)
+        .await
+        .expect("the source reads")
+        .expect("the committed provider keeps its leg");
+    assert_eq!(source.id, leg_id);
+    let leg = read_lead_leg(&pool, bound, session_id, Some(second_provider()))
         .await
         .expect("the leg reads")
-        .expect("the session has a leg");
-    assert_eq!(
-        leg.id, binding_id,
-        "the relaunch's binding is the session's leg"
-    );
+        .expect("the destination has a leg");
+    assert_eq!(leg.id, binding_id);
+    assert_eq!(leg.run_id, destination);
     let left_conversations = read_left_conversations(&database.reader(), &session_id)
         .expect("the left conversations read");
     assert_eq!(
@@ -131,7 +157,7 @@ async fn a_relaunch_that_records_nothing_forgets_its_opened_cursor(#[case] is_an
     .await;
     let opened_id = mint_runtime_binding_id();
 
-    port.open_relaunch_binding(session_id, opened_id.clone())
+    port.open_relaunch_binding(session_id, first_provider(), opened_id.clone())
         .await
         .expect("the relaunch's cursor opens");
     let result = if is_answered {
@@ -143,14 +169,19 @@ async fn a_relaunch_that_records_nothing_forgets_its_opened_cursor(#[case] is_an
             provider_failure_detail: None,
         }
     };
-    port.session_relaunched(session_id, result)
+    port.session_relaunched(session_id, first_provider(), result)
         .await
         .expect("the relaunch's result is taken");
 
-    let leg = read_session_leg(&pool, session_id)
-        .await
-        .expect("the leg reads")
-        .expect("the session has a leg");
+    let leg = read_lead_leg(
+        &pool,
+        port.deps.read_damaged_from_sequence.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .expect("the leg reads")
+    .expect("the session has a leg");
     assert_eq!(leg.id, leg_id, "the leg stays the session's leg");
     assert!(
         read_left_conversations(&database.reader(), &session_id)
@@ -203,7 +234,11 @@ async fn a_git_folder_that_is_gone_or_not_named_is_unavailable(
     )
     .await;
     let connection = database.reader();
-    store_session_and_mount(&connection, session_id);
+    for row in project_and_mount_rows(PROJECT_AND_MOUNT_ID, None) {
+        connection
+            .execute_batch(&row)
+            .expect("the project and its mount are stored");
+    }
     let folder = tempfile::tempdir().expect("the test makes a folder");
     if is_folder_named {
         let fs_root = folder.path().to_string_lossy().into_owned();
@@ -263,16 +298,6 @@ async fn a_git_folder_that_is_gone_or_not_named_is_unavailable(
 // The id of the project and of its mount, which a project's reads parse as ids.
 const PROJECT_AND_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e80";
 
-// Stores `session_id`'s row and the project mount its workspaces are of.
-fn store_session_and_mount(connection: &Connection, session_id: SessionId) {
-    insert_session_row(connection, session_id.text().as_str(), None, None);
-    for row in project_and_mount_rows(PROJECT_AND_MOUNT_ID, None) {
-        connection
-            .execute_batch(&row)
-            .expect("the project and its mount are stored");
-    }
-}
-
 // Stores a workspace `id` of `session_id` in `state`, prepared at `fs_root` where it names one.
 fn insert_workspace(
     connection: &Connection,
@@ -320,6 +345,7 @@ struct PortOverLeg {
     port: SessionDirectoryProviderPort,
     pool: Arc<DatabaseReadPool>,
     epochs: Arc<Mutex<ExecutionEpochs>>,
+    lead: AgentId,
     leg_id: RuntimeBindingId,
 }
 
@@ -337,8 +363,9 @@ async fn port_over_a_leg(
             .await
             .expect("the writer opens its database"),
     );
+    insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
     let run_id = test_run_id();
-    insert_run(database, session_id, run_id, "running");
+    insert_run(database, session_id, run_id, "completed");
     let pool = Arc::new(DatabaseReadPool::new(
         database.path(),
         SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY
@@ -361,6 +388,8 @@ async fn port_over_a_leg(
         run_id,
         ..binding_input(spawn_config, spawned_build("1.0.0", "/opt/provider/bin"))
     };
+    let lead = insert_lead(database, session_id, leg.provider_name.as_str());
+    queue_on_test_account(database, session_id, &lead, run_id, 1);
     let leg_id = leg.id.clone();
     binding_cursors
         .create(session_id, leg)
@@ -398,6 +427,7 @@ async fn port_over_a_leg(
         port,
         pool,
         epochs,
+        lead,
         leg_id,
     }
 }

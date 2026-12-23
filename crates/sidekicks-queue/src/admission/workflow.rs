@@ -486,7 +486,8 @@ impl WorkflowTurn {
 
     async fn close(&self) -> Result<(), PortError> {
         self.admission.settled(self.run_id).await;
-        let peak = if let Some(place) = self.admission.starting_place(self.run_id)
+        let place = self.admission.lock().starting_place(self.run_id);
+        let peak = if let Some(place) = place
             && let Some(process_id) = self.driver.agent_process_id(self.agent.agent_id)
         {
             let workspace = self
@@ -538,7 +539,11 @@ impl AgentRun {
         let admission = &turn.admission;
         let starts_process = turn
             .driver
-            .starts_agent_process(turn.agent.agent_id, turn.account.clone())
+            .starts_agent_process(
+                turn.agent.agent_id,
+                turn.account.clone(),
+                turn.prepared.get().map(|opening| &opening.create_params),
+            )
             .await;
         let work = provider_work(
             &admission.deps.providers,

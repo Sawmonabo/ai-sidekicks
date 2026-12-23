@@ -458,20 +458,13 @@ interface ProviderAccountCurrentUpdateResponse {
   }>;
 }
 
-// Rebuilds this account's credential home from empty so the person can authenticate into it
-// again — the remedy the provider-failure runbook issues when a home is absent or husked (present
-// but holding no usable credential). It is a credential-home lifecycle transition under I-023-2,
-// so it BUMPS `credentialGeneration`; the generation is never reset by it, which is what lets a
-// stale consumer still order two readings across the rebuild. Identity survives untouched:
-// `accountId` is the same afterward, so the account keeps its spend history. Its stored quota
-// readings are kept for the same reason and are NOT cleared — the provider-side allowance kept
-// running while the home was empty — but each carries the generation it was observed under, so a
-// consumer renders a pre-rebuild reading as stale. The stored health pair is the opposite case:
-// the bump invalidates it, which is why `healthState` is returned here. The reset signs the
-// provider out of the home first and then empties it, its conversation folders included, so what
-// the home held is gone; a sign-out that fails fails the reset and empties nothing. A sign-in, a
-// switch or another reset in flight on the account refuses the reset as
-// `provider.account.signInInFlight`, leaving the home as it is.
+// Signs out using the provider's own logout or by deleting a pasted token or API key from
+// the keychain. A refusal leaves the account unchanged. A keychain refusal returns
+// `provider.account.credentialDestroyRefused`. A sign-in, switch, session start or another
+// reset in flight on this account returns `provider.account.signInInFlight`.
+// The account keeps its identity, settings, conversations, imported memories and spend history.
+// Earlier quota readings become stale when the generation advances. A failure stopping services
+// after logout is reported after publishing the new health.
 interface ProviderAccountCredentialHomeResetRequest {
   accountId: ProviderAccountId;
 }
@@ -731,7 +724,7 @@ interface ProviderAccountUsageWindow {
   usedPercent: number; // NOT clamped to 100 on the wire: a provider may report over-consumption against a soft limit and clamping would misreport it. Renderers clamp for display.
   resetsAt?: string; // RFC 3339 UTC where the provider supplies it; absent = unknown, never "now" and never "never"
   observedAt: string; // RFC 3339 UTC. THE ORDERING KEY: newest `observedAt` wins per `(accountId, limitId, windowMins)`, and `source` breaks ONLY exact ties. Ordering by arrival, or by preferring one source, would let a stale reading mask real consumption. It is ALSO the read time the surface renders beside the figure: a percentage with no read time invites a reader to plan against a number that on an idle account will be hours old.
-  observedCredentialGeneration: number; // the account's `credentialGeneration` when this reading was taken — the same member `usage.rateLimit.updated` carries. A credential-home rebuild does NOT clear stored readings (the provider-side allowance keeps running while the home is empty), so a renderer compares this against `ProviderAccount.credentialGeneration` and renders a behind-generation reading as STALE rather than current. The stored health pair is the opposite case: a bump invalidates it outright.
+  observedCredentialGeneration: number; // Readings from a generation before sign-out are stale.
   source: "probe" | "run"; // the deliberate limits read, or the account-scoped quota event from real traffic. The background observer performs THE SAME limits read on its cadence (Spec-025 §Credential-home health observation), so a reading it took is recorded as `probe`: it is another caller of one read, not another provenance — and so is the turn-end read the daemon sends to a live Claude process, which is the same read asked of a process that already exists. The Codex leg's rolling push with a turn is the `run` value. The two values also differ in COMPLETENESS, which is what the prune rule turns on — a `probe` reading describes the account's whole standing and replaces the stored set, while a `run` reading is the provider's own sparse push and is merged into it, pruning nothing it does not name.
 }
 ```

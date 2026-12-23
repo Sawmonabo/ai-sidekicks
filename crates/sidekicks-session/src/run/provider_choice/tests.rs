@@ -289,6 +289,7 @@ async fn a_report_settles_the_held_answer_first_and_a_failed_settle_is_retried_o
     let later = dispatch
         .dispatch(report(RunStateEntry::Completed {
             intended_close: None,
+            structured_output: None,
         }))
         .await;
 

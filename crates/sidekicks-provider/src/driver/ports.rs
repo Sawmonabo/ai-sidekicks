@@ -155,15 +155,13 @@ pub trait SessionTitleListener: Send + Sync {
 /// move to a new build, so the daemon opens the binding the driver minted before the resume runs
 /// and records it, or the failure, once the resume answered.
 pub trait SessionRelaunchListener: Send + Sync {
-    /// Opens the event cursor of `binding_id`, which the driver minted for its resume of
-    /// `session_id`'s conversation, where the cursor of the session's newest binding stands, before
-    /// the resume runs, so the resumed process can deliver at once, and answers the binding's
-    /// function legs, which the driver hands the resumed process; a session with no binding yet
-    /// has no cursor to carry on, and nothing opens. Fails when the cursor cannot be opened, and
-    /// the driver then does not resume and reports the relaunch failed.
+    /// Opens the cursor and services for the lead's conversation on the reconnecting provider,
+    /// which can differ from its committed provider during a switch. A missing leg opens nothing,
+    /// and an opening error stops the resume.
     fn open_relaunch_binding(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>>;
 
@@ -174,6 +172,7 @@ pub trait SessionRelaunchListener: Send + Sync {
     fn open_relaunch_legs(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         binding_id: RuntimeBindingId,
     ) -> BoxFuture<'_, Result<ResumeFunctionLegs, Box<dyn Error + Send + Sync>>>;
 
@@ -184,6 +183,7 @@ pub trait SessionRelaunchListener: Send + Sync {
     fn session_relaunched(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
         result: DriverResumeResult,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 }

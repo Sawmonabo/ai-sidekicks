@@ -7,6 +7,7 @@
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::RunLimit;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -25,7 +26,7 @@ use crate::run::daemon_turn::DaemonTurnQueueError;
 use crate::run::engine::RunEngine;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::refusals::RunRefusal;
-use crate::run::stored_leg::read_session_leg;
+use crate::run::stored_leg::read_lead_leg;
 
 impl RunHost for RunEngine {
     fn start_turn(
@@ -118,8 +119,18 @@ impl RunHost for RunEngine {
     fn read_session_leg(
         &self,
         session_id: SessionId,
+        provider: ProviderId,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
-        async move { Ok(read_session_leg(&self.pool, session_id).await?) }.boxed()
+        async move {
+            Ok(read_lead_leg(
+                &self.pool,
+                self.read_damaged_from_sequence.as_ref(),
+                session_id,
+                Some(provider),
+            )
+            .await?)
+        }
+        .boxed()
     }
 
     fn count_agent_round(&self, run_id: RunId, cap: SafeInt<1>, response_id: Option<&str>) {

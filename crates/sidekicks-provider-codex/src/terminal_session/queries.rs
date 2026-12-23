@@ -54,7 +54,7 @@ impl TerminalSessionQueries for CodexDriver {
         question: String,
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
         async move {
-            let service = terminal_service(self, &session_id)?;
+            let service = terminal_service(self, &session_id).await?;
             require_terminal_session(&service, &session_id)
                 .await
                 .map_err(|error| match error {
@@ -92,7 +92,7 @@ impl TerminalSessionQueries for CodexDriver {
         turn_record: Option<String>,
     ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
         async move {
-            let service = terminal_service(self, &session_id)?;
+            let service = terminal_service(self, &session_id).await?;
             let turn_id = if let Some(id) = turn_record {
                 id
             } else if let Some(latest) =
@@ -183,15 +183,19 @@ async fn ask_copy(
     })
 }
 
-fn terminal_service(
+async fn terminal_service(
     driver: &CodexDriver,
     thread_id: &str,
 ) -> Result<Arc<CodexService>, DriverError> {
-    driver.registry.terminal_home_service().ok_or_else(|| {
-        DriverError::Internal(Box::new(CodexTerminalExchangeError::GivenUp {
-            thread_id: thread_id.to_owned(),
-        }))
-    })
+    driver
+        .registry
+        .terminal_service_for_thread(thread_id)
+        .await?
+        .ok_or_else(|| {
+            DriverError::Internal(Box::new(CodexTerminalExchangeError::GivenUp {
+                thread_id: thread_id.to_owned(),
+            }))
+        })
 }
 
 async fn fork_terminal(

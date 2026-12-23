@@ -418,7 +418,7 @@ impl CodexRunControl {
                 .dependencies
                 .run_routes
                 .output_speed_for_turn_of(run_id),
-            output_schema: None,
+            output_schema: self.dependencies.run_routes.output_schema_of(run_id),
             level: None,
         };
         self.dependencies

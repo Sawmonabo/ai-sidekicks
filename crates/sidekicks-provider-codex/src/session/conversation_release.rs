@@ -34,7 +34,7 @@ use crate::session::establishment::resumed_thread::{compose_reopen_params, reque
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::slots::{let_go_codex_thread, unsubscribe_codex_thread};
 use crate::thread::settings::CodexThreadSettings;
-use crate::transport::connection::read_codex_object;
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
 /// The status type of a conversation with no turn running.
@@ -253,13 +253,10 @@ impl CodexConversationRelease {
             // Another disconnect leaves the holds for the next recovery.
             return;
         };
-        let is_current = || {
-            !connection.is_closed()
-                && service
-                    .connection()
-                    .is_ok_and(|live| Arc::ptr_eq(&connection, &live))
-        };
         for (thread_id, session_id, account, mut folders, auto_memory, generation) in held {
+            if !is_current_connection(service, &connection) {
+                return;
+            }
             let prepared = async {
                 folders
                     .refresh_permissions(
@@ -296,14 +293,14 @@ impl CodexConversationRelease {
             {
                 continue;
             }
-            if !is_current() {
+            if !is_current_connection(service, &connection) {
                 return;
             }
             let resumed = match prepared {
                 Ok(params) => request_thread_resume(&connection, &thread_id, &params).await,
                 Err(error) => Err(error),
             };
-            if !is_current() {
+            if !is_current_connection(service, &connection) {
                 return;
             }
             if let Err(error) = resumed {
@@ -385,7 +382,12 @@ impl CodexConversationRelease {
             if is_closing {
                 end_codex_running_commands(&connection, &thread_id, true).await;
             }
-            match list_codex_running_commands(&connection, &thread_id).await {
+            let listed = list_codex_running_commands(&connection, &thread_id).await;
+            // A reconnect takes over the hold. An old reply must not remove its route.
+            if !is_current_connection(service, &connection) {
+                return;
+            }
+            match listed {
                 Ok(process_ids) if !process_ids.is_empty() => return,
                 Ok(_none) => {}
                 Err(error) => {
@@ -424,6 +426,16 @@ impl CodexConversationRelease {
             release_route(&service, thread_id, &held.session_id);
         }
     }
+}
+
+fn is_current_connection(
+    service: &CodexService,
+    connection: &Arc<CodexAppServerConnection>,
+) -> bool {
+    !connection.is_closed()
+        && service
+            .connection()
+            .is_ok_and(|live| Arc::ptr_eq(connection, &live))
 }
 
 // Remove the route and queue its marker together so no later frame reaches the session.

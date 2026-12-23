@@ -255,6 +255,7 @@ async fn switch_session_server(
             let list = compose_project_servers(
                 methods,
                 &*project_servers,
+                &provider,
                 session_id,
                 Some(folder.clone()),
                 &off_for_runs,
@@ -606,6 +607,7 @@ async fn compose_session_servers(
         return compose_project_servers(
             methods,
             &*project_servers,
+            &provider,
             session_id,
             folder,
             &off_for_runs,
@@ -668,13 +670,19 @@ async fn compose_session_servers(
 async fn compose_project_servers(
     methods: &McpServerMethods,
     project_servers: &dyn ProjectMcpServers,
+    provider: &ProviderId,
     session_id: SessionId,
     folder: Option<SessionToolServerFolder>,
     off_for_runs: &[McpServerBindingRef],
 ) -> Result<SessionMcpServerList, HandlerError> {
-    let kept = read_session_reported_tool_servers(&methods.sources.pool, session_id)
-        .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    let kept = read_session_reported_tool_servers(
+        &methods.sources.pool,
+        methods.sources.read_damaged_from_sequence.as_ref(),
+        session_id,
+        provider.clone(),
+    )
+    .await
+    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     // A kept report counts as reported even where no folder is in place to list it.
     let is_kept = kept.is_some();
     let listed = project_servers.read(session_id, folder, kept).await?;
@@ -764,6 +772,7 @@ async fn read_session_tool_servers(
         &methods.sources.pool,
         methods.sources.read_damaged_from_sequence.as_ref(),
         session_id,
+        None,
     )
     .await
     .map_err(|error| HandlerError::Internal(Box::new(error)))?;

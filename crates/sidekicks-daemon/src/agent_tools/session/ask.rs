@@ -29,16 +29,27 @@ impl SessionToolExecutor {
             CallerReference::Refused(not_asked_self),
         )?;
         let target = other.session_id()?;
-        let terminal = other.origin.is_typed_in_terminal();
+        let terminal_driver = other
+            .origin
+            .is_typed_in_terminal()
+            .then(|| self.providers.lookup(&other.provider))
+            .transpose()
+            .map_err(tool_error)?;
         let name = other.label();
-        let driver = self.providers.lookup(&other.provider).map_err(tool_error)?;
         let question = request.question.into_string();
         let id = mint_uuid_v7();
         let side_question_id = SideQuestionId::try_from(id).expect("a minted question id");
         let providers = Arc::clone(&self.actions.providers);
         let cursors = Arc::clone(&self.actions.cursors);
+        if call.terminal.is_none() && terminal_driver.is_none() {
+            links.push(CallbackToolSessionLink {
+                source_session_id: call.session_id,
+                target_session_id: target,
+                kind: SessionLinkKind::Asked,
+            });
+        }
         let ask = async move {
-            let answer = if terminal {
+            let answer = if let Some(driver) = terminal_driver {
                 driver
                     .ask_terminal_session(target.to_string(), question)
                     .await
@@ -53,7 +64,8 @@ impl SessionToolExecutor {
                         )
                     })?;
                 let _copy = cursors.hold_copy(target, resume.binding_id.clone());
-                driver
+                resume
+                    .driver
                     .ask_side_question(AskSideQuestionParams {
                         session_id: target,
                         purpose: SideQuestionPurpose::SessionAsk,
@@ -74,13 +86,6 @@ impl SessionToolExecutor {
                 .to_string(),
             )
         };
-        if call.terminal.is_none() && !terminal {
-            links.push(CallbackToolSessionLink {
-                source_session_id: call.session_id,
-                target_session_id: target,
-                kind: SessionLinkKind::Asked,
-            });
-        }
         self.actions.tasks.hold_ask(call, ask).await
     }
 }

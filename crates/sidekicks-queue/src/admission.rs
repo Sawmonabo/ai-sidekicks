@@ -1,39 +1,15 @@
-//! Starts each run a send queued, and continues an interrupted run with the messages waiting for
-//! it. The run waits its turn at the memory gate, then passes the run's setup gates; the session's
-//! provider session is opened at its first admission after them, and the driver is handed the run's
-//! first waiting item as the turn's opening: a message, or a review or a plan message, either of
-//! which opens a run of its own and is never a continue's opening. A compaction first among the
-//! waiting items runs before the opening is read, holding the lead, and opens no turn; one the
-//! driver still refuses at the delivery timeout ends not delivered, timed out, and the items behind
-//! it go on. A run its compactions leave with nothing to open with ends as one the person emptied.
-//! Before the run's binding is opened the driver is waited on until the session's process no longer
-//! comes back on its own, so the binding names the leg it settled on. A run still waiting at the
-//! gate past the delivery timeout ends failed with its messages not delivered, and so does a run
-//! whose start failed while it still read queued; a process not settled within that same timeout
-//! fails the start `provider.unavailable`. An interrupt that ends a run during its start leaves the
-//! opening to the interrupt's choice. No start or continue reads its opening while an undo or a
-//! compaction holds the session's lead: it waits for the hold's release, then opens with the item
-//! an undo's release reserved; one that leaves before that read, whatever the exit, drops the
-//! reservation and writes nothing for it. A queued run never reaches the provider once a newer lead
-//! run, a turn its provider started, counts as current: before its wait at the gate, when that
-//! wait times out, before its opening is read and before its driver call it gives way to that run,
-//! and the engine gives way for it when its driver start is refused for a turn in flight, ending
-//! `stopped` with nothing marked not delivered; what waited for it goes on at that end, into that
-//! run while it lives. A continue gives way the same, its run staying interrupted. A queued run
-//! whose opening was handed behind its compaction waits for the turn the provider starts with it,
-//! then gives way the same.
-//!
-//! The place the gate grants is the run's until it ends: the run lifecycle parks it while the run
-//! waits on a person, and while it rests interrupted with its provider process alive, so a continue
-//! takes it again, and releases it at any other end. The gate learns a run's peak only from a
-//! provider process the run's own start brought up, since one already running holds memory the run
-//! did not grow.
+//! Starts queued runs and continues interrupted ones after the memory and setup gates.
+//! Compaction and undo hold the lead until its opening can be chosen. A newer provider turn
+//! takes precedence, and an interrupt keeps the person's choice for waiting messages.
+//! A failed hand-over returns its unsent opening to the draft. A replacement keeps the
+//! reservation and waits for a place on its own provider.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -73,7 +49,7 @@ use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
 use self::compactions::{CompactionsRun, QueuedCompactions};
-use self::gate::{Placed, provider_work};
+use self::gate::{LeadAdmission, Placed, provider_work};
 use self::opening::{DriverOpening, opening_words};
 use self::refused_turn_cut::RefusedTurnCuts;
 use self::run_changes::SessionRunChanges;
@@ -168,8 +144,30 @@ struct AdmissionState {
     released_before_enqueue: HashSet<RunId>,
     // Runs whose own start brought up the provider process the gate learns their peak from.
     process_starting: HashSet<RunId>,
+    // A child starts its own process. Its peak must never come from the session lead.
+    child_processes: HashMap<RunId, (AgentId, Arc<dyn ProviderDriver>)>,
+    // Each open bridge retains at most its newest binding, independently of gate reservations.
+    bridges: HashMap<(SessionId, AgentId), Option<agent::BridgeBinding>>,
     // Workflow turns report their state to the step that owns the run.
     workflows: HashMap<RunId, std::sync::Weak<workflow::WorkflowTurn>>,
+}
+
+impl AdmissionState {
+    fn starting_place(&self, run_id: RunId) -> Option<Arc<MemoryAdmission>> {
+        self.places
+            .get(&run_id)
+            .filter(|place| {
+                self.process_starting.contains(&run_id)
+                    && place.state() != MemoryAdmissionState::Waiting
+            })
+            .cloned()
+    }
+
+    fn leave_gate(&mut self, run_id: RunId) -> bool {
+        self.process_starting.remove(&run_id);
+        self.child_processes.remove(&run_id);
+        self.places.remove(&run_id).is_some()
+    }
 }
 
 /// Starts the runs sends queue and holds each one's place at the memory gate until it ends. A
@@ -337,31 +335,35 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        if let Some(place) = self.starting_place(run_id)
-            && let Some(process) = self.deps.processes.process_identity(&session_id)
-        {
-            place.observe_process_peak(process.process_id).await?;
+        let (place, child) = {
+            let state = self.lock();
+            // Workflow steps read their own peak, including in the guest on WSL.
+            if state.workflows.contains_key(&run_id) {
+                return Ok(());
+            }
+            let Some(place) = state.starting_place(run_id) else {
+                return Ok(());
+            };
+            (place, state.child_processes.get(&run_id).cloned())
+        };
+        let process_id = match child {
+            Some((agent, driver)) => driver.agent_process_id(agent),
+            None => self
+                .deps
+                .processes
+                .process_identity(&session_id)
+                .map(|id| id.process_id),
+        };
+        if let Some(process_id) = process_id {
+            place.observe_process_peak(process_id).await?;
         }
         Ok(())
-    }
-
-    fn starting_place(&self, run_id: RunId) -> Option<Arc<MemoryAdmission>> {
-        let state = self.lock();
-        state
-            .places
-            .get(&run_id)
-            .filter(|place| {
-                state.process_starting.contains(&run_id)
-                    && place.state() != MemoryAdmissionState::Waiting
-            })
-            .cloned()
     }
 
     /// Ends the run's place at the gate: a run still waiting leaves the line and is never started.
     pub(crate) fn release(&self, run_id: RunId) {
         let mut state = self.lock();
-        state.process_starting.remove(&run_id);
-        if state.places.remove(&run_id).is_none() && state.starts.contains_key(&run_id) {
+        if !state.leave_gate(run_id) && state.starts.contains_key(&run_id) {
             state.released_before_enqueue.insert(run_id);
         }
     }
@@ -451,62 +453,56 @@ impl QueueAdmission {
             return Ok(());
         }
         let mut has_ended_compaction = false;
+        let mut pending = self.pending_reservation(run_id);
         loop {
-            let mut pending = self.pending_reservation(run_id);
             if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                 let hold = self.deps.session_lock.hold_session(session_id).await;
                 return self.yield_queued_run(&hold, run_id).await;
             }
             let (binding, goal) = self.settle_before_run(session_id, run_id).await?;
             let provider = binding.target.lead.binding.provider_name.clone();
-            let provider_account_id = binding.target.account.clone();
-            let driver = self.deps.providers.lookup(&provider)?;
-            match self
-                .take_place(
-                    &provider,
-                    provider_account_id.clone(),
-                    driver.as_ref(),
+            let placement = self
+                .admit_lead(
                     session_id,
                     run_id,
+                    &binding.target,
+                    goal.is_some(),
+                    &mut spend,
                 )
-                .await?
-            {
-                Placed::Admitted => {}
-                Placed::Released => return Ok(()),
-                Placed::TimedOut => {
-                    // The resend ends not delivered with the rest, its reservation dropped first.
-                    drop(pending);
-                    let hold = self.deps.session_lock.hold_session(session_id).await;
-                    // A turn its provider started while the run waited takes what waits for it.
-                    if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
-                        return self.yield_queued_run(&hold, run_id).await;
-                    }
-                    // Its held compactions wait on, moved at the run's end as its leftovers.
-                    let (_compactions, messages) = self.partition_held_compactions(run_id).await?;
+                .await;
+            let (driver, execution_posture) = match placement {
+                Ok(LeadAdmission::Ready(driver, posture)) => (driver, posture),
+                Ok(LeadAdmission::Released) => return Ok(()),
+                Err(error) if DaemonStopRefusal::is_among_causes(&error) => return Err(error),
+                failure @ (Err(_) | Ok(LeadAdmission::TimedOut)) => {
+                    let _switch = if let Some(hand_over) = &binding.hand_over {
+                        let Some(hold) = hand_over
+                            .hold_if_pending(
+                                binding.target.lead.agent_id,
+                                self.switches.require_port()?.as_ref(),
+                                &self.deps.pool,
+                            )
+                            .await?
+                        else {
+                            // Keep the reservation for the replacement, even before gate entry.
+                            self.lock().leave_gate(run_id);
+                            continue;
+                        };
+                        Some(hold)
+                    } else {
+                        None
+                    };
                     return self
-                        .end_waiting_undelivered(
-                            &hold,
+                        .fail_admission(
+                            session_id,
                             run_id,
-                            messages,
-                            QueueItemNotDeliveredReason::TimedOut {},
-                            TIMED_OUT_DETAIL.clone(),
+                            pending,
+                            binding.hand_over.as_deref(),
+                            failure.err(),
                         )
                         .await;
                 }
-            }
-            self.deps
-                .refused_turn_cuts
-                .cut_refused_turn(session_id, None)
-                .await;
-            if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
-                self.release(run_id);
-                return Ok(());
-            }
-            let execution_posture = self
-                .deps
-                .provider_sessions
-                .read_execution_posture(session_id, provider_account_id, Some(&binding.target))
-                .await?;
+            };
             let (opening, driver_opening) = loop {
                 match self.run_first_compactions(session_id, run_id).await? {
                     CompactionsRun::Ran { has_ended } => has_ended_compaction |= has_ended,
@@ -593,7 +589,8 @@ impl QueueAdmission {
                     if let Some(item) = self.deps.openings.remove(run_id) {
                         self.reserve_opening(run_id, item.id);
                     }
-                    self.release(run_id);
+                    self.lock().leave_gate(run_id);
+                    pending = self.pending_reservation(run_id);
                     continue;
                 }
                 hold

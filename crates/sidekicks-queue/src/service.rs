@@ -100,7 +100,8 @@ pub mod withdrawal;
 /// The statements the run queue's reads prepare that no other reading service's set holds: a queue
 /// item by id, by id within one public queue, by a send's idempotency key and by the plan it
 /// carries out, a session's live and current lead runs and waiting targets, its latest helper run,
-/// a run's public messages, the sessions with a message waiting for a run that ended or has not started, a session's interrupts whose release
+/// a run's public messages and its bridge task, the sessions with a message waiting for a run
+/// that ended or has not started, a session's interrupts whose release
 /// left their choice unsettled and the sessions holding one, the trigger of a run's newest
 /// interrupted end, the queue stream's reads of the changes after a cursor and of the waiting
 /// items from the first place and after a place, the parent, opening and terminal of a workflow
@@ -112,7 +113,7 @@ pub mod withdrawal;
 /// turn, whether a newer lead run took a run's turn) are in the idle sleep's, the run engine's,
 /// the run pause's, the binding store's, the snapshot list's, the session service's, the provider
 /// sessions' and the restart settle's sets.
-pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 22;
+pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 23;
 
 /// What the run queue reads, writes and calls.
 pub struct RunQueueDeps {

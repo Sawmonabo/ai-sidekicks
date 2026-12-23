@@ -44,13 +44,12 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_platforms::WakeHelperStatus;
-use sidekicks_provider::account::credential_home::restore_missing_credential_home;
 use sidekicks_provider::account::registry::removal::{MarkedRemoval, ProviderAccountRemovalError};
 use sidekicks_provider::account::registry::{
     AccountAdmission, AccountSettingsChange, MintedAccount, RegisteredAccount,
 };
 use sidekicks_provider::account::resolver::credential_home_folders;
-use sidekicks_provider::account::sign_in::ProviderSignInError;
+use sidekicks_provider::account::sign_in::{ProviderSignInError, SignedInAccountWatcher};
 use sidekicks_provider::account::token_custody::{TokenAccountRegistration, TokenCustodyError};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_not_installed};
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
@@ -78,14 +77,19 @@ pub(super) fn register_provider_account_registration(
             async move {
                 let method = ProviderAccountRegister::DESCRIPTOR.method;
                 let device = context.calling_device(method)?;
-                let (account, left) = register_account(&sources, request, &device).await?;
-                if let Some(left) = &left {
-                    sources.publish_change(method, &device, left);
-                }
-                sources.publish_change(method, &device, &account);
-                Ok(ProviderAccountRegisterResponse {
-                    account: account.to_provider_account(),
+                // Finish sealing and handing off a credential even if the caller disconnects.
+                tokio::spawn(async move {
+                    let (account, left) = register_account(&sources, request, &device).await?;
+                    if let Some(left) = &left {
+                        sources.publish_change(method, &device, left);
+                    }
+                    sources.publish_change(method, &device, &account);
+                    Ok::<_, HandlerError>(ProviderAccountRegisterResponse {
+                        account: account.to_provider_account(),
+                    })
                 })
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?
             }
             .boxed()
         },
@@ -177,7 +181,7 @@ async fn follow_marked_removal(
 }
 
 // Registers, or re-supplies, the account `request` names, made current for `device` through the
-// switch where it asks, and has the observer watch a new one; a pasted token or key on the current
+// switch where it asks, and resumes observation. A pasted token or key on the current
 // account not made current here has the switch follow it. Answers the account and the one whose
 // mark the switch moved off.
 async fn register_account(
@@ -185,7 +189,7 @@ async fn register_account(
     request: ProviderAccountRegisterRequest,
     device: &DeviceId,
 ) -> Result<(RegisteredAccount, Option<RegisteredAccount>), HandlerError> {
-    let (account, make_default, is_new, is_pasted) = match request {
+    let (account, make_default) = match request {
         ProviderAccountRegisterRequest::SignIn(registration) => {
             let minted = mint(sources, &registration.provider)?;
             let admission = AccountAdmission {
@@ -196,7 +200,7 @@ async fn register_account(
             };
             let admitted = sources.accounts.admit(&minted, &admission).await;
             let account = keep_or_abandon(sources, minted, admitted, None).await?;
-            (account, registration.make_default, true, false)
+            (account, registration.make_default)
         }
         ProviderAccountRegisterRequest::Token(registration) => {
             let minted = mint(sources, &registration.provider)?;
@@ -217,31 +221,21 @@ async fn register_account(
                 .await;
             let legs = token_registration_legs(&admitted, &sources.account_legs);
             let account = keep_or_abandon(sources, minted, admitted, legs).await?;
-            (account, registration.make_default, true, true)
+            (account, registration.make_default)
         }
         ProviderAccountRegisterRequest::Resupply(resupply) => {
             let make_default = resupply.make_default;
             (
-                resupply_token(sources, resupply).await?,
+                resupply_token(sources, resupply, device).await?,
                 make_default,
-                false,
-                true,
             )
         }
     };
-    // Before the switch, so a new account the switch refuses is still read and announced.
-    if is_new && let Err(error) = sources.observer.watch(&account) {
-        // The account is registered; its first read waits for the next start's schedule.
-        tracing::warn!(
-            account_id = account.account_id.as_str(),
-            error = &error as &(dyn Error + 'static),
-            "a new provider account could not be scheduled for the background observer"
-        );
-    }
+    sources.observer.watch_signed_in(&account);
     if make_default != Some(true) {
         // The custody took the token, so the current account can run and the sessions following
         // it move onto it; the moves land on their own task.
-        if is_pasted && account.is_default {
+        if account.has_pasted_credential() && account.is_default {
             drop(
                 sources
                     .account_switch
@@ -252,8 +246,11 @@ async fn register_account(
     }
     let made = sources
         .account_switch
-        .make_current(account.account_id, device.clone())
-        .await?;
+        .make_current(account.account_id.clone(), device.clone())
+        .await
+        .inspect_err(|_| {
+            sources.publish_change(ProviderAccountRegister::DESCRIPTOR.method, device, &account);
+        })?;
     // The moves land on their own, after the answer.
     drop(made.settled);
     Ok((made.account, made.left))
@@ -316,8 +313,20 @@ async fn keep_or_abandon<Failure: Into<HandlerError>>(
 async fn resupply_token(
     sources: &ProviderAccountMethodSources,
     resupply: TokenResupply,
+    device: &DeviceId,
 ) -> Result<RegisteredAccount, HandlerError> {
-    let account = sources.accounts.read(resupply.account_id).await?;
+    let method = ProviderAccountRegister::DESCRIPTOR.method;
+    // Wait for a sign-out to publish its new generation before replacing the credential.
+    let _in_flight = sources
+        .accounts_in_flight
+        .take_when_free(|| {
+            sources
+                .accounts_in_flight
+                .begin(resupply.account_id.clone())
+        })
+        .await;
+    let hold = sources.home_lock.hold(resupply.account_id).await;
+    let account = sources.accounts.read(hold.key().clone()).await?;
     if account.provider != resupply.provider {
         return Err(DomainError::new(
             "The provider account is not registered",
@@ -342,25 +351,26 @@ async fn resupply_token(
             )
             .await?;
     }
-    // A token account's home gone missing is made again, so a fresh token is its way back as the
-    // readiness says; any other account is left as it is for the custody to refuse.
-    let folders = if account.has_pasted_credential() {
-        restore_missing_credential_home(&sources.accounts, &sources.home_lock, &account).await?
-    } else {
-        credential_home_folders(
-            sources.accounts.provider_descriptor(&account.provider),
-            &account.credential_home,
-        )
-    };
     let token: SecretString = resupply.non_interactive_token.into_secret();
-    let account = sources
-        .token_custody
-        .replace(account.account_id, &folders, &token)
-        .await?;
+    // A handoff or settings error can arrive after the new credential is already usable.
+    let replaced = match sources.token_custody.replace(&hold, &token).await {
+        Ok(account) => account,
+        Err(error @ TokenCustodyError::Handing(_)) => {
+            let account = sources.accounts.read(account.account_id).await?;
+            sources.observer.watch_signed_in(&account);
+            sources.publish_change(method, device, &account);
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok(sources
         .accounts
-        .change_settings(account.account_id, change)
-        .await?)
+        .change_settings(replaced.account_id.clone(), change)
+        .await
+        .inspect_err(|_| {
+            sources.observer.watch_signed_in(&replaced);
+            sources.publish_change(method, device, &replaced);
+        })?)
 }
 
 // Writes `request`'s settings, the wake switch on only once the helper is installed, and has the

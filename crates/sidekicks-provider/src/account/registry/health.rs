@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 
 use rusqlite::types::{Type, Value};
 use sidekicks_contracts::provider::account::record::{
-    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
+    BillingMode, CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
+    ProviderAuthMode,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
@@ -14,11 +15,13 @@ use sidekicks_store::database::statement::{
     text_binding,
 };
 
+use super::record::RECORD_IDENTITY_SQL;
 use super::{
-    HealthObservation, HealthObserver, KNOWN_HEALTH_STATE_SQL, ProviderAccountRegistry,
-    credential_generation, refusal_or_failure,
+    AccountAdmission, HealthObservation, HealthObserver, KNOWN_HEALTH_STATE_SQL, MintedAccount,
+    ProviderAccountRegistry, RegisteredAccount, credential_generation, refusal_or_failure,
 };
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::driver::contract::account::ProviderSignInObservation;
 
 // A crossing is judged against the last reading that told, never against one that could not, and
 // a reading that cannot tell crosses nothing. `IS` compares a never-told NULL as not signed in, so
@@ -34,9 +37,22 @@ static RECORD_HEALTH_SQL: LazyLock<String> = LazyLock::new(|| {
          health_observed_at = @health_observed_at,
          known_health_state = COALESCE({KNOWN_HEALTH_STATE_SQL}, known_health_state),
          observed_auth_mode = COALESCE(@observed_auth_mode, observed_auth_mode),
+         sign_in_needed_at_estimate = CASE WHEN @health_state IN (@authenticated, @indeterminate)
+                                           THEN sign_in_needed_at_estimate END,
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0
   RETURNING credential_generation"
+    )
+});
+
+static RECORD_SIGN_IN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE provider_accounts
+     SET logged_in_at = @signed_in_at,
+         sign_in_needed_at_estimate = @sign_in_needed_at_estimate,
+         last_refresh_observed_at = NULL,
+         {RECORD_IDENTITY_SQL}
+   WHERE account_id = @account_id AND removal_intent = 0"
     )
 });
 
@@ -48,6 +64,9 @@ static RECORD_HOME_RESET_SQL: LazyLock<String> = LazyLock::new(|| {
          health_state = @health_state,
          health_observed_at = @health_observed_at,
          known_health_state = @health_state,
+         logged_in_at = NULL,
+         sign_in_needed_at_estimate = NULL,
+         last_refresh_observed_at = NULL,
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0
   RETURNING credential_generation"
@@ -67,39 +86,58 @@ impl ProviderAccountRegistry {
         observation: &HealthObservation,
         observer: HealthObserver,
     ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
-        self.write_health(account_id, observation, observer, None)
+        self.write_health(account_id, observation, observer, None, None)
             .await
     }
 
-    /// Stores the status read a sign-in on `account_id` took as a [`HealthObserver::Probe`]
-    /// reading does, with `observed_auth_mode`, the kind of sign-in it read, in the same
-    /// statement, where it read one; answers the generation after it. Fails as
-    /// [`Self::record_health`] does.
-    pub async fn record_sign_in(
+    /// Admits a browser login with its provider's identity and the time the flow finished.
+    pub(in crate::account) async fn admit_sign_in(
         &self,
-        account_id: &ProviderAccountId,
-        observation: &HealthObservation,
-        observed_auth_mode: Option<ProviderAuthMode>,
-    ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
-        self.write_health(
-            account_id,
-            observation,
-            HealthObserver::Probe,
-            observed_auth_mode,
+        minted: &MintedAccount,
+        completed_at: &WireInstant,
+        sign_in: &ProviderSignInObservation,
+    ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
+        self.write_admission(
+            minted,
+            &AccountAdmission {
+                display_label: None,
+                billing_mode: BillingMode::Unknown,
+                health: Some(sign_in.health.clone()),
+                observed_auth_mode: sign_in.observed_auth_mode,
+            },
+            Some(sign_in_details(&minted.account_id, completed_at, sign_in)),
         )
         .await
     }
 
-    // The health write both readings share, the kind of sign-in kept where `observed_auth_mode`
-    // is `None`.
+    /// Saves the provider's sign-in result and any login details in one transaction.
+    pub(in crate::account) async fn record_sign_in(
+        &self,
+        account_id: &ProviderAccountId,
+        completed_at: &WireInstant,
+        sign_in: &ProviderSignInObservation,
+    ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
+        self.write_health(
+            account_id,
+            &sign_in.health,
+            HealthObserver::Probe,
+            sign_in.observed_auth_mode,
+            sign_in
+                .is_account_named
+                .then(|| sign_in_details(account_id, completed_at, sign_in)),
+        )
+        .await
+    }
+
     async fn write_health(
         &self,
         account_id: &ProviderAccountId,
         observation: &HealthObservation,
         observer: HealthObserver,
         observed_auth_mode: Option<ProviderAuthMode>,
+        login_details: Option<WriteStatement>,
     ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
-        let statements = vec![WriteStatement {
+        let mut statements = vec![WriteStatement {
             sql: Cow::Borrowed(RECORD_HEALTH_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
                 text_binding("@account_id", account_id.as_str()),
@@ -124,6 +162,7 @@ impl ProviderAccountRegistry {
             ]),
             expected_row_count: Some(1),
         }];
+        statements.extend(login_details);
         let results = match observed_auth_mode {
             Some(_) => self
                 .observed_auth_modes
@@ -162,7 +201,31 @@ impl ProviderAccountRegistry {
     }
 }
 
-// The generation the write's one statement returned.
+fn sign_in_details(
+    account_id: &ProviderAccountId,
+    completed_at: &WireInstant,
+    sign_in: &ProviderSignInObservation,
+) -> WriteStatement {
+    let mut bindings = sign_in.identity.bindings();
+    bindings.extend([
+        text_binding("@account_id", account_id.as_str()),
+        text_binding("@signed_in_at", completed_at.as_str()),
+        nullable_text_binding(
+            "@sign_in_needed_at_estimate",
+            sign_in
+                .sign_in_needed_at_estimate
+                .as_ref()
+                .map(WireInstant::as_str),
+        ),
+    ]);
+    WriteStatement {
+        sql: Cow::Borrowed(RECORD_SIGN_IN_SQL.as_str()),
+        bindings: StatementBindings::Named(bindings),
+        expected_row_count: Some(1),
+    }
+}
+
+// The generation the health write returned.
 fn returned_generation(
     results: &[StatementResult],
 ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {

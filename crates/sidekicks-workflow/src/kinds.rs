@@ -88,8 +88,8 @@ pub(crate) enum StepAdmissionShape {
     QuickCode {
         /// Its interpreter's memory budget, in bytes.
         budget_bytes: u64,
-        /// The most output text it may return, in bytes.
-        output_max_bytes: u64,
+        /// How many bytes to reserve for output before the step measures it.
+        output_bytes: u64,
     },
 }
 

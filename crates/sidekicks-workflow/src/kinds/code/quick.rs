@@ -1,4 +1,4 @@
-//! One `QuickJS` runtime per step. The thread owns the input items and returns a buffer or a
+//! One `QuickJS` runtime per call. The thread owns the input items and returns a buffer or a
 //! private file, so the runtime and its allocations are gone before the engine reads the output.
 
 use std::borrow::Cow;
@@ -67,7 +67,7 @@ struct StepLog {
 
 enum Output {
     Inline(String),
-    File(NamedTempFile),
+    File(NamedTempFile, usize),
 }
 
 impl Output {
@@ -85,13 +85,13 @@ impl Output {
             file.write_all(text.as_bytes()).map_err(failed)?;
         }
         file.rewind().map_err(failed)?;
-        Ok(Self::File(file))
+        Ok(Self::File(file, text.len()))
     }
 
     fn read(self) -> Result<Vec<WorkflowItem>, StepFailure> {
         let decoded = match self {
             Self::Inline(text) => serde_json::from_str(&text),
-            Self::File(mut file) => {
+            Self::File(mut file, _) => {
                 let result = serde_json::from_reader(BufReader::new(file.as_file_mut()));
                 file.close().map_err(failed)?;
                 result
@@ -135,9 +135,22 @@ pub(super) async fn run(
         ticket.observe_peak_bytes(result.peak).map_err(failed)?;
     }
     let output = result.output?;
-    tokio::task::spawn_blocking(move || output.read())
+    let size = match &output {
+        Output::Inline(text) => text.len(),
+        Output::File(_, size) => *size,
+    };
+    let items = tokio::task::spawn_blocking(move || output.read())
         .await
-        .map_err(failed)?
+        .map_err(failed)??;
+    record_output(context, &items, size, budget);
+    Ok(items)
+}
+
+fn record_output(context: &StepContext, items: &[WorkflowItem], size: usize, budget: u64) {
+    if !items.is_empty() {
+        // For many small items the decoded records alone can outweigh the compact JSON.
+        context.retain_quick_output(size.max(std::mem::size_of_val(items)), budget);
+    }
 }
 
 async fn on_thread(step: QuickStep) -> Result<ResultAndLog, StepFailure> {
@@ -198,15 +211,16 @@ async fn run_in(
                 if let Some(ticket) = &context.admission {
                     ticket.observe_peak_bytes(peak).map_err(failed)?;
                 }
-                let bytes = read_bytes(stream, output.map_err(StepFailure::Failed)?)
-                    .await
-                    .map_err(failed)?;
+                let size = output.map_err(StepFailure::Failed)?;
+                let bytes = read_bytes(stream, size).await.map_err(failed)?;
                 let redaction = Arc::clone(&context.redaction);
-                return tokio::task::spawn_blocking(move || {
+                let items = tokio::task::spawn_blocking(move || {
                     Output::from_json(String::from_utf8(bytes).map_err(failed)?, &redaction)?.read()
                 })
                 .await
-                .map_err(failed)?;
+                .map_err(failed)??;
+                record_output(context, &items, size, budget);
+                return Ok(items);
             }
         }
     }

@@ -82,7 +82,7 @@ async fn a_session_closed_while_its_opens_read_opens_no_cursor() {
             .open_relaunch(session_id, &leg, minted.clone()),
         harness
             .cursors
-            .open_driver_relaunch(session_id, relaunched.clone()),
+            .open_driver_relaunch(session_id, &leg, relaunched.clone()),
         close_while_held,
     );
 

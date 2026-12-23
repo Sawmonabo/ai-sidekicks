@@ -38,6 +38,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use crate::DESCRIPTOR;
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::session::establishment::ClaudeSessionEstablishment;
+use crate::session::restart::relaunch::compose_claude_relaunch;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessEnvironmentRequest,
     ClaudeProcessHome, claude_config_folder, compose_claude_process_environment,
@@ -135,8 +136,30 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
                     .check_account_home(&self.sources.0.spawner, &DESCRIPTOR, &provider_account_id)
                     .await?;
             }
-            self.sources.sign_out(guest, &folders).await?;
-            self.forget_account(&provider_account_id).await
+            self.sources.sign_out(guest, &folders).await
+        }
+        .boxed()
+    }
+
+    fn forget_account(
+        &self,
+        account: &ProviderAccountId,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.usage_probe_models.forget(account);
+        let command = sidekicks_std::mutex_lock::lock(&self.finished_sign_ins).remove(account);
+        let account = account.clone();
+        async move {
+            let stopping = self.stop_account_sessions(&account);
+            self.own_setup.forget_account(&account).await;
+            if let Some(folder) = command.and_then(|command| command.temporary) {
+                folder.remove().await;
+            }
+            if let Some(stopping) = stopping {
+                stopping
+                    .await
+                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            }
+            Ok(())
         }
         .boxed()
     }
@@ -239,9 +262,9 @@ impl ProviderSignInLegs for ClaudeAccountLegs {
     fn observe_sign_in(
         &self,
         provider_account_id: ProviderAccountId,
-        _home: CredentialHome,
+        home: CredentialHome,
     ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
-        sign_in::observe_claude_sign_in(self, provider_account_id).boxed()
+        sign_in::observe_claude_sign_in(self, provider_account_id, home).boxed()
     }
 }
 
@@ -282,23 +305,43 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
 }
 
 impl ClaudeAccountLegs {
-    /// Drops the account's model readings and releases a completed browser command the
-    /// broker no longer needs. A temporary folder belongs to that command alone.
-    pub(crate) fn forget_account(
+    fn stop_account_sessions(
         &self,
         account: &ProviderAccountId,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.usage_probe_models.forget(account);
-        let command = sidekicks_std::mutex_lock::lock(&self.finished_sign_ins).remove(account);
-        let account = account.clone();
-        async move {
-            self.own_setup.forget_account(&account).await;
-            if let Some(folder) = command.and_then(|command| command.temporary) {
-                folder.remove().await;
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let sessions = self.sessions.get().and_then(Weak::upgrade)?;
+        let services = &sessions.task_services;
+        let mut closes = Vec::new();
+        for live in sessions.slots.live_sessions() {
+            if live.admitted_provider_account_id() != *account {
+                continue;
             }
-            Ok(())
+            let Some(close) = services.restarts.begin_own_close(&live) else {
+                continue;
+            };
+            if let Some(stream) = sessions.streams.get(live.session_id) {
+                stream.signal_intended_close();
+            }
+            if let Some(resume) = compose_claude_relaunch(&live) {
+                services.idle_sleep.keep_for_wake(live.session_id, resume);
+            }
+            services.restarts.keep_ended_conversation(&live);
+            closes.push(close);
         }
-        .boxed()
+        if closes.is_empty() {
+            return None;
+        }
+        // Finish these closes even if logout times out. Closing input normally can
+        // start another turn on the old credential, so terminate each process directly.
+        let ports = Arc::clone(&self.ports);
+        Some(tokio::spawn(async move {
+            futures::future::join_all(
+                closes
+                    .into_iter()
+                    .map(|close| close.retire_terminated_for_bring_up(&sessions.routes, &ports)),
+            )
+            .await;
+        }))
     }
 
     async fn account_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {

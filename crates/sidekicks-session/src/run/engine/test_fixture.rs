@@ -9,16 +9,22 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use rusqlite::params;
+use serde_json::json;
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::test_driver_services;
 use sidekicks_provider::run::posture::{ExecutionPostureService, compose_execution_posture};
 use sidekicks_provider::run::start_request::DriverStep;
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -174,6 +180,40 @@ pub fn insert_run(database: &TestDatabase, session_id: SessionId, run_id: RunId,
             params![run_id.text().as_str(), session_id.text().as_str(), state],
         )
         .expect("the test writes the run");
+}
+
+/// Records a queued run for an agent on the test provider account.
+pub fn queue_on_test_account(
+    database: &TestDatabase,
+    session_id: SessionId,
+    agent_id: &AgentId,
+    run_id: RunId,
+    sequence: i64,
+) {
+    let queued = SessionEventType::AgentRunQueued;
+    database
+        .reader()
+        .execute(
+            "INSERT INTO session_events (id, session_id, sequence, occurred_at, monotonic_ns,
+               category, type, payload, run_id, run_version)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, 1)",
+            params![
+                mint_uuid_v7().to_string(),
+                session_id.text().as_str(),
+                sequence,
+                WireInstant::now().as_str(),
+                queued.category().as_str(),
+                queued.as_str(),
+                json!({
+                    "runId": run_id.text().as_str(),
+                    "agentId": agent_id.text().as_str(),
+                    "admittedProviderAccountId": test_provider_account_id().as_str(),
+                })
+                .to_string(),
+                run_id.text().as_str(),
+            ],
+        )
+        .expect("the test queues the run");
 }
 
 /// Appends `event` to the log of `session_id` through `engine`.

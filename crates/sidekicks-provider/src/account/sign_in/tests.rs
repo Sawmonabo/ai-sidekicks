@@ -210,14 +210,10 @@ impl ProviderSignInLegs for ScriptedLegs {
         let status = self.status;
         async move {
             match status {
-                Status::Read { is_account_named } => Ok(ProviderSignInObservation {
-                    health: HealthObservation {
-                        state: ProviderAccountHealthState::Authenticated,
-                        observed_at: WireInstant::now(),
-                    },
+                Status::Read { is_account_named } => Ok(ProviderSignInObservation::read_now(
+                    Some(OBSERVED_AUTH_MODE),
                     is_account_named,
-                    observed_auth_mode: Some(OBSERVED_AUTH_MODE),
-                }),
+                )),
                 Status::Unreadable | Status::Unsupported => {
                     Err(DriverError::Internal(PROMPT_LINE.into()))
                 }

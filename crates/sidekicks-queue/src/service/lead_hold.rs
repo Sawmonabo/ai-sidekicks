@@ -62,6 +62,7 @@ impl RunQueue {
             &self.pool,
             self.read_damaged_from_sequence.as_ref(),
             session_id,
+            None,
         )
         .await
         .map_err(ProviderSessionError::from)?

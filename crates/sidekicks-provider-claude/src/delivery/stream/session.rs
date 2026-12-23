@@ -69,6 +69,7 @@ struct ClaudeContinueFramesHold(Arc<watch::Sender<bool>>);
 /// an await, and its queue.
 pub(crate) struct ClaudeSessionStream {
     pub(super) session_id: SessionId,
+    pub(super) is_independent_agent: bool,
     pub(super) turn_cap: Option<SafeInt<1>>,
     pub(super) helper_caps: HashMap<String, SafeInt<1>>,
     // The account the process runs on, shared with its readers.
@@ -148,6 +149,7 @@ impl ClaudeSessionStream {
     ) -> Self {
         Self {
             session_id: arrivals.session_id(),
+            is_independent_agent: legs.agent.is_some(),
             turn_cap: legs
                 .agent_settings
                 .as_ref()
@@ -436,7 +438,10 @@ impl ClaudeSessionStream {
             return false;
         }
         let lead = self.routes.lead_run_on(self.session_id);
-        let carried = lead.filter(|lead| self.lock_prompts().has_untaken_message(lead.run_id));
+        // The reader can be ahead of the background task list queued on the session's task.
+        let carried = lead.filter(|lead| {
+            self.is_independent_agent || self.lock_prompts().has_untaken_message(lead.run_id)
+        });
         if let Some(lead) = &carried {
             self.routes.carry_turn_over(lead.run_id);
         }
@@ -466,6 +471,20 @@ impl ClaudeSessionStream {
         readings.tool_server_tasks.held_count() > 0
             || readings.command_tasks.has_running_task()
             || readings.command_tasks.listed_other_tasks().next().is_some()
+    }
+
+    /// An independent agent can keep working beyond a turn's result. A background shell command
+    /// can even outlive the agent's idle report.
+    pub(super) fn is_agent_busy(&self, run_id: RunId) -> bool {
+        if !self.is_independent_agent {
+            return false;
+        }
+        let is_idle = {
+            let readings = self.lock();
+            readings.idle_agent_run == Some(run_id)
+                && readings.pending_command_notification != Some(run_id)
+        };
+        !is_idle || self.has_background_work()
     }
 
     /// The session's turn now, which the reader stamps on each frame as it reads it.

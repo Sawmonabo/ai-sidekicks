@@ -27,6 +27,7 @@ use crate::session::history::{
 use crate::session::level_fallback::CodexProfileFallback;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::memories::compose_codex_memory_config;
+use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
     compose_codex_bare_thread_resume_params, compose_codex_level_config, set_codex_project_config,

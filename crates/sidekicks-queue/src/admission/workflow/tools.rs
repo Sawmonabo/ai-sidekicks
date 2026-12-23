@@ -140,13 +140,7 @@ impl RunQueue {
             queue.run_tool(&turn, arguments, cancel).await
         });
         match task.await {
-            Ok(Ok(mut output)) => {
-                redaction.scrub_json(&mut output);
-                CallbackToolResult::Completed {
-                    output: Some(output),
-                    session_links: Vec::new(),
-                }
-            }
+            Ok(Ok(reply)) => reply,
             Ok(Err(error)) => {
                 let words = match error.downcast::<AgentStepRefusal>() {
                     Ok(refused) => failure_message(refused.0),
@@ -167,15 +161,23 @@ impl RunQueue {
         turn: &WorkflowTurn,
         arguments: WorkflowToolArguments,
         cancel: CancellationToken,
-    ) -> Result<Value, PortError> {
+    ) -> Result<CallbackToolResult, PortError> {
         let WorkflowToolArguments { target, input } = arguments;
-        let (request, tools) = if let Some(node) = target.strip_prefix(NODE) {
+        let wait_for_tool = || {
+            let place = turn.admission.lock().places.get(&turn.run_id).cloned();
+            place.map(|place| place.wait_for_tool())
+        };
+        let (request, tools, _waiting) = if let Some(node) = target.strip_prefix(NODE) {
             let node_id = WorkflowNodeId::new(node.to_owned()).ok_or("Choose a workflow tool.")?;
             let edges = turn
                 .scope
                 .tools
                 .as_ref()
                 .ok_or("This step has no attached tools.")?;
+            let waiting = edges
+                .needs_admission(&node_id)
+                .then(wait_for_tool)
+                .flatten();
             match edges
                 .call(
                     turn.opening.permission_level,
@@ -185,11 +187,16 @@ impl RunQueue {
                 )
                 .await?
             {
-                AttachedToolResult::Output(output) => return Ok(output),
-                AttachedToolResult::Peer { request, tools } => (request, tools),
+                AttachedToolResult::Output(output) => return Ok(turn.completed(output)),
+                AttachedToolResult::Mcp(reply) => {
+                    // The workflow scrubbed the JSON and the decoded media before encoding.
+                    return Ok(CallbackToolResult::Mcp(serde_json::from_value(reply)?));
+                }
+                AttachedToolResult::Peer { request, tools } => (request, tools, waiting),
             }
         } else if let Some(index) = target.strip_prefix(HELPER) {
-            (turn.member_task(index.parse()?, input)?, None)
+            let request = turn.member_task(index.parse()?, input)?;
+            (request, None, wait_for_tool())
         } else {
             return Err("Choose one of the attached tools.".into());
         };
@@ -219,7 +226,7 @@ impl RunQueue {
             AgentStepOutcome::Completed { items, .. } => items
                 .into_iter()
                 .next()
-                .map(|item| item.json.0)
+                .map(|item| turn.completed(item.json.0))
                 .ok_or_else(|| "The sidekick returned no answer.".into()),
             AgentStepOutcome::Failed { error } => Err(failure_message(error).into()),
             AgentStepOutcome::AccountSpent { .. } => {
@@ -230,6 +237,14 @@ impl RunQueue {
 }
 
 impl WorkflowTurn {
+    fn completed(&self, mut output: Value) -> CallbackToolResult {
+        self.scope.redaction.scrub_json(&mut output);
+        CallbackToolResult::Completed {
+            output: Some(output),
+            session_links: Vec::new(),
+        }
+    }
+
     fn member_task(
         &self,
         index: usize,

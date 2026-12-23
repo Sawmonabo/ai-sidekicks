@@ -741,7 +741,11 @@ async fn open_fork_legs(
     let opened = match session_relaunched.require_port() {
         Ok(listener) => {
             listener
-                .open_relaunch_legs(session_id, mint_runtime_binding_id())
+                .open_relaunch_legs(
+                    session_id,
+                    crate::DESCRIPTOR.provider_id(),
+                    mint_runtime_binding_id(),
+                )
                 .await
         }
         Err(unregistered) => Err(unregistered.into()),

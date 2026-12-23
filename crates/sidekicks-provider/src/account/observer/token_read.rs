@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 
 use crate::account::observer::{ObserverShared, ProviderAccountObserverError, READ_BOUND};
 use crate::account::registry::RegisteredAccount;
+use crate::account::token_custody::TokenCustodyError;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::{ProviderObservation, ProviderTokenLimitsLegs};
 
@@ -36,7 +37,13 @@ impl ObserverShared {
         legs: Arc<dyn ProviderTokenLimitsLegs>,
         folders: ProviderAccountFolders,
     ) -> Result<Option<ProviderObservation>, ProviderAccountObserverError> {
-        let token = self.token_custody.read_token(&account.account_id).await?;
+        let token = match self.token_custody.read_token(&account.account_id).await {
+            Ok(token) => token,
+            Err(TokenCustodyError::NotSealed) => {
+                return Ok(Some(ProviderObservation::SignInGone { reason: None }));
+            }
+            Err(error) => return Err(error.into()),
+        };
         match tokio::time::timeout(
             READ_BOUND,
             legs.read_token_limits(&account.account_id, &folders, &token),

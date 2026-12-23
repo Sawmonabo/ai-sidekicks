@@ -25,10 +25,12 @@ use sidekicks_session::queue_store::BridgeTask;
 use sidekicks_session::run::read::read_run_provider;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::FollowStart;
+use tokio::sync::oneshot;
 
 use super::handles::{
     BridgeHandleCloseReason, list_open_bridge_handles, mint_bridge_handle, resolve_bridge_handle,
 };
+use super::wait::WaitDeadline;
 use super::{AgentBridge, BridgeResult, Peer};
 
 fn completed(text: String) -> CallbackToolResult {
@@ -73,12 +75,19 @@ impl AgentBridge {
             AGENT_RUN => {
                 let request: AgentRunArguments = serde_json::from_value(arguments)?;
                 if request.agent.is_some() {
-                    return self.run(session, caller, request, None).await;
+                    return self
+                        .run(session, caller, Submission::Task(request), None)
+                        .await;
                 }
-                Operation::Task(request)
+                Operation::Submit(Submission::Task(request))
             }
-            AGENT_WAIT => Operation::Wait(serde_json::from_value(arguments)?),
-            AGENT_MESSAGE => Operation::Message(serde_json::from_value(arguments)?),
+            AGENT_WAIT => {
+                let request: AgentWaitArguments = serde_json::from_value(arguments)?;
+                Operation::Wait(request.handle, WaitDeadline::new(request.timeout_seconds))
+            }
+            AGENT_MESSAGE => {
+                Operation::Submit(Submission::Message(serde_json::from_value(arguments)?))
+            }
             AGENT_STOP => Operation::Stop(serde_json::from_value(arguments)?),
             AGENT_CLOSE => Operation::Close(serde_json::from_value(arguments)?),
             _ => return Err("an unregistered agent tool reached the callback host".into()),
@@ -88,39 +97,46 @@ impl AgentBridge {
             .strip_prefix("h-")
             .and_then(|digits| digits.parse::<u64>().ok())
             .and_then(SafeInt::<1>::new);
-        let stored = match number {
-            Some(number) => resolve_bridge_handle(&self.reads, session, number).await?,
-            None => None,
+        // Read the handle under the same hold as its mutation so a close wins over later work.
+        let Some(number) = number else {
+            return Ok(unknown_handle(handle));
         };
-        let Some(stored) = stored else {
-            return Ok(failed(format!(
-                "No agent with handle \"{handle}\" in this session. Call agent_list to see them."
-            )));
+        let key = (session, number);
+        let (hold, _waiting) = if matches!(&operation, Operation::Wait(..)) {
+            (None, self.begin_wait(key))
+        } else {
+            (Some(self.callers.operations.acquire(key).await), None)
         };
-        let peer = self.peer(session, stored).await?;
+        let resolve = async {
+            let Some(stored) = resolve_bridge_handle(&self.reads, session, number).await? else {
+                return Ok(None);
+            };
+            Ok(Some(self.peer(session, stored).await?))
+        };
+        let peer = if let Operation::Wait(_, deadline) = &operation {
+            deadline.read(self, resolve).await?
+        } else {
+            resolve.await?
+        };
+        let Some(peer) = peer else {
+            return Ok(unknown_handle(handle));
+        };
         let label = peer.label();
         if let Some(closed) = &peer.handle.close {
             return Ok(match operation {
                 Operation::Close(_) => completed(format!("{label} was already closed.")),
-                Operation::Wait(_)
+                Operation::Wait(..)
                     if closed.reason == BridgeHandleCloseReason::CloseClockRanOut =>
                 {
                     completed(super::close::timed_out(&label))
                 }
-                Operation::Task(_)
-                | Operation::Message(_)
-                | Operation::Wait(_)
-                | Operation::Stop(_) => failed(format!(
-                    "{handle} is closed and its conversation has ended. \
-                     Start the agent again with agent_run."
-                )),
+                Operation::Submit(_) | Operation::Wait(..) | Operation::Stop(_) => {
+                    closed_handle(handle)
+                }
             });
         }
         let text = match operation {
-            Operation::Task(request) => {
-                return self.run(session, caller, request, Some(peer)).await;
-            }
-            Operation::Wait(request) => self.wait(&peer, request.timeout_seconds).await?,
+            Operation::Wait(_, deadline) => self.wait(&peer, deadline).await?,
             Operation::Stop(_) => {
                 if self.interrupt(&peer).await? {
                     format!("Stopped {label}.")
@@ -133,48 +149,25 @@ impl AgentBridge {
                     .await?;
                 format!("Closed {label}.")
             }
-            Operation::Message(request) => {
-                if peer.state.is_terminal() {
-                    let request = AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
-                        session_id: session,
-                        target_agent_id: peer.handle.bridged_agent_id,
-                        parent_run_id: Some(caller),
-                        config: None,
-                        content: request.message,
-                        client_idempotency_key: mint_client_key(),
-                    });
-                    let before = self
-                        .log
-                        .read_follow_start(session, FollowStart::Newest)
-                        .await?;
-                    if let Err(error) = self
-                        .queue()?
-                        .create_agent_run(request, AgentRunSender::Bridge(BridgeTask::default()))
-                        .await
-                    {
-                        return Ok(denied(&error));
-                    }
-                    let next = self.peer(session, peer.handle).await?;
-                    self.watch(next, before);
-                    format!(
-                        "{label} had finished; your message started a new turn in its conversation."
+            Operation::Submit(Submission::Message(request)) if !peer.state.is_terminal() => {
+                let item = self
+                    .queue()?
+                    .steer_peer(
+                        session,
+                        peer.handle.bridged_agent_id,
+                        peer.run_id,
+                        request.message,
                     )
+                    .await?;
+                drop(hold);
+                if self.wait_for_delivery(session, item).await? {
+                    format!("Delivered to {label} while it works.")
                 } else {
-                    let item = self
-                        .queue()?
-                        .steer_peer(
-                            session,
-                            peer.handle.bridged_agent_id,
-                            peer.run_id,
-                            request.message,
-                        )
-                        .await?;
-                    if self.wait_for_delivery(session, item).await? {
-                        format!("Delivered to {label} while it works.")
-                    } else {
-                        format!("Queued for {label}; it takes the message at its next step.")
-                    }
+                    format!("Queued for {label}; it takes the message at its next step.")
                 }
+            }
+            Operation::Submit(submission) => {
+                return self.run(session, caller, submission, Some(peer)).await;
             }
         };
         Ok(completed(text))
@@ -184,23 +177,34 @@ impl AgentBridge {
         self: &Arc<Self>,
         session: SessionId,
         caller: RunId,
-        mut arguments: AgentRunArguments,
+        submission: Submission,
         peer: Option<Peer>,
     ) -> BridgeResult<CallbackToolResult> {
+        let (name, content, mut task, is_message) = match submission {
+            Submission::Task(request) => (
+                request.agent,
+                request.message,
+                BridgeTask {
+                    model: request.model,
+                    effort: request.effort,
+                    output_schema: request.output_schema,
+                    after_run_id: None,
+                },
+                false,
+            ),
+            Submission::Message(request) => (None, request.message, BridgeTask::default(), true),
+        };
         let request = if let Some(peer) = &peer {
             AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
                 session_id: session,
                 target_agent_id: peer.handle.bridged_agent_id,
                 parent_run_id: Some(caller),
                 config: None,
-                content: arguments.message,
+                content,
                 client_idempotency_key: mint_client_key(),
             })
         } else {
-            let name = arguments
-                .agent
-                .as_deref()
-                .ok_or("agent_run needs an agent or a handle")?;
+            let name = name.ok_or("agent_run needs an agent or a handle")?;
             let provider = self
                 .reads
                 .read(ReadLength::Short, move |reader| {
@@ -222,44 +226,40 @@ impl AgentBridge {
                 .await?;
             let Some(agent) = pack.into_iter().find(|agent| agent.name == name) else {
                 return Ok(failed(format!(
-                    "No agent named \"{name}\" runs on another provider. Use a name from the agent field's list."
+                    "No agent named \"{name}\" runs on another provider. \
+                     Use a name from the agent field's list."
                 )));
             };
             AgentRunCreateRequest::Definition(DefinitionRunCreateRequest {
                 session_id: session,
                 target_definition_id: agent.definition_id,
                 binding: Some(AgentBindingOverrides {
-                    model_id: arguments.model.take(),
-                    effort: arguments.effort.take().map(Some),
+                    model_id: task.model.take(),
+                    effort: task.effort.take().map(Some),
                     ..AgentBindingOverrides::default()
                 }),
                 parent_run_id: Some(caller),
                 config: None,
-                content: arguments.message,
+                content,
                 client_idempotency_key: mint_client_key(),
             })
-        };
-        let task = BridgeTask {
-            model: arguments.model,
-            effort: arguments.effort,
-            output_schema: arguments.output_schema,
-            after_run_id: None,
         };
         let before = self
             .log
             .read_follow_start(session, FollowStart::Newest)
             .await?;
-        let created = match self
-            .queue()?
-            .create_agent_run(request, AgentRunSender::Bridge(task))
+        let queue = self.queue()?;
+        let (register, registered) = oneshot::channel();
+        let created = match queue
+            .create_agent_run(request, AgentRunSender::Bridge(task, registered))
             .await
         {
             Ok(created) => created,
             Err(error) => return Ok(denied(&error)),
         };
         let is_new = peer.is_none();
-        let stored = if let Some(peer) = peer {
-            peer.handle
+        let (stored, _minted_hold) = if let Some(peer) = peer {
+            (peer.handle, None)
         } else {
             let agent = self.agent_id(session, created.run_id).await?;
             let caller_agent = self.agent_id(session, caller).await?;
@@ -271,14 +271,25 @@ impl AgentBridge {
                 &WireInstant::now(),
             )
             .await?;
-            resolve_bridge_handle(&self.reads, session, number)
+            let hold = self.callers.operations.acquire((session, number)).await;
+            let stored = resolve_bridge_handle(&self.reads, session, number)
                 .await?
-                .ok_or("the new handle could not be read")?
+                .ok_or("the new handle could not be read")?;
+            (stored, Some(hold))
         };
         let peer = self.peer(session, stored).await?;
         let handle = format!("h-{}", peer.handle.number.get());
+        // A handle becomes visible to agent_list as soon as its insert commits.
+        if peer.handle.close.is_some() {
+            return Ok(closed_handle(&handle));
+        }
         let wait = format!("agent_wait {{\"handle\": \"{handle}\"}} for its answer.");
-        let answer = if is_new {
+        let answer = if is_message {
+            format!(
+                "{} had finished; your message started a new turn in its conversation.",
+                peer.label()
+            )
+        } else if is_new {
             format!(
                 "Started {} · handle {handle}. It is working; call {wait}",
                 peer.name
@@ -289,15 +300,25 @@ impl AgentBridge {
                 peer.label()
             )
         };
-        self.watch(peer, before);
+        queue
+            .admission()
+            .keep_bridge(session, peer.handle.bridged_agent_id);
+        register.send(()).map_err(|()| "the agent start stopped")?;
+        if peer.run_id == created.run_id {
+            self.watch(peer, before);
+        }
         Ok(completed(answer))
     }
 }
 
-enum Operation {
+enum Submission {
     Task(AgentRunArguments),
     Message(AgentMessageArguments),
-    Wait(AgentWaitArguments),
+}
+
+enum Operation {
+    Submit(Submission),
+    Wait(String, WaitDeadline),
     Stop(AgentHandleArguments),
     Close(AgentHandleArguments),
 }
@@ -305,15 +326,27 @@ enum Operation {
 impl Operation {
     fn handle(&self) -> &str {
         match self {
-            Self::Task(task) => task
+            Self::Submit(Submission::Task(task)) => task
                 .handle
                 .as_deref()
                 .expect("a task without a name has a handle"),
-            Self::Message(request) => &request.handle,
-            Self::Wait(request) => &request.handle,
+            Self::Submit(Submission::Message(request)) => &request.handle,
+            Self::Wait(handle, _) => handle,
             Self::Stop(request) | Self::Close(request) => &request.handle,
         }
     }
+}
+
+fn unknown_handle(handle: &str) -> CallbackToolResult {
+    failed(format!(
+        "No agent with handle \"{handle}\" in this session. Call agent_list to see them."
+    ))
+}
+
+fn closed_handle(handle: &str) -> CallbackToolResult {
+    failed(format!(
+        "{handle} is closed and its conversation has ended. Start the agent again with agent_run."
+    ))
 }
 
 fn denied(error: &sidekicks_queue::error::QueueError) -> CallbackToolResult {

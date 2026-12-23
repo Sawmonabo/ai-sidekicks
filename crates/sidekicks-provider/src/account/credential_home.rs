@@ -1,15 +1,6 @@
-//! An account's credential home: the folder the daemon makes for each account under its own data
-//! folder, readable by its owner alone, where the provider's own tooling keeps that account's
-//! sign-in; whether a registered account's home is there to run in; its reset, the provider's
-//! own sign-out followed by the home emptied in place; the sign-out of every home before
-//! `Erase all data` deletes them; the sign-out and removal of a home minted for a new account no
-//! row took; and the two marks kept beside the homes, outside each: the one a new account carries
-//! until a row takes it, and the one a removed account's kept home carries.
-//!
-//! Where the provider keeps its agents' memory in its home, that folder is a link to the daemon's
-//! own agent-memory folder, made with the home and again after each reset, so every account's
-//! agents share one memory; the folder the provider keeps the sign-in in is made with them,
-//! readable by its owner alone.
+//! The private folders where providers keep sign-ins and the links to shared agent memory.
+//! Signing out keeps the home intact. Separate marks identify homes awaiting registration
+//! or kept after removal. Erase all data signs out every home before deleting it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
 use sidekicks_contracts::provider::account::record::{
@@ -29,8 +21,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    Spawner, create_missing_private_folders, create_new_private_folder, entry_identity,
-    make_folder_link, real_path, remove_tree, wsl,
+    create_missing_private_folders, create_new_private_folder, entry_identity, make_folder_link,
+    real_path, remove_tree,
 };
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -43,6 +35,8 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::homes::{AccountHomesReadError, homes_to_erase, query_account_homes};
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::resolver::credential_home_folders;
+use crate::account::token_custody::{ProviderTokenCustody, TokenCustodyError};
+use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
@@ -54,11 +48,10 @@ pub mod test_legs;
 /// The data folder's folder of account homes, one folder per account named by its id.
 pub const ACCOUNT_HOMES_FOLDER_NAME: &str = "accounts";
 
-// Concurrent launches and a reset must not replace the same memory link at once.
+// Concurrent launches must not replace the same memory link at once.
 static REPAIR: Mutex<()> = Mutex::new(());
 
-/// How long a provider's own sign-out of one account's home may take before the erase, the start's
-/// sweep of new accounts' homes or a new account's removal goes on without it.
+/// How long a provider's logout and the retirement of its services may take for one account.
 pub const ACCOUNT_SIGN_OUT_BOUND: Duration = Duration::from_secs(30);
 
 /// One account's credential home, always the folder minted for it under the daemon's data folder,
@@ -84,12 +77,15 @@ pub enum CredentialHomeCondition {
 /// Why a credential home could not be reset.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialHomeResetError {
-    /// The provider's own sign-out could not run or was refused, so the home was left as it was.
+    /// The provider's own sign-out could not run, timed out or was refused.
     #[error("the provider's own sign-out did not complete")]
     SignOut(#[source] DriverError),
-    /// The account was signed out and its new health recorded, but a home could not be reset.
-    #[error("the signed-out account's local home could not be cleared")]
-    Cleanup(#[source] ProviderAccountRegistryError),
+    /// The keychain refused to delete the pasted credential.
+    #[error(transparent)]
+    TokenCustody(#[from] TokenCustodyError),
+    /// The credential was destroyed and the new health recorded, but a service failed to stop.
+    #[error("the signed-out account's services could not be stopped")]
+    Cleanup(#[source] DriverError),
     /// The account could not be read, its home prepared or its reset stored.
     #[error(transparent)]
     Registry(#[from] ProviderAccountRegistryError),
@@ -284,6 +280,16 @@ pub(super) fn create_credential_home(
     Ok(home)
 }
 
+// A home about to be deleted needs both steps to finish before it is safe to remove.
+async fn sign_out_and_stop(
+    legs: &dyn ProviderAccountLegs,
+    account_id: ProviderAccountId,
+    folders: ProviderAccountFolders,
+) -> Result<(), DriverError> {
+    legs.sign_out_home(account_id.clone(), folders).await?;
+    legs.forget_account(&account_id).await
+}
+
 /// Signs `home` out through its provider's legs among `legs`, where they are given and the home
 /// was made, within `bound`, in the folders its provider's `descriptor` names, then removes it,
 /// answering whether it is gone; a home whose sign-out fails or overruns stays.
@@ -321,7 +327,8 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
     }
     if let Some(legs) = legs.and_then(|legs| legs.get(provider)) {
         let folders = credential_home_folders(descriptor, home);
-        match tokio::time::timeout(bound, legs.sign_out_home(account_id.clone(), folders)).await {
+        let sign_out = sign_out_and_stop(legs.as_ref(), account_id.clone(), folders);
+        match tokio::time::timeout(bound, sign_out).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(
@@ -362,65 +369,38 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
     }
 }
 
-/// Signs out of the one shared store, then empties the native home and each distribution's
-/// local home under the same account lock. A refused sign-out skips cleanup, and a cleanup
-/// failure is reported after the other homes and the health record are updated.
+/// Ends the account's login without removing its settings, sessions or imported memory.
+/// A failed logout leaves health unchanged, while a failed stop is reported after recording it.
 pub async fn reset_credential_home(
     registry: &ProviderAccountRegistry,
     home_lock: &AccountHomeLock,
-    legs: &dyn ProviderAccountLegs,
+    driver: &dyn ProviderDriver,
     account_id: ProviderAccountId,
-    spawner: &Spawner,
+    token_custody: &ProviderTokenCustody,
 ) -> Result<CredentialGeneration, CredentialHomeResetError> {
     let hold = home_lock.hold(account_id.clone()).await;
     let account = registry.read(account_id.clone()).await?;
-    let folders = make_missing_credential_home(registry, &account, &hold).await?;
-    legs.sign_out_home(account_id.clone(), folders)
-        .await
-        .map_err(CredentialHomeResetError::SignOut)?;
-
-    let descriptor = registry.provider_descriptor(&account.provider);
-    let home = account.credential_home;
-    let data = registry.data_folder().to_owned();
-    let mut cleanup = run_on_blocking_thread(move || {
-        empty_home(&data, home.path())?;
-        furnish_credential_home(&data, descriptor, &home)
-    })
-    .await
-    .map_err(ProviderAccountRegistryError::from);
-    let request = crate::wsl::Request::ResetHome {
-        provider: account.provider,
-        account: account_id.clone(),
-    };
-    for place in &account.distribution_homes {
-        if let Err(error) = wsl::request::<()>(spawner, place, &request).await {
-            tracing::warn!(
-                distribution = place.distro.as_str(),
-                error = &error as &(dyn std::error::Error + 'static),
-                "the signed-out account's local home could not be emptied"
-            );
-            cleanup = cleanup.and(Err(ProviderAccountRegistryError::CredentialHome(error)));
-        }
+    let deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
+    let timed_out = |error| Err(DriverError::Internal(Box::new(error)));
+    if account.has_pasted_credential() {
+        token_custody.destroy_token(&account_id).await?;
+    } else {
+        let folders = make_missing_credential_home(registry, &account, &hold).await?;
+        let legs = driver.account_legs();
+        let sign_out = legs.sign_out_home(account_id.clone(), folders);
+        tokio::time::timeout_at(deadline, sign_out)
+            .await
+            .unwrap_or_else(timed_out)
+            .map_err(CredentialHomeResetError::SignOut)?;
     }
+    let cleanup = tokio::time::timeout_at(deadline, driver.forget_account(&account_id))
+        .await
+        .unwrap_or_else(timed_out);
     let generation = registry
         .record_home_reset(&account_id, &WireInstant::now())
         .await?;
     cleanup.map_err(CredentialHomeResetError::Cleanup)?;
     Ok(generation)
-}
-
-/// Empties only the distribution's configuration folder. Its memory link points into the
-/// private mount and the credential store there belongs to the native reset.
-pub(crate) fn reset_guest_home(
-    data: &Path,
-    shared_data: &Path,
-    descriptor: &ProviderDescriptor,
-    account: &ProviderAccountId,
-) -> io::Result<()> {
-    let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
-    let home = open_guest_home(data, account)?;
-    empty_home(data, &home)?;
-    link_agent_memory(shared_data, Some(descriptor), &home)
 }
 
 /// Checks the path as the guest sees it, where a link or a bind mount can hide the host's home.
@@ -457,47 +437,6 @@ fn open_guest_home(data: &Path, account: &ProviderAccountId) -> io::Result<PathB
     let home = CredentialHome(home_path(data, account));
     make_missing_home(data, &home)?;
     Ok(home.0)
-}
-
-fn empty_home(data: &Path, home: &Path) -> io::Result<()> {
-    if !is_account_home(data, home)
-        || !has_folder(data)?
-        || !has_folder(&account_homes_folder(data))?
-        || !has_folder(home)?
-    {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
-    sidekicks_platforms::check_no_nested_mounts(&real_path(home)?)?;
-    for entry in fs::read_dir(home)? {
-        remove_tree(&entry?.path())?;
-    }
-    Ok(())
-}
-
-/// Makes `account`'s home again where it went missing, under its hold on `home_lock` and only
-/// while the account is still registered, as its registration made it: readable by its owner
-/// alone, with the memory link and the credential store folder its provider names; a home that
-/// stands is left as it is. Runs to its end in a task of its own, so a caller that stops waiting
-/// never frees the home while its folders are still being made. Answers the home's folders.
-/// Fails with [`ProviderAccountRegistryError::NotFound`], making nothing, for an account removed
-/// or being removed, with [`ProviderAccountRegistryError::CredentialHome`] when the home cannot be
-/// made, or a link or file stands in its place, and with
-/// [`ProviderAccountRegistryError::TaskEnded`] when its task ended before it answered.
-pub async fn restore_missing_credential_home(
-    registry: &Arc<ProviderAccountRegistry>,
-    home_lock: &Arc<AccountHomeLock>,
-    account: &RegisteredAccount,
-) -> Result<ProviderAccountFolders, ProviderAccountRegistryError> {
-    let (registry, home_lock) = (Arc::clone(registry), Arc::clone(home_lock));
-    let account_id = account.account_id.clone();
-    tokio::spawn(async move {
-        let hold = home_lock.hold(account_id.clone()).await;
-        // Read under the hold, so a removal that took the home first leaves nothing to make.
-        let account = registry.read(account_id).await?;
-        make_missing_credential_home(&registry, &account, &hold).await
-    })
-    .await
-    .map_err(ProviderAccountRegistryError::TaskEnded)?
 }
 
 /// Makes `account`'s home again where it went missing, as its registration made it, under `_hold`,
@@ -611,7 +550,7 @@ pub async fn sign_out_every_home<S: BuildHasher>(
     }
     let sign_out = |provider: &ProviderId, account_id, folders| {
         legs.get(provider)
-            .map(|legs| legs.sign_out_home(account_id, folders))
+            .map(|legs| sign_out_and_stop(legs.as_ref(), account_id, folders).boxed())
     };
     Ok(HomesSignOut {
         left_signed_in: sign_out_homes(accounts, sign_out, bound).await,
@@ -620,13 +559,12 @@ pub async fn sign_out_every_home<S: BuildHasher>(
 }
 
 impl From<CredentialHomeResetError> for HandlerError {
-    /// A refused or failed sign-out answers as the driver's error, and a registry failure as the
-    /// registry answers it.
     fn from(error: CredentialHomeResetError) -> Self {
         match error {
-            CredentialHomeResetError::SignOut(failure) => failure.into(),
-            CredentialHomeResetError::Registry(failure)
+            CredentialHomeResetError::SignOut(failure)
             | CredentialHomeResetError::Cleanup(failure) => failure.into(),
+            CredentialHomeResetError::TokenCustody(failure) => failure.into(),
+            CredentialHomeResetError::Registry(failure) => failure.into(),
         }
     }
 }

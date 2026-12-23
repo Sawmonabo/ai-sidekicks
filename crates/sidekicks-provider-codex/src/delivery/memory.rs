@@ -18,6 +18,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
 use sidekicks_provider::driver::streamed_text::StreamedText;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
+use sidekicks_provider::run::state_entry::StructuredRunOutput;
 use sidekicks_provider::run::turn_end::StartedTurn;
 
 use crate::DESCRIPTOR;
@@ -139,23 +140,25 @@ pub(crate) struct CodexStreamedProse {
     pub(crate) method: &'static str,
 }
 
-/// The person's messages a `turn/start` carried, by their queue items in send order: the first
-/// opens its turn, and Codex takes the rest into it as it starts, echoing none of them.
+/// A turn's requested output and any messages it took at its start, in send order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexTurnOpening {
-    /// The queue item whose message opens the turn.
-    pub(crate) opening: QueueItemId,
+    /// The queue item opening the turn, absent on a continuation with no queued messages.
+    pub(crate) opening: Option<QueueItemId>,
     /// The queue items of the start's later messages.
     pub(crate) later: Vec<QueueItemId>,
+    /// Whether the opening asked for a JSON answer, even before the start was acknowledged.
+    pub(crate) expects_structured_output: bool,
+    /// The latest final answer on this turn, excluding commentary and other threads.
+    pub(crate) structured_output: Option<StructuredRunOutput>,
 }
 
-/// A run whose `turn/start` is on the wire, with the messages it carries; `None` for a start
-/// that carries no queued message.
+/// A run whose `turn/start` is on the wire, including any queued messages and output request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexStartingTurn {
     /// The run.
     pub(crate) run_id: RunId,
-    /// The messages the start carries.
+    /// The queued messages or structured answer the turn is responsible for, if either.
     pub(crate) opening: Option<CodexTurnOpening>,
 }
 
@@ -318,6 +321,14 @@ impl CodexDeliveryMemory {
             compaction: None,
             compaction_item: None,
         }
+    }
+
+    /// Takes only the answer of this turn, after its last message and before retiring its route.
+    pub(crate) fn take_structured_output(&mut self, turn_id: &str) -> Option<StructuredRunOutput> {
+        self.turn_opening_by_turn_id
+            .get_mut(turn_id)?
+            .structured_output
+            .take()
     }
 
     /// Forgets what the helper on `helper_thread_id` was owed for the run or turn that just ended:

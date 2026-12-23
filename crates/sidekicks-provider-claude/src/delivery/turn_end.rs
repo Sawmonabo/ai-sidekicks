@@ -24,7 +24,7 @@ use sidekicks_provider::driver::contract::error::{bound_provider_words, read_pro
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::record_readers::read_non_empty_string;
-use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport, StructuredRunOutput};
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use sidekicks_provider::turn_evidence::TurnEvidenceClass;
 use strum::EnumString;
@@ -107,6 +107,8 @@ lenient_object!(ResultNaming, ResultOrigin);
     reason = "each mark is its own fact about the turn, read alone"
 )]
 pub(crate) struct ClaudeTurnEndMarks {
+    /// The latest JSON answer of this run, if an earlier turn gave one.
+    pub(crate) previous_output: Option<StructuredRunOutput>,
     /// The driver's own interrupt is stopping the run's turn.
     pub(crate) is_interrupted: bool,
     /// The daemon sent an interrupt on this turn whose end it writes from the interrupt's answer.
@@ -267,6 +269,10 @@ pub(crate) fn compose_claude_turn_end(
                 run_id,
                 RunStateEntry::Completed {
                     intended_close: None,
+                    structured_output: frame
+                        .get("structured_output")
+                        .map(Into::into)
+                        .or(marks.previous_output),
                 },
             ),
             TurnOutcome::Completed,
@@ -306,6 +312,17 @@ pub(crate) fn too_long_cut_failure(
 }
 
 impl ClaudeTurnEnd {
+    /// Takes a completed turn's JSON answer for a later turn of the same run.
+    pub(crate) fn into_structured_output(self) -> Option<StructuredRunOutput> {
+        let RunStateEntry::Completed {
+            structured_output, ..
+        } = self.change?.entry
+        else {
+            return None;
+        };
+        structured_output
+    }
+
     /// The message a turn too long for the window even after compaction names, which its cut goes
     /// back to; `None` for any other end, and for such a turn naming no message.
     pub(crate) fn too_long_message(&self) -> Option<&str> {
@@ -390,7 +407,7 @@ fn failed_entry(
 
 fn set_intended_close(entry: &mut RunStateEntry, intended: Option<True>) {
     match entry {
-        RunStateEntry::Completed { intended_close }
+        RunStateEntry::Completed { intended_close, .. }
         | RunStateEntry::Interrupted { intended_close, .. }
         | RunStateEntry::Stopped { intended_close, .. }
         | RunStateEntry::Failed { intended_close, .. } => *intended_close = intended,

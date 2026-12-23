@@ -12,6 +12,7 @@ use futures::FutureExt as _;
 use futures::channel::mpsc as prompt_channel;
 use futures::future::BoxFuture;
 use memchr::memmem;
+use serde::Deserialize;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
@@ -20,6 +21,7 @@ use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_platforms::{ChildEnd, PathRules};
@@ -32,6 +34,8 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
+use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Take};
@@ -47,12 +51,19 @@ use crate::spawn::launch::control_only::{
 };
 use crate::spawn::one_shot_command::{
     compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
+    run_claude_one_shot_reply,
 };
 
 mod process;
 
 /// The arguments after the Claude Code command that start its claude.ai sign-in.
 const CLAUDE_SIGN_IN_ARGUMENTS: [&str; 3] = ["auth", "login", "--claudeai"];
+
+/// The post-login status is a small JSON document. A larger reply falls back to initialize.
+const STATUS_OUTPUT_CAP: usize = 64 * 1024;
+
+/// Bound the status command before falling back to the process that fetches the profile.
+const STATUS_WAIT: Duration = Duration::from_secs(10);
 
 /// The host Claude Code's claude.ai sign-in page is served from.
 const CLAUDE_SIGN_IN_HOST: &str = "claude.com";
@@ -98,6 +109,18 @@ const INPUT_CAPACITY: usize = 4;
 
 /// A failed flow's reason, the last line with text Claude Code wrote to its error stream.
 type ErrorReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
+
+// The profile can be missing on a fresh configuration. The expiration is optional on every build.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginStatus {
+    logged_in: bool,
+    auth_method: String,
+    #[serde(default, deserialize_with = "read_lenient")]
+    email: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    login_expires_at: Option<String>,
+}
 
 /// The flow's output as read so far, scanned as bytes, never as lines, since the code prompt ends
 /// no line.
@@ -293,19 +316,78 @@ pub(super) async fn start_claude_sign_in(
 pub(super) async fn observe_claude_sign_in(
     legs: &ClaudeAccountLegs,
     provider_account_id: ProviderAccountId,
+    home: CredentialHome,
 ) -> Result<ProviderSignInObservation, DriverError> {
     let command = lock(&legs.finished_sign_ins)
         .remove(&provider_account_id)
         .ok_or(ClaudeSignInError::NoFinishedSignIn)?;
-    let answer = probe_claude_sign_in(&legs.launcher, &command.executable, None, None).await;
+    let answer = read_completed_login(legs, &command.executable, &home).await;
     if let Some(folder) = command.temporary {
         folder.remove().await;
     }
-    let sources = answer?;
-    Ok(ProviderSignInObservation::read_now(
-        read_claude_sign_in_mode(&sources),
-        sources.has_email(),
-    ))
+    answer
+}
+
+async fn read_completed_login(
+    legs: &ClaudeAccountLegs,
+    executable: &ResolvedProviderExecutable,
+    home: &CredentialHome,
+) -> Result<ProviderSignInObservation, DriverError> {
+    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, executable, home)).await;
+    let mut estimate = None;
+    if let Ok(Some(status)) = status {
+        estimate = status
+            .login_expires_at
+            .and_then(|text| WireInstant::try_from(text).ok());
+        if let Some(email) = status.email.and_then(|email| FreeFormText::new(email).ok()) {
+            let mut observation = ProviderSignInObservation::read_now(
+                Some(ProviderAuthMode::OauthSubscription),
+                true,
+            );
+            observation.identity.email = Some(email);
+            observation.sign_in_needed_at_estimate = estimate;
+            return Ok(observation);
+        }
+    } else {
+        tracing::warn!("Claude Code's login status was unavailable, checking its process instead");
+    }
+    // A fresh configuration can need its first process to fetch the profile.
+    let sources = probe_claude_sign_in(&legs.launcher, executable, None, None).await?;
+    let mode = read_claude_sign_in_mode(&sources);
+    let mut observation = ProviderSignInObservation::read_now(mode, sources.email.is_some());
+    observation.identity.email = sources.email;
+    if mode == Some(ProviderAuthMode::OauthSubscription) {
+        observation.sign_in_needed_at_estimate = estimate;
+    }
+    Ok(observation)
+}
+
+// Ask for the login's end, never the short-lived access token's expiry. Keep command output
+// out of diagnostics because it includes the person's profile.
+async fn read_login_status(
+    legs: &ClaudeAccountLegs,
+    executable: &ResolvedProviderExecutable,
+    home: &CredentialHome,
+) -> Option<LoginStatus> {
+    let folders = credential_home_folders(Some(&DESCRIPTOR), home);
+    let (account_home, working_folder) = legs
+        .sources
+        .command_folders(executable, &folders)
+        .await
+        .ok()?;
+    let (ended, reply) = run_claude_one_shot_reply(
+        &legs.sources.0.spawner,
+        executable,
+        &["auth", "status", "--json"],
+        Some(&account_home),
+        &working_folder,
+        STATUS_OUTPUT_CAP,
+    )
+    .await
+    .ok()?;
+    let status: LoginStatus = serde_json::from_slice(&reply?).ok()?;
+    (ended.is_success() && status.logged_in && status.auth_method == CLAUDE_SUBSCRIPTION_SOURCE)
+        .then_some(status)
 }
 
 impl From<ClaudeSignInError> for DriverError {

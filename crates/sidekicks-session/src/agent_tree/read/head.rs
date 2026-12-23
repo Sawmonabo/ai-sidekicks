@@ -24,6 +24,7 @@ use sidekicks_store::database::schema::{
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, safe_int_column, text_column,
 };
+use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_columns_sql};
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::read::{SessionEventReads, readable_event_sql};
 use sidekicks_store::transcript::rejoin::{RowReads, row_condition_sql};
@@ -99,6 +100,18 @@ static SELECT_ENDS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+static SELECT_STRUCTURED_OUTPUT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {} FROM session_events AS ended
+         WHERE ended.session_id = @session_id AND ended.run_id = @run_id
+           AND ended.type = '{}' AND {}
+         ORDER BY ended.sequence DESC LIMIT 1",
+        stored_body_columns_sql("ended"),
+        SessionEventType::AgentRunCompleted.as_str(),
+        readable_event_sql("ended"),
+    )
+});
+
 // Each listed run's newest readable message that stands as a row, by its row's sequence.
 static SELECT_NEWEST_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -139,9 +152,8 @@ static SELECT_ADMITTED_ASKS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The statements [`HeadLog::read`] prepares: its five, then a message row's pieces and a piece's
-/// body.
-pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 7;
+/// The five head reads, a message row's pieces, a piece's body and a run's structured answer.
+pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 8;
 
 // The most UTF-8 bytes a result of `CHILD_RUN_RESULT_MAX_LEN` code points takes.
 const RESULT_MAX_BYTES: usize = CHILD_RUN_RESULT_MAX_LEN * 4;
@@ -347,7 +359,29 @@ impl HeadLog {
     }
 }
 
-/// The full last reply of a completed run before the first unreadable event, pieces rejoined.
+/// The JSON body of this run's readable completion, absent if the provider gave no typed answer.
+/// Fails on a database error or damaged body.
+pub fn read_run_structured_output(
+    reader: &Connection,
+    session_id: &SessionId,
+    run_id: RunId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<String>> {
+    Ok(reader
+        .prepare_cached(&SELECT_STRUCTURED_OUTPUT)?
+        .query_row(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_id": run_id.text().as_str(),
+                "@read_bound": read_bound,
+            },
+            |row| StoredBodyColumns::read(row, 0)?.decode(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// The full last reply of a run before the first unreadable event, pieces rejoined.
 pub fn read_run_final_message(
     reader: &Connection,
     session_id: &SessionId,

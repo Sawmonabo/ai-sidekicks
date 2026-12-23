@@ -79,12 +79,9 @@ impl ProviderSessions {
         after_sequence: i64,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
-        let provider = self
-            .lock_opened()
-            .get(&session_id)
-            .map(|opened| opened.provider.clone())
-            .ok_or(ProviderSessionError::NotOpen { session_id })?;
-        let driver = self.deps.providers.lookup(&provider)?;
+        if !self.is_opened(session_id) {
+            return Err(ProviderSessionError::NotOpen { session_id });
+        }
         let calls = self.read_open_cut_calls(session_id, after_sequence).await?;
         if calls.is_empty() {
             return Ok(());
@@ -94,7 +91,8 @@ impl ProviderSessions {
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
         let named: Vec<_> = calls.iter().map(|call| call.tool_call_id.clone()).collect();
-        driver
+        stored
+            .driver
             .settle_held_tool_calls(SettleHeldToolCallsParams {
                 session_id,
                 provider_account_id: stored.provider_account_id,

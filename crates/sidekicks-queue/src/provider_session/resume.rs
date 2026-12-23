@@ -1,28 +1,22 @@
-//! A session's conversation resumed from its stored leg: composed from the session's lead, handed
-//! to the driver's resume at its first admission, the idle sleep's wake, the start's recovery pass
-//! or the person's answer to a lead the restart held, or to its restart after the process ended
-//! and stayed down, under a binding minted here whose cursor opens before the driver runs, and
-//! recorded as the session's opening, so the next message opens nothing again; a resume the
-//! provider deferred, starting no process, opens nothing. Each relaunch carries the held lead's
-//! continue where the person's answers are owed it, and the person's continue of a paused run,
-//! a helper beneath it or the held lead itself, also carries that run's kept words. A relaunch
-//! that records its binding hands the driver the helpers live before it to re-attach.
+//! Resume the lead's conversation on its provider and account. The cursor opens before the
+//! driver can deliver output, and the binding is recorded after the resumed runs settle.
 
 use std::error::Error;
 use std::sync::Arc;
 
-use super::agent::LeadOpening;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::run_control::ReattachHelpersParams;
 use sidekicks_provider::driver::session_control::{
@@ -43,10 +37,11 @@ use sidekicks_session::idle_sleep::openings::{
 };
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::read::RunStateReader;
-use sidekicks_session::run::stored_leg::{read_lead_leg, read_session_leg};
+use sidekicks_session::run::stored_leg::read_lead_binding;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::provider_session::account_starts::StartAccountHold;
+use crate::provider_session::agent::LeadOpening;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{ClaimedContinue, ContinuedWords};
 use crate::provider_session::resumed_runs::ResumedRuns;
@@ -84,18 +79,18 @@ pub struct ResumedSession {
     pub is_deferred: bool,
 }
 
-// Which of the driver's verbs brings a session's conversation back in a fresh process: the resume
-// of a session's first opening or of its wake, the restart of a process that ended and stayed
-// down, or the resume of a person's answer, which runs only with a held lead's continue to carry.
+/// How the driver should bring back a session's conversation.
 #[derive(Clone, Copy)]
-enum Relaunch {
+pub(super) enum Relaunch<'a> {
     Resume,
     Restart,
-    Continue,
+    Continue(&'a ContinuedWords<'a>),
 }
 
 /// The lead's own stored conversation and its resume material for a driver or a side question.
 pub struct StoredResume {
+    /// The driver that owns the conversation, even if the lead moves after this read.
+    pub driver: Arc<dyn ProviderDriver>,
     /// The binding of the session's newest conversation.
     pub binding_id: RuntimeBindingId,
     /// That conversation, composed as a resume of it is.
@@ -103,52 +98,57 @@ pub struct StoredResume {
 }
 
 impl ProviderSessions {
+    /// Finds the lead's conversation on the open provider or, when cold, its committed provider.
+    pub(super) async fn read_resume_source(
+        &self,
+        session_id: SessionId,
+        opened: Option<ProviderId>,
+    ) -> Result<Option<(SessionLead, RuntimeBinding)>, ProviderSessionError> {
+        let source = read_lead_binding(
+            &self.deps.pool,
+            self.deps.read_damaged_from_sequence.as_ref(),
+            session_id,
+            opened,
+            true,
+        )
+        .await?;
+        Ok(source.and_then(|(lead, leg)| leg.map(|leg| (lead, leg))))
+    }
+
     /// Composes the lead's conversation on its current provider, if any. A failed read or
     /// composition reaches the caller before a driver can resume or fork it.
     pub async fn read_stored_resume(
         &self,
         session_id: SessionId,
     ) -> Result<Option<StoredResume>, ProviderSessionError> {
-        let Some(leg) = read_lead_leg(
-            &self.deps.pool,
-            self.deps.read_damaged_from_sequence.as_ref(),
-            session_id,
-        )
-        .await?
-        else {
+        let Some((lead, leg)) = self.read_resume_source(session_id, None).await? else {
             return Ok(None);
         };
+        let driver = self.deps.providers.lookup(&leg.provider_name)?;
         let ComposedResume { params, .. } = self
-            .compose_resume(session_id, &leg, mint_runtime_binding_id(), None)
+            .compose_resume(session_id, &leg, mint_runtime_binding_id(), lead)
             .await?;
         Ok(Some(StoredResume {
+            driver,
             binding_id: leg.id,
             resume: params,
         }))
     }
 
-    /// The resume of `session_id`'s conversation from its stored `leg` under `binding_id`,
-    /// composed from the session's lead as it stands now on the account the leg ran on, at the
-    /// level it stands at, in the mode it was last moved to, with the timed fires the idle sleep
-    /// stored for it and its live runs as its log names them, under `binding_id`, with no function
-    /// legs. Its opening takes the tool servers the leg stored, the set the resume sends, so no set
-    /// is composed afresh, nothing waits on the tool-server table's first fill, and the legs it
-    /// opens later report status for that stored set. Fails as the composition, the posture or the
-    /// read of the mode, the timed fires or the live runs fails, and with
-    /// [`ProviderSessionError::NotResumable`] for a leg with no conversation.
+    /// Composes a resume on the leg's account using the lead selected for that provider.
+    /// Fails when the leg has no conversation or the opening, schedules or runs cannot be read.
     pub async fn compose_resume(
         &self,
         session_id: SessionId,
         leg: &RuntimeBinding,
         binding_id: RuntimeBindingId,
-        lead: Option<SessionLead>,
+        lead: SessionLead,
     ) -> Result<ComposedResume, ProviderSessionError> {
         // Resolve the stored switches against this leg's account and current project.
-        let is_targeted = lead.is_some();
         let mut opening = self
             .compose(
                 session_id,
-                lead,
+                Some(lead),
                 leg.spawn_config.provider_account_id.clone(),
                 OpeningSource::Stored(leg.spawn_config.tool_servers.clone()),
             )
@@ -188,9 +188,7 @@ impl ProviderSessions {
             live_runs,
         )?;
         params.tool_servers = opening.create_params.tool_servers;
-        if is_targeted {
-            params.output_speed = opening.create_params.output_speed;
-        }
+        params.output_speed = opening.create_params.output_speed;
         Ok(ComposedResume {
             params,
             execution_posture,
@@ -199,59 +197,53 @@ impl ProviderSessions {
         })
     }
 
-    /// Starts the session's provider process again after it ended and stayed down, its newest
-    /// conversation brought back through the driver's restart as an opening's resume brings it
-    /// back, and keeps the session open in this process, the idle sleep following it awake; where
-    /// every run in progress waits on the person, is pausing, or stops, the provider starts and
-    /// reports no process and the session stays unopened, answered `Ok` with nothing recorded.
-    /// Fails with [`ProviderSessionError::Closed`] or [`ProviderSessionError::BeingDeleted`] for an
-    /// ended session, [`ProviderSessionError::NoConversation`] for one with none to resume,
-    /// [`ProviderSessionError::Provider`] when no driver answers its provider or the driver cannot
-    /// resume, the driver never called, [`ProviderSessionError::ResumeRefused`] for a restart the
-    /// provider refused, [`ProviderSessionError::ResumedRuns`] for runs the resume named that were
-    /// not settled, and as the composition, the driver or the binding's record fails. A restart
-    /// whose provider no driver answers, or is not installed, posts the `providerMissing` notice
-    /// first. Waits first, as an opening does, until no sign-in or reset holds the leg's account.
+    /// Restarts a process that stayed down, unless the provider defers every run.
+    /// Fails if the session cannot resume, its runs cannot settle or its binding cannot be stored.
     pub async fn restart(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Restart, None)
+        self.relaunch_stored_leg(session_id, Relaunch::Restart)
             .await?;
         Ok(())
     }
 
-    /// Resumes `session_id`'s conversation from its stored leg after the daemon started, as its
-    /// first admission would, and keeps the session open in this process, the idle sleep following
-    /// it awake; each run the resume names is settled through the resumed runs' ingress as the
-    /// provider answers for it. Answers what the resume brought back, nothing for a session this
-    /// process already opened. Fails with [`ProviderSessionError::Closed`] or
-    /// [`ProviderSessionError::BeingDeleted`] for an ended session,
-    /// [`ProviderSessionError::UnclosedFork`] while an unrecorded fork of it left running does not
-    /// close, [`ProviderSessionError::NoConversation`] for one with none to resume, the driver
-    /// never called, [`ProviderSessionError::ResumeRefused`] for a resume the provider refused,
-    /// [`ProviderSessionError::ResumedRuns`] for runs the resume named that were not settled, and
-    /// as the composition, the driver or the binding's record fails. A resume whose provider no
-    /// driver answers, or is not installed, posts the `providerMissing` notice first. Waits first,
-    /// as an opening does, until no sign-in or reset holds the leg's account.
+    /// Resumes the lead once after daemon startup and settles the runs the provider names.
+    /// An open session needs no work, and a failed resume or settlement reaches recovery.
     pub async fn resume_after_restart(
         &self,
         session_id: SessionId,
     ) -> Result<ResumedSession, ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Resume, None)
-            .await
+        self.relaunch_stored_leg(session_id, Relaunch::Resume).await
     }
 
-    /// Continues `session_id`'s lead with the answers the person gave while the daemon's restart
-    /// held it and the words of each paused run `continued_words` carries, once none is still owed.
-    /// Fails for an ended session, one with no conversation, the provider's refusal (its answers
-    /// owed to the next resume) and as the composition, the driver or the binding's record fails.
-    /// Waits first, as an opening does, until no sign-in or reset holds the leg's account.
+    /// Continues the lead with its held answers and the words of the runs the person continued.
+    /// A refusal leaves the answers for the next resume.
     pub(crate) async fn resume_after_answer(
         &self,
         session_id: SessionId,
         continued_words: &ContinuedWords<'_>,
     ) -> Result<(), ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Continue, Some(continued_words))
+        self.relaunch_stored_leg(session_id, Relaunch::Continue(continued_words))
             .await?;
         Ok(())
+    }
+
+    // A hand-over can have an open destination before it commits. Never wake that process
+    // with the old lead's settings or start another process over it.
+    async fn read_start_source(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(SessionLead, RuntimeBinding), ProviderSessionError> {
+        let (lead, leg) = self
+            .read_resume_source(session_id, None)
+            .await?
+            .ok_or(ProviderSessionError::NoConversation { session_id })?;
+        if self
+            .lock_opened()
+            .get(&session_id)
+            .is_some_and(|opened| opened.provider != leg.provider_name)
+        {
+            return Err(DriverError::SessionTurnInFlight { session_id }.into());
+        }
+        Ok((lead, leg))
     }
 
     // A stored leg can move to another account during sign-in. Only relaunch the leg whose
@@ -259,14 +251,11 @@ impl ProviderSessions {
     async fn relaunch_stored_leg(
         &self,
         session_id: SessionId,
-        relaunch: Relaunch,
-        continued_words: Option<&ContinuedWords<'_>>,
+        relaunch: Relaunch<'_>,
     ) -> Result<ResumedSession, ProviderSessionError> {
         let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
-            let hold = self.deps.transition_lock.acquire(session_id).await;
-            self.refuse_ended(session_id).await?;
-            self.refuse_stopping(session_id)?;
+            let hold = self.hold_start(session_id).await?;
             // A restart or a continue must reach the driver even if this daemon opened it.
             if matches!(relaunch, Relaunch::Resume) {
                 self.close_held_fork(session_id).await?;
@@ -274,20 +263,7 @@ impl ProviderSessions {
                     return Ok(ResumedSession::default());
                 }
             }
-            let leg = match relaunch {
-                Relaunch::Restart => self.read_wake_leg(session_id).await?,
-                Relaunch::Resume | Relaunch::Continue => {
-                    read_session_leg(&self.deps.pool, session_id).await?
-                }
-            };
-            let Some(leg) = leg else {
-                let failed = ProviderSessionError::NoConversation { session_id };
-                return Err(if matches!(relaunch, Relaunch::Continue) {
-                    self.answer_failed_continue(session_id, failed).await
-                } else {
-                    failed
-                });
-            };
+            let (lead, leg) = self.read_start_source(session_id).await?;
             let account = &leg.spawn_config.provider_account_id;
             if account_hold
                 .as_ref()
@@ -315,61 +291,24 @@ impl ProviderSessions {
                     .answer_failed_start(session_id, &leg.provider_name, refusal.into())
                     .await);
             }
-            let started = self
-                .relaunch(session_id, leg, relaunch, continued_words, None)
-                .await;
-            return match started {
-                Ok((opened, resumed)) => {
-                    if let Some(opened) = opened {
-                        self.record_opened(session_id, opened);
-                    }
-                    Ok(resumed)
-                }
-                Err(failed) if matches!(relaunch, Relaunch::Continue) => {
+            return match self.relaunch(session_id, leg, relaunch, lead).await {
+                Err(failed) if matches!(relaunch, Relaunch::Continue(_)) => {
                     Err(self.answer_failed_continue(session_id, failed).await)
                 }
-                Err(failed) => Err(failed),
+                result => result,
             };
         }
     }
 
-    // The session's conversation is resumed in a fresh process from its stored `leg` and recorded
-    // as its opening, unless the provider deferred it; answers what the resume brought back.
-    pub(super) async fn resume_leg(
+    /// Resumes under the caller's session and account holds. Records the opening only once
+    /// the provider has taken the conversation and its runs have settled.
+    pub(super) async fn relaunch(
         &self,
         session_id: SessionId,
         leg: RuntimeBinding,
-        lead: Option<SessionLead>,
+        relaunch: Relaunch<'_>,
+        lead: SessionLead,
     ) -> Result<ResumedSession, ProviderSessionError> {
-        let (opened, resumed) = self
-            .relaunch(session_id, leg, Relaunch::Resume, None, lead)
-            .await?;
-        if let Some(opened) = opened {
-            self.record_opened(session_id, opened);
-        }
-        Ok(resumed)
-    }
-
-    // Brings `leg`'s conversation back in a fresh process through `relaunch`, under a binding
-    // minted here whose cursor carries on where the leg's stands, opened before the driver runs,
-    // since the provider delivers under it at once, and recorded once the driver answers and the
-    // runs the resume named are settled as it answered for them; a process whose runs or record
-    // fail is closed. A process already up that answers on its own binding records nothing, and
-    // stays up when its runs fail; a deferred resume started none and records nothing. The held
-    // lead's continue is claimed before the driver runs and given back when it fails, defers or
-    // does not run the lead on; one the provider carried stays claimed whatever fails after, since
-    // the lead has its answers, and the kept messages of each run whose words it carried are
-    // delivered before the runs are taken. Only a relaunch given `continued_words` carries a
-    // continued run. A `Continue` with none to carry calls no driver. Answers the opening, `None`
-    // for a deferred resume or a continue not run, beside what the resume brought back.
-    async fn relaunch(
-        &self,
-        session_id: SessionId,
-        leg: RuntimeBinding,
-        relaunch: Relaunch,
-        continued_words: Option<&ContinuedWords<'_>>,
-        lead: Option<SessionLead>,
-    ) -> Result<(Option<OpenedSession>, ResumedSession), ProviderSessionError> {
         let minted_id = mint_runtime_binding_id();
         let ComposedResume {
             mut params,
@@ -387,6 +326,10 @@ impl ProviderSessions {
                     .await);
             }
         };
+        let continued_words = match relaunch {
+            Relaunch::Continue(words) => Some(words),
+            Relaunch::Resume | Relaunch::Restart => None,
+        };
         let ClaimedContinue {
             held_run_continue,
             claims,
@@ -400,8 +343,8 @@ impl ProviderSessions {
                 continued_words,
             )
             .await?;
-        if matches!(relaunch, Relaunch::Continue) && held_run_continue.is_none() {
-            return Ok((None, ResumedSession::default()));
+        if continued_words.is_some() && held_run_continue.is_none() {
+            return Ok(ResumedSession::default());
         }
         let continued_lead_id = held_run_continue
             .as_ref()
@@ -438,7 +381,7 @@ impl ProviderSessions {
             .map(|run| run.run_id)
             .collect();
         let answered = match relaunch {
-            Relaunch::Resume | Relaunch::Continue => driver.resume_session(params).await,
+            Relaunch::Resume | Relaunch::Continue(_) => driver.resume_session(params).await,
             Relaunch::Restart => driver.restart_session(params).await,
         };
         // A leg a failed follow left on a removed account has the follow asked again.
@@ -498,14 +441,11 @@ impl ProviderSessions {
                 // No process was started, so an untaken run has none to close.
                 self.take_resumed_runs(Arc::clone(&driver), session_id, runs, false)
                     .await?;
-                return Ok((
-                    None,
-                    ResumedSession {
-                        named_run_ids,
-                        is_binding_recorded: false,
-                        is_deferred: true,
-                    },
-                ));
+                return Ok(ResumedSession {
+                    named_run_ids,
+                    is_binding_recorded: false,
+                    is_deferred: true,
+                });
             }
         };
         // A continue reached its lead only where the provider runs the lead's turn on; one it did
@@ -617,18 +557,19 @@ impl ProviderSessions {
             self.deps.binding_cursors.forget_binding(&minted_id);
             taken.map_err(after_carried)?;
         }
-        Ok((
-            Some(OpenedSession {
+        self.record_opened(
+            session_id,
+            OpenedSession {
                 provider: leg.provider_name,
                 execution_posture,
                 git_folder,
-            }),
-            ResumedSession {
-                named_run_ids,
-                is_binding_recorded,
-                is_deferred: false,
             },
-        ))
+        );
+        Ok(ResumedSession {
+            named_run_ids,
+            is_binding_recorded,
+            is_deferred: false,
+        })
     }
 
     // Hands `driver` the helpers of `session_id` whose runs `live_helper_runs` names, with their
@@ -710,24 +651,6 @@ impl ProviderSessions {
             .map_err(|cause| ProviderSessionError::ResumedRuns { session_id, cause })
     }
 
-    // A live driver's wake starts on its process's account. A cold wake resumes the lead's
-    // own conversation on the provider it is bound to now.
-    async fn read_wake_leg(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<RuntimeBinding>, ProviderSessionError> {
-        Ok(if self.is_opened(session_id) {
-            read_session_leg(&self.deps.pool, session_id).await?
-        } else {
-            read_lead_leg(
-                &self.deps.pool,
-                self.deps.read_damaged_from_sequence.as_ref(),
-                session_id,
-            )
-            .await?
-        })
-    }
-
     // Take the account and any start turn before the transition lock. If a move changed the
     // account meanwhile, give both back before waiting on the new one.
     async fn wake(
@@ -736,7 +659,7 @@ impl ProviderSessions {
         start_turn: Option<&dyn SessionStartTurn>,
     ) -> Result<SessionSleepState, ProviderSessionError> {
         let hold_account = || async {
-            let Some(leg) = self.read_wake_leg(session_id).await? else {
+            let Some((_, leg)) = self.read_resume_source(session_id, None).await? else {
                 return Ok(None);
             };
             self.hold_start_account_free(
@@ -761,33 +684,24 @@ impl ProviderSessions {
                     account_free
                 }
             };
-            let _hold = self.deps.transition_lock.acquire(session_id).await;
-            self.refuse_ended(session_id).await?;
-            let leg = self.read_wake_leg(session_id).await?;
+            let _hold = self.hold_start(session_id).await?;
+            let (lead, leg) = self.read_start_source(session_id).await?;
             self.refuse_stopping(session_id)?;
-            let is_held = match (&account_hold, &leg) {
-                (None, None) => true,
-                (Some(held), Some(leg)) => {
-                    held.covers(&leg.provider_name, &leg.spawn_config.provider_account_id)
-                }
-                (None, Some(_)) | (Some(_), None) => false,
-            };
-            if !is_held {
+            if account_hold.as_ref().is_none_or(|held| {
+                !held.covers(&leg.provider_name, &leg.spawn_config.provider_account_id)
+            }) {
                 if let Some(turn) = start_turn {
                     turn.pass_on();
                 }
                 continue;
             }
-            let opened = self
-                .lock_opened()
-                .get(&session_id)
-                .map(|opened| opened.provider.clone());
-            if let Some(provider) = opened {
-                let driver = self.deps.providers.lookup(&provider)?;
+            if self.is_opened(session_id) {
+                let driver = self.deps.providers.lookup(&leg.provider_name)?;
                 return Ok(driver.wake_session(session_id).await?);
             }
-            let leg = leg.ok_or(ProviderSessionError::NoConversation { session_id })?;
-            let resumed = self.resume_leg(session_id, leg, None).await?;
+            let resumed = self
+                .relaunch(session_id, leg, Relaunch::Resume, lead)
+                .await?;
             return Ok(if resumed.is_deferred {
                 SessionSleepState::Asleep
             } else {

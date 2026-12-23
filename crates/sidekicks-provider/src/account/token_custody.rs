@@ -1,17 +1,7 @@
-//! The custody of pasted tokens and API keys: each one sealed as its own keychain item under its
-//! account's id, never in the account's credential home, and admitted only once the provider's own
-//! status read accepts it.
-//!
-//! The registry row and the sealed item commit separately, so their order is what keeps a crash
-//! harmless:
-//! - A registration seals the token, runs the status read, then writes the row; a crash strands an
-//!   item no row names, and a refused read or a row not written destroys the item.
-//! - A re-supply runs the status read first, since the account's one item still holds the token in
-//!   use, then seals the new token over it, which destroys the prior one, then raises the
-//!   generation with the reading in one write, then hands the new token to the account's processes
-//!   running on the prior one.
-//! - The start's sweep destroys every item no registered row names, the items of rows whose
-//!   removal has begun among them, then deletes those rows.
+//! Each pasted token or API key is sealed in the keychain under its account id.
+//! Registration seals before checking the token. Startup sweeps items left without a registered
+//! account. Replacement checks the token first and restores the previous item on a failed write.
+//! Sign-out deletes the item and leaves the account available for a new credential.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -28,8 +18,10 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
+use crate::account::credential_home::make_missing_credential_home;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::registry::{
     AccountAdmission, HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
@@ -133,11 +125,11 @@ impl ProviderTokenCustody {
     ) -> Result<RegisteredAccount, TokenCustodyError> {
         let status_legs = self.status_legs(minted.provider())?;
         let account_id = minted.account_id();
-        self.keychain
-            .write_verified(account_id.as_str(), token)
-            .await
-            .map_err(TokenCustodyError::Sealing)?;
         let admitted = async {
+            self.keychain
+                .write_verified(account_id.as_str(), token)
+                .await
+                .map_err(TokenCustodyError::Sealing)?;
             let (health, observed_auth_mode) =
                 read_token_status(status_legs, account_id, folders, token).await?;
             let admission = AccountAdmission {
@@ -155,44 +147,62 @@ impl ProviderTokenCustody {
         admitted
     }
 
-    /// Replaces `account_id`'s sealed token with `token` once the status read in `folders`
-    /// accepts it, destroying the prior one, and raises the account's generation with that
-    /// reading; a token account whose sealed token was lost takes the new one. The new token is
-    /// then handed to the account's processes running on the prior one. Fails with
-    /// [`TokenCustodyError::NotTokenAccount`] for an account whose sign-in is no pasted token or
-    /// key, before any read, so a re-supply never turns a sign-in into a token under the services
-    /// that run on it; with [`TokenCustodyError::NotAccepted`]
-    /// when the provider reports no signed-in mode, leaving the prior token and the row as they
-    /// were; with [`TokenCustodyError::Sealing`] when the keychain refuses; when the account
-    /// is not registered or cannot be read or written; and with [`TokenCustodyError::Handing`]
-    /// when a running process could not be handed the new token, which stays sealed with the
-    /// generation raised, so a re-supply of it again hands it again.
+    /// Replaces a pasted credential under the same lock as sign-out and removal, restoring a
+    /// missing home first. A failed handoff leaves the accepted credential sealed for retry.
     pub async fn replace(
         &self,
-        account_id: ProviderAccountId,
-        folders: &ProviderAccountFolders,
+        hold: &KeyHold<'_, ProviderAccountId>,
         token: &SecretString,
     ) -> Result<RegisteredAccount, TokenCustodyError> {
-        let account = self.registry.read(account_id).await?;
+        let account = self.registry.read(hold.key().clone()).await?;
         if !account.has_pasted_credential() {
             return Err(TokenCustodyError::NotTokenAccount);
         }
         let status_legs = self.status_legs(&account.provider)?;
+        let folders = make_missing_credential_home(&self.registry, &account, hold).await?;
         let (health, observed_auth_mode) =
-            read_token_status(status_legs, &account.account_id, folders, token).await?;
-        self.keychain
-            .write_verified(account.account_id.as_str(), token)
+            read_token_status(status_legs, &account.account_id, &folders, token).await?;
+        let account_id = &account.account_id;
+        let previous = read_sealed_token(self.keychain.as_ref(), account_id)
             .await
             .map_err(TokenCustodyError::Sealing)?;
-        let replaced = self
-            .registry
-            .record_token_replacement(account.account_id, &health, observed_auth_mode)
-            .await?;
+        let committed = async {
+            self.keychain
+                .write_verified(account_id.as_str(), token)
+                .await
+                .map_err(TokenCustodyError::Sealing)?;
+            self.registry
+                .record_token_replacement(account_id, &health, observed_auth_mode)
+                .await
+                .map_err(TokenCustodyError::Registry)
+        }
+        .await;
+        if let Err(failure) = committed {
+            // Verification can fail after a write. Restore the item under the same account
+            // lock, including the absence of an item after an explicit sign-out.
+            let restored = match previous {
+                Some(previous) => {
+                    self.keychain
+                        .write_verified(account_id.as_str(), &previous)
+                        .await
+                }
+                None => self.keychain.remove(account_id.as_str()).await.map(drop),
+            };
+            if let Err(refusal) = restored {
+                tracing::warn!(
+                    error = &failure as &(dyn Error + 'static),
+                    "the credential replacement failed and the keychain refused to undo it"
+                );
+                return Err(TokenCustodyError::Sealing(refusal));
+            }
+            return Err(failure);
+        }
+        drop(previous);
         status_legs
-            .hand_resupplied_token(&replaced.account_id, folders, token)
+            .hand_resupplied_token(account_id, &folders, token)
             .await
             .map_err(TokenCustodyError::Handing)?;
-        Ok(replaced)
+        Ok(self.registry.read(account.account_id).await?)
     }
 
     /// The token sealed for `account_id`, which only the provider's own child is handed. Fails
@@ -208,9 +218,8 @@ impl ProviderTokenCustody {
             .ok_or(TokenCustodyError::NotSealed)
     }
 
-    /// Destroys the token sealed for `account_id`, whose removal has begun; an account with none
-    /// sealed is left as it is. Fails with [`TokenCustodyError::Destroying`] when the keychain
-    /// refuses, the item kept for the start's sweep.
+    /// Deletes a pasted credential for sign-out or removal. An absent item is already gone,
+    /// and a keychain refusal is reported as [`TokenCustodyError::Destroying`].
     pub async fn destroy_token(
         &self,
         account_id: &ProviderAccountId,

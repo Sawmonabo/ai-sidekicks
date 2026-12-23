@@ -290,7 +290,7 @@ impl CodexFasterModelRetries {
                     effort: None,
                     output_speed: None,
                     output_speed_for_turn: input.output_speed_for_turn,
-                    output_schema: None,
+                    output_schema: self.dependencies.run_routes.output_schema_of(params.run_id),
                     level: None,
                 },
                 Some(Arc::clone(&in_flight.is_canceled)),
