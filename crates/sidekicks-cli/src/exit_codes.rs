@@ -10,11 +10,15 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use sidekicks_client::error::ClientError;
+use sidekicks_contracts::account::sign_in::{
+    ACCOUNT_SIGN_IN_EXPIRED, ACCOUNT_SIGN_IN_UNFINISHED, AccountSignInFailureReason,
+};
 use sidekicks_contracts::daemon::backup::BackupManifestError;
 use sidekicks_contracts::daemon::data::write_data_folder_held;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
+use sidekicks_contracts::wire::text::TextError;
 use sidekicks_platforms::{ChildExit, ServiceRegistrationError, read_child_exit};
 use strum::VariantArray as _;
 
@@ -75,6 +79,27 @@ pub(crate) struct UnmappedExitCodeError {
 /// cause, and its text is the line `error:` prints.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommandFailure {
+    /// The service reported a failed sign-in attempt.
+    #[error("{ACCOUNT_SIGN_IN_UNFINISHED}\n{}", reason.message())]
+    SignInFailed {
+        /// Why sign-in failed.
+        reason: AccountSignInFailureReason,
+    },
+    /// The service closed the sign-in page before the person finished.
+    #[error("{}", ACCOUNT_SIGN_IN_EXPIRED)]
+    SignInExpired,
+    /// Input ended before a required sign-in answer was given.
+    #[error("No {0} was entered")]
+    SignInInputMissing(&'static str),
+    /// A relay address or pasted code cannot be sent. Never include the entered value.
+    #[error("The {field} is invalid")]
+    SignInInputInvalid {
+        /// Which prompt the person answered.
+        field: &'static str,
+        /// The wire rule that refused the answer.
+        #[source]
+        source: TextError,
+    },
     /// The command needs a yes, and neither a terminal to ask at nor `--yes` gives one.
     #[error("no terminal is here to confirm the command: run it again with --yes")]
     ConfirmationUnavailable,
@@ -313,6 +338,16 @@ impl CommandFailure {
     /// The exit code the failure ends the run with.
     const fn exit_code(&self) -> ExitCode {
         match self {
+            Self::SignInFailed { reason } => match reason {
+                AccountSignInFailureReason::RelayUnreachable
+                | AccountSignInFailureReason::CredentialStoreUnavailable => ExitCode::Unavailable,
+                AccountSignInFailureReason::Declined
+                | AccountSignInFailureReason::Refused
+                | AccountSignInFailureReason::PasskeyNotVerified
+                | AccountSignInFailureReason::MachineKeyChanged => ExitCode::NoPermission,
+            },
+            Self::SignInExpired => ExitCode::TemporaryFailure,
+            Self::SignInInputInvalid { .. } => ExitCode::DataError,
             Self::StartTimedOut { .. }
             | Self::DaemonExited { .. }
             | Self::InstalledNotAnswering { .. }
@@ -332,7 +367,7 @@ impl CommandFailure {
             | Self::SystemServiceRunsOtherProgram
             | Self::HomeUnreadable => ExitCode::Configuration,
             Self::RegistrationRefused(_) => ExitCode::Software,
-            Self::BackupUnreadable { .. } => ExitCode::NoInput,
+            Self::BackupUnreadable { .. } | Self::SignInInputMissing(_) => ExitCode::NoInput,
             Self::LoggedOutServiceRefused { cause, .. } => cause.exit_code(),
             Self::SystemServiceNeedsRoot
             | Self::SystemServiceStartNeedsRoot

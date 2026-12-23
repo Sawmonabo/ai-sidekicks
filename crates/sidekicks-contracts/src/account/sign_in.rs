@@ -215,6 +215,20 @@ pub enum AccountSignInFailureReason {
     MachineKeyChanged,
 }
 
+impl AccountSignInFailureReason {
+    /// The explanation shown for this failure in the app, browser and command line.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Declined => ACCOUNT_SIGN_IN_DECLINED,
+            Self::RelayUnreachable => ACCOUNT_RELAY_UNREACHABLE,
+            Self::Refused => ACCOUNT_SIGN_IN_REFUSED,
+            Self::CredentialStoreUnavailable => ACCOUNT_CREDENTIAL_STORE_UNAVAILABLE,
+            Self::PasskeyNotVerified => ACCOUNT_PASSKEY_NOT_VERIFIED,
+            Self::MachineKeyChanged => ACCOUNT_MACHINE_KEY_CHANGED,
+        }
+    }
+}
+
 /// How the last attempt ended, while signed out: it failed for a reason, or it expired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -253,8 +267,8 @@ macro_rules! sign_in_state {
         pub enum $name {$(
             $(#[doc = $arm_doc])+
             $arm {
-                /// The relay's `https` origin the service holds, which the window admits as the
-                /// relay's; `null` while none is set.
+                /// The HTTPS origin for this attempt or the saved origin, null when neither exists.
+                /// The service saves a proposed origin only after the first successful sign-in.
                 #[serde(deserialize_with = "crate::wire::nullable")]
                 #[schemars(with = "crate::wire::NullableSchema<SiteOrigin>")]
                 relay_origin: Option<SiteOrigin>,

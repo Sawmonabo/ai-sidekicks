@@ -22,6 +22,7 @@ use sidekicks_platforms::end_as_ctrl_c;
 use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
+use crate::commands::account::{AccountCommand, run_account_command};
 use crate::commands::crash::{CrashCommand, run_crash_command};
 use crate::commands::daemon::{
     DaemonCommand, ServiceManager, ServiceRegistrationCommand, run_daemon_command,
@@ -51,6 +52,9 @@ pub(crate) struct Cli {
 /// The program's commands.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Sign in to the hosted account, show it or sign out.
+    #[command(subcommand)]
+    Account(AccountCommand),
     /// Read the crash reports this computer keeps.
     #[command(subcommand)]
     Crash(CrashCommand),
@@ -154,6 +158,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
             .into());
     }
     match command {
+        Command::Account(command) => run_account_command(&command, context),
         Command::Crash(command) => run_crash_command(&command, context),
         Command::Daemon(command) => run_daemon_command(&command, context),
         Command::Data(command) => run_data_command(&command, context),

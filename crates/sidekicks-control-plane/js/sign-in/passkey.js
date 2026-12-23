@@ -61,28 +61,42 @@ if (request) {
   });
 
   async function post(path, body) {
-    const response = await fetch(path, {
-      method: "POST",
-      mode: "same-origin",
-      credentials: "omit",
-      redirect: "manual",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Sidekicks-Sign-In-Action": request.dataset.action,
-      },
-      body: JSON.stringify({ requestUri, ...body }),
-    });
-    if (body.decline && response.type === "opaqueredirect") {
-      // A fetch must never follow the redirect to loopback. Navigate the tab instead.
-      location.assign(request.dataset.decline);
-      return;
+    let response;
+    let result;
+    try {
+      response = await fetch(path, {
+        method: "POST",
+        mode: "same-origin",
+        credentials: "omit",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidekicks-Sign-In-Action": request.dataset.action,
+        },
+        body: JSON.stringify({ requestUri, ...body }),
+      });
+      if (body.decline && response.type === "opaqueredirect") {
+        // A fetch must never follow the redirect to loopback. Navigate the tab instead.
+        location.assign(request.dataset.decline);
+        return;
+      }
+      result = await response.json();
+    } catch (error) {
+      const detail = response ? request.dataset.refused : request.dataset.unreachable;
+      message.textContent = detail + " · Try again";
+      throw error;
     }
-    const result = await response.json();
     if (!response.ok) {
       if (result.code === "account.signIn.requestExpired") {
         location.reload();
       } else if (response.status === 429) {
         message.textContent = "Too many requests · Try again later";
+      } else {
+        const detail =
+          result.code === "account.passkey.verificationFailed"
+            ? request.dataset.passkeyFailure
+            : request.dataset.refused;
+        message.textContent = detail + " · Try again";
       }
       throw new Error(result.code);
     }
@@ -141,7 +155,7 @@ if (request) {
       if (!message.textContent) {
         message.textContent = decline
           ? "Couldn’t decline · Try again"
-          : "The passkey could not be checked · Try again";
+          : request.dataset.passkeyFailure + " · Try again";
       }
     }
   }

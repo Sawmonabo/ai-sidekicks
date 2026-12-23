@@ -22,9 +22,9 @@ use sidekicks_contracts::daemon::recovery::{
 };
 use sidekicks_contracts::daemon::service_status::ServiceStatusFile;
 use sidekicks_contracts::daemon::status::{
-    self, DaemonMachineKey, DaemonProcessState, DaemonRelayDevice, DaemonRelayStatus,
-    DaemonSecretsFile, DaemonSecretsFileUnopened, DaemonStatusRead, DaemonStatusReadResponse,
-    DaemonWslDistribution, DaemonWslDistributionStatus,
+    self, DaemonHostedAccount, DaemonMachineKey, DaemonProcessState, DaemonRelayDevice,
+    DaemonRelayStatus, DaemonSecretsFile, DaemonSecretsFileUnopened, DaemonStatusRead,
+    DaemonStatusReadResponse, DaemonWslDistribution, DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method::Method;
@@ -34,6 +34,7 @@ use sidekicks_platforms::{DaemonInstance, service_registration};
 use tokio_util::sync::CancellationToken;
 
 use crate::command_context::CommandContext;
+use crate::commands::account::describe_sign_out;
 use crate::commands::daemon::registration::{LoginStart, read_login_start};
 use crate::commands::daemon::service_status::{
     StopRecordReader, describe_cannot_start, describe_failed_stop, read_status_file,
@@ -325,6 +326,9 @@ fn report_not_answering<Output: Write, ErrorOutput: Write>(
 /// line between blocks.
 fn describe_status(response: &DaemonStatusReadResponse, clock: &LocalClock) -> String {
     let mut blocks = vec![describe_service(response, clock)];
+    if let DaemonHostedAccount::SignedOut { cause: Some(cause) } = &response.hosted_account {
+        blocks.push(vec![describe_sign_out(*cause)]);
+    }
     if let Some(relay) = &response.relay
         && let Some(block) = describe_relay(relay)
     {

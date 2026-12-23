@@ -13,7 +13,6 @@ use p256::elliptic_curve::subtle::ConstantTimeEq as _;
 use serde::Deserialize;
 use sidekicks_contracts::account::oauth::{OAuth32ByteValue, OAuthClientId, OAuthRequestUri};
 use sidekicks_contracts::account::sign_in::{
-    ACCOUNT_CREDENTIAL_STORE_UNAVAILABLE, ACCOUNT_MACHINE_KEY_CHANGED,
     ACCOUNT_PASSKEY_NOT_VERIFIED, ACCOUNT_RELAY_UNREACHABLE, ACCOUNT_SIGN_IN_REFUSED,
     ACCOUNT_SIGN_IN_UNFINISHED, AccountSignInFailureReason, AccountSignInSource,
 };
@@ -59,6 +58,7 @@ struct CodeRecord {
     state: String,
     code_expires_at: i64,
     issued_family_id: Option<String>,
+    family_live: i64,
     redirect_uri: String,
 }
 
@@ -126,11 +126,14 @@ pub(crate) async fn show_request<S: SharedAccountStore, V, L>(
         register = route_path::<WebAuthnRegistrationOptionsIssue>(),
         authenticate = route_path::<WebAuthnAuthenticationOptionsIssue>(),
         code_page = SIGNED_IN_CODE_PATH,
+        unreachable = encode_double_quoted_attribute(ACCOUNT_RELAY_UNREACHABLE),
+        refused = encode_double_quoted_attribute(ACCOUNT_SIGN_IN_REFUSED),
+        passkey_failure = encode_double_quoted_attribute(ACCOUNT_PASSKEY_NOT_VERIFIED),
     );
     Ok(render(&content))
 }
 
-/// Shows the code until the server's original deadline. A used code ends on the success page.
+/// Shows the code until the server's original deadline. Only a live sign-in shows success.
 pub(crate) async fn show_code<S: SharedAccountStore, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
@@ -156,7 +159,8 @@ pub(crate) async fn show_code<S: SharedAccountStore, V, L>(
         .run_step(move |store| {
             store.query::<CodeRecord>(
                 "SELECT machine_name, started_from, state, code_expires_at, issued_family_id, \
-                 redirect_uri FROM authorization_requests WHERE authorization_code = ?1",
+                 EXISTS (SELECT 1 FROM refresh_token_families WHERE family_id = issued_family_id) \
+                 AS family_live, redirect_uri FROM authorization_requests WHERE authorization_code = ?1",
                 &[parameter],
             )
         })
@@ -171,7 +175,12 @@ pub(crate) async fn show_code<S: SharedAccountStore, V, L>(
         return Ok(expired());
     }
     if row.issued_family_id.is_some() {
-        return Ok(signed_in());
+        // Cancellation or a failed local check can revoke a family after the code was spent.
+        return Ok(if row.family_live != 0 {
+            signed_in()
+        } else {
+            expired()
+        });
     }
     let now = (routes.clock)().map_err(|error| {
         ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
@@ -253,18 +262,12 @@ fn expired() -> Response {
 }
 
 fn failed(reason: Option<AccountSignInFailureReason>) -> Response {
-    let line = match reason {
-        Some(AccountSignInFailureReason::Declined) => {
-            return render("<h1>Sign-in declined</h1><p>Nothing was changed on this computer</p>");
-        }
-        Some(AccountSignInFailureReason::RelayUnreachable) => ACCOUNT_RELAY_UNREACHABLE,
-        Some(AccountSignInFailureReason::Refused) | None => ACCOUNT_SIGN_IN_REFUSED,
-        Some(AccountSignInFailureReason::CredentialStoreUnavailable) => {
-            ACCOUNT_CREDENTIAL_STORE_UNAVAILABLE
-        }
-        Some(AccountSignInFailureReason::PasskeyNotVerified) => ACCOUNT_PASSKEY_NOT_VERIFIED,
-        Some(AccountSignInFailureReason::MachineKeyChanged) => ACCOUNT_MACHINE_KEY_CHANGED,
-    };
+    if reason == Some(AccountSignInFailureReason::Declined) {
+        return render("<h1>Sign-in declined</h1><p>Nothing was changed on this computer</p>");
+    }
+    let line = reason
+        .unwrap_or(AccountSignInFailureReason::Refused)
+        .message();
     render(&format!(
         "<h1>{ACCOUNT_SIGN_IN_UNFINISHED}</h1><p>{line} · Go back to {APP_DISPLAY_NAME} to try again</p>",
     ))

@@ -51,6 +51,21 @@ pub fn can_open_browser(environment: &[(String, String)]) -> bool {
     !is_ssh_login(environment) && can_reach_display(environment)
 }
 
+/// Checks this terminal's own environment and display before starting a browser sign-in.
+/// Like [`can_open_browser`], this can block on the system's answer.
+pub fn can_open_browser_here() -> bool {
+    let names = SSH_LOGIN_VARIABLES.into_iter();
+    #[cfg(target_os = "linux")]
+    let names = names.chain(crate::linux::address_opening::DISPLAY_VARIABLES);
+    let environment = names
+        .filter_map(|name| {
+            std::env::var_os(name)
+                .map(|value| (name.to_owned(), value.to_string_lossy().into_owned()))
+        })
+        .collect::<Vec<_>>();
+    can_open_browser(&environment)
+}
+
 // Whether `environment` is an SSH login's, by any of its variables set.
 fn is_ssh_login(environment: &[(String, String)]) -> bool {
     environment

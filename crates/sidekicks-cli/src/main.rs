@@ -19,6 +19,7 @@ mod confirmation;
 mod connected_command;
 mod daemon_program;
 mod exit_codes;
+mod input;
 mod local;
 mod program;
 
@@ -33,16 +34,7 @@ fn main() -> std::process::ExitCode {
     };
     let arguments: Vec<_> = std::env::args_os().collect();
     let ending = match wsl::run_host_daemon_command(arguments.get(1..).unwrap_or_default()) {
-        Ok(Some(status)) => {
-            return status
-                .code()
-                .and_then(|code| u8::try_from(code).ok())
-                .map_or(
-                    std::process::ExitCode::FAILURE,
-                    std::process::ExitCode::from,
-                );
-        }
-        Ok(None) => program::run_program(arguments, &mut context),
+        Ok(()) => program::run_program(arguments, &mut context),
         Err(failure) => program::report_failure(&failure.into(), &mut context),
     };
     program::end_process(ending, &mut context).into()

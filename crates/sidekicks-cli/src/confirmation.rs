@@ -4,15 +4,13 @@
 //! command is refused as a usage error, so a script never hangs on a question no one sees.
 
 use std::io::{self, BufRead, IsTerminal as _, Write};
-use std::thread;
 
-use anyhow::Context as _;
 use clap::Args;
 use sidekicks_client::error::ClientError;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::exit_codes::CommandFailure;
+use crate::input::read_stdin;
 
 /// The `--yes` flag a confirmed command takes.
 #[derive(Debug, Args)]
@@ -41,14 +39,8 @@ pub(crate) async fn confirm(
     }
     write!(prompt, "{sentence} [y/N] ")?;
     prompt.flush()?;
-    let (answer_sender, answer) = oneshot::channel();
-    // A plain thread rather than the runtime's blocking pool, whose shutdown would wait on a read
-    // a Ctrl-C left behind.
-    thread::Builder::new()
-        .name("confirmation".to_owned())
-        .spawn(move || answer_sender.send(read_answer(io::stdin().lock())))?;
     tokio::select! {
-        answer = answer => Ok(answer.context("the confirmation ended with no answer")??),
+        answer = read_stdin(read_answer) => answer,
         () = cancel.cancelled() => Err(ClientError::Canceled.into()),
     }
 }

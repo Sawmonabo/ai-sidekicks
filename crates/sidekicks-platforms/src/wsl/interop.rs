@@ -57,31 +57,46 @@ fn start_in_distribution() -> io::Result<()> {
     Ok(())
 }
 
-/// Runs the host CLI for a daemon command issued through the installed Linux runtime. The
-/// scheduler's password prompt inherits the terminal directly. Native and isolated runs pass
-/// through unchanged, including Linux installations that happen to run inside WSL.
-pub fn run_host_daemon_command(
-    arguments: &[std::ffi::OsString],
-) -> io::Result<Option<std::process::ExitStatus>> {
+/// Replaces an installed guest CLI with the Windows CLI for daemon and hosted account commands.
+/// Other commands continue here. Fails if the host cannot be reached or launched.
+pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if arguments.first().is_some_and(|arg| arg == "daemon")
-        && !arguments.iter().any(|arg| {
-            arg == crate::ISOLATED_HOME_OPTION
-                || arg
-                    .to_string_lossy()
-                    .starts_with(&format!("{}=", crate::ISOLATED_HOME_OPTION))
-        })
-        && std::env::var_os("WSL_DISTRO_NAME").is_some()
-        && super::guest::runtime_data(&std::env::current_exe()?).is_some()
+    if arguments.first().is_some_and(|arg| {
+        arg == "daemon"
+            || (arg == "account"
+                && arguments.len() > 1
+                && !arguments.iter().any(|arg| arg == "--help" || arg == "-h"))
+    }) && !arguments.iter().any(|arg| {
+        arg == crate::ISOLATED_HOME_OPTION
+            || arg
+                .to_string_lossy()
+                .starts_with(&format!("{}=", crate::ISOLATED_HOME_OPTION))
+    }) && std::env::var_os("WSL_DISTRO_NAME").is_some()
+        && let Some(home) =
+            super::guest::runtime_data(&std::env::current_exe()?).and_then(std::path::Path::parent)
     {
-        return std::process::Command::new(host_program()?)
-            .args(arguments)
-            .status()
-            .map(Some);
+        use std::os::unix::process::CommandExt as _;
+
+        if super::guest::is_isolated_home(home) {
+            return Err(io::Error::other(
+                "An isolated terminal cannot use the account's service.",
+            ));
+        }
+        let mut command = std::process::Command::new(host_program()?);
+        command.args(arguments);
+        // Windows may have a desktop even when this terminal belongs to an SSH session.
+        if matches!(arguments, [group, verb, ..] if group == "account" && verb == "login")
+            && !arguments.iter().any(|arg| arg == "--no-browser")
+            && !crate::can_open_browser_here()
+        {
+            command.arg("--no-browser");
+        }
+        // Keep the interop program's own terminal, signal handling and exit status.
+        return Err(command.exec());
     }
     #[cfg(not(target_os = "linux"))]
     let _arguments = arguments;
-    Ok(None)
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

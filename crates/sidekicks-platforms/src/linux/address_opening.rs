@@ -10,7 +10,7 @@ use crate::address_opening::no_handler_error;
 use crate::linux::{KERNEL_RELEASE_PATH, is_wsl_kernel};
 
 /// The variables a graphical session names its display in.
-const DISPLAY_VARIABLES: [&str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "MIR_SOCKET"];
+pub(crate) const DISPLAY_VARIABLES: [&str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "MIR_SOCKET"];
 
 /// The entry WSL registers to run Windows programs from a distribution; its first line says
 /// whether that interop is on.
