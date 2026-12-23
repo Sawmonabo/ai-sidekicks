@@ -4,29 +4,40 @@
   font-weight: 500;
 }
 
-.meridian-provider-command__version {
-  text-transform: none;
-  letter-spacing: normal;
-  font-size: var(--meridian-text-sm);
-}
-
 .meridian-provider-command__place,
-.meridian-provider-command__setting {
+.meridian-provider-command__setting,
+.meridian-provider-command__field {
   display: flex;
   flex-direction: column;
-  align-items: stretch;
   gap: var(--meridian-space-2);
   min-width: 0;
 }
 
 .meridian-provider-command__setting,
-.meridian-provider-command > h4:not(:first-of-type) {
+.meridian-provider-command h4:not(:first-of-type) {
   border-block-start: 1px solid var(--meridian-edge);
   padding-block-start: var(--meridian-space-3);
 }
 
+.meridian-provider-command__setting[data-inline] {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: var(--meridian-space-4);
+}
+
+.meridian-provider-command__setting[data-inline] > :first-child {
+  flex: 1 1 28ch;
+}
+
+.meridian-provider-command__setting[data-inline] .meridian-provider-command__field {
+  max-inline-size: min(100%, 28ch);
+}
+
 .meridian-provider-command__controls,
 .meridian-provider-command__switch {
+  --meridian-clickable-word-color: var(--meridian-accent-text);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -47,8 +58,8 @@
   min-width: 0;
 }
 
-.meridian-provider-command__setting :is(select, input[type="text"]) {
-  align-self: start;
+.meridian-provider-command__field :is(select, input[type="text"]) {
+  align-self: end;
   max-inline-size: 100%;
   box-sizing: border-box;
 }
@@ -57,4 +68,10 @@
   margin: var(--meridian-space-1) 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+@container provider (max-width: 26rem) {
+  .meridian-provider-command {
+    --meridian-settings-row-wrap: wrap;
+  }
 }

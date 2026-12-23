@@ -22,27 +22,13 @@ import { useProviderName } from "#renderer/store/providers/hooks/useProviderName
 import { observationAgeInDays } from "../../quota-rows.js";
 import { hasPastedCredential } from "../../account-readout.js";
 
-/**
- * How old an observation has to be before the row says so.
- *
- * A presentation threshold only: the timestamp renders either way, and crossing this line
- * changes the chip's tone so a fortnight-old reading does not read as current.
- */
+// Older readings get a warning even if the last check succeeded.
 const STALE_OBSERVATION_DAYS = 14;
 
 const LOGIN_NOTICE_DAYS = 7;
 const LOGIN_WARNING_DAYS = 3;
 
-/**
- * One registry row: what the account is named by, the provider, how it is charged, whether it
- * is the default, and the health reading with the moment it was taken. Pressing it selects the
- * account, and the caller makes a press on an account the mark is not on do what `Set as default`
- * does.
- *
- * The health reading is a stored observation, not a claim of authentication, so the row says
- * what the last look found. An account never observed has `healthObservedAt: null`, which
- * renders as its own sentence.
- */
+/** Pressing an account selects it and moves the default. Its controls stay independent. */
 export function AccountRow(props: {
   readonly account: ListedProviderAccount;
   readonly selected: boolean;
@@ -69,11 +55,9 @@ export function AccountRow(props: {
     >
       <span className="meridian-accounts__identity">{account.label}</span>
       <span className="meridian-accounts__row-chips">
-        <Chip label={providerName} />
-        {/* The billing-mode label beside every money figure, so plan-included usage is never
-            presented as billed currency; it rides the row because quota figures are read from
-            here down. */}
-        <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
+        {account.billingMode !== "unknown" && (
+          <Chip label={BILLING_MODE_WORDS[account.billingMode]} />
+        )}
         {account.isDefault ? <Chip label="Default" tone="accent" glyph="check" /> : null}
         <Chip
           label={PROVIDER_READINESS_STATE_WORDS[account.healthState](providerName)}
@@ -82,10 +66,10 @@ export function AccountRow(props: {
       </span>
       <span className="meridian-accounts__row-observed">
         {account.healthObservedAt === null ? (
-          <span className="meridian-settings-page__aside">Last checked · Not known</span>
+          "Last check unknown"
         ) : (
           <>
-            <span className="meridian-settings-page__aside">Last checked </span>
+            Last checked{" "}
             <WireFigure
               value={formatRelativeTime(account.healthObservedAt, nowMilliseconds)}
               hoverLabel={formatZonedDateTime(account.healthObservedAt, clockLocale)}
@@ -94,14 +78,14 @@ export function AccountRow(props: {
         )}
         {!hasPastedCredential(account) && (
           <>
-            <span className="meridian-settings-page__aside">· last refreshed</span>
-            {account.lastRefreshObservedAt === null ? (
-              "Not known"
-            ) : (
-              <WireFigure
-                value={formatRelativeTime(account.lastRefreshObservedAt, nowMilliseconds)}
-                hoverLabel={formatZonedDateTime(account.lastRefreshObservedAt, clockLocale)}
-              />
+            {account.lastRefreshObservedAt !== null && (
+              <>
+                {" · Last refreshed "}
+                <WireFigure
+                  value={formatRelativeTime(account.lastRefreshObservedAt, nowMilliseconds)}
+                  hoverLabel={formatZonedDateTime(account.lastRefreshObservedAt, clockLocale)}
+                />
+              </>
             )}
             {account.healthState === "authenticated" && account.signInNeededAtEstimate !== null && (
               <LoginEstimate
@@ -133,20 +117,19 @@ function LoginEstimate({ expectedAt }: { readonly expectedAt: string }): ReactNo
   const days = Math.ceil((expected.epochMilliseconds - now) / MILLISECONDS_PER_DAY);
   return (
     <>
-      <span className="meridian-settings-page__aside">
-        {days > 0
-          ? "· sign-in expected to last until about"
-          : "· sign-in was expected to last until about"}
-      </span>
+      {days > 0 ? " · Sign-in expected until " : " · Sign-in was expected until "}
       <WireFigure
         value={formatDate(expectedAt, clockLocale, "monthDay")}
         hoverLabel={formatZonedDateTime(expectedAt, clockLocale)}
       />
       {days > 0 && days <= LOGIN_NOTICE_DAYS && (
-        <Chip
-          label={`Login expires in about ${formatWholeDuration(days, "day")}`}
-          tone={days <= LOGIN_WARNING_DAYS ? "attention" : "neutral"}
-        />
+        <>
+          {" "}
+          <Chip
+            label={`Login expires in about ${formatWholeDuration(days, "day")}`}
+            tone={days <= LOGIN_WARNING_DAYS ? "attention" : "neutral"}
+          />
+        </>
       )}
     </>
   );

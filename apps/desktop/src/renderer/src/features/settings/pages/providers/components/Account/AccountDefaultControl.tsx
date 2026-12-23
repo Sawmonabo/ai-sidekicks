@@ -5,11 +5,7 @@ import { readCarriedLoginRemedy } from "#renderer/services/provider-accounts/ref
 import { AccountPlaneRefusal } from "../AccountPlaneRefusal.js";
 import type { AccountDefaultMove } from "../../hooks/useAccountDefaultMove.js";
 
-/**
- * `Set as default` on an account the mark is not on, under the line saying how that provider's
- * sessions move, and the refusal in place where the move was refused. A refused move names the
- * account's own way back and moves nothing; the account the mark is on draws no control.
- */
+/** A refused move stays on the account whose default control was pressed. */
 export function AccountDefaultControl(props: {
   readonly account: ProviderAccount;
   readonly move: AccountDefaultMove;
@@ -24,16 +20,12 @@ export function AccountDefaultControl(props: {
     <div className="meridian-settings-page__state">
       <button
         type="button"
-        className="meridian-settings-page__action meridian-action-button"
+        className="meridian-clickable-word"
         disabled={isThisAccount && move.kind === "moving"}
         onClick={onSetAsDefault}
       >
         Set as default
       </button>
-      <p className="meridian-settings-page__aside">
-        New sessions use this account. Running ones switch at the next model request after pending
-        tool calls finish.
-      </p>
       {isThisAccount && move.kind === "refused" ? (
         // No live role: the refusal announces itself through the app's announcer.
         <div className="meridian-settings-page__state meridian-settings-page__state--failed">

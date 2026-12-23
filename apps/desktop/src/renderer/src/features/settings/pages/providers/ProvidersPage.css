@@ -1,101 +1,190 @@
-/* The Providers page's styles: a registry list, a quota table, and two cards.
- *
- * Page-local, since a shared settings sheet would carry every page's rules;
- * `ProvidersPage.tsx` imports it. Nothing outside `meridian-accounts__` appears, so no
- * rule outlives the body. Every color is a Meridian custom property and every space a step on
- * the scale. The two dimensions named outright are the quota bar's width, so a column of bars
- * shares one right edge, and the register form's label column, sized to its longest label so
- * the inputs line up.
- */
+/* Keep each provider's identity, account actions and settings together at every pane width. */
+.meridian-settings-provider {
+  container: provider / inline-size;
+  min-inline-size: 0;
+  padding-inline: var(--meridian-space-4);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface);
+  overflow-wrap: anywhere;
+}
 
-/* A provider link lands on this row, so it needs a box the scroller can measure. */
 .meridian-accounts__registration {
   display: flex;
   flex-wrap: wrap;
-  align-items: start;
+  align-items: center;
+  justify-content: flex-end;
   gap: var(--meridian-space-2);
+  padding-block: var(--meridian-space-4);
+}
+
+.meridian-settings-provider__identity {
+  flex: 1 1 18ch;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-settings-provider__title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  margin-block-end: var(--meridian-space-1);
+}
+
+.meridian-settings-provider__title h3 {
+  margin: 0;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-lg);
+  font-weight: 600;
+}
+
+.meridian-settings-provider__attention {
+  color: var(--meridian-amber-text);
+}
+
+.meridian-accounts__registration > :is(p, form, .meridian-accounts__signin) {
+  flex-basis: 100%;
   min-inline-size: 0;
 }
 
-.meridian-accounts__registration > :is(h4, p, form, .meridian-accounts__signin) {
-  flex-basis: 100%;
+.meridian-settings-provider__disclosure {
   min-inline-size: 0;
+}
+
+.meridian-settings-provider .meridian-settings-provider__disclosure {
+  border-block-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-settings-provider__summary {
+  --meridian-clickable-word-color: var(--meridian-accent-text);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-3);
+}
+
+.meridian-settings-provider__trigger {
+  display: flex;
+  flex: 1 1 max-content;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  min-inline-size: 0;
+  padding-block: var(--meridian-space-3);
+  font-size: var(--meridian-text-md);
+  font-weight: 500;
+  color: var(--meridian-text);
+  transition: color var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
+.meridian-settings-provider__trigger:hover {
+  color: var(--meridian-accent-text);
+}
+
+.meridian-settings-provider__chevron {
+  display: flex;
+  color: var(--meridian-text-muted);
+  transition: rotate var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
+.meridian-settings-provider__trigger[aria-expanded="true"] .meridian-settings-provider__chevron {
+  rotate: 90deg;
+}
+
+.meridian-settings-provider__hint {
+  margin-inline-start: auto;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+  font-weight: 400;
+}
+
+.meridian-settings-provider__panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-3);
+  padding-block: var(--meridian-space-1) var(--meridian-space-4);
+  overflow-wrap: anywhere;
+}
+
+.meridian-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  padding-block-end: var(--meridian-space-3);
 }
 
 .meridian-accounts__rows {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-2);
+  gap: var(--meridian-space-3);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.meridian-accounts__row {
+.meridian-accounts__item {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-1);
-  width: 100%;
-  padding: var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  padding-inline: var(--meridian-space-3);
   border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
+  background: var(--meridian-ground);
+}
+
+.meridian-accounts__renewal:empty {
+  display: none;
+}
+
+.meridian-accounts__renewal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-accounts__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  padding: var(--meridian-space-3) var(--meridian-space-3) var(--meridian-space-1);
+  margin-inline: calc(-1 * var(--meridian-space-3));
+  border: none;
+  border-radius: var(--meridian-radius-md);
+  background: transparent;
   color: var(--meridian-text);
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
 .meridian-accounts__row:hover {
-  background: var(--meridian-surface-raised);
+  background: var(--meridian-surface-sunken);
 }
 
-/* The selected row opens its credential details inline. */
 .meridian-accounts__row[aria-current="true"] {
-  border-color: var(--meridian-accent);
-  background: var(--meridian-surface-raised);
+  box-shadow: inset var(--meridian-leading-edge) 0 var(--meridian-accent);
 }
 
-/* Keep the provider's casing. */
 .meridian-accounts__identity {
-  margin: 0;
-  font-size: var(--meridian-text-md);
-  color: var(--meridian-text);
+  margin-inline-end: auto;
+  font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .meridian-accounts__row-chips {
   display: flex;
   flex-wrap: wrap;
   gap: var(--meridian-space-1);
+  min-inline-size: 0;
 }
 
 .meridian-accounts__row-observed {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--meridian-space-2);
+  flex-basis: 100%;
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
-}
-
-.meridian-accounts__readiness {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-  padding: var(--meridian-space-2) 0;
-  border-bottom: 1px solid var(--meridian-edge);
-}
-
-.meridian-accounts__readiness:last-child {
-  border-bottom: none;
-}
-
-.meridian-accounts__readiness-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--meridian-space-2);
 }
 
 .meridian-accounts__signin {
@@ -103,33 +192,55 @@
   flex-direction: column;
   align-items: flex-start;
   gap: var(--meridian-space-2);
-  margin-top: var(--meridian-space-3);
   padding: var(--meridian-space-3);
   border: 1px solid var(--meridian-accent);
   border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface-sunken);
+  background: var(--meridian-ground);
 }
 
-.meridian-accounts__controls {
+.meridian-accounts__signin input {
+  box-sizing: border-box;
+  max-inline-size: 100%;
+}
+
+.meridian-accounts__controls,
+.meridian-accounts__nested {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: var(--meridian-space-2);
-  margin-block: var(--meridian-space-2);
+  gap: var(--meridian-space-3);
+}
+
+.meridian-accounts__nested {
   padding-inline-start: var(--meridian-space-3);
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-accounts__controls > button,
+.meridian-settings-provider__panel > button {
+  align-self: flex-start;
+}
+
+.meridian-accounts__billing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-accounts__billing select {
+  max-inline-size: 100%;
 }
 
 .meridian-accounts__figures {
+  --meridian-clickable-word-color: var(--meridian-accent-text);
   display: flex;
   flex-wrap: wrap;
-  gap: var(--meridian-space-3);
-  margin-block: var(--meridian-space-2);
+  justify-content: space-between;
+  gap: var(--meridian-space-1) var(--meridian-space-3);
   font-variant-numeric: tabular-nums;
-}
-
-.meridian-accounts__quota caption {
-  text-align: start;
-  margin-block-start: var(--meridian-space-2);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-accounts__quota {
@@ -140,22 +251,30 @@
   font-size: var(--meridian-text-sm);
 }
 
-.meridian-accounts__quota th,
-.meridian-accounts__quota td {
-  padding: var(--meridian-space-2) var(--meridian-space-3);
-  border-bottom: 1px solid var(--meridian-edge);
-  text-align: left;
-  vertical-align: baseline;
-}
-
-.meridian-accounts__quota thead th {
-  border-bottom: 1px solid var(--meridian-edge-strong);
-  color: var(--meridian-text-muted);
+.meridian-accounts__quota caption {
+  text-align: start;
   font-weight: 500;
 }
 
-.meridian-accounts__quota tbody th {
+.meridian-accounts__quota th,
+.meridian-accounts__quota td {
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  text-align: start;
+  vertical-align: middle;
   font-weight: 400;
+}
+
+.meridian-accounts__quota tr > :first-child {
+  padding-inline-start: 0;
+}
+
+.meridian-accounts__quota tr > :last-child {
+  padding-inline-end: 0;
+}
+
+.meridian-accounts__quota thead th {
+  border-block-end: 1px solid var(--meridian-edge);
+  color: var(--meridian-text-muted);
 }
 
 .meridian-accounts__quota-bar {
@@ -164,11 +283,13 @@
   max-width: 100%;
   height: var(--meridian-space-2);
   margin-bottom: var(--meridian-space-1);
+  accent-color: var(--meridian-accent);
 }
 
 .meridian-accounts__register {
+  --meridian-settings-page-state-grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: minmax(0, 11rem) minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   align-items: baseline;
   gap: var(--meridian-space-2) var(--meridian-space-3);
 }
@@ -183,17 +304,27 @@
   grid-column: 1 / -1;
 }
 
-.meridian-accounts__register {
-  --meridian-settings-page-state-grid-column: 1 / -1;
-}
-
-.meridian-accounts__register-actions {
+.meridian-accounts__register-actions,
+.meridian-accounts__resupply-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--meridian-space-2);
   justify-self: start;
 }
 
-.meridian-accounts__resupply-actions {
-  display: flex;
-  gap: var(--meridian-space-2);
+@container provider (max-width: 34rem) {
+  .meridian-accounts__quota {
+    table-layout: fixed;
+  }
+
+  .meridian-accounts__quota :is(th, td) {
+    padding-inline: var(--meridian-space-1);
+  }
+}
+
+/* Keep both registration actions on the same line when the provider name needs its own. */
+@container provider (max-width: 26rem) {
+  .meridian-settings-provider__identity {
+    flex-basis: 100%;
+  }
 }

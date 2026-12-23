@@ -170,10 +170,10 @@ export function mountAccountsPage(options: {
   return { container };
 }
 
-/** Every `Sign in` control the readiness list is currently offering. */
+/** All available starts for a new or existing account. */
 export function startControls(container: HTMLElement): HTMLButtonElement[] {
   return [...container.querySelectorAll<HTMLButtonElement>("button")].filter(
-    (button) => button.textContent === "Sign in",
+    (button) => button.textContent === "Sign in" || button.textContent === "Add account",
   );
 }
 
@@ -181,7 +181,7 @@ export function startControls(container: HTMLElement): HTMLButtonElement[] {
 export function pressFirstStartControl(container: HTMLElement): void {
   const [control] = startControls(container);
   if (control === undefined) {
-    throw new Error("the readiness list offered no sign-in control to press");
+    throw new Error("the provider offered no sign-in control to press");
   }
   fireEvent.click(control);
 }

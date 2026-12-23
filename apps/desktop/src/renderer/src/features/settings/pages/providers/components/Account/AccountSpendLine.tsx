@@ -59,8 +59,9 @@ export function AccountSpendLine({
             aria-expanded={groupBy !== undefined}
             onClick={() => setGroupBy(groupBy === undefined ? "day" : undefined)}
           >
-            Today <TokenCount tokens={summary.todayTokens} /> tokens · this week{" "}
-            <TokenCount tokens={summary.thisWeekTokens} />
+            Today <TokenCount tokens={summary.todayTokens} /> tokens ·{" "}
+            {formatUsdMicros(summary.todayCostUsdMicros)} · This week{" "}
+            <TokenCount tokens={summary.thisWeekTokens} /> tokens
           </button>
         </div>
       )}

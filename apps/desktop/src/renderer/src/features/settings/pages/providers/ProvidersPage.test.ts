@@ -115,8 +115,9 @@ describe("ProvidersPage", () => {
       cancel: { status: "canceled" },
     });
     const { container } = mountAccountsPage({ registry: ACCOUNT_REGISTRY, operations });
+    const account = ACCOUNT_REGISTRY.accounts.find((entry) => entry.healthState === "homeMissing");
     await act(async () => {
-      pressFirstStartControl(container);
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
       await crossMacrotaskBoundary();
     });
     expect(container.textContent).toContain("Code expired · Sign in again");
@@ -132,6 +133,7 @@ describe("ProvidersPage", () => {
     // Both starts renew the same registered account.
     const [firstStart, secondStart] = operations.signIn.mock.calls.map(([request]) => request);
     expect(operations.signIn).toHaveBeenCalledTimes(2);
+    expect(firstStart).toStrictEqual({ accountId: account?.accountId });
     expect(secondStart).toStrictEqual(firstStart);
   });
 });

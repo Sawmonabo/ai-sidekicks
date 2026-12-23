@@ -37,11 +37,12 @@ export function SessionViews({
 }): React.JSX.Element {
   const { frameStore } = context;
   const isBehindList = useWindowStore(frameStore, isScreenBehindList);
+  const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const { views, focused } = useWindowStore(frameStore, (state) => state.layout);
   const announce = useAnnounce();
   const clock = useClock();
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>(undefined, {
-    isEnabled: views.length > 1,
+    isEnabled: views.length > 1 || isFrameFolded,
   });
   const reorder = useReorderDrag(
     "horizontal",

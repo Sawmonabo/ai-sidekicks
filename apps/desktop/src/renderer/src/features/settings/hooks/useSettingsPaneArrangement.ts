@@ -13,7 +13,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getWindow } from "@floating-ui/utils/dom";
 
-import { observeElementResize } from "#renderer/lib/element-resize.js";
+import { watchElementsResize } from "#renderer/lib/element-resize.js";
 
 /** How the two panes share the screen. */
 export type SettingsPaneArrangement = "side-by-side" | "one-at-a-time";
@@ -68,23 +68,21 @@ export function useSettingsPaneArrangement(
         setArrangement("one-at-a-time");
       }
     };
-    let measuredScreenWidth = screen.clientWidth;
-    const stopWatchingScreen = observeElementResize(screen, () => {
-      if (screen.clientWidth === measuredScreenWidth) {
-        return;
-      }
-      measuredScreenWidth = screen.clientWidth;
+    // A window drag usually changes both boxes in one frame. Settle once per delivery.
+    const watch = watchElementsResize(getWindow(screen), (entries) => {
       if (arrangementRef.current === "side-by-side") {
         settleSideBySide();
-      } else if (measuredScreenWidth >= neededWidthRef.current) {
+      } else if (
+        entries.some(
+          ({ target, contentRect }) =>
+            target === screen && contentRect.width >= neededWidthRef.current,
+        )
+      ) {
         setArrangement("side-by-side");
       }
     });
-    const stopWatchingPage = observeElementResize(pagePane, () => {
-      if (arrangementRef.current === "side-by-side") {
-        settleSideBySide();
-      }
-    });
+    watch.observe(screen);
+    watch.observe(pagePane);
     // The root's inline style carries the text size; anything else written there costs one try.
     const textSizeObserver = new (getWindow(screen).MutationObserver)(() => {
       if (arrangementRef.current === "side-by-side") {
@@ -98,8 +96,7 @@ export function useSettingsPaneArrangement(
       attributeFilter: ["style"],
     });
     return () => {
-      stopWatchingScreen();
-      stopWatchingPage();
+      watch.disconnect();
       textSizeObserver.disconnect();
     };
   }, [screen, pagePane]);

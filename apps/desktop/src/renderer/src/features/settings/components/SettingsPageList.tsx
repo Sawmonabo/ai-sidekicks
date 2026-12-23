@@ -10,10 +10,26 @@
 
 import { useCallback, useRef } from "react";
 
+import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { useWindowedRovingIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 import { SETTINGS_PAGE_LABELS } from "../pages/labels.js";
+
+const PAGE_ICONS: Readonly<Record<SettingsPageId, GlyphName>> = {
+  general: "settings",
+  providers: "agent",
+  "mcp-servers": "plug",
+  projects: "workspace",
+  browser: "globe",
+  keyboard: "terminal",
+  appearance: "moon",
+  notifications: "bell",
+  runtime: "gauge",
+  devices: "browser",
+};
 
 /** Props for {@link SettingsPageList}. */
 export interface SettingsPageListProps {
@@ -31,6 +47,7 @@ export interface SettingsPageListProps {
 /** Every page, always: the list is the closed set of pages and never a filtered view of it. */
 export function SettingsPageList(props: SettingsPageListProps): React.JSX.Element {
   const { currentPageId, restingPageId, onOpenPage, onCursorMove, isCollapsed } = props;
+  const scrollbar = useDrawOverlayScrollbar<HTMLElement>(undefined, { isEnabled: !isCollapsed });
   const listRef = useRef<HTMLUListElement | null>(null);
   const followCursorAt = useCallback(
     (rowIndex: number): void => {
@@ -53,6 +70,7 @@ export function SettingsPageList(props: SettingsPageListProps): React.JSX.Elemen
 
   return (
     <nav
+      ref={scrollbar}
       aria-label="Settings pages"
       className="meridian-settings__page-nav"
       data-collapsed={isCollapsed ? "" : undefined}
@@ -77,6 +95,7 @@ export function SettingsPageList(props: SettingsPageListProps): React.JSX.Elemen
                 }}
                 {...targetProps}
               >
+                <Glyph name={PAGE_ICONS[pageId]} size={GLYPH_SIZE_CHROME} />
                 {SETTINGS_PAGE_LABELS[pageId]}
               </button>
             )}

@@ -9,14 +9,18 @@
 :root {
   --meridian-frame-rail-track: max(var(--meridian-rail-width), env(titlebar-area-x, 0px));
   --meridian-window-width-floor: calc(
-    var(--meridian-frame-rail-track) + var(--meridian-sessions-track-width) +
-      var(--meridian-conversation-floor) + var(--meridian-pane-floor-widest)
+    var(--meridian-conversation-floor) + var(--meridian-pane-floor-widest)
   );
-  --meridian-frame-layout: if(style(--meridian-window-width-floor > 100vw): single; else: split);
+  --meridian-split-width: calc(
+    var(--meridian-frame-rail-track) + var(--meridian-sessions-track-width) +
+      var(--meridian-window-width-floor)
+  );
+  --meridian-frame-layout: if(style(--meridian-split-width > 100vw): single; else: split);
 }
 
 .meridian-frame {
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: var(--meridian-frame-rail-track) 0 minmax(0, 1fr);
   min-width: var(--meridian-reflow-min-width);
   height: 100%;
@@ -33,8 +37,8 @@
     minmax(0, 1fr);
 }
 
-/* The first visible layout can follow a much smaller hidden window. Let the same floor
-   main measures decide the grid on every layout, including before resize delivery. */
+/* The first visible layout can follow a much smaller hidden window. CSS picks the layout
+   before the renderer receives the resize. */
 @container style(--meridian-frame-layout: single) {
   .meridian-frame {
     --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
@@ -115,10 +119,7 @@
   min-height: 0;
 }
 
-/* The window's floor, laid out where the text size and the macOS title-bar inset resolve and
-   measured as one box: the rail, the sessions track and one session view's floor across, the
-   height floor down. A session view's floor is the conversation's and one pane's, the widest any
-   pane holds, so whichever one pane is open fits beside the conversation at its floor. */
+/* The list can fold away. Only a single session view sets the native minimum. */
 .meridian-frame__window-floor {
   position: fixed;
   inset-block-start: 0;
@@ -147,7 +148,11 @@
 }
 
 .meridian-frame__screen {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
+  overflow: clip;
+}
+
+.meridian-frame__screen[data-scrollable] {
   overflow: auto;
 }

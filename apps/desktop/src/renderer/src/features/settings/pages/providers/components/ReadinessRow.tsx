@@ -1,59 +1,68 @@
 import type { ProviderReadiness } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ReactNode } from "react";
-
-import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
-import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
-import type { ProviderAccountProbeCall } from "../sign-in/flow.js";
-import { AccountCheckNow } from "./Account/AccountCheckNow.js";
+import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 
-/** Show the service's readiness. Each sign-in or replacement token stays on its account row. */
-export function ReadinessRow(props: {
-  readonly readiness: ProviderReadiness;
+/** Show installation and sign-in separately. A working command does not establish a login. */
+export function ReadinessRow({
+  section,
+  readiness,
+  hasAccounts,
+  installed,
+}: {
+  readonly section: ProviderSection;
+  readonly readiness: ProviderReadiness | undefined;
   readonly hasAccounts: boolean;
-  readonly requestRegistryRead: () => void;
-  readonly probe: ProviderAccountProbeCall;
+  readonly installed: boolean;
 }): ReactNode {
-  const { readiness } = props;
   const clockLocale = useClockLocale();
-  const providerName = useProviderName(readiness.provider);
+  const first = section.places[0];
+  const installation =
+    first.place === undefined && first.installation?.state === "installed"
+      ? first.installation
+      : undefined;
+  const status =
+    readiness === undefined
+      ? "Sign-in status unavailable"
+      : readiness.state === "noAccount"
+        ? hasAccounts
+          ? "No default account"
+          : "Not signed in"
+        : PROVIDER_READINESS_STATE_WORDS[readiness.state](section.name);
   return (
-    <li className="meridian-accounts__readiness" data-provider={readiness.provider}>
-      <span className="meridian-accounts__readiness-head">
-        <Chip label={providerName} />
-        <Chip
-          label={
-            readiness.state === "noAccount" && props.hasAccounts
-              ? "No default account"
-              : PROVIDER_READINESS_STATE_WORDS[readiness.state](providerName)
-          }
-          tone={readiness.state === "authenticated" ? "neutral" : "attention"}
-        />
-        {readiness.observedAt === undefined ? (
-          <span className="meridian-settings-page__aside">
-            No stored observation backs this entry
-          </span>
-        ) : (
-          <>
-            <span className="meridian-settings-page__aside">from the observation taken </span>
-            <WireFigure
-              value={formatDateTime(readiness.observedAt, clockLocale)}
-              hoverLabel={formatZonedDateTime(readiness.observedAt, clockLocale)}
-            />
-          </>
+    <div className="meridian-settings-provider__identity">
+      <div className="meridian-settings-provider__title">
+        <h3>{section.name}</h3>
+        {installation !== undefined && (
+          <WireFigure
+            value={installation.parsedVersion ?? installation.rawVersion}
+            hoverLabel={
+              installation.parsedVersion === undefined ? undefined : installation.rawVersion
+            }
+          />
         )}
-      </span>
-      {readiness.state !== "authenticated" && readiness.remedy.kind === "lookAgain" && (
-        <AccountCheckNow
-          key={readiness.remedy.accountId}
-          accountId={readiness.remedy.accountId}
-          probe={props.probe}
-          onChecked={props.requestRegistryRead}
-        />
-      )}
-    </li>
+      </div>
+      <div>
+        {installed && "Installed · "}
+        <span
+          className={
+            hasAccounts && readiness?.state !== "authenticated"
+              ? "meridian-settings-provider__attention"
+              : undefined
+          }
+          title={
+            readiness?.observedAt === undefined
+              ? undefined
+              : `Last checked ${formatZonedDateTime(readiness.observedAt, clockLocale)}`
+          }
+        >
+          {status}
+        </span>
+        {installed && !section.availableForNewSessions && " · Off for new sessions"}
+      </div>
+    </div>
   );
 }

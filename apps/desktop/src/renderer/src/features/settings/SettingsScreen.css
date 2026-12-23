@@ -15,8 +15,8 @@
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  gap: var(--meridian-space-3);
-  padding: var(--meridian-space-2) var(--meridian-space-4);
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-3) var(--meridian-space-4);
   border-block-end: 1px solid var(--meridian-edge);
   background: var(--meridian-surface);
   color: var(--meridian-text-muted);
@@ -38,8 +38,8 @@
 .meridian-settings__list-pane {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-2);
-  padding: var(--meridian-space-3);
+  gap: var(--meridian-space-4);
+  padding: var(--meridian-space-4) var(--meridian-space-3);
   border-inline-end: 1px solid var(--meridian-edge);
   background: var(--meridian-surface);
   min-block-size: 0;
@@ -60,7 +60,7 @@
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
-  padding: var(--meridian-space-1) var(--meridian-space-2);
+  padding: var(--meridian-space-2) var(--meridian-space-3);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   background: var(--meridian-ground);
@@ -95,18 +95,19 @@
   margin: 0;
   padding: 0;
   list-style: none;
+  gap: calc(var(--meridian-space-1) / 2);
 }
 
-.meridian-settings__hits,
-.meridian-settings__no-match {
+.meridian-settings__results {
   contain: inline-size;
   overflow-wrap: anywhere;
 }
 
 .meridian-settings__page-nav,
-.meridian-settings__hits,
-.meridian-settings__no-match {
+.meridian-settings__results {
+  position: relative;
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-block-size: 0;
 }
 
@@ -125,9 +126,9 @@
   flex-direction: column;
   gap: var(--meridian-space-1);
   width: 100%;
-  padding: var(--meridian-space-1) var(--meridian-space-2);
+  padding: var(--meridian-space-2) var(--meridian-space-3);
   border: 0;
-  border-radius: var(--meridian-radius-sm);
+  border-radius: var(--meridian-radius-md);
   background: transparent;
   color: var(--meridian-text);
   font: inherit;
@@ -137,19 +138,28 @@
 }
 
 .meridian-settings__page-entry {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--meridian-space-3);
+  color: var(--meridian-text-muted);
   white-space: nowrap;
 }
 
 .meridian-settings__page-entry:hover,
 .meridian-settings__hit:hover {
   background: var(--meridian-ground);
+  color: var(--meridian-text);
 }
 
 .meridian-settings__page-entry[aria-current="page"],
 .meridian-settings__hit[aria-selected="true"] {
-  background: var(--meridian-surface-sunken);
-  box-shadow: inset var(--meridian-leading-edge) 0 var(--meridian-accent);
-  font-weight: 500;
+  color: var(--meridian-text);
+  background: color-mix(in oklch, var(--meridian-accent) 12%, transparent);
+  font-weight: 600;
+}
+
+.meridian-settings__page-entry[aria-current="page"] svg {
+  color: var(--meridian-accent);
 }
 
 .meridian-settings__hit-place {
@@ -171,13 +181,16 @@
 }
 
 .meridian-settings__page-scroll {
+  /* Keep absolutely positioned labels inside the same scroll range as their controls. */
+  position: relative;
+  overscroll-behavior: contain;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
   block-size: 100%;
   overflow: auto;
-  padding: var(--meridian-space-5) var(--meridian-space-6);
+  padding: var(--meridian-space-6) var(--meridian-space-5) var(--meridian-space-8);
 }
 
 .meridian-settings[data-arrangement="one-at-a-time"] .meridian-settings__page-scroll {
@@ -206,7 +219,10 @@
 .meridian-settings__page {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-3);
+  flex: none;
+  inline-size: 100%;
+  margin-inline: auto;
+  gap: var(--meridian-space-5);
   /* Room for the label and its note beside a choice. Split views use the full pane. */
   max-inline-size: calc(56ch + 32ch + var(--meridian-space-4));
 }
@@ -223,9 +239,13 @@
   gap: var(--meridian-space-1);
 }
 
+.meridian-settings__page-heading {
+  font-size: var(--meridian-text-xl);
+}
+
 .meridian-settings__page-note {
   margin: 0;
-  max-inline-size: 62ch;
+  max-inline-size: 72ch;
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
 }

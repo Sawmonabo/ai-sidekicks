@@ -80,6 +80,8 @@ export interface MockBaseWindow {
   readonly contentView: {
     readonly children: readonly MockWebContentsView[];
     addChildView(view: MockWebContentsView): void;
+    getBounds(): MockRectangle;
+    on(eventName: "bounds-changed", listener: () => void): void;
   };
   readonly title: string;
   readonly backgroundColor: string | undefined;
@@ -251,10 +253,8 @@ export class MockWebContentsViewImpl implements MockWebContentsView {
 /** One mocked window; the `electron` mock hands it to production code as a constructor. */
 export class MockBaseWindowImpl implements MockBaseWindow {
   public readonly id: number;
-  public readonly contentView: {
-    readonly children: MockWebContentsView[];
-    addChildView(view: MockWebContentsView): void;
-  };
+  public readonly contentView: MockBaseWindow["contentView"];
+  readonly #contentListeners = new MockEventListeners();
   readonly #owner: MockWindowOwner;
   readonly #listeners = new MockEventListeners();
   #bounds: MockRectangle;
@@ -278,6 +278,8 @@ export class MockBaseWindowImpl implements MockBaseWindow {
     const children: MockWebContentsView[] = [];
     this.contentView = {
       children,
+      getBounds: () => ({ ...this.#bounds, x: 0, y: 0 }),
+      on: (eventName, listener) => this.#contentListeners.on(eventName, listener),
       addChildView: (view) => {
         children.push(view);
       },
@@ -378,6 +380,7 @@ export class MockBaseWindowImpl implements MockBaseWindow {
 
   public setBounds(bounds: MockRectangle): void {
     this.#bounds = bounds;
+    this.#contentListeners.emit("bounds-changed");
   }
 
   public getContentBounds(): MockRectangle {

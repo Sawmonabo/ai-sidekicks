@@ -209,7 +209,7 @@ export function CommandRow({
         )}
       </div>
       {confirmed && installation?.state === "installed" && (
-        <span role="status">{name} was checked again where it lives now.</span>
+        <span role="status">{name} command verified.</span>
       )}
       {install.frame?.state === "failed" && installation?.state !== "installed" && (
         <div role="alert">

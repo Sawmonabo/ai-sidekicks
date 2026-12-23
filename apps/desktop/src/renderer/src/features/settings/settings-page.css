@@ -8,7 +8,7 @@
 .meridian-settings-page {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-3);
+  gap: var(--meridian-space-4);
   min-width: 0;
 }
 
@@ -20,19 +20,15 @@
 }
 
 .meridian-settings-page__block:not(:first-child) {
-  padding-block-start: var(--meridian-space-3);
+  padding-block-start: var(--meridian-space-4);
   border-block-start: 1px solid var(--meridian-edge);
 }
 
-/* The one section head every page draws: the uppercase field label's size, one tracking step
-   wider and at weight 500. */
 .meridian-settings-page__section-head {
   margin: 0;
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-10);
-  font-weight: 500;
-  letter-spacing: var(--meridian-tracking-heading);
-  text-transform: uppercase;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-md);
+  font-weight: 600;
 }
 
 .meridian-settings-page__aside,

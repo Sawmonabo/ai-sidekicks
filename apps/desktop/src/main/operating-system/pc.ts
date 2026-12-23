@@ -26,7 +26,7 @@ export function pcMainOperatingSystem(
   return {
     machineClock: new SystemLocaleClockReader(),
     installedEditors,
-    titleBar: { titleBarStyle: "default" },
+    titleBar: { titleBarStyle: "default", autoHideMenuBar: true },
     keepsRunningWithNoWindow: false,
     applicationMenu: {
       fileMenuEnd: [{ type: "separator" }, { role: "quit" }],

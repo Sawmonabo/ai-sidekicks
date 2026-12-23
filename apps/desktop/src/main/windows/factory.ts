@@ -51,7 +51,10 @@ export interface SharedWindowOptions {
   /** Main's diagnostic log, where the window's refusals and failures are recorded. */
   readonly log: Pick<MainDiagnosticLog, "write" | "drain" | "lastWriteFailure">;
   /** The title bar each window is built with, and how a test build keeps it out of the way. */
-  readonly operatingSystem: Pick<MainOperatingSystem, "titleBar" | "unobtrusiveWindows">;
+  readonly operatingSystem: Pick<
+    MainOperatingSystem,
+    "titleBar" | "unobtrusiveWindows" | "configureWindowRendering"
+  >;
 }
 
 /** Where a window a person sees opens, the state it is revealed into, and its shared options. */
@@ -110,17 +113,12 @@ export function createPreviewView(partition: Session): WebContentsView {
 /** A site sign-in window contains the page alone and always shows its address. */
 export function showSignInWindow(view: WebContentsView): BaseWindow {
   const owner = new BaseWindow({ show: false });
-  owner.contentView.addChildView(view);
-  const fit = (): void => {
-    fitViewToWindow(owner, view);
-  };
-  owner.on("resize", fit);
+  attachWindowView(owner, view);
   const address = (): void => {
     if (!owner.isDestroyed()) owner.setTitle(view.webContents.getURL());
   };
   view.webContents.on("did-navigate", address);
   view.webContents.on("did-navigate-in-page", address);
-  fit();
   address();
   view.setVisible(true);
   owner.show();
@@ -154,15 +152,10 @@ function constructLockedWindow(options: LockedWindowOptions): RendererWindow {
       : { webContents: options.adoptedWebContents }),
   });
   view.setBackgroundColor(options.background);
-  baseWindow.contentView.addChildView(view);
-  fitViewToWindow(baseWindow, view);
-  baseWindow.on("resize", () => {
-    fitViewToWindow(baseWindow, view);
-  });
+  attachWindowView(baseWindow, view);
 
   const webContents = view.webContents;
   installNavigationPolicy(webContents, options.openChildWindow, options.log);
-  applyRevealPreferences(webContents);
   pairCloses(baseWindow, webContents);
   webContents.on("page-title-updated", (_event, title: string) => {
     baseWindow.setTitle(title);
@@ -212,10 +205,16 @@ function closeDeveloperToolsOnOpen(
   });
 }
 
-/** The view fills the window's content area; `WebContentsView` does not size itself. */
-function fitViewToWindow(baseWindow: BaseWindow, view: WebContentsView): void {
-  const contentBounds = baseWindow.getContentBounds();
-  view.setBounds({ x: 0, y: 0, width: contentBounds.width, height: contentBounds.height });
+// The content area can change independently of the window, for example when Alt reveals the menu.
+function attachWindowView(owner: BaseWindow, view: WebContentsView): void {
+  const parent = owner.contentView;
+  parent.addChildView(view);
+  const fit = (): void => {
+    const { width, height } = parent.getBounds();
+    view.setBounds({ x: 0, y: 0, width, height });
+  };
+  parent.on("bounds-changed", fit);
+  fit();
 }
 
 /**
@@ -304,6 +303,7 @@ export function adoptRendererChild(
     additionalArguments: [],
     adoptedWebContents: handedWebContents,
   });
+  applyRevealPreferences(rendererWindow.baseWindow, handedWebContents, frame.operatingSystem);
   revealWindow(rendererWindow.baseWindow, frame.reveal, frame.operatingSystem);
   return rendererWindow;
 }

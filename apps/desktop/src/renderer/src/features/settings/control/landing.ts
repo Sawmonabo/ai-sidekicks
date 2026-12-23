@@ -135,7 +135,7 @@ function glideToMiddle(control: HTMLElement, clock: Clock): void {
 /** The element focus lands on: the control itself where it takes focus, else its first field. */
 function focusTargetOf(control: HTMLElement): HTMLElement | undefined {
   const focusableSelector =
-    'button, input, select, textarea, a[href], summary, [tabindex]:not([tabindex="-1"])';
+    ':is(button, input:not([type="hidden"]), select, textarea, a[href], summary, [tabindex]:not([tabindex="-1"])):not(:disabled)';
   if (control.matches(focusableSelector)) {
     return control;
   }
@@ -143,7 +143,7 @@ function focusTargetOf(control: HTMLElement): HTMLElement | undefined {
   return (
     control.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ??
     control.querySelector<HTMLElement>(focusableSelector) ??
-    undefined
+    (control.hasAttribute("tabindex") ? control : undefined)
   );
 }
 

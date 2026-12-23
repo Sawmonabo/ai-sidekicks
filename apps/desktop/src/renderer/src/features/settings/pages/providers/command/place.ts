@@ -1,3 +1,4 @@
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type {
   ProviderPlaceReading,
@@ -16,4 +17,9 @@ export function placeReading(
   place: Place | undefined,
 ): ProviderPlaceReading | undefined {
   return section.places.find((reading) => placeName(reading.place) === placeName(place));
+}
+
+/** A command request can name a specific installation on Windows. */
+export function commandControlId(provider: ProviderId, place: Place | undefined): string {
+  return typeof place === "object" ? `${provider}:${placeName(place)}` : provider;
 }

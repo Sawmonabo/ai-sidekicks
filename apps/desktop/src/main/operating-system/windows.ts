@@ -22,6 +22,23 @@ const TOAST_ACTIVATOR_CLSID = "b66de55d-49b3-464c-8a69-d4169edf3b62";
 export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...pcMainOperatingSystem((run) => new WindowsInstalledEditors(run)),
   platform: "win32",
+  configureWindowRendering: (window, contents) => {
+    // Chromium can mark a focused window as occluded and stop delivering frames.
+    // Minimizing a window on Windows does not always take focus away.
+    const updateThrottling = (): void => {
+      if (window.isDestroyed() || contents.isDestroyed()) return;
+      const canThrottle = !window.isVisible() || window.isMinimized() || !window.isFocused();
+      if (canThrottle !== contents.getBackgroundThrottling()) {
+        contents.setBackgroundThrottling(canThrottle);
+      }
+    };
+    window.on("focus", updateThrottling);
+    window.on("blur", updateThrottling);
+    window.on("minimize", updateThrottling);
+    window.on("restore", updateThrottling);
+    window.on("hide", updateThrottling);
+    window.on("show", updateThrottling);
+  },
   configureNotifications: (app) => app.setAppUserModelId(APP_BUNDLE_IDENTIFIER),
   registerNotificationShortcut: (app) => {
     const shortcut = path.join(

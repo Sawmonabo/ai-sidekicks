@@ -14,7 +14,7 @@ export function Body({ selection }: SettingsPageContext): React.ReactNode {
   return createElement(
     "div",
     { className: "meridian-settings-page" },
-    createElement(CommandApprovals),
     createElement(ProvidersMount, { selection }),
+    createElement(CommandApprovals),
   );
 }

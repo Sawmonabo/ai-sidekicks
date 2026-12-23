@@ -242,9 +242,7 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
         "sandbox",
         "shared shell",
       ],
-      note:
-        "Sign in to Claude Code and Codex, choose which account new work runs on, and set what " +
-        "each provider does on its own. Every sign-in and pasted token stays on this computer.",
+      note: "Manage accounts and approvals. Sign-ins stay on this computer.",
       body: () => import("./providers/body.js"),
     },
     {

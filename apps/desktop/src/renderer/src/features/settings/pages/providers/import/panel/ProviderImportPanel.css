@@ -2,46 +2,31 @@
    `styles/action-buttons.css`, and a row that unfolds wears the shared disclosure trigger. */
 
 .meridian-provider-import {
+  padding-block: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
 }
 
-/* The action's name and line on the left, the action on the right. */
 .meridian-provider-import__head {
   display: flex;
-  gap: var(--meridian-space-3);
-  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2) var(--meridian-space-4);
+  align-items: center;
   justify-content: space-between;
 }
 
-.meridian-provider-import__words {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-  min-width: 0;
+.meridian-provider-import__lede {
+  flex: 1 1 24ch;
+  min-inline-size: 0;
 }
 
-.meridian-provider-import__name {
-  color: var(--meridian-text);
-  font-size: var(--meridian-text-sm);
-}
-
-.meridian-provider-import__submit {
-  flex: none;
-}
-
-.meridian-provider-import__submit:disabled {
-  color: var(--meridian-text-muted);
-  cursor: not-allowed;
-}
-
-/* The line under the name, and the one progress row: quiet text. */
 .meridian-provider-import__lede,
 .meridian-provider-import__progress {
   margin: 0;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
+  font-size: var(--meridian-text-sm);
 }
 
 .meridian-provider-import__progress {

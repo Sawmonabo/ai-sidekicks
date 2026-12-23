@@ -90,12 +90,12 @@ pub(crate) fn compose_claude_sign_in_rows() -> Vec<ProviderRow> {
         compose_status_row(
             CLAUDE_OUTPUT_STYLE_ROW_ID,
             "Output style",
-            "Sign in to Claude Code under Register an account to choose an output style.",
+            "Sign in to Claude Code to choose an output style.",
         ),
         compose_status_row(
             CLAUDE_ADVISOR_ROW_ID,
             "Advisor",
-            "Sign in to Claude Code under Register an account to choose an advisor.",
+            "Sign in to Claude Code to choose an advisor.",
         ),
     ]
 }

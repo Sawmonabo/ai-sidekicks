@@ -6,7 +6,7 @@
 // import survives its panel because the model lives above the condition. The host copies that
 // composition with the real model and panel; the calls are stubs.
 
-import { act, render } from "@testing-library/react";
+import { act, render, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -69,8 +69,10 @@ function ImportHarness(props: {
 
 /** The panel's import action, or `undefined` while no panel is mounted. */
 function importAction(container: HTMLElement): HTMLButtonElement | undefined {
-  return [...container.querySelectorAll("button")].find(
-    (button) => button.textContent === "Import sessions from Claude Code",
+  return (
+    within(container).queryByRole<HTMLButtonElement>("button", {
+      name: "Import sessions from Claude Code",
+    }) ?? undefined
   );
 }
 

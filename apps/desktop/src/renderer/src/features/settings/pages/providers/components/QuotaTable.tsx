@@ -2,7 +2,6 @@ import { useMemo, type ReactNode } from "react";
 
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import {
   formatClockTime,
   formatDateTime,
@@ -33,7 +32,7 @@ export function QuotaTable(props: {
 }): ReactNode {
   const clockLocale = useClockLocale();
   if (props.rows.length === 0) {
-    return <Nothing kind="empty" placement="inline" title="Not read yet" />;
+    return <p className="meridian-settings-page__aside">No usage limits reported yet.</p>;
   }
   return (
     <table className="meridian-accounts__quota" aria-label={`Usage · ${props.label}`}>
@@ -43,7 +42,7 @@ export function QuotaTable(props: {
           <th scope="col">Limit</th>
           <th scope="col">Used</th>
           <th scope="col">Resets</th>
-          <th scope="col">Observed</th>
+          <th scope="col">Last checked</th>
         </tr>
       </thead>
       <tbody>

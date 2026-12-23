@@ -56,9 +56,10 @@ export interface FrameChromeProps {
 /** The rail, banners and routed screen, with the background made inert under a modal overlay. */
 export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
   useRefusalBannerAnnouncements(props.banners);
-  // Views and panes own their scrollers. Do not watch a streaming conversation twice.
+  // The landing page and route errors are documents. Each workspace owns its scrolling panes.
+  const scrollsAsPage = props.route.kind === "sessions" || props.route.kind === "not-found";
   const screenScrollbarRef = useDrawOverlayScrollbar<HTMLElement>(undefined, {
-    isEnabled: !isViewRoute(props.route),
+    isEnabled: scrollsAsPage,
   });
   const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
   const floorRef = useReportWindowFloor(props.onWindowFloorChange, props.onFoldChange);
@@ -120,7 +121,11 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
               ))}
             </div>
           )}
-          <main className="meridian-frame__screen" ref={screenScrollbarRef}>
+          <main
+            className="meridian-frame__screen"
+            ref={screenScrollbarRef}
+            data-scrollable={scrollsAsPage || undefined}
+          >
             {/* A focus move within the session row keeps every conversation mounted. */}
             <ErrorBoundary
               subjectKey={isViewRoute(props.route) ? "views" : formatRoute(props.route)}

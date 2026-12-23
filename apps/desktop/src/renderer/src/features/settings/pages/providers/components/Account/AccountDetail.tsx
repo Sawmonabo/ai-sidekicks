@@ -13,15 +13,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { DefinitionGrid, type DefinitionGridEntry } from "../DefinitionGrid.js";
 import { estimatedReloginDaysAfterSignIn } from "../../quota-rows.js";
 
-/**
- * The selected account's details: its credential generation, when it was signed in, and
- * roughly how long a credential of its kind lasts. Its
- * daemon-minted id is never shown. The row names it.
- *
- * The re-login horizon is omitted where the registry carries none: an estimate with no anchor
- * is a fabrication, and an "unknown" row would invite treating the present ones as known. Where
- * present it renders as an approximate day count after sign-in, never as a date.
- */
+/** Show the last sign-in and its estimated duration when the provider supplies both dates. */
 export function AccountDetail(props: { readonly account: ProviderAccount }): ReactNode {
   const clockLocale = useClockLocale();
   const { account } = props;
@@ -56,7 +48,7 @@ export function AccountDetail(props: { readonly account: ProviderAccount }): Rea
   if (horizonInDays !== undefined) {
     entries.push({
       key: "signInNeededAtEstimate",
-      term: <span>Re-login estimate</span>,
+      term: <span>Next sign-in</span>,
       definition: (
         <span>
           About <DerivedFigure text={formatWholeDuration(horizonInDays, "day")} /> after sign-in

@@ -6,6 +6,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
 /** The same control starts a new account or renews one the provider signed in before. */
 export function ProviderSignInButton(props: {
+  readonly label: string;
   readonly isSigningIn: boolean;
   readonly canRestart: boolean;
   readonly isReplaced: boolean;
@@ -21,7 +22,7 @@ export function ProviderSignInButton(props: {
         disabled={props.isSigningIn && !props.canRestart}
         onClick={props.onPress}
       >
-        {props.canRestart ? "Sign in again" : props.isSigningIn ? "Signing in…" : "Sign in"}
+        {props.canRestart ? "Sign in again" : props.isSigningIn ? "Signing in…" : props.label}
       </button>
       {props.isReplaced ? (
         <InlineRefusal code="sign-in-unfinished" detail={ACCOUNT_SIGN_IN_UNFINISHED} />

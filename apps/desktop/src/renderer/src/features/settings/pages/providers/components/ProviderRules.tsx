@@ -117,9 +117,8 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
       <Notices section={section} reply={rules} retry={retry} />
       <h4>Protected paths</h4>
       <p className="meridian-settings-page__aside">
-        The credential files this app always protects, plus the deny rules you already set in {name}
-        &apos;s own configuration, global and project. Where the two overlap, {name}&apos;s own
-        precedence decides. Nothing here is edited.
+        This read-only list includes protected credential files and paths blocked by your global and
+        project settings. {name} decides which rules apply when they overlap.
       </p>
       {paths?.status === "served" && (
         <>

@@ -25,6 +25,9 @@ import type { SettingsSearchHit } from "./search.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 import { useCommitEditedFieldOnLeave } from "./hooks/useCommitEditedFieldOnLeave.js";
 import { useFocusShownPane } from "./hooks/useFocusShownPane.js";
+import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useLastSettingsPageId } from "./hooks/useLastSettingsPageId.js";
 import { PendingSearchHit } from "./pending-search-hit.js";
 import { useSettingsPageIdleWarm } from "./hooks/useSettingsPageIdleWarm.js";
@@ -95,6 +98,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     frameStore.navigate({ kind: "settings", page: undefined });
   }, [frameStore]);
 
+  const pageScrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
   const search = useSettingsSearch(pages, openSearchHit);
   const arrangement = useSettingsPaneArrangement({
     screen,
@@ -153,7 +157,12 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
     >
       <header className="meridian-settings__header">
         <h1>Settings</h1>
-        {currentPageId === undefined ? null : <span>{SETTINGS_PAGE_LABELS[currentPageId]}</span>}
+        {currentPageId === undefined ? null : (
+          <>
+            <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
+            <span>{SETTINGS_PAGE_LABELS[currentPageId]}</span>
+          </>
+        )}
         {goneSessionRaise === undefined ? null : (
           <div className="meridian-settings__gone-session">
             <MissingTargetLine
@@ -199,7 +208,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
       </div>
       <div ref={setPagePane} className="meridian-settings__pane" hidden={!isShowingPage}>
         {isShowingPage ? (
-          <div className="meridian-settings__page-scroll" key={currentPageId}>
+          <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={currentPageId}>
             <SettingsPane
               pageId={currentPageId}
               attempted={visiblePage}

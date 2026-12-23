@@ -59,7 +59,7 @@ export function VoiceChoice({
         ? "Applies from the next call."
         : hasAccounts
           ? `Set a default account for ${section.name} to choose a voice.`
-          : `Sign in to ${section.name} under Register an account to choose a voice.`;
+          : `Sign in to ${section.name} to choose a voice.`;
   const descriptionLines = [description];
   const control = VOICE_CONTROLS[kind];
   return (

@@ -108,17 +108,17 @@ export function bringWindowForward(
   baseWindow.focus();
 }
 
-/**
- * Keeps a window's renderer un-throttled when it will stay hidden or be revealed inactive.
- * Called from `./factory.ts` right after construction, before the load. The release arm touches
- * nothing, so an ordinary window keeps Chromium's default throttling.
- */
+/** Configure frame scheduling before showing a window. Inactive test windows still need frames. */
 export function applyRevealPreferences(
-  webContents: Pick<WebContents, "setBackgroundThrottling">,
+  window: BaseWindow,
+  webContents: WebContents,
+  operatingSystem: Pick<MainOperatingSystem, "configureWindowRendering">,
 ): void {
   if (__TEST_TIER_BUILD__ && isUnobtrusiveRequested(process.env)) {
     webContents.setBackgroundThrottling(false);
+    return;
   }
+  operatingSystem.configureWindowRendering?.(window, webContents);
 }
 
 /**

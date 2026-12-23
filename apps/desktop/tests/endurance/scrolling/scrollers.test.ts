@@ -143,14 +143,11 @@ const FOUR_LANE_BEAT_COUNT: number = findStreamingStretch(
   CONCURRENT_STREAMING_LANE_COUNT,
 ).fromBeatCount;
 
-const SCREEN_REGION: ScrollHost = {
-  name: "the screen region on Settings › Keyboard",
-  scrollerSelector: ".meridian-frame__screen",
+const KEYBOARD_PAGE: ScrollHost = {
+  name: "the Keyboard page in Settings",
+  scrollerSelector: ".meridian-settings__page-scroll",
   open: async (appUnderTest) => {
-    // The keyboard page's list is the settings page that runs longest. The session screen's own
-    // region never overflows, its panes scrolling inside it, so the screen region is measured
-    // here, with the streaming session open in the store but not on screen; the other hosts
-    // scroll over the streaming session.
+    // The long list of shortcuts scrolls independently of the header and page list.
     await openRoute(
       appUnderTest,
       formatRoute({ kind: "settings", page: "keyboard" }),
@@ -182,7 +179,7 @@ const DIFF_PANE: ScrollHost = {
 };
 
 const SCROLL_HOSTS: readonly ScrollHost[] = [
-  SCREEN_REGION,
+  KEYBOARD_PAGE,
   {
     name: "the draft box",
     scrollerSelector: ".meridian-composer .meridian-text-box__scroller",
@@ -301,7 +298,7 @@ describe.skipIf(!bundleIsBuilt)(
     it("negative control: a draw heavier than one refresh misses frames through a fling", async () => {
       // Without this the cases above could pass over a reader that saw one refresh between
       // frames whatever the window drew.
-      const { reading } = await scrollOnce(SCREEN_REGION, "fling", {
+      const { reading } = await scrollOnce(KEYBOARD_PAGE, "fling", {
         kind: "blurring-layers",
         layerCount: BLURRING_LAYER_COUNT,
       });
@@ -324,7 +321,7 @@ describe.skipIf(!bundleIsBuilt)(
     it("negative control: wheel input held by a wheel handler crosses the input ceiling", async () => {
       // Without this the input reading could pass over a reader that timed each update from its
       // own arrival, after the hold, rather than from the wheel turn it was made from.
-      const { reading } = await scrollOnce(SCREEN_REGION, "wheel", {
+      const { reading } = await scrollOnce(KEYBOARD_PAGE, "wheel", {
         kind: "held-wheel",
         holdMs: WHEEL_HOLD_MS,
       });

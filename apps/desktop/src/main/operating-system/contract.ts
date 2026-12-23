@@ -5,7 +5,9 @@ import type {
   AboutPanelOptionsOptions,
   App,
   NativeImage,
+  BaseWindow,
   BaseWindowConstructorOptions,
+  WebContents,
   MenuItemConstructorOptions,
 } from "electron";
 
@@ -69,7 +71,12 @@ export interface MainOperatingSystem
   /** Read installed editors on demand so changes to the system's register are visible. */
   readonly installedEditors: (runProgram: ProgramRunner) => InstalledEditors;
   /** The title bar every window is built with. */
-  readonly titleBar: Pick<BaseWindowConstructorOptions, "titleBarStyle" | "titleBarOverlay">;
+  readonly titleBar: Pick<
+    BaseWindowConstructorOptions,
+    "titleBarStyle" | "titleBarOverlay" | "autoHideMenuBar"
+  >;
+  /** Apply the platform's frame scheduling to a user window before it first gains focus. */
+  readonly configureWindowRendering?: (window: BaseWindow, contents: WebContents) => void;
   /** Whether the app keeps running once the last window a person sees closes. */
   readonly keepsRunningWithNoWindow: boolean;
   readonly usesNativeViewDrag?: boolean;

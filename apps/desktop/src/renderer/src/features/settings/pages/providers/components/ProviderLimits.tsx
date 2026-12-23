@@ -51,7 +51,7 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
       <LimitField
         control={{ id: provider + "-parallel", label: "Max parallel sidekicks" }}
         kind="parallel"
-        hint="0 runs none."
+        hint="Set to 0 to disable sidekicks."
         placeholder={placeholder}
         value={helpersAtOnce}
         disabled={saving}
@@ -63,7 +63,7 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
           <LimitField
             control={{ id: provider + "-depth", label: "Max sidekick depth" }}
             kind="depth"
-            hint="Layers below the lead. 1 allows no nesting."
+            hint="Set to 1 to prevent sidekicks from starting their own sidekicks."
             placeholder={placeholder}
             value={helperDepth}
             disabled={saving}
@@ -75,7 +75,7 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
       {autoCompactPercent === null ? (
         <div className="meridian-provider-command__setting">
           <h4>Compact automatically</h4>
-          <span className="meridian-settings-page__aside">Range opens after the first reply</span>
+          <span className="meridian-settings-page__aside">Available after the first reply.</span>
         </div>
       ) : (
         <div className="meridian-provider-command__setting">
@@ -83,8 +83,7 @@ export function ProviderLimits({ section }: { readonly section: ProviderSection 
             Compact automatically at {formatExactPercent(preview ?? autoCompactPercent.value)} full
           </h4>
           <p className="meridian-settings-page__aside">
-            Mapped onto {name}&apos;s own bound. A session&apos;s own bound stays behind its context
-            ring.
+            To change this for one session, use its context ring.
           </p>
           <CompactionSlider
             minimum={Math.ceil(autoCompactPercent.lowest / step) * step}

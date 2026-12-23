@@ -35,23 +35,18 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
       data-provider={model.provider}
     >
       <div className="meridian-provider-import__head">
-        <div className="meridian-provider-import__words">
-          <span className="meridian-provider-import__name">{actionLabel}</span>
-          <p className="meridian-provider-import__lede">
-            Imports copies · import again for newer sessions
-          </p>
-        </div>
+        <p className="meridian-provider-import__lede">
+          Copy sessions. Import again to add new ones.
+        </p>
         {confirmation === undefined ? (
           <button
             type="button"
-            className={
-              "meridian-provider-import__submit meridian-action-button " +
-              "meridian-action-button--regular meridian-action-button--outline"
-            }
+            className="meridian-settings-page__action meridian-action-button"
+            aria-label={actionLabel}
             disabled={model.isStarting || model.isReading}
             onClick={model.start}
           >
-            {actionLabel}
+            Import sessions
           </button>
         ) : (
           <AttachConfirm

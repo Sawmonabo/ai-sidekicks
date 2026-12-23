@@ -17,7 +17,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 const ACCOUNT_CHECK_REFUSAL_ORIGIN = "provider-account-check";
 
 const CHECK_WORDS: Readonly<Record<ProviderAccountProbeOutcome, string>> = {
-  checked: "That account was checked again.",
+  checked: "Account checked.",
   busy: "This account is busy. Try again after the turn ends.",
   held: "The provider asked us to wait before checking again.",
   unanswered: "The provider gave no new reading.",
@@ -37,7 +37,7 @@ export function AccountCheckNow(props: {
     <div className="meridian-settings-page__state">
       <button
         type="button"
-        className="meridian-settings-page__action meridian-action-button"
+        className="meridian-clickable-word"
         disabled={check.kind === "checking"}
         onClick={() => {
           setCheck({ kind: "checking" });
@@ -55,7 +55,7 @@ export function AccountCheckNow(props: {
           );
         }}
       >
-        Check now
+        {check.kind === "checking" ? "Checking…" : "Check now"}
       </button>
       {check.kind === "checked" ? (
         <AnnouncedLine

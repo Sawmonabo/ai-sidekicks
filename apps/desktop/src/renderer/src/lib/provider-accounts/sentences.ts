@@ -21,7 +21,7 @@ export const PROVIDER_READINESS_STATE_WORDS: Readonly<
   Record<ProviderReadinessState, (providerName: string) => string>
 > = {
   authenticated: () => "Signed in",
-  reauthRequired: () => "Login expired · Sign in again",
+  reauthRequired: () => "Sign-in required",
   homeMissing: () => "No credential in this account's folder",
   indeterminate: () => "Cannot tell right now",
   // This state reads as one whole sentence, the one its remedy carries.

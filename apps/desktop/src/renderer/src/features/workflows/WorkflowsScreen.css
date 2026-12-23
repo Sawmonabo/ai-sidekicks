@@ -9,6 +9,7 @@
  * the focusable controls, or axe reports `scrollable-region-focusable`.
  */
 .meridian-workflows-destination {
+  box-sizing: border-box;
   --meridian-workflows-inset: var(--meridian-space-5);
   --meridian-workflows-gap: var(--meridian-space-3);
   position: relative;

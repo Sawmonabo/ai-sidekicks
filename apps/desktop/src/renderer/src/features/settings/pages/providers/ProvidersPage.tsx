@@ -8,7 +8,7 @@ import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { providerAccountControlId, providerAccountTarget } from "#renderer/routing/readers.js";
 import { signInRequests, commandRequests } from "#renderer/registries/screens/provider-settings.js";
-import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
+import { commandControlId } from "./command/place.js";
 import { ProviderCommands } from "./command/ProviderCommands.js";
 import { TokenResupplyForm } from "./components/Token/TokenResupplyForm.js";
 import { ProviderSignInButton } from "./components/ProviderSignInButton.js";
@@ -25,6 +25,9 @@ import { hasPastedCredential, type AccountListReading } from "./account-readout.
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { ACCOUNT_LIST_READ_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { AccountDetail } from "./components/Account/AccountDetail.js";
+import { AccountCheckNow } from "./components/Account/AccountCheckNow.js";
+import { AccountUsageControls } from "./components/Account/AccountUsageControls.js";
+import { ProviderDisclosure } from "./components/ProviderDisclosure.js";
 import { AccountActions } from "./components/Account/AccountActions.js";
 import { RemoveAccount, RemovedAccountFailure } from "./components/Account/RemoveAccount.js";
 import { ProviderUsage } from "./components/ProviderUsage.js";
@@ -108,22 +111,27 @@ export function ProvidersPage(props: {
     [signIns, providerSignInFlowTracker],
   );
   const owner = useOwnerWindow();
-  const [target, setTarget] = useState<ProviderPlaceRequest>();
+  const { value: target, publish: setTarget } = useSubjectScopedState<string | undefined>(
+    operations,
+    props.selection,
+    () => undefined,
+  );
   const [requested, setRequested] = useState<ListedProviderAccount>();
   useEffect(() => {
     if (registry.phase !== "read") return;
     const command = commandRequests.take(owner);
-    if (command !== undefined) setTarget(command);
+    if (command !== undefined) setTarget(commandControlId(command.provider, command.place));
     const account = signInRequests.take(owner);
     if (account === undefined) return;
     const requestedAccount = registry.accounts.find((item) => item.accountId === account);
     if (requestedAccount === undefined) return;
+    setTarget(renewalControlId(requestedAccount));
     setRequested(requestedAccount);
     setSelection(requestedAccount);
     if (!hasPastedCredential(requestedAccount)) {
       providerSignInFlowTracker.start({ accountId: requestedAccount.accountId });
     }
-  }, [owner, providerSignInFlowTracker, registry, setSelection]);
+  }, [owner, providerSignInFlowTracker, registry, setSelection, setTarget]);
   const signIn = useSyncExternalStore(
     (onStoreChange: () => void) => providerSignInFlowTracker.subscribe(onStoreChange),
     () => providerSignInFlowTracker.snapshot(),
@@ -151,6 +159,7 @@ export function ProvidersPage(props: {
     pageBody: body,
     pageId: "providers",
     controlId:
+      target ??
       providerSections.find(({ provider }) => provider === props.selection)?.provider ??
       accountTarget?.accountId ??
       (destination === undefined ? undefined : providerAccountControlId(destination.provider)),
@@ -163,8 +172,7 @@ export function ProvidersPage(props: {
   }
   const selected =
     registry.accounts.find((account) => account.accountId === selection?.accountId) ??
-    accountTarget ??
-    (destination === undefined ? registry.accounts[0] : undefined);
+    accountTarget;
   const chooseAccount = (account: ListedProviderAccount): void => {
     setSelection(account);
     // The current mark can still describe the account a pending switch is leaving.
@@ -174,7 +182,11 @@ export function ProvidersPage(props: {
         : !account.isDefault;
     if (shouldMove) setAsDefault(account.accountId);
   };
-  const renderSignIn = (target: ProviderAccountSignInRequest, offered = true): ReactNode => {
+  const renderSignIn = (
+    target: ProviderAccountSignInRequest,
+    label: string,
+    offered = true,
+  ): ReactNode => {
     const key = signInTargetKey(target);
     const ownsFlow = "target" in signIn.flow && signInTargetKey(signIn.flow.target) === key;
     // A renewal may fail to identify the account after publishing an authenticated reading.
@@ -184,6 +196,7 @@ export function ProvidersPage(props: {
     return (
       <>
         <ProviderSignInButton
+          label={label}
           isSigningIn={runningSignInKey(signIn) === key}
           canRestart={canRestart}
           isReplaced={signIn.replaced.has(key)}
@@ -210,7 +223,10 @@ export function ProvidersPage(props: {
       </>
     );
   };
-  const renderAccountControls = (account: ListedProviderAccount): ReactNode => {
+  const renderAccountControls = (
+    account: ListedProviderAccount,
+    canReadLimits: boolean,
+  ): ReactNode => {
     const { accountId, healthState } = account;
     const readiness = readinessForProvider(registry.readiness, account.provider);
     const readinessRemedy =
@@ -239,149 +255,143 @@ export function ProvidersPage(props: {
     }
     return (
       <>
-        {selected?.accountId === accountId && <AccountDetail account={account} />}
-        <AccountDefaultControl
-          account={account}
-          move={move}
-          onSetAsDefault={() => chooseAccount(account)}
-        />
-        <TokenResupplyForm
-          account={account}
-          offered={remedy === "pasteToken"}
-          register={operations.register}
-          secretsPlace={registry.secretsPlace}
-          onSettled={requestRegistryRead}
-        />
-        {renderSignIn({ accountId }, remedy === "signIn")}
-        <AccountActions
-          account={account}
-          accounts={registry.accounts}
-          onChanged={requestRegistryRead}
-        />
-        <RemoveAccount
-          account={account}
-          pending={removal.pending}
-          refusal={removing?.accountId === accountId ? removal.refusal : undefined}
-          onCancel={() => {
-            if (removing?.accountId === accountId) removal.clear();
-          }}
-          onConfirm={() => {
-            setRemoving(account);
-            removal.submit(async () => {
-              const reply = await callDaemon(bridge, "provider.account.delete", { accountId });
+        <div
+          className="meridian-accounts__renewal"
+          tabIndex={-1}
+          {...settingsControlAnchor({ id: renewalControlId(account), label: account.label })}
+        >
+          <TokenResupplyForm
+            account={account}
+            offered={remedy === "pasteToken"}
+            register={operations.register}
+            secretsPlace={registry.secretsPlace}
+            onSettled={requestRegistryRead}
+          />
+          {renderSignIn({ accountId }, "Sign in", remedy === "signIn")}
+        </div>
+        <ProviderDisclosure
+          control={{ id: `account-settings-${accountId}`, label: "Account settings" }}
+          actions={
+            <>
+              <AccountCheckNow
+                accountId={accountId}
+                probe={operations.probe}
+                onChecked={requestRegistryRead}
+              />
+              <AccountDefaultControl
+                account={account}
+                move={move}
+                onSetAsDefault={() => chooseAccount(account)}
+              />
+            </>
+          }
+        >
+          <AccountDetail account={account} />
+          <AccountUsageControls
+            account={account}
+            wakeHelper={registry.wakeHelper}
+            canReadLimits={canReadLimits}
+            onUpdated={(helper) => {
               requestRegistryRead();
-              return reply;
-            });
-          }}
-        />
-        {readiness === undefined && (
-          <p className="meridian-settings-page__aside">
-            The registry answered with no readiness entry for this account’s provider.
-          </p>
-        )}
+              if (helper !== undefined) props.refreshWakeHelper?.();
+            }}
+          />
+          <AccountActions
+            account={account}
+            accounts={registry.accounts}
+            onChanged={requestRegistryRead}
+          />
+          <RemoveAccount
+            account={account}
+            pending={removal.pending}
+            refusal={removing?.accountId === accountId ? removal.refusal : undefined}
+            onCancel={() => {
+              if (removing?.accountId === accountId) removal.clear();
+            }}
+            onConfirm={() => {
+              setRemoving(account);
+              removal.submit(async () => {
+                const reply = await callDaemon(bridge, "provider.account.delete", { accountId });
+                requestRegistryRead();
+                return reply;
+              });
+            }}
+          />
+        </ProviderDisclosure>
       </>
     );
   };
 
   return (
     <div className="meridian-settings-page" ref={setBody}>
-      {providerSections.map((section) => (
-        <ProviderCommands
-          key={section.provider}
-          section={section}
-          accounts={registry.accounts}
-          isSignedIn={
-            readinessForProvider(registry.readiness, section.provider)?.state === "authenticated"
-          }
-          target={target}
-        />
-      ))}
-      <section className="meridian-settings-page__block">
-        <h3 className="meridian-settings-page__section-head">Readiness</h3>
-        <ul className="meridian-settings-page__list">
-          {registry.readiness.map((readiness) => (
-            <ReadinessRow
-              key={readiness.provider}
-              readiness={readiness}
-              hasAccounts={registry.accounts.some(
-                (account) => account.provider === readiness.provider,
-              )}
-              requestRegistryRead={requestRegistryRead}
-              probe={operations.probe}
-            />
-          ))}
-        </ul>
-      </section>
-
-      <section className="meridian-settings-page__block">
-        {providerSections.map((section) => (
-          <ProviderImport key={section.provider} provider={section.provider} />
-        ))}
-      </section>
-
-      <section className="meridian-settings-page__block">
-        <h3 className="meridian-settings-page__section-head">Accounts</h3>
-        {removing &&
-          removal.refusal &&
-          !registry.accounts.some((account) => account.accountId === removing.accountId) && (
-            <RemovedAccountFailure
-              label={removing.label}
-              refusal={removal.refusal}
-              onDismiss={removal.clear}
-            />
-          )}
-        <p className="meridian-settings-page__aside">
-          New sessions run on the account marked Default. A sidekick or a workflow step can be set
-          to a specific account instead.
-        </p>
-        {providerSections.map((section) => (
-          <ProviderUsage
-            key={section.provider}
-            section={section}
-            registry={registry}
-            selected={selected}
-            renderAccountControls={renderAccountControls}
-            probe={operations.probe}
-            onChecked={requestRegistryRead}
-            onUpdated={(helper) => {
-              requestRegistryRead();
-              if (helper !== undefined) props.refreshWakeHelper?.();
-            }}
-            onSelect={chooseAccount}
+      {removing &&
+        removal.refusal &&
+        !registry.accounts.some((account) => account.accountId === removing.accountId) && (
+          <RemovedAccountFailure
+            label={removing.label}
+            refusal={removal.refusal}
+            onDismiss={removal.clear}
           />
-        ))}
-      </section>
-
-      <section className="meridian-settings-page__block">
-        <h3 className="meridian-settings-page__section-head">Register an account</h3>
-        {providerSections.map((section) => (
-          <div
-            key={section.provider}
-            data-provider={section.provider}
-            className="meridian-accounts__registration"
-            {...settingsControlAnchor({
-              id: providerAccountControlId(section.provider),
-              label: section.name,
-            })}
+        )}
+      {providerSections.map((section) => {
+        const { provider, name } = section;
+        const accounts = registry.accounts.filter((account) => account.provider === provider);
+        const readiness = readinessForProvider(registry.readiness, provider);
+        const installed = section.places.some(
+          ({ installation }) => installation?.state === "installed",
+        );
+        return (
+          <section
+            key={provider}
+            className="meridian-settings-provider"
+            aria-label={name}
+            data-provider={provider}
           >
-            <h4 className="meridian-settings-page__section-head">{section.name}</h4>
-            {destination?.provider === section.provider &&
-              destination.accountId !== undefined &&
-              accountTarget === undefined && (
-                <p className="meridian-settings-page__aside" role="status">
-                  The account selected for this session is no longer listed for {section.name}.
-                </p>
-              )}
-            {renderSignIn({ provider: section.provider })}
-            <TokenRegistrationForm
-              register={operations.register}
-              provider={section.provider}
-              accounts={registry.accounts}
-              secretsPlace={registry.secretsPlace}
+            <div
+              role="group"
+              className="meridian-accounts__registration"
+              aria-label="Register an account"
+              {...settingsControlAnchor({ id: providerAccountControlId(provider), label: name })}
+            >
+              <ReadinessRow
+                section={section}
+                readiness={readiness}
+                hasAccounts={accounts.length > 0}
+                installed={installed}
+              />
+              {renderSignIn({ provider }, accounts.length > 0 ? "Add account" : "Sign in")}
+              <TokenRegistrationForm
+                register={operations.register}
+                provider={provider}
+                accounts={registry.accounts}
+                secretsPlace={registry.secretsPlace}
+              />
+              {destination?.provider === provider &&
+                destination.accountId !== undefined &&
+                accountTarget === undefined && (
+                  <p className="meridian-settings-page__aside" role="status">
+                    The account selected for this session is no longer listed for {name}.
+                  </p>
+                )}
+            </div>
+            <ProviderUsage
+              section={section}
+              accounts={accounts}
+              registry={registry}
+              selected={selected}
+              renderAccountControls={renderAccountControls}
+              onSelect={chooseAccount}
             />
-          </div>
-        ))}
-      </section>
+            <ProviderCommands section={section} accounts={accounts} installed={installed} />
+            <ProviderImport provider={provider} />
+          </section>
+        );
+      })}
     </div>
   );
+}
+
+// A renewal must never focus the account button that switches the default.
+function renewalControlId(account: ListedProviderAccount): string {
+  return `renew-${account.accountId}`;
 }

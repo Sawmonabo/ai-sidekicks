@@ -19,7 +19,18 @@
   border-block-start: 1px solid var(--meridian-edge);
 }
 
+/* Let the label wrap before the selection is clipped. In a very narrow pane, stack them. */
+.meridian-settings-row:has(> .meridian-settings-row__choice) {
+  flex-wrap: wrap;
+  row-gap: var(--meridian-space-2);
+}
+
+.meridian-settings-row:has(> .meridian-settings-row__choice) > .meridian-settings-row__text {
+  flex: 1 1 22ch;
+}
+
 .meridian-settings-row__choice {
+  flex: none;
   max-inline-size: 100%;
   min-inline-size: 0;
 }
