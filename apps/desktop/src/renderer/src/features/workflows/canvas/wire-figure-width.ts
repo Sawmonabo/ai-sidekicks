@@ -2,7 +2,7 @@
 // figure is set in the mono face, whose every character has the one advance, so its width is its
 // length times that advance. A character none of the face's splits holds is set in a fallback
 // face and counted a full em, the widest such a glyph is drawn. A node's count and an edge's
-// count are set so, and a node's kind words are measured the same way.
+// count are set so. The graph layout reserves the icon and title separately.
 
 import {
   MONO_ADVANCE_EM,

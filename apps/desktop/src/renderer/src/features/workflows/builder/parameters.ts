@@ -1,0 +1,35 @@
+import {
+  isWorkflowConditionMet,
+  isWorkflowLiteralParam,
+} from "@ai-sidekicks/contracts/workflow/definition/check";
+import type { WorkflowParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
+
+/** A visible field as shown in both the inspector and the node's summary. */
+export interface VisibleParameter {
+  readonly value: unknown;
+  readonly mode: "literal" | "fixed" | "expression";
+}
+
+/** Resolve a field against its siblings. The agent picker owns its associated binding. */
+export function visibleParameter(
+  kind: string,
+  field: WorkflowParamSpec,
+  params: Record<string, unknown>,
+  specs: WorkflowParamSpec[],
+): VisibleParameter | undefined {
+  if (field.type === "collection") return { value: params[field.id], mode: "literal" };
+  if (field.id === "binding" && specs.some((candidate) => candidate.type === "agent"))
+    return undefined;
+  if (
+    field.showWhen !== undefined &&
+    !isWorkflowConditionMet({ condition: field.showWhen, params, specs })
+  )
+    return undefined;
+  const value = params[field.id] ?? field.default;
+  const mode = isWorkflowLiteralParam(kind, field.id)
+    ? "literal"
+    : typeof value === "string" && value.startsWith("=")
+      ? "expression"
+      : "fixed";
+  return { value, mode };
+}

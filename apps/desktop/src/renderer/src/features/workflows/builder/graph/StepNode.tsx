@@ -1,6 +1,7 @@
+import { visibleParameter } from "../parameters.js";
 import { PACKAGES_NOT_LOCKED } from "../../components/PackageWarnings.js";
 import { workflowHandlePlacement } from "../../canvas/handles.js";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Handle, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
 import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
@@ -13,6 +14,7 @@ import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { ItemCount } from "../../canvas/ItemCount.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
@@ -46,36 +48,11 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
   useEffect(() => {
     update(id);
   }, [update, id, key]);
-  const summary = kind?.params.flatMap((param) => {
-    const value = node.params[param.id];
-    if (param.type === "callbackTool") {
-      if (typeof value !== "string" || value === "") return ["Choose a tool"];
-      const tool = data.callbackTools?.find((entry) => entry.name === value);
-      return [callbackToolLabel(value, tool?.label)];
-    }
-    if (param.type === "mcpTool" && typeof value !== "string") {
-      const name = (value as WorkflowToolBinding | undefined)?.toolName;
-      return [typeof name === "string" ? callbackToolLabel(name) : "Choose a tool"];
-    }
-    if (param.type === "agent")
-      return [
-        typeof value === "string"
-          ? data.agents?.get(value)?.name
-          : param.required === true || node.params["binding"] === undefined
-            ? "Choose a sidekick"
-            : "General",
-      ];
-    if (
-      param.type === "collection" ||
-      param.type === "project" ||
-      param.sensitive === true ||
-      param.type === "secret" ||
-      typeof value !== "string" ||
-      value === ""
-    )
-      return [];
-    return [value.split("\n")[0]];
-  })[0];
+  const { agents, callbackTools } = data;
+  const summary = useMemo(
+    () => stepSummary({ node, kind, agents, callbackTools }),
+    [node, kind, agents, callbackTools],
+  );
   const detail = data.packagesNotLocked ? PACKAGES_NOT_LOCKED : summary;
   const kindName = kind?.displayName ?? nodeKindWords(node.kind);
   const [subtitle, remainingKind] = [detail, kindName].filter(
@@ -94,7 +71,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       data-invalid={data.invalid}
     >
       <div className="meridian-workflow-node__title" data-workflow-category={kind?.category}>
-        <Glyph name={workflowKindGlyph(kind)} />
+        <Glyph name={workflowKindGlyph(kind)} size={GLYPH_SIZE_ROW} />
         {name === undefined ? (
           <strong
             onDoubleClick={(event) => {
@@ -127,7 +104,11 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
             }}
           />
         )}
-        {view?.outputCount !== undefined && <ItemCount count={view.outputCount} />}
+        {view?.outputCount !== undefined && (
+          <small>
+            <ItemCount count={view.outputCount} />
+          </small>
+        )}
       </div>
       {subtitle !== undefined && <small>{subtitle}</small>}
       {(state !== undefined || flags !== "") && (
@@ -183,4 +164,48 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
         )}
     </div>
   );
+}
+
+function stepSummary({
+  node,
+  kind,
+  agents,
+  callbackTools,
+}: Pick<StepBox["data"], "node" | "kind" | "agents" | "callbackTools">): string | undefined {
+  if (kind === undefined) return undefined;
+  for (const field of kind.params) {
+    if (
+      field.type === "collection" ||
+      field.type === "project" ||
+      field.sensitive === true ||
+      field.type === "secret"
+    )
+      continue;
+    const parameter = visibleParameter(node.kind, field, node.params, kind.params);
+    if (parameter === undefined) continue;
+    const { value, mode } = parameter;
+    if (mode === "expression") return "Expression";
+    if (field.type === "select") {
+      const choice = field.options?.find((option) => option.value === value);
+      if (choice !== undefined) return choice.label;
+      continue;
+    }
+    if (field.type === "callbackTool") {
+      if (typeof value !== "string" || value === "") return "Choose a tool";
+      const tool = callbackTools?.find((entry) => entry.name === value);
+      return callbackToolLabel(value, tool?.label);
+    }
+    if (field.type === "mcpTool" && typeof value !== "string") {
+      const name = (value as WorkflowToolBinding | undefined)?.toolName;
+      return typeof name === "string" ? callbackToolLabel(name) : "Choose a tool";
+    }
+    if (field.type === "agent")
+      return typeof value === "string"
+        ? agents?.get(value)?.name
+        : field.required === true || node.params["binding"] === undefined
+          ? "Choose a sidekick"
+          : "General";
+    if (typeof value === "string" && value !== "") return value.split("\n", 1)[0];
+  }
+  return undefined;
 }

@@ -96,13 +96,13 @@ export function subscribeToWorkflowCheckModule(listener: () => void): () => void
  * service when it places a document without a saved layout.
  */
 export function deriveWorkflowNodeBox(
-  kindWidth: number,
+  kindLabel: string,
   countWidth: number,
   handleCount: number,
   hasExtraLine: boolean,
 ): { readonly width: number; readonly height: number } {
   const size = callModule(() =>
-    workflowCheckModule.workflow_node_box(kindWidth, countWidth, handleCount, hasExtraLine),
+    workflowCheckModule.workflow_node_box(kindLabel, countWidth, handleCount, hasExtraLine),
   );
   const [width, height] = size;
   if (width === undefined || height === undefined) {
@@ -118,7 +118,7 @@ export function deriveWorkflowNodeBox(
 export function layoutWorkflow(
   document: Pick<WorkflowDraftDocument, "trigger" | "nodes" | "edges">,
   countWidth?: number,
-  kindWidths?: Readonly<Record<string, number>>,
+  kindLabels?: Readonly<Record<string, string>>,
   handleCounts?: Readonly<Record<string, number>>,
 ): WorkflowLayout {
   const nodes =
@@ -126,7 +126,7 @@ export function layoutWorkflow(
   const input = {
     nodes: nodes.map(({ id, kind }) => [id, kind]),
     edges: document.edges,
-    kindWidths,
+    kindLabels,
     handleCounts,
   };
   return JSON.parse(

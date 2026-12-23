@@ -170,8 +170,10 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
           )
         ) : (
           <Fact term="Workflow">
-            {props.workflowName}
-            {versionChip}
+            <span className="meridian-workflow-line">
+              {props.workflowName}
+              {versionChip}
+            </span>
           </Fact>
         )}
         <Fact term="Started">

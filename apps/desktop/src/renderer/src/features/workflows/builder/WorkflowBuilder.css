@@ -295,6 +295,9 @@
   gap: var(--meridian-workflow-canvas-space-1);
   align-items: center;
 }
+.meridian-workflow-node__title > small {
+  flex: none;
+}
 .meridian-workflow-node :is(strong, small) {
   white-space: nowrap;
   overflow: hidden;

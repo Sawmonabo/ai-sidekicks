@@ -1,9 +1,6 @@
 import { useId, useRef, useState } from "react";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
-import {
-  isWorkflowConditionMet,
-  isWorkflowLiteralParam,
-} from "@ai-sidekicks/contracts/workflow/definition/check";
+import { visibleParameter, type VisibleParameter } from "../parameters.js";
 import type {
   WorkflowLeafParamSpec,
   WorkflowParamSpec,
@@ -25,7 +22,9 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
     <>
       {specs.map((field) => {
         const path = `${props.path ?? inspection.node.id}/${field.id}`;
-        const value = params[field.id] ?? (field.type === "collection" ? undefined : field.default);
+        const parameter = visibleParameter(inspection.node.kind, field, params, specs);
+        if (parameter === undefined) return null;
+        const { value } = parameter;
         function set(next: unknown, key?: string): void {
           const changed = { ...params, [field.id]: next };
           if (next === undefined) delete changed[field.id];
@@ -80,11 +79,6 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
             </fieldset>
           );
         }
-        if (
-          field.showWhen !== undefined &&
-          !isWorkflowConditionMet({ condition: field.showWhen, params, specs })
-        )
-          return null;
         if (field.type === "agent")
           return (
             <AgentField
@@ -96,8 +90,6 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               params={params}
             />
           );
-        if (field.id === "binding" && specs.some((candidate) => candidate.type === "agent"))
-          return null;
         if (field.type === "callbackTool")
           return (
             <CallbackToolField
@@ -124,7 +116,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
             key={field.id}
             inspection={inspection}
             field={field}
-            value={value}
+            parameter={parameter}
             set={set}
           />
         );
@@ -147,13 +139,13 @@ function Parameter({
   path,
   inspection,
   field,
-  value,
+  parameter,
   set,
 }: {
   readonly inspection: Inspection;
   readonly field: WorkflowLeafParamSpec;
   readonly path: string;
-  readonly value: unknown;
+  readonly parameter: VisibleParameter;
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
   const controlId = useId();
@@ -161,9 +153,10 @@ function Parameter({
   const focusExpression = useRef(false);
   const [source, setSource] = useState<{ raw: string; parsed: unknown }>();
   const invalid = inspection.editing.unfinished.get(path);
-  const literal = isWorkflowLiteralParam(inspection.node.kind, field.id);
+  const { value, mode } = parameter;
+  const literal = mode === "literal";
   const canUseExpression = !literal && invalid === undefined;
-  const expression = !literal && typeof value === "string" && value.startsWith("=");
+  const expression = mode === "expression";
   const text = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
   const choices = field.options ?? [];
   const required = field.required === true ? " *" : "";

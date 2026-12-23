@@ -21,16 +21,30 @@ const NAME_TEXT: f64 = 13.0;
 const LINE_HEIGHT: f64 = 1.5;
 const SMALL_LINE: f64 = SMALL_TEXT * LINE_HEIGHT;
 const EXTRA_LINE: f64 = SPACE + SMALL_LINE;
-const MONO_ADVANCE: f64 = SMALL_TEXT * 0.93 * 0.6;
+const ROW_ICON: f64 = 3.0 * SPACE;
+const MONO_ADVANCE_EM: f64 = 0.6;
+const COUNT_ADVANCE: f64 = SMALL_TEXT * 0.93 * MONO_ADVANCE_EM;
 
 /// The width and height of a canvas box, in canvas units. A failure or resume time adds one line.
 pub fn node_box_size(
-    kind_width: f64,
+    kind_label: &str,
     count_width: f64,
     handles: u32,
     extra_line: bool,
 ) -> [f64; 2] {
-    let width = 2.0 * RING + 6.0 * SPACE + kind_width + 2.0 * SPACE + count_width;
+    // Reserve one mono advance at title size per letter and a full em for fallback glyphs.
+    let label_width = kind_label
+        .chars()
+        .map(|letter| {
+            if letter.is_ascii() {
+                MONO_ADVANCE_EM
+            } else {
+                1.0
+            }
+        })
+        .sum::<f64>()
+        * NAME_TEXT;
+    let width = 2.0 * RING + 6.0 * SPACE + ROW_ICON + label_width + 2.0 * SPACE + count_width;
     let rows = NAME_TEXT * LINE_HEIGHT + 2.0 * SMALL_LINE + 2.0 * SPACE;
     let content_height = 2.0 * RING + 4.0 * SPACE + rows;
     let handles_height = 2.0 * RING + (f64::from(handles) + 1.0) * SMALL_LINE;
@@ -46,7 +60,7 @@ pub struct WorkflowDrawing {
     nodes: Vec<(String, String)>,
     edges: Vec<WorkflowEdge>,
     #[serde(default)]
-    kind_widths: HashMap<String, f64>,
+    kind_labels: HashMap<String, String>,
     #[serde(default)]
     handle_counts: HashMap<String, usize>,
 }
@@ -65,7 +79,7 @@ impl From<&WorkflowDocument> for WorkflowDrawing {
                 .map(|(id, kind)| (id.to_owned(), kind.to_owned()))
                 .collect(),
             edges: document.edges.clone(),
-            kind_widths: HashMap::new(),
+            kind_labels: HashMap::new(),
             handle_counts: HashMap::new(),
         }
     }
@@ -89,7 +103,7 @@ impl WorkflowDrawing {
     /// Places the graph left to right. The daemon reserves the widest English compact count,
     /// while a renderer can pass the width from its own locale.
     pub fn layout(&self, count_width: Option<f64>) -> Result<WorkflowLayout, WorkflowLayoutError> {
-        let count_width = count_width.unwrap_or(5.0 * MONO_ADVANCE);
+        let count_width = count_width.unwrap_or(5.0 * COUNT_ADVANCE);
         let mut graph = Graph::<NodeLabel, EdgeLabel, GraphLabel>::new(GraphOptions::default());
         graph.set_graph(GraphLabel {
             rankdir: RankDir::LR,
@@ -115,17 +129,18 @@ impl WorkflowDrawing {
                 .map_or(0, HashSet::len)
                 .max(outputs.get(id.as_str()).map_or(0, HashSet::len))
                 .max(self.handle_counts.get(id).copied().unwrap_or_default());
-            let words = WORKFLOW_NODE_KIND_NAMES
-                .iter()
-                .find_map(|&(key, name)| (key == kind.as_str()).then_some(name))
-                .unwrap_or(kind);
-            let kind_width = self
-                .kind_widths
+            let label = self
+                .kind_labels
                 .get(kind)
-                .copied()
-                .unwrap_or_else(|| words.chars().fold(0.0, |width, _| width + MONO_ADVANCE));
+                .map(String::as_str)
+                .or_else(|| {
+                    WORKFLOW_NODE_KIND_NAMES
+                        .iter()
+                        .find_map(|&(key, name)| (key == kind.as_str()).then_some(name))
+                })
+                .unwrap_or(kind);
             let [width, height] = node_box_size(
-                kind_width,
+                label,
                 count_width,
                 u32::try_from(handles).expect("a handle per edge at most"),
                 false,

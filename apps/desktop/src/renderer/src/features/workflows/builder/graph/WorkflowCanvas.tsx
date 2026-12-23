@@ -145,6 +145,8 @@ export function WorkflowCanvas({
       id: node.id,
       type: "step",
       ...size,
+      measured: size,
+      dragging: moving.has(node.id),
       position: moving.get(node.id) ?? layout?.nodes[node.id] ?? { x: 0, y: 0 },
       selected: selection.has(node.id),
       ariaLabel: [
@@ -178,6 +180,8 @@ export function WorkflowCanvas({
       position: moving.get(note.id) ?? { x: note.x, y: note.y },
       width: note.width,
       height: note.height,
+      measured: { width: note.width, height: note.height },
+      dragging: moving.has(note.id),
       selected: selection.has(note.id),
       data: {
         note,
@@ -204,28 +208,24 @@ export function WorkflowCanvas({
   }
   // Fit a loaded graph once. A first insertion opens the inspector and changes the available area.
   const [fitOnOpen] = useState(() => layout?.viewport === undefined && boxes.length > 0);
-  const inspectedId = editing.inspectorOpen ? selected?.id : undefined;
+  const inspectedId = editing.inspectorOpen && moving.size === 0 ? selected?.id : undefined;
+  const { viewportInitialized } = flow;
   const canvasWidth = useStore((state) => state.width);
   const canvasHeight = useStore((state) => state.height);
   const minZoom = useStore((state) => state.minZoom);
-  // Opening the inspector takes space from the canvas. Reveal a clipped step once without
-  // moving the document or following the person's subsequent pans and drags.
+  // The inspector can open at drag start. Wait for the drop before revealing a clipped step.
   const reveal = useEffectEvent((id: WorkflowNodeId) => {
     const box = boxes.find((node) => node.id === id);
     const canvas = root.current;
-    if (
-      canvas === null ||
-      canvas.querySelector(".react-flow__node.dragging") !== null ||
-      box?.width === undefined ||
-      box.height === undefined
-    )
-      return;
+    if (canvas === null || box?.width === undefined || box.height === undefined) return;
     const { x, y, zoom } = flow.getViewport();
     const left = box.position.x * zoom + x;
     const top = box.position.y * zoom + y;
     const right = left + box.width * zoom;
     const bottom = top + box.height * zoom;
     const origin = canvas.getBoundingClientRect();
+    // The inspector changes the bounds before the graph's resize observer runs.
+    if (origin.width === 0 || origin.height === 0) return;
     let overlapsPanel = false;
     let topSpace = GRID;
     let bottomSpace = GRID;
@@ -248,13 +248,13 @@ export function WorkflowCanvas({
       !overlapsPanel &&
       left >= GRID &&
       top >= GRID &&
-      right <= canvasWidth - GRID &&
-      bottom <= canvasHeight - GRID
+      right <= origin.width - GRID &&
+      bottom <= origin.height - GRID
     )
       return;
     const bounds = { ...box.position, width: box.width, height: box.height };
     void flow.setViewport(
-      getViewportForBounds(bounds, canvasWidth, canvasHeight, minZoom, zoom, {
+      getViewportForBounds(bounds, origin.width, origin.height, minZoom, zoom, {
         x: `${GRID}px`,
         top: `${topSpace}px`,
         bottom: `${bottomSpace}px`,
@@ -262,8 +262,8 @@ export function WorkflowCanvas({
     );
   });
   useLayoutEffect(() => {
-    if (inspectedId !== undefined && canvasWidth > 0 && canvasHeight > 0) reveal(inspectedId);
-  }, [inspectedId, canvasWidth, canvasHeight]);
+    if (inspectedId !== undefined && viewportInitialized) reveal(inspectedId);
+  }, [inspectedId, viewportInitialized, canvasWidth, canvasHeight]);
   const edges: CanvasLink[] = [];
   for (const edge of document.edges) {
     const { input, output } = connectionPorts(graph, edge);
@@ -374,10 +374,10 @@ export function WorkflowCanvas({
     change({ ...document, layout: { ...layout, nodes: points, notes } });
   }
   function onNodesChange(changes: NodeChange<Box>[]): void {
-    const moved = new Map(moving);
+    const moved = new Map<string, WorkflowCanvasPoint>();
     let commit = false;
     for (const item of changes) {
-      if (item.type === "position" && item.position !== undefined) {
+      if (item.type === "position" && item.position !== undefined && item.dragging !== undefined) {
         moved.set(item.id, item.position);
         if (item.dragging === false) commit = true;
       }
@@ -386,10 +386,8 @@ export function WorkflowCanvas({
       "nodes",
       changes.filter((item) => item.type === "select"),
     );
-    if (commit) {
-      move(moved);
-      setMoving(new Map());
-    } else if (changes.some((item) => item.type === "position")) setMoving(moved);
+    if (commit) move(moved);
+    else if (moved.size > 0) setMoving(moved);
   }
   function keys(event: React.KeyboardEvent<HTMLDivElement>): void {
     if (isEditableTarget(event.target)) return;
@@ -489,6 +487,12 @@ export function WorkflowCanvas({
             {...(layout?.viewport === undefined ? {} : { defaultViewport: layout.viewport })}
             fitView={fitOnOpen}
             fitViewOptions={FIT_OPTIONS}
+            onNodeDragStart={(_event, _node, dragged) => {
+              setMoving(new Map(dragged.map(({ id, position }) => [id, position])));
+            }}
+            onNodeDragStop={() => {
+              setMoving(new Map());
+            }}
             onNodesChange={onNodesChange}
             onEdgesChange={(changes) => {
               editing.updateSelection(

@@ -92,12 +92,12 @@ pub fn workflow_pin_hash_json(input: &str) -> Result<String, JsError> {
 /// The width and height of a node in canvas units.
 #[wasm_bindgen]
 pub fn workflow_node_box(
-    kind_width: f64,
+    kind_label: &str,
     count_width: f64,
     handles: u32,
     extra_line: bool,
 ) -> Box<[f64]> {
-    Box::new(node_box_size(kind_width, count_width, handles, extra_line))
+    Box::new(node_box_size(kind_label, count_width, handles, extra_line))
 }
 
 /// Places nodes from their ids, kinds and edges. Throws if the graph cannot be placed.

@@ -246,7 +246,11 @@ export function validationIssues(
       const [first, ...rest] = issue.path;
       const field = spec.params.find((param) => param.id === first);
       const path = [field?.label ?? first, ...rest].join(".");
-      messages.push({ nodeIds, message: `${path} ${issue.message}` });
+      messages.push({
+        nodeIds,
+        message:
+          path === "" || path === node.name ? issue.message : [path, issue.message].join(" · "),
+      });
     }
     if (catalog === undefined) continue;
     for (const field of spec.params) {

@@ -2,7 +2,6 @@ import type { WorkflowTriggerNode } from "@ai-sidekicks/contracts/workflow/defin
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 
 import { isGlyphName, type GlyphName } from "#renderer/styles/glyphs.js";
-import { measureWireFigureWidth } from "./wire-figure-width.js";
 
 /** Resolve exactly the node implementation the workflow saved. */
 export function kindOf(
@@ -48,11 +47,4 @@ export function workflowKindGlyph(kind: WorkflowNodeKindSpec | undefined): Glyph
     default:
       return icon !== undefined && isGlyphName(icon) ? icon : "workflow";
   }
-}
-
-/** The ranker's columns hold the same labels the canvas actually draws. */
-export function workflowKindWidths(kinds: readonly WorkflowNodeKindSpec[]): Record<string, number> {
-  return Object.fromEntries(
-    kinds.map((kind) => [kind.kind, measureWireFigureWidth(kind.displayName)]),
-  );
 }
