@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{PathRules, Spawner};
+use tokio::io::AsyncReadExt as _;
 
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 
@@ -333,4 +334,13 @@ fn user_home(environment: &[(String, String)]) -> io::Result<&Path> {
                 "no home in the login environment",
             )
         })
+}
+
+// A held resource is released by closing its stream. The owner sends no further data.
+async fn wait_for_end(stream: &mut WslStream) -> io::Result<()> {
+    let mut byte = [0];
+    match stream.read(&mut byte).await? {
+        0 => Ok(()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }

@@ -100,8 +100,7 @@ pub(super) async fn inspect(
     }
     stream.reply(&listening).await?;
     if held.is_some() {
-        let mut end = [0];
-        stream.read(&mut end).await?;
+        super::wait_for_end(&mut stream).await?;
     }
     Ok(())
 }

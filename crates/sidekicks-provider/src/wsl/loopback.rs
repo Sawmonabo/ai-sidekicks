@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::Request;
+use super::{Request, wait_for_end};
 
 // Each live endpoint has one accept waiting, and only active copies use more streams.
 const MAX_CONNECTIONS: usize = 64;
@@ -115,12 +115,4 @@ pub(super) async fn accept(mut stream: WslStream, port: u16) -> io::Result<()> {
     stream.reply(&()).await?;
     copy_bidirectional(&mut stream, &mut guest).await?;
     Ok(())
-}
-
-async fn wait_for_end(stream: &mut WslStream) -> io::Result<()> {
-    let mut byte = [0];
-    match stream.read(&mut byte).await? {
-        0 => Ok(()),
-        _ => Err(io::ErrorKind::InvalidData.into()),
-    }
 }
