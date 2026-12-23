@@ -386,7 +386,7 @@ impl HostedSignIn {
                 }
             }
             if let Some(browser) = browser {
-                drop(browser.send(outcome));
+                let _unheard = browser.send(outcome);
             }
         });
     }

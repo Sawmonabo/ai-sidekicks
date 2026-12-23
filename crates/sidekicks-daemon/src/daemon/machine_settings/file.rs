@@ -494,7 +494,7 @@ impl MachineSettingsFile {
     }
 
     fn announce(&self, reading: &MachineSettingsReading) {
-        let mut listeners = self.lock_listeners();
+        let listeners = self.lock_listeners();
         listeners.outlets.send(reading);
         if let Some(sender) = &listeners.settings {
             sender.send_if_modified(|current| {

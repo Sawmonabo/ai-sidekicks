@@ -40,7 +40,7 @@ use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{text_column, unsigned_integer_column};
 use sidekicks_workflow::runs::files::read_step_files;
 use sidekicks_workspace::git::diff::branch::{BranchPair, local_branches, read_branch};
 use sidekicks_workspace::git::diff::document::{read_document, resolve_paths};
@@ -174,7 +174,7 @@ pub(crate) fn register_git_diff(
     builder.register::<GitDiffSummary, _>(
         move |request: GitDiffSummaryRequest, context: HandlerContext| {
             let review = Arc::clone(&service);
-            async move { read(context, WORKING_FOLDER_FAILURE, || review.summary(request)).await }
+            async move { read(context, WORKING_FOLDER_FAILURE, || review.summary(&request)).await }
                 .boxed()
         },
     )
@@ -259,7 +259,7 @@ impl Review {
 
     async fn summary(
         &self,
-        request: GitDiffSummaryRequest,
+        request: &GitDiffSummaryRequest,
     ) -> Result<GitDiffSummaryResponse, ReviewError> {
         let project = self.project(request.session_id).await?;
         Ok(read_summary(
@@ -379,7 +379,7 @@ impl Review {
                         newest
                             .query_row(
                                 params![session_id.text().as_str(), path.to_string_lossy()],
-                                |row| row.get::<_, u64>(0),
+                                |row| unsigned_integer_column(row, 0),
                             )
                             .optional()?
                     } else {

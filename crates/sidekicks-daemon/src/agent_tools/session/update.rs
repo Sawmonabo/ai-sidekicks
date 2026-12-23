@@ -27,9 +27,9 @@ impl SessionToolExecutor {
         let session_id = session.hosted_id()?;
         // Resolve every name before changing any of them.
         let mut links = Vec::new();
-        for (reference, adding) in [(request.link, true), (request.unlink, false)] {
+        for (reference, adding) in [(&request.link, true), (&request.unlink, false)] {
             if let Some(reference) = reference {
-                let other = resolve(&reference)?;
+                let other = resolve(reference)?;
                 let target_session_id = other.hosted_id()?;
                 if target_session_id == session_id {
                     return Err(AgentToolError::Refused(
@@ -94,7 +94,7 @@ impl SessionToolExecutor {
         for (tags, adding) in [(request.add_tags, true), (request.remove_tags, false)] {
             let Some(tags) = tags else { continue };
             let mut names = Vec::new();
-            for tag in tags.0.into_vec() {
+            for tag in tags.0 {
                 names.push(tag.as_str().to_owned());
                 let request = SessionTagRequest { session_id, tag };
                 if adding {

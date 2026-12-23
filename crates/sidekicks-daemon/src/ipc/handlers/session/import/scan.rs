@@ -3,8 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::{DistroName, Place, PlacedPath, WslPlace};
+use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::import::{
     PROVIDER_IMPORT_LIST_MAX, PROVIDER_IMPORT_REASON_MAX_LEN, ProviderImportFailure,
@@ -25,6 +24,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::project::service::{
     AttachmentPreview, ProjectAttachment, project_name_of,
 };
+use sidekicks_workspace::wsl::placed_path;
 use tokio_util::sync::CancellationToken;
 
 use super::{ImportReadError, SessionImports, internal};
@@ -110,7 +110,7 @@ impl SessionImports {
         let unreadable = listing
             .unreadable
             .iter()
-            .map(|path| wire_path(path))
+            .map(|path| placed_path(path).map_err(internal))
             .collect::<Result<_, HandlerError>>()?;
         Ok(ImportScan {
             preview: SessionImportPreviewResponse {
@@ -127,7 +127,7 @@ impl SessionImports {
     }
 
     async fn resolve_target(&self, directory: &Path) -> Target {
-        let folder = wire_path(directory).map_err(|error| reason(&error))?;
+        let folder = placed_path(directory).map_err(|error| reason(&error))?;
         self.projects
             .preview_attachment(&RepoMountAttachRequest {
                 local_path: folder.path,
@@ -175,7 +175,7 @@ impl SessionImports {
             if stop.is_cancelled() {
                 return ProviderImportOutcome::Stopped {};
             }
-            let source = match wire_path(&conversation.file) {
+            let source = match placed_path(&conversation.file) {
                 Ok(path) => path,
                 Err(error) => return refused(&error),
             };
@@ -266,23 +266,6 @@ fn repository_key(
     let distro = sidekicks_workspace::wsl::distribution_place(folder.place.as_ref())
         .map(|place| place.distro.as_str().to_owned());
     (distro, folder.repository_key().to_owned())
-}
-
-fn wire_path(path: &Path) -> Result<PlacedPath, HandlerError> {
-    if sidekicks_platforms::PathRules::NATIVE.has_drive_letters()
-        && let Some(path) = sidekicks_platforms::distribution_of(path)
-    {
-        return Ok(PlacedPath {
-            path: FilesystemPath::new(path.linux_path).map_err(internal)?,
-            place: Some(WslPlace {
-                distro: DistroName::new(path.distro).map_err(internal)?,
-            }),
-        });
-    }
-    Ok(PlacedPath {
-        path: FilesystemPath::new(path.to_string_lossy().into_owned()).map_err(internal)?,
-        place: None,
-    })
 }
 
 fn reason(error: &impl std::fmt::Display) -> Reason {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::{DistroName, Place, WindowsPlace, WslPlace};
+use sidekicks_contracts::place::{DistroName, Place, PlacedPath, WindowsPlace, WslPlace};
 use sidekicks_contracts::repo::folders::{
     MachineFolderListFolderRequest, RepoMountRootResolutionReason,
 };
@@ -293,32 +293,43 @@ pub fn join(place: Option<&Place>, folder: &Path, name: &str) -> PathBuf {
     folder.join(name)
 }
 
+/// Separate a Windows distribution share from its Linux path without starting the distribution.
+pub fn placed_path(path: &Path) -> Result<PlacedPath, RepoRefusal> {
+    let text = path.to_str().ok_or_else(invalid_path)?;
+    let (value, place) = if native_place().is_some()
+        && let Some(unc) = distribution_of(path)
+    {
+        let distro = DistroName::new(unc.distro).ok_or_else(invalid_path)?;
+        (unc.linux_path, Some(WslPlace { distro }))
+    } else {
+        (text.to_owned(), None)
+    };
+    Ok(PlacedPath {
+        path: FilesystemPath::new(value).map_err(|_| invalid_path())?,
+        place,
+    })
+}
+
 /// The path and its actual disk. A Windows drive reached through a Linux mount stays on Windows.
 pub async fn locate(
     spawner: &Spawner,
     path: &FilesystemPath,
     requested: Option<&WslPlace>,
 ) -> Result<(FilesystemPath, Option<Place>), RepoRefusal> {
-    let mut path = path.clone();
-    let mut requested = requested.cloned();
-    if native_place().is_some()
-        && let Some(unc) = distribution_of(Path::new(path.as_str()))
+    let PlacedPath { path, place } = placed_path(Path::new(path.as_str()))?;
+    if let (Some(explicit), Some(share)) = (requested, place.as_ref())
+        && explicit != share
     {
-        let distro = DistroName::new(unc.distro).ok_or_else(invalid_path)?;
-        let place = WslPlace { distro };
-        if requested.as_ref().is_some_and(|other| other != &place) {
-            return Err(invalid_path());
-        }
-        requested = Some(place);
-        path = FilesystemPath::new(unc.linux_path).map_err(|_| invalid_path())?;
+        return Err(invalid_path());
     }
+    let requested = place.as_ref().or(requested);
     let Some(requested) = requested else {
         if !PathRules::NATIVE.names_complete_location(path.as_str()) {
             return Err(invalid_path());
         }
         return Ok((path, native_place()));
     };
-    let place = distribution(spawner, &requested).await?;
+    let place = distribution(spawner, requested).await?;
     if !PathRules::Posix.names_complete_location(path.as_str()) {
         return Err(invalid_path());
     }

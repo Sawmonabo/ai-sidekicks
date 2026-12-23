@@ -1,4 +1,4 @@
-import type { Input, WebContents } from "electron";
+import type { Input, InputEvent, WebContents } from "electron";
 import { matchKeybindingPress, parseKeybinding, type KeybindingPress } from "tinykeys";
 import type { PreviewChord, PreviewPaneRect, PreviewPlacement } from "#shared/preview.js";
 
@@ -26,7 +26,9 @@ function matches(bindings: readonly KeybindingPress[], press: Press): boolean {
   return bindings.some((binding) => matchKeybindingPress(keyboard, binding));
 }
 
-function describe(input: Input): Press {
+function describe(
+  input: Pick<Input, "key" | "code" | "control" | "meta" | "alt" | "shift" | "isComposing">,
+): Press {
   return {
     key: input.key,
     code: input.code,
@@ -59,16 +61,15 @@ export class PageKeys {
   public listenToTools(tools: WebContents, toggle: () => void): void {
     if (this.#listening.has(tools)) return;
     this.#listening.add(tools);
-    tools.on("input-event", (_event, received) => {
-      // Electron delivers Chromium's keyboard fields with the otherwise generic input event.
-      const input = received as unknown as Input;
-      if (
-        input.type === "rawKeyDown" &&
-        !input.isComposing &&
-        !input.isAutoRepeat &&
-        this.claim(input) === "inspect"
-      )
-        toggle();
+    // Docked developer tools deliver raw input without the page's before-input event.
+    tools.on("input-event", (_event, input: InputEvent & Partial<Input>) => {
+      if (input.type !== "rawKeyDown" || input.isAutoRepeat || input.isComposing) return;
+      const { key, code, control, meta, alt, shift } = input;
+      if (typeof key !== "string" || typeof code !== "string") return;
+      if (control === undefined || meta === undefined || alt === undefined || shift === undefined)
+        return;
+      const press = describe({ key, code, control, meta, alt, shift, isComposing: false });
+      if (matches(this.#inspect, press)) toggle();
     });
   }
 }

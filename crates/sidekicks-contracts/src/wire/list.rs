@@ -174,6 +174,15 @@ impl<T, const MIN: usize, const MAX: usize> UniqueList<T, MIN, MAX> {
     }
 }
 
+impl<T, const MIN: usize, const MAX: usize> IntoIterator for UniqueList<T, MIN, MAX> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_vec().into_iter()
+    }
+}
+
 impl<T: JsonSchema + ListKey, const MIN: usize, const MAX: usize> JsonSchema
     for UniqueList<T, MIN, MAX>
 {

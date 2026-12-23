@@ -32,9 +32,7 @@ use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff};
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::time::Instant;
 

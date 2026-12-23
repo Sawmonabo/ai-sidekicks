@@ -28,6 +28,8 @@ use super::{DigestError, EmailDigest, MailMessage, MailResult, Stamp, deadline, 
 struct Schedule {
     delivery: Option<Timestamp>,
     refresh: Option<Timestamp>,
+    // A keychain recheck wakes the scheduler without authorizing a refresh or a send.
+    account_recheck: Option<Timestamp>,
     // Only watch new entries while there is no earlier candidate.
     watch_entries: bool,
 }
@@ -128,7 +130,8 @@ impl EmailDigest {
                     }
                     after_wake = false;
                     failures.mark_succeeded();
-                    ArmedInstant::arm(&self, next.map(SystemTime::from));
+                    let wake = next.into_iter().chain(schedule.account_recheck).min();
+                    ArmedInstant::arm(&self, wake.map(SystemTime::from));
                 }
                 Err(error) => self.retry(&failures, &error),
             }
@@ -185,9 +188,16 @@ impl EmailDigest {
                     schedule.refresh = refresh.map(|at| at.max(refresh_retry.unwrap_or(at)));
                     sign_in == AttentionMailSignIn::SignedIn
                 }
-                Err(error) if !settings.enabled => return Err(error.into()),
-                // A locked store when mail is due must count as this period's failed attempt.
-                Err(_) => true,
+                Err(error) => {
+                    // A locked store hides the idle refresh time. Recheck in one period even
+                    // without new entries, but still count any earlier delivery that's due.
+                    tracing::debug!(
+                        cause = ?error.cause(),
+                        "the mail sign-in could not be read, scheduling a keychain recheck"
+                    );
+                    schedule.account_recheck = Some(deadline(self.now(), period(settings.after)));
+                    true
+                }
             }
         } else {
             settings.enabled && self.has_password(&server).await.unwrap_or(true)

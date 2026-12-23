@@ -83,7 +83,7 @@ impl ToolServerListener {
         data_folder: &Path,
         stop: CancellationToken,
     ) -> Result<Self, ToolServerListenerError> {
-        let port_file = data_folder.join(PORT_FILE_NAME);
+        let port_file = port_file_path(data_folder);
         let kept = read_kept_port(&port_file).await?;
         let listener = match kept {
             Some(kept) => match bind_kept_port(kept).await? {
@@ -249,9 +249,7 @@ fn answer_unmounted(uri: &Uri) -> Response {
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
-/// The file in `data_folder` that keeps the listener's port, which another crate's tests read the
-/// kept port from.
-#[cfg(any(test, feature = "test-support"))]
+/// The local tool listener records its port here so it can be reused or erased with its data.
 pub fn port_file_path(data_folder: &Path) -> PathBuf {
     data_folder.join(PORT_FILE_NAME)
 }
@@ -278,7 +276,7 @@ pub(super) mod tests {
     use tokio::time::timeout;
     use tokio_util::sync::{CancellationToken, DropGuard};
 
-    use super::{PORT_FILE_NAME, ToolServerListener};
+    use super::{ToolServerListener, port_file_path};
     use crate::tools::entries::tests::spawn_at;
     use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
     use crate::tools::server::ToolServerPath;
@@ -557,7 +555,7 @@ pub(super) mod tests {
                 .local_addr()
                 .expect("the stand-in has a port")
                 .port();
-            tokio::fs::write(data_folder.path().join(PORT_FILE_NAME), held.to_string())
+            tokio::fs::write(port_file_path(data_folder.path()), held.to_string())
                 .await
                 .expect("the held port is kept");
             let beside = bind().await.expect("a wildcard-bound port moves");
