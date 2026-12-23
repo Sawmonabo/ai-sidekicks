@@ -13,6 +13,7 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use super::retries::arm_retry;
 use super::{EngineTick, ReadiedNext, RunArrivals, RunTurn, TurnReadied, ending, still_ready};
 use crate::definitions::kept_values::remove_dropped;
+use crate::engine::chain::close_chain_card;
 use crate::engine::event_record::EngineFault;
 use crate::engine::payload_reservations::forget_payloads;
 use crate::engine::tick::commit::{RunTurnCommit, RunTurnCommitFailure};
@@ -131,7 +132,8 @@ impl EngineTick {
             self.apply_cancel(&mut live, &mut turn, intake).await;
             self.apply_follow_ups(&mut live, &mut turn).await;
         }
-        let ask_chain = if std::mem::take(&mut live.needs_chain_check) {
+        let check_chain = std::mem::take(&mut live.needs_chain_check);
+        let ask_chain = if check_chain {
             self.check_chain(&mut live, &mut turn, &mut held_dispatches)
                 .await
         } else {
@@ -222,6 +224,14 @@ impl EngineTick {
                 self.ask_people(&mut live, asks).await;
                 if let Some(root) = ask_chain {
                     self.ask_chain(&mut live, root).await;
+                } else if check_chain {
+                    close_chain_card(
+                        &self.pool,
+                        self.person_waits.cards.as_ref(),
+                        run_id,
+                        &live.record,
+                    )
+                    .await;
                 }
                 self.needs_deadline_read |= std::mem::take(&mut live.needs_deadline_read);
                 if let Some(ending_event_id) = ending_event_id {

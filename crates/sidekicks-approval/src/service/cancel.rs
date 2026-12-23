@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use sidekicks_contracts::approval::ApprovalState;
 use sidekicks_contracts::approval::events::ApprovalCanceledPayload;
+use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
@@ -16,6 +17,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, js
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
 };
+use sidekicks_workflow::runs::record::chain_question_waiting_condition;
 
 use super::{
     ApprovalService, ApprovalServiceError, PENDING_GUARD_INDEX, RaisedCardKey,
@@ -230,10 +232,18 @@ fn cancellation(
     };
     let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalCanceled)?;
 
-    let statement = settle_pending_statement(
+    let mut statement = settle_pending_statement(
         &request.approval_request_id,
         ApprovalSettlement::Canceled,
         &canceled_at,
     );
+    // A step or trigger can join the chain between the withdrawal read and its write.
+    if matches!(request.holder, ApprovalHolder::Wait { node_id: None, .. }) {
+        statement.sql = Cow::Owned(format!(
+            "{} AND NOT {}",
+            statement.sql,
+            chain_question_waiting_condition("approval_requests.workflow_run_id"),
+        ));
+    }
     Ok((statement, draft.with_occurred_at(canceled_at)))
 }

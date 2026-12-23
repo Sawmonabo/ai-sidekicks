@@ -74,12 +74,16 @@ static RUN_CANCELLATION_SQL: LazyLock<String> = LazyLock::new(|| {
     version.definition_id, run.workflow_version_id, {first_mode},
     EXISTS (SELECT 1 FROM run_execution_contexts AS context
              WHERE context.run_id = run.id AND context.released_at IS NULL),
-    {epoch}
+    {epoch},
+    EXISTS (SELECT 1 FROM workflow_steps WHERE workflow_run_id = run.id
+            AND wait_cause = '{chain}' AND status = '{waiting}')
   FROM workflow_runs AS run
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
   WHERE run.id = @run_id",
         first_mode = FIRST_NON_RETRY_MODE_SQL.as_str(),
         epoch = crate::runs::record::RUN_EPOCH_SQL,
+        chain = <&'static str>::from(WorkflowWaitCause::Chain),
+        waiting = <&'static str>::from(WorkflowStepStatus::Waiting),
     )
 });
 
@@ -135,6 +139,8 @@ pub(crate) struct WorkflowRunCancellationWrite {
     /// The approval waits the cancel ends, each with its step, whose cards are withdrawn once the
     /// write commits.
     pub(crate) withdrawn_cards: Vec<(WorkflowStepKey, UuidTextForm)>,
+    /// A shared question needs checking when the cancel releases a held child start.
+    pub(crate) held_chain_start: bool,
     /// Whether the run held an execution context, which the write releases, so its session is
     /// swept out of a removed tree once the write commits.
     pub(crate) is_bound: bool,
@@ -160,21 +166,30 @@ pub(crate) fn workflow_run_cancellation_statements(
 ) -> rusqlite::Result<Option<WorkflowRunCancellationWrite>> {
     let workflow_run_id = cancellation.workflow_run_id;
     let run_text = workflow_run_id.text();
-    let Some((session_id, mode, definition_id, workflow_version_id, retried_mode, is_bound, epoch)) =
-        connection
-            .prepare_cached(RUN_CANCELLATION_SQL.as_str())?
-            .query_row(named_params! { "@run_id": run_text.as_str() }, |row| {
-                Ok((
-                    text_column(row, 0, |text| SessionId::new(&text))?,
-                    text_column(row, 1, closed_word::<WorkflowRunMode>)?,
-                    text_column(row, 2, |text| WorkflowDefinitionId::new(&text))?,
-                    text_column(row, 3, |text| WorkflowVersionId::new(&text))?,
-                    optional_text_column(row, 4, closed_word::<WorkflowRunMode>)?,
-                    row.get::<_, bool>(5)?,
-                    WorkflowRunEpoch(safe_int_column(row, 6)?),
-                ))
-            })
-            .optional()?
+    let Some((
+        session_id,
+        mode,
+        definition_id,
+        workflow_version_id,
+        retried_mode,
+        is_bound,
+        epoch,
+        held_chain_start,
+    )) = connection
+        .prepare_cached(RUN_CANCELLATION_SQL.as_str())?
+        .query_row(named_params! { "@run_id": run_text.as_str() }, |row| {
+            Ok((
+                text_column(row, 0, |text| SessionId::new(&text))?,
+                text_column(row, 1, closed_word::<WorkflowRunMode>)?,
+                text_column(row, 2, |text| WorkflowDefinitionId::new(&text))?,
+                text_column(row, 3, |text| WorkflowVersionId::new(&text))?,
+                optional_text_column(row, 4, closed_word::<WorkflowRunMode>)?,
+                row.get::<_, bool>(5)?,
+                WorkflowRunEpoch(safe_int_column(row, 6)?),
+                row.get::<_, bool>(7)?,
+            ))
+        })
+        .optional()?
     else {
         return Ok(None);
     };
@@ -233,6 +248,7 @@ pub(crate) fn workflow_run_cancellation_statements(
         questions_settled,
         results_posted,
         withdrawn_cards,
+        held_chain_start,
         is_bound,
     }))
 }

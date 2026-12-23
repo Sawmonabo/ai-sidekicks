@@ -192,13 +192,11 @@ async fn an_answer_resumes_its_step_only_while_its_wait_holds(#[case] case: Answ
 }
 
 /// Keep going over two runs of one chain, the first run's held step in its session and the
-/// other's in another, is one write: the kept-going update and the answer's row first, the
+/// other's in another, is one write. It checks the question, marks it kept going and writes the
 /// card's `approval.approved`, `gate.resolved` with no node, each held step's `phase.resumed` and
 /// each run's `workflow.run.resumed`, each session's events at its own consecutive sequences; both
-/// rows `running` with no wait column. A second Keep going is refused at the kept-going update and
-/// writes nothing in either session. Mutations: a held step left `waiting`; the answer's row
-/// written without the moves; the kept-going update not the write's first statement; the card's
-/// answer left out of the write.
+/// rows `running` with no wait column. An answer after the last start left or another answer
+/// committed writes nothing in either session.
 #[tokio::test]
 async fn keep_going_moves_every_held_step_in_one_write() {
     let harness = TurnHarness::new().await;
@@ -289,6 +287,31 @@ async fn keep_going_moves_every_held_step_in_one_write() {
         with_card_answer(gate, test_session_id()).1
     };
 
+    // The last start can leave between reading the held steps and committing the decision.
+    harness
+        .rows
+        .execute(
+            "UPDATE workflow_steps SET wait_cause = 'account', wait_account_id = 'account-1'
+         WHERE wait_cause = 'chain'",
+            [],
+        )
+        .expect("both steps leave the chain wait");
+    let stale = keep_going_write(&keep_going(1), card(), fresh_turns(), &held, &at);
+    let failure = RunTurnCommit::append_together(writes(stale), &harness.appender, &harness.pool)
+        .await
+        .expect_err("an unheld question cannot take a decision");
+    assert_eq!(
+        failure.error.refused_statement_index(),
+        Some(KEEP_GOING_STATEMENT_INDEX)
+    );
+    harness
+        .rows
+        .execute(
+            "UPDATE workflow_steps SET wait_cause = 'chain', wait_account_id = NULL
+         WHERE wait_cause = 'account'",
+            [],
+        )
+        .expect("both steps wait on the chain again");
     let turns = keep_going_write(&keep_going(1), card(), fresh_turns(), &held, &at);
     RunTurnCommit::append_together(writes(turns), &harness.appender, &harness.pool)
         .await

@@ -11,6 +11,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
 
+use crate::engine::chain::close_chain_card;
 use crate::engine::event_record::EngineFault;
 use crate::engine::start::ReloadedStep;
 use crate::engine::tick::commit::{RunEnding, RunLiveStep, RunTurnCommit};
@@ -129,6 +130,18 @@ impl EngineTick {
                     )
                     .await;
                 withdraw_cards(self.person_waits.cards.as_ref(), &record, session_id, cards).await;
+                if unsettled
+                    .iter()
+                    .any(|row| row.wait_cause == Some(WorkflowWaitCause::Chain))
+                {
+                    close_chain_card(
+                        &self.pool,
+                        self.person_waits.cards.as_ref(),
+                        run_id,
+                        &record,
+                    )
+                    .await;
+                }
             }
             Err(failure) => {
                 self.deadlines.skip_run(run_id);

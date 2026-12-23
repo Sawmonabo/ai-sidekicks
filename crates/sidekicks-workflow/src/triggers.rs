@@ -49,8 +49,8 @@ mod store;
 mod webhook;
 pub(crate) use store::disarm_statements;
 
-/// Cached reads of a definition, an active run, a log page, held fires, paused starts, a token and a result.
-pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 9;
+/// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
+pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
 pub struct TriggerServices {
@@ -357,6 +357,11 @@ impl Worker {
             .restore_starts()
             .await
             .map_err(HandlerError::Internal)?;
+        self.services
+            .engine
+            .close_unheld_chain_cards()
+            .await
+            .map_err(HandlerError::Internal)?;
         Ok(WorkflowEnabledUpdateResponse {
             definition_id,
             enabled,
@@ -404,6 +409,9 @@ impl Worker {
         if let Err(error) = self.services.engine.restore_starts().await {
             self.services.engine.starts.set(true);
             tracing::error!(%error,"could not recover the paused workflow starts");
+        }
+        if let Err(error) = self.services.engine.close_unheld_chain_cards().await {
+            tracing::error!(%error, "workflow triggers could not withdraw unused chain questions");
         }
     }
 

@@ -271,6 +271,17 @@ async fn the_restart_settle_cancels_only_unheld_cards() {
             .expect("the chain question reads"),
         WorkflowGateLookup::Pending(chain),
     );
+    // A withdrawal queued before this holder arrived cannot take the shared question away.
+    let withdrawals = fixture
+        .service
+        .withdraw_workflow_gates(
+            fixture.session_id,
+            vec![chain_card(&fixture, ENDED_RUN_ID).wait_id],
+        )
+        .await
+        .expect("the card reads");
+    assert!(matches!(withdrawals.as_slice(), [Ok(())]));
+    assert_eq!(card_state(&fixture, chain), "pending");
     let held = fixture
         .service
         .raise_workflow_gate(step_card(&fixture, RUN_ID, wait_id(1)))

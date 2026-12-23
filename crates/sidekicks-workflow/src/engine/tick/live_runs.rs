@@ -84,7 +84,7 @@ pub(crate) struct LiveRun {
     /// the run's cap, or took a late answer, so the deadline clock is read again once the turn's
     /// write commits.
     pub(crate) needs_deadline_read: bool,
-    /// A step reached its chain limit or came back still waiting on it.
+    /// A step entered or left a chain wait, or came back still waiting on it.
     pub(crate) needs_chain_check: bool,
     /// The deadline arm and clear lines of the run's turn, each on its step or, for the run's
     /// cap, on none, recorded once its write commits.

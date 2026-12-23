@@ -7,7 +7,7 @@ mod children;
 
 use std::sync::{Arc, LazyLock};
 
-use crate::engine::chain::read_chain_question;
+use crate::engine::chain::{chain_question_guard, close_chain_card, read_chain_question};
 use crate::runs::gate_resolution::{
     ApprovalCardAnswer, WorkflowGateAnswer, gate_resolution_statement, gate_resolved_payload,
 };
@@ -224,7 +224,7 @@ impl WorkflowRunControls {
     }
 
     /// Keeps a chain's declined card and its gate record in one write before canceling the runs.
-    /// If a competing answer settled the card first, no cancel is sent.
+    /// If a competing answer settled the card or the last start left, no cancel is sent.
     pub(crate) async fn decline_chain(
         &self,
         gate: WorkflowGateAnswer,
@@ -243,6 +243,8 @@ impl WorkflowRunControls {
         let session_id = question.keys.session_id;
         let event = SessionEvent::WorkflowGateResolved(gate_resolved_payload(&gate, question.keys));
         let mut transactional_prelude = card.statements;
+        let question_guard = transactional_prelude.len();
+        transactional_prelude.push(chain_question_guard(&root));
         transactional_prelude.push(gate_resolution_statement(&gate));
         let linkage = SessionEventLinkage {
             transactional_prelude,
@@ -259,7 +261,13 @@ impl WorkflowRunControls {
                 self.stop_chain(root).await?;
                 Ok(true)
             }
-            Err(error) if error.refused_statement_index() == Some(0) => Ok(false),
+            Err(error)
+                if error
+                    .refused_statement_index()
+                    .is_some_and(|index| index == 0 || index == question_guard) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -361,6 +369,7 @@ impl WorkflowRunControls {
                 questions_settled,
                 results_posted,
                 withdrawn_cards,
+                held_chain_start,
                 is_bound,
             } = write;
             let mut preceding_events = std::iter::once(&canceled_event)
@@ -398,6 +407,10 @@ impl WorkflowRunControls {
                         )
                         .await;
                     withdraw_cards(self.cards.as_ref(), &record, session_id, withdrawn_cards).await;
+                    if held_chain_start {
+                        close_chain_card(&self.pool, self.cards.as_ref(), workflow_run_id, &record)
+                            .await;
+                    }
                     self.recorder.end_run(workflow_run_id);
                     let event_id = receipt
                         .preceding_ids

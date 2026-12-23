@@ -234,6 +234,7 @@ impl EngineTick {
                 commit.settle_wait_question(&wait_id, outcome, &at);
             }
             Some(EndedPersonWait::Card { wait_id }) => live.withdrawn_cards.push((step, wait_id)),
+            Some(EndedPersonWait::Chain) => live.needs_chain_check = true,
             None => {}
         }
         answer.expect("a settlement answers")
@@ -772,6 +773,8 @@ pub(super) async fn sort_losers(
 
 /// A person wait a settlement ends unanswered.
 enum EndedPersonWait {
+    /// The step lost its held start. Other runs or triggers can still hold the question.
+    Chain,
     /// A form's or a reply's, whose question is marked with how it ended.
     Question {
         /// The wait.
@@ -792,14 +795,17 @@ enum EndedPersonWait {
 /// one included, since its answer cleared its wait before its settlement.
 fn ended_person_wait(live: &LiveRun, report: &StepReport) -> Option<EndedPersonWait> {
     let live_step = live.steps.get(&report.step.execution_index.get())?;
-    let wait_id = live_step.wait_id?;
     match live_step.wait_cause? {
         WorkflowWaitCause::Form | WorkflowWaitCause::Reply => {}
-        WorkflowWaitCause::Approval => return Some(EndedPersonWait::Card { wait_id }),
-        WorkflowWaitCause::Account | WorkflowWaitCause::Timer | WorkflowWaitCause::Chain => {
-            return None;
+        WorkflowWaitCause::Approval => {
+            return Some(EndedPersonWait::Card {
+                wait_id: live_step.wait_id?,
+            });
         }
+        WorkflowWaitCause::Chain => return Some(EndedPersonWait::Chain),
+        WorkflowWaitCause::Account | WorkflowWaitCause::Timer => return None,
     }
+    let wait_id = live_step.wait_id?;
     let outcome = if matches!(
         &report.kind,
         StepReportKind::Settled(StepSettlement::Failed {

@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::params;
 use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
@@ -16,11 +16,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 
 use super::{WorkflowRunControlError, WorkflowRunControls};
-use crate::engine::chain::chain_wait_id;
-use crate::engine::ports::PortError;
-use crate::runs::record::{
-    chain_question_waiting_condition, finished_run_condition, parked_run_condition,
-};
+use crate::runs::record::{finished_run_condition, parked_run_condition};
 
 static DESCENDANTS: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -49,15 +45,6 @@ static STOPPED: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static LAST_WAIT_CLOSED: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT root.id, root.session_id FROM workflow_runs AS run
-       JOIN workflow_runs AS root ON root.id = run.chain_root_run_id
-      WHERE run.id = ?1 AND root.chain_kept_going = 0 AND NOT {waiting}",
-        waiting = chain_question_waiting_condition("root.id")
-    )
-});
-
 impl WorkflowRunControls {
     /// Cancels the parent first so it cannot start another call, then drains its active children.
     pub(crate) async fn cancel_family(
@@ -79,9 +66,6 @@ impl WorkflowRunControls {
                 break;
             }
         }
-        self.close_chain_card(run)
-            .await
-            .map_err(HandlerError::Internal)?;
         Ok(response)
     }
 
@@ -158,35 +142,6 @@ impl WorkflowRunControls {
             })
             .await?;
         self.cancel_remaining(runs, None).await?;
-        Ok(())
-    }
-
-    async fn close_chain_card(&self, run: WorkflowRunId) -> Result<(), PortError> {
-        let card = self
-            .pool
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, PortError>(
-                    connection
-                        .prepare_cached(&LAST_WAIT_CLOSED)?
-                        .query_row([run.text().as_str()], |row| {
-                            Ok((
-                                text_column(row, 0, |text| WorkflowRunId::new(&text))?,
-                                text_column(row, 1, |text| SessionId::new(&text))?,
-                            ))
-                        })
-                        .optional()?,
-                )
-            })
-            .await?;
-        if let Some((root, session)) = card {
-            for result in self
-                .cards
-                .withdraw(session, vec![chain_wait_id(&root)])
-                .await?
-            {
-                result?;
-            }
-        }
         Ok(())
     }
 }

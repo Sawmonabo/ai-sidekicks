@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
-use sidekicks_contracts::approval::ApprovalDecision;
+use sidekicks_contracts::approval::{ApprovalDecision, ApprovalState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -31,6 +31,7 @@ use sidekicks_store::database::stored_column::{safe_int_column, text_column};
 use tokio::sync::oneshot;
 
 use crate::engine::WorkflowEngine;
+use crate::engine::event_record::{EngineFault, RunEngineRecord};
 use crate::engine::ports::{ApprovalCardRaiser, PortError, WorkflowApprovalCardRequest};
 use crate::engine::tick::commit::RunTurnCommit;
 use crate::engine::waits::{PersonWaitRefusal, step_key};
@@ -39,12 +40,109 @@ use crate::runs::gate_resolution::{
 };
 use crate::runs::record::chain_question_waiting_condition;
 
+static LAST_WAIT_CLOSED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT root.id, root.session_id FROM workflow_runs AS run
+       JOIN workflow_runs AS root ON root.id = run.chain_root_run_id
+      WHERE run.id = ?1 AND root.chain_kept_going = 0 AND NOT {waiting}",
+        waiting = chain_question_waiting_condition("root.id")
+    )
+});
+
+/// Withdraws the shared card after a held step leaves. A parallel step or trigger can still
+/// hold the same question in another session.
+pub(super) async fn close_chain_card(
+    pool: &DatabaseReadPool,
+    cards: &dyn ApprovalCardRaiser,
+    run: WorkflowRunId,
+    record: &RunEngineRecord,
+) {
+    let card = pool
+        .read(ReadLength::Short, move |connection| {
+            Ok::<_, PortError>(
+                connection
+                    .prepare_cached(&LAST_WAIT_CLOSED)?
+                    .query_row([run.text().as_str()], |row| {
+                        Ok((
+                            text_column(row, 0, |text| WorkflowRunId::new(&text))?,
+                            text_column(row, 1, |text| SessionId::new(&text))?,
+                        ))
+                    })
+                    .optional()?,
+            )
+        })
+        .await;
+    let result = match card {
+        Ok(Some((root, session))) => withdraw_chain_card(cards, root, session).await,
+        Ok(None) => return,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        record
+            .fault(None, EngineFault::CardWithdrawFailed, error.as_ref())
+            .await;
+    }
+}
+
+async fn withdraw_chain_card(
+    cards: &dyn ApprovalCardRaiser,
+    root: WorkflowRunId,
+    session: SessionId,
+) -> Result<(), PortError> {
+    for result in cards.withdraw(session, vec![chain_wait_id(&root)]).await? {
+        result?;
+    }
+    Ok(())
+}
+
 impl WorkflowEngine {
     /// Raises the root's shared question once a held trigger has recorded its pending start.
     pub(crate) async fn hold_trigger(&self, root: WorkflowRunId) -> Result<(), HandlerError> {
         raise_chain_card(&self.reloader.pool, self.controls.cards.as_ref(), root)
             .await
             .map_err(HandlerError::Internal)
+    }
+
+    /// A trigger replacement or removal can discard held starts across several chains. Walk
+    /// only pending cards, in bounded pages, after the trigger rows commit.
+    pub(crate) async fn close_unheld_chain_cards(&self) -> Result<(), PortError> {
+        static ORPHANS: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT card.session_id, card.wait_id FROM approval_requests AS card
+                 WHERE card.state = '{pending}' AND card.wait_id IS NOT NULL
+                   AND card.node_id IS NULL AND (card.session_id, card.wait_id) > (?1, ?2)
+                   AND NOT {waiting}
+                 ORDER BY card.session_id, card.wait_id LIMIT 32",
+                pending = <&'static str>::from(ApprovalState::Pending),
+                waiting = chain_question_waiting_condition("card.workflow_run_id"),
+            )
+        });
+        let mut cursor = [String::new(), String::new()];
+        loop {
+            let cards = self
+                .reloader
+                .pool
+                .read(ReadLength::Short, move |connection| {
+                    let mut statement = connection.prepare_cached(&ORPHANS)?;
+                    let page = statement
+                        .query_map(cursor, |row| {
+                            Ok((
+                                text_column(row, 0, |text| SessionId::new(&text))?,
+                                text_column(row, 1, |text| WorkflowRunId::new(&text))?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok::<_, PortError>(page)
+                })
+                .await?;
+            let Some((session, root)) = cards.last() else {
+                return Ok(());
+            };
+            cursor = [session.to_string(), root.to_string()];
+            for (session, root) in cards {
+                withdraw_chain_card(self.controls.cards.as_ref(), root, session).await?;
+            }
+        }
     }
 }
 
@@ -70,16 +168,21 @@ pub(super) async fn raise_chain_card(
     Ok(())
 }
 
+static PENDING_QUESTION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 WHERE {}",
+        chain_question_waiting_condition("@root")
+    )
+});
+
 async fn pending_question(
     pool: &DatabaseReadPool,
     root: WorkflowRunId,
 ) -> Result<Option<ChainQuestion>, PortError> {
-    static PENDING: LazyLock<String> =
-        LazyLock::new(|| format!("SELECT 1 WHERE {}", chain_question_waiting_condition("?1")));
     pool.read(ReadLength::Short, move |connection| {
         if !connection
-            .prepare_cached(&PENDING)?
-            .exists([root.text().as_str()])?
+            .prepare_cached(&PENDING_QUESTION)?
+            .exists(named_params! { "@root": root.text().as_str() })?
         {
             return Ok(None);
         }
@@ -170,8 +273,8 @@ pub(crate) struct KeepGoingIntake {
     pub(crate) reply: oneshot::Sender<Result<(), PersonWaitRefusal>>,
 }
 
-/// Where the kept-going update sits among [`keep_going_statements`]; a refusal there means the
-/// chain has no question left to answer, which answers `workflow.step.notWaiting`.
+/// Where the live question is checked in [`keep_going_statements`]. Its refusal answers
+/// `workflow.step.notWaiting`.
 pub(crate) const KEEP_GOING_STATEMENT_INDEX: usize = 0;
 
 // Only a first run holds a count, so another run's id matches nothing.
@@ -285,18 +388,27 @@ pub(crate) fn chain_card_request(
     }
 }
 
-/// The statements of `Keep going`: the chain's first run, the run `answer` is on, reads kept going,
-/// and `answer`'s row is appended. The write is refused at [`KEEP_GOING_STATEMENT_INDEX`] when that
-/// run is no first run or its chain was already answered.
+/// Checks either answer in the same write as the card. The final held step or trigger may
+/// disappear after the card is read. A rebuild already has the decision and skips this check.
+pub(super) fn chain_question_guard(root: &WorkflowRunId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(PENDING_QUESTION.as_str()),
+        bindings: StatementBindings::Named(vec![text_binding("@root", root.text().as_str())]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Checks the question, marks the first run kept going and records the answer.
 pub(crate) fn keep_going_statements(answer: &KeepGoingAnswer) -> Vec<WriteStatement> {
     let KeepGoingAnswer(answer) = answer;
     vec![
+        chain_question_guard(&answer.workflow_run_id),
         kept_going_statement(&answer.workflow_run_id),
         gate_resolution_statement(answer),
     ]
 }
 
-/// The first of [`keep_going_statements`]: the chain's first run `root` reads kept going, expecting
+/// Marks the chain's first run `root` kept going, expecting
 /// one row, so a run that is no first run or a chain already answered refuses the write. A rebuild
 /// applies it from the answer's `workflow.gate.resolved` alone, since the answer's row is no
 /// projection.
@@ -328,8 +440,8 @@ pub(crate) fn read_chain_held_steps(
 }
 
 /// Keep going's write of `answer` at `at` over `commits`, one fresh turn of each run it touches,
-/// the chain's first run's among them: the first run's turn first, holding the kept-going update
-/// and the answer's row ahead of every other statement, then `card`'s settle, its answer event and
+/// the chain's first run's among them. The first run checks the question, marks it kept going
+/// and records its answer, then settles `card` and emits its answer event and
 /// `workflow.gate.resolved` with no node, then each of `held` resumed in its run's turn. Each
 /// turn's status move is drafted as it commits; the caller commits them together with
 /// [`RunTurnCommit::append_together`], whose refusal at [`KEEP_GOING_STATEMENT_INDEX`] means the
