@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerStatus::{Connected, Failed};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
@@ -37,6 +36,7 @@ use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_provider};
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_provider::runtime_binding::test_store::{open_store, resumable_binding_input};
+use sidekicks_session::run::engine::test_fixture::{insert_run, queue_on_test_account};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -304,8 +304,8 @@ async fn session_reading(
     let schema = database.opener()().expect("the test creates its database");
     let session_id = test_session_id();
     insert_session_row(&schema, session_id.text().as_str(), None, None);
-    insert_lead(&database, session_id, first_provider().as_str());
     let provider = first_provider();
+    let lead = insert_lead(&database, session_id, provider.as_str());
     let server_name = McpServerName::new("tracker".to_owned()).expect("a server name");
     let binding = McpServerBindingRef::User {
         provider: provider.clone(),
@@ -316,13 +316,8 @@ async fn session_reading(
         is_enabled: true,
     }];
     let run_id = test_run_id();
-    schema
-        .execute(
-            "INSERT INTO runs (run_id, session_id, state, run_version)
-             VALUES (?1, ?2, 'completed', 1)",
-            params![run_id.text().as_str(), session_id.text().as_str()],
-        )
-        .expect("the session's run is stored");
+    insert_run(&database, session_id, run_id, "completed");
+    queue_on_test_account(&database, session_id, &lead, run_id, 1);
     let bindings = Arc::new(open_store(&database).await);
     let mut leg_input = resumable_binding_input(run_id, provider.clone());
     leg_input.spawn_config.tool_servers = Some(tool_servers.clone());

@@ -236,13 +236,14 @@ mod tests {
     use sidekicks_artifact::plans::verdict::{PlanSettleOutcome, PlanVerdicts};
     use sidekicks_contracts::approval::ApprovalRequestId;
     use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+    use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_provider::driver::contract::plan_verdict::{PlanVerdict, PlanVerdictAnswer};
     use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
     use sidekicks_provider::driver::test_registry::registry_of_first_provider;
     use sidekicks_queue::provider_session::test_opening::{
         OrphanedAnswersStandIn, RecordedResumedRuns, test_provider_sessions,
     };
-    use sidekicks_session::console_state::read_session_mode;
+    use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 
     use super::PlanBuild;
     use crate::plan_verdict::resolve::tests::{device, fixture_with_lead, plan_state};
@@ -262,19 +263,15 @@ mod tests {
     ) {
         let fixture = fixture_with_lead().await;
         let session_id = fixture.store.session_id;
-        let stored_word = match stored_mode {
-            SessionMode::Build => "build",
-            SessionMode::Plan => "plan",
-        };
         fixture
             .store
-            .database
-            .reader()
-            .execute(
-                "INSERT INTO session_console_state (session_id, session_mode) VALUES (?1, ?2)
-                 ON CONFLICT (session_id) DO UPDATE SET session_mode = excluded.session_mode",
-                [session_id.text().as_str(), stored_word],
-            )
+            .writer
+            .write(vec![session_mode_change_statement(
+                &session_id,
+                stored_mode,
+                WireInstant::now().as_str(),
+            )])
+            .await
             .expect("the test stores the session's mode");
         let plan_id = fixture.take(true).await;
         let mut mock = MockProviderDriver::new();
