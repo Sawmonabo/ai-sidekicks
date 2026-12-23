@@ -6,10 +6,7 @@ use std::collections::hash_map::Entry;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::{
-    PathRules, Pty, ShellContainment, ShellLaunchWriter, ShellStart, ShellStartConfirmation,
-    TerminalStart,
-};
+use sidekicks_platforms::{PathRules, Pty, ShellContainment, ShellLaunchWriter, ShellStart};
 use tokio::runtime::Handle;
 
 /// A program and the arguments it starts with.
@@ -80,48 +77,20 @@ pub(crate) fn open_pty(
             format!("{} is not a folder", request.working_directory.display()),
         ));
     }
-    let mut start_confirmation = ShellStartConfirmation::new()?;
-    let pty = sidekicks_platforms::start_terminal(&TerminalStart {
-        program: Path::new(&request.shell_start.program),
-        arguments: &request.shell_start.arguments,
-        folder: &request.working_directory,
-        rows: request.rows,
-        columns: request.columns,
-        confirmation: &start_confirmation,
-    })?;
-    let confirmed = sidekicks_platforms::child_process_id(&pty)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the system reported no process id for the shell mode",
-            )
-        })
-        .and_then(|process_id| {
-            start_confirmation.confirm(process_id)?;
-            Ok(process_id)
-        });
-    let process_id = match confirmed {
-        Ok(process_id) => process_id,
-        Err(error) => {
-            // Closed first, so the mode reads its end closed and refuses, and the release is quick.
-            drop(start_confirmation);
-            sidekicks_platforms::release_terminal(pty, || {});
-            return Err(error);
-        }
-    };
-    let opened = OpenedPty {
-        pty,
-        hold: ShellContainment::new(process_id),
-    };
-    match start_confirmation.launch_writer() {
-        // If the caller goes away, release the confirmation before dropping the PTY. The
-        // mode must see EOF before a blocking release waits for its exit.
-        Ok(writer) => Ok((writer, opened)),
-        Err(error) => {
-            opened.release(|| {});
-            Err(error)
-        }
-    }
+    let (writer, pty, process_id) = ShellStart::open_terminal(
+        Path::new(&request.shell_start.program),
+        &request.shell_start.arguments,
+        &request.working_directory,
+        request.rows,
+        request.columns,
+    )?;
+    Ok((
+        writer,
+        OpenedPty {
+            pty,
+            hold: ShellContainment::new(process_id),
+        },
+    ))
 }
 
 impl SpawnRequest {

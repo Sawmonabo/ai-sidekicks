@@ -307,6 +307,7 @@ async fn a_paste_part_admitted_before_its_pane_s_end_is_handed_over_first_and_le
             let part = ShellPastePart {
                 paste_id: ClientUuid::new(PASTE.to_owned()).expect("the paste id is a UUID"),
                 data: "first part".to_owned(),
+                part_index: 0,
                 is_last_part: false,
             };
             input.admit_write(pane, ShellWriteInput::Paste(part))

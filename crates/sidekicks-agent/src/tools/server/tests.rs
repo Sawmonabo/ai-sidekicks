@@ -21,8 +21,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolActivityRecord, CallbackToolActivitySink, CallbackToolApprovalBasis,
-    CallbackToolApprovalOutcome, CallbackToolApprovalSeam, CallbackToolExecutor, CallbackToolHost,
-    CallbackToolPortError, CallbackToolSpawnRequest,
+    CallbackToolApprovalOutcome, CallbackToolApprovalSeam, CallbackToolDecision,
+    CallbackToolExecutor, CallbackToolHost, CallbackToolPortError, CallbackToolSpawnRequest,
 };
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
@@ -56,9 +56,14 @@ impl CallbackToolApprovalSeam for Ports {
         &'a self,
         _invocation: &'a CallbackToolInvocation,
         _provider: &'a ProviderId,
-    ) -> BoxFuture<'a, Result<CallbackToolApprovalOutcome, CallbackToolPortError>> {
+    ) -> BoxFuture<'a, Result<CallbackToolDecision, CallbackToolPortError>> {
         let basis = CallbackToolApprovalBasis::Policy;
-        async move { Ok(CallbackToolApprovalOutcome::Allow { basis }) }.boxed()
+        async move {
+            Ok(CallbackToolDecision::Ordinary(
+                CallbackToolApprovalOutcome::Allow { basis },
+            ))
+        }
+        .boxed()
     }
 }
 
@@ -66,7 +71,7 @@ impl CallbackToolExecutor for Ports {
     fn execute(
         &self,
         invocation: CallbackToolInvocation,
-        _basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
+        _access: Option<sidekicks_provider::run::posture::SharedShellAccess>,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         self.executed.fetch_add(1, Ordering::SeqCst);
         if invocation.tool_name.as_str() == wait::DESCRIPTION.name {

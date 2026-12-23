@@ -179,7 +179,11 @@ async fn run_command(
         command_id: request.command_id.clone(),
     };
     match lease
-        .take_for_run(&run, || !marks.has_input_since_prompt())
+        .take_for_run(&run, || {
+            !input.lock_pastes().is_busy()
+                && !marks.subscribe().borrow().is_running
+                && !marks.has_input_since_prompt()
+        })
         .await
     {
         Ok(true) => {}
@@ -208,19 +212,14 @@ async fn run_command(
         let mut seen = marks.subscribe();
         let at_write = *seen.borrow_and_update();
         let write = match prepared.and_then(|()| {
-            let pending = tracking.clone();
-            let reports = Arc::clone(&marks);
             input
-                .admit_run_write(run.clone(), format!("{}\r", request.command), move || {
-                    if let Some(command) = pending {
-                        command
-                            .access
-                            .admit(|| command.begin_write())
-                            .ok_or(HandlerError::Canceled)??;
-                        *lock(&reports.command) = Some(command);
-                    }
-                    Ok(())
-                })
+                .admit_run_write(
+                    run.clone(),
+                    format!("{}\r", request.command),
+                    Arc::clone(&marks),
+                    at_write,
+                    tracking.clone(),
+                )
                 .map_err(HandlerError::from)
         }) {
             Ok(admitted) => admitted.answered().await.map(|_answered| ()),
@@ -245,26 +244,39 @@ async fn run_command(
         if let Some((capture, window)) = &window {
             capture.command_began(window, true).await;
         }
-        let did_not_start = tokio::select! {
+        let start_timed_out = tokio::select! {
             biased;
             _ = seen.wait_for(|now| now.command_starts > at_write.command_starts ||
                 now.command_ends > at_write.command_ends || now.prompts > at_write.prompts) => false,
             _ = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
             () = tokio::time::sleep_until(start_deadline) => true,
         };
-        if did_not_start {
-            let cleared = match input.admit_run_write(run.clone(), "\x03".to_owned(), || Ok(())) {
+        if start_timed_out {
+            let cleared = match input.admit_run_write(
+                run.clone(),
+                "\x03".to_owned(),
+                Arc::clone(&marks),
+                at_write,
+                None,
+            ) {
                 Ok(write) => write.answered().await,
                 Err(error) => Err(error.into()),
             };
-            if let Err(error) = cleared {
+            if let Err(error) = cleared
+                && *seen.borrow() == at_write
+            {
                 tracing::warn!(
                     ?error,
                     "a shell did not accept the interrupt for its unfinished line"
                 );
             }
         }
-        let is_marked = did_not_start
+        // A start can race the deadline. If it got there first, the interrupt was
+        // withheld and this job still owns its window through its end.
+        let no_marks = start_timed_out
+            && *seen.borrow() == at_write
+            && *progress.borrow() == ShellOutputEnd::Running;
+        let is_marked = no_marks
             || tokio::select! {
                 biased;
                 marked = seen.wait_for(|now| {
@@ -272,7 +284,8 @@ async fn run_command(
                 }) => marked.is_ok(),
                 _ended = progress.wait_for(|stands| *stands != ShellOutputEnd::Running) => false,
             };
-        let (command_end, window_end) = read_end(*seen.borrow(), at_write, is_marked);
+        let (command_end, window_end) =
+            read_end(*seen.borrow(), at_write, is_marked, tracking.as_deref());
         if command_end == ShellCommandEnd::NotStarted && at_write.command_starts == 0 {
             marks.no_command_marks();
         }
@@ -332,30 +345,34 @@ fn read_end(
     now: ShellMarksSeen,
     at_write: ShellMarksSeen,
     is_marked: bool,
+    command: Option<&ShellCommand>,
 ) -> (ShellCommandEnd, CommandWindowEnd) {
     let is_started = now.command_starts > at_write.command_starts;
-    if !is_marked {
-        let window_end = if is_started {
-            CommandWindowEnd::Untold
+    let observed = || {
+        if !is_marked {
+            ShellCommandEnd::ShellEnded
+        } else if !is_started {
+            ShellCommandEnd::NotStarted
+        } else if now.command_ends > at_write.command_ends {
+            ShellCommandEnd::Exited {
+                exit_code: now.last_exit_code,
+            }
         } else {
-            CommandWindowEnd::Unrun
-        };
-        return (ShellCommandEnd::ShellEnded, window_end);
-    }
-    if !is_started {
-        return (ShellCommandEnd::NotStarted, CommandWindowEnd::Unrun);
-    }
-    if now.command_ends > at_write.command_ends {
-        let exit_code = now.last_exit_code;
-        return (
-            ShellCommandEnd::Exited { exit_code },
-            CommandWindowEnd::Exited {
-                exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
-                signal: None,
-            },
-        );
-    }
-    (ShellCommandEnd::PromptWithoutEnd, CommandWindowEnd::Untold)
+            ShellCommandEnd::PromptWithoutEnd
+        }
+    };
+    // Once a run lets go, the person can finish another command before this task wakes.
+    let end = command.map_or_else(observed, |command| *command.marked.get_or_init(observed));
+    let window_end = match end {
+        ShellCommandEnd::Exited { exit_code } => CommandWindowEnd::Exited {
+            exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
+            signal: None,
+        },
+        ShellCommandEnd::ShellEnded if is_started => CommandWindowEnd::Untold,
+        ShellCommandEnd::PromptWithoutEnd => CommandWindowEnd::Untold,
+        ShellCommandEnd::NotStarted | ShellCommandEnd::ShellEnded => CommandWindowEnd::Unrun,
+    };
+    (end, window_end)
 }
 
 // Opens the command's window on the registered capture, none where nothing is registered; a

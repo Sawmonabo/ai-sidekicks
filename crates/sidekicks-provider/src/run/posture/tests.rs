@@ -206,7 +206,6 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     let home = tempfile::tempdir().expect("a scratch home");
     let git_folder = home.path().join("repo.git");
     std::fs::create_dir(&git_folder).expect("the git folder is made");
-    use crate::callback_tools::host::CallbackToolApprovalBasis;
     let service = Arc::new(ExecutionPostureService::new(
         home.path(),
         home.path().join("daemon.token"),
@@ -217,7 +216,9 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
 
     let live = run_context(session, readonly());
     pass_gate(&service, &live).await;
-    let shell_access = |basis| SharedShellAccess::new(Arc::clone(&service), live.run_id, basis);
+    let capture = || PendingShellAccess::capture(Arc::clone(&service), live.run_id);
+    let shell_access = |basis| capture()?.authorize(basis);
+    let pending = capture().expect("the run can request a command");
     assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
     let approved =
         shell_access(CallbackToolApprovalBasis::UserGrant).expect("one approved command");
@@ -228,6 +229,12 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
         service.resolved_posture_for(&live.run_id),
         Some(sandboxed.clone())
     );
+
+    assert!(shell_access(CallbackToolApprovalBasis::UserGrant).is_none());
+    assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
+    let protected = shell_access(CallbackToolApprovalBasis::ProviderSandbox)
+        .expect("the provider must contain this command");
+    assert!(protected.is_sandboxed());
 
     // Admitted at the old level, its gate after the move.
     let after = run_context(session, readonly());
@@ -254,6 +261,13 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     }
 
     assert!(approved.admit(|| ()).is_none());
+    assert!(protected.admit(|| ()).is_none());
+    assert!(
+        pending
+            .authorize(CallbackToolApprovalBasis::UserGrant)
+            .is_none()
+    );
+    assert!(shell_access(CallbackToolApprovalBasis::ProviderSandbox).is_none());
     let automatic = shell_access(CallbackToolApprovalBasis::Policy).expect("YOLO permits commands");
     assert_eq!(automatic.admit(|| ()), Some(()));
 

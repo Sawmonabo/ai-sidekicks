@@ -111,8 +111,14 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         }
         [sidekicks_platforms::service::BANNERS_MODE] => crate::daemon::banners::run(),
         [SYSTEM_SERVICE_MODE] => run_service(&ServiceStart::SystemService),
-        [SHELL_MODE, daemon_pid] => run_shell_mode(daemon_pid),
+        [
+            mode @ (SHELL_MODE | sidekicks_platforms::ShellStart::SANDBOX_MODE),
+            daemon_pid,
+        ] => run_shell_mode(mode, daemon_pid),
         [STDIO_SERVER_MODE] => run_stdio_server(),
+        [sidekicks_provider::driver::command_sandbox::stdio::TERMINAL_MODE] => {
+            sidekicks_shell::sandbox::run_sandbox_terminal()
+        }
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),
         [ENVIRONMENT_MODE, marker] => run_environment_mode(marker),
         [SEARCH_INDEX_BUILD_MODE, ..] => run_search_index_build(table_descriptor_lookup()),

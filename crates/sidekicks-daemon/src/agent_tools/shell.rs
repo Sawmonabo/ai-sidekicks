@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_agent::tools::shell::{ShellRunArguments, ShellWaitArguments};
 use sidekicks_contracts::command::CommandId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
@@ -18,9 +19,10 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
 use sidekicks_provider::run::posture::{ExecutionPostureService, SharedShellAccess};
 use sidekicks_session::run::agent::RunAgentReader;
-use sidekicks_session::run::read::{RunStateReader, read_run_provider};
+use sidekicks_session::run::read::{RunProvider, RunStateReader, read_run_provider};
 use sidekicks_session::run::stored_state_change::read_stored_run_state_change;
 use sidekicks_shell::command::ShellCommand;
+use sidekicks_shell::sandbox::SandboxOwner;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_shell::write::run_command::{ShellRunCommand, ShellRunStart};
 use sidekicks_std::mutex_lock::lock;
@@ -88,8 +90,10 @@ impl ShellTools {
         &self,
         pool: &DatabaseReadPool,
         session: SessionId,
+        run: RunId,
     ) -> Result<String, AgentToolError> {
-        let shells = self.shells.command_list(session).await;
+        let sandbox = self.sandbox_owner(pool, session, run).await?;
+        let shells = self.shells.command_list(session, sandbox).await;
         if shells.is_empty() {
             return Ok("This session has no shells open. shell_run opens one when you leave out terminal_id.".to_owned());
         }
@@ -136,26 +140,13 @@ impl ShellTools {
         pool: &DatabaseReadPool,
         providers: &ProviderRegistry,
         call: &CallbackToolInvocation,
-        basis: CallbackToolApprovalBasis,
+        access: SharedShellAccess,
         arguments: ShellRunArguments,
     ) -> Result<String, AgentToolError> {
         let session = call.session_id;
         let run = call.run_id;
-        let access = SharedShellAccess::new(Arc::clone(&self.postures), run, basis)
-            .ok_or_else(|| AgentToolError::Refused(SharedShellAccess::REFUSAL.to_owned()))?;
-        let inactive =
-            || AgentToolError::Refused("Not run: the calling run is no longer active.".to_owned());
-        let provider = pool
-            .read(ReadLength::Short, move |reader| {
-                let current = RunStateReader::new(reader).read_run(&run)?;
-                if !current.is_some_and(|current| {
-                    current.session_id == session && current.state == RunState::Running
-                }) {
-                    return Err(inactive());
-                }
-                read_run_provider(reader, &run)?.ok_or_else(inactive)
-            })
-            .await?;
+        let sandboxed = access.is_sandboxed();
+        let provider = active_provider(pool, session, run).await?;
         let id = CommandId::new(call.tool_call_id.as_str().to_owned())
             .expect("a tool call id fits a command id");
         if self
@@ -175,7 +166,7 @@ impl ShellTools {
             run_id: run,
             command_id: id.clone(),
             tool_call_id: Some(call.tool_call_id.clone()),
-            binding_id: provider.binding_id,
+            binding_id: provider.binding_id.clone(),
             name: arguments.command,
             started_at: WireInstant::now(),
             line: None,
@@ -188,7 +179,15 @@ impl ShellTools {
         let terminal = arguments.terminal_id;
         let prepared = self
             .shells
-            .prepare_command(start, terminal.clone(), &self.running, access)
+            .prepare_command(
+                start,
+                terminal.clone(),
+                &self.running,
+                access,
+                providers
+                    .lookup(&provider.provider)
+                    .map_err(AgentToolError::failed)?,
+            )
             .await;
         let command = match prepared {
             Ok(Some(command)) => command,
@@ -198,7 +197,13 @@ impl ShellTools {
             )),
             Err(HandlerError::Refused(_)) => {
                 let reason = terminal.map_or_else(
-                    || "Not run: this session cannot open a shell.".to_owned(),
+                    || {
+                        if sandboxed {
+                            "Not run: could not open a shell in the provider sandbox.".to_owned()
+                        } else {
+                            "Not run: this session cannot open a shell.".to_owned()
+                        }
+                    },
                     |terminal| {
                         format!(
                             "No shell \"{}\" in this session. Call shell_list to see them.",
@@ -208,7 +213,7 @@ impl ShellTools {
                 );
                 return Err(AgentToolError::Refused(reason));
             }
-            Err(error) => return Err(AgentToolError::failed(error)),
+            Err(error) => return Err(command_error(error)),
         };
         let key = (session, id);
         match lock(&self.answers).entry(key.clone()) {
@@ -219,16 +224,12 @@ impl ShellTools {
         }
         let mut reservation = Reservation {
             answers: &self.answers,
+            command: &command,
             key: Some(key),
         };
         // Close the race with a run ending while the shell opened, now that the follower sees it.
-        let current = pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, AgentToolError>(RunStateReader::new(reader).read_run(&run)?)
-            })
-            .await?;
-        if !current.is_some_and(|current| current.state == RunState::Running) {
-            return Err(inactive());
+        if active_provider(pool, session, run).await?.binding_id != provider.binding_id {
+            return Err(access_refused());
         }
         let terminal = command.terminal_id.as_str();
         let started = match self
@@ -258,14 +259,38 @@ impl ShellTools {
         self.collect(session, &command, Some(started)).await
     }
 
-    /// Reads another answer only from a command belonging to the calling session.
+    async fn sandbox_owner(
+        &self,
+        pool: &DatabaseReadPool,
+        session: SessionId,
+        run: RunId,
+    ) -> Result<Option<SandboxOwner>, AgentToolError> {
+        let posture = self
+            .postures
+            .resolved_posture_for(&run)
+            .ok_or_else(access_refused)?;
+        if posture.permission_level() == PermissionLevel::Sandboxed {
+            Ok(Some((
+                run,
+                active_provider(pool, session, run).await?.binding_id,
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A sandbox command and its output stay with the run that owns its terminal.
     pub(super) async fn wait(
         &self,
+        pool: &DatabaseReadPool,
         session: SessionId,
+        run: RunId,
         arguments: ShellWaitArguments,
     ) -> Result<String, AgentToolError> {
+        let sandbox = self.sandbox_owner(pool, session, run).await?;
         let command = lock(&self.answers)
             .get(&(session, arguments.command_id.clone()))
+            .filter(|command| command.visible_to(sandbox.as_ref()))
             .cloned()
             .ok_or_else(|| unknown(&arguments.command_id))?;
         self.collect(session, &command, None).await
@@ -279,12 +304,7 @@ impl ShellTools {
     ) -> Result<String, AgentToolError> {
         let result = command.wait(started).await;
         if result.is_err() || matches!(&result, Ok(Some(answer)) if answer.ended) {
-            let key = (session, command.id().clone());
-            if let Entry::Occupied(entry) = lock(&self.answers).entry(key)
-                && Arc::ptr_eq(entry.get(), command)
-            {
-                entry.remove();
-            }
+            release_answer(&self.answers, (session, command.id().clone()), command);
         }
         let answer = result
             .map_err(command_error)?
@@ -300,15 +320,49 @@ impl ShellTools {
 // A canceled admission must not leave a command waiting for a write that will never happen.
 struct Reservation<'tools> {
     answers: &'tools Answers,
+    command: &'tools Arc<ShellCommand>,
     key: Option<(SessionId, CommandId)>,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            lock(self.answers).remove(&key);
+            release_answer(self.answers, key, self.command);
         }
     }
+}
+
+// A run can end and free its command id while an earlier caller is still waiting.
+fn release_answer(answers: &Answers, key: (SessionId, CommandId), command: &Arc<ShellCommand>) {
+    if let Entry::Occupied(entry) = lock(answers).entry(key)
+        && Arc::ptr_eq(entry.get(), command)
+    {
+        entry.remove();
+    }
+}
+
+/// A command lost the authority it held when the approval started.
+pub(super) fn access_refused() -> AgentToolError {
+    AgentToolError::Refused(SharedShellAccess::REFUSAL.to_owned())
+}
+
+async fn active_provider(
+    pool: &DatabaseReadPool,
+    session: SessionId,
+    run: RunId,
+) -> Result<RunProvider, AgentToolError> {
+    let inactive =
+        || AgentToolError::Refused("Not run: the calling run is no longer active.".to_owned());
+    pool.read(ReadLength::Short, move |reader| {
+        let current = RunStateReader::new(reader).read_run(&run)?;
+        if !current.is_some_and(|current| {
+            current.session_id == session && current.state == RunState::Running
+        }) {
+            return Err(inactive());
+        }
+        read_run_provider(reader, &run)?.ok_or_else(inactive)
+    })
+    .await
 }
 
 fn unknown(id: &CommandId) -> AgentToolError {
@@ -324,6 +378,7 @@ fn duplicate() -> AgentToolError {
 
 fn command_error(error: HandlerError) -> AgentToolError {
     match error {
+        HandlerError::Canceled => access_refused(),
         HandlerError::Refused(refusal) => AgentToolError::Refused(refusal.message),
         error => AgentToolError::failed(error),
     }

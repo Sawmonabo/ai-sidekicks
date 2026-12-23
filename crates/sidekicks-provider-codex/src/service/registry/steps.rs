@@ -8,9 +8,13 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::PerSystem;
-use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
+use sidekicks_provider::driver::child_records::{DaemonChildRecords, SPAWN_NONCE_ENVIRONMENT_NAME};
+use sidekicks_provider::driver::command_sandbox::stdio::{
+    SandboxPipes, StdioSandbox, TerminalSandbox,
+};
 use sidekicks_provider::driver::command_sandbox::{
     GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
     TEMPORARY_FOLDER_VARIABLES, sandbox_environment,
@@ -91,6 +95,44 @@ impl CodexServiceRegistry {
             Ok(profiles)
         })
         .await
+    }
+}
+
+impl TerminalSandbox for CodexDriver {
+    fn sandbox_terminal(
+        &self,
+        working_folder: PathBuf,
+        place: Option<Place>,
+        records: Arc<dyn DaemonChildRecords>,
+    ) -> BoxFuture<'_, io::Result<SandboxPipes>> {
+        Box::pin(async move {
+            let guest = self
+                .registry
+                .account_guest(place.as_ref(), None)
+                .await
+                .map_err(io::Error::other)?;
+            let profiles = self
+                .registry
+                .server_profiles(guest.as_ref())
+                .await
+                .map_err(io::Error::other)?;
+            let spawner = &self.registry.dependencies.spawner;
+            StdioSandbox::terminal(
+                working_folder,
+                guest.as_deref(),
+                &self.execution_postures,
+                profiles,
+            )
+            .await?
+            .connect(
+                crate::DESCRIPTOR.provider_id(),
+                guest.as_ref().map(|home| &home.place),
+                self,
+                spawner,
+                &records,
+            )
+            .await
+        })
     }
 }
 

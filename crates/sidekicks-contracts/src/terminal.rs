@@ -374,7 +374,8 @@ pub struct TerminalOutputFrame {
 /// output feed (`terminal.output.subscribe`) of that shell: a first write to a shell nobody holds
 /// takes it through that subscription, and a holding connection's write binds it to the hold.
 /// `keys` is typed text. A `paste` is pasted text sent in one or more parts, each under the wire's
-/// message cap, all naming the client-minted `pasteId` and the last one `isLastPart`; when the
+/// message cap. Each names its `pasteId` and zero-based `partIndex`. Only the next part on the
+/// same connection continues a paste. The last part sets `isLastPart`. When the
 /// program in the shell asked for pasted text to be marked as pasted, the daemon marks the whole
 /// paste once around all its parts. Other writes wait for that paste to finish. An interrupt
 /// can pass queued paste text only if the terminal turns it into a signal. Each write's `data`
@@ -433,6 +434,8 @@ pub enum TerminalWriteRequest {
         data: String,
         /// The paste, minted by the client.
         paste_id: ClientUuid,
+        /// Zero opens the paste. Each later part advances by one, even over a pane rebind.
+        part_index: SafeInt<0>,
         /// Whether this is the paste's last part.
         is_last_part: bool,
     },
@@ -694,6 +697,7 @@ mod tests {
             });
             if kind == "paste" {
                 request["pasteId"] = json!("0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002");
+                request["partIndex"] = json!(0);
                 request["isLastPart"] = json!(true);
             }
             serde_json::from_value(request).expect("a well-formed write")

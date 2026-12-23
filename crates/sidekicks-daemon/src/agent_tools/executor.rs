@@ -136,7 +136,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
     fn execute(
         &self,
         invocation: CallbackToolInvocation,
-        basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
+        access: Option<sidekicks_provider::run::posture::SharedShellAccess>,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         async move {
             if let Some(call) = invocation.browser {
@@ -165,7 +165,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
             let arguments = std::mem::take(&mut invocation.arguments);
             let mut links = Vec::new();
             let result = self
-                .session_call(&invocation, basis, arguments, &mut links, row.as_mut())
+                .session_call(&invocation, access, arguments, &mut links, row.as_mut())
                 .await;
             if let Some(row) = row {
                 self.end_row(&invocation, row, &result).await?;
@@ -205,7 +205,7 @@ impl SessionToolExecutor {
     async fn session_call(
         &self,
         call: &CallbackToolInvocation,
-        basis: sidekicks_provider::callback_tools::host::CallbackToolApprovalBasis,
+        access: Option<sidekicks_provider::run::posture::SharedShellAccess>,
         arguments: Map<String, Value>,
         links: &mut Vec<CallbackToolSessionLink>,
         row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
@@ -219,7 +219,7 @@ impl SessionToolExecutor {
             ));
         }
         match name {
-            shell::LIST => return self.shells.list(&self.pool, *caller).await,
+            shell::LIST => return self.shells.list(&self.pool, *caller, call.run_id).await,
             shell::RUN => {
                 return self
                     .shells
@@ -227,12 +227,17 @@ impl SessionToolExecutor {
                         &self.pool,
                         &self.providers,
                         call,
-                        basis,
+                        access.ok_or_else(super::shell::access_refused)?,
                         arguments_of(arguments)?,
                     )
                     .await;
             }
-            shell::WAIT => return self.shells.wait(*caller, arguments_of(arguments)?).await,
+            shell::WAIT => {
+                return self
+                    .shells
+                    .wait(&self.pool, *caller, call.run_id, arguments_of(arguments)?)
+                    .await;
+            }
             _ => {}
         }
         if name == options::DESCRIPTION.name {

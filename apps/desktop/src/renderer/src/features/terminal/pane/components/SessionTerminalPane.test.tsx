@@ -46,7 +46,10 @@ const COMMAND_END: TerminalCommandEnd = { exitCode: 0, endedAt: "2026-12-10T21:3
 // What the client's queue had not sent when a stream ended: keys, then a paste's last part.
 const QUEUED_WRITES: readonly UnsentShellWrite[] = [
   { data: "ls" },
-  { data: "tail", paste: { pasteId: "019b7b30-0280-79a4-8110-cca0117a0151", isLastPart: true } },
+  {
+    data: "tail",
+    paste: { pasteId: "019b7b30-0280-79a4-8110-cca0117a0151", partIndex: 1, isLastPart: true },
+  },
 ];
 
 afterEach(() => {

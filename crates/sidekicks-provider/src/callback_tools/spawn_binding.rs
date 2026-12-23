@@ -107,7 +107,8 @@ mod tests {
     use crate::callback_tools::host::{
         CallbackToolActivityRecord, CallbackToolActivitySink, CallbackToolAdmission,
         CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
-        CallbackToolExecutor, CallbackToolHost, CallbackToolPortError, CallbackToolSpawnRequest,
+        CallbackToolDecision, CallbackToolExecutor, CallbackToolHost, CallbackToolPortError,
+        CallbackToolSpawnRequest,
     };
     use crate::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
     use crate::driver::diagnostics::RecordedEvents;
@@ -127,12 +128,14 @@ mod tests {
             &'a self,
             _invocation: &'a CallbackToolInvocation,
             _provider: &'a ProviderId,
-        ) -> BoxFuture<'a, Result<CallbackToolApprovalOutcome, CallbackToolPortError>> {
+        ) -> BoxFuture<'a, Result<CallbackToolDecision, CallbackToolPortError>> {
             let basis = CallbackToolApprovalBasis::Policy;
             let outcome = if self.is_seam_failing {
                 Err("the policy store is closed".into())
             } else {
-                Ok(CallbackToolApprovalOutcome::Allow { basis })
+                Ok(CallbackToolDecision::Ordinary(
+                    CallbackToolApprovalOutcome::Allow { basis },
+                ))
             };
             async { outcome }.boxed()
         }
@@ -142,7 +145,7 @@ mod tests {
         fn execute(
             &self,
             _invocation: CallbackToolInvocation,
-            _basis: crate::callback_tools::host::CallbackToolApprovalBasis,
+            _access: Option<crate::run::posture::SharedShellAccess>,
         ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
             async {
                 Ok(CallbackToolResult::Completed {

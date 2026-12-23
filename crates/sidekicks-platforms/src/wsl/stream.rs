@@ -12,7 +12,7 @@ use bytes::{Buf as _, Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
 use super::invalid_data;
 
@@ -96,18 +96,11 @@ impl WslReceiver {
     pub async fn read_reply<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         self.fill(size_of::<u32>()).await?;
         let length = self.frame.as_ref().get_u32();
-        let size = (length & !FAILURE) as usize;
-        if size > MAX_FRAME_BYTES {
-            return Err(invalid_data("the WSL message exceeds its size limit"));
-        }
+        let size = frame_size(length)?;
         self.fill(size + size_of::<u32>()).await?;
         let mut frame = self.frame.split();
         frame.advance(size_of::<u32>());
-        if length & FAILURE != 0 {
-            let message: String = serde_json::from_slice(&frame).map_err(invalid_data)?;
-            return Err(io::Error::other(message));
-        }
-        serde_json::from_slice(&frame).map_err(invalid_data)
+        decode(length, &frame)
     }
 
     async fn fill(&mut self, size: usize) -> io::Result<()> {
@@ -142,7 +135,7 @@ impl WslReceiver {
 impl WslSender {
     /// Sends one JSON frame. Fails for an oversized frame or a closed stream.
     pub async fn reply(&mut self, value: &(impl Serialize + ?Sized)) -> io::Result<()> {
-        self.write_frame(value, 0).await
+        write_frame(self, value).await
     }
 
     pub(super) async fn canceled(&self) -> io::Result<()> {
@@ -166,23 +159,59 @@ impl WslSender {
                     return Err(error);
                 }
             }
-            self.write_frame(&error.to_string(), FAILURE).await?;
+            write_with_flags(&mut self, &error.to_string(), FAILURE).await?;
         }
         self.shutdown().await
     }
+}
 
-    async fn write_frame(
-        &mut self,
-        value: &(impl Serialize + ?Sized),
-        flags: u32,
-    ) -> io::Result<()> {
-        let mut message = Frame(Vec::with_capacity(256));
-        message.0.extend_from_slice(&[0; size_of::<u32>()]);
-        serde_json::to_writer(&mut message, value).map_err(invalid_data)?;
-        let length = u32::try_from(message.0.len() - size_of::<u32>()).map_err(invalid_data)?;
-        message.0[..size_of::<u32>()].copy_from_slice(&(length | flags).to_be_bytes());
-        self.write_all(&message.0).await
+/// Reads a complete frame on a pipe or distribution channel. Keep the read alive until it
+/// completes or discard the stream. A failed or oversized frame returns an error.
+pub async fn read_frame<T: DeserializeOwned>(
+    input: &mut (impl AsyncRead + Unpin),
+) -> io::Result<T> {
+    let length = input.read_u32().await?;
+    let mut frame = vec![0; frame_size(length)?];
+    input.read_exact(&mut frame).await?;
+    decode(length, &frame)
+}
+
+fn frame_size(length: u32) -> io::Result<usize> {
+    let size = (length & !FAILURE) as usize;
+    if size > MAX_FRAME_BYTES {
+        return Err(invalid_data("the message exceeds its size limit"));
     }
+    Ok(size)
+}
+
+fn decode<T: DeserializeOwned>(length: u32, frame: &[u8]) -> io::Result<T> {
+    if length & FAILURE != 0 {
+        let message: String = serde_json::from_slice(frame).map_err(invalid_data)?;
+        return Err(io::Error::other(message));
+    }
+    serde_json::from_slice(frame).map_err(invalid_data)
+}
+
+/// Writes one bounded frame to a pipe or distribution channel. Discard the stream if
+/// interrupted or if the write fails.
+pub async fn write_frame(
+    output: &mut (impl AsyncWrite + Unpin),
+    value: &(impl Serialize + ?Sized),
+) -> io::Result<()> {
+    write_with_flags(output, value, 0).await
+}
+
+async fn write_with_flags(
+    output: &mut (impl AsyncWrite + Unpin),
+    value: &(impl Serialize + ?Sized),
+    flags: u32,
+) -> io::Result<()> {
+    let mut message = Frame(Vec::with_capacity(256));
+    message.0.extend_from_slice(&[0; size_of::<u32>()]);
+    serde_json::to_writer(&mut message, value).map_err(invalid_data)?;
+    let length = u32::try_from(message.0.len() - size_of::<u32>()).map_err(invalid_data)?;
+    message.0[..size_of::<u32>()].copy_from_slice(&(length | flags).to_be_bytes());
+    output.write_all(&message.0).await
 }
 
 struct Frame(Vec<u8>);
@@ -190,7 +219,7 @@ struct Frame(Vec<u8>);
 impl io::Write for Frame {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > MAX_FRAME_BYTES + size_of::<u32>() - self.0.len() {
-            return Err(invalid_data("the WSL message exceeds its size limit"));
+            return Err(invalid_data("the message exceeds its size limit"));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())

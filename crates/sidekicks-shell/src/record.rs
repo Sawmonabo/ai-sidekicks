@@ -138,6 +138,15 @@ struct StreamBinding {
     receives_output: bool,
 }
 
+/// A retry and the first-shell rule are scoped to the same authority.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) struct ShellOpenKey {
+    /// The client's idempotency key for this open.
+    pub(crate) client_idempotency_key: ClientUuid,
+    /// Only this run and binding may address the protected terminal through a command tool.
+    pub(crate) sandbox: Option<crate::sandbox::SandboxOwner>,
+}
+
 /// One shell of a session, as the shell table holds it.
 pub(crate) struct ShellRecord {
     /// The shell's session.
@@ -145,10 +154,10 @@ pub(crate) struct ShellRecord {
     /// The shell.
     pub(crate) terminal_id: TerminalId,
     /// The key the open that made it carried.
-    pub(crate) client_idempotency_key: ClientUuid,
+    pub(crate) key: ShellOpenKey,
     /// The base name of the program started, its title until it sets its own.
     pub(crate) program_name: String,
-    /// The folder the shell was told to start in: its session's working folder at the open.
+    /// Its initial folder, already canonicalized for a terminal held by a sandbox.
     pub(crate) start_folder: PathBuf,
     /// Who may write to it, size it and close it.
     pub(crate) lease: Arc<ShellControlLease>,
@@ -175,7 +184,7 @@ impl ShellRecord {
     pub(crate) fn new(
         session_id: SessionId,
         terminal_id: TerminalId,
-        client_idempotency_key: ClientUuid,
+        key: ShellOpenKey,
         program_name: String,
         start_folder: PathBuf,
         deps: Arc<ShellRecordDeps>,
@@ -200,7 +209,7 @@ impl ShellRecord {
             Self {
                 session_id,
                 terminal_id,
-                client_idempotency_key,
+                key,
                 program_name,
                 start_folder,
                 lease,
@@ -602,7 +611,9 @@ impl OutputFilter for ShellMarkFilter {
         if let Some(folder) = self.reader.take_prompt_folder() {
             *lock(&self.state.prompt_folder) = Some(folder);
         }
-        if let Some(command) = lock(&self.state.command).as_ref() {
+        // Write admission must see a command and the marks from the same output chunk.
+        let command = lock(&self.state.command);
+        if let Some(command) = command.as_ref() {
             command.read(kept, &self.marks);
         }
         if self.marks.is_empty() {

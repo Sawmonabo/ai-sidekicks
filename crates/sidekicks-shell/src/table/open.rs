@@ -19,13 +19,16 @@ use sidekicks_platforms::{PathRules, ShellLaunchFailure};
 use sidekicks_provider::driver::child_records::DaemonChildRecords as _;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_terminal::TerminalError;
+use sidekicks_terminal::wsl::PtyStream;
+use sidekicks_workspace::folder::canonical_path::folder_key_with_spawner;
 use tokio::sync::watch;
 
 use crate::integration::injection::{ShellMarkNonce, discard_mark_nonce_file, mint_mark_nonce};
 use crate::list::ShellListFollowers;
 use crate::output::stream::ShellOutputEnd;
-use crate::record::ShellRecord;
+use crate::record::{ShellOpenKey, ShellRecord};
 use crate::refusals::chat_unsupported;
+use crate::sandbox::Sandbox;
 use crate::start::{
     INITIAL_SHELL_SIZE, ShellInspection, ShellStartInput, inspect_shell, plan_shell_start,
     read_program,
@@ -40,9 +43,10 @@ enum Launch {
         marks: ShellMarkNonce,
         spawn_nonce: String,
     },
-    Distribution {
+    Attached {
         nonce: String,
-        stream: sidekicks_platforms::wsl::WslStream,
+        stream: PtyStream,
+        rules: PathRules,
     },
 }
 
@@ -54,7 +58,7 @@ impl ShellTable {
         request: TerminalOpenRequest,
     ) -> Result<TerminalOpenResponse, HandlerError> {
         Ok(self
-            .open_if(request, false)
+            .open_if(request, false, None)
             .await?
             .expect("an unconditional open starts or fails"))
     }
@@ -65,9 +69,13 @@ impl ShellTable {
         &self,
         request: TerminalOpenRequest,
         only_if_empty: bool,
+        sandbox: Option<Sandbox>,
     ) -> Result<Option<TerminalOpenResponse>, HandlerError> {
         let session_id = request.session_id;
-        let key = request.client_idempotency_key.clone();
+        let key = ShellOpenKey {
+            client_idempotency_key: request.client_idempotency_key,
+            sandbox: sandbox.as_ref().map(|sandbox| sandbox.owner.clone()),
+        };
         let (opening, open_sequence) = loop {
             let mut waiting = {
                 let mut sessions = self.shared.lock_sessions();
@@ -76,19 +84,17 @@ impl ShellTable {
                     return Err(session_not_found(&session_id).into());
                 }
                 if only_if_empty
-                    && (!session.opening.is_empty()
-                        || session
-                            .shells
-                            .values()
-                            .any(|shell| shell.handle().is_some()))
+                    && (session
+                        .opening
+                        .keys()
+                        .any(|pending| pending.sandbox == key.sandbox)
+                        || session.shells.values().any(|shell| {
+                            shell.key.sandbox == key.sandbox && shell.handle().is_some()
+                        }))
                 {
                     return Ok(None);
                 }
-                if let Some(shell) = session
-                    .shells
-                    .values()
-                    .find(|shell| shell.client_idempotency_key == key)
-                {
+                if let Some(shell) = session.shells.values().find(|shell| shell.key == key) {
                     return Ok(Some(TerminalOpenResponse {
                         terminal_id: shell.terminal_id.clone(),
                     }));
@@ -110,7 +116,9 @@ impl ShellTable {
             .deps
             .runtime
             .spawn(async move {
-                let started = table.start_shell(&request, open_sequence).await;
+                let started = table
+                    .start_shell(&session_id, key.clone(), sandbox.as_ref(), open_sequence)
+                    .await;
                 {
                     let mut sessions = table.lock_sessions();
                     if let Some(session) = sessions.get_mut(&session_id) {
@@ -129,10 +137,11 @@ impl ShellTable {
 impl TableShared {
     async fn start_shell(
         self: &Arc<Self>,
-        request: &TerminalOpenRequest,
+        session_id: &SessionId,
+        key: ShellOpenKey,
+        sandbox: Option<&Sandbox>,
         open_sequence: u64,
     ) -> Result<TerminalOpenResponse, HandlerError> {
-        let session_id = &request.session_id;
         self.refuse_if_closing(session_id)?;
         let terminal_id =
             TerminalId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a terminal id");
@@ -145,6 +154,7 @@ impl TableShared {
                 open_sequence,
                 &mut program,
                 &mut folder,
+                sandbox,
             )
             .await
         {
@@ -173,7 +183,7 @@ impl TableShared {
         let record = ShellRecord::new(
             *session_id,
             terminal_id.clone(),
-            request.client_idempotency_key.clone(),
+            key,
             title,
             folder,
             Arc::clone(&self.record_deps),
@@ -212,6 +222,7 @@ impl TableShared {
         open_sequence: u64,
         program: &mut Option<String>,
         folder: &mut PathBuf,
+        sandbox: Option<&Sandbox>,
     ) -> Result<Launch, HandlerError> {
         let place = loop {
             let working = (self.deps.read_working_folder)(*session_id).await?;
@@ -252,6 +263,27 @@ impl TableShared {
         };
         let program = program.as_deref().expect("the account's program was read");
         let settings = (self.deps.read_shell_settings)(*session_id).await?;
+        if let Some(sandbox) = sandbox {
+            let rules = if matches!(&place, Some(Place::Wsl(_))) {
+                PathRules::Posix
+            } else {
+                PathRules::NATIVE
+            };
+            let key =
+                folder_key_with_spawner(self.deps.terminals.spawner(), place.as_ref(), folder)
+                    .await
+                    .map_err(internal)?;
+            let (nonce, stream) = sandbox
+                .open(&self.deps, &settings, place, folder, program)
+                .await
+                .map_err(internal)?;
+            *folder = key;
+            return Ok(Launch::Attached {
+                nonce,
+                stream,
+                rules,
+            });
+        }
         if let Some(Place::Wsl(place)) = place {
             let (nonce, stream) = crate::wsl::open(
                 &self.deps,
@@ -263,7 +295,11 @@ impl TableShared {
             )
             .await
             .map_err(internal)?;
-            return Ok(Launch::Distribution { nonce, stream });
+            return Ok(Launch::Attached {
+                nonce,
+                stream: stream.into(),
+                rules: PathRules::Posix,
+            });
         }
         let spawn_nonce = self
             .deps
@@ -329,11 +365,15 @@ impl TableShared {
                 let started = self.deps.terminals.spawn(*request, listen, filter).await;
                 (started, Some(marks), Some(spawn_nonce))
             }
-            Launch::Distribution { nonce, stream } => {
+            Launch::Attached {
+                nonce,
+                stream,
+                rules,
+            } => {
                 let filter = record.marks.mark_filter(&nonce, list);
                 let started = self.deps.terminals.attach(
                     stream,
-                    PathRules::Posix,
+                    rules,
                     INITIAL_SHELL_SIZE.rows,
                     INITIAL_SHELL_SIZE.columns,
                     listen,

@@ -76,6 +76,8 @@ pub(crate) struct TerminalProgram<'a> {
     pub(crate) folder: Option<&'a Path>,
     /// One more descriptor it keeps open beside the terminal.
     pub(crate) inherited: Option<BorrowedFd<'a>>,
+    /// Private pipes needed by the bootstrap, closed on the shell's exec.
+    pub(crate) placed: &'a [(BorrowedFd<'a>, std::os::fd::RawFd)],
 }
 
 /// Opens a shell's terminal at `start`'s size and starts the daemon's `shell` mode in it, in
@@ -100,6 +102,7 @@ pub fn start_terminal(start: &TerminalStart<'_>) -> io::Result<Pty> {
             arguments: start.arguments,
             environment: inherited_environment(&added),
             folder: Some(start.folder),
+            placed: &[],
             inherited: start
                 .confirmation
                 .shell_end
@@ -205,7 +208,7 @@ pub(crate) fn spawn_in_terminal(
             SpawnStream::Descriptor(follower),
         ],
         inherited: program.inherited,
-        placed: &[],
+        placed: program.placed,
         default_signals: TERMINAL_DEFAULT_SIGNALS,
     })?;
     Ok(Pty {

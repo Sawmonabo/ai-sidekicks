@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -96,6 +96,65 @@ pub enum ShellStartError {
 }
 
 impl ShellStart {
+    /// The shell bootstrap without a local person's terminal privileges.
+    pub const SANDBOX_MODE: &str = "sandbox-shell";
+
+    /// Starts and confirms a terminal mode on the spawner thread. A failed confirmation closes
+    /// the transport before waiting for the mode to exit.
+    pub fn open_terminal(
+        program: &Path,
+        arguments: &[String],
+        folder: &Path,
+        rows: u16,
+        columns: u16,
+    ) -> io::Result<(crate::ShellLaunchWriter, crate::Pty, u32)> {
+        #[cfg(target_os = "linux")]
+        if arguments
+            .first()
+            .is_some_and(|mode| mode == Self::SANDBOX_MODE)
+        {
+            return crate::linux::shell_start_confirmation::start_in_sandbox(
+                program, arguments, folder, rows, columns,
+            );
+        }
+        let confirmation = crate::ShellStartConfirmation::new()?;
+        let pty = crate::start_terminal(&crate::TerminalStart {
+            program,
+            arguments,
+            folder,
+            rows,
+            columns,
+            confirmation: &confirmation,
+        })?;
+        let started = crate::child_process_id(&pty)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the system reported no process id for the shell mode",
+                )
+            })
+            .and_then(move |process_id| {
+                let mut confirmation = confirmation;
+                confirmation.confirm(process_id)?;
+                Ok((confirmation.launch_writer()?, process_id))
+            });
+        match started {
+            Ok((writer, id)) => Ok((writer, pty, id)),
+            Err(error) => {
+                crate::release_terminal(pty, || {});
+                Err(error)
+            }
+        }
+    }
+
+    /// Executes only a launch confirmed by the parent inside the provider's sandbox.
+    pub fn run_in_sandbox(parent: u32) -> Result<(), ShellStartError> {
+        #[cfg(target_os = "linux")]
+        return crate::posix::shell_start::run_in_sandbox(parent);
+        #[cfg(not(target_os = "linux"))]
+        return crate::run_shell_start(parent);
+    }
+
     /// The frame the daemon writes after the start's confirmation: its body's length as four
     /// little-endian bytes, then the launch's length-prefixed texts. Fails with
     /// `InvalidInput` for a folder that is not text, an environment entry with an empty name, an

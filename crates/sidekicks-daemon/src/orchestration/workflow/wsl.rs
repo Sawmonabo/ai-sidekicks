@@ -9,6 +9,7 @@ use sidekicks_platforms::{
     wsl::{WslStream, guest_environment, guest_folders},
 };
 use sidekicks_provider::driver::command_sandbox::GuestStepServices;
+pub(crate) use sidekicks_provider::driver::command_sandbox::stdio::LaunchStdio;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
 use sidekicks_workflow::packages::CodePackages;
 use sidekicks_workspace::git::process::GitRunner;
@@ -17,6 +18,8 @@ use tokio::sync::OnceCell;
 use super::{StepLauncher, packages::guest_packages};
 use crate::daemon::bun::GuestBun;
 pub(crate) use sidekicks_workflow::wsl::Request;
+
+static SERVICES: OnceCell<Services> = OnceCell::const_new();
 
 struct Services {
     launcher: StepLauncher,
@@ -51,6 +54,16 @@ impl Services {
     }
 }
 
+/// Launches a protected server or terminal on the same spawner as the distribution's steps.
+pub(crate) async fn serve_stdio(
+    spawner: &Spawner,
+    request: LaunchStdio,
+    stream: WslStream,
+) -> io::Result<()> {
+    let services = SERVICES.get_or_try_init(|| Services::new(spawner)).await?;
+    services.launcher.serve_stdio(&request.0, stream).await
+}
+
 /// Dispatches a request on the server that owns the working folder and its child processes.
 pub(crate) async fn serve(
     spawner: &Spawner,
@@ -58,12 +71,10 @@ pub(crate) async fn serve(
     arguments: Value,
     stream: WslStream,
 ) -> io::Result<()> {
-    static SERVICES: OnceCell<Services> = OnceCell::const_new();
     let request = serde_json::from_value(arguments)?;
     let services = SERVICES.get_or_try_init(|| Services::new(spawner)).await?;
     match request {
         Request::Launch => services.launcher.serve(git, stream).await,
-        Request::LaunchStdio(provider) => services.launcher.serve_stdio(&provider, stream).await,
         other => sidekicks_workflow::wsl::serve(spawner, &services.packages, other, stream).await,
     }
 }

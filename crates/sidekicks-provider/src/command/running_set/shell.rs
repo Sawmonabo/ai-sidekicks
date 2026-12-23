@@ -15,6 +15,11 @@ use crate::port::running_command_publisher::CommandStart;
 
 /// Where the person's actions on a command in a shared shell are sent.
 pub trait ShellCommandControl: Send + Sync {
+    /// Whether the job has already ended, even if its capture is still closing.
+    /// Called under the running set's lock, so this cannot wait for an output reader.
+    fn is_closed(&self) -> bool;
+    /// Cancels a reserved line before submission. Called under the running set's lock.
+    fn cancel_pending(&self);
     /// Sends a stop to the command's foreground job. Fails if the terminal refuses it.
     fn stop(self: Arc<Self>) -> BoxFuture<'static, Result<(), HandlerError>>;
     /// Hands input to the job while it is still running. Fails if the job ended.
@@ -112,6 +117,18 @@ impl RunningCommandSets {
         // Commands that started during capture precede this one in the live list.
         commands.rows[index..].rotate_left(1);
         commands.publish_commands();
+    }
+
+    /// Publishes only terminal bytes on this command, keeping provider events with the
+    /// same id out of the shell's live tail.
+    pub fn shell_output(&self, session: SessionId, command: &CommandId, data: &str) {
+        let mut sessions = self.lock();
+        if let Some(commands) = sessions.get_mut(&session)
+            && let Some(index) = commands.index(command)
+            && commands.rows[index].shell.is_some()
+        {
+            commands.publish_output(index, data);
+        }
     }
 
     /// Updates the shell command's foreground state as calls start and stop waiting.

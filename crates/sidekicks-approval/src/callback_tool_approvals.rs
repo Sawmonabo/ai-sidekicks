@@ -28,11 +28,12 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
-    CallbackToolPortError,
+    CallbackToolDecision, CallbackToolPortError,
 };
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::DECLINED_REFUSAL;
+use sidekicks_provider::run::posture::SharedShellAccess;
 use sidekicks_workflow::engine::ports::AdmissionOutcome;
 use sidekicks_workflow::runs::step_action::{
     StepActionApproval, StepActionCheck, StepActionVerdict,
@@ -103,23 +104,38 @@ impl CallbackToolApprovals {
         &self,
         invocation: &CallbackToolInvocation,
         provider: &ProviderId,
-    ) -> Result<CallbackToolApprovalOutcome, CallbackToolPortError> {
+    ) -> Result<CallbackToolDecision, CallbackToolPortError> {
+        use CallbackToolDecision::Ordinary;
         if invocation.browser.is_some() {
-            return self.apply_level(invocation, provider).await;
+            return self.apply_level(invocation, provider).await.map(Ordinary);
         }
         let Some(gate) = self.gates_by_tool.get(invocation.tool_name.as_str()) else {
-            return Ok(deny_by_policy(UNGATED_TOOL_REFUSAL));
+            return Ok(Ordinary(deny_by_policy(UNGATED_TOOL_REFUSAL)));
         };
         match gate {
-            CallbackToolGate::Read => Ok(CallbackToolApprovalOutcome::Allow {
+            CallbackToolGate::Read => Ok(Ordinary(CallbackToolApprovalOutcome::Allow {
                 basis: CallbackToolApprovalBasis::Policy,
-            }),
-            CallbackToolGate::Level => self.apply_level(invocation, provider).await,
+            })),
+            CallbackToolGate::Level => self.apply_level(invocation, provider).await.map(Ordinary),
             CallbackToolGate::SharedShell => {
-                match self.check.check_shared_shell(invocation, provider).await? {
-                    ToolCallVerdict::Settled(outcome) => Ok(outcome),
-                    ToolCallVerdict::CardRaised(card) => settle_card(card).await,
-                }
+                let refused = || Ordinary(deny_by_policy(SharedShellAccess::REFUSAL));
+                let Some(pending) = self.check.capture_shell_access(invocation.run_id) else {
+                    return Ok(refused());
+                };
+                let outcome = match self
+                    .check
+                    .check_shared_shell(invocation, provider, pending.level())
+                    .await?
+                {
+                    ToolCallVerdict::Settled(outcome) => outcome,
+                    ToolCallVerdict::CardRaised(card) => settle_card(card).await?,
+                };
+                let CallbackToolApprovalOutcome::Allow { basis } = outcome else {
+                    return Ok(Ordinary(outcome));
+                };
+                Ok(pending
+                    .authorize(basis)
+                    .map_or_else(refused, CallbackToolDecision::Shell))
             }
         }
     }
@@ -231,7 +247,7 @@ impl CallbackToolApprovalSeam for CallbackToolApprovals {
         &'a self,
         invocation: &'a CallbackToolInvocation,
         provider: &'a ProviderId,
-    ) -> BoxFuture<'a, Result<CallbackToolApprovalOutcome, CallbackToolPortError>> {
+    ) -> BoxFuture<'a, Result<CallbackToolDecision, CallbackToolPortError>> {
         Box::pin(self.adjudicate(invocation, provider))
     }
 }

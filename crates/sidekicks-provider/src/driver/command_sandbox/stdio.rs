@@ -1,14 +1,18 @@
-//! A recorded sandbox launcher with its pipes left open. The server's private command
-//! arrives only after the launcher has entered the sandbox.
+//! Recorded launches with live pipes. Only a fixed helper starts directly. Its terminal
+//! input or server command arrives after the launcher has entered the sandbox.
 
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_platforms::wsl::{self, Operation};
 use sidekicks_platforms::{ChildEnd, ChildExit, ChildTree, PathRules, Spawner, read_child_exit};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -16,10 +20,63 @@ use tokio::task::JoinHandle;
 use super::{LOGIN_VARIABLES, SandboxCommand, SandboxInput, SandboxRequest, StepCommands};
 use crate::child_ending::ChildEnds;
 use crate::driver::child_records::{DaemonChildRecords, spawn_recorded_child};
-use crate::run::posture::CredentialDenyPath;
+use crate::run::posture::{
+    CURATED_CREDENTIAL_POLICY_REF, CredentialDenyPath, ExecutionPostureService,
+};
+use crate::wsl::GuestHome;
 
 /// The helper the provider runs as the first process inside the sandbox.
 pub const STDIO_SERVER_MODE: &str = "mcp-stdio";
+
+/// Runs a PTY in the sandbox, including its startup scripts and job control.
+pub const TERMINAL_MODE: &str = "sandbox-terminal";
+
+/// The only programs a live sandbox may start directly.
+#[derive(Serialize, Deserialize)]
+pub enum StdioHelper {
+    /// A tool server whose entry arrives on the pipe.
+    Server,
+    /// A terminal that receives input only after a marked prompt.
+    Terminal,
+}
+
+/// Starts the named driver's protected helper in a distribution.
+#[derive(Serialize, Deserialize)]
+pub struct LaunchStdio(
+    /// The driver whose policy must wrap the child.
+    pub ProviderId,
+);
+
+impl Operation for LaunchStdio {
+    const SERVICE: &'static str = "sandbox";
+}
+
+/// A provider's terminal policy, resolved on the same machine as its sandbox.
+pub trait TerminalSandbox: Send + Sync {
+    /// Starts the protected terminal helper. A failed setup must abort the open.
+    fn sandbox_terminal(
+        &self,
+        working_folder: PathBuf,
+        place: Option<Place>,
+        records: Arc<dyn DaemonChildRecords>,
+    ) -> BoxFuture<'_, io::Result<SandboxPipes>>;
+}
+
+/// The host's pipes and lifetime for a native or distribution sandbox.
+pub struct SandboxPipes {
+    /// The protected launcher in the session's process namespace.
+    pub process_id: u32,
+    /// The protected helper's input.
+    pub input: Box<dyn AsyncWrite + Unpin + Send>,
+    /// Its output, in order.
+    pub output: Box<dyn AsyncRead + Unpin + Send>,
+    /// The launcher's and helper's diagnostics.
+    pub error: Box<dyn AsyncRead + Unpin + Send>,
+    /// Dropping the last handle ends the sandbox tree.
+    pub ends: Arc<ChildEnds>,
+    /// Completes after the tree exits.
+    pub exit: BoxFuture<'static, io::Result<ChildExit>>,
+}
 
 /// Applies the entry inside the sandbox. Preserve the launcher's proxy, nonce and scratch
 /// variables while allowing a server to set its own login values, including its search path.
@@ -36,9 +93,11 @@ pub fn apply_server_environment(
         }));
 }
 
-/// The workflow's sandbox in the place where its tool server runs.
+/// The sandbox in the place where the helper runs.
 #[derive(Serialize, Deserialize)]
 pub struct StdioSandbox {
+    /// The daemon mode the driver must wrap.
+    pub helper: StdioHelper,
     /// The run's writable root, independent of any directory in the server's entry.
     pub working_folder: PathBuf,
     /// The distribution's provider override, absent on a native start.
@@ -49,32 +108,98 @@ pub struct StdioSandbox {
     pub profiles: Vec<serde_json::Value>,
 }
 
-/// The server's pipes and process lifetime. Dropping the last stop handle ends the tree.
-pub struct SandboxedChild {
-    /// The launcher in the server's process namespace.
+/// The helper's pipes and process lifetime. Dropping the last stop handle ends the tree.
+pub(crate) struct SandboxedChild {
+    /// The launcher in the helper's process namespace.
     pub(crate) process_id: u32,
     /// The input, kept open until the client closes the connection.
-    pub input: ChildStdin,
-    /// The server's replies.
-    pub output: ChildStdout,
-    /// The launcher and server's diagnostics.
-    pub error: ChildStderr,
+    pub(crate) input: ChildStdin,
+    /// The helper's replies.
+    pub(crate) output: ChildStdout,
+    /// The launcher and helper's diagnostics.
+    pub(crate) error: ChildStderr,
     /// End requests for the entire tree.
-    pub ends: Arc<ChildEnds>,
+    pub(crate) ends: Arc<ChildEnds>,
     /// The child's exit after its descendants have ended.
-    pub exit: JoinHandle<io::Result<ChildExit>>,
+    pub(crate) exit: JoinHandle<io::Result<ChildExit>>,
 }
 
 impl StdioSandbox {
+    /// Resolves credential denials in the terminal's place. Personal profiles come from
+    /// the provider's own read, without project grants.
+    pub async fn terminal(
+        working_folder: PathBuf,
+        guest: Option<&GuestHome>,
+        postures: &ExecutionPostureService,
+        profiles: Vec<serde_json::Value>,
+    ) -> io::Result<Self> {
+        let deny_paths = match guest {
+            Some(guest) => guest.deny_paths.clone(),
+            None => {
+                postures
+                    .resolve_credential_policy(CURATED_CREDENTIAL_POLICY_REF)
+                    .await
+                    .map_err(io::Error::other)?
+                    .deny_paths
+            }
+        };
+        Ok(Self {
+            helper: StdioHelper::Terminal,
+            working_folder,
+            guest_command: guest.and_then(|home| home.command.clone()),
+            deny_paths,
+            profiles,
+        })
+    }
+
+    /// Keeps execution, recording and sandbox resources local to the selected machine.
+    /// Fails if that machine cannot start its own protected helper.
+    pub async fn connect(
+        self,
+        provider: ProviderId,
+        place: Option<&WslPlace>,
+        driver: &dyn StepCommands,
+        spawner: &Spawner,
+        records: &Arc<dyn DaemonChildRecords>,
+    ) -> io::Result<SandboxPipes> {
+        if let Some(place) = place {
+            let mut stream = wsl::open(spawner, place, &LaunchStdio(provider)).await?;
+            stream.reply(&self).await?;
+            let child = crate::wsl::receive_child(stream).await?;
+            Ok(SandboxPipes {
+                process_id: child.process_id,
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                error: Box::new(child.error),
+                ends: child.ends,
+                exit: Box::pin(async move { child.exit.await.map_err(io::Error::other)? }),
+            })
+        } else {
+            let child = self.launch(driver, spawner, records).await?;
+            Ok(SandboxPipes {
+                process_id: child.process_id,
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                error: Box::new(child.error),
+                ends: child.ends,
+                exit: Box::pin(async move { child.exit.await.map_err(io::Error::other)? }),
+            })
+        }
+    }
+
     /// Starts the protected helper on the local spawner. A failed wrap or spawn refuses
-    /// the server without starting its command.
-    pub async fn launch(
+    /// the helper without starting its command.
+    pub(crate) async fn launch(
         self,
         driver: &dyn StepCommands,
         spawner: &Spawner,
         records: &Arc<dyn DaemonChildRecords>,
     ) -> io::Result<SandboxedChild> {
         let scratch = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+        let mode = match self.helper {
+            StdioHelper::Server => STDIO_SERVER_MODE,
+            StdioHelper::Terminal => TERMINAL_MODE,
+        };
         let SandboxCommand {
             mut command,
             input,
@@ -83,10 +208,7 @@ impl StdioSandbox {
         } = driver
             .sandbox_command(SandboxRequest {
                 guest_command: self.guest_command,
-                argv: vec![
-                    std::env::current_exe()?.into_os_string(),
-                    STDIO_SERVER_MODE.into(),
-                ],
+                argv: vec![std::env::current_exe()?.into_os_string(), mode.into()],
                 working_folder: self.working_folder.clone(),
                 temporary_folder: scratch.path().to_owned(),
                 environment: Vec::new(),
@@ -143,6 +265,18 @@ impl StdioSandbox {
             server.input.write_all(&prefix).await?;
         }
         Ok(server)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TerminalSandbox for crate::driver::contract::MockProviderDriver {
+    fn sandbox_terminal(
+        &self,
+        _working_folder: PathBuf,
+        _place: Option<Place>,
+        _records: Arc<dyn DaemonChildRecords>,
+    ) -> BoxFuture<'_, io::Result<SandboxPipes>> {
+        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
     }
 }
 

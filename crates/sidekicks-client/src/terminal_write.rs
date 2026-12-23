@@ -24,7 +24,7 @@ use sidekicks_contracts::terminal::{
     TerminalId, TerminalWrite, TerminalWriteRequest, TerminalWriteResponse,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::integer::BoundedInt;
+use sidekicks_contracts::wire::integer::{BoundedInt, SafeInt};
 use sidekicks_std::mutex_lock::lock;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -104,6 +104,9 @@ struct QueueState {
     checking_signal: bool,
     /// A pane closing during that check waits to learn which writes survived.
     closing: Vec<Arc<Pane>>,
+    /// Reserve one place for the next part while a pane reopens its stream. Other panes'
+    /// writes can all be waiting for that part at the daemon.
+    resuming: Option<ClientUuid>,
 }
 
 /// What waits to be sent, and the pane that typed it.
@@ -125,6 +128,7 @@ enum QueuedText {
         /// Where the parts sent so far end, a character boundary.
         sent: usize,
         paste_id: ClientUuid,
+        part_index: SafeInt<0>,
         /// Whether `text` runs to the paste's end.
         is_end: bool,
     },
@@ -143,6 +147,8 @@ pub enum PaneWrite {
         data: String,
         /// The paste the text belongs to.
         paste_id: ClientUuid,
+        /// Zero-based index of the first part of this text within the entire paste.
+        part_index: SafeInt<0>,
         /// Whether the text runs to the paste's end.
         is_last_part: bool,
     },
@@ -230,6 +236,7 @@ impl ShellInput {
                 text,
                 sent: 0,
                 paste_id: mint_paste_id(),
+                part_index: SafeInt::ZERO,
                 is_end: true,
             },
         );
@@ -241,8 +248,27 @@ impl ShellInput {
     /// paste text goes with its paste's id, so the daemon continues that paste.
     pub fn resubmit(&self, unsent: Vec<PaneWrite>) {
         let mut state = self.queue.lock();
+        let continuation = unsent.first().and_then(PaneWrite::continuation).cloned();
+        let mut resumed = 0;
         for write in unsent {
-            self.push(&mut state, QueuedText::from(write));
+            let text = QueuedText::from(write);
+            if let Some(paste) = &continuation
+                && text.is_part_of(paste)
+            {
+                state.queued.insert(
+                    resumed,
+                    QueuedWrite {
+                        pane: Arc::clone(&self.pane),
+                        text,
+                    },
+                );
+                resumed += 1;
+            } else {
+                self.push(&mut state, text);
+            }
+        }
+        if state.resuming == continuation {
+            state.resuming = None;
         }
         self.queue.send_what_fits(&mut state);
     }
@@ -372,14 +398,14 @@ impl ShellQueue {
             let room = if signal.is_some() {
                 TERMINAL_WRITES_WAITING_LIMIT
             } else {
-                TERMINAL_WRITES_WAITING_PER_SHELL
+                TERMINAL_WRITES_WAITING_PER_SHELL - usize::from(state.resuming.is_some())
             };
             if state.waiting >= room || state.queued.is_empty() {
                 return;
             }
             state.waiting += 1;
             state.sent_count += 1;
-            if state.queued[0].is_paste()
+            if (state.queued[0].is_paste() || state.resuming.is_some())
                 && let Some((pane, key)) = signal
             {
                 state.checking_signal = true;
@@ -423,11 +449,13 @@ impl ShellQueue {
             TerminalWriteRequest::Paste {
                 data,
                 paste_id,
+                part_index,
                 is_last_part,
                 ..
             } => Some(PaneWrite::PastePart {
                 data,
                 paste_id,
+                part_index,
                 is_last_part,
             }),
         };
@@ -466,11 +494,12 @@ impl ShellQueue {
                     // A stale subscription never reached the terminal. Keep its key in
                     // order so close can return it with the paste for the next subscription.
                     let keep = is_plain || subscription_ended(failure.as_ref());
-                    state.settle_signal(keep);
+                    state.settle_signal(keep, failure.as_ref());
                     keep
                 } else {
-                    pane.as_ref()
-                        .is_some_and(|pane| pane.note_answer(sequence, failure.as_ref()))
+                    pane.as_ref().is_some_and(|pane| {
+                        pane.note_answer(&mut state, sequence, failure.as_ref())
+                    })
                 };
                 queue.send_what_fits(&mut state);
                 is_kept
@@ -528,15 +557,29 @@ impl QueueState {
             .into_iter()
             .partition(|queued| Arc::ptr_eq(&queued.pane, pane));
         self.queued = others;
-        lock(&pane.sent).unsent = Some(
+        let mut sent = lock(&pane.sent);
+        sent.unsent = Some(
             unsent
                 .into_iter()
                 .map(|queued| queued.text.into_unsent())
                 .collect(),
         );
+        self.reserve_continuation(&sent);
     }
 
-    fn settle_signal(&mut self, keep: bool) {
+    fn reserve_continuation(&mut self, sent: &PaneSent) {
+        if self.resuming.is_none() && sent.unanswered.is_empty() {
+            self.resuming = sent
+                .refused
+                .values()
+                .next()
+                .or_else(|| sent.unsent.as_ref()?.first())
+                .and_then(PaneWrite::continuation)
+                .cloned();
+        }
+    }
+
+    fn settle_signal(&mut self, keep: bool, failure: Option<&ClientError>) {
         self.checking_signal = false;
         let index = self
             .queued
@@ -547,9 +590,13 @@ impl QueueState {
             if let QueuedText::Signal { is_plain, .. } = &mut self.queued[index].text {
                 *is_plain = true;
             }
+        } else if matches!(failure, Some(ClientError::Remote(_))) {
+            // The daemon refused this key. It did not cut another pane's input.
+            self.queued.remove(index);
         } else {
             // A transport failure can leave delivery uncertain. Never replay a canceled line.
             self.queued.drain(..=index);
+            self.resuming = None;
         }
         for pane in mem::take(&mut self.closing) {
             self.return_unsent(&pane);
@@ -558,6 +605,17 @@ impl QueueState {
 }
 
 impl PaneWrite {
+    fn continuation(&self) -> Option<&ClientUuid> {
+        match self {
+            Self::PastePart {
+                paste_id,
+                part_index,
+                ..
+            } if part_index.get() > 0 => Some(paste_id),
+            Self::Keys(_) | Self::PastePart { .. } => None,
+        }
+    }
+
     fn into_request(
         self,
         key: &ShellKey,
@@ -575,6 +633,7 @@ impl PaneWrite {
             PaneWrite::PastePart {
                 data,
                 paste_id,
+                part_index,
                 is_last_part,
             } => TerminalWriteRequest::Paste {
                 session_id,
@@ -582,6 +641,7 @@ impl PaneWrite {
                 output_subscription_id,
                 data,
                 paste_id,
+                part_index,
                 is_last_part,
             },
         }
@@ -638,6 +698,7 @@ impl QueuedText {
                 text,
                 sent,
                 paste_id,
+                part_index,
                 is_end,
             } => {
                 let from = *sent;
@@ -646,8 +707,13 @@ impl QueuedText {
                 let part = PaneWrite::PastePart {
                     data: text[from..*sent].to_owned(),
                     paste_id: paste_id.clone(),
+                    part_index: *part_index,
                     is_last_part: *is_end && is_done,
                 };
+                if !is_done {
+                    *part_index = SafeInt::new(part_index.get() + 1)
+                        .expect("a paste has fewer parts than bytes in memory");
+                }
                 (part, is_done)
             }
         }
@@ -662,6 +728,7 @@ impl QueuedText {
                 mut text,
                 sent,
                 paste_id,
+                part_index,
                 is_end,
             } => {
                 // In place, so a paste cut late is never held twice.
@@ -669,6 +736,7 @@ impl QueuedText {
                 PaneWrite::PastePart {
                     data: text,
                     paste_id,
+                    part_index,
                     is_last_part: is_end,
                 }
             }
@@ -683,11 +751,13 @@ impl From<PaneWrite> for QueuedText {
             PaneWrite::PastePart {
                 data,
                 paste_id,
+                part_index,
                 is_last_part,
             } => Self::Paste {
                 text: data,
                 sent: 0,
                 paste_id,
+                part_index,
                 is_end: is_last_part,
             },
         }
@@ -698,7 +768,12 @@ impl Pane {
     /// Notes the answer to the sent write numbered `sequence`, and answers whether the write is
     /// kept for the close to hand back, untold: a refusal because its subscription had ended,
     /// unless the handle was finished and no close will.
-    fn note_answer(&self, sequence: u64, failure: Option<&ClientError>) -> bool {
+    fn note_answer(
+        &self,
+        state: &mut QueueState,
+        sequence: u64,
+        failure: Option<&ClientError>,
+    ) -> bool {
         let mut sent = lock(&self.sent);
         let write = sent
             .unanswered
@@ -708,6 +783,7 @@ impl Pane {
         if is_kept {
             sent.refused.insert(sequence, write);
         }
+        state.reserve_continuation(&sent);
         is_kept
     }
 

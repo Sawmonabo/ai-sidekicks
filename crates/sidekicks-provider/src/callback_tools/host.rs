@@ -28,6 +28,7 @@ use crate::driver::callback_tool::{
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use crate::run::posture::SharedShellAccess;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_host;
@@ -41,6 +42,8 @@ pub type CallbackToolPortError = Box<dyn Error + Send + Sync>;
 pub enum CallbackToolApprovalBasis {
     /// The person's policy settled it.
     Policy,
+    /// Allowed only inside the caller's provider sandbox.
+    ProviderSandbox,
     /// A rule the person remembered settled it.
     RememberedRule,
     /// The person allowed it when asked.
@@ -55,7 +58,7 @@ pub enum CallbackToolApprovalBasis {
 pub enum CallbackToolApprovalOutcome {
     /// The call may run.
     Allow {
-        /// How it was allowed: `Policy`, `RememberedRule` or `UserGrant`.
+        /// The decision the executor must honor, including any required containment.
         basis: CallbackToolApprovalBasis,
     },
     /// The call may not run.
@@ -67,6 +70,15 @@ pub enum CallbackToolApprovalOutcome {
     },
 }
 
+/// The approval returned to the dispatcher. Only a shell decision grants access to a
+/// terminal, and its permission stays tied to the run that originally asked.
+pub enum CallbackToolDecision {
+    /// A regular call or a refusal.
+    Ordinary(CallbackToolApprovalOutcome),
+    /// An authorized command in a particular run's terminal.
+    Shell(SharedShellAccess),
+}
+
 /// The approval pipeline's evaluation, which the daemon's start binds to the composed check.
 pub trait CallbackToolApprovalSeam: Send + Sync {
     /// Adjudicates `invocation`, whose arguments a policy may read, made by `provider`'s process.
@@ -75,17 +87,17 @@ pub trait CallbackToolApprovalSeam: Send + Sync {
         &'a self,
         invocation: &'a CallbackToolInvocation,
         provider: &'a ProviderId,
-    ) -> BoxFuture<'a, Result<CallbackToolApprovalOutcome, CallbackToolPortError>>;
+    ) -> BoxFuture<'a, Result<CallbackToolDecision, CallbackToolPortError>>;
 }
 
-/// Executes an approved call, retaining whether a person granted it or it ran on policy.
+/// Executes an approved call with any terminal authority granted by the approval check.
 pub trait CallbackToolExecutor: Send + Sync {
     /// Runs `invocation` and answers it; a completed answer names the session links its call made.
     /// An error when it could not run, which the host answers `failed`.
     fn execute(
         &self,
         invocation: CallbackToolInvocation,
-        basis: CallbackToolApprovalBasis,
+        access: Option<SharedShellAccess>,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>>;
 }
 
@@ -516,8 +528,8 @@ impl CallbackToolHost {
                 return self.refuse(provider, &record, refusal, detail).await;
             }
         };
-        let basis = match outcome {
-            CallbackToolApprovalOutcome::Deny { basis, reason } => {
+        let (basis, access) = match outcome {
+            CallbackToolDecision::Ordinary(CallbackToolApprovalOutcome::Deny { basis, reason }) => {
                 let record = activity_of(
                     &invocation,
                     CallbackToolActivityDisposition::DeniedByPolicy,
@@ -528,8 +540,18 @@ impl CallbackToolHost {
                     error: Some(reason),
                 };
             }
-            CallbackToolApprovalOutcome::Allow { basis } => basis,
+            CallbackToolDecision::Ordinary(CallbackToolApprovalOutcome::Allow { basis }) => {
+                (basis, None)
+            }
+            CallbackToolDecision::Shell(access) => (access.basis, Some(access)),
         };
+        // A provider may have replaced this installation while the card was open.
+        if let Err((refusal, detail)) = self.standing_of(&invocation, token) {
+            let record = activity_of(&invocation, refusal.disposition(), Some(basis));
+            return self
+                .refuse(provider, &record, refusal, detail.to_owned())
+                .await;
+        }
         // A failure while running is the tool's outcome, not the pipeline's: an allowed row that
         // failed.
         let mut record = activity_of(
@@ -537,7 +559,7 @@ impl CallbackToolHost {
             CallbackToolActivityDisposition::FailedInExecution,
             Some(basis),
         );
-        let result = match self.executor.execute(invocation, basis).await {
+        let result = match self.executor.execute(invocation, access).await {
             Ok(result) => result,
             Err(error) => CallbackToolResult::Failed {
                 error: Some(error.to_string()),

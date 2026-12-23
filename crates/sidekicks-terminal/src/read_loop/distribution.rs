@@ -1,4 +1,4 @@
-//! The daemon end of a distribution's PTY. Acknowledgements preserve paste interruption,
+//! The daemon end of a remote or protected PTY. Acknowledgments preserve paste interruption,
 //! ordering and the write window even while the shell is producing output.
 
 use std::collections::HashMap;
@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use sidekicks_platforms::wsl::{WslReceiver, WslSender, WslStream};
+use sidekicks_platforms::wsl::{read_frame, write_frame};
 use sidekicks_platforms::{PathRules, TerminalWaker};
 use sidekicks_std::mutex_lock::lock;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use vte::ansi::Processor;
@@ -22,7 +22,7 @@ use super::{Channels, OUTPUT_BYTES, StartedLoop, channels};
 use crate::foreground::{Job, JobAnswer};
 use crate::input::answers::AnswerBytes;
 use crate::input::queue::{WriteAnswer, answer_write};
-use crate::wsl::{Command, Failure, Report};
+use crate::wsl::{Command, Failure, PtyStream, Report};
 use crate::{
     KillError, OutputFilter, PasteCut, ScreenListener, SpawnedTerminal, TerminalAnswers,
     TerminalError, TerminalExit, TerminalHandle, TerminalScreen, TerminalSignal, Terminals,
@@ -50,6 +50,7 @@ enum Stop {
 pub(crate) struct Remote {
     /// The platform owning the terminal interprets its input.
     pub(crate) rules: PathRules,
+    launcher: Option<u32>,
     stop: mpsc::UnboundedSender<Stop>,
     paused: watch::Sender<bool>,
     budget: Arc<Semaphore>,
@@ -102,10 +103,25 @@ impl Remote {
 }
 
 impl Terminals {
-    /// Attach the usual screen, filter and input queues to a PTY already started in a distribution.
+    /// The live launcher for server discovery in the same place. Its pid is never used for
+    /// terminal input, control or local-person recognition.
+    pub fn listener_root(&self, handle: TerminalHandle) -> Option<u32> {
+        let live = crate::lock_live(&self.live);
+        let entry = live.get(&handle)?;
+        if entry.control.has_child_exited() {
+            return None;
+        }
+        entry
+            .control
+            .process_id()
+            .or_else(|| entry.control.remote.as_ref()?.launcher)
+    }
+
+    /// Attach the screen, filter and queues to a distribution or sandbox PTY. Fails during
+    /// shutdown or if a screen of this size cannot be opened.
     pub fn attach<L: ScreenListener, F: OutputFilter>(
         &self,
-        stream: WslStream,
+        stream: impl Into<PtyStream>,
         rules: PathRules,
         rows: u16,
         columns: u16,
@@ -119,8 +135,16 @@ impl Terminals {
         let (stop, stops) = mpsc::unbounded_channel();
         let (paused, pauses) = watch::channel(false);
         let budget = Arc::new(Semaphore::new(OUTPUT_BYTES));
+        let PtyStream {
+            receiver,
+            sender,
+            revoked,
+            finish,
+            launcher,
+        } = stream.into();
         let remote = Remote {
             rules,
+            launcher,
             stop,
             paused,
             budget: Arc::clone(&budget),
@@ -137,7 +161,6 @@ impl Terminals {
         let control = Arc::clone(&channels.control);
         let screen = Arc::clone(&channels.screen);
         tokio::spawn(async move {
-            let (receiver, sender) = stream.split();
             let pending = Mutex::default();
             let Channels {
                 control,
@@ -148,14 +171,28 @@ impl Terminals {
                 paste_cuts,
                 ..
             } = channels;
+            let inputs = Inputs {
+                stops,
+                pauses,
+                writes,
+                resizes,
+                paste_cuts,
+            };
             let result = tokio::select! {
-                result=read_reports(receiver,&pending,screen,&output,budget,filter)=>result,
-                result=write_commands(sender,&pending,Inputs{stops,pauses,writes,resizes,paste_cuts})=>result,
+                biased;
+                () = revoked => Ok(TerminalExit::unconfirmed()),
+                result = async {
+                    tokio::select! {
+                        result = read_reports(receiver, &pending, screen, &output, budget, filter) => result,
+                        result = write_commands(sender, &pending, inputs) => result,
+                    }
+                } => result,
             };
             let exit = result.unwrap_or_else(|error| {
-                tracing::warn!(%error,"the distribution terminal disconnected");
+                tracing::warn!(kind = ?error.kind(), "the terminal disconnected");
                 TerminalExit::unconfirmed()
             });
+            finish.await;
             control.mark_exited();
             control.report_exit(exit);
             drop(output);
@@ -180,7 +217,7 @@ struct Inputs {
 }
 
 async fn write_commands(
-    mut sender: WslSender,
+    mut sender: impl AsyncWrite + Unpin,
     pending: &Pending,
     mut inputs: Inputs,
 ) -> io::Result<TerminalExit> {
@@ -191,13 +228,13 @@ async fn write_commands(
             Some(stop)=inputs.stops.recv()=>match stop {
                 Stop::Job(command,job,answer)=>(Command::Job(command,job),Waiting::Job(answer),None),
                 Stop::Release(command)=>{
-                    sender.reply(&(id,Command::Release(command))).await?;
+                    write_frame(&mut sender, &(id, Command::Release(command))).await?;
                     id += 1;
                     continue;
                 }
                 Stop::Signal(signal,answer)=>(Command::Signal(signal),Waiting::Signal(answer),None),
                 Stop::Close=>{
-                    sender.reply(&(id,Command::Close)).await?;
+                    write_frame(&mut sender, &(id, Command::Close)).await?;
                     return std::future::pending().await;
                 }
             },
@@ -212,7 +249,7 @@ async fn write_commands(
             Some(cut)=inputs.paste_cuts.recv()=>(Command::Cut(cut.key),Waiting::Cut(cut),None),
         };
         lock(pending).insert(id, waiting);
-        sender.reply(&(id, command)).await?;
+        write_frame(&mut sender, &(id, command)).await?;
         if let Some(bytes) = bytes {
             sender.write_all(&bytes).await?;
         }
@@ -221,7 +258,7 @@ async fn write_commands(
 }
 
 async fn read_reports<L: ScreenListener, F: OutputFilter>(
-    mut receiver: WslReceiver,
+    mut receiver: impl AsyncRead + Unpin,
     pending: &Pending,
     screen: Arc<Mutex<TerminalScreen<L>>>,
     output: &mpsc::UnboundedSender<OutputChunk>,
@@ -232,7 +269,7 @@ async fn read_reports<L: ScreenListener, F: OutputFilter>(
     let mut kept = Vec::new();
     let mut bytes = Vec::new();
     loop {
-        let (count, exit) = match receiver.read_reply::<Report>().await? {
+        let (count, exit) = match read_frame::<Report>(&mut receiver).await? {
             Report::Job(id, result) => {
                 let Some(Waiting::Job(answer)) = lock(pending).remove(&id) else {
                     return Err(io::Error::other("unknown PTY job response"));

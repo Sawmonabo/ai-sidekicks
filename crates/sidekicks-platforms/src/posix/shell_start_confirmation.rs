@@ -48,7 +48,13 @@ pub struct ShellStartConfirmation {
 }
 
 /// The daemon's writer of one shell's launch frame, after its start's confirmation.
-pub struct ShellLaunchWriter(tokio::net::UnixStream);
+pub struct ShellLaunchWriter(Connection);
+
+enum Connection {
+    Socket(tokio::net::UnixStream),
+    #[cfg(target_os = "linux")]
+    Pipes(crate::PipeChildWriter, crate::PipeChildReader, u32),
+}
 
 impl ShellStartConfirmation {
     /// Opens the pair for the next shell's start. Runs on the daemon's spawner thread, which
@@ -105,19 +111,43 @@ impl ShellStartConfirmation {
     pub fn launch_writer(self) -> io::Result<ShellLaunchWriter> {
         let end = self.daemon_end;
         end.set_nonblocking(true)?;
-        Ok(ShellLaunchWriter(tokio::net::UnixStream::from_std(end)?))
+        Ok(ShellLaunchWriter(Connection::Socket(
+            tokio::net::UnixStream::from_std(end)?,
+        )))
     }
 }
 
 impl ShellLaunchWriter {
-    /// Sends the launch and waits for exec to close the socket or return a failure.
-    pub async fn write(
-        mut self,
-        frame: &[u8],
-        _exited: impl Future<Output = ()>,
-    ) -> io::Result<()> {
-        self.0.write_all(frame).await?;
-        read_launch_result(self.0).await
+    /// A protected terminal uses two inherited pipes when socket credentials are unavailable.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pipes(
+        input: crate::PipeChildWriter,
+        reply: crate::PipeChildReader,
+        process_id: u32,
+    ) -> Self {
+        Self(Connection::Pipes(input, reply, process_id))
+    }
+
+    /// Sends the launch and waits for exec to close the stream or return a failure.
+    pub async fn write(self, frame: &[u8], _exited: impl Future<Output = ()>) -> io::Result<()> {
+        match self.0 {
+            Connection::Socket(mut socket) => {
+                socket.write_all(frame).await?;
+                read_launch_result(socket).await
+            }
+            #[cfg(target_os = "linux")]
+            Connection::Pipes(mut input, mut reply, process_id) => {
+                use tokio::io::AsyncReadExt as _;
+                input.write_u32(process_id).await?;
+                input.write_i32(input.as_raw_fd()).await?;
+                input.write_i32(reply.as_raw_fd()).await?;
+                if reply.read_u32().await? != process_id {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                input.write_all(frame).await?;
+                read_launch_result(reply).await
+            }
+        }
     }
 }
 

@@ -32,7 +32,9 @@ use sidekicks_platforms::{
 use sidekicks_provider::child_ending::ChildEnds;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 pub use sidekicks_provider::driver::command_sandbox::stdio::STDIO_SERVER_MODE;
-use sidekicks_provider::driver::command_sandbox::stdio::{StdioSandbox, apply_server_environment};
+use sidekicks_provider::driver::command_sandbox::stdio::{
+    StdioHelper, StdioSandbox, apply_server_environment,
+};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::names_windows_program;
 use sidekicks_provider::process_exit::compose_process_exit;
@@ -122,43 +124,32 @@ impl McpServerSandbox {
         profiles: Vec<serde_json::Value>,
     ) -> io::Result<SandboxPipes> {
         let sandbox = StdioSandbox {
+            helper: StdioHelper::Server,
             working_folder: self.working_folder,
             guest_command: self.guest_command,
             deny_paths: self.deny_paths,
             profiles,
         };
-        if let Some((place, _)) = scope.distribution.as_ref() {
-            let request = sidekicks_workflow::wsl::Request::LaunchStdio(self.provider);
-            let mut stream = sidekicks_platforms::wsl::open(spawner, place, &request).await?;
-            stream.reply(&sandbox).await?;
-            let child = wsl::receive_child(stream).await?;
-            Ok(SandboxPipes {
-                input: Box::new(child.input),
-                output: Box::new(child.output),
-                process: StdioProcess::observed(
-                    child.ends,
-                    Some(child.error),
-                    scope,
-                    scrubber,
-                    async move { child.exit.await.map_err(io::Error::other)? },
-                ),
-            })
-        } else {
-            let child = sandbox
-                .launch(self.driver.as_ref(), spawner, &self.records)
-                .await?;
-            Ok(SandboxPipes {
-                input: Box::new(child.input),
-                output: Box::new(child.output),
-                process: StdioProcess::observed(
-                    child.ends,
-                    Some(child.error),
-                    scope,
-                    scrubber,
-                    async move { child.exit.await.map_err(io::Error::other)? },
-                ),
-            })
-        }
+        let child = sandbox
+            .connect(
+                self.provider,
+                scope.distribution.as_ref().map(|(place, _)| place),
+                self.driver.as_ref(),
+                spawner,
+                &self.records,
+            )
+            .await?;
+        Ok(SandboxPipes {
+            input: child.input,
+            output: child.output,
+            process: StdioProcess::observed(
+                child.ends,
+                Some(child.error),
+                scope,
+                scrubber,
+                child.exit,
+            ),
+        })
     }
 }
 

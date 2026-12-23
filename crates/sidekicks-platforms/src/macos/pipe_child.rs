@@ -2,10 +2,9 @@
 //! 4 by its file actions, never a `pre_exec`, which would make std fork the threaded daemon.
 
 use std::io;
-use std::os::fd::{AsFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::process::ExitStatus;
 
-use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::signal::Signal;
 
 use crate::lasting_child::LastingCommand;
@@ -13,13 +12,10 @@ use crate::macos::pinned_process::PinnedProcess;
 use crate::pin_child_process;
 use crate::pipe_child::{PipeChild, PipeChildReader, PipeChildWriter};
 use crate::posix::spawn::{
-    SessionLeaderSpawn, SpawnStream, end_spawned_child, environment_entry, reap_spawned_child,
+    CHILD_READ_DESCRIPTOR, CHILD_WRITE_DESCRIPTOR, SessionLeaderSpawn, SpawnStream,
+    above_placed_descriptors, end_spawned_child, environment_entry, reap_spawned_child,
     spawn_session_leader,
 };
-
-// The descriptor the child reads on and the one it writes on.
-const CHILD_READ_DESCRIPTOR: RawFd = 3;
-const CHILD_WRITE_DESCRIPTOR: RawFd = 4;
 
 /// A started pipe child, killed and reaped when this drops before [`Self::wait`] has seen its end.
 #[derive(Debug)]
@@ -124,20 +120,4 @@ pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
         writer: PipeChildWriter::from_owned_fd(OwnedFd::from(parent_writer))?,
         reader: PipeChildReader::from_owned_fd(OwnedFd::from(parent_reader))?,
     })
-}
-
-// `descriptor`, moved to a number above both placements when it sits at or below them, the copy
-// close-on-exec as the original was.
-fn above_placed_descriptors(descriptor: OwnedFd) -> io::Result<OwnedFd> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-    if descriptor.as_raw_fd() > CHILD_WRITE_DESCRIPTOR {
-        return Ok(descriptor);
-    }
-    let moved = fcntl(
-        &descriptor,
-        FcntlArg::F_DUPFD_CLOEXEC(CHILD_WRITE_DESCRIPTOR + 1),
-    )?;
-    // SAFETY: the call answered a new descriptor that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }

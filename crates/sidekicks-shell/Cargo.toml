@@ -26,10 +26,9 @@ sidekicks-std.workspace = true
 sidekicks-terminal.workspace = true
 sidekicks-workspace.workspace = true
 sysinfo.workspace = true
-# The folder of the shell table other crates' tests open.
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 unicode-segmentation.workspace = true
 vte = { workspace = true, features = ["ansi"] }
@@ -46,11 +45,10 @@ sidekicks-provider = { workspace = true, features = ["test-support"] }
 sidekicks-provider-codex = { workspace = true, features = ["test-support"] }
 # The pause point a test holds a write at before its hand-over.
 sidekicks-std = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 
 [features]
 # Helpers other crates' tests use: a shell table with no shells behind it, and no capture.
-test-support = ["dep:tempfile", "sidekicks-provider/test-support"]
+test-support = ["sidekicks-provider/test-support"]
 
 [lints]
 workspace = true

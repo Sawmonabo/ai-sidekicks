@@ -297,6 +297,7 @@ fn paste_part(terminal_id: &str, transport: u64, data: &str, is_last_part: bool)
         "outputSubscriptionId": pane(transport),
         "data": data,
         "pasteId": PASTE,
+        "partIndex": u64::from(is_last_part),
         "isLastPart": is_last_part,
     }))
 }

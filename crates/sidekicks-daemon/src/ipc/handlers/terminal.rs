@@ -228,6 +228,7 @@ fn admit_write(
             output_subscription_id,
             data,
             paste_id,
+            part_index,
             is_last_part,
         } => (
             session_id,
@@ -235,6 +236,7 @@ fn admit_write(
             *output_subscription_id,
             ShellWriteInput::Paste(ShellPastePart {
                 paste_id: paste_id.clone(),
+                part_index: part_index.get(),
                 data: data.clone(),
                 is_last_part: *is_last_part,
             }),

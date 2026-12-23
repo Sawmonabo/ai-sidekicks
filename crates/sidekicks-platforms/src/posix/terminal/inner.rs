@@ -46,6 +46,7 @@ pub fn start_inner_terminal(
             environment: inherited_environment(&[]),
             folder: None,
             inherited: None,
+            placed: &[],
         },
     )?;
     Ok(InnerTerminal {

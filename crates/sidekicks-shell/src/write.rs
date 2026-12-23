@@ -22,6 +22,7 @@ use sidekicks_contracts::terminal::{
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
+use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_terminal::{PasteCut, PastePart, TerminalError, TerminalWriteError};
@@ -34,8 +35,10 @@ use crate::control_lease::{
     WriteAdmission,
 };
 use crate::paste::{
-    HeldWrite, HolderAfterChange, PasteInput, ReleasedWrite, ShellPastePart, ShellPastes,
+    HeldWrite, HolderAfterChange, PasteInput, PasteRefusal, ReleasedWrite, ShellPastePart,
+    ShellPastes,
 };
+use crate::record::{ShellMarkState, ShellMarksSeen};
 use crate::refusals::terminal_not_found;
 
 pub mod run_command;
@@ -98,7 +101,18 @@ pub struct ShellInput {
     pub(crate) hand_over_pause: PausePoint,
 }
 
-type WriteReceipt = BoxFuture<'static, Result<TerminalWriteResponse, TerminalWriteError>>;
+/// The answer handed to an admitted write, including one held behind a paste.
+pub(crate) type WriteReceipt = BoxFuture<'static, WriteResult>;
+
+/// What happened to one admitted write.
+pub(crate) enum WriteResult {
+    /// The terminal's own answer.
+    Terminal(Result<(), TerminalWriteError>),
+    /// A potential interrupt goes back to its place in the client's queue.
+    InOrder,
+    /// A paste part was dropped before reaching the terminal.
+    Refused(PasteRefusal),
+}
 
 /// A write past its admission step, a connection's counted as waiting until its bytes reach the
 /// terminal's write queue, whether or not its call still waits.
@@ -107,7 +121,7 @@ pub struct AdmittedShellWrite {
     admission: WriteAdmission<Result<WriteReceipt, HandlerError>>,
     /// For a paste's part, its shell and its paste, so a refusal met in line can say the paste
     /// ended.
-    paste_part: Option<(Arc<ShellInput>, ClientUuid)>,
+    paste_part: Option<(Arc<ShellInput>, ClientUuid, TransportId)>,
 }
 
 /// One write of a connection counted as waiting on its shell until its bytes reach the terminal's
@@ -165,7 +179,8 @@ impl ShellInput {
                 return Err(self.paste_interrupted());
             }
         }
-        let waiting = self.count_waiting(caller.connection.transport_id)?;
+        let transport_id = caller.connection.transport_id;
+        let waiting = self.count_waiting(transport_id)?;
         let shell = Arc::clone(self);
         let writer = caller.connection.clone();
         let admission = self
@@ -173,11 +188,11 @@ impl ShellInput {
             .admit_write(&ShellWriter::Device(caller), move || {
                 Ok(shell.hand_over(input, Some(writer), Some(waiting), None))
             })
-            .map_err(|refusal| self.refuse_ended_paste(paste_id.as_ref(), refusal))?;
+            .map_err(|refusal| self.refuse_ended_paste(paste_id.as_ref(), transport_id, refusal))?;
         Ok(AdmittedShellWrite {
             terminal_id: self.terminal_id.clone(),
             admission,
-            paste_part: paste_id.map(|paste_id| (Arc::clone(self), paste_id)),
+            paste_part: paste_id.map(|paste_id| (Arc::clone(self), paste_id, transport_id)),
         })
     }
 
@@ -220,12 +235,34 @@ impl ShellInput {
         self: &Arc<Self>,
         run: ShellLeaseRun,
         text: String,
-        before_write: impl FnOnce() -> Result<(), HandlerError> + Send + 'static,
+        reports: Arc<ShellMarkState>,
+        at_write: ShellMarksSeen,
+        command: Option<Arc<ShellCommand>>,
     ) -> Result<AdmittedShellWrite, DomainError> {
         let shell = Arc::clone(self);
         let admission = self.lease.admit_write(&ShellWriter::Run(run), move || {
-            before_write()?;
-            Ok(shell.hand_over(ShellWriteInput::Keys(text), None, None, None))
+            // The mark reader shares this lock. No intervening prompt can receive a delayed
+            // command or the interrupt meant to clear an incomplete line.
+            let mut reading = lock(&reports.command);
+            if *reports.subscribe().borrow() != at_write || shell.lock_pastes().is_busy() {
+                return Err(HandlerError::Canceled);
+            }
+            let submit = || shell.hand_over(ShellWriteInput::Keys(text), None, None, None);
+            if let Some(command) = command {
+                if at_write.is_running || reports.has_input_since_prompt() {
+                    return Err(HandlerError::Canceled);
+                }
+                command
+                    .access
+                    .admit(|| {
+                        command.begin_write()?;
+                        *reading = Some(Arc::clone(&command));
+                        Ok(submit())
+                    })
+                    .ok_or(HandlerError::Canceled)?
+            } else {
+                Ok(submit())
+            }
         })?;
         Ok(AdmittedShellWrite {
             terminal_id: self.terminal_id.clone(),
@@ -241,6 +278,7 @@ impl ShellInput {
     fn refuse_ended_paste(
         &self,
         paste_id: Option<&ClientUuid>,
+        transport_id: TransportId,
         refusal: DomainError,
     ) -> DomainError {
         let Some(paste_id) = paste_id else {
@@ -251,7 +289,7 @@ impl ShellInput {
         }
         let has_ended = self.lease.run_between_writes(|| {
             let mut pastes = self.lock_pastes();
-            if let Some((closing, released)) = pastes.end_refused(paste_id) {
+            if let Some((closing, released)) = pastes.end_refused(paste_id, transport_id) {
                 self.queue_unawaited(closing, "a paste whose part was refused");
                 self.queue_released(released);
             }
@@ -286,16 +324,6 @@ impl ShellInput {
             RefusalCode::TerminalPasteInterrupted,
         )
         .with_detail(json!({ "terminalId": self.terminal_id }))
-    }
-
-    /// The refusal of a part the terminal or a held write's answer dropped as cut: ended when a
-    /// change of holder or a refused part ended its paste, interrupted otherwise.
-    fn paste_dropped(&self, paste_id: &ClientUuid) -> DomainError {
-        if self.lock_pastes().has_ended(paste_id) {
-            self.paste_ended()
-        } else {
-            self.paste_interrupted()
-        }
     }
 
     /// Hands an answer to the program on to the terminal, held until the end mark of an open
@@ -369,7 +397,13 @@ impl ShellInput {
     fn queue_released(&self, released: Vec<ReleasedWrite>) {
         for write in released {
             let taken = self.queue_write(write.input, write.command.as_deref());
-            if write.taken.send(Some(taken)).is_err() {
+            let receipt = async move {
+                let answer = taken.await;
+                drop(write.waiting);
+                WriteResult::Terminal(answer)
+            }
+            .boxed();
+            if write.taken.send(receipt).is_err() {
                 tracing::debug!(
                     terminal = self.terminal_id.as_str(),
                     "a held shell write's caller stopped waiting for its take"
@@ -435,14 +469,16 @@ impl ShellInput {
             }
             return async move {
                 match held_take.await {
-                    Ok(Some(taken)) => taken.await.map(|()| TerminalWriteResponse::Accepted),
-                    Ok(None) => Ok(TerminalWriteResponse::InOrder),
+                    Ok(taken) => taken.await,
                     // The shell's input went away with the write still held, as a closed
                     // terminal's would.
-                    Err(_input_dropped) => Err(TerminalWriteError::Closed),
+                    Err(_input_dropped) => WriteResult::Terminal(Err(TerminalWriteError::Closed)),
                 }
             }
             .boxed();
+        }
+        if let Some(reason) = pastes.refusal_for(&input, writer.as_ref()) {
+            return async move { WriteResult::Refused(reason) }.boxed();
         }
         let encoded = pastes.encode(input, is_bracketed, writer);
         let taken = self.queue_write(encoded, command.as_deref());
@@ -452,7 +488,7 @@ impl ShellInput {
             let answer = taken.await;
             // Counted until the terminal's write queue takes its bytes.
             drop(waiting);
-            answer.map(|()| TerminalWriteResponse::Accepted)
+            WriteResult::Terminal(answer)
         }
         .boxed()
     }
@@ -538,31 +574,41 @@ impl AdmittedShellWrite {
             Ok(taken) => taken?,
             Err(refusal) => {
                 return Err(match &self.paste_part {
-                    Some((shell, paste_id)) => shell.refuse_ended_paste(Some(paste_id), refusal),
+                    Some((shell, paste_id, transport_id)) => {
+                        shell.refuse_ended_paste(Some(paste_id), *transport_id, refusal)
+                    }
                     None => refusal,
                 }
                 .into());
             }
         };
         match taken.await {
-            Ok(response) => Ok(response),
-            Err(TerminalWriteError::Closed) => Err(terminal_not_found(&self.terminal_id).into()),
-            Err(TerminalWriteError::Ended) => {
+            WriteResult::Terminal(Ok(())) => Ok(TerminalWriteResponse::Accepted),
+            WriteResult::InOrder => Ok(TerminalWriteResponse::InOrder),
+            WriteResult::Terminal(Err(TerminalWriteError::Closed)) => {
+                Err(terminal_not_found(&self.terminal_id).into())
+            }
+            WriteResult::Terminal(Err(TerminalWriteError::Ended)) => {
                 tracing::debug!(
                     terminal = self.terminal_id.as_str(),
                     "a write came after the shell's program exited, so it goes nowhere"
                 );
                 Ok(TerminalWriteResponse::Accepted)
             }
-            Err(error @ TerminalWriteError::Failed(_)) => Err(HandlerError::Internal(
-                Box::new(error) as Box<dyn Error + Send + Sync>,
-            )),
-            Err(TerminalWriteError::PasteCut) => {
-                let (shell, paste_id) = self
+            WriteResult::Terminal(Err(error @ TerminalWriteError::Failed(_))) => Err(
+                HandlerError::Internal(Box::new(error) as Box<dyn Error + Send + Sync>),
+            ),
+            refusal @ (WriteResult::Terminal(Err(TerminalWriteError::PasteCut))
+            | WriteResult::Refused(_)) => {
+                let (shell, _, _) = self
                     .paste_part
                     .as_ref()
-                    .expect("only a write carrying a paste's text is cut");
-                Err(shell.paste_dropped(paste_id).into())
+                    .expect("only a paste part can be dropped");
+                if matches!(refusal, WriteResult::Refused(PasteRefusal::Ended)) {
+                    Err(shell.paste_ended().into())
+                } else {
+                    Err(shell.paste_interrupted().into())
+                }
             }
         }
     }

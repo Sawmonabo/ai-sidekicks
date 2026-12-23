@@ -75,15 +75,25 @@ impl CommandOutput {
         let mut dropped = self.dropped_bytes;
         if text.len() > SCROLLBACK_WINDOW_BYTES {
             let cut = text.ceil_char_boundary(text.len() - SCROLLBACK_WINDOW_BYTES);
-            let start = text[cut..].find('\n').map_or(cut, |end| cut + end + 1);
+            let start = if text[..cut].ends_with('\n') {
+                cut
+            } else {
+                text[cut..].find('\n').map_or(cut, |end| cut + end + 1)
+            };
             text.drain(..start);
             dropped += start;
         }
         let mut offset = self.reported.saturating_sub(dropped);
-        let mut lost = dropped > self.reported;
+        let mut lost = dropped > self.reported + self.partial_line.len();
         if let Some(tail) = text.get(offset..) {
-            if tail.starts_with(&self.partial_line) {
-                offset += self.partial_line.len();
+            // A long partial line can itself scroll out between answers.
+            if let Some(reported) = self
+                .partial_line
+                .get(dropped.saturating_sub(self.reported)..)
+                && !reported.is_empty()
+                && let Some(rest) = tail.strip_prefix(reported)
+            {
+                offset += reported.len() + usize::from(rest.starts_with('\n'));
             }
         } else {
             offset = 0;

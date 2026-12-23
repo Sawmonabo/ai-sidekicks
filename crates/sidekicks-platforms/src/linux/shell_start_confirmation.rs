@@ -5,13 +5,22 @@
 //! mode whose parent ended reads the daemon as its parent. A connection to one of the daemon's own
 //! listeners carries the daemon's credentials too, which is why its named peer is refused.
 
-use std::io;
-use std::os::fd::AsRawFd as _;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::unistd::getuid;
+use rustix_openpty::rustix::termios::Winsize;
 
 use crate::posix::shell_start_confirmation::{WriterCheck, socklen_of};
+use crate::posix::spawn::{
+    CHILD_READ_DESCRIPTOR, CHILD_WRITE_DESCRIPTOR, above_placed_descriptors, inherited_environment,
+};
+use crate::posix::terminal::pty::{TerminalProgram, open_terminal, spawn_in_terminal};
 
 /// Checks that `end`'s other end is unnamed, as one of a socket pair is and an accepted
 /// connection's never is, and that the process the kernel recorded there is the daemon
@@ -78,6 +87,86 @@ fn is_peer_unnamed(end: &UnixStream) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(length == socklen_of::<libc::sa_family_t>())
+}
+
+/// Launches the already confined terminal bootstrap. Two anonymous pipes preserve confirmation
+/// and exec failure reporting even when the sandbox disallows socket credential queries.
+pub(crate) fn start_in_sandbox(
+    program: &Path,
+    arguments: &[String],
+    folder: &Path,
+    rows: u16,
+    columns: u16,
+) -> io::Result<(crate::ShellLaunchWriter, crate::Pty, u32)> {
+    let (child_reader, parent_writer) = io::pipe()?;
+    let (parent_reader, child_writer) = io::pipe()?;
+    let reader = above_placed_descriptors(OwnedFd::from(child_reader))?;
+    let writer = above_placed_descriptors(OwnedFd::from(child_writer))?;
+    let input = crate::PipeChildWriter::from_owned_fd(OwnedFd::from(parent_writer))?;
+    let reply = crate::PipeChildReader::from_owned_fd(OwnedFd::from(parent_reader))?;
+    let terminal = open_terminal(Winsize {
+        ws_row: rows,
+        ws_col: columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    })?;
+    let pty = spawn_in_terminal(
+        terminal,
+        &TerminalProgram {
+            program,
+            argument_zero: program.as_os_str(),
+            arguments,
+            environment: inherited_environment(&[]),
+            folder: Some(folder),
+            inherited: None,
+            placed: &[
+                (reader.as_fd(), CHILD_READ_DESCRIPTOR),
+                (writer.as_fd(), CHILD_WRITE_DESCRIPTOR),
+            ],
+        },
+    )?;
+    let pid = pty.process_id();
+    Ok((crate::ShellLaunchWriter::pipes(input, reply, pid), pty, pid))
+}
+
+/// Verify both inherited pipes against the live parent's file table before accepting its launch.
+/// The ordinary shell mode never takes this route.
+pub(crate) fn receive_protected(parent: u32) -> io::Result<(crate::ShellStart, File)> {
+    let mut input = inherited_pipe(CHILD_READ_DESCRIPTOR)?;
+    let mut reply = inherited_pipe(CHILD_WRITE_DESCRIPTOR)?;
+    let mut confirmed = [0; size_of::<u32>()];
+    input.read_exact(&mut confirmed)?;
+    if u32::from_be_bytes(confirmed) != std::process::id() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut descriptor = [0; size_of::<RawFd>()];
+    input.read_exact(&mut descriptor)?;
+    check_pipe(parent, RawFd::from_be_bytes(descriptor), &input)?;
+    input.read_exact(&mut descriptor)?;
+    check_pipe(parent, RawFd::from_be_bytes(descriptor), &reply)?;
+    reply.write_all(&confirmed)?;
+    Ok((crate::ShellStart::read_from(&mut input)?, reply))
+}
+
+fn inherited_pipe(descriptor: RawFd) -> io::Result<File> {
+    let info = std::fs::metadata(format!("/proc/self/fd/{descriptor}"))?;
+    if !info.file_type().is_fifo() || info.uid() != getuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: the descriptor was inherited specifically by this single-threaded bootstrap.
+    // Its pipe type and owner were checked before taking it.
+    let pipe = unsafe { File::from_raw_fd(descriptor) };
+    fcntl(&pipe, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    Ok(pipe)
+}
+
+fn check_pipe(parent: u32, descriptor: RawFd, pipe: &File) -> io::Result<()> {
+    let peer = std::fs::metadata(format!("/proc/{parent}/fd/{descriptor}"))?;
+    let local = pipe.metadata()?;
+    if peer.dev() != local.dev() || peer.ino() != local.ino() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::{
     TERMINAL_WRITE_MAX_BYTES, TERMINAL_WRITES_WAITING_PER_SHELL, TerminalId,
 };
+use sidekicks_contracts::wire::integer::SafeInt;
 use tokio::io::DuplexStream;
 
 use crate::helpers::{PATIENCE, ScriptedDaemon, open_link};
@@ -120,9 +121,11 @@ async fn a_paste_s_parts_leave_whole_and_unjoined_with_keys() {
         [
             json!({ "kind": "keys", "data": "x" }),
             json!({
-                "kind": "paste", "data": whole_part, "pasteId": paste_id, "isLastPart": false
+                "kind": "paste", "data": whole_part, "pasteId": paste_id,
+                "partIndex": 0, "isLastPart": false
             }),
-            json!({ "kind": "paste", "data": "tail", "pasteId": paste_id, "isLastPart": true }),
+            json!({ "kind": "paste", "data": "tail", "pasteId": paste_id,
+                "partIndex": 1, "isLastPart": true }),
             json!({ "kind": "keys", "data": "y" }),
         ]
         .map(|mut expected| {
@@ -261,11 +264,13 @@ async fn a_closed_pane_hands_back_its_unsent_writes_whole_and_in_order() {
             PaneWrite::PastePart {
                 data: second_part.clone(),
                 paste_id: paste_id.clone(),
+                part_index: SafeInt::from_usize(1),
                 is_last_part: false,
             },
             PaneWrite::PastePart {
                 data: "tail".to_owned(),
                 paste_id: paste_id.clone(),
+                part_index: SafeInt::from_usize(2),
                 is_last_part: true,
             },
             PaneWrite::Keys("z".to_owned()),
@@ -292,9 +297,11 @@ async fn a_closed_pane_hands_back_its_unsent_writes_whole_and_in_order() {
         resent,
         [
             json!({
-                "kind": "paste", "data": second_part, "pasteId": paste_id, "isLastPart": false
+                "kind": "paste", "data": second_part, "pasteId": paste_id,
+                "partIndex": 1, "isLastPart": false
             }),
-            json!({ "kind": "paste", "data": "tail", "pasteId": paste_id, "isLastPart": true }),
+            json!({ "kind": "paste", "data": "tail", "pasteId": paste_id,
+                "partIndex": 2, "isLastPart": true }),
             json!({ "kind": "keys", "data": "z" }),
             json!({ "kind": "keys", "data": "after" }),
         ]
@@ -340,7 +347,8 @@ async fn a_finished_pane_sends_the_rest_of_its_paste_in_order_and_is_done_once_a
     assert_eq!(
         sent,
         [
-            json!({ "kind": "paste", "data": "tail", "pasteId": paste_id, "isLastPart": true }),
+            json!({ "kind": "paste", "data": "tail", "pasteId": paste_id,
+                "partIndex": 1, "isLastPart": true }),
             json!({ "kind": "keys", "data": "z" }),
         ]
         .map(|mut expected| {

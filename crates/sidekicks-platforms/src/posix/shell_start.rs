@@ -94,15 +94,32 @@ pub(crate) fn arm_parent_death(daemon_pid: u32) -> io::Result<()> {
 /// Replaces this process with the shell confirmed by its parent. Returns only on failure,
 /// with an error when it could not report that failure to the daemon.
 pub fn run_shell_start(daemon_pid: u32) -> Result<(), ShellStartError> {
+    start_confirmed(daemon_pid, |parent| {
+        receive_launch(parent, WriterCheck::Daemon)
+    })
+}
+
+/// A terminal service inside a sandbox uses only its inherited pipes.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_in_sandbox(parent: u32) -> Result<(), ShellStartError> {
+    start_confirmed(
+        parent,
+        crate::linux::shell_start_confirmation::receive_protected,
+    )
+}
+
+fn start_confirmed<W: io::Write>(
+    daemon_pid: u32,
+    receive: impl FnOnce(u32) -> io::Result<(ShellStart, W)>,
+) -> Result<(), ShellStartError> {
     arm(daemon_pid).map_err(|failure| match failure {
         ArmingFailure::DaemonGone => ShellStartError::DaemonGone,
         #[cfg(target_os = "linux")]
         ArmingFailure::Refused(errno) => ShellStartError::ArmingRefused(io::Error::from(errno)),
     })?;
-    let (launch, socket) =
-        receive_launch(daemon_pid, WriterCheck::Daemon).map_err(ShellStartError::Unconfirmed)?;
+    let (launch, reply) = receive(daemon_pid).map_err(ShellStartError::Unconfirmed)?;
     let failure = launch_program(&launch);
-    failure.report(&launch.program, socket)
+    failure.report(&launch.program, reply)
 }
 
 /// Runs the shell for a test parent without the daemon's parent-death and responsibility checks.

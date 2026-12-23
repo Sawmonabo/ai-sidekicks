@@ -2,7 +2,7 @@
 //! remain live even when no callback is waiting on it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -16,7 +16,7 @@ use sidekicks_provider::command::running_set::shell::ShellCommandControl;
 use sidekicks_provider::command::running_set::{CommandInput, RunningCommandSets, takes_no_input};
 use sidekicks_provider::command::waiting_checks::WaitingChecks;
 use sidekicks_provider::driver::agent_tools::SHELL_ANSWER_CHARACTERS;
-use sidekicks_provider::port::running_command_publisher::{CommandStart, RunningCommandPublisher};
+use sidekicks_provider::port::running_command_publisher::CommandStart;
 use sidekicks_provider::run::posture::SharedShellAccess;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
@@ -55,6 +55,8 @@ pub struct ShellCommand {
     shell: Weak<ShellRecord>,
     running: Weak<RunningCommandSets>,
     output: Mutex<Output>,
+    /// The first end observed for this command, before further jobs can replace the shell's marks.
+    pub(crate) marked: OnceLock<ShellCommandEnd>,
     idle: watch::Sender<bool>,
     foreground: AtomicBool,
     background: watch::Sender<bool>,
@@ -69,7 +71,6 @@ struct Output {
     checks: Option<WaitingChecks>,
     decoder: Utf8StreamDecoder,
     last: Option<String>,
-    is_closed: bool,
     stopped: bool,
     collected: bool,
 }
@@ -89,6 +90,7 @@ impl ShellCommand {
             shell: Arc::downgrade(shell),
             running: Arc::downgrade(running),
             output: Mutex::default(),
+            marked: OnceLock::new(),
             idle: watch::Sender::new(false),
             foreground: AtomicBool::new(true),
             background: watch::Sender::new(false),
@@ -99,6 +101,18 @@ impl ShellCommand {
     /// The run whose transition releases this command's hold.
     pub fn run_id(&self) -> RunId {
         self.start.run_id
+    }
+
+    /// Only the same protected run can retrieve output from its sandboxed shell.
+    pub fn visible_to(&self, sandbox: Option<&crate::sandbox::SandboxOwner>) -> bool {
+        match sandbox {
+            None => !self.access.is_sandboxed(),
+            Some((run, binding)) => {
+                self.access.is_sandboxed()
+                    && self.run_id() == *run
+                    && self.start.binding_id == *binding
+            }
+        }
     }
 
     /// The provider's own call id, which also identifies the command on the running row.
@@ -140,12 +154,16 @@ impl ShellCommand {
     /// Keeps the end mark and a write to this job ordered, even after a paste held the write.
     pub(crate) fn write_if_live<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
         let output = lock(&self.output);
-        (output.screen.is_some() && !output.is_closed).then(write)
+        (output.screen.is_some() && !self.is_closed()).then(write)
     }
 
     /// Agent input can leave aliases, processes and environment behind in a shared shell.
     /// Retire its local-person exemption before letting the terminal accept the first byte.
     pub(crate) async fn prepare_write(&self) -> Result<(), HandlerError> {
+        // Opening the capture can outlast the approval, the run or a pending Stop.
+        if self.is_closed() || *self.idle.borrow() || self.access.admit(|| ()).is_none() {
+            return Err(HandlerError::Canceled);
+        }
         let missing = || crate::refusals::terminal_not_found(&self.terminal_id);
         let shell = self.shell.upgrade().ok_or_else(missing)?;
         let handle = shell.handle().ok_or_else(missing)?;
@@ -237,10 +255,15 @@ impl ShellCommand {
     }
 
     fn set_foreground(&self, waiting: bool) {
-        self.foreground.store(waiting, Ordering::Release);
+        // Release the waiter's claim only after the row follows it. The next waiter
+        // can otherwise publish its foreground change before this one leaves.
         if let Some(running) = self.running.upgrade() {
-            running.shell_waiting(self.start.session_id, self.id(), waiting);
+            let _output = lock(&self.output);
+            if !self.is_closed() {
+                running.shell_waiting(self.start.session_id, self.id(), waiting);
+            }
         }
+        self.foreground.store(waiting, Ordering::Release);
     }
 
     /// Redraws future answers at the terminal’s new size.
@@ -257,7 +280,7 @@ impl ShellCommand {
             return;
         };
         let mut output = lock(&self.output);
-        if output.is_closed {
+        if self.is_closed() {
             return;
         }
         let mut cursor = 0;
@@ -280,7 +303,15 @@ impl ShellCommand {
                 ShellMark::CommandStart { .. } => {}
                 ShellMark::CommandEnd { offset, .. } | ShellMark::Prompt { offset } => {
                     self.draw(&mut output, &running, &bytes[cursor..offset]);
-                    output.is_closed = true;
+                    self.marked.get_or_init(|| {
+                        if output.screen.is_none() {
+                            ShellCommandEnd::NotStarted
+                        } else if let ShellMark::CommandEnd { exit_code, .. } = *mark {
+                            ShellCommandEnd::Exited { exit_code }
+                        } else {
+                            ShellCommandEnd::PromptWithoutEnd
+                        }
+                    });
                     output.checks = None;
                     output.console = None;
                     return;
@@ -331,7 +362,7 @@ impl ShellCommand {
         screen.push(bytes);
         output.decoder.push(bytes, |text| {
             if !text.is_empty() {
-                running.publish_output(self.start.session_id, self.id().clone(), text.to_owned());
+                running.shell_output(self.start.session_id, self.id(), text);
             }
         });
     }
@@ -340,13 +371,13 @@ impl ShellCommand {
     /// Reports whether the person stopped the command, including one stopped before submission.
     pub(crate) fn finish(&self, end: ShellCommandEnd) -> bool {
         let mut output = lock(&self.output);
-        output.is_closed = true;
+        self.marked.get_or_init(|| end);
         output.checks = None;
         output.console = None;
         if let Some(running) = self.running.upgrade() {
             let session = self.start.session_id;
             std::mem::take(&mut output.decoder).finish(|text| {
-                running.publish_output(session, self.id().clone(), text.to_owned());
+                running.shell_output(session, self.id(), text);
             });
             let text = if let Some(mut screen) = output.screen.take() {
                 let read = screen.read();
@@ -378,6 +409,14 @@ impl Drop for Waiting<'_> {
 }
 
 impl ShellCommandControl for ShellCommand {
+    fn is_closed(&self) -> bool {
+        self.marked.get().is_some()
+    }
+
+    fn cancel_pending(&self) {
+        self.marked.get_or_init(|| ShellCommandEnd::NotStarted);
+    }
+
     fn stop(self: Arc<Self>) -> BoxFuture<'static, Result<(), HandlerError>> {
         async move {
             let Some(shell) = self.shell.upgrade() else {
@@ -389,7 +428,7 @@ impl ShellCommandControl for ShellCommand {
             let console = loop {
                 {
                     let output = lock(&self.output);
-                    if output.is_closed {
+                    if self.is_closed() {
                         return Ok(());
                     }
                     if output.screen.is_some() {
@@ -415,7 +454,7 @@ impl ShellCommandControl for ShellCommand {
             {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    if lock(&self.output).is_closed {
+                    if self.is_closed() {
                         return;
                     }
                     if let Err(error) = shell
@@ -484,7 +523,7 @@ fn answer_text(read: &CommandOutputRead) -> String {
         return text.to_owned();
     }
     let tail = &text[cut.unwrap_or(0)..];
-    let tail = if cut.is_some() {
+    let tail = if cut.is_some_and(|cut| !text[..cut].ends_with('\n')) {
         tail.split_once('\n').map_or(tail, |(_, last)| last)
     } else {
         tail

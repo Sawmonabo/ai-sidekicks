@@ -64,21 +64,22 @@ fn caller(transport: u64, pane: &str) -> ShellLeaseCaller {
 }
 
 /// Admits one write of `data` from connection `transport` through `pane`, typed keys or, with
-/// `paste`, a part of the one paste, that flag saying whether it is the last.
+/// `paste`, a part's index and whether it ends the paste.
 fn write(
     input: &Arc<ShellInput>,
     transport: u64,
     pane: &str,
     data: &str,
-    paste: Option<bool>,
+    paste: Option<(u64, bool)>,
 ) -> AdmittedShellWrite {
     let caller = caller(transport, pane);
     let data = data.to_owned();
     let write = match paste {
         None => ShellWriteInput::Keys(data),
-        Some(is_last_part) => ShellWriteInput::Paste(ShellPastePart {
+        Some((part_index, is_last_part)) => ShellWriteInput::Paste(ShellPastePart {
             paste_id: ClientUuid::new(PASTE.to_owned()).expect("the paste id is a UUID"),
             data,
+            part_index,
             is_last_part,
         }),
     };
@@ -237,7 +238,13 @@ async fn writes_from_two_connections_and_the_screen_s_answers_reach_the_program_
         write(&input, 2, SECOND_PANE, "two", None),
     ];
     for (index, part) in paste.iter().enumerate() {
-        writes.push(write(&input, 1, FIRST_PANE, part, Some(index == 3)));
+        writes.push(write(
+            &input,
+            1,
+            FIRST_PANE,
+            part,
+            Some((index as u64, index == 3)),
+        ));
     }
     writes.push(write(&input, 2, SECOND_PANE, "three", None));
     // Awaited last to first, so the order can only come from each write's admission, never its
@@ -276,9 +283,9 @@ async fn keys_from_another_connection_mid_paste_go_in_after_its_one_end_mark() {
 
     // The second connection types between the paste's two parts.
     let writes = [
-        write(&input, 1, FIRST_PANE, "first ", Some(false)),
+        write(&input, 1, FIRST_PANE, "first ", Some((0, false))),
         write(&input, 2, SECOND_PANE, "typed", None),
-        write(&input, 1, FIRST_PANE, "last", Some(true)),
+        write(&input, 1, FIRST_PANE, "last", Some((1, true))),
     ];
     for admitted in writes {
         tokio::time::timeout(OUTPUT_BOUND, admitted.answered())
@@ -305,9 +312,9 @@ async fn an_interrupt_key_mid_paste_goes_in_after_its_end_mark_and_its_rest_is_r
         .expect("the device takes the shell");
 
     // Ctrl+C between the paste's two parts, whose last would run a command once pasted.
-    let first = write(&input, 1, FIRST_PANE, "first ", Some(false));
+    let first = write(&input, 1, FIRST_PANE, "first ", Some((0, false)));
     let key = write(&input, 1, FIRST_PANE, "\u{3}", None);
-    let rest = write(&input, 1, FIRST_PANE, "rm -rf ~\n", Some(true));
+    let rest = write(&input, 1, FIRST_PANE, "rm -rf ~\n", Some((1, true)));
     for admitted in [first, key] {
         tokio::time::timeout(OUTPUT_BOUND, admitted.answered())
             .await
@@ -341,7 +348,7 @@ async fn a_take_by_another_device_mid_paste_writes_the_end_mark_before_its_first
         .take(&caller(1, FIRST_PANE), false)
         .await
         .expect("the device takes the shell");
-    let first = write(&input, 1, FIRST_PANE, "first ", Some(false));
+    let first = write(&input, 1, FIRST_PANE, "first ", Some((0, false)));
     tokio::time::timeout(OUTPUT_BOUND, first.answered())
         .await
         .expect("the first part is taken in time")
@@ -371,6 +378,7 @@ async fn a_take_by_another_device_mid_paste_writes_the_end_mark_before_its_first
             ShellWriteInput::Paste(ShellPastePart {
                 paste_id: ClientUuid::new(PASTE.to_owned()).expect("the paste id is a UUID"),
                 data: "last".to_owned(),
+                part_index: 1,
                 is_last_part: true,
             }),
         )

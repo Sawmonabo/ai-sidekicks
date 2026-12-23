@@ -3,7 +3,7 @@
 //! under a shell outside each process working inside is ended with every process under it, while
 //! the shell lives. A shell whose program the `shell` mode starts as its child, keeping its own
 //! folder, is judged by its last reported location or, before then, its starting folder.
-//! A process that left its shell's tree,
+//! A sandboxed shell is bound to the folder it opened in. A process that left its shell's tree,
 //! as a daemonized server does, is found by the shell's nonce in its environment and judged the
 //! same way, and so is one an ended shell left behind, its nonce kept while a process carries it.
 //! The close holds back the opens of the sessions working in the folder until its hold
@@ -139,7 +139,7 @@ impl ShellTable {
                 while waiting.changed().await.is_ok() {}
             }
         }
-        let picked = if let Some(distribution) = distribution {
+        let mut picked = if let Some(distribution) = distribution {
             let inside =
                 crate::wsl::close_folder(self.shared.deps.terminals.spawner(), distribution)
                     .await
@@ -154,6 +154,20 @@ impl ShellTable {
         } else {
             self.end_native_processes(&folder_key).await?
         };
+        // A sandbox hosts its own terminal and process tree, outside the native and
+        // distribution shell registries. Its launch recorded the key in the session's place.
+        picked.extend(
+            self.shared
+                .lock_sessions()
+                .values()
+                .flat_map(|session| session.shells.values())
+                .filter(|shell| {
+                    shell.key.sandbox.is_some()
+                        && shell.handle().is_some()
+                        && is_contained_within(&shell.start_folder, &folder_key)
+                })
+                .cloned(),
+        );
         let ended = join_all(
             picked
                 .iter()
@@ -769,7 +783,11 @@ mod tests {
         let record = ShellRecord::new(
             session(),
             TerminalId::new(spawn_nonce.to_owned()).expect("a UUID is a terminal id"),
-            ClientUuid::new(spawn_nonce.to_owned()).expect("a client UUID"),
+            crate::record::ShellOpenKey {
+                client_idempotency_key: ClientUuid::new(spawn_nonce.to_owned())
+                    .expect("a client UUID"),
+                sandbox: None,
+            },
             "sh".to_owned(),
             std::env::temp_dir(),
             Arc::clone(&shared.record_deps),

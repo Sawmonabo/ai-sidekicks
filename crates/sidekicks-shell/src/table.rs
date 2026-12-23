@@ -37,8 +37,10 @@ use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_provider::command::running_set::RunningCommandSets;
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::port::command_capture::CommandCapture;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
+use sidekicks_provider::run::posture::SharedShellAccess;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_terminal::{CommandLine, TerminalHandle, Terminals};
@@ -57,9 +59,10 @@ use crate::orphan::guard::OrphanGuard;
 use crate::orphan::nonce_search::is_carried;
 use crate::output::screen::{ShellScreenAppearance, cut_title};
 use crate::output::stream::ShellOutputEnd;
-use crate::record::{ShellRecord, ShellRecordDeps};
+use crate::record::{ShellOpenKey, ShellRecord, ShellRecordDeps};
 use crate::refusals::terminal_not_found;
 use crate::resize::{ShellResizeError, ShellSize};
+use crate::sandbox::{Sandbox, SandboxOwner};
 use crate::start::SHELL_TERMINAL_PROGRAM;
 use crate::write::run_command::{CommandShell, ShellRunRequest, ShellRunStart, start_run_command};
 
@@ -128,7 +131,7 @@ struct SessionShells {
     order: Vec<TerminalId>,
     shells: HashMap<TerminalId, Arc<ShellRecord>>,
     /// The opens under way by their key; a retry waits until the first one's sender drops.
-    opening: HashMap<ClientUuid, watch::Receiver<()>>,
+    opening: HashMap<ShellOpenKey, watch::Receiver<()>>,
     list: ShellListFollowers,
     /// The deletions of the session under way, each refusing its opens until it settles.
     close_holds: usize,
@@ -201,7 +204,7 @@ impl ShellTable {
         let mut roots = Vec::new();
         for (id, shell) in &session.shells {
             if let Some(handle) = shell.handle() {
-                if let Some(root) = self.shared.deps.terminals.process_id(handle) {
+                if let Some(root) = self.shared.deps.terminals.listener_root(handle) {
                     roots.push(root);
                 } else {
                     terminals.push(id.clone());
@@ -274,8 +277,12 @@ impl ShellTable {
         Ok(())
     }
 
-    /// Lists the session's live shells in tab order with their command mark support.
-    pub async fn command_list(&self, session: SessionId) -> Vec<(TerminalListEntry, bool)> {
+    /// Lists the live shells available to this run in tab order with their command mark support.
+    pub async fn command_list(
+        &self,
+        session: SessionId,
+        sandbox: Option<SandboxOwner>,
+    ) -> Vec<(TerminalListEntry, bool)> {
         let list = read_list(Arc::downgrade(&self.shared), session).await;
         list.terminals
             .as_slice()
@@ -283,7 +290,7 @@ impl ShellTable {
             .filter_map(|entry| {
                 let shell = self.shared.held_shell(&session, &entry.terminal_id)?;
                 shell.handle()?;
-                Some((entry.clone(), shell.marks.is_reporting()))
+                (shell.key.sandbox == sandbox).then(|| (entry.clone(), shell.marks.is_reporting()))
             })
             .collect()
     }
@@ -295,9 +302,14 @@ impl ShellTable {
         start: CommandStart,
         terminal: Option<TerminalId>,
         running: &Arc<RunningCommandSets>,
-        access: sidekicks_provider::run::posture::SharedShellAccess,
+        access: SharedShellAccess,
+        driver: Arc<dyn ProviderDriver>,
     ) -> Result<Option<Arc<ShellCommand>>, HandlerError> {
+        access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         let session = start.session_id;
+        let owner = access
+            .is_sandboxed()
+            .then(|| (start.run_id, start.binding_id.clone()));
         let is_new = terminal.is_none();
         let terminal = match terminal {
             Some(terminal) => terminal,
@@ -307,25 +319,32 @@ impl ShellTable {
                     client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
                         .expect("a minted UUID"),
                 };
-                let Some(opened) = self.open_if(request, true).await? else {
+                let sandbox = owner.clone().map(|owner| Sandbox {
+                    owner,
+                    driver,
+                    access: access.clone(),
+                });
+                let Some(opened) = self.open_if(request, true, sandbox).await? else {
                     return Ok(None);
                 };
                 opened.terminal_id
             }
         };
         let shell = self.shared.requested_shell(&session, &terminal).await?;
-        if shell.handle().is_none() {
+        if shell.key.sandbox != owner || shell.handle().is_none() {
             return Err(terminal_not_found(&terminal).into());
         }
         if is_new {
             let mut seen = shell.marks.subscribe();
             let mut progress = shell.progress.subscribe();
             tokio::select! {
+                () = access.revoked() => return Err(HandlerError::Canceled),
                 _ = seen.wait_for(|marks| marks.prompts > 0) => {}
                 _ = progress.wait_for(|state| *state != ShellOutputEnd::Running) => {}
                 () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
             }
         }
+        access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         Ok(Some(ShellCommand::new(start, &shell, running, access)))
     }
 
@@ -716,6 +735,12 @@ async fn read_list(table: Weak<TableShared>, session_id: SessionId) -> TerminalL
             .and_then(BoundedText::new)
             .or_else(|| BoundedText::new(cut_title(&shell.program_name).to_owned()))
             .expect("a shell's program has a name");
+        let title = if shell.key.sandbox.is_some() {
+            BoundedText::new(cut_title(&format!("Sandboxed · {}", title.as_str())).to_owned())
+                .expect("a prefixed shell title fits the title bound")
+        } else {
+            title
+        };
         terminals.push(TerminalListEntry {
             terminal_id: shell.terminal_id.clone(),
             title,

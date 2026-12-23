@@ -37,6 +37,7 @@ use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_platforms::{ChildEnd, PinnedProcess, pin_identified_process, process_identity};
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
@@ -145,6 +146,8 @@ pub struct UnsentShellWrite {
 pub struct UnsentPastePart {
     /// The paste's id, minted where it was pasted.
     pub paste_id: String,
+    /// The first part's zero-based index in this paste.
+    pub part_index: i64,
     /// Whether the text runs to the paste's end.
     pub is_last_part: bool,
 }
@@ -541,28 +544,35 @@ fn unsent_shell_write(write: PaneWrite) -> UnsentShellWrite {
         PaneWrite::PastePart {
             data,
             paste_id,
+            part_index,
             is_last_part,
         } => UnsentShellWrite {
             data,
             paste: Some(UnsentPastePart {
                 paste_id: paste_id.as_str().to_owned(),
+                part_index: part_index.into(),
                 is_last_part,
             }),
         },
     }
 }
 
-/// A handed-back write as the client's queue takes it again; fails when a paste's id is not a
-/// UUID.
+/// A write resubmitted by the renderer. Reject invalid paste identifiers and positions.
 fn pane_write(write: UnsentShellWrite) -> napi::Result<PaneWrite> {
     let Some(paste) = write.paste else {
         return Ok(PaneWrite::Keys(write.data));
     };
     let paste_id = ClientUuid::new(paste.paste_id)
         .map_err(|error| napi::Error::from_reason(format!("paste id: {error}")))?;
+    let part_index = u64::try_from(paste.part_index)
+        .ok()
+        .and_then(SafeInt::<0>::new)
+        .filter(|index| index.get() + write.data.len() as u64 <= MAX_SAFE_INTEGER)
+        .ok_or_else(|| napi::Error::from_reason("invalid paste part index"))?;
     Ok(PaneWrite::PastePart {
         data: write.data,
         paste_id,
+        part_index,
         is_last_part: paste.is_last_part,
     })
 }

@@ -15,10 +15,14 @@ use base64::engine::general_purpose::STANDARD;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::platform::Arch;
 use sidekicks_platforms::{ChildTree, PathRules, PerSystem, RUNNING_ARCH, Spawner, command_shell};
 use sidekicks_provider::driver::child_records::{
     DaemonChildRecords, SPAWN_NONCE_ENVIRONMENT_NAME, spawn_recorded_child,
+};
+use sidekicks_provider::driver::command_sandbox::stdio::{
+    SandboxPipes, StdioSandbox, TerminalSandbox,
 };
 use sidekicks_provider::driver::command_sandbox::{
     BrokerOverlay, GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
@@ -123,6 +127,48 @@ fn selected_shell(environment: &[(String, String)]) -> io::Result<PathBuf> {
     {
         Some(shell) if !shell.is_empty() => Ok(PathBuf::from(shell)),
         _ => command_shell(),
+    }
+}
+
+impl TerminalSandbox for ClaudeDriver {
+    fn sandbox_terminal(
+        &self,
+        working_folder: PathBuf,
+        place: Option<Place>,
+        records: Arc<dyn DaemonChildRecords>,
+    ) -> BoxFuture<'_, io::Result<SandboxPipes>> {
+        Box::pin(async move {
+            let spawner = &self.sources.spawner;
+            let guest = match sidekicks_workspace::wsl::distribution_place(place.as_ref()) {
+                Some(place) => Some(
+                    sidekicks_provider::wsl::account_guest(
+                        spawner,
+                        &self.sources.command_search,
+                        &DESCRIPTOR,
+                        place,
+                        None,
+                    )
+                    .await
+                    .map_err(io::Error::other)?,
+                ),
+                None => None,
+            };
+            StdioSandbox::terminal(
+                working_folder,
+                guest.as_deref(),
+                &self.sources.execution_postures,
+                Vec::new(),
+            )
+            .await?
+            .connect(
+                DESCRIPTOR.provider_id(),
+                guest.as_ref().map(|home| &home.place),
+                self,
+                spawner,
+                &records,
+            )
+            .await
+        })
     }
 }
 

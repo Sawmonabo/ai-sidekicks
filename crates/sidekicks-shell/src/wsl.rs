@@ -122,7 +122,8 @@ pub(crate) async fn open(
     Ok((nonce.map_err(io::Error::other)?, stream))
 }
 
-fn runtime_program() -> io::Result<String> {
+/// Locates this running terminal service's helper executable, refusing a replacement.
+pub(crate) fn runtime_program() -> io::Result<String> {
     let RunningProgramPath::OnDisk(program) = read_running_program_path()? else {
         return Err(io::Error::other(
             "The terminal's runtime has been replaced.",

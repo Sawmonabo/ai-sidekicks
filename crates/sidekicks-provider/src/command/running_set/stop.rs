@@ -10,7 +10,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use tokio::sync::watch;
 
-use super::{RowState, RunningCommandSets, StopAnswer, shell};
+use super::{RowState, RunningCommandSets, StopAnswer};
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::driver::contract::ProviderDriver;
 use crate::port::running_command_publisher::{CommandStopCause, StopCommandParams};
@@ -42,12 +42,20 @@ impl RunningCommandSets {
                     .clone()
                     .expect("a stopping row holds its stop's answer")),
                 RowState::Foreground | RowState::Background => {
+                    if row
+                        .shell
+                        .as_ref()
+                        .is_some_and(|job| job.control.is_closed())
+                    {
+                        return Ok(StoppedCommandParties::default());
+                    }
                     let was_foreground = row.state == RowState::Foreground;
                     let (answer, answered) = watch::channel(None);
                     row.state = RowState::Stopping { was_foreground };
                     row.stop_answer = Some(answered);
-                    if row.shell.as_ref().is_some_and(shell::ShellJob::is_pending) {
+                    if let Some(job) = row.shell.as_ref().filter(|job| job.is_pending()) {
                         // Submission checks this same state before handing the line to the PTY.
+                        job.control.cancel_pending();
                         let stopped = StoppedCommandParties::default();
                         answer.send_replace(Some(Ok(stopped.clone())));
                         return Ok(stopped);
@@ -61,6 +69,12 @@ impl RunningCommandSets {
         let (answer, shell) = match sent {
             Ok(sent) => sent,
             Err(answered) => return Self::answered_stop(answered, command_id).await,
+        };
+        let pending = PendingStop {
+            sets: self,
+            session_id,
+            command_id,
+            answer,
         };
         let stopped = if let Some(shell) = shell {
             shell
@@ -78,30 +92,18 @@ impl RunningCommandSets {
         };
         let error = match stopped {
             Ok(parties) => {
-                answer.send_replace(Some(Ok(parties.clone())));
+                pending.answer.send_replace(Some(Ok(parties.clone())));
                 return Ok(parties);
             }
             Err(error) => error,
         };
-        answer.send_replace(Some(Err(match &error {
+        pending.answer.send_replace(Some(Err(match &error {
             HandlerError::Refused(refusal) => (refusal.code, refusal.message.clone()),
             HandlerError::Internal(_) | HandlerError::Canceled => (
                 RefusalCode::ProviderUnavailable,
                 "The provider did not take the stop.".to_owned(),
             ),
         })));
-        // Restored to where the row stands now, which a move while the stop was out may have
-        // changed.
-        self.update_row(session_id, command_id, |row| {
-            if let RowState::Stopping { was_foreground } = row.state {
-                row.state = if was_foreground {
-                    RowState::Foreground
-                } else {
-                    RowState::Background
-                };
-                row.stop_answer = None;
-            }
-        });
         Err(error)
     }
 
@@ -129,5 +131,38 @@ impl RunningCommandSets {
             .with_detail(json!({ "commandId": command_id }))
             .into()),
         }
+    }
+}
+
+// A canceled call has no answer. As on refusal, let the person try again, preserving a
+// foreground change and leaving any new command that reused this id alone.
+struct PendingStop<'call> {
+    sets: &'call RunningCommandSets,
+    session_id: SessionId,
+    command_id: &'call CommandId,
+    answer: watch::Sender<Option<StopAnswer>>,
+}
+
+impl Drop for PendingStop<'_> {
+    fn drop(&mut self) {
+        if matches!(*self.answer.borrow(), Some(Ok(_))) {
+            return;
+        }
+        self.sets
+            .update_row(self.session_id, self.command_id, |row| {
+                if let RowState::Stopping { was_foreground } = row.state
+                    && row
+                        .stop_answer
+                        .as_ref()
+                        .is_some_and(|answer| answer.same_channel(&self.answer.subscribe()))
+                {
+                    row.state = if was_foreground {
+                        RowState::Foreground
+                    } else {
+                        RowState::Background
+                    };
+                    row.stop_answer = None;
+                }
+            });
     }
 }

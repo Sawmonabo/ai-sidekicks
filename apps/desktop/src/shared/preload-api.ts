@@ -541,7 +541,11 @@ export type UnsentShellInput =
  */
 export interface UnsentShellWrite {
   readonly data: string;
-  readonly paste?: { readonly pasteId: string; readonly isLastPart: boolean };
+  readonly paste?: {
+    readonly pasteId: string;
+    readonly partIndex: number;
+    readonly isLastPart: boolean;
+  };
 }
 
 /**

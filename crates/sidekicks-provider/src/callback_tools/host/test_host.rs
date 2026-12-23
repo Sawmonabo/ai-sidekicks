@@ -92,7 +92,7 @@ impl CallbackToolExecutor for CountingExecutor {
     fn execute(
         &self,
         _invocation: CallbackToolInvocation,
-        _basis: crate::callback_tools::host::CallbackToolApprovalBasis,
+        _access: Option<crate::run::posture::SharedShellAccess>,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         self.count.fetch_add(1, Ordering::SeqCst);
         async {

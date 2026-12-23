@@ -104,6 +104,6 @@ function isUnsentShellWrite(write: unknown): boolean {
   if (paste === null || typeof paste !== "object") {
     return false;
   }
-  const { pasteId, isLastPart } = paste as Record<string, unknown>;
-  return typeof pasteId === "string" && typeof isLastPart === "boolean";
+  const { pasteId, partIndex, isLastPart } = paste as Record<string, unknown>;
+  return typeof pasteId === "string" && isId(partIndex) && typeof isLastPart === "boolean";
 }

@@ -22,7 +22,7 @@ use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_provider::callback_tools::host::test_host::TestCallbackToolHost;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
-    CallbackToolPortError,
+    CallbackToolDecision, CallbackToolPortError,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::capabilities::{
@@ -127,6 +127,7 @@ impl SeamFixture {
         )
         .await
         .expect("the call settles with no card")
+        .map(ordinary)
         .expect("the seam adjudicates")
     }
 
@@ -169,7 +170,7 @@ impl SeamFixture {
         let seam = Arc::clone(&self.seam);
         let invocation = self.invocation(SEND_TOOL);
         let provider = self.unasked.clone();
-        self.raise_by(async move { seam.evaluate(&invocation, &provider).await })
+        self.raise_by(async move { seam.evaluate(&invocation, &provider).await.map(ordinary) })
             .await
     }
 
@@ -567,6 +568,13 @@ async fn settled<T>(call: JoinHandle<T>) -> T {
         .await
         .expect("the call settles")
         .expect("the call's task ends")
+}
+
+fn ordinary(decision: CallbackToolDecision) -> CallbackToolApprovalOutcome {
+    let CallbackToolDecision::Ordinary(outcome) = decision else {
+        panic!("a session call never grants terminal access")
+    };
+    outcome
 }
 
 fn allow(basis: CallbackToolApprovalBasis) -> CallbackToolApprovalOutcome {

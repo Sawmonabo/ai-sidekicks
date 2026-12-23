@@ -112,17 +112,17 @@ pub fn prepare_shell_startup_folders(
     })
 }
 
+/// Random bytes in a shell mark nonce, each written as two hexadecimal digits.
+pub(crate) const MARK_NONCE_BYTES: usize = 16;
+
 /// Mints a shell's mark nonce and writes it to a new file of its own in the nonce folder, readable
 /// by this account alone. Fails when the system gives no random bytes or the file cannot be made.
 pub(crate) async fn mint_mark_nonce(
     folders: &ShellStartupFolders,
 ) -> Result<ShellMarkNonce, ShellStartupError> {
-    // Sixteen random bytes, written as hex so the nonce is a plain option value in a mark.
-    const NONCE_BYTE_COUNT: usize = 16;
-
-    let nonce = random_hex(NONCE_BYTE_COUNT).map_err(ShellStartupError::Nonce)?;
+    let nonce = random_hex(MARK_NONCE_BYTES).map_err(ShellStartupError::Nonce)?;
     // A random name, so no file another start wrote is opened; the make refuses one that exists.
-    let file_name = random_hex(NONCE_BYTE_COUNT).map_err(ShellStartupError::Nonce)?;
+    let file_name = random_hex(MARK_NONCE_BYTES).map_err(ShellStartupError::Nonce)?;
     let nonce_file = folders.nonce_folder.join(file_name);
     let contents = format!("{nonce}\n");
     let file_path = nonce_file.clone();

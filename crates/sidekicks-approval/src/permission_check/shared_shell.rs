@@ -1,5 +1,5 @@
-//! A shared login shell is outside the provider sandbox. An approval names both the terminal
-//! and the entire command. A general tool grant cannot cover a later, different line.
+//! Check the command against the run's captured level. A sandbox grant can start only a
+//! protected terminal. A card names the entire command and its destination.
 
 use serde_json::Value;
 use sidekicks_agent::tools::shell::ShellRunArguments;
@@ -17,8 +17,7 @@ use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 
 use super::{
-    DaemonCardAsk, NO_LEVEL_REFUSAL, PermissionCheck, PermissionCheckError, ToolCallVerdict,
-    digest_call_input,
+    DaemonCardAsk, PermissionCheck, PermissionCheckError, ToolCallVerdict, digest_call_input,
 };
 use crate::ask_description::{category_of, read_command_line};
 use crate::callback_tool_approvals::deny_by_policy;
@@ -29,20 +28,12 @@ impl PermissionCheck {
         &self,
         invocation: &CallbackToolInvocation,
         provider: &ProviderId,
+        level: PermissionLevel,
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
         let deny = |reason: &str| Ok(ToolCallVerdict::Settled(deny_by_policy(reason)));
-        let Some(posture) = self.deps.postures.resolved_posture_for(&invocation.run_id) else {
-            return deny(NO_LEVEL_REFUSAL);
-        };
-        let level = posture.permission_level();
         let choices = self.deps.live_settings.borrow().command_approvals;
         if choices.shared_shell == SharedShellMode::Disabled {
             return deny("Agent commands in shared terminals are off in Settings.");
-        }
-        if level == PermissionLevel::Sandboxed {
-            return deny(
-                "This shared terminal is outside the sandbox. Use your native sandboxed command tool.",
-            );
         }
         if invocation.terminal.is_some() {
             return deny("Only a hosted session has shared shells.");
@@ -77,6 +68,13 @@ impl PermissionCheck {
             .await?;
         match review {
             Err(reason) => return deny(reason),
+            Ok(_) if level == PermissionLevel::Sandboxed => {
+                return Ok(ToolCallVerdict::Settled(
+                    CallbackToolApprovalOutcome::Allow {
+                        basis: CallbackToolApprovalBasis::ProviderSandbox,
+                    },
+                ));
+            }
             Ok(false)
                 if level == PermissionLevel::Yolo
                     && choices.shared_shell == SharedShellMode::ByLevel

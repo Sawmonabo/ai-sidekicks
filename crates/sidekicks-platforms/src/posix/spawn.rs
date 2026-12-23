@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString, c_int, c_short};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -37,6 +37,28 @@ const INHERITED_DESCRIPTOR: RawFd = 3;
 #[cfg(target_os = "macos")]
 type AddChdirCall =
     unsafe extern "C" fn(*mut libc::posix_spawn_file_actions_t, *const std::ffi::c_char) -> c_int;
+
+/// The request pipe inherited by a child with two private pipes.
+pub(crate) const CHILD_READ_DESCRIPTOR: RawFd = 3;
+/// The reply pipe inherited by a child with two private pipes.
+pub(crate) const CHILD_WRITE_DESCRIPTOR: RawFd = 4;
+
+/// `descriptor`, moved to a number above both placements when it sits at or below them, the copy
+/// close-on-exec as the original was.
+pub(crate) fn above_placed_descriptors(descriptor: OwnedFd) -> io::Result<OwnedFd> {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use std::os::fd::FromRawFd as _;
+
+    if descriptor.as_raw_fd() > CHILD_WRITE_DESCRIPTOR {
+        return Ok(descriptor);
+    }
+    let moved = fcntl(
+        &descriptor,
+        FcntlArg::F_DUPFD_CLOEXEC(CHILD_WRITE_DESCRIPTOR + 1),
+    )?;
+    // SAFETY: the call answered a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+}
 
 /// A spawn's attributes, destroyed when this drops. Nothing the system keeps points at the value,
 /// so it moves freely: macOS's is a pointer to memory the system owns, glibc's a plain struct.

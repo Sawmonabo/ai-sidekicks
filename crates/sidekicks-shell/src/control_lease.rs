@@ -52,7 +52,7 @@ mod write_admission;
 pub(crate) use crate::control_lease::write_admission::WriteAdmission;
 
 /// One device connection: the device and the connection it called on.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellConnection {
     /// The calling device.
     pub device_id: DeviceId,

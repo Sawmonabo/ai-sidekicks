@@ -215,6 +215,14 @@ impl Guest {
             sidekicks_session::convert::distribution::Request::SERVICE => {
                 sidekicks_session::convert::distribution::serve(&self.git, arguments, stream).await
             }
+            crate::orchestration::workflow::wsl::LaunchStdio::SERVICE => {
+                crate::orchestration::workflow::wsl::serve_stdio(
+                    &self.spawner,
+                    serde_json::from_value(arguments)?,
+                    stream,
+                )
+                .await
+            }
             crate::orchestration::workflow::wsl::Request::SERVICE => {
                 crate::orchestration::workflow::wsl::serve(
                     &self.spawner,

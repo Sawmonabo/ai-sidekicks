@@ -51,7 +51,7 @@ use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, ProviderAskAction, ProviderPermissionAsk,
 };
-use sidekicks_provider::run::posture::ExecutionPostureService;
+use sidekicks_provider::run::posture::{ExecutionPostureService, PendingShellAccess};
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_std::text_cut::cut_to_code_points;
@@ -421,6 +421,11 @@ impl PermissionCheck {
             input_digest: digest_call_input(tool_name, Value::Object(invocation.arguments.clone())),
         })
         .await
+    }
+
+    /// Bind the shell request to the permission in force before any card is raised.
+    pub(crate) fn capture_shell_access(&self, run: RunId) -> Option<PendingShellAccess> {
+        PendingShellAccess::capture(Arc::clone(&self.deps.postures), run)
     }
 
     /// The service that owns a card this check raised and withdraws it on cancellation.

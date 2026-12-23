@@ -49,7 +49,7 @@ pub use guest::{
     prepare_guest, runtime_folders, serve, stop_recorded_server,
 };
 pub use interop::{run_host_daemon_command, start_terminal_bridge};
-pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream};
+pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream, read_frame, write_frame};
 
 /// Whether this platform can launch a WSL distribution.
 pub const CAN_HOST: bool = cfg!(windows);

@@ -18,6 +18,7 @@ pub mod paste;
 pub(crate) mod record;
 pub mod refusals;
 pub(crate) mod resize;
+pub mod sandbox;
 pub mod spawn_cwd_translator;
 pub(crate) mod start;
 pub mod table;

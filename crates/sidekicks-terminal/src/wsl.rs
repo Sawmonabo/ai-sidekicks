@@ -1,5 +1,5 @@
-//! Each terminal uses one bidirectional distribution stream. The PTY stays beside the process.
-//! Binary input and output follow their headers directly, without JSON byte arrays.
+//! A PTY lives beside its process, in a distribution or a provider sandbox. Binary input
+//! and output follow their headers directly, without JSON byte arrays.
 
 use std::io;
 use std::sync::Arc;
@@ -7,9 +7,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
-use sidekicks_platforms::wsl::{WslReceiver, WslSender, WslStream};
+use sidekicks_platforms::wsl::{WslStream, read_frame, write_frame};
 use sidekicks_std::error_description::describe_error;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use crate::foreground::{Job, JobAnswer, ShellConsole};
@@ -19,7 +19,53 @@ use crate::{
     TerminalHandle, TerminalOutput, TerminalSignal, TerminalWriteError, Terminals,
 };
 
-/// A request on an open distribution terminal.
+/// The terminal stream ends if its owner withdraws permission, even during a blocked write.
+pub struct PtyStream {
+    /// Frames from the PTY owner.
+    pub(crate) receiver: Box<dyn AsyncRead + Unpin + Send>,
+    /// Requests to the PTY owner.
+    pub(crate) sender: Box<dyn AsyncWrite + Unpin + Send>,
+    /// Cancels both directions on loss of authority.
+    pub(crate) revoked: futures::future::BoxFuture<'static, ()>,
+    /// Finishes the guarded process tree before announcing termination.
+    pub(crate) finish: futures::future::BoxFuture<'static, ()>,
+    /// The protected launcher, for listener attribution in the session's own place only.
+    pub(crate) launcher: Option<u32>,
+}
+
+impl PtyStream {
+    /// Attaches the parent to a sandbox helper. The finish future owns its child guard.
+    pub fn protected(
+        receiver: Box<dyn AsyncRead + Unpin + Send>,
+        sender: Box<dyn AsyncWrite + Unpin + Send>,
+        revoked: futures::future::BoxFuture<'static, ()>,
+        finish: futures::future::BoxFuture<'static, ()>,
+        launcher: u32,
+    ) -> Self {
+        Self {
+            receiver,
+            sender,
+            revoked,
+            finish,
+            launcher: Some(launcher),
+        }
+    }
+}
+
+impl From<WslStream> for PtyStream {
+    fn from(stream: WslStream) -> Self {
+        let (receiver, sender) = stream.split();
+        Self {
+            receiver: Box::new(receiver),
+            sender: Box::new(sender),
+            revoked: Box::pin(std::future::pending()),
+            finish: Box::pin(std::future::ready(())),
+            launcher: None,
+        }
+    }
+}
+
+/// A request on an open terminal.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Command {
     Write {
@@ -88,7 +134,17 @@ pub async fn serve(
     terminal: SpawnedTerminal<NoListener>,
     stream: WslStream,
 ) -> io::Result<()> {
-    let (receiver, mut sender) = stream.split();
+    let (receiver, sender) = stream.split();
+    serve_pipes(terminals, terminal, receiver, sender).await
+}
+
+/// Serves a terminal over the sandbox's standard streams. A disconnect closes the PTY.
+pub async fn serve_pipes(
+    terminals: &Terminals,
+    terminal: SpawnedTerminal<NoListener>,
+    receiver: impl AsyncRead + Unpin,
+    mut sender: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
     let handle = terminal.handle;
     let (answers, pending) = mpsc::channel(8);
     let result = tokio::select! {
@@ -96,32 +152,39 @@ pub async fn serve(
         result=send_output(&mut sender,terminal.output,pending)=>result,
     };
     terminals.close(handle).await.map_err(io::Error::other)?;
-    sender.reply(&result?).await
+    write_frame(&mut sender, &result?).await?;
+    sender.flush().await
 }
 
 async fn send_output(
-    sender: &mut WslSender,
+    sender: &mut (impl AsyncWrite + Unpin),
     mut output: TerminalOutput,
     mut replies: mpsc::Receiver<Report>,
 ) -> io::Result<Report> {
     loop {
         tokio::select! {
-            Some(reply)=replies.recv()=>if matches!(reply,Report::Closed){return Ok(reply);}else{sender.reply(&reply).await?;},
+            Some(reply) = replies.recv() => {
+                if matches!(reply, Report::Closed) {
+                    return Ok(reply);
+                }
+                write_frame(sender, &reply).await?;
+            },
             event=output.next()=>match event{
                 Some(TerminalEvent::Output(bytes))=>{
                     let bytes=output.coalesce(bytes);
-                    sender.reply(&Report::Output(bytes.len())).await?;
+                    write_frame(sender, &Report::Output(bytes.len())).await?;
                     sender.write_all(&bytes).await?;
                 }
                 Some(TerminalEvent::Exit(exit))=>return Ok(Report::Exit(exit)),
                 None=>return Err(io::Error::other("The terminal stopped before its exit.")),
             }
         }
+        sender.flush().await?;
     }
 }
 
 async fn read_commands(
-    mut receiver: WslReceiver,
+    mut receiver: impl AsyncRead + Unpin,
     terminals: &Terminals,
     handle: TerminalHandle,
     replies: mpsc::Sender<Report>,
@@ -132,7 +195,7 @@ async fn read_commands(
     loop {
         // A completed write may overtake a partly read frame. Keep that read alive.
         let (id, command) = {
-            let next = receiver.read_reply::<(u64, Command)>();
+            let next = read_frame::<(u64, Command)>(&mut receiver);
             tokio::pin!(next);
             loop {
                 tokio::select! {

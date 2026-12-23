@@ -112,6 +112,7 @@ pub mod sign_in;
 pub trait ProviderDriver:
     hook_command::HookCommandAnswering
     + super::command_sandbox::StepCommands
+    + super::command_sandbox::stdio::TerminalSandbox
     + super::native_helpers::NativeHelpers
     + super::agent_run::AgentRunDriver
     + super::session_messages::TerminalSessionQueries

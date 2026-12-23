@@ -35,10 +35,9 @@ pub const TOOLS: [AgentTool; 3] = [
                 and for a server, a watcher or anything meant to keep running until someone stops it.",
             body: "{\"terminal_id\": \"t-2\", \"command\": \"pnpm dev\"}\n\n\
                 The command runs in that shell as if the person typed it, so it changes the shell: \
-                a cd, an export or an alias holds for the next command. When sandboxed use your \
-                native command tool instead. Pick the shell with \
-                shell_list. When the session has none open, leave terminal_id out and one is \
-                opened for the command, as the person would open it. The call waits up to 120 \
+                a cd, an export or an alias holds for the next command. When sandboxed only \
+                shells in your run's sandbox are available. Pick the shell with shell_list. \
+                When none are available, leave terminal_id out to open one. The call waits up to 120 \
                 seconds. A command still running then answers with its output so far and its \
                 command_id, and shell_wait waits on it again.",
         },

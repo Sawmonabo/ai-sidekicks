@@ -21,19 +21,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use memchr::{memchr, memrchr};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::TransportId;
-use sidekicks_terminal::{
-    ANSWER_BYTES_LIMIT, PASTE_END_MARK, PasteCut, PastePart, TerminalWriteError,
-};
+use sidekicks_terminal::{ANSWER_BYTES_LIMIT, PASTE_END_MARK, PasteCut, PastePart};
 use tokio::sync::oneshot;
 
 use crate::command::ShellCommand;
 use crate::control_lease::ShellConnection;
-use crate::write::{ShellWriteInput, WaitingWrite};
+use crate::write::{ShellWriteInput, WaitingWrite, WriteReceipt, WriteResult};
 
 /// The mark before a bracketed paste.
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -57,6 +54,8 @@ pub(crate) struct PasteInput {
 pub struct ShellPastePart {
     /// The paste the part belongs to, minted by the client.
     pub paste_id: ClientUuid,
+    /// The part's zero-based place in this paste.
+    pub part_index: u64,
     /// The part's text.
     pub data: String,
     /// Whether this is the paste's last part.
@@ -80,11 +79,14 @@ struct ShellPaste {
     has_logged_drop: bool,
 }
 
-/// Where the caller of a held write waits for the terminal's take of its bytes, sent once the
-/// write goes in after the paste it waited behind.
-/// A conditional interrupt the terminal considers a plain key returns to its caller unwritten.
-pub(crate) type HeldWriteTake =
-    oneshot::Sender<Option<BoxFuture<'static, Result<(), TerminalWriteError>>>>;
+/// Why the shell dropped a paste part before sending it to the terminal.
+#[derive(Clone, Copy)]
+pub(crate) enum PasteRefusal {
+    /// The paste ended or this is not its next part.
+    Ended,
+    /// A signal canceled the paste.
+    Interrupted,
+}
 
 /// A write that came while a paste was open and is not that paste's next part, waiting to go in
 /// after the paste's end mark.
@@ -98,12 +100,22 @@ pub(crate) struct HeldWrite {
     /// Its count among its connection's waiting writes, kept until its bytes go in.
     pub(crate) waiting: Option<WaitingWrite>,
     /// Where its caller waits for the terminal's take.
-    pub(crate) taken: HeldWriteTake,
+    pub(crate) taken: oneshot::Sender<WriteReceipt>,
     /// Input from a command row may reach only that job, even after a paste delayed it.
     pub(crate) command: Option<Arc<ShellCommand>>,
 }
 
 impl HeldWrite {
+    fn refuse_paste(self, reason: PasteRefusal) {
+        if self
+            .taken
+            .send(async move { WriteResult::Refused(reason) }.boxed())
+            .is_err()
+        {
+            tracing::debug!("a held part's caller stopped waiting for its take");
+        }
+    }
+
     fn lone_key(&self) -> Option<u8> {
         if let ShellWriteInput::Interrupt(key) = &self.input {
             return Some(*key);
@@ -129,10 +141,12 @@ pub(crate) enum HolderAfterChange<'a> {
 
 /// A held write going in now: the bytes it puts on the shell's input and where its caller waits.
 pub(crate) struct ReleasedWrite {
+    /// Still counted until the terminal takes the write.
+    pub(crate) waiting: Option<WaitingWrite>,
     /// What the write puts on the shell's input.
     pub(crate) input: PasteInput,
     /// Where its caller waits for the terminal's take of `input`.
-    pub(crate) taken: HeldWriteTake,
+    pub(crate) taken: oneshot::Sender<WriteReceipt>,
     /// Input from a command row may reach only that job, even after a paste delayed it.
     pub(crate) command: Option<Arc<ShellCommand>>,
 }
@@ -141,6 +155,7 @@ pub(crate) struct ReleasedWrite {
 struct OpenPaste {
     paste_id: ClientUuid,
     owner: Option<ShellConnection>,
+    next_part: u64,
     paste: ShellPaste,
 }
 
@@ -150,8 +165,7 @@ pub(crate) struct ShellPastes {
     open: Option<OpenPaste>,
     /// The writes that came while a paste or a signal check was open, oldest first.
     held: VecDeque<HeldWrite>,
-    /// The newest paste ended without its last part by a change of holder or a refused part,
-    /// whose later parts are refused as ended.
+    /// The most recently closed paste, so a duplicate first or only part cannot reopen it.
     ended_paste: Option<ClientUuid>,
     /// The newest paste an interrupt key cut, whose later parts are refused as cut.
     cut_paste: Option<ClientUuid>,
@@ -163,6 +177,11 @@ pub(crate) struct ShellPastes {
 }
 
 impl ShellPastes {
+    /// The shell cannot change to an agent while a paste or a key check holds earlier input.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.open.is_some() || !self.held.is_empty()
+    }
+
     /// Whether `input` goes in now: no paste is open, or it is the open paste's next part. Any
     /// other write waits behind the open paste through [`Self::hold`].
     pub(crate) fn goes_now(&self, input: &ShellWriteInput) -> bool {
@@ -178,6 +197,33 @@ impl ShellPastes {
             (Some(open), ShellWriteInput::Paste(part)) => open.paste_id == part.paste_id,
             (Some(_), ShellWriteInput::Keys(_)) => false,
         }
+    }
+
+    /// Only a first part may open a paste. A tail can arrive after a cut or a stream
+    /// change even when the client has not yet received any of the earlier receipts.
+    pub(crate) fn refusal_for(
+        &self,
+        input: &ShellWriteInput,
+        writer: Option<&ShellConnection>,
+    ) -> Option<PasteRefusal> {
+        let ShellWriteInput::Paste(part) = input else {
+            return None;
+        };
+        if self.is_shell_ended {
+            return None;
+        }
+        if self.is_cut(&part.paste_id) {
+            return Some(PasteRefusal::Interrupted);
+        }
+        let is_next = match self.open.as_ref() {
+            None => part.part_index == 0 && !self.has_ended(&part.paste_id),
+            Some(open) => {
+                open.paste_id == part.paste_id
+                    && open.next_part == part.part_index
+                    && open.owner.as_ref() == writer
+            }
+        };
+        (!is_next).then_some(PasteRefusal::Ended)
     }
 
     /// Keeps `write` behind the open paste, after every write already waiting there. Answers the
@@ -212,7 +258,11 @@ impl ShellPastes {
         if let ShellWriteInput::Interrupt(key) = self.held[checked].input {
             if cut == PasteCut::Kept {
                 let plain = self.held.remove(checked).expect("the checked key is held");
-                if plain.taken.send(None).is_err() {
+                if plain
+                    .taken
+                    .send(async { WriteResult::InOrder }.boxed())
+                    .is_err()
+                {
                     tracing::debug!("a plain key's caller stopped waiting");
                 }
                 next = checked;
@@ -229,7 +279,7 @@ impl ShellPastes {
                 });
                 // Another pane's paste may be waiting in full behind this one. Drop
                 // earlier held parts too, leaving writes after the key in their places.
-                next -= self.drop_held_pastes(checked);
+                next -= self.discard_pastes(PasteRefusal::Interrupted, |index, _| index < checked);
                 // The earlier paste may already be complete here and still queued at the PTY.
                 paste
                     .unwrap_or_else(|| ShellPaste::new(false))
@@ -287,19 +337,21 @@ impl ShellPastes {
         if self.checking_key.is_some() && !self.is_shell_ended {
             return Vec::new();
         }
-        self.drop_held_pastes(0);
         let mut released = Vec::new();
         while let Some(index) = self.held.iter().position(|held| self.goes_now(&held.input)) {
             let held = self
                 .held
                 .remove(index)
                 .expect("the position was found among the held writes");
-            // Its count ends here: its bytes go to the terminal, whose own bound holds them.
-            drop(held.waiting);
+            if let Some(reason) = self.refusal_for(&held.input, held.writer.as_ref()) {
+                held.refuse_paste(reason);
+                continue;
+            }
             released.push(ReleasedWrite {
                 input: self.encode(held.input, held.is_bracketed, held.writer),
                 taken: held.taken,
                 command: held.command,
+                waiting: held.waiting,
             });
         }
         released
@@ -318,6 +370,9 @@ impl ShellPastes {
         &mut self,
         transport_id: TransportId,
     ) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
+        self.discard_pastes(PasteRefusal::Ended, |_, writer| {
+            writer.is_some_and(|owner| owner.transport_id == transport_id)
+        });
         if self.open.as_ref().is_some_and(|open| {
             open.owner
                 .as_ref()
@@ -336,15 +391,19 @@ impl ShellPastes {
         &mut self,
         after: &HolderAfterChange<'_>,
     ) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
-        let is_kept = self.open.as_ref().is_some_and(|open| match after {
+        let keep = |owner: Option<&ShellConnection>| match after {
             HolderAfterChange::Nobody => true,
-            HolderAfterChange::Device(device_id) => open
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.device_id == **device_id),
+            HolderAfterChange::Device(device_id) => {
+                owner.is_some_and(|owner| owner.device_id == **device_id)
+            }
             HolderAfterChange::Run => false,
-        });
-        if is_kept {
+        };
+        self.discard_pastes(PasteRefusal::Ended, |_, writer| !keep(writer));
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| keep(open.owner.as_ref()))
+        {
             return (None, Vec::new());
         }
         self.end_open()
@@ -356,16 +415,19 @@ impl ShellPastes {
     pub(crate) fn end_refused(
         &mut self,
         paste_id: &ClientUuid,
+        transport_id: TransportId,
     ) -> Option<(Option<PasteInput>, Vec<ReleasedWrite>)> {
-        let is_open = self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.paste_id == *paste_id);
+        let is_open = self.open.as_ref().is_some_and(|open| {
+            open.paste_id == *paste_id
+                && open
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.transport_id == transport_id)
+        });
         is_open.then(|| self.end_open())
     }
 
-    /// Whether the paste `paste_id` ended without its last part, so any later part of it is
-    /// refused as ended.
+    /// Whether the paste `paste_id` just ended, so a duplicate first part is refused too.
     pub(crate) fn has_ended(&self, paste_id: &ClientUuid) -> bool {
         self.ended_paste.as_ref() == Some(paste_id)
     }
@@ -376,29 +438,28 @@ impl ShellPastes {
         self.cut_paste.as_ref() == Some(paste_id)
     }
 
-    // Returns how many parts were removed ahead of the checked key so the next
-    // check still starts just after it.
-    fn drop_held_pastes(&mut self, before: usize) -> usize {
+    // A held first part must not open a new paste after its owner left or lost control.
+    // The key being checked stays held, with its index adjusted for any dropped writes.
+    fn discard_pastes(
+        &mut self,
+        reason: PasteRefusal,
+        mut discard: impl FnMut(usize, Option<&ShellConnection>) -> bool,
+    ) -> usize {
         let mut dropped = 0;
+        let checking = self.checking_key;
         for (index, write) in mem::take(&mut self.held).into_iter().enumerate() {
-            let discard = matches!(
-                &write.input,
-                ShellWriteInput::Paste(part)
-                    if index < before || self.has_ended(&part.paste_id) || self.is_cut(&part.paste_id)
-            );
-            if !discard {
-                self.held.push_back(write);
-                continue;
-            }
-            if index < before {
-                dropped += 1;
-            }
-            if write
-                .taken
-                .send(Some(async { Err(TerminalWriteError::PasteCut) }.boxed()))
-                .is_err()
+            if matches!(write.input, ShellWriteInput::Paste(_))
+                && discard(index, write.writer.as_ref())
             {
-                tracing::debug!("a held part's caller stopped waiting for its take");
+                if let Some(key) = &mut self.checking_key
+                    && checking.is_some_and(|checked| index < checked)
+                {
+                    *key -= 1;
+                }
+                dropped += 1;
+                write.refuse_paste(reason);
+            } else {
+                self.held.push_back(write);
             }
         }
         dropped
@@ -429,9 +490,12 @@ impl ShellPastes {
             is_first,
             is_bracketed: paste.is_bracketed,
         });
-        if !part.is_last_part && !self.is_shell_ended {
+        if part.is_last_part {
+            self.ended_paste = Some(part.paste_id);
+        } else if !self.is_shell_ended {
             self.open = Some(OpenPaste {
                 paste_id: part.paste_id,
+                next_part: part.part_index + 1,
                 owner,
                 paste,
             });
@@ -622,10 +686,11 @@ mod tests {
 
     const PASTE_ID: &str = "0192f3a4-5b6c-7d8e-9f01-23456789abcd";
 
-    fn part(data: &str, is_last_part: bool) -> ShellPastePart {
+    fn part(part_index: u64, data: &str, is_last_part: bool) -> ShellPastePart {
         ShellPastePart {
             paste_id: ClientUuid::new(PASTE_ID.to_owned()).expect("the paste id is a UUID"),
             data: data.to_owned(),
+            part_index,
             is_last_part,
         }
     }
@@ -645,10 +710,10 @@ mod tests {
         let answer = Bytes::from_static(b"\x1b[1;1R");
         assert_eq!(pastes.hold_answer(answer.clone()), Some(answer.clone()));
 
-        let first = queued(pastes.encode_part(part("a\x1b[20\x1b[2", false), true, None));
-        let middle = queued(pastes.encode_part(part("01~1~", false), true, None));
+        let first = queued(pastes.encode_part(part(0, "a\x1b[20\x1b[2", false), true, None));
+        let middle = queued(pastes.encode_part(part(1, "01~1~", false), true, None));
         assert_eq!(pastes.hold_answer(answer.clone()), None);
-        let last = queued(pastes.encode_part(part("b\x1b[201~c\x1b[20x", true), true, None));
+        let last = queued(pastes.encode_part(part(2, "b\x1b[201~c\x1b[20x", true), true, None));
 
         assert_eq!(first, b"\x1b[200~a");
         assert_eq!(middle, b"");
@@ -661,7 +726,7 @@ mod tests {
         let mut pastes = ShellPastes::default();
         let answer = Bytes::from_static(b"\x1b[?1;2c");
         let fitting = ANSWER_BYTES_LIMIT / answer.len();
-        pastes.encode_part(part("a", false), true, None);
+        pastes.encode_part(part(0, "a", false), true, None);
 
         for _ in 0..fitting + 10 {
             assert_eq!(pastes.hold_answer(answer.clone()), None);

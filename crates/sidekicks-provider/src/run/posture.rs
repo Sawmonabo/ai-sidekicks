@@ -27,6 +27,8 @@ use sidekicks_workspace::run_setup_gates::{
 use tokio::sync::{SetOnce, SetOnceError};
 use tokio_util::sync::CancellationToken;
 
+use crate::callback_tools::host::CallbackToolApprovalBasis;
+
 /// The reference every run's posture carries; it names the daemon's one curated credential list.
 pub const CURATED_CREDENTIAL_POLICY_REF: &str = "curated-credentials";
 
@@ -69,27 +71,27 @@ pub struct ResolvedCredentialPolicy {
     pub deny_env_vars: &'static [&'static str],
 }
 
-/// Authority for one command in an ordinary login shell. Only an explicit grant can
-/// authorize execution below YOLO, and no grant can turn a login shell into a sandbox.
+/// A run's permission at the start of a shell request. A move revokes this request
+/// even when the run moves back before the person answers.
 #[derive(Clone)]
-pub struct SharedShellAccess {
+pub struct PendingShellAccess {
     revoked: CancellationToken,
     service: Arc<ExecutionPostureService>,
     run: RunId,
     level: PermissionLevel,
 }
 
-impl SharedShellAccess {
-    /// A waiting command must ask again after its run changes permissions or ends.
-    pub const REFUSAL: &str = "The run no longer has permission to write to this terminal.";
+/// Authority for one command. An ordinary shell and a provider sandbox require distinct
+/// decisions, even when neither prompts the person.
+#[derive(Clone)]
+pub struct SharedShellAccess {
+    captured: PendingShellAccess,
+    pub(crate) basis: CallbackToolApprovalBasis,
+}
 
-    /// Bind approval to the run before opening a terminal or taking its lease.
-    pub fn new(
-        service: Arc<ExecutionPostureService>,
-        run: RunId,
-        basis: crate::callback_tools::host::CallbackToolApprovalBasis,
-    ) -> Option<Self> {
-        use crate::callback_tools::host::CallbackToolApprovalBasis;
+impl PendingShellAccess {
+    /// Capture a live run before the approval wait. A run without a posture cannot ask.
+    pub fn capture(service: Arc<ExecutionPostureService>, run: RunId) -> Option<Self> {
         let (level, revoked) = {
             let mut postures = service.postures();
             let live = postures.by_run.get_mut(&run)?;
@@ -100,37 +102,62 @@ impl SharedShellAccess {
                     .clone(),
             )
         };
-        match (level, basis) {
-            (PermissionLevel::Sandboxed, _)
-            | (
-                _,
-                CallbackToolApprovalBasis::UserRefusal | CallbackToolApprovalBasis::RememberedRule,
-            ) => None,
-            (PermissionLevel::Yolo, _) | (_, CallbackToolApprovalBasis::UserGrant) => Some(Self {
-                service,
-                run,
-                level,
-                revoked,
-            }),
-            (_, CallbackToolApprovalBasis::Policy) => None,
-        }
+        Some(Self {
+            service,
+            run,
+            level,
+            revoked,
+        })
     }
+
+    /// The permission level captured before the check starts.
+    pub fn level(&self) -> PermissionLevel {
+        self.level
+    }
+
+    /// Only a matching, still-current decision grants authority to run a command.
+    pub fn authorize(self, basis: CallbackToolApprovalBasis) -> Option<SharedShellAccess> {
+        let allowed = matches!(
+            (self.level, basis),
+            (
+                PermissionLevel::Sandboxed,
+                CallbackToolApprovalBasis::ProviderSandbox
+            ) | (PermissionLevel::Yolo, CallbackToolApprovalBasis::Policy)
+                | (
+                    PermissionLevel::Readonly
+                        | PermissionLevel::Ask
+                        | PermissionLevel::Reviewed
+                        | PermissionLevel::Yolo,
+                    CallbackToolApprovalBasis::UserGrant,
+                )
+        );
+        (allowed && !self.revoked.is_cancelled()).then_some(SharedShellAccess {
+            captured: self,
+            basis,
+        })
+    }
+}
+
+impl SharedShellAccess {
+    /// A waiting command must ask again after its run changes permissions or ends.
+    pub const REFUSAL: &str = "The run no longer has permission to write to this terminal.";
 
     /// Whether only a terminal contained by this run's provider may receive this command.
     pub fn is_sandboxed(&self) -> bool {
-        self.level == PermissionLevel::Sandboxed
+        self.captured.level == PermissionLevel::Sandboxed
     }
 
     /// Wake a private terminal owner even if permissions changed back before the next check.
     pub async fn revoked(&self) {
-        self.revoked.cancelled().await;
+        self.captured.revoked.cancelled().await;
     }
 
     /// Serialize the synchronous admission point with permission changes and run teardown.
     pub fn admit<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
-        let live = self.service.postures();
-        (!self.revoked.is_cancelled()
-            && live.by_run.get(&self.run)?.posture.permission_level() == self.level)
+        let access = &self.captured;
+        let live = access.service.postures();
+        (!access.revoked.is_cancelled()
+            && live.by_run.get(&access.run)?.posture.permission_level() == access.level)
             .then(submit)
     }
 }
@@ -430,11 +457,9 @@ impl ExecutionPostureService {
     pub fn move_session(&self, session_id: &SessionId, resolved: ExecutionPosture) {
         let mut postures = self.postures();
         for live in postures.by_run.values_mut() {
-            if live.follows_session == Some(*session_id) {
-                if live.posture != resolved {
-                    live.revoke_shell_access();
-                    live.posture = resolved.clone();
-                }
+            if live.follows_session == Some(*session_id) && live.posture != resolved {
+                live.revoke_shell_access();
+                live.posture = resolved.clone();
             }
         }
         postures.moved_by_session.insert(*session_id, resolved);

@@ -133,7 +133,7 @@ pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
     })
 }
 
-/// Starts a protected tool server using this distribution's driver. A closed stream ends
+/// Starts a protected helper using this distribution's driver. A closed stream ends
 /// the whole tree by dropping the last stop handle, even during the launch handshake.
 pub async fn serve_sandboxed_stdio(
     mut stream: WslStream,

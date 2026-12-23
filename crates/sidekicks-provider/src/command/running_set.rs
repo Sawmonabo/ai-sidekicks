@@ -579,6 +579,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session_id)
             && let Some(index) = commands.index(&command_id)
+            && commands.rows[index].shell.is_none()
         {
             commands.publish_output(index, &data);
         }
