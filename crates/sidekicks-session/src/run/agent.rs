@@ -595,6 +595,7 @@ mod tests {
                 &json!({
                     "agentId": agent_id,
                     "to": to,
+                    "source": "selection",
                     "landedProviderAccountId": landed,
                 }),
             );

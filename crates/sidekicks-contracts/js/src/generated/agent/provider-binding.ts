@@ -28,6 +28,10 @@ export const AGENT_SWITCH_ID_MAX_LEN = 256 as const;
  */
 export type AgentBindingContinuity = "inPlace" | "brief";
 /**
+ * What changed the binding. A provider reroute already has its own turn notice.
+ */
+export type AgentBindingChangeSource = "selection" | "currentAccount" | "modelReroute";
+/**
  * Why an accepted switch could not be applied; a switch refused before it was accepted is an
  * error on the request instead.
  */
@@ -221,6 +225,10 @@ export interface AgentProviderBindingChangedPayload {
    */
   switchId: string;
   /**
+   * What caused the change.
+   */
+  source: AgentBindingChangeSource;
+  /**
    * What was lost.
    */
   declaredLosses: DeclaredLossKind[];
@@ -253,6 +261,14 @@ export interface AgentProviderBindingChangedPayload {
    * The account the switch landed on.
    */
   landedProviderAccountId: ProviderAccountId;
+  /**
+   * The account the conversation left, when known on a current-account move.
+   */
+  previousLandedProviderAccountId?: ProviderAccountId;
+  /**
+   * The size in bytes of the brief available through the transcript body reader.
+   */
+  handOverBriefBytes?: number;
 }
 /**
  * The payload of [`AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT`]: an accepted switch that could
@@ -295,6 +311,7 @@ export interface AgentProviderBindingChangeFailedPayload {
 }
 
 export {
+  validateAgentBindingChangeSource,
   validateAgentBindingContinuity,
   validateAgentBindingSwitchAccountState,
   validateAgentBindingSwitchBoundary,

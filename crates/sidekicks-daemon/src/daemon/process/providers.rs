@@ -283,17 +283,6 @@ struct WeakProviderSessions(Weak<ProviderSessions>);
 /// the operating system tells.
 pub(crate) struct ResolvedRepositories(pub(crate) RepoRootResolver);
 
-/// Why no session's inbox addresses can be composed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SessionInboxAddressesError {
-    /// No registered driver's sessions answer an inbox.
-    #[error("no registered provider's sessions answer an inbox")]
-    NoAddresser,
-    /// A place the daemon runs sessions in is not one this computer's system holds.
-    #[error(transparent)]
-    ForeignPlace(#[from] ForeignPlaceError),
-}
-
 /// The providers' first capability reads running on their own task, which the start waits for
 /// before the run queue's recovery and the stop ends before the drivers.
 pub(crate) struct ProvidersRegistration {
@@ -470,7 +459,7 @@ pub(crate) async fn hydrate_capabilities(providers: &Providers) {
 /// environment `base_environment` and the current user's id.
 pub(crate) fn native_session_places(base_environment: &LoginEnvironment) -> Arc<[SessionPlace]> {
     Arc::from([SessionPlace {
-        place: None,
+        place: sidekicks_workspace::wsl::native_place(),
         login_shell: base_environment.clone(),
         user_id: current_user_id(),
     }])
@@ -634,27 +623,20 @@ impl RepositoryReader for ResolvedRepositories {
     }
 }
 
-/// The inbox addresses of every session, answered by the first driver in the table's order whose
-/// sessions answer an inbox, in each of `session_places`; this computer has no WSL 2 distribution.
-/// Fails when no driver answers one, or a place is foreign to this computer's system.
+/// Uses the first registered inbox driver when available. Fails if a place is foreign to this
+/// computer's system.
 pub(crate) fn compose_session_inbox_addresses(
     registry: &ProviderRegistry,
     session_places: &[SessionPlace],
-) -> Result<SessionInboxAddresses, SessionInboxAddressesError> {
+) -> Result<SessionInboxAddresses, ForeignPlaceError> {
     let addresser = registry
         .drivers()
-        .find_map(|(_, driver)| driver.session_inbox_addresser())
-        .ok_or(SessionInboxAddressesError::NoAddresser)?;
+        .find_map(|(_, driver)| driver.session_inbox_addresser());
     let installed_places = session_places
         .iter()
         .map(|session_place| session_place.place.clone())
         .collect();
-    Ok(SessionInboxAddresses::new(
-        PathRules::NATIVE,
-        installed_places,
-        false,
-        addresser,
-    )?)
+    SessionInboxAddresses::new(PathRules::NATIVE, installed_places, false, addresser)
 }
 
 /// Removes the staged reviews' worktrees a stopped daemon left, before any call can open one, each

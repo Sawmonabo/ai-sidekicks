@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use serde::de::DeserializeOwned;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
@@ -28,7 +29,7 @@ use sidekicks_search::index::{IndexRowKind, IndexRowTag, find_page_end};
 use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
-    optional_text_column, unsigned_integer_column, wrong_type_failure,
+    StoredJsonFault, optional_text_column, unsigned_integer_column, wrong_type_failure,
 };
 use sidekicks_store::events::content::codec::{
     StoredBodyPlace, stored_body_encoding_sql, stored_body_length_sql, stored_body_place_sql,
@@ -301,6 +302,7 @@ pub(crate) struct IndexRowReader<'connection> {
     find_descriptor: Option<&'connection ProviderDescriptorLookup>,
     numbers: LocalNumberFormat,
     live_children: HashMap<u64, u64>,
+    is_transcript_search: bool,
     read_bound: i64,
 }
 
@@ -315,6 +317,7 @@ impl<'connection> IndexRowReader<'connection> {
             find_descriptor,
             numbers: LocalNumberFormat::of_locale(None),
             live_children: HashMap::new(),
+            is_transcript_search: false,
             read_bound: MAX_SAFE_SIGNED_INTEGER,
         }
     }
@@ -344,14 +347,15 @@ impl<'connection> IndexRowReader<'connection> {
         keys.collect()
     }
 
-    /// Read the text of a transcript hit with this window's numbers and current child counts.
-    pub(crate) fn with_transcript_counts(
+    /// Resolve account names and child counts in the same snapshot as the transcript hits.
+    pub(crate) fn with_transcript_text(
         mut self,
         numbers: LocalNumberFormat,
         live_children: HashMap<u64, u64>,
     ) -> Self {
         self.numbers = numbers;
         self.live_children = live_children;
+        self.is_transcript_search = true;
         self
     }
 
@@ -597,6 +601,8 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
                     SessionEventType::SessionGoalCleared,
                     SessionEventType::SessionNoticePosted,
                     SessionEventType::ApprovalReviewerFlagged,
+                    SessionEventType::AgentProviderBindingChanged,
+                    SessionEventType::AgentProviderBindingChangeFailed,
                     SessionEventType::AgentTurnRerouted
                 ]
                 .map(SessionEventType::as_str)
@@ -700,18 +706,35 @@ fn whole_source_row_of(
             | SessionEventType::AgentToolCallInvoked,
         ) => false,
         Some(SessionEventType::AgentThinkingUpdated) => true,
+        Some(
+            kind @ (SessionEventType::AgentProviderBindingChanged
+            | SessionEventType::AgentProviderBindingChangeFailed),
+        ) => {
+            // The index must never retain a label after its account is renamed or removed.
+            text = if reader.is_transcript_search {
+                let lead: Option<String> = row.get(BODY_COLUMN + 6)?;
+                let words = super::binding::SwitchText {
+                    reader: reader.reader,
+                    find_descriptor: reader.find_descriptor,
+                    numbers: &reader.numbers,
+                    lead: lead.as_deref(),
+                };
+                if kind == SessionEventType::AgentProviderBindingChanged {
+                    words.changed(&event_payload(&text)?)?
+                } else {
+                    words.failed(&event_payload(&text)?)?
+                }
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            true
+        }
         Some(kind) => {
             let lead: Option<String> = row.get(BODY_COLUMN + 6)?;
-            let payload = serde_json::from_str(&text).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
             text = super::system_messages::message_text(
                 kind,
-                &payload,
+                &event_payload(&text)?,
                 lead.as_deref(),
                 reader.find_descriptor,
                 &reader.numbers,
@@ -742,6 +765,16 @@ fn whole_source_row_of(
                 fold,
                 session_last_activity_ms,
             }),
+    })
+}
+
+fn event_payload<Payload: DeserializeOwned>(text: &str) -> rusqlite::Result<Payload> {
+    serde_json::from_str(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(StoredJsonFault::from(error)),
+        )
     })
 }
 

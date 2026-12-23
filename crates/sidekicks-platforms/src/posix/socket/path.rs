@@ -8,13 +8,18 @@ use std::os::unix::net::SocketAddr;
 use std::path::Path;
 
 use crate::posix::entry_identity::identity_of;
-use crate::socket::path::{SocketPathEntry, SocketPathRefused};
+use crate::socket::path::{LocalSocketAddress, SocketPathEntry, SocketPathRefused};
 
 // The longest path a socket address holds: `sun_path`'s bytes less the NUL that ends it. Neither
 // system pads the struct, so `sun_path` runs from its offset to the end: 104 bytes on macOS, 108 on
 // Linux.
 const SOCKET_PATH_LIMIT: usize =
     size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path) - 1;
+
+/// Resolves an absolute local socket address without opening the socket.
+pub fn local_socket_address(path: &Path) -> Option<LocalSocketAddress<'_>> {
+    path.is_absolute().then_some(LocalSocketAddress::File(path))
+}
 
 /// Checks that `path` names a local socket: no longer than the longest path a socket address holds
 /// (103 bytes on macOS, 107 on Linux) and with no NUL. Fails with

@@ -97,7 +97,7 @@ impl Installations {
             jobs: Mutex::default(),
             watchers: Mutex::default(),
             stop: CancellationToken::new(),
-            changes: watch::channel(()).0,
+            changes: services.ports.installation_changes.clone(),
         })
     }
 

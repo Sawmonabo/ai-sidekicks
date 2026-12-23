@@ -4,5 +4,6 @@
 //! column, which a rebuild keeps.
 
 pub mod entry;
+pub mod hand_over;
 pub mod projection;
 pub mod schema;

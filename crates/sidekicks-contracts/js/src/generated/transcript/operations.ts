@@ -435,7 +435,7 @@ export interface TranscriptRunFacts {
   foldedThroughSequence: number;
 }
 /**
- * The one row whose large body or full output a client opens. `rowId` is the row's `id`, the id
+ * The row whose large body, full output or hand-over brief a client opens. `rowId` is the id
  * of the event the row renders.
  */
 export interface TranscriptBodyReadRequest {

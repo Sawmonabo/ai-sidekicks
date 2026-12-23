@@ -10,6 +10,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use crate::event::registry::SessionEventType;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
+use crate::provider::driver::declared_loss::DeclaredLossKind;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::session::methods::{SearchMatchRange, require_match_ranges_in_order_within};
@@ -100,8 +101,57 @@ ts_constants! {
     pub const UNNAMED_PROCESS_SIGNAL: &str = "stopped by a system signal";
     /// The notice a protected operation leaves in the main checkout.
     pub const MAIN_CHECKOUT_OPERATION_LABEL: &str = "started in main checkout · Left as it is";
-    /// The provider switch line shared by the transcript and its search index.
-    pub const PROVIDER_SWITCH_LABEL: &str = "Provider switched";
+    /// The start of a successful switch.
+    pub const SWITCHED_TO_LABEL: &str = "Switched to";
+    /// The start of a successful current-account change.
+    pub const ACCOUNT_SWITCH_LABEL: &str = "Switched all sessions to";
+    /// How the destination picked up the conversation.
+    pub const SWITCH_BRIEF_LABEL: &str = "continued from a brief";
+    /// The words after the count of one loss.
+    pub const SWITCH_LOSS_LABEL: &str = "thing did not carry over";
+    /// The words after a count of several losses.
+    pub const SWITCH_LOSSES_LABEL: &str = "things did not carry over";
+    /// The start of a failed switch.
+    pub const SWITCH_TO_LABEL: &str = "Switch to";
+    /// The word after a failed switch's destination.
+    pub const SWITCH_FAILED_LABEL: &str = "failed";
+    /// A change of effort on the same model.
+    pub const EFFORT_CHANGED_LABEL: &str = "Effort changed";
+    /// A change of output speed on the same model.
+    pub const OUTPUT_SPEED_CHANGED_LABEL: &str = "Output speed changed";
+    /// A change of model options, whose contents stay out of the transcript.
+    pub const MODEL_OPTIONS_CHANGED_LABEL: &str = "Model options changed";
+    /// The destination of a switch to the model's own context window.
+    pub const DEFAULT_CONTEXT_LABEL: &str = "default context";
+    /// A switch destination with no account name to show.
+    pub const SWITCH_OTHER_ACCOUNT_LABEL: &str = "another account";
+    /// A switch destination whose account is no longer registered.
+    pub const SWITCH_REMOVED_ACCOUNT_LABEL: &str = "Removed account";
+    /// The expanded list of what a hand-over could not carry.
+    pub const SWITCH_LOSS_WORDS: &[(DeclaredLossKind, &str)] = &[
+        (DeclaredLossKind::ProviderPrivateReasoning, "Private reasoning"),
+        (DeclaredLossKind::ContextTruncated, "Older exchanges"),
+        (DeclaredLossKind::ToolCallHistoryRepaired, "Incomplete tool calls"),
+        (DeclaredLossKind::ConversationHistorySummarized, "Earlier exchanges word for word"),
+        (DeclaredLossKind::HelperConversations, "Sidekick conversations"),
+        (DeclaredLossKind::ToolOutputBodies, "Full tool output"),
+        (DeclaredLossKind::LiveToolCalls, "Tool calls in progress"),
+        (DeclaredLossKind::ProviderSkillAndCommandNames, "Provider skills and commands"),
+        (DeclaredLossKind::TurnContentUnavailable, "Unavailable turn content"),
+    ];
+    /// The reason a switch failed, with the account's specific state where known.
+    pub const SWITCH_FAILURE_WORDS: &[(&str, &str)] = &[
+        ("providerUnavailable", "provider unavailable"),
+        ("modelUnavailable", "model unavailable"),
+        ("accountUnavailable", "account unavailable"),
+        ("outputSpeedUnavailable", "output speed unavailable"),
+        ("interruptRefused", "could not interrupt the current turn"),
+        ("targetUnstartable", "could not start the new conversation"),
+        ("reauthRequired", "login expired"),
+        ("homeMissing", "account folder missing"),
+        ("indeterminate", "could not check the login"),
+        ("notRegistered", "account no longer registered"),
+    ];
     /// The compaction line shared by the transcript and its search index.
     pub const COMPACTION_LABEL: &str = "Context compacted";
     /// The step limit line shared by the transcript and its search index.

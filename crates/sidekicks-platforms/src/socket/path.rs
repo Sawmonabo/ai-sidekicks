@@ -2,8 +2,17 @@
 //! measures the path against its socket address and reads what is there before any bind.
 
 use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::entry_identity::EntryIdentity;
+
+/// A local listener address, classified without opening the socket or following links.
+pub enum LocalSocketAddress<'a> {
+    /// An absolute filesystem path.
+    File(&'a Path),
+    /// A local named pipe in its standard spelling for comparison and connection.
+    NamedPipe(PathBuf),
+}
 
 /// Why a path cannot name a local socket.
 #[derive(Debug, thiserror::Error)]

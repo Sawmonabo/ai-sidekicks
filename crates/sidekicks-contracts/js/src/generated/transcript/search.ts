@@ -152,8 +152,71 @@ export const UNNAMED_PROCESS_SIGNAL = "stopped by a system signal" as const;
 /** The notice a protected operation leaves in the main checkout. */
 export const MAIN_CHECKOUT_OPERATION_LABEL = "started in main checkout · Left as it is" as const;
 
-/** The provider switch line shared by the transcript and its search index. */
-export const PROVIDER_SWITCH_LABEL = "Provider switched" as const;
+/** The start of a successful switch. */
+export const SWITCHED_TO_LABEL = "Switched to" as const;
+
+/** The start of a successful current-account change. */
+export const ACCOUNT_SWITCH_LABEL = "Switched all sessions to" as const;
+
+/** How the destination picked up the conversation. */
+export const SWITCH_BRIEF_LABEL = "continued from a brief" as const;
+
+/** The words after the count of one loss. */
+export const SWITCH_LOSS_LABEL = "thing did not carry over" as const;
+
+/** The words after a count of several losses. */
+export const SWITCH_LOSSES_LABEL = "things did not carry over" as const;
+
+/** The start of a failed switch. */
+export const SWITCH_TO_LABEL = "Switch to" as const;
+
+/** The word after a failed switch's destination. */
+export const SWITCH_FAILED_LABEL = "failed" as const;
+
+/** A change of effort on the same model. */
+export const EFFORT_CHANGED_LABEL = "Effort changed" as const;
+
+/** A change of output speed on the same model. */
+export const OUTPUT_SPEED_CHANGED_LABEL = "Output speed changed" as const;
+
+/** A change of model options, whose contents stay out of the transcript. */
+export const MODEL_OPTIONS_CHANGED_LABEL = "Model options changed" as const;
+
+/** The destination of a switch to the model's own context window. */
+export const DEFAULT_CONTEXT_LABEL = "default context" as const;
+
+/** A switch destination with no account name to show. */
+export const SWITCH_OTHER_ACCOUNT_LABEL = "another account" as const;
+
+/** A switch destination whose account is no longer registered. */
+export const SWITCH_REMOVED_ACCOUNT_LABEL = "Removed account" as const;
+
+/** The expanded list of what a hand-over could not carry. */
+export const SWITCH_LOSS_WORDS = [
+  ["providerPrivateReasoning", "Private reasoning"],
+  ["contextTruncated", "Older exchanges"],
+  ["toolCallHistoryRepaired", "Incomplete tool calls"],
+  ["conversationHistorySummarized", "Earlier exchanges word for word"],
+  ["helperConversations", "Sidekick conversations"],
+  ["toolOutputBodies", "Full tool output"],
+  ["liveToolCalls", "Tool calls in progress"],
+  ["providerSkillAndCommandNames", "Provider skills and commands"],
+  ["turnContentUnavailable", "Unavailable turn content"],
+] as const;
+
+/** The reason a switch failed, with the account's specific state where known. */
+export const SWITCH_FAILURE_WORDS = [
+  ["providerUnavailable", "provider unavailable"],
+  ["modelUnavailable", "model unavailable"],
+  ["accountUnavailable", "account unavailable"],
+  ["outputSpeedUnavailable", "output speed unavailable"],
+  ["interruptRefused", "could not interrupt the current turn"],
+  ["targetUnstartable", "could not start the new conversation"],
+  ["reauthRequired", "login expired"],
+  ["homeMissing", "account folder missing"],
+  ["indeterminate", "could not check the login"],
+  ["notRegistered", "account no longer registered"],
+] as const;
 
 /** The compaction line shared by the transcript and its search index. */
 export const COMPACTION_LABEL = "Context compacted" as const;

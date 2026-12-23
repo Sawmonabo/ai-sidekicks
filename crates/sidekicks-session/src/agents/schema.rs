@@ -1,5 +1,5 @@
 //! The agents' part of the daemon's schema: one row per agent in a session, at the binding it runs
-//! on now, with the switch it has pending.
+//! on now, with the switch it has pending and the briefs its earlier switches carried.
 
 use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 
@@ -63,4 +63,14 @@ CREATE TABLE agents (
 ) STRICT;
 
 CREATE INDEX idx_agents_session ON agents(session_id);
+
+-- A delivered brief belongs to the session even when its agents are rebuilt from the log.
+-- The switch event carries only its byte length. The text stays out of event and search reads.
+CREATE TABLE agent_hand_over_briefs (
+  session_id TEXT NOT NULL,
+  switch_id  TEXT NOT NULL,
+  starts_at  INTEGER NOT NULL,
+  body       TEXT NOT NULL,
+  PRIMARY KEY (session_id, switch_id, starts_at)
+) STRICT, WITHOUT ROWID;
 ";

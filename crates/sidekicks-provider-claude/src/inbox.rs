@@ -6,7 +6,9 @@
 
 pub(crate) mod address;
 pub(super) mod deliver;
+pub(super) mod distribution;
 pub(super) mod forward;
+pub(super) mod guest;
 pub(super) mod held_wait;
 pub(super) mod listener;
 pub(super) mod receipts;

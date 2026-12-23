@@ -36,6 +36,9 @@ pub use process::{
 /// caller finishes or the private stream closes.
 pub type GuestCalibration = fn(WslStream) -> futures::future::BoxFuture<'static, io::Result<()>>;
 
+/// Serves one operation on a driver's session inboxes over a private distribution stream.
+pub type GuestInboxes = fn(&Spawner, WslStream) -> futures::future::BoxFuture<'_, io::Result<()>>;
+
 /// A driver's blocking expiry of diagnostic rows on Linux. Returns the number of rows removed.
 pub type GuestLogExpiry =
     fn(&Path, std::time::SystemTime) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
@@ -111,6 +114,11 @@ pub enum Request {
     GitFolder,
     /// A local command channel or a request to a wrapper it has admitted.
     Commands,
+    /// A driver-owned listener, connection or process inbox in this distribution.
+    Inboxes {
+        /// The provider that knows the inbox protocol.
+        provider: ProviderId,
+    },
     /// Read the service socket while holding its provider's optional start lock.
     ServiceSocket {
         /// The guest socket to inspect.
@@ -239,6 +247,12 @@ pub async fn serve(
         }
         Request::GitFolder => crate::git_folder::distribution::serve(stream).await,
         Request::Commands => crate::command::channel::guest::serve(spawner, stream).await,
+        Request::Inboxes { provider } => {
+            let serve = descriptor(&provider)?
+                .guest_inboxes
+                .ok_or(io::ErrorKind::Unsupported)?;
+            serve(spawner, stream).await
+        }
         Request::ServiceSocket { socket, lock } => socket::inspect(&socket, lock, stream).await,
         Request::Listen => loopback::listen(stream).await,
         Request::Accept { port } => loopback::accept(stream, port).await,

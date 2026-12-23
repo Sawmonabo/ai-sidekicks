@@ -504,8 +504,9 @@ pub use posix::socket::listener::CAN_BIND_A_SOCKET_LISTENER;
 pub use posix::socket::listener::bind_socket_listener;
 #[cfg(unix)]
 pub use posix::socket::path::{
-    check_socket_path, check_socket_path as check_unix_domain_socket_path, read_socket_path_entry,
-    read_socket_path_entry as read_unix_domain_socket_path_entry, short_socket_folder,
+    check_socket_path, check_socket_path as check_unix_domain_socket_path, local_socket_address,
+    read_socket_path_entry, read_socket_path_entry as read_unix_domain_socket_path_entry,
+    short_socket_folder,
 };
 #[cfg(unix)]
 pub use posix::stop_request::StopRequest;
@@ -583,7 +584,7 @@ pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignI
 #[cfg(not(target_os = "macos"))]
 pub use sign_in_move::{SignInMove, sign_in_move};
 pub use socket::connection::found_no_listener;
-pub use socket::path::{SocketPathEntry, SocketPathRefused};
+pub use socket::path::{LocalSocketAddress, SocketPathEntry, SocketPathRefused};
 pub use socket::{LocalSocketListener, LocalSocketListenerExt, LocalSocketStream};
 pub use spawner::Spawner;
 #[cfg(any(test, feature = "test-support"))]
@@ -793,7 +794,7 @@ pub use windows::socket::listener::bind_socket_listener;
 pub use windows::socket::path::short_socket_folder;
 #[cfg(target_os = "windows")]
 pub use windows::socket::path::{
-    check_socket_path, check_unix_domain_socket_path, read_socket_path_entry,
+    check_socket_path, check_unix_domain_socket_path, local_socket_address, read_socket_path_entry,
 };
 #[cfg(target_os = "windows")]
 pub use windows::socket::unix_domain::{

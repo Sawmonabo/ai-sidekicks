@@ -49,7 +49,7 @@ use crate::session::restart::ClaudeSessionStanding;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeSessionFolderReadRequest};
 use crate::session::ultracode::observe_claude_options;
-use crate::settings_rows::compose_claude_rows;
+use crate::settings_rows::{compose_claude_rows, compose_claude_sign_in_rows};
 use crate::spawn::environment::ClaudeProcessHome;
 use crate::spawn::settings::launch_held::ClaudeRulesChange;
 
@@ -468,10 +468,14 @@ impl ClaudeDriver {
         let place = match place {
             Ok(place) => place,
             Err(DriverError::Refused(refusal))
+                if refusal.code == RefusalCode::ProviderAccountNotRegistered =>
+            {
+                return Ok(compose_claude_sign_in_rows());
+            }
+            Err(DriverError::Refused(refusal))
                 if matches!(
                     refusal.code,
-                    RefusalCode::ProviderAccountNotRegistered
-                        | RefusalCode::ProviderAccountNotFound
+                    RefusalCode::ProviderAccountNotFound
                         | RefusalCode::ProviderAccountCredentialHomeUnavailable
                 ) =>
             {

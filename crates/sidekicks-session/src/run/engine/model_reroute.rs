@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingContinuity, AgentProviderBindingChangedPayload, mint_switch_id,
+    AgentBindingChangeSource, AgentBindingContinuity, AgentProviderBindingChangedPayload,
+    mint_switch_id,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::usage::ModelRerouteScope;
@@ -99,6 +100,7 @@ impl RunEngine {
         Some(SessionEvent::AgentProviderBindingChanged(
             AgentProviderBindingChangedPayload {
                 switch_id: mint_switch_id(),
+                source: AgentBindingChangeSource::ModelReroute,
                 declared_losses: Vec::new(),
                 continuity: AgentBindingContinuity::InPlace,
                 session_id,
@@ -107,6 +109,8 @@ impl RunEngine {
                 from: lead.binding,
                 to,
                 landed_provider_account_id,
+                previous_landed_provider_account_id: None,
+                hand_over_brief_bytes: None,
             },
         ))
     }

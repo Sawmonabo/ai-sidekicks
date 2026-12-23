@@ -10,18 +10,28 @@ use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::driver::session_control::{
     DriverHandoverBriefResult, ExportHandoverBriefParams, HandoverSummaryKind,
 };
-use sidekicks_provider::hand_over::brief::HANDOVER_SUMMARY_TEMPLATE;
+use sidekicks_provider::hand_over::brief::{
+    HANDOVER_CONTEXT_RULE, handover_summary_template, strip_summary_frames,
+};
 
 use crate::DESCRIPTOR;
 use crate::compaction::CLAUDE_COMPACTION_COMMAND_NAME;
-use crate::compaction::summary::strip_claude_framing;
+use crate::compaction::summary::{
+    CLAUDE_REMINDER_CLOSING, CLAUDE_REMINDER_OPENING, strip_claude_framing,
+};
 use crate::lifecycle::ClaudeDriver;
 
 /// The instruction the copy's `/compact` carries, asking Claude Code's own compaction to add the
 /// decision list, which the copy's summary may quote back.
 const CLAUDE_HANDOVER_COMPACT_INSTRUCTION: &str = "list every decision the person made that \
      still holds, each once, with what it applies to and its current value; list withdrawn \
-     values under 'Withdrawn, do not use'";
+     values under 'Withdrawn, do not use'.";
+
+/// The suffix Claude Code can add to its quote of the person's last message.
+const COMPACTION_SUFFIX: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.";
+
+/// The context Claude Code supplies to its copy between user messages.
+const CONTEXT_FRAMES: &[(&str, &str)] = &[(CLAUDE_REMINDER_OPENING, CLAUDE_REMINDER_CLOSING)];
 
 /// What closes a quote around the person's last message.
 const QUOTE_CLOSERS: &[char] = &['"', '\'', '`', '\u{201D}', '\u{2019}', ' ', '\t'];
@@ -56,7 +66,10 @@ impl ClaudeDriver {
             .session_controls
             .run_copy_turn(
                 &copy,
-                format!("/{CLAUDE_COMPACTION_COMMAND_NAME} {CLAUDE_HANDOVER_COMPACT_INSTRUCTION}"),
+                format!(
+                    "/{CLAUDE_COMPACTION_COMMAND_NAME} {CLAUDE_HANDOVER_COMPACT_INSTRUCTION} \
+                     {HANDOVER_CONTEXT_RULE}"
+                ),
                 &params.binding_id,
             )
             .await?;
@@ -64,7 +77,7 @@ impl ClaudeDriver {
             .compaction_summary
             .as_deref()
             .map(strip_handover_summary)
-            .filter(|summary| !summary.is_empty())
+            .and_then(|text| strip_summary_frames(text, CONTEXT_FRAMES))
         {
             return Ok(DriverHandoverBriefResult::summarized(
                 summary,
@@ -73,13 +86,11 @@ impl ClaudeDriver {
         }
         let answered = parts
             .session_controls
-            .run_copy_turn(
-                &copy,
-                HANDOVER_SUMMARY_TEMPLATE.to_owned(),
-                &params.binding_id,
-            )
+            .run_copy_turn(&copy, handover_summary_template(), &params.binding_id)
             .await?;
-        if answered.refusal.is_some() || answered.text.trim().is_empty() {
+        let Some(summary) = strip_summary_frames(answered.text, CONTEXT_FRAMES)
+            .filter(|_| answered.refusal.is_none())
+        else {
             return Err(DriverError::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "Claude Code gave the hand-over summary no answer",
@@ -87,9 +98,9 @@ impl ClaudeDriver {
                 None,
                 TemplateUnanswered,
             )));
-        }
+        };
         Ok(DriverHandoverBriefResult::summarized(
-            answered.text,
+            summary,
             HandoverSummaryKind::Template,
         ))
     }
@@ -110,18 +121,54 @@ fn strip_handover_summary(summary: &str) -> String {
 // `line` without the compaction's instruction where the line, a closing quote aside, ends with
 // it, the command before it taken too.
 fn without_compaction_instruction(line: &str) -> String {
-    let Some(start) = line.rfind(CLAUDE_HANDOVER_COMPACT_INSTRUCTION) else {
+    let mut head = line;
+    let mut tail = None;
+    for instruction in [
+        COMPACTION_SUFFIX,
+        HANDOVER_CONTEXT_RULE,
+        CLAUDE_HANDOVER_COMPACT_INSTRUCTION,
+    ] {
+        if let Some((before, after)) = head.rsplit_once(instruction)
+            && after.trim_matches(QUOTE_CLOSERS).is_empty()
+        {
+            tail.get_or_insert(after);
+            head = before.trim_end();
+            if instruction == CLAUDE_HANDOVER_COMPACT_INSTRUCTION
+                && let Some(request) = head
+                    .strip_suffix(CLAUDE_COMPACTION_COMMAND_NAME)
+                    .and_then(|prefix| prefix.strip_suffix('/'))
+            {
+                head = request.trim_end();
+            }
+        }
+    }
+    let Some(tail) = tail else {
         return line.to_owned();
     };
-    let rest = &line[start + CLAUDE_HANDOVER_COMPACT_INSTRUCTION.len()..];
-    if !rest.trim_matches(QUOTE_CLOSERS).is_empty() {
-        return line.to_owned();
+    format!("{head}{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use sidekicks_provider::hand_over::brief::HANDOVER_CONTEXT_RULE;
+
+    use super::{CLAUDE_HANDOVER_COMPACT_INSTRUCTION, COMPACTION_SUFFIX, strip_handover_summary};
+
+    #[test]
+    fn a_compaction_keeps_the_quoted_request_without_its_generated_suffix() {
+        let summary = format!(
+            "The person said “Acknowledge only. {COMPACTION_SUFFIX}”\n\
+             The phrase {COMPACTION_SUFFIX} occurs in the parser.\n\
+             “Keep the limit. /compact {CLAUDE_HANDOVER_COMPACT_INSTRUCTION} \
+             {HANDOVER_CONTEXT_RULE}”"
+        );
+        assert_eq!(
+            strip_handover_summary(&summary),
+            format!(
+                "The person said “Acknowledge only.”\n\
+                 The phrase {COMPACTION_SUFFIX} occurs in the parser.\n\
+                 “Keep the limit.”"
+            )
+        );
     }
-    let head = line[..start].trim_end();
-    let head = head
-        .strip_suffix(CLAUDE_COMPACTION_COMMAND_NAME)
-        .and_then(|before| before.strip_suffix('/'))
-        .unwrap_or(head)
-        .trim_end();
-    format!("{head}{rest}")
 }

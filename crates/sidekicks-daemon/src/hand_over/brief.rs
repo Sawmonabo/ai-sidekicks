@@ -552,6 +552,7 @@ pub(crate) mod tests {
                 "switchId": mint_uuid_v7().to_string(),
                 "from": binding(first_provider().as_str(), "first"),
                 "to": binding(second_provider().as_str(), "second"),
+                "source": "selection",
                 "continuity": "brief",
                 "declaredLosses": ["conversationHistorySummarized", "providerPrivateReasoning"],
                 "landedProviderAccountId": "account-1",

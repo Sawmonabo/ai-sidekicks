@@ -105,8 +105,7 @@ export type SessionSearchResponse =
 export type SessionFileSearchEntryKind = "file" | "folder";
 
 /**
- * One inbox the daemon holds for a session, in one place. A computer without a WSL 2
- * distribution holds one, which names no place.
+ * One inbox the daemon holds for a session. Its place is omitted without a WSL 2 distribution.
  */
 export interface SessionAddress {
   /**
@@ -201,13 +200,9 @@ export interface SessionRecord {
    */
   addedFolders: SessionAddedFolder[];
   /**
-   * The addresses another session writes to when it messages this one: an inbox the daemon
-   * holds for it in each place where a provider that messages other sessions is installed, the
-   * session's own place first, each stable for its whole life.
-   *
-   * @minItems 1
+   * The inboxes other sessions can write to, empty when no registered driver offers one.
    */
-  addresses: [SessionAddress, ...SessionAddress[]];
+  addresses: SessionAddress[];
   /**
    * Its tags as first written, in the order of their case fold.
    */

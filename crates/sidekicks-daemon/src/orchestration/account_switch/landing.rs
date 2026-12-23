@@ -8,9 +8,9 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingContinuity, AgentBindingSwitchAccountState, AgentBindingSwitchFailureReason,
-    AgentBindingSwitchTarget, AgentProviderBindingChangeFailedPayload,
-    AgentProviderBindingChangedPayload, mint_switch_id,
+    AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchAccountState,
+    AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
+    AgentProviderBindingChangeFailedPayload, AgentProviderBindingChangedPayload, mint_switch_id,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -21,7 +21,6 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
-use sidekicks_session::run::agent::SessionLead;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
@@ -36,11 +35,17 @@ impl AccountSwitch {
     pub(super) async fn land(
         self: &Arc<Self>,
         lead: LandingLead,
+        previous: Option<ProviderAccountId>,
         to: ProviderAccountId,
         actor: DeviceId,
         first_request: BoxFuture<'static, Result<FirstRequestAfterMove, DriverError>>,
     ) -> BoxFuture<'static, ()> {
-        self.record_changed(&lead, &to, &actor).await;
+        append_settlement(
+            &self.deps.appender,
+            lead.session_id,
+            &binding_changed(&lead, previous, &to, &actor),
+        )
+        .await;
         self.move_level_where_unavailable(&lead, &to).await;
         Arc::clone(self).watch_first_request(lead, to, actor, first_request)
     }
@@ -138,20 +143,6 @@ impl AccountSwitch {
         .boxed()
     }
 
-    pub(super) async fn record_changed(
-        &self,
-        lead: &LandingLead,
-        to: &ProviderAccountId,
-        actor: &DeviceId,
-    ) {
-        append_settlement(
-            &self.deps.appender,
-            lead.session_id,
-            &binding_changed(lead.session_id, &lead.lead, to, actor),
-        )
-        .await;
-    }
-
     pub(super) async fn record_failed(
         &self,
         lead: &LandingLead,
@@ -205,25 +196,28 @@ impl AccountSwitch {
     }
 }
 
-// `agent.providerBinding.changed` for `session_id`'s `lead`, landed on `to` by `actor`.
+// A move reported by the driver may give only the landing account.
 fn binding_changed(
-    session_id: SessionId,
-    lead: &SessionLead,
+    landing: &LandingLead,
+    previous_landed_provider_account_id: Option<ProviderAccountId>,
     to: &ProviderAccountId,
     actor: &DeviceId,
 ) -> SessionEvent {
-    let from = lead.binding.clone();
+    let from = landing.lead.binding.clone();
     SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
         switch_id: mint_switch_id(),
+        source: AgentBindingChangeSource::CurrentAccount,
         declared_losses: Vec::new(),
         continuity: AgentBindingContinuity::InPlace,
-        session_id,
-        agent_id: lead.agent_id,
+        session_id: landing.session_id,
+        agent_id: landing.lead.agent_id,
         actor: actor.clone(),
         // The lead still follows the current account: only where it landed moved.
         to: from.clone(),
         from,
         landed_provider_account_id: to.clone(),
+        previous_landed_provider_account_id,
+        hand_over_brief_bytes: None,
     })
 }
 

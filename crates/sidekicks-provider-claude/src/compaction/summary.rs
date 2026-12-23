@@ -17,10 +17,10 @@ const CLAUDE_TRANSCRIPT_POINTER: &str = "If you need specific details from befor
 const CLAUDE_CONTINUE_WITHOUT_ASKING: &str = "without asking the user any further questions";
 
 /// What opens the reminder block Claude Code puts ahead of the summary's body.
-const CLAUDE_REMINDER_OPENING: &str = "<system-reminder>";
+pub(crate) const CLAUDE_REMINDER_OPENING: &str = "<system-reminder>";
 
 /// What closes that reminder block.
-const CLAUDE_REMINDER_CLOSING: &str = "</system-reminder>";
+pub(crate) const CLAUDE_REMINDER_CLOSING: &str = "</system-reminder>";
 
 /// The words that lead the summary's body in.
 const CLAUDE_SUMMARY_LEAD_IN: &str = "Summary:";

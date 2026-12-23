@@ -47,6 +47,7 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::inbox::address::ClaudeRegisteredPlacesAddresser;
+use crate::inbox::distribution::DistributionInboxes;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::intervention::ClaudeInterventions;
 use crate::mcp::connectors::organization_mark::ClaudeOrganizationMarks;
@@ -306,9 +307,10 @@ impl ClaudeDriver {
             shell_lines: Arc::clone(&services.shell_lines),
             scheduler: Arc::clone(&services.scheduler),
             usage_probe_models: Arc::clone(&usage_probe_models),
-            inbox_addresser: Arc::new(ClaudeRegisteredPlacesAddresser::new(Arc::clone(
-                &services.ports.session_places,
-            ))),
+            inbox_addresser: Arc::new(ClaudeRegisteredPlacesAddresser::new(
+                Arc::clone(&services.ports.session_places),
+                DistributionInboxes::for_host(services),
+            )),
             account_legs: Arc::new(ClaudeAccountLegs::new(
                 services,
                 Arc::clone(&launcher),
@@ -542,6 +544,10 @@ impl ClaudeDriver {
             let slots = restarts.slots().clone();
             let inboxes = Arc::new(ClaudeSessionInboxes::new(
                 Arc::clone(&self.inbox_addresser) as Arc<dyn SessionInboxAddresser>,
+                self.inbox_addresser
+                    .distributions
+                    .clone()
+                    .filter(|_| sources.agent.is_none()),
                 Arc::clone(&ports.session_wakes),
                 slots.clone(),
                 Arc::clone(&idle_sleep),

@@ -99,6 +99,7 @@ pub fn binding_changed(
             "actor": "device-1",
             "from": from,
             "to": to,
+            "source": "selection",
             "landedProviderAccountId": landed,
         }),
     )

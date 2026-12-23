@@ -9,8 +9,8 @@ use futures::future::BoxFuture;
 use rusqlite::named_params;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingContinuity, AgentBindingSwitchDisposition, AgentBindingSwitchFailureReason,
-    AgentProviderBindingChangedPayload, BriefContinuity, SwitchId,
+    AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchDisposition,
+    AgentBindingSwitchFailureReason, AgentProviderBindingChangedPayload, BriefContinuity, SwitchId,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -22,6 +22,7 @@ use sidekicks_provider::runtime_binding::store::{RuntimeBinding, mint_runtime_bi
 use sidekicks_queue::agent_switch::{
     AgentSwitchBoundary, RunHandOver, RunTarget, SettledRunBinding,
 };
+use sidekicks_session::agents::hand_over::store_hand_over_brief;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -196,6 +197,7 @@ impl ProviderSwitches {
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
                 switch_id: switch_id.clone(),
+                source: AgentBindingChangeSource::Selection,
                 declared_losses: brief.declared_losses.clone(),
                 continuity: AgentBindingContinuity::Brief,
                 session_id: row.session_id,
@@ -204,9 +206,17 @@ impl ProviderSwitches {
                 from: row.binding.clone(),
                 to: target.lead.binding.clone(),
                 landed_provider_account_id,
+                previous_landed_provider_account_id: None,
+                hand_over_brief_bytes: Some(SafeInt::from_usize(brief.text.len())),
             });
         if !self
-            .commit_settlement(row.session_id, row.agent_id, &switch_id, &changed, None)
+            .commit_settlement(
+                row.session_id,
+                row.agent_id,
+                &switch_id,
+                &changed,
+                store_hand_over_brief(&row.session_id, &switch_id, &brief.text),
+            )
             .await?
         {
             return Ok(SwitchSettlement::Abandoned);

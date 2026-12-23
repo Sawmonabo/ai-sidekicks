@@ -514,7 +514,12 @@ impl ClaudeSessionTask {
                 Box::pin(self.take_route(settled)).await;
             }
             ClaudeRequestRoute::CheckPeerSend { request_id, to } => {
-                let daemon_inbox = services.inboxes.daemon_inbox_address();
+                let daemon_inbox = services.inboxes.daemon_inbox_in(
+                    live.spawn_bound_legs
+                        .guest
+                        .as_ref()
+                        .map(|guest| &guest.place),
+                );
                 let registry_folders = async {
                     let accounts = services.provider_account_registry.require_port()?;
                     let folders = read_claude_registry_folders(

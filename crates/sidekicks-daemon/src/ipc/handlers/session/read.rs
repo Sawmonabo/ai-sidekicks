@@ -166,7 +166,8 @@ mod tests {
     #[tokio::test]
     async fn a_read_carries_the_place_and_the_draft_last_saved_and_an_empty_one_once_cleared() {
         let database = TestDatabase::new(schema_parts());
-        let (registry, session_id) = registry_over_one_session(&database).await;
+        let (registry, session_id) =
+            registry_over_one_session(&database, Some(session_inbox_addresser())).await;
         let read_params = json!({ "sessionId": session_id });
 
         // A saved file reads back from its stored extras, and a cleared draft reads empty.
@@ -201,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn a_save_over_a_newer_draft_is_refused_and_changes_nothing() {
         let database = TestDatabase::new(schema_parts());
-        let (registry, session_id) = registry_over_one_session(&database).await;
+        let (registry, session_id) = registry_over_one_session(&database, None).await;
         let newer = json!({ "text": "Saved on the other device", "extras": {} });
         for (expected_revision, draft) in [
             (0, json!({ "text": "First", "extras": {} })),
@@ -227,6 +228,7 @@ mod tests {
         .await;
         assert_eq!(read["session"]["heldDraft"]["draft"], newer);
         assert_eq!(read["session"]["heldDraft"]["revision"], 2);
+        assert_eq!(read["session"]["addresses"], json!([]));
     }
 
     impl StagedAttachments for NoStagedAttachments {
@@ -252,7 +254,10 @@ mod tests {
 
     /// `session.draft.update` and `session.read` over one session in `database` that runs in a
     /// distribution the start did not list.
-    async fn registry_over_one_session(database: &TestDatabase) -> (MethodRegistry, SessionId) {
+    async fn registry_over_one_session(
+        database: &TestDatabase,
+        addresser: Option<Arc<dyn SessionInboxAddresser>>,
+    ) -> (MethodRegistry, SessionId) {
         let log = open_log(database, None).await;
         let session_id = test_session_id();
         insert_session_row(
@@ -287,7 +292,7 @@ mod tests {
                     PathRules::Windows,
                     vec![Some(Place::Windows(WindowsPlace::Value))],
                     true,
-                    session_inbox_addresser(),
+                    addresser,
                 )
                 .expect("the places fit the computer"),
             ),

@@ -417,6 +417,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "actor": "device-1",
         "from": claude,
         "to": codex,
+        "source": "selection",
         "landedProviderAccountId": "account-1",
     })));
     samples.add(read::<AgentProviderBindingChangeFailedPayload>(json!({

@@ -179,19 +179,19 @@ pub struct SessionRecord {
     /// administrator's, let it write, as its provider last reported them; empty where none does or
     /// none was reported yet.
     pub added_folders: Vec<SessionAddedFolder>,
-    /// The addresses another session writes to when it messages this one: an inbox the daemon
-    /// holds for it in each place where a provider that messages other sessions is installed, the
-    /// session's own place first, each stable for its whole life.
+    /// The inboxes other sessions can write to, empty when no registered driver offers one.
     #[garde(dive)]
-    pub addresses: UniqueList<SessionAddress, 1, { usize::MAX }>,
+    pub addresses: SessionAddresses,
     /// Its tags as first written, in the order of their case fold.
     #[garde(dive, custom(fits_one_page))]
     #[schemars(extend("maxJsonBytes" = PAGE_MAX_BYTES))]
     pub tags: TagList,
 }
 
-/// One inbox the daemon holds for a session, in one place. A computer without a WSL 2
-/// distribution holds one, which names no place.
+/// The session's stable inbox addresses, one per place with its own place first.
+pub type SessionAddresses = UniqueList<SessionAddress, 0, { usize::MAX }>;
+
+/// One inbox the daemon holds for a session. Its place is omitted without a WSL 2 distribution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionAddress {

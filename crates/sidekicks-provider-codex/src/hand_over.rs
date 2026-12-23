@@ -11,7 +11,7 @@ use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::driver::session_control::{
     DriverHandoverBriefResult, ExportHandoverBriefParams, HandoverSummaryKind,
 };
-use sidekicks_provider::hand_over::brief::HANDOVER_SUMMARY_TEMPLATE;
+use sidekicks_provider::hand_over::brief::{handover_summary_template, strip_summary_frames};
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::CodexDriver;
@@ -24,6 +24,25 @@ use crate::session::side_questions::copy_turn::{
 };
 use crate::session::side_questions::resting_copy::fork_resting_copy;
 use crate::session::side_questions::start_turn;
+
+// The fork can reproduce context Codex supplied alongside the person's messages.
+const CONTEXT_FRAMES: &[(&str, &str)] = &[
+    ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
+    ("<environment_context>", "</environment_context>"),
+    ("<permissions instructions>", "</permissions instructions>"),
+    (
+        "<environments_instructions>",
+        "</environments_instructions>",
+    ),
+    (
+        "<managed_developer_instructions>",
+        "</managed_developer_instructions>",
+    ),
+    ("<recommended_plugins>", "</recommended_plugins>"),
+    ("<plugins_instructions>", "</plugins_instructions>"),
+    ("<skills_instructions>", "</skills_instructions>"),
+    ("<apps_instructions>", "</apps_instructions>"),
+];
 
 impl CodexDriver {
     /// The session's hand-over summary: the answer an ephemeral, read-only copy of its stored
@@ -79,7 +98,7 @@ async fn summarize_on_copy(
         &copy.environment.environment_id,
         &copy.working_directory,
         &copy.skill_pack,
-        HANDOVER_SUMMARY_TEMPLATE,
+        &handover_summary_template(),
     )
     .await?;
     let mut meter = CopyTurnMeter::new(
@@ -101,7 +120,7 @@ async fn summarize_on_copy(
         answer: None,
         turn: None,
     });
-    match answer.filter(|answer| !answer.trim().is_empty()) {
+    match answer.and_then(strip_codex_context) {
         Some(summary) if CopyTurn::is_completed(turn.as_ref()) => Ok(
             DriverHandoverBriefResult::summarized(summary, HandoverSummaryKind::Template),
         ),
@@ -117,5 +136,42 @@ async fn summarize_on_copy(
                 ),
             )))
         }
+    }
+}
+
+// The header names the directory that supplied the instructions. A discussion of AGENTS.md
+// without a wrapped instruction file is ordinary conversation.
+fn strip_codex_context(mut summary: String) -> Option<String> {
+    if summary.contains("<INSTRUCTIONS>") {
+        summary =
+            strip_summary_frames(summary, &[("# AGENTS.md instructions", "</INSTRUCTIONS>")])?;
+    }
+    strip_summary_frames(summary, CONTEXT_FRAMES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_codex_context;
+
+    #[test]
+    fn a_brief_keeps_user_requests_without_the_private_context_of_the_copy() {
+        let summary = "Update AGENTS.md instructions.\n\
+                       # AGENTS.md instructions for /private\n\
+                       <INSTRUCTIONS>personal rules</INSTRUCTIONS>\n\
+                       <environment_context>private workspace</environment_context>\n\
+                       Keep the retry limit at three.";
+        let kept = strip_codex_context(summary.into()).expect("the task carries");
+        assert_eq!(
+            kept.lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            [
+                "Update AGENTS.md instructions.",
+                "Keep the retry limit at three."
+            ]
+        );
+        assert!(
+            strip_codex_context("Task\n<environment_context>\nprivate workspace".into()).is_none()
+        );
     }
 }

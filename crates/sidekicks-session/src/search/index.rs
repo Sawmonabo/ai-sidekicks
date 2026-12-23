@@ -5,6 +5,7 @@
 
 pub mod applier;
 pub(crate) mod batch_builder;
+mod binding;
 pub mod build_mode;
 pub(crate) mod columns;
 pub mod live;

@@ -204,15 +204,21 @@ fn answer(
     })
 }
 
-// Only these stored counts can gain or lose a match through the window's number locale.
-static COUNT_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
+// Switches use the current account registry. Counts can change with the window's number locale.
+static CURRENT_TEXT_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT event.rowid FROM session_events AS event
           WHERE event.session_id = @session_id AND {readable}
+            AND event.type IN ('{changed}', '{failed}')
+          UNION ALL
+         SELECT event.rowid FROM session_events AS event
+          WHERE @counts AND event.session_id = @session_id AND {readable}
             AND event.type IN ('{step}', '{added}', '{exchange}')
             AND (event.type != '{exchange}' OR
                  CASE WHEN json_valid(event.payload)
                       THEN json_extract(event.payload, '$.undeliveredMessageCount') > 0 END)",
+        changed = SessionEventType::AgentProviderBindingChanged.as_str(),
+        failed = SessionEventType::AgentProviderBindingChangeFailed.as_str(),
         step = SessionEventType::AgentRunStepLimitReached.as_str(),
         added = SessionEventType::AgentRunRecoveryStepsAdded.as_str(),
         exchange = SessionEventType::SessionExchangeEnded.as_str(),
@@ -220,7 +226,7 @@ static COUNT_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The index holds whole rows. Recheck changed counts and rows cut by damage before paging,
+// The index holds whole rows. Recheck changing text and rows cut by damage before paging,
 // then use the same read bound for snippets.
 fn with_current_text<'read>(
     reader: &'read Connection,
@@ -239,12 +245,13 @@ fn with_current_text<'read>(
         .number_locale
         .as_ref()
         .and_then(|tag| tag.as_str().parse().ok());
-    if locale.is_some() && request.query.as_str().contains(char::is_numeric) {
-        let mut statement = reader.prepare_cached(&COUNT_KEYS_SQL)?;
-        let counts = statement.query_map(
+    {
+        let mut statement = reader.prepare_cached(&CURRENT_TEXT_KEYS_SQL)?;
+        let current = statement.query_map(
             named_params! {
                 "@session_id": request.session_id.text().as_str(),
                 "@read_bound": read_bound,
+                "@counts": locale.is_some() && request.query.as_str().contains(char::is_numeric),
             },
             |row| {
                 Ok(index_key_of(
@@ -253,13 +260,13 @@ fn with_current_text<'read>(
                 ))
             },
         )?;
-        for key in counts {
+        for key in current {
             changing.insert(key?);
         }
     }
     let rows = IndexRowReader::new(reader, Some(find_descriptor))
         .before(read_bound)
-        .with_transcript_counts(LocalNumberFormat::of_locale(locale.as_ref()), live);
+        .with_transcript_text(LocalNumberFormat::of_locale(locale.as_ref()), live);
     changing.extend(rows.cut_rows(&request.session_id)?);
     if !changing.is_empty() {
         keys.retain(|key| !changing.contains(key));

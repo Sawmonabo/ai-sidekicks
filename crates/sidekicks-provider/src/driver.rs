@@ -121,6 +121,8 @@ const VERSION_TOKEN_MAX_LEN: usize = 256;
     reason = "each flag is one fact the driver declares about itself"
 )]
 pub struct ProviderDescriptor {
+    /// Serves a driver's own session inboxes in the distribution that owns their sockets.
+    pub guest_inboxes: Option<crate::wsl::GuestInboxes>,
     /// Serves the provider's local calibration endpoint for one measurement inside a distribution.
     pub guest_calibration: Option<crate::wsl::GuestCalibration>,
     /// Expires a provider's local diagnostic database on the distribution's disk.

@@ -84,6 +84,22 @@ const ADVISOR_LINE: &str = concat!(
 /// The words of the advisor choice's none.
 const NO_ADVISOR_LABEL: &str = "No advisor";
 
+/// These choices come from the signed-in account. Keep the settings visible before sign-in.
+pub(crate) fn compose_claude_sign_in_rows() -> Vec<ProviderRow> {
+    vec![
+        compose_status_row(
+            CLAUDE_OUTPUT_STYLE_ROW_ID,
+            "Output style",
+            "Sign in to Claude Code under Register an account to choose an output style.",
+        ),
+        compose_status_row(
+            CLAUDE_ADVISOR_ROW_ID,
+            "Advisor",
+            "Sign in to Claude Code under Register an account to choose an advisor.",
+        ),
+    ]
+}
+
 /// The installed build's choices with the app's picks in `app_values`, else Claude Code's
 /// merged values. An unreadable build leaves a status on each row.
 pub(crate) fn compose_claude_rows(
@@ -93,7 +109,9 @@ pub(crate) fn compose_claude_rows(
     let offers = match offers {
         Ok(offers) => offers,
         Err(unread) => {
-            let line = format!("Claude Code's choices could not be read: {unread}");
+            let line = format!(
+                "Couldn't read Claude Code's choices · {unread} · Check the command again to retry."
+            );
             return vec![
                 compose_status_row(CLAUDE_OUTPUT_STYLE_ROW_ID, "Output style", &line),
                 compose_status_row(CLAUDE_ADVISOR_ROW_ID, "Advisor", &line),

@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionAddress;
-use sidekicks_contracts::wire::list::UniqueList;
+use sidekicks_contracts::session::methods::{SessionAddress, SessionAddresses};
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
 
@@ -30,19 +29,18 @@ pub struct SessionInboxAddresses {
     installed_places: Vec<Option<Place>>,
     /// Whether the computer has a WSL 2 distribution, whether or not a provider is installed there.
     has_wsl_distribution: bool,
-    /// Answers the address in each place.
-    addresser: Arc<dyn SessionInboxAddresser>,
+    /// Absent when no registered driver uses inboxes.
+    addresser: Option<Arc<dyn SessionInboxAddresser>>,
 }
 
 impl SessionInboxAddresses {
-    /// The composer for a computer whose own system follows `native_rules`, with a messaging
-    /// provider installed in `installed_places` and addresses answered by `addresser`. Refuses a
-    /// place the computer's own system cannot hold: `None` on Windows, any place elsewhere.
+    /// Composes addresses in the places served by the driver. Refuses an unnamed place on
+    /// Windows or a named place elsewhere.
     pub fn new(
         native_rules: PathRules,
         installed_places: Vec<Option<Place>>,
         has_wsl_distribution: bool,
-        addresser: Arc<dyn SessionInboxAddresser>,
+        addresser: Option<Arc<dyn SessionInboxAddresser>>,
     ) -> Result<Self, ForeignPlaceError> {
         let is_windows = native_rules == PathRules::Windows;
         if let Some(place) = installed_places
@@ -62,28 +60,37 @@ impl SessionInboxAddresses {
         })
     }
 
-    /// `session_id`'s inbox addresses: its own place's first (the computer's own system where
-    /// `own_place` is `None`), then each other installed place's once. The own place's entry is
-    /// always built, so the list is never empty; on a computer without a WSL 2 distribution it is
-    /// that one entry, naming no place.
+    /// Lists the session's own place first and each other place once. A daemon without an
+    /// inbox driver has no addresses to publish.
     pub fn addresses_of(
         &self,
         session_id: &SessionId,
         own_place: Option<&Place>,
-    ) -> UniqueList<SessionAddress, 1, { usize::MAX }> {
-        let own_place = own_place.or(self.own_system.as_ref());
-        let address_in = |place: Option<&Place>| SessionAddress {
-            address: self.addresser.session_inbox_address(session_id, place),
-            place: place.cloned().filter(|_| self.has_wsl_distribution),
-        };
-        let mut addresses = vec![address_in(own_place)];
-        if self.has_wsl_distribution {
-            for place in &self.installed_places {
-                if place.as_ref() != own_place {
-                    addresses.push(address_in(place.as_ref()));
+    ) -> SessionAddresses {
+        let mut addresses = Vec::new();
+        if let Some(addresser) = &self.addresser {
+            let own_place = own_place.or(self.own_system.as_ref());
+            let distributions = addresser.distribution_inboxes(session_id);
+            let name_places = self.has_wsl_distribution
+                || matches!(own_place, Some(Place::Wsl(_)))
+                || !distributions.is_empty();
+            let address_in = |place: Option<&Place>| SessionAddress {
+                address: addresser.session_inbox_address(session_id, place),
+                place: place.cloned().filter(|_| name_places),
+            };
+            addresses.push(address_in(own_place));
+            if name_places {
+                for place in self.installed_places.iter().cloned().chain(
+                    distributions
+                        .into_iter()
+                        .map(|place| Some(Place::Wsl(place))),
+                ) {
+                    if !addresses.iter().any(|address| address.place == place) {
+                        addresses.push(address_in(place.as_ref()));
+                    }
                 }
             }
         }
-        UniqueList::new(addresses).expect("each place is listed once")
+        SessionAddresses::new(addresses).expect("the address list accepts any length")
     }
 }

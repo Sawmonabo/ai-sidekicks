@@ -4,22 +4,27 @@
 //! frames it covers, so a long body read part by part is decoded once. A reply that may be drawn
 //! as markdown is cut over its whole text: an ended one is cut once, a frame at a time, and its cut
 //! kept, so every part reads only its frames, and one still taking pieces is read whole for each
-//! part. Each part carries the block starts that fall in it.
+//! part. Each part carries the block starts that fall in it. Hand-over briefs live outside the
+//! event log and open through their settled switch's row.
 
 use std::ops::ControlFlow;
 
 use rusqlite::Connection;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::{
     BodyBlockCut, BodyReadOffsetRefused, BodyWindow, TranscriptBodyReadResponse,
     stored_body_content_of,
 };
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::events::session::read::SessionEventReads;
-use sidekicks_store::transcript::rejoin::{RowReads, joined_body_of};
+use sidekicks_store::transcript::rejoin::RowReads;
 
+use crate::agents::hand_over::read_hand_over_brief_page;
 use crate::transcript::block_cut::{
     BlockCutError, BlockParse, EndedBodyCut, ProseBody, body_block_starts, prose_body_of,
 };
@@ -34,6 +39,9 @@ pub enum BodyReadError {
     /// The session is not one this daemon holds, or a read of its log failed.
     #[error(transparent)]
     Read(#[from] TranscriptReadError),
+    /// The stored event does not identify its body as its type requires.
+    #[error(transparent)]
+    Event(#[from] SessionEventReadError),
     /// The offset is inside a character or past the body's end.
     #[error(transparent)]
     Offset(#[from] BodyReadOffsetRefused),
@@ -50,6 +58,7 @@ impl From<BodyReadError> for HandlerError {
     fn from(error: BodyReadError) -> Self {
         match error {
             BodyReadError::Read(error) => error.into(),
+            BodyReadError::Event(error) => Self::Internal(Box::new(error)),
             BodyReadError::Offset(refused) => refused.into(),
         }
     }
@@ -115,6 +124,25 @@ where
     {
         return Ok(None);
     }
+    if event.event_type.0.as_str() == SessionEventType::AgentProviderBindingChanged.as_str()
+        && let SessionEvent::AgentProviderBindingChanged(changed) =
+            SessionEvent::from_envelope(&event)?
+        && let Some(length) = changed.hand_over_brief_bytes
+    {
+        let page = read_hand_over_brief_page(reader, session_id, &changed.switch_id, offset)
+            .map_err(TranscriptReadError::from)?;
+        let window = page.as_ref().map(|(start, text)| BodyWindow {
+            text,
+            start: *start,
+            body_length: usize::try_from(length.get()).expect("a brief's length fits memory"),
+        });
+        return Ok(Some(stored_body_content_of(
+            Some(length),
+            window,
+            offset,
+            BodyBlockCut::NotCut,
+        )?));
+    }
     let head = head.expect("a session holding a readable row has a head");
     let payload = &event.payload;
     let prose = prose_body_of(event.event_type.0.as_str(), payload);
@@ -124,24 +152,25 @@ where
         .map_err(TranscriptReadError::from)?
         .remove(&sequence)
         .unwrap_or_default();
+    if members.is_empty() {
+        return Ok(Some(stored_body_content_of(
+            None,
+            None,
+            offset,
+            BodyBlockCut::NotCut,
+        )?));
+    }
+    let last_piece = members.last().map(|member| member.sequence);
     let piece_bounds: Vec<(i64, usize)> = members
-        .iter()
+        .into_iter()
         .map(|member| {
             let length =
                 usize::try_from(member.content_length).expect("a piece's length fits memory");
             (member.sequence, length)
         })
         .collect();
-    let last_piece = members.last().map(|member| member.sequence);
-    let Some(joined) = joined_body_of(members) else {
-        return Ok(Some(stored_body_content_of(
-            Some(payload),
-            None,
-            offset,
-            BodyBlockCut::NotCut,
-        )?));
-    };
     let body_length: usize = piece_bounds.iter().map(|(_, length)| length).sum();
+    let content_length = Some(SafeInt::from_usize(body_length));
     let cut_key = BlockCutKey {
         session_id: *session_id,
         sequence,
@@ -177,7 +206,7 @@ where
                 BodyBlockCut::NotCut
             };
             stored_body_content_of(
-                Some(&joined.facts()),
+                content_length,
                 Some(BodyWindow::whole(&whole)),
                 offset,
                 block_cut,
@@ -196,7 +225,7 @@ where
             };
             let (text, window_start) = read_part_window(&rows_of, &piece_bounds, offset)?;
             stored_body_content_of(
-                Some(&joined.facts()),
+                content_length,
                 Some(BodyWindow {
                     text: &text,
                     start: window_start.unwrap_or(body_length),

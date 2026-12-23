@@ -3,7 +3,6 @@
 //! asked of it, and either installed as the session's live process or ended with its registry
 //! undone.
 
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -22,6 +21,7 @@ use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
 use crate::delivery::mcp_tasks::restore::ClaudeKeptCallsSource;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::goals::file::{ClaudeGoalFile, ClaudeGoalFork, ClaudeProcessGoal};
+use crate::inbox::distribution::ProcessSocket;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::session::arrivals::task::ClaudeSessionTask;
 use crate::session::arrivals::{
@@ -204,7 +204,16 @@ impl ClaudeSessionEstablishment {
                 return Err(ClaudeEstablishmentError::ToolServerSecret(error));
             }
         };
-        let messaging_socket = self.task_services.inboxes.mint_process_socket(session_id);
+        let messaging_socket = self
+            .task_services
+            .inboxes
+            .mint_process_socket(
+                session_id,
+                legs.guest
+                    .as_ref()
+                    .map(|guest| (&sources.spawner, &guest.place)),
+            )
+            .await;
         let is_new_conversation = matches!(&conversation, ClaudeConversationStart::New { .. });
         let started = self
             .starts
@@ -272,7 +281,7 @@ impl ClaudeSessionEstablishment {
                     &started,
                     session_id,
                     callback_tools,
-                    messaging_socket.as_deref(),
+                    messaging_socket.as_ref(),
                 )
                 .await;
                 return Err(error);
@@ -290,7 +299,7 @@ impl ClaudeSessionEstablishment {
                 &started,
                 session_id,
                 callback_tools,
-                messaging_socket.as_deref(),
+                messaging_socket.as_ref(),
             )
             .await;
             return Err(ClaudeEstablishmentError::AdvisorRecord(error));
@@ -372,7 +381,16 @@ impl ClaudeSessionEstablishment {
         // Bound while the claim holds the slot, so a close waits for it and releases the inbox
         // after, and a message meanwhile waits for the process, never waking a closed session.
         if sources.agent.is_none() {
-            self.task_services.inboxes.bind(session_id).await;
+            self.task_services
+                .inboxes
+                .bind(
+                    session_id,
+                    live.spawn_bound_legs
+                        .guest
+                        .as_ref()
+                        .map(|guest| &guest.place),
+                )
+                .await;
         }
         // Taken before the session goes live and kept through the start's report, so a
         // permissions send made once it is live reports its newer reading after this one.
@@ -464,7 +482,7 @@ impl ClaudeSessionEstablishment {
         started: &ClaudeStartedSession,
         session_id: SessionId,
         callback_tools: ClaudeCallbackBinding,
-        messaging_socket: Option<&Path>,
+        messaging_socket: Option<&ProcessSocket>,
     ) {
         started.channel.terminate().await;
         self.sources

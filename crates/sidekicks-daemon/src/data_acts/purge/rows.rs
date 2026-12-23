@@ -327,6 +327,7 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     "DELETE FROM checkpoint_volume_folders WHERE session_id = @sessionId",
     "DELETE FROM agent_tree_nodes WHERE session_id = @sessionId",
     "DELETE FROM agent_bridge_handles WHERE session_id = @sessionId",
+    "DELETE FROM agent_hand_over_briefs WHERE session_id = @sessionId",
     "DELETE FROM agents WHERE session_id = @sessionId",
     "DELETE FROM session_voice_calls WHERE session_id = @sessionId",
     "DELETE FROM session_budgets WHERE session_id = @sessionId",

@@ -4,15 +4,21 @@
 //! folders whose name is shaped like its own, or to a pipe named `cc-msg-<32 hex>`. The driver
 //! answers them over the places the daemon's start registers.
 
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::create_missing_private_folders;
 use sidekicks_provider::driver::ports::SessionPlace;
 use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_workspace::wsl::native_place;
+
+use super::distribution::DistributionInboxes;
 
 /// The variable Claude Code puts its socket folder under when it is set and not empty.
 const RUNTIME_FOLDER_VARIABLE: &str = "XDG_RUNTIME_DIR";
@@ -32,6 +38,9 @@ const PRIVATE_TEMPORARY_SOCKET_FOLDER: &str = "/private/tmp/cc-socks";
 
 /// The named-pipe namespace and the name prefix Claude Code accepts a sender pipe under.
 const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\cc-msg-";
+
+/// Bytes written as hex after a pipe name's prefix.
+const PIPE_NAME_BYTES: usize = 16;
 
 /// What a session inbox's name is derived from, before the session id.
 const SESSION_INBOX_PURPOSE: &str = "session-inbox:";
@@ -54,20 +63,31 @@ const SOCKET_SUFFIX: &str = ".sock";
 /// Claude Code's inbox addresses use its socket folder for POSIX places and pipes on Windows.
 pub(crate) struct ClaudeRegisteredPlacesAddresser {
     places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
+    /// The running distributions that have bound session inboxes.
+    pub(crate) distributions: Option<Arc<DistributionInboxes>>,
 }
 
 impl ClaudeRegisteredPlacesAddresser {
     /// Each address uses the current login environment for the registered place.
-    pub(crate) fn new(places: Arc<PortRegistration<Arc<[SessionPlace]>>>) -> Self {
-        Self { places }
+    pub(crate) fn new(
+        places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
+        distributions: Option<Arc<DistributionInboxes>>,
+    ) -> Self {
+        Self {
+            places,
+            distributions,
+        }
     }
 
-    fn address_in(&self, place: Option<&Place>, digest: &[u8]) -> FilesystemPath {
+    fn address_in(&self, place: Option<&Place>, session: Option<&SessionId>) -> FilesystemPath {
+        if let Some(Place::Wsl(place)) = place
+            && let Some(distributions) = &self.distributions
+            && let Some(address) = distributions.address(place, session)
+        {
+            return address;
+        }
         let address = match place {
-            Some(Place::Windows(_)) => format!(
-                "{WINDOWS_PIPE_PREFIX}{}",
-                base16ct::lower::encode_string(&digest[..16])
-            ),
+            Some(Place::Windows(_)) => pipe_name(&address_digest(session, place)),
             None | Some(Place::Wsl(_)) => {
                 let folder = self
                     .places
@@ -79,7 +99,7 @@ impl ClaudeRegisteredPlacesAddresser {
                             .map(|id| socket_folder(&listed.login_shell.snapshot(), id))
                     })
                     .unwrap_or_else(|| DEFAULT_SOCKET_FOLDER.to_owned());
-                format!("{folder}/{}", socket_name(digest))
+                format!("{folder}/{}", socket_name(session, place))
             }
         };
         FilesystemPath::new(address).expect("an inbox address is short and holds no NUL")
@@ -87,32 +107,67 @@ impl ClaudeRegisteredPlacesAddresser {
 }
 
 impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
+    fn distribution_inboxes(&self, session_id: &SessionId) -> Vec<WslPlace> {
+        self.distributions
+            .as_ref()
+            .map_or_else(Vec::new, |distributions| distributions.places(session_id))
+    }
+
     fn session_inbox_address(
         &self,
         session_id: &SessionId,
         place: Option<&Place>,
     ) -> FilesystemPath {
-        let digest = Sha256::digest(format!(
-            "{SESSION_INBOX_PURPOSE}{}",
-            session_id.text().as_str()
-        ));
-        self.address_in(place, &digest)
+        self.address_in(place, Some(session_id))
     }
 
-    // The place is keyed by its wire form, so no distribution's name reads as another place.
     fn daemon_inbox_address(&self, place: Option<&Place>) -> FilesystemPath {
-        let place_key = serde_json::to_string(&place).expect("a place serializes");
-        let digest = Sha256::digest(format!("{DAEMON_INBOX_PURPOSE}{place_key}"));
-        self.address_in(place, &digest)
+        self.address_in(place, None)
     }
 }
 
-/// A fresh `<16 lowercase hex>.sock` name from the system's random source, for one process's own
-/// socket beside the session's inbox. Fails when the source cannot be read.
-pub(crate) fn fresh_socket_name() -> Result<String, getrandom::Error> {
-    let mut seed = [0_u8; 9];
-    getrandom::fill(&mut seed)?;
-    Ok(socket_name(&seed))
+fn address_digest(session: Option<&SessionId>, place: Option<&Place>) -> [u8; 32] {
+    let purpose = match session {
+        Some(id) => format!("{SESSION_INBOX_PURPOSE}{}", id.text().as_str()),
+        None => {
+            let key = serde_json::to_string(&place).expect("a place serializes");
+            format!("{DAEMON_INBOX_PURPOSE}{key}")
+        }
+    };
+    Sha256::digest(purpose).into()
+}
+
+/// The stable filename for this session, or for the daemon in the given place.
+pub(super) fn socket_name(session: Option<&SessionId>, place: Option<&Place>) -> String {
+    name_from_bytes(&address_digest(session, place))
+}
+
+/// Mints a process inbox beside the session's or in the local pipe namespace. Fails if the
+/// random source or the socket folder is unavailable.
+pub(super) fn fresh_process_socket(folder: &Path) -> io::Result<PathBuf> {
+    let mut seed = [0_u8; PIPE_NAME_BYTES];
+    getrandom::fill(&mut seed).map_err(io::Error::other)?;
+    if matches!(native_place(), Some(Place::Windows(_))) {
+        return Ok(PathBuf::from(pipe_name(&seed)));
+    }
+    create_missing_private_folders(folder)?;
+    Ok(folder.join(name_from_bytes(&seed)))
+}
+
+fn pipe_name(digest: &[u8]) -> String {
+    format!(
+        "{WINDOWS_PIPE_PREFIX}{}",
+        base16ct::lower::encode_string(&digest[..PIPE_NAME_BYTES])
+    )
+}
+
+/// A peer can receive replies on a Claude Code inbox, never on an unrelated local pipe.
+pub(super) fn is_inbox_pipe(pipe: &Path) -> bool {
+    pipe.to_str()
+        .and_then(|path| path.strip_prefix(WINDOWS_PIPE_PREFIX))
+        .is_some_and(|name| {
+            name.len() == 2 * PIPE_NAME_BYTES && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// Whether `name` is shaped as the daemon names an inbox or a process's socket: a letter `a`–`f`,
@@ -127,7 +182,7 @@ pub(crate) fn is_inbox_socket_name(name: &str) -> bool {
 
 /// `<16 lowercase hex>.sock` from `digest`: a letter `a`–`f` from its first byte, then the hex of
 /// the next eight bytes less its last digit.
-fn socket_name(digest: &[u8]) -> String {
+fn name_from_bytes(digest: &[u8]) -> String {
     let first = NAME_FIRST_LETTERS[usize::from(digest[0]) % NAME_FIRST_LETTERS.len()];
     let mut rest = base16ct::lower::encode_string(&digest[1..9]);
     rest.truncate(NAME_STEM_LENGTH - 1);
@@ -137,7 +192,7 @@ fn socket_name(digest: &[u8]) -> String {
 /// Claude Code's default socket folder in one place: its runtime folder (else `/tmp`) plus
 /// `/cc-socks`, kept only where Claude Code answers into it, else `/tmp/cc-socks-<user id>`. The
 /// folder is compared as text and never resolved through links, as Claude Code compares it.
-fn socket_folder(environment: &[(String, String)], user_id: u32) -> String {
+pub(super) fn socket_folder(environment: &[(String, String)], user_id: u32) -> String {
     let base = environment
         .iter()
         .find(|(name, value)| name == RUNTIME_FOLDER_VARIABLE && !value.is_empty())
@@ -147,15 +202,28 @@ fn socket_folder(environment: &[(String, String)], user_id: u32) -> String {
         trimmed => trimmed,
     };
     let candidate = format!("{base}/{SOCKET_FOLDER_NAME}");
-    let user_folder = format!("/run/user/{user_id}/{SOCKET_FOLDER_NAME}");
-    if [
-        DEFAULT_SOCKET_FOLDER,
-        PRIVATE_TEMPORARY_SOCKET_FOLDER,
-        &user_folder,
-    ]
-    .contains(&candidate.as_str())
-    {
+    if is_socket_folder(&candidate, user_id) {
         return candidate;
     }
-    format!("{TEMPORARY_FOLDER}/{SOCKET_FOLDER_NAME}-{user_id}")
+    format!("{DEFAULT_SOCKET_FOLDER}-{user_id}")
+}
+
+fn is_socket_folder(folder: &str, user: u32) -> bool {
+    folder == DEFAULT_SOCKET_FOLDER
+        || folder == PRIVATE_TEMPORARY_SOCKET_FOLDER
+        || folder == format!("/run/user/{user}/{SOCKET_FOLDER_NAME}")
+}
+
+/// A socket the distribution may open on behalf of a peer, within its own inbox folders.
+pub(super) fn is_peer_socket(path: &Path) -> bool {
+    let Some(user) = sidekicks_platforms::current_user_id() else {
+        return false;
+    };
+    let Some(folder) = path.parent().and_then(Path::to_str) else {
+        return false;
+    };
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(SOCKET_SUFFIX))
+        && (is_socket_folder(folder, user) || folder == format!("{DEFAULT_SOCKET_FOLDER}-{user}"))
 }

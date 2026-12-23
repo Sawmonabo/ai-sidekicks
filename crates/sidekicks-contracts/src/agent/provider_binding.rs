@@ -54,6 +54,18 @@ pub enum AgentBindingContinuity {
     Brief,
 }
 
+/// What changed the binding. A provider reroute already has its own turn notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentBindingChangeSource {
+    /// A selection made for this agent.
+    Selection,
+    /// The session followed a change of the provider's current account.
+    CurrentAccount,
+    /// The provider ran the turn on another model.
+    ModelReroute,
+}
+
 /// Why an accepted switch could not be applied; a switch refused before it was accepted is an
 /// error on the request instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -447,6 +459,8 @@ fn settled_switch_states_its_rules(
 pub struct AgentProviderBindingChangedPayload {
     /// The switch.
     pub switch_id: SwitchId,
+    /// What caused the change.
+    pub source: AgentBindingChangeSource,
     /// What was lost.
     pub declared_losses: Vec<DeclaredLossKind>,
     /// How the conversation crossed.
@@ -464,6 +478,22 @@ pub struct AgentProviderBindingChangedPayload {
     pub to: AgentProviderBinding,
     /// The account the switch landed on.
     pub landed_provider_account_id: ProviderAccountId,
+    /// The account the conversation left, when known on a current-account move.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderAccountId")]
+    pub previous_landed_provider_account_id: Option<ProviderAccountId>,
+    /// The size in bytes of the brief available through the transcript body reader.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub hand_over_brief_bytes: Option<SafeInt<0>>,
 }
 
 /// The payload of [`AGENT_PROVIDER_BINDING_CHANGE_FAILED_EVENT`]: an accepted switch that could
@@ -509,6 +539,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           asker: the switch, its disposition and its two settlement events.",
     definitions: &[
         Definition::read::<AgentBindingContinuity>(),
+        Definition::read::<AgentBindingChangeSource>(),
         Definition::read::<AgentBindingSwitchFailureReason>(),
         Definition::read::<AgentBindingSwitchAccountState>(),
         Definition::read::<AgentBindingSwitchBoundary>(),

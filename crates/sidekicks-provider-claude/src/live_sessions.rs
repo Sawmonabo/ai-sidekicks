@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Deserialize;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{LocalSocketAddress, PathRules, local_socket_address};
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::resolver::credential_home_folders;
@@ -233,12 +233,16 @@ pub(crate) async fn names_socket(address: &str, socket: &str) -> bool {
     matches!((wanted, held), (Ok(Some(wanted)), Ok(Some(held))) if wanted == held)
 }
 
-// `socket` with its folder's links resolved, each folder once through `resolved_folders`; `None`
-// for a path with no folder or no file name.
+// Compare pipes by name and socket files by their containing folder, resolving each folder once.
 async fn resolve_socket(
     socket: &Path,
     resolved_folders: &mut HashMap<PathBuf, PathBuf>,
 ) -> io::Result<Option<PathBuf>> {
+    let socket = match local_socket_address(socket) {
+        Some(LocalSocketAddress::NamedPipe(pipe)) => return Ok(Some(pipe)),
+        Some(LocalSocketAddress::File(path)) => path,
+        None => return Ok(None),
+    };
     let (Some(folder), Some(name)) = (socket.parent(), socket.file_name()) else {
         return Ok(None);
     };

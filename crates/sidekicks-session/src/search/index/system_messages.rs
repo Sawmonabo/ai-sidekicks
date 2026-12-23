@@ -31,16 +31,6 @@ pub(super) fn message_text(
             words::FORKED_FROM_LABEL,
             event["parent"]["title"].as_str()?
         ),
-        SessionEventType::AgentProviderBindingChanged => words::PROVIDER_SWITCH_LABEL.into(),
-        SessionEventType::AgentProviderBindingChangeFailed => {
-            let provider = event["attempted"]["providerName"]
-                .as_str()
-                .or_else(|| event["from"]["providerName"].as_str())?;
-            let name = find_descriptor
-                .and_then(|find| find(provider))
-                .map_or(provider, |entry| entry.name);
-            format!("Switch to {name} failed")
-        }
         SessionEventType::SessionContextCompacted => {
             with_detail(words::COMPACTION_LABEL, text("summary"))
         }

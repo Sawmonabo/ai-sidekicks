@@ -380,6 +380,8 @@ pub struct DriverPorts {
     pub session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
     /// The places the daemon runs sessions in, which each session's inbox address is composed for.
     pub session_places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
+    /// Fired after a provider installation reading changes in any place.
+    pub installation_changes: tokio::sync::watch::Sender<()>,
     /// The daemon's tool servers, reached in process.
     pub in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
     /// The daemon's tool servers, reached at an address.
@@ -503,6 +505,7 @@ impl DriverPorts {
             session_advisors: Arc::new(PortRegistration::new("session advisors")),
             session_rules: Arc::new(PortRegistration::new("session rules")),
             session_places: Arc::new(PortRegistration::new("session places")),
+            installation_changes: tokio::sync::watch::channel(()).0,
             in_process_tool_servers: Arc::new(PortRegistration::new("in-process tool servers")),
             private_mcp_servers: Arc::new(PortRegistration::new("private MCP servers")),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),

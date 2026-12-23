@@ -4,7 +4,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -36,6 +35,7 @@ use tokio::sync::SetOnce;
 use crate::DESCRIPTOR;
 use crate::compaction::bound::ClaudeCompaction;
 use crate::frame_routing::ClaudeThreadUsageTally;
+use crate::inbox::distribution::ProcessSocket;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, ClaudeCommandChoices};
 use crate::session::mcp_server_readings::ClaudeMcpServerReadings;
@@ -256,7 +256,7 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) served_bindings: Mutex<HashSet<RuntimeBindingId>>,
     /// The socket the process listens on, the path the daemon chose and passed it at its start;
     /// `None` where none could be made.
-    pub(crate) messaging_socket: Option<PathBuf>,
+    pub(crate) messaging_socket: Option<ProcessSocket>,
     /// The last reading of each MCP server the process reported, and whether its leg ended.
     pub(crate) mcp_server_readings: Mutex<ClaudeMcpServerReadings>,
     /// Set once a turn Claude Code started by itself was interrupted for want of a run, until that

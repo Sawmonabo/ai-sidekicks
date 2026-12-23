@@ -37,6 +37,7 @@ use super::{ForkError, SessionForks, refused};
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::agent_tree::store::mint_child_handle;
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
+use crate::agents::hand_over::copy_hand_over_brief;
 use crate::checkpoints::store::insert_checkpoint_statement;
 use crate::checkpoints::store::kept::list_checkpoints;
 use crate::queue_store::{QueueItemBody, QueueItemReader};
@@ -217,6 +218,15 @@ impl Prefix {
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
         let event = SessionEvent::from_payload(kind, &envelope.payload)?;
+        if let SessionEvent::AgentProviderBindingChanged(changed) = &event
+            && changed.hand_over_brief_bytes.is_some()
+        {
+            self.statements.push(copy_hand_over_brief(
+                &parent,
+                &self.session_id,
+                &changed.switch_id,
+            ));
+        }
         let current = SafeInt::from_usize(self.appends.len() + 1);
         self.sequences.insert(sequence, current);
         envelope.sequence = current;

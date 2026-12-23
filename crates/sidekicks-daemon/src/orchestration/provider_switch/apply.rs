@@ -4,8 +4,8 @@
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingContinuity, AgentBindingSwitchAccountState, AgentBindingSwitchDisposition,
-    AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
+    AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchAccountState,
+    AgentBindingSwitchDisposition, AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
     AgentProviderBindingChangeFailedPayload, AgentProviderBindingChangedPayload, InPlaceContinuity,
     SwitchId,
 };
@@ -138,6 +138,7 @@ impl ProviderSwitches {
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
                 switch_id: switch_id.clone(),
+                source: AgentBindingChangeSource::Selection,
                 declared_losses: Vec::new(),
                 continuity: AgentBindingContinuity::InPlace,
                 session_id: row.session_id,
@@ -146,6 +147,8 @@ impl ProviderSwitches {
                 from: row.binding.clone(),
                 to: to.clone(),
                 landed_provider_account_id: landed_provider_account_id.clone(),
+                previous_landed_provider_account_id: None,
+                hand_over_brief_bytes: None,
             });
         if !self
             .commit_settlement(row.session_id, agent_id, &switch_id, &changed, speed_patch)
@@ -247,7 +250,7 @@ impl ProviderSwitches {
         agent_id: AgentId,
         switch_id: &SwitchId,
         event: &SessionEvent,
-        patch: Option<WriteStatement>,
+        patch: impl IntoIterator<Item = WriteStatement>,
     ) -> Result<bool, ProviderSwitchError> {
         let mut transactional_prelude = vec![clear_pending_switch(&agent_id, switch_id)];
         transactional_prelude.extend(patch);
@@ -381,6 +384,8 @@ mod tests {
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
     use sidekicks_contracts::session::id::SessionId;
+    use sidekicks_contracts::transcript::content::TranscriptBodyReadResponse;
+    use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::wire::text::FreeFormText;
     use sidekicks_ipc::domain_error::DomainError;
     use sidekicks_provider::driver::capabilities::{
@@ -400,6 +405,7 @@ mod tests {
     use sidekicks_session::agents::projection::test_fixture::run_statements;
     use sidekicks_session::agents::projection::write_pending_switch;
     use sidekicks_session::run::agent::SessionLead;
+    use sidekicks_session::service::SessionService;
     use sidekicks_store::database::schema::session_directory::insert_session_row;
     use sidekicks_workspace::git::process::test_repository::make_test_repository;
 
@@ -700,11 +706,55 @@ mod tests {
                 logged_types(&reader, fixture.session_id),
                 ["agent.run.queued"]
             );
-            fixture
+            let settled = fixture
                 .switches
                 .finish_hand_over(&hand_over, action == Move::Delivered)
                 .await
-                .expect("the delivery settles the switch")
+                .expect("the delivery settles the switch");
+            let (id, payload, inline, stored): (String, String, bool, bool) = reader
+                .query_row(
+                    "SELECT id, payload, content_payload IS NOT NULL,
+                            EXISTS (SELECT 1 FROM agent_hand_over_briefs WHERE session_id = ?1)
+                       FROM session_events WHERE session_id = ?1 ORDER BY sequence DESC LIMIT 1",
+                    [fixture.session_id.text().as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("the switch has a terminal event");
+            assert!(!inline && !payload.contains("Preserve the changes."));
+            assert_eq!(stored, action == Move::Delivered);
+            let sessions = SessionService::new(
+                Arc::clone(&fixture.switches.pool),
+                Arc::clone(&fixture.switches.read_damaged_from_sequence),
+                Arc::new(|_| None),
+            );
+            let body = sessions
+                .read_row_body(fixture.session_id, id, 0)
+                .await
+                .expect("the transcript reads")
+                .expect("the switch has a row");
+            if action == Move::Delivered {
+                let TranscriptBodyReadResponse::Available {
+                    body,
+                    content_length,
+                    next_offset,
+                    ..
+                } = body
+                else {
+                    panic!("the delivered brief must open");
+                };
+                assert_eq!(body.as_str(), hand_over.brief.text);
+                assert_eq!(
+                    content_length,
+                    Some(SafeInt::from_usize(body.as_str().len()))
+                );
+                assert_eq!(next_offset, None);
+            } else {
+                assert!(matches!(
+                    body,
+                    TranscriptBodyReadResponse::Unavailable { .. }
+                ));
+            }
+            settled
         } else {
             settled
         };

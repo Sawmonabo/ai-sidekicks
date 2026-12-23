@@ -1,7 +1,7 @@
 //! A transcript row's body, and the reads for what a row does not carry: a row's large body or
 //! full output (`transcript.body.read`), and every file patch a tool call left out
-//! (`transcript.patch.list`). A body travels with its row unless it is large, when the row carries
-//! its size alone. Both reads answer with the stored text, or why there is none.
+//! (`transcript.patch.list`). Large bodies and hand-over briefs travel only on request.
+//! Both reads answer with the stored text, or why there is none.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -147,7 +147,7 @@ pub struct BodyWindow<'text> {
     pub body_length: usize,
 }
 
-/// The one row whose large body or full output a client opens. `rowId` is the row's `id`, the id
+/// The row whose large body, full output or hand-over brief a client opens. `rowId` is the id
 /// of the event the row renders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -256,7 +256,7 @@ impl<'text> BodyWindow<'text> {
 /// block starts of `block_cut` whose stored offset falls in it, charged against its page, or the
 /// cut's failure. Refuses an offset outside the window or inside a character.
 pub fn stored_body_content_of(
-    payload: Option<&Map<String, Value>>,
+    content_length: Option<SafeInt<0>>,
     window: Option<BodyWindow<'_>>,
     offset: u64,
     block_cut: BodyBlockCut<'_>,
@@ -305,7 +305,7 @@ pub fn stored_body_content_of(
             .expect("a part fits one page, so its code points do"),
         offset: SafeInt::from_usize(window.start + start),
         next_offset: (next < window.body_length).then(|| SafeInt::from_usize(next)),
-        content_length: echoed_content_length_of(payload),
+        content_length,
         block_starts,
         block_cut_failure,
     })
@@ -642,7 +642,7 @@ mod tests {
     use super::{
         BlockCutFailure, BodyBlockCut, BodyBlockStart, BodyReadOffsetRefused, BodyWindow,
         StoredRowBody, TranscriptBodyReadResponse, TranscriptPatchFile, TranscriptRowContent,
-        stored_body_content_of, transcript_row_content_of,
+        echoed_content_length_of, stored_body_content_of, transcript_row_content_of,
     };
     use crate::wire::integer::SafeInt;
 
@@ -679,7 +679,7 @@ mod tests {
                 .and_then(|stored| stored.body.as_deref());
             assert_eq!(
                 stored_body_content_of(
-                    payload,
+                    echoed_content_length_of(payload),
                     body.map(BodyWindow::whole),
                     0,
                     BodyBlockCut::NotCut

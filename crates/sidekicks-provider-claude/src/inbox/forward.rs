@@ -10,8 +10,12 @@ use std::sync::Mutex;
 
 use lru::LruCache;
 use serde_json::{Map, Value};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_platforms::{LocalSocketAddress, PathRules, Spawner, local_socket_address};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::mutex_lock::lock;
+
+use super::address::is_inbox_pipe;
 
 /// How many forwarded frames' senders are kept for their receipts; a frame older than that gets
 /// its receipt no more, as Claude Code's own sender gives up waiting long before.
@@ -29,10 +33,12 @@ const ANSWERED_FRAME_MEMBER: &str = "orig_msg_id";
 
 /// Where an answer to one forwarded frame goes: the frame's original sender, written to from the
 /// session's inbox it was sent to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct ClaudeReceiptRoute {
     /// The original sender's socket.
     pub(crate) sender_socket: PathBuf,
+    /// The sender's distribution. A reply must return through that same server.
+    pub(crate) guest: Option<(Spawner, WslPlace)>,
     /// The session inbox's address, the answer's sender.
     pub(crate) session_inbox: String,
 }
@@ -40,24 +46,27 @@ pub(crate) struct ClaudeReceiptRoute {
 /// The senders of the frames forwarded lately, by the frame's message id, which Claude Code's
 /// answers name.
 pub(crate) struct ClaudeInboxForwarding {
-    daemon_inbox: String,
     receipt_routes: Mutex<LruCache<String, ClaudeReceiptRoute>>,
 }
 
 impl ClaudeInboxForwarding {
-    /// The forwarding whose frames name `daemon_inbox`, the daemon's own inbox, as their sender.
-    pub(crate) fn new(daemon_inbox: String) -> Self {
+    /// Remembers where to send replies across all the daemon's inboxes.
+    pub(crate) fn new() -> Self {
         Self {
-            daemon_inbox,
             receipt_routes: Mutex::new(LruCache::new(RECEIPT_ROUTE_MEMORY)),
         }
     }
 
-    /// The line to write to the live process for one line `session_inbox` received: a frame with
-    /// a sender and a message id goes on with the daemon's inbox as its sender, its sender kept for
-    /// the answers; a sender's proof is dropped, `None`; any other line goes on as it came, a frame
-    /// the daemon itself sent among them, whose answers are its own receipts.
-    pub(crate) fn forward_line(&self, line: &[u8], session_inbox: &str) -> Option<Vec<u8>> {
+    /// Names the daemon inbox the receiving process can reach and keeps the sender's own
+    /// address for replies. A sender's proof ends at this inbox.
+    pub(crate) fn forward_line(
+        &self,
+        line: &[u8],
+        session_inbox: &str,
+        origin: Option<&(Spawner, WslPlace)>,
+        sender_daemon: &str,
+        receiver_daemon: &str,
+    ) -> Option<Vec<u8>> {
         let Ok(Value::Object(mut frame)) =
             serde_json::from_str::<Value>(&decode_inbound_json(line))
         else {
@@ -69,25 +78,27 @@ impl ClaudeInboxForwarding {
         let sender_socket = frame
             .get("from")
             .and_then(Value::as_str)
-            .and_then(sender_socket_of);
+            .and_then(|address| sender_socket_of(address, origin.is_some()));
         let message_id = frame.get("msg_id").and_then(Value::as_str);
         let (Some(sender_socket), Some(message_id)) = (sender_socket, message_id) else {
             return Some(line.to_vec());
         };
         // A route back to the daemon's own inbox would pass each receipt to it again, endlessly.
-        if sender_socket == Path::new(&self.daemon_inbox) {
-            return Some(line.to_vec());
+        if sender_socket == Path::new(sender_daemon) {
+            lock(&self.receipt_routes).pop(message_id);
+        } else {
+            lock(&self.receipt_routes).put(
+                message_id.to_owned(),
+                ClaudeReceiptRoute {
+                    sender_socket,
+                    guest: origin.cloned(),
+                    session_inbox: session_inbox.to_owned(),
+                },
+            );
         }
-        lock(&self.receipt_routes).put(
-            message_id.to_owned(),
-            ClaudeReceiptRoute {
-                sender_socket,
-                session_inbox: session_inbox.to_owned(),
-            },
-        );
         frame.insert(
             "from".to_owned(),
-            Value::String(format!("{SOCKET_ADDRESS_PREFIX}{}", self.daemon_inbox)),
+            Value::String(format!("{SOCKET_ADDRESS_PREFIX}{receiver_daemon}")),
         );
         Some(serialize_frame(&frame))
     }
@@ -95,7 +106,7 @@ impl ClaudeInboxForwarding {
     /// Where one line the daemon's inbox received goes, and the line to write there: an answer
     /// naming a forwarded frame goes to that frame's sender from the session's inbox; `None` for
     /// any other line, which names no frame the daemon forwarded.
-    pub(crate) fn route_answer(&self, line: &[u8]) -> Option<(PathBuf, Vec<u8>)> {
+    pub(crate) fn route_answer(&self, line: &[u8]) -> Option<(ClaudeReceiptRoute, Vec<u8>)> {
         let Ok(Value::Object(mut answer)) =
             serde_json::from_str::<Value>(&decode_inbound_json(line))
         else {
@@ -107,17 +118,27 @@ impl ClaudeInboxForwarding {
             "from".to_owned(),
             Value::String(format!("{SOCKET_ADDRESS_PREFIX}{}", route.session_inbox)),
         );
-        Some((route.sender_socket, serialize_frame(&answer)))
+        Some((route, serialize_frame(&answer)))
     }
 }
 
-// The socket a sender address names: `uds:<path>` or a bare absolute path. An address on another
-// transport, or one whose path Claude Code escaped, names no socket the daemon can reach.
-fn sender_socket_of(address: &str) -> Option<PathBuf> {
+// Receipts can return only to an unescaped address on the machine's own socket transport.
+fn sender_socket_of(address: &str, in_distribution: bool) -> Option<PathBuf> {
     let path = address
         .strip_prefix(SOCKET_ADDRESS_PREFIX)
         .unwrap_or(address);
-    (path.starts_with('/') && !path.contains('%')).then(|| PathBuf::from(path))
+    if path.contains('%') {
+        return None;
+    }
+    if in_distribution {
+        return PathRules::Posix
+            .is_absolute(path)
+            .then(|| PathBuf::from(path));
+    }
+    match local_socket_address(Path::new(path))? {
+        LocalSocketAddress::File(socket) => Some(socket.to_path_buf()),
+        LocalSocketAddress::NamedPipe(pipe) => is_inbox_pipe(&pipe).then_some(pipe),
+    }
 }
 
 // One frame as a line, its newline added by the writer.

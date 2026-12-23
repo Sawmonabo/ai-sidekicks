@@ -11,7 +11,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
     CAN_BIND_A_SOCKET_LISTENER, LocalSocketListener, LocalSocketListenerExt as _,
@@ -24,9 +24,12 @@ use sidekicks_provider::port::session_message_reading_publisher::{
 };
 use sidekicks_provider::port::session_wake::SessionWaker;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_workspace::wsl::native_place;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::ClaudeSessionInboxes;
+use crate::inbox::address::fresh_process_socket;
+use crate::inbox::distribution::ProcessSocket;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::scripted::daemon_services::RecordingPorts;
 use crate::session::scripted::scripted_live_session;
@@ -36,9 +39,10 @@ use crate::session::transport::channel::MockClaudeProcessChannel;
 /// How long a step of the exchange may take before the test fails.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-// The session's inbox and the daemon's own as sockets in one scratch folder.
+// Private names for both listeners, independent of any running daemon.
 struct ScratchAddresser {
-    folder: PathBuf,
+    session: FilesystemPath,
+    daemon: FilesystemPath,
 }
 
 // Brings the session's process up on each wake, its inbox socket the one given.
@@ -57,42 +61,45 @@ struct ProcessWaker {
 // `orig_msg_id` only or with an id repeated, and by a refused `expired` read as not delivered.
 #[tokio::test]
 async fn a_frame_to_a_sleeping_session_wakes_it_and_arrives_from_the_daemon_s_inbox() {
-    if !CAN_BIND_A_SOCKET_LISTENER {
-        return;
-    }
     let scratch = short_socket_folder().expect("a scratch folder is made");
-    let folder = scratch.path().to_path_buf();
-    let process = bind_socket_listener(&folder.join("process.sock")).expect("the process listens");
-    let sender_socket = folder.join("sender.sock");
-    let sender = bind_socket_listener(&sender_socket).expect("the sender listens");
+    let new_socket = || fresh_process_socket(scratch.path()).expect("a private address");
     let slots = ClaudeSessionSlots::new(Arc::new(|_predecessor| {}));
-    let waker = Arc::new(ProcessWaker {
-        slots: slots.clone(),
-        process_socket: folder.join("process.sock"),
-        wakes: AtomicUsize::new(0),
-    });
     let wakes = Arc::new(PortRegistration::new("session wakes"));
-    wakes
-        .register(Arc::clone(&waker) as Arc<dyn SessionWaker>)
-        .expect("the wake registers once");
-    let addresser = ScratchAddresser {
-        folder: folder.clone(),
-    };
+    let addresser = Arc::new(ScratchAddresser {
+        session: socket_address(&new_socket()),
+        daemon: socket_address(&new_socket()),
+    });
     let session_id = new_session_id();
-    let session_inbox = addresser.session_inbox_address(&session_id, None);
-    let daemon_inbox = addresser.daemon_inbox_address(None);
+    let session_inbox = &addresser.session;
+    let daemon_inbox = &addresser.daemon;
     let readings = Arc::new(PortRegistration::new("session message readings"));
     let inboxes = Arc::new(ClaudeSessionInboxes::new(
-        Arc::new(addresser),
-        wakes,
-        slots,
+        Arc::clone(&addresser) as _,
+        None,
+        Arc::clone(&wakes),
+        slots.clone(),
         Arc::new(ClaudeIdleSleep::new(Arc::new(PortRegistration::new(
             "session schedule stores",
         )))),
         Arc::clone(&readings),
         Arc::default(),
     ));
-    inboxes.bind(session_id).await;
+    inboxes.bind(session_id, None).await;
+    let sender_socket = new_socket();
+    let sender = bind_socket_listener(&sender_socket).expect("the sender listens");
+    let process_socket = inboxes
+        .mint_process_socket(session_id, None)
+        .await
+        .expect("a process address");
+    let process = bind_socket_listener(&process_socket).expect("the process listens");
+    let waker = Arc::new(ProcessWaker {
+        slots,
+        process_socket: process_socket.to_path_buf(),
+        wakes: AtomicUsize::new(0),
+    });
+    wakes
+        .register(Arc::clone(&waker) as Arc<dyn SessionWaker>)
+        .expect("the wake registers once");
     let recording = Arc::new(RecordingPorts::default());
     readings
         .register(Arc::clone(&recording) as Arc<dyn SessionMessageReadingPublisher>)
@@ -215,16 +222,22 @@ async fn the_sweep_removes_only_the_daemons_sockets_no_process_answers() {
 }
 
 impl SessionInboxAddresser for ScratchAddresser {
+    fn distribution_inboxes(&self, _session_id: &SessionId) -> Vec<WslPlace> {
+        Vec::new()
+    }
+
     fn session_inbox_address(
         &self,
         _session_id: &SessionId,
-        _place: Option<&Place>,
+        place: Option<&Place>,
     ) -> FilesystemPath {
-        socket_address(&self.folder.join("session.sock"))
+        assert_eq!(place, native_place().as_ref());
+        self.session.clone()
     }
 
-    fn daemon_inbox_address(&self, _place: Option<&Place>) -> FilesystemPath {
-        socket_address(&self.folder.join("daemon.sock"))
+    fn daemon_inbox_address(&self, place: Option<&Place>) -> FilesystemPath {
+        assert_eq!(place, native_place().as_ref());
+        self.daemon.clone()
     }
 }
 
@@ -239,7 +252,7 @@ impl SessionWaker for ProcessWaker {
     ) -> BoxFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         self.wakes.fetch_add(1, Ordering::SeqCst);
         let mut live = scripted_live_session(session_id, Arc::new(MockClaudeProcessChannel::new()));
-        live.messaging_socket = Some(self.process_socket.clone());
+        live.messaging_socket = Some(ProcessSocket::native(self.process_socket.clone()));
         let installed =
             self.slots
                 .claim_create(session_id)

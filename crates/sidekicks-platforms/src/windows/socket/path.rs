@@ -1,19 +1,29 @@
 //! A local named pipe or Unix-domain socket's path checked on Windows before a bind.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, Prefix};
 
 use interprocess::local_socket::{GenericFilePath, ToFsName};
 use windows_sys::Win32::Networking::WinSock::SOCKADDR_UN;
 
-use crate::socket::path::{SocketPathEntry, SocketPathRefused};
+use crate::socket::path::{LocalSocketAddress, SocketPathEntry, SocketPathRefused};
 use crate::windows::socket::unix_domain::read_unix_domain_socket_path_entry;
 
 // The longest path a socket address holds: `sun_path`'s 108 bytes less the NUL that ends it; the
 // struct is not padded, so `sun_path` runs from its offset to the end.
 const SOCKET_PATH_LIMIT: usize =
     size_of::<SOCKADDR_UN>() - std::mem::offset_of!(SOCKADDR_UN, sun_path) - 1;
+
+/// Normalizes the namespace and ASCII case of a local pipe without a filesystem lookup.
+pub fn local_socket_address(path: &Path) -> Option<LocalSocketAddress<'_>> {
+    if !is_local_pipe_path(path) {
+        return None;
+    }
+    let mut pipe = OsString::from(r"\\.\pipe\");
+    pipe.push(path.file_name()?.to_ascii_lowercase());
+    Some(LocalSocketAddress::NamedPipe(pipe.into()))
+}
 
 /// Checks that `path` names a local pipe or fits a Unix-domain socket address. A Unix-domain path
 /// past 107 bytes fails with [`SocketPathRefused::TooLong`]. An invalid name fails with
